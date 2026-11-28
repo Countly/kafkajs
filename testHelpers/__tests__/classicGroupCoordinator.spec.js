@@ -1117,6 +1117,11 @@ describe('ClassicGroupCoordinator', () => {
         expect(coordinator.expireSession(b.memberId)).toBe(false)
         expect(jest.getTimerCount()).toBe(0)
         expect(coordinator.describe()).toEqual(before)
+
+        await coordinator.close()
+        expect(coordinator.expireSession(b.memberId)).toBe(false)
+        expect(jest.getTimerCount()).toBe(0)
+        expect(coordinator.describe()).toEqual(before)
       } finally {
         jest.useRealTimers()
       }
@@ -1147,6 +1152,28 @@ describe('ClassicGroupCoordinator', () => {
       await coordinator.close()
       await expect(replyHb.promise).rejects.toThrow()
       expect(coordinator.held.size).toBe(0)
+    })
+
+    test('unload() clears queued reply faults and ignores late faultNextReply() calls so post-unload heartbeats still receive 16', async () => {
+      const notCoordinator = { type: 'NOT_COORDINATOR_FOR_GROUP', code: 16 }
+      const a = await stableLeader()
+
+      coordinator.faultNextReply('Heartbeat', () => ({ errorCode: 0 }))
+      expect(coordinator.faults).toHaveLength(1)
+
+      coordinator.unload()
+      expect(coordinator.faults).toHaveLength(0)
+
+      await expect(
+        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+      ).rejects.toMatchObject(notCoordinator)
+
+      coordinator.faultNextReply('Heartbeat', () => ({ errorCode: 0 }))
+      expect(coordinator.faults).toHaveLength(0)
+
+      await expect(
+        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+      ).rejects.toMatchObject(notCoordinator)
     })
   })
 })

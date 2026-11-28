@@ -346,14 +346,15 @@ class ClassicGroupCoordinator {
 
   /**
    * Changes the next reply of `api` delivered to the client, after the coordinator decided it. What
-   * the group stored is unchanged, so a later request gets the stored answer.
+   * the group stored is unchanged, so a later request gets the stored answer. Inert after
+   * `unload()` or `close()`.
    * @param {'JoinGroup'|'SyncGroup'|'Heartbeat'|'LeaveGroup'} api
    * @param {(answer: object, request: object) => object} transform
    * @param {{ memberId?: string }} [match] only a request of this member id
    * @returns {void}
    */
   faultNextReply(api, transform, { memberId } = {}) {
-    if (this.closed) return
+    if (this.unloaded || this.closed) return
     this.faults.push({ api, memberId, transform })
   }
 
@@ -409,15 +410,16 @@ class ClassicGroupCoordinator {
   /**
    * The coordinator moves away: parked JoinGroup and SyncGroup requests, requests held at the
    * `'acceptance'` gate (not yet accepted), and every later request are answered NOT_COORDINATOR
-   * (16); timers stop. A reply already decided and held at the `'reply'` gate is released with
-   * its decided answer unless the connection is closed. Any queued gate that no request reached
-   * settles `reached` with `null` and releases cleanly.
+   * (16); timers stop and queued reply faults are dropped. A reply already decided and held at the
+   * `'reply'` gate is released with its decided answer unless the connection is closed. Any queued
+   * gate that no request reached settles `reached` with `null` and releases cleanly.
    * @returns {void}
    */
   unload() {
     this.unloaded = true
     this.cancelJoinTimer()
     this.cancelSyncTimer()
+    this.faults = []
     for (const member of this.members.values()) {
       this.deliverJoin(member, joinAnswer({ errorCode: CODES.NOT_COORDINATOR }))
       this.deliverSync(member, syncAnswer({ errorCode: CODES.NOT_COORDINATOR }))
@@ -442,7 +444,6 @@ class ClassicGroupCoordinator {
     this.closed = true
     this.unload()
     for (const waiter of this.acceptWaiters.splice(0)) waiter.resolve(null)
-    this.faults.splice(0)
     await Promise.all(this.connections.map((connection) => connection.close()))
   }
 
@@ -513,12 +514,14 @@ class ClassicGroupCoordinator {
     })
     let answer = await answered
     await this.passGate(wire.api, 'reply', request)
-    const fault = this.faults.findIndex(
-      ({ api, memberId }) =>
-        api === wire.api && (memberId === undefined || memberId === request.memberId)
-    )
-    if (fault !== -1) {
-      answer = this.faults.splice(fault, 1)[0].transform(answer, copyOf(request))
+    if (!this.unloaded && !this.closed) {
+      const fault = this.faults.findIndex(
+        ({ api, memberId }) =>
+          api === wire.api && (memberId === undefined || memberId === request.memberId)
+      )
+      if (fault !== -1) {
+        answer = this.faults.splice(fault, 1)[0].transform(answer, copyOf(request))
+      }
     }
     if (this.closed || socket.destroyed) return
 
