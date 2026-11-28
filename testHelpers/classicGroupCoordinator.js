@@ -300,6 +300,7 @@ class ClassicGroupCoordinator {
       clientId,
       connectionTimeout: 10000,
       requestTimeout,
+      connectionsMaxIdle: 0,
       enforceRequestTimeout,
     })
     const pool = {
