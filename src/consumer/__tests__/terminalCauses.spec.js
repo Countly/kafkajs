@@ -955,11 +955,12 @@ describe('Consumer > partition handler retry state', () => {
   })
 
   it('drops an obsolete GROUP_AUTHORIZATION_FAILED from a replaced membership while keeping a sibling’s current TOPIC_AUTHORIZATION_FAILED across a recoverable loss rejoin', async () => {
-    const gate = deferred()
+    const p1Gate = deferred()
+    const roundGate = deferred()
     const obsolete = stampOwnership(protocolError(30), 0)
     const denied = protocolError(29)
     const policy = jest.fn(async () => false)
-    const calls = [0, 0]
+    const calls = [0, 0, 0]
     let obsoleteThrown = false
     const run = await startRetryRun(
       'eager',
@@ -967,11 +968,15 @@ describe('Consumer > partition handler retry state', () => {
       async (_payload, partition) => {
         calls[partition]++
         if (partition === 0) return
-        await gate.promise
+        if (partition === 1) {
+          await p1Gate.promise
+          return
+        }
+        await roundGate.promise
       },
       {
-        partitions: [0, 1],
-        records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+        partitions: [0, 1, 2],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40], 'topic-a|2': [40] },
         prepare: ({ coordinator }) => {
           coordinator.offsetCommit
             .mockImplementationOnce(async () => {
@@ -983,21 +988,23 @@ describe('Consumer > partition handler retry state', () => {
             })
         },
         retry: { retries: 3, restartOnFailure: policy },
-        run: { partitionsConsumedConcurrently: 2 },
+        run: { partitionsConsumedConcurrently: 3 },
       }
     )
     const events = []
     run.consumer.on(run.consumer.events.GROUP_JOIN, () => events.push('GROUP_JOIN'))
     run.consumer.on(run.consumer.events.CRASH, () => events.push('CRASH'))
     try {
-      await advanceUntil(() => obsoleteThrown && calls[1] === 1, 5000)
+      await advanceUntil(() => obsoleteThrown && calls[1] === 1 && calls[2] === 1, 5000)
       expect(run.runner.roundLoopError).toBeNull()
+      p1Gate.resolve()
+      await advanceUntil(() => run.runner.roundLoopError?.error === denied, 5000)
       run.runner.rebalanceCoordinator.requestRejoin({
         kind: 'lost',
         reason: 'lost',
         error: protocolError(22),
       })
-      gate.resolve()
+      roundGate.resolve()
       await advanceUntil(() => run.crashes.length > 0, 5000)
 
       expect(events).toEqual(['GROUP_JOIN', 'CRASH'])
@@ -1005,11 +1012,12 @@ describe('Consumer > partition handler retry state', () => {
       expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
       expect(inCauseChain(run.crashes[0].error, denied)).toBe(true)
       expect(inCauseChain(run.crashes[0].error, obsolete)).toBe(false)
-      expect(calls).toEqual([1, 1])
+      expect(calls).toEqual([1, 1, 1])
       expect(run.crashes[0].restart).toBe(false)
       expect(policy).toHaveBeenCalledTimes(1)
     } finally {
-      gate.resolve()
+      p1Gate.resolve()
+      roundGate.resolve()
     }
   })
 
