@@ -1714,4 +1714,270 @@ describe('Network > RequestQueue > pending revocation', () => {
     expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
     expect(queue.isIdle()).toBe(true)
   })
+
+  it('discharges suppressed requestQueueEmpty on normal return when an immediate response-expected send synchronously rejects the queue', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      enforceRequestTimeout: false,
+      instrumentationEmitter: emitter,
+    })
+
+    const closeError = new Error('synchronous transport close during immediate write')
+    const order = []
+    let idleDuringSend = null
+    let drainPromise = null
+    let drainResolved = false
+    let emptyEvents = 0
+
+    const removeSizeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      order.push(`queue-size:${event.payload.queueSize}`)
+    })
+    const onEmpty = () => {
+      emptyEvents += 1
+      order.push('empty-event')
+    }
+    queue.on('requestQueueEmpty', onEmpty)
+
+    try {
+      const req = pushRequest(queue, {
+        expectResponse: true,
+        entry: {
+          reject: jest.fn(() => {
+            order.push('request:reject')
+          }),
+        },
+        sendRequest: () => {
+          order.push('send:start')
+          drainPromise = queue.waitForPendingRequests().then(() => {
+            drainResolved = true
+            order.push('drain')
+          })
+          queue.rejectAll(closeError)
+          idleDuringSend = queue.isIdle()
+          order.push('send:end')
+        },
+      })
+
+      expect(req.entry.reject).toHaveBeenCalledTimes(1)
+      expect(req.entry.reject).toHaveBeenCalledWith(closeError)
+      expect(idleDuringSend).toBe(false)
+      expect(queue.isIdle()).toBe(true)
+      expect(emptyEvents).toBe(1)
+      expect(order).toEqual([
+        'send:start',
+        'request:reject',
+        'queue-size:0',
+        'send:end',
+        'empty-event',
+      ])
+      expect(jest.getTimerCount()).toBe(0)
+
+      await drainPromise
+      expect(drainResolved).toBe(true)
+      expect(emptyEvents).toBe(1)
+      expect(order).toEqual([
+        'send:start',
+        'request:reject',
+        'queue-size:0',
+        'send:end',
+        'empty-event',
+        'drain',
+      ])
+    } finally {
+      queue.removeListener('requestQueueEmpty', onEmpty)
+      removeSizeListener()
+    }
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
+
+  it('publishes updated NETWORK_REQUEST_QUEUE_SIZE when a queued write throws without letting a failing size observer replace the write error', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    const logger = newLogger()
+    const loggerError = jest.spyOn(logger, 'error')
+    const timerWriteError = new Error('queued timer write failed')
+    const replyWriteError = new Error('queued reply write failed')
+    const observerError = { code: 'QUEUE_SIZE_OBSERVER_FAILURE' }
+    const order = []
+    const sizeValues = []
+    let throwOnZeroSize = false
+    let emptyEvents = 0
+
+    const onDispatchFailure = jest.fn(() => {
+      order.push('onDispatchFailure')
+    })
+
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      enforceRequestTimeout: false,
+      instrumentationEmitter: emitter,
+      logger,
+      onDispatchFailure,
+    })
+
+    const removeSizeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      sizeValues.push(event.payload.queueSize)
+      order.push(`queue-size:${event.payload.queueSize}`)
+      if (throwOnZeroSize && event.payload.queueSize === 0) {
+        throwOnZeroSize = false
+        throw observerError
+      }
+    })
+    const onEmpty = () => {
+      emptyEvents += 1
+      order.push('empty-event')
+    }
+    queue.on('requestQueueEmpty', onEmpty)
+
+    try {
+      // Subcase 1: timer-driven queued write throw drops queue size from 1 to 0
+      queue.maybeThrottle(50)
+      const timerReq = pushRequest(queue, {
+        expectResponse: true,
+        sendRequest: () => {
+          throw timerWriteError
+        },
+      })
+      const timerDrain = queue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await timerDrain
+
+      expect(timerReq.entry.reject).toHaveBeenCalledTimes(1)
+      expect(timerReq.entry.reject).toHaveBeenCalledWith(timerWriteError)
+      expect(onDispatchFailure).toHaveBeenCalledTimes(1)
+      expect(onDispatchFailure).toHaveBeenCalledWith(timerWriteError)
+      expect(sizeValues).toEqual([1, 0])
+      expect(order).toEqual(['queue-size:1', 'queue-size:0', 'onDispatchFailure', 'empty-event'])
+      expect(emptyEvents).toBe(1)
+      expect(queue.isIdle()).toBe(true)
+
+      // Subcase 2: reply-driven queued write throw with a throwing size observer preserves the original write error
+      sizeValues.length = 0
+      order.length = 0
+      emptyEvents = 0
+
+      const inflightReq = pushRequest(queue, { expectResponse: true })
+      const replyReq = pushRequest(queue, {
+        expectResponse: true,
+        sendRequest: () => {
+          throw replyWriteError
+        },
+      })
+      throwOnZeroSize = true
+      const replyDrain = queue.waitForPendingRequests()
+
+      let caught
+      try {
+        queue.fulfillRequest({
+          correlationId: inflightReq.entry.correlationId,
+          payload: null,
+          size: 0,
+        })
+      } catch (error) {
+        caught = error
+      }
+
+      expect(caught).toBe(replyWriteError)
+      expect(inflightReq.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(replyReq.entry.reject).toHaveBeenCalledTimes(1)
+      expect(replyReq.entry.reject).toHaveBeenCalledWith(replyWriteError)
+      expect(sizeValues).toEqual([1, 0])
+      expect(loggerError).toHaveBeenCalledWith(
+        'A queue observer failed',
+        expect.objectContaining({ cause: observerError })
+      )
+
+      await replyDrain
+      expect(emptyEvents).toBe(1)
+      expect(queue.isIdle()).toBe(true)
+    } finally {
+      queue.removeListener('requestQueueEmpty', onEmpty)
+      removeSizeListener()
+    }
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
+
+  it('publishes NETWORK_REQUEST_QUEUE_SIZE before a single requestQueueEmpty when a rejectAll size listener pushes an immediate acks=0 request', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      enforceRequestTimeout: false,
+      instrumentationEmitter: emitter,
+    })
+
+    const rejectError = new Error('standalone rejectAll')
+    const order = []
+    let emptyEvents = 0
+    let nestedAcksZero = null
+    let idleDuringSize = null
+    let reentered = false
+
+    const removeSizeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      order.push(`queue-size:${event.payload.queueSize}:start`)
+      if (!reentered) {
+        reentered = true
+        nestedAcksZero = pushRequest(queue, {
+          expectResponse: false,
+          entry: {
+            resolve: jest.fn(() => {
+              order.push('nested-acks0:resolve')
+            }),
+          },
+        })
+        idleDuringSize = queue.isIdle()
+      }
+      order.push(`queue-size:${event.payload.queueSize}:end`)
+    })
+    const onEmpty = () => {
+      emptyEvents += 1
+      order.push('empty-event')
+    }
+    queue.on('requestQueueEmpty', onEmpty)
+
+    try {
+      const inflight = pushRequest(queue, {
+        expectResponse: true,
+        entry: {
+          reject: jest.fn(() => {
+            order.push('inflight:reject')
+          }),
+        },
+      })
+      const drainPromise = queue.waitForPendingRequests().then(() => {
+        order.push('drain')
+      })
+
+      queue.rejectAll(rejectError)
+
+      expect(inflight.entry.reject).toHaveBeenCalledTimes(1)
+      expect(inflight.entry.reject).toHaveBeenCalledWith(rejectError)
+      expect(nestedAcksZero.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(idleDuringSize).toBe(false)
+      expect(queue.isIdle()).toBe(true)
+      expect(emptyEvents).toBe(1)
+      expect(order).toEqual([
+        'inflight:reject',
+        'queue-size:0:start',
+        'nested-acks0:resolve',
+        'queue-size:0:end',
+        'empty-event',
+      ])
+
+      await drainPromise
+      expect(emptyEvents).toBe(1)
+      expect(order).toEqual([
+        'inflight:reject',
+        'queue-size:0:start',
+        'nested-acks0:resolve',
+        'queue-size:0:end',
+        'empty-event',
+        'drain',
+      ])
+    } finally {
+      queue.removeListener('requestQueueEmpty', onEmpty)
+      removeSizeListener()
+    }
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
 })

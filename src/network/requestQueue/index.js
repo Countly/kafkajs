@@ -358,10 +358,14 @@ module.exports = class RequestQueue extends EventEmitter {
    * neither a reply nor the timeout sweep can settle; bytes already handed to the socket are
    * indeterminate.
    *
-   * When `queued` is true (dispatched from `checkPendingRequests`), queue-size and empty
+   * When `queued` is true (dispatched from `checkPendingRequests`), normal queue-size and empty
    * publication are left to the caller's post-diagnostic boundary so `NETWORK_REQUEST_QUEUE_SIZE`
    * precedes `requestQueueEmpty` and a throwing dispatch diagnostic lets `dispatchFailed` close
-   * the transport before drain observers run.
+   * the transport before drain observers run. If a queued write throws, the updated queue size is
+   * still published (contained) while `settlingCount` keeps `requestQueueEmpty` gated until the
+   * enclosing dispatch failure closes the generation. On normal outermost release, any suppressed
+   * `requestQueueEmpty` notification (such as a synchronous `rejectAll` inside `sendRequest`) is
+   * discharged once the queue is idle.
    *
    * @param {SocketRequest} socketRequest captured pending request
    * @param {{ queued?: boolean }} [options]
@@ -414,6 +418,12 @@ module.exports = class RequestQueue extends EventEmitter {
         releaseSettling()
         if (!queued) {
           this.emitQueueState()
+        } else {
+          try {
+            this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+          } catch (observerError) {
+            this.reportObserverFailure(observerError)
+          }
         }
         throw error
       }
@@ -428,10 +438,13 @@ module.exports = class RequestQueue extends EventEmitter {
 
         this.inflight.delete(socketRequest.correlationId)
         socketRequest.completed({ size: 0, payload: null })
-        releaseSettling()
-        if (!queued) {
-          this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
-        }
+      }
+      releaseSettling()
+      if (
+        !queued &&
+        (!socketRequest.expectResponse || (this.pendingEmptyPublish && this.isIdle()))
+      ) {
+        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
       }
     } catch (error) {
       threw = true
@@ -612,20 +625,26 @@ module.exports = class RequestQueue extends EventEmitter {
 
   /**
    * Tells the observers the queue changed: the queue-size event, then the queue-empty event that
-   * releases `waitForPendingRequests`. Each runs in its own `try`, so a listener that throws
-   * stops neither the other nor its caller; the failure is logged.
+   * releases `waitForPendingRequests`. Holds `settlingCount` across size publication so reentrant
+   * immediate work inside a size listener cannot emit `requestQueueEmpty` ahead of size
+   * instrumentation or trigger a duplicate empty notification. Each runs in its own `try`, so a
+   * listener that throws stops neither the other nor its caller; the failure is logged.
    * @public
    */
   emitQueueState() {
-    for (const emit of [
-      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT],
-      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY],
-    ]) {
-      try {
-        emit()
-      } catch (error) {
-        this.reportObserverFailure(error)
-      }
+    this.settlingCount += 1
+    try {
+      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+    } catch (error) {
+      this.reportObserverFailure(error)
+    } finally {
+      this.settlingCount -= 1
+    }
+
+    try {
+      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+    } catch (error) {
+      this.reportObserverFailure(error)
     }
   }
 
