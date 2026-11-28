@@ -740,8 +740,15 @@ describe('a Fetch that crosses a withhold', () => {
     warn.mockRestore()
 
     await heal(h, [0])
+    const routingChanged = jest.spyOn(h.group, 'routingChanged')
+    let versionAfterWithhold
+    let callsAfterWithhold
     const info = jest.spyOn(h.group.logger, 'info').mockImplementation((message) => {
-      if (message.includes('Preferred read replica')) h.group.withholdAssignment(refusal())
+      if (message.includes('Preferred read replica')) {
+        h.group.withholdAssignment(refusal())
+        versionAfterWithhold = h.group.routingVersion
+        callsAfterWithhold = routingChanged.mock.calls.length
+      }
     })
     jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce({
       errorCode: 0,
@@ -763,8 +770,11 @@ describe('a Fetch that crosses a withhold', () => {
       ],
     })
     expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.routingVersion).toBe(versionAfterWithhold)
+    expect(routingChanged).toHaveBeenCalledTimes(callsAfterWithhold)
     expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]?.[0]).toBeUndefined()
     info.mockRestore()
+    routingChanged.mockRestore()
 
     await heal(h, [0])
     jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce(unknownWithSibling())
@@ -797,10 +807,13 @@ describe('a Fetch that crosses a withhold', () => {
     ).rejects.toThrow('assignment refused')
     expect(h.group.routingVersion).toBe(versionAfterWithhold)
     expect(routingChanged).toHaveBeenCalledTimes(callsAfterWithhold)
-    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].nodeId).toBe(1)
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]).toBeUndefined()
 
     info.mockRestore()
     await heal(h, [0])
+    h.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
+      0: { nodeId: 1, expireAt: Date.now() + 60000 },
+    }
     const beforeFallback = h.group.routingVersion
     await h.group.recoverFromOffsetOutOfRange(
       { topic: TOPIC, partition: 0, offset: '5' },
@@ -808,6 +821,42 @@ describe('a Fetch that crosses a withhold', () => {
     )
     expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
     expect(h.group.routingVersion).toBe(beforeFallback + 1)
+  })
+
+  test('a withhold from the preferred-replica expiry debug sink stops routing publication and wire Fetch until a usable install', async () => {
+    h = await opened({ partitions: [0], knownNodes: [0, 1] })
+    const expired = { 0: { nodeId: 1, expireAt: Date.now() - 1 } }
+    h.group.preferredReadReplicasPerTopicPartition[TOPIC] = expired
+    const routingChanged = jest.spyOn(h.group, 'routingChanged')
+    let versionAfterWithhold
+    let callsAfterWithhold
+    const debug = jest.spyOn(h.group.logger, 'debug').mockImplementation((message) => {
+      if (message.includes('Preferred read replica information has expired')) {
+        h.group.withholdAssignment(refusal())
+        versionAfterWithhold = h.group.routingVersion
+        callsAfterWithhold = routingChanged.mock.calls.length
+      }
+    })
+
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.routingVersion).toBe(versionAfterWithhold)
+    expect(routingChanged).toHaveBeenCalledTimes(callsAfterWithhold)
+    expect(expired[0]).toEqual(expect.objectContaining({ nodeId: 1 }))
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]).toBeUndefined()
+    expect(h.fetchFrames()).toEqual([])
+
+    debug.mockRestore()
+    routingChanged.mockRestore()
+    await heal(h, [0])
+    h.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
+      0: { nodeId: 1, expireAt: Date.now() - 1 },
+    }
+    const beforeExpiry = h.group.routingVersion
+    h.setResponse(reply(42, [0]))
+    expect(await h.group.fetch(NODE_ID)).toHaveLength(1)
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
+    expect(h.group.routingVersion).toBe(beforeExpiry + 1)
+    expect(h.fetchFrames()).toHaveLength(1)
   })
 
   test('a withhold from the missing-topic-ID warning sink stops subsequent partition error counters until a usable install', async () => {

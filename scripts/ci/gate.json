@@ -10758,6 +10758,7 @@
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold from the UNKNOWN_LEADER_EPOCH warning sink leaves cluster leader epoch untouched, skips sibling rows, and recovers after a usable install",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold from the follower-fallback log sink stops routing publication until a usable install",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold from the missing-topic-ID warning sink stops subsequent partition error counters until a usable install",
+        "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold from the preferred-replica expiry debug sink stops routing publication and wire Fetch until a usable install",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold from the stale-assignment or unknown-topic warning sink suppresses resync and preferred-replica state until a usable install",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold from the untracked unknown-topic warning sink skips sibling preferred-replica state and refresh until a usable install",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a Fetch that crosses a withhold a withhold leaves another node's session untouched (withhold driven directly)",

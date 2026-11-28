@@ -3064,7 +3064,12 @@ module.exports = class ConsumerGroup {
    */
   captureFetchPreparation(nodeId, fence, ownershipToken) {
     const routing = { expiresAt: Infinity, leaderless: false }
-    const parts = this.filterPartitionsByNode(nodeId, this.subscriptionState.assigned(), routing)
+    const parts = this.filterPartitionsByNode(
+      nodeId,
+      this.subscriptionState.assigned(),
+      routing,
+      fence
+    )
     return new FetchPreparation(
       this,
       fence,
@@ -4718,13 +4723,15 @@ module.exports = class ConsumerGroup {
    *   `expiresAt` is lowered to the earliest preferred-replica expiry that decided a placement
    *   here, and `leaderless` is set when a partition had no leader. The no-preference path does no
    *   extra work for it.
+   * @param {import('../producer/generation')} [fence] the fetch authority to check after logging an
+   *   expired preferred replica, so a withdrawal from the log sink cannot publish a routing change
    * @returns {{[nodeId: number]: number[]}} per-node assignment of partitions
    * @throws {import('../errors').KafkaJSError} for a metadata row whose leader is absent
    * @see Cluster~findLeaderForPartitions
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
    */
   // Invariant: The resulting object has each partition referenced exactly once
-  findReadReplicaForPartitions(topic, partitions, routing) {
+  findReadReplicaForPartitions(topic, partitions, routing, fence) {
     const partitionMetadata = this.cluster.findTopicPartitionMetadata(topic)
     // A short array is searched faster than it is indexed.
     const rows =
@@ -4764,6 +4771,7 @@ module.exports = class ConsumerGroup {
             preferredReadReplica,
             leader: metadata.leader,
           })
+          fence?.check()
           // Drop the entry
           delete preferredReadReplicas[partitionId]
           this.routingChanged()
@@ -4795,12 +4803,14 @@ module.exports = class ConsumerGroup {
    * @param {number} nodeId the broker a fetch round asks
    * @param {import("../../types").TopicPartitions[]} topicPartitions the assignment
    * @param {{expiresAt?: number, leaderless?: boolean}} [routing] see `findReadReplicaForPartitions`
+   * @param {import('../producer/generation')} [fence] see `findReadReplicaForPartitions`
    * @returns {import("../../types").TopicPartitions[]} the partitions routed to that node
    */
-  filterPartitionsByNode(nodeId, topicPartitions, routing) {
+  filterPartitionsByNode(nodeId, topicPartitions, routing, fence) {
     return topicPartitions.map(({ topic, partitions }) => ({
       topic,
-      partitions: this.findReadReplicaForPartitions(topic, partitions, routing)[nodeId] || [],
+      partitions:
+        this.findReadReplicaForPartitions(topic, partitions, routing, fence)[nodeId] || [],
     }))
   }
 
