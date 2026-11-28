@@ -649,6 +649,13 @@ const createEosManager = ({
     }
   }
 
+  /**
+   * The eligibility and tracking a transaction facade gives the one `sendOffsets` call it is
+   * making (see `gateOffsets`); taken by that call's first statement, before any caller code runs.
+   * @type {?{ refusalOf: () => ?Error, track: (operation: Promise<void>) => Promise<void> }}
+   */
+  let offsetGate = null
+
   /** Whether a KIP-360 epoch bump is owed before the next transaction; kept until one succeeds. */
   let bumpOwed = false
   const bumping = sharedPerLifecycle()
@@ -1206,6 +1213,26 @@ const createEosManager = ({
     },
 
     /**
+     * Makes one `sendOffsets` call under a transaction facade's own eligibility and tracking,
+     * keeping that call's one argument: `send` must call `sendOffsets` synchronously, which takes
+     * the gate at its first statement. A gate `send` leaves untaken is dropped.
+     * @template T
+     * @param {{ refusalOf: () => ?Error, track: (operation: Promise<void>) => Promise<void> }} gate
+     *   `refusalOf` is asked once after the caller's values are read: the error the call is
+     *   refused with now, or null; `track` receives the accepted offset work
+     * @param {() => T} send
+     * @returns {T} what `send` returns
+     */
+    gateOffsets(gate, send) {
+      offsetGate = gate
+      try {
+        return send()
+      } finally {
+        offsetGate = null
+      }
+    },
+
+    /**
      * Mark the provided offsets as participating in the transaction for the given consumer group,
      * so they are committed only if the transaction is.
      *
@@ -1241,8 +1268,10 @@ const createEosManager = ({
      * The offsets are copied, and their ledger fence taken, when the method is called, before any
      * await; the calls of one transaction then run one at a time in call order, each with its
      * retries. Between the two, once everything the caller gave has been read, the call is checked
-     * once: refused, with no state changed, when the lifecycle it captured has closed or `refusalOf`
-     * names an error, which a getter of the caller's own can cause. Accepted offsets are staged,
+     * once: refused, with no state changed, when the lifecycle it captured has closed or the
+     * eligibility a transaction facade gave it (`gateOffsets`) names an error, which a getter of the
+     * caller's own can cause. Called without one, the transaction's state is checked first, as
+     * before. Accepted offsets are staged,
      * the last call winning for a partition, and reach the shared committed-offset cache only when
      * `commit()` is confirmed; a failed call releases its own fence.
      * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics
@@ -1250,10 +1279,6 @@ const createEosManager = ({
      * @param {import('../../../types').ConsumerGroupMetadata} [options.consumerGroupMetadata]
      * @param {string} [options.consumerGroupId]
      * @param {OffsetCommitTopic[]} options.topics
-     * @param {() => ?Error} [refusalOf] the transaction's own eligibility, asked once after the
-     *   reads: the error the call is refused with now, or null; a call with none is never refused
-     *   by it
-     * @param {(operation: Promise<void>) => Promise<void>} [track] tracks accepted offset work
      * @returns {Promise<void>}
      * @throws {KafkaJSNonRetriableError} when both `consumerGroupMetadata` and `consumerGroupId`
      *   are given, or neither; nothing is armed then
@@ -1279,7 +1304,9 @@ const createEosManager = ({
      * @property {number} [leaderEpoch] the committed leader epoch; -1 when absent
      * @property {string|null} [metadata]
      */
-    async sendOffsets(request = {}, refusalOf = NOT_REFUSED, track = (operation) => operation) {
+    async sendOffsets(request = {}) {
+      const { refusalOf = NOT_REFUSED, track = (operation) => operation } = offsetGate ?? {}
+      offsetGate = null
       const generation = getGeneration()
       if (refusalOf === NOT_REFUSED) stateManager.transaction.guard('sendOffsets')
       let input

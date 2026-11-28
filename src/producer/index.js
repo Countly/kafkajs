@@ -759,7 +759,9 @@ const createProducer = ({
        *   `consumerGroupMetadata` and `consumerGroupId` are given
        */
       sendOffsets: guardCallback((request) =>
-        transactionalEosManager.sendOffsets(request, offsetRefusal, track)
+        transactionalEosManager.gateOffsets({ refusalOf: offsetRefusal, track }, () =>
+          transactionalEosManager.sendOffsets(request)
+        )
       ),
       isActive: guardSync(isActive),
     }
