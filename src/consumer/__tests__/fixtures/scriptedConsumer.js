@@ -468,6 +468,7 @@ const startClassic = async (
   }
   expect(runs).toHaveBeenCalledTimes(1)
   const runner = runs.mock.contexts[0]
+  runs.mockRestore()
   return { ...built, held, started, runner, group: runner.consumerGroup }
 }
 

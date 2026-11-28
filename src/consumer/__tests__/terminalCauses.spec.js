@@ -1724,6 +1724,7 @@ describe('Consumer > partition handler retry state', () => {
       } finally {
         gate.resolve()
         await teardown()
+        jest.restoreAllMocks()
       }
     }
 
