@@ -655,7 +655,11 @@ describe('Benchmarks > clientCompare', () => {
         ['--workload', 'produce-throughput', '--batch', '8', '--unawaited', '8'],
         ['--workload', 'produce-throughput', '--partitioner', 'custom', '--settings', 'same'],
         ['--workload', 'produce-throughput', '--max-request-bytes', '1048576'],
-        ['--workload', 'produce-throughput', '--concurrency', '4'],
+        ['--workload', 'produce-throughput', '--threads', '4'],
+        ['--workload', 'produce-throughput', '--concurrency', '0'],
+        ['--workload', 'produce-throughput', '--concurrency', '4', '--unawaited', '8'],
+        ['--workload', 'consume-throughput', '--concurrency', '4'],
+        ['--workload', 'produce-latency', '--concurrency', '4'],
       ]) {
         expect(() => parse(...bad)).toThrow(/usage/)
       }
@@ -1641,6 +1645,7 @@ describe('Benchmarks > clientCompare', () => {
       expect(Object.keys(three.metrics).sort()).toEqual([
         'cpuMicrosPerMessage',
         'elapsedMs',
+        'leaders',
         'measuredMessages',
         'messagesPerSecond',
         'settings',
