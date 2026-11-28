@@ -246,9 +246,11 @@ describe('a consumer-protocol commit answered after its public call expired', ()
     const retired = async (m) => m.runner.retire(consumerStoppingError())
     const forceClosed = async (m) => {
       const leave = m.rig.cluster.schedule.hold({ api: 'ConsumerGroupHeartbeat' })
-      await m.consumer.disconnect({ timeout: 100 })
+      const disconnecting = m.consumer.disconnect({ timeout: 250 })
+      await Promise.race([leave.arrived(), disconnecting])
+      await disconnecting
       expect(m.runner.retirement).not.toBeNull()
-      leave.release()
+      if (leave.call) leave.release()
     }
 
     test.each([

@@ -316,8 +316,12 @@ module.exports = class ConsumerGroup {
     this.metadataMaxAge = metadataMaxAge
     this.operations = operations
     this.ownership = new GroupOwnership({
-      isStale: (cause) =>
-        isStaleMembershipVerdict({ kind: 'lost', error: cause }, this.kind, this.generationId),
+      isStale: (cause, verdict) =>
+        isStaleMembershipVerdict(
+          verdict ?? { kind: 'lost', error: cause },
+          this.kind,
+          this.generationId
+        ),
     })
     /** @type {import('./rebalanceHooks')|null} awaited callbacks of this run, null without a listener */
     this.rebalanceHooks = rebalanceListener
@@ -714,10 +718,13 @@ module.exports = class ConsumerGroup {
    * fencing learned somewhere other than a heartbeat still leaves the member where the recovery
    * round expects it. Idempotent; a no-op under classic.
    * @param {Error} error
+   * @param {import('./rebalanceCoordinator').Verdict} [verdict] already-bounded verdict, when available
    * @returns {void}
    */
-  onMembershipError(error) {
-    return this.groupMembership.onMembershipError(error)
+  onMembershipError(error, verdict) {
+    return verdict !== undefined
+      ? this.groupMembership.onMembershipError(error, verdict)
+      : this.groupMembership.onMembershipError(error)
   }
 
   /**
@@ -1560,6 +1567,7 @@ module.exports = class ConsumerGroup {
     // Pinned before the round's first await and kept through its retries and its apply.
     const pin = this.subscription?.pin() ?? null
     let retired = null
+    let retiredVerdict = null
     let issued = false
     let currentAttempt = leaderAttempt
     const round = {
@@ -1606,10 +1614,17 @@ module.exports = class ConsumerGroup {
           : this.roundContext !== round || performance.now() >= roundDeadlineAt
             ? expired
             : null),
-      /** @param {Error} [error] terminal reason; first reason wins @returns {void} */
-      retire: (error = expired) => {
+      /** @returns {import('./rebalanceCoordinator').Verdict|null} the latched retirement verdict */
+      retiredVerdict: () => retiredVerdict,
+      /**
+       * @param {Error} [error] terminal reason; first reason wins
+       * @param {import('./rebalanceCoordinator').Verdict|null} [verdict] bounded verdict latched with the first reason
+       * @returns {void}
+       */
+      retire: (error = expired, verdict = null) => {
         if (retired) return
         retired = error
+        retiredVerdict = verdict
         if (pin) this.subscription.abandon(pin)
         fence.close(error)
         for (const reject of waiters) reject(error)

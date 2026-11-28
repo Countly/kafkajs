@@ -1,6 +1,10 @@
 const ConsumerGroup = require('../consumerGroup')
 const Runner = require('../runner')
-const { stampOwnership } = require('../rebalanceErrorContract')
+const {
+  stampHeartbeatFatal,
+  stampOffsetCommit,
+  stampOwnership,
+} = require('../rebalanceErrorContract')
 const { MemberAssignment } = require('../assignerProtocol')
 const {
   KafkaJSError,
@@ -1914,15 +1918,21 @@ describe('Consumer > partition handler retry state', () => {
     'keeps an own commit code 16 wrapped %s on the coordinator outage path without spending partition retries',
     async (_title, depth, rebalance) => {
       const gate = deferred()
+      const witnessHold = deferred()
       const own16 = protocolError(16)
       let thrown = null
       let calls = 0
+      const deliveredOffsets = []
       const run = await startRetryRun(
         'eager',
         'eachBatch',
         async ({ batch, resolveOffset, commitOffsetsIfNecessary }) => {
           calls++
-          if (calls > 1) return
+          deliveredOffsets.push(batch.firstOffset())
+          if (calls > 1) {
+            await witnessHold.promise
+            return
+          }
           await gate.promise
           resolveOffset(batch.lastOffset())
           try {
@@ -1956,16 +1966,19 @@ describe('Consumer > partition handler retry state', () => {
         await advanceUntil(() => calls === 1)
         const joins = run.coordinator.joinGroup.mock.calls.length
         gate.resolve()
-        await advanceUntil(() => calls >= 2, 5000)
+        await advanceUntil(() => calls === 2, 5000)
 
-        expect(calls).toBeGreaterThanOrEqual(2)
+        expect(calls).toBe(2)
+        expect(deliveredOffsets).toEqual(['40', '40'])
         expect(thrown).not.toBeNull()
         expect(inCauseChain(thrown, own16)).toBe(true)
         expect(run.crashes).toEqual([])
         expect(run.coordinator.joinGroup.mock.calls.length - joins).toBe(Number(rebalance))
+        witnessHold.resolve()
         await closeClean(run)
       } finally {
         gate.resolve()
+        witnessHold.resolve()
       }
     }
   )
@@ -2033,6 +2046,55 @@ describe('Consumer > partition handler retry state', () => {
       }
     }
   )
+
+  it('normalizes nullish and primitive rejections in eachMessage and eachBatch without skipping earlier-progress commits', async () => {
+    for (const rejected of [null, undefined, 'boom']) {
+      let msgCalls = 0
+      const msgRun = await startRetryRun(
+        'eager',
+        'eachMessage',
+        async ({ message }) => {
+          msgCalls++
+          if (message.offset === '40') return
+          throw rejected
+        },
+        {
+          records: { 'topic-a|0': [40, 41] },
+          retry: { retries: 0 },
+          run: { autoCommit: true, autoCommitThreshold: 100 },
+        }
+      )
+      await advanceUntil(() => msgRun.crashes.length > 0, 5000)
+      expect(msgCalls).toBe(2)
+      expect(msgRun.coordinator.offsetCommit).toHaveBeenCalled()
+      expect(msgRun.crashes).toHaveLength(1)
+      expect(msgRun.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(msgRun.crashes[0].error.cause).toBeInstanceOf(Error)
+      expect(msgRun.crashes[0].error.cause.cause).toBe(rejected)
+      await teardown()
+
+      const batchRun = await startRetryRun(
+        'eager',
+        'eachBatch',
+        async ({ resolveOffset }) => {
+          resolveOffset('40')
+          throw rejected
+        },
+        {
+          records: { 'topic-a|0': [40, 41] },
+          retry: { retries: 0 },
+          run: { autoCommit: true, autoCommitThreshold: 100 },
+        }
+      )
+      await advanceUntil(() => batchRun.crashes.length > 0, 5000)
+      expect(batchRun.coordinator.offsetCommit).toHaveBeenCalled()
+      expect(batchRun.crashes).toHaveLength(1)
+      expect(batchRun.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(batchRun.crashes[0].error.cause).toBeInstanceOf(Error)
+      expect(batchRun.crashes[0].error.cause.cause).toBe(rejected)
+      await teardown()
+    }
+  })
 
   it.each([
     ['without a rebalance', false],
@@ -4500,5 +4562,194 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     expect(run.calls).toEqual(['40', '40'])
     expect(run.crashes).toEqual([])
     expect(policy).not.toHaveBeenCalled()
+  }, 60000)
+
+  it('keeps a depth-7 current OffsetCommit code 69 over a depth-8 heartbeat-fatal marker recoverable in a real consumer-protocol run and crashes once without restart at depth 7', async () => {
+    const wrapTransparent = (inner, count) => {
+      let current = inner
+      for (let i = 0; i < count; i++) {
+        current = new Error(`wrapper ${i + 1}`, { cause: current })
+      }
+      return current
+    }
+
+    // Past boundary: depths 0..6 transparent -> depth 7 current stamped OffsetCommit 69 ->
+    // depth 8 heartbeat-fatal marker. Must stay recoverable, rejoin, and redeliver.
+    const ref = {}
+    const policy = jest.fn(async () => true)
+    const run = await begin(
+      async (_payload, held, call) => {
+        if (call > 1) return
+        await held.promise
+        const ownership = ref.run.coordinators[0].consumerGroup.ownership
+        const depth8Fatal = stampHeartbeatFatal(protocolError(69))
+        const depth7Commit69 = stampOwnership(
+          stampOffsetCommit(new KafkaJSError(protocolError(69), { cause: depth8Fatal }), ownership),
+          ownership.token()
+        )
+        throw wrapTransparent(depth7Commit69, 7)
+      },
+      { retry: { ...RETRY, restartOnFailure: policy }, autoCommitThreshold: 100 }
+    )
+    ref.run = run
+    const joined = jest.fn()
+    run.consumer.on(run.consumer.events.GROUP_JOIN, joined)
+    const tokenBefore = run.coordinators[0].consumerGroup.ownership.token()
+    run.held.resolve()
+    await advanceUntil(() => run.calls.length === 2, 5000)
+
+    expect(joined).toHaveBeenCalledTimes(1)
+    expect(run.coordinators[0].consumerGroup.ownership.token()).toBeGreaterThan(tokenBefore)
+    expect(run.coordinators[0].consumerGroup.ownership.permanent).toBeNull()
+    expect(run.calls).toEqual(['40', '40'])
+    expect(run.crashes).toEqual([])
+    expect(policy).not.toHaveBeenCalled()
+    await closeClean(run)
+    await teardown()
+
+    // Depth-7 control: heartbeat-fatal marker inside the bound -> single crash with restart: false
+    // even under a permissive restartOnFailure policy.
+    const controlRef = {}
+    const controlPolicy = jest.fn(async () => true)
+    let depth6Commit69 = null
+    const control = await begin(
+      async (_payload, held, call) => {
+        if (call > 1) return
+        await held.promise
+        const ownership = controlRef.run.coordinators[0].consumerGroup.ownership
+        const depth7Fatal = stampHeartbeatFatal(protocolError(69))
+        depth6Commit69 = stampOwnership(
+          stampOffsetCommit(new KafkaJSError(protocolError(69), { cause: depth7Fatal }), ownership),
+          ownership.token()
+        )
+        throw wrapTransparent(depth6Commit69, 6)
+      },
+      { retry: { ...RETRY, restartOnFailure: controlPolicy }, autoCommitThreshold: 100 }
+    )
+    controlRef.run = control
+    control.held.resolve()
+    await advanceUntil(() => control.crashes.length > 0, 5000)
+    await jest.advanceTimersByTimeAsync(1000)
+
+    expect(control.crashes).toHaveLength(1)
+    expect(control.crashes[0].error).toBe(depth6Commit69)
+    expect(control.crashes[0].restart).toBe(false)
+    expect(controlPolicy).toHaveBeenCalledTimes(1)
+  }, 60000)
+
+  it('preserves the outer depth boundary on the handler path when an unstamped own actionable commit wraps an obsolete ownership stamp', async () => {
+    const wrapTransparent = (inner, count) => {
+      let current = inner
+      for (let i = 0; i < count; i++) {
+        current = new Error(`wrapper ${i + 1}`, { cause: current })
+      }
+      return current
+    }
+
+    // Past boundary: depths 0..6 transparent -> depth 7 unstamped own OffsetCommit 22 ->
+    // depth 8 obsolete ownership stamp. Handler path classifies from the original chain and rejoins.
+    const ref = {}
+    const run = await begin(
+      async (_payload, held, call) => {
+        if (call > 1) return
+        await held.promise
+        const ownership = ref.run.coordinators[0].consumerGroup.ownership
+        const obsoleteToken = ownership.token() - 1
+        const depth8Obsolete = stampOwnership(protocolError(22), obsoleteToken)
+        const depth7Own22 = stampOffsetCommit(
+          new KafkaJSError(protocolError(22), { cause: depth8Obsolete }),
+          ownership
+        )
+        throw wrapTransparent(depth7Own22, 7)
+      },
+      { retry: RETRY, autoCommitThreshold: 100 }
+    )
+    ref.run = run
+    const joined = jest.fn()
+    run.consumer.on(run.consumer.events.GROUP_JOIN, joined)
+    run.held.resolve()
+    await advanceUntil(() => run.calls.length === 2, 5000)
+
+    expect(joined).toHaveBeenCalledTimes(1)
+    expect(run.calls).toEqual(['40', '40'])
+    expect(run.crashes).toEqual([])
+    await closeClean(run)
+    await teardown()
+
+    // Depth-7 control: obsolete ownership stamp lies within depth 0..7 -> ignored as stale.
+    const controlRef = {}
+    const controlDone = deferred()
+    const control = await begin(
+      async (_payload, held, call) => {
+        if (call > 1) {
+          controlDone.resolve()
+          return
+        }
+        await held.promise
+        const ownership = controlRef.run.coordinators[0].consumerGroup.ownership
+        const obsoleteToken = ownership.token() - 1
+        const depth7Obsolete = stampOwnership(protocolError(22), obsoleteToken)
+        const depth6Own22 = stampOffsetCommit(
+          new KafkaJSError(protocolError(22), { cause: depth7Obsolete }),
+          ownership
+        )
+        throw wrapTransparent(depth6Own22, 6)
+      },
+      { retry: RETRY, autoCommitThreshold: 100 }
+    )
+    controlRef.run = control
+    const controlJoined = jest.fn()
+    control.consumer.on(control.consumer.events.GROUP_JOIN, controlJoined)
+    control.held.resolve()
+    await advanceUntil(() => control.calls.length === 2, 5000)
+    await controlDone.promise
+
+    expect(controlJoined).not.toHaveBeenCalled()
+    expect(control.crashes).toEqual([])
+    await closeClean(control)
+  }, 60000)
+
+  it('preserves bounded heartbeat-fatal disposition through recovery and crash supervision when a depth-7 fatal code wraps a depth-8 heartbeat-fatal marker', async () => {
+    const wrapTransparent = (inner, count) => {
+      let current = inner
+      for (let i = 0; i < count; i++) {
+        current = new Error(`wrapper ${i + 1}`, { cause: current })
+      }
+      return current
+    }
+
+    const ref = {}
+    const policy = jest.fn(async () => true)
+    let depth7Fatal30 = null
+    const run = await begin(
+      async (_payload, held, call) => {
+        if (call > 1) return
+        await held.promise
+        const ownership = ref.run.coordinators[0].consumerGroup.ownership
+        const depth8HeartbeatFatal = stampHeartbeatFatal(protocolError(30))
+        depth7Fatal30 = stampOwnership(
+          stampOffsetCommit(
+            new KafkaJSError(protocolError(30), { cause: depth8HeartbeatFatal }),
+            ownership
+          ),
+          ownership.token()
+        )
+        throw wrapTransparent(depth7Fatal30, 7)
+      },
+      { retry: { ...RETRY, restartOnFailure: policy }, autoCommitThreshold: 100 }
+    )
+    ref.run = run
+    run.held.resolve()
+    await advanceUntil(() => run.crashes.length > 0, 5000)
+    await jest.advanceTimersByTimeAsync(1000)
+
+    expect(run.crashes).toHaveLength(1)
+    // Because the depth-8 heartbeat-fatal marker lies past the bound, recover wraps the direct
+    // fatal code 30 in KafkaJSNonRetriableError instead of bailing it unchanged as heartbeat-fatal,
+    // while crash supervision still overrides restart to false for the bounded fatal membership.
+    expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+    expect(run.crashes[0].error.code).toBe(30)
+    expect(run.crashes[0].restart).toBe(false)
+    expect(policy).toHaveBeenCalledTimes(1)
   }, 60000)
 })

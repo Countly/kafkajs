@@ -902,8 +902,10 @@ describe('Consumer > rebalance error contract', () => {
         reason: 'lost',
         error: outer22Over29,
         fatal: false,
+        heartbeatFatal: false,
         sentOwnership: null,
         sentGeneration: null,
+        sentMembership: null,
       })
       expect(ownership22.refused()).toBe(true)
 
@@ -1078,8 +1080,10 @@ describe('Consumer > rebalance error contract', () => {
           reason: 'lost',
           error: currentCommit69,
           fatal: false,
+          heartbeatFatal: false,
           sentOwnership: classifyOwnership.token(),
           sentGeneration: null,
+          sentMembership: null,
         })
         expect(classifyOwnership.refused()).toBe(true)
 
@@ -1184,11 +1188,100 @@ describe('Consumer > rebalance error contract', () => {
           reason: 'lost',
           error: currentFatal,
           fatal: true,
+          heartbeatFatal: true,
           sentOwnership: currentOwnership.token(),
           sentGeneration: null,
+          sentMembership: null,
         })
         expect(currentOwnership.refused()).toBe(true)
       }
+    })
+
+    it('gives heartbeat-fatal precedence over commit-origin on a single consumer-protocol code 69 layer', () => {
+      const ownership = new GroupOwnership()
+      const dualStamped = stampOwnership(
+        stampHeartbeatFatal(stampOffsetCommit(createErrorFromCode(69), ownership)),
+        ownership.token()
+      )
+
+      expect(
+        rebalanceAction(dualStamped, REBALANCE_PATHS.OFFSET_COMMIT, { kind: 'consumer' })
+      ).toEqual({
+        action: 'lost',
+        fatal: true,
+        clearsMemberId: false,
+      })
+      expect(
+        RebalanceCoordinator.prototype.classify.call(
+          { consumerGroup: { ownership, kind: 'consumer' } },
+          dualStamped,
+          REBALANCE_PATHS.OFFSET_COMMIT
+        )
+      ).toEqual({
+        kind: 'lost',
+        reason: 'lost',
+        error: dualStamped,
+        fatal: true,
+        heartbeatFatal: true,
+        sentOwnership: ownership.token(),
+        sentGeneration: null,
+        sentMembership: null,
+      })
+
+      const classicOwnership = new GroupOwnership()
+      const classicDual = stampOwnership(
+        stampHeartbeatFatal(stampOffsetCommit(createErrorFromCode(69), classicOwnership)),
+        classicOwnership.token()
+      )
+      expect(
+        rebalanceAction(classicDual, REBALANCE_PATHS.OFFSET_COMMIT, { kind: 'classic' })
+      ).toEqual({
+        action: 'lost',
+        fatal: false,
+        clearsMemberId: false,
+      })
+    })
+
+    it('handles nullish, primitive, circular, and direct AggregateError.cause inputs without throwing', () => {
+      const ownership = new GroupOwnership()
+      const group = { ownership, kind: 'consumer', generationId: 1 }
+
+      for (const value of [null, undefined, 'boom', 42, true]) {
+        expect(rebalanceAction(value, REBALANCE_PATHS.FETCH, { kind: 'consumer' })).toEqual({
+          action: null,
+          fatal: false,
+          clearsMemberId: false,
+        })
+        expect(rebalanceReason(value, { kind: 'consumer' })).toBeNull()
+        expect(ownCoordinatorOutage(value, ownership)).toBeNull()
+        expect(handlerRebalanceDisposition(value, null, group)).toBeNull()
+        expect(isDeletedGroupCommit(value)).toBe(false)
+        expect(isHeartbeatFatal(value)).toBe(false)
+        expect(isConsumerProtocolFatal(value)).toBe(false)
+        expect(obsoleteOwnership(ownership, value)).toBe(false)
+      }
+
+      const first = new Error('cycle-a')
+      const second = new Error('cycle-b', { cause: first })
+      first.cause = second
+      expect(rebalanceAction(first, REBALANCE_PATHS.FETCH, { kind: 'consumer' })).toEqual({
+        action: null,
+        fatal: false,
+        clearsMemberId: false,
+      })
+      expect(ownCoordinatorOutage(first, ownership)).toBeNull()
+      expect(handlerRebalanceDisposition(first, null, group)).toBeNull()
+      expect(isConsumerProtocolFatal(first)).toBe(false)
+
+      const ownOutage = stampOffsetCommit(createErrorFromCode(16), ownership)
+      const unrelated = createErrorFromCode(29)
+      const aggregateWithCause = new AggregateError([unrelated], 'with direct cause', {
+        cause: ownOutage,
+      })
+      expect(ownCoordinatorOutage(aggregateWithCause, ownership)).toEqual({
+        requestClass: 'commit',
+        error: ownOutage,
+      })
     })
   })
 })

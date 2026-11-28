@@ -34,6 +34,7 @@ const {
 } = require('../errors')
 const {
   isConsumerProtocolFatal,
+  membershipCrashFatal,
   isHandlerCrash,
   isJoinDeadline,
   consumerStoppingError,
@@ -1528,10 +1529,9 @@ module.exports = (params) => {
         }
       }
 
-      if (
-        !isHandlerCrash(e) &&
-        (isFencedInstance(e) || (isConsumerProtocol && isConsumerProtocolFatal(e)))
-      ) {
+      const consumerProtocolFatal =
+        isConsumerProtocol && (membershipCrashFatal(e) ?? isConsumerProtocolFatal(e))
+      if (!isHandlerCrash(e) && (isFencedInstance(e) || consumerProtocolFatal)) {
         // A fenced static member (82) has been evicted by a duplicate groupInstanceId elsewhere,
         // and a fatal membership error - unsupported assignor, invalid subscription regex,
         // unreleased instance id, group at capacity, a revoked group ACL, a malformed request, a

@@ -56,10 +56,11 @@ class GroupOwnership {
    * an answer about a generation the member no longer holds (Java's `generationUnchanged()`).
    * @param {Error} cause the loss, including a synthetic poll-expiry error
    * @param {number} token the failing operation's identity
+   * @param {object} [verdict] already-bounded verdict attribution, when available
    * @returns {void}
    */
-  lose(cause, token) {
-    if (token !== this.current || this.isStale(cause)) return
+  lose(cause, token, verdict) {
+    if (token !== this.current || this.isStale(cause, verdict)) return
     const state = this.states.get(token)
     if (!state.cause) state.cause = cause
   }
@@ -69,11 +70,12 @@ class GroupOwnership {
    * @private
    * @param {Error} cause the fatal loss
    * @param {number} token the failing operation's identity
+   * @param {object} [verdict] already-bounded verdict attribution, when available
    * @returns {void}
    */
-  abandon(cause, token) {
+  abandon(cause, token, verdict) {
     if (token !== this.current) return
-    this.lose(cause, token)
+    this.lose(cause, token, verdict)
     this.permanent = cause
   }
 

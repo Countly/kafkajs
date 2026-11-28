@@ -78,8 +78,10 @@ const POLL_TIMEOUT_WARNING =
  * @property {string} reason the `REBALANCING` reason this verdict reports
  * @property {Error} error always error-shaped, because every consumer of a verdict is
  * @property {boolean} [fatal] whether the classified verdict ends the run
+ * @property {boolean} [heartbeatFatal] whether a heartbeat-fatal marker was seen within the bounded cause walk
  * @property {number|null} [sentOwnership] membership token resolved within the bounded cause walk
  * @property {number|null} [sentGeneration] generation id resolved within the bounded cause walk
+ * @property {number|null} [sentMembership] classic membership revision resolved within the bounded cause walk
  */
 
 /**
@@ -147,8 +149,8 @@ module.exports = class RebalanceCoordinator {
     this.pendingJoinCount = null
     /** @type {Verdict|null} the aborting-path slot */
     this.verdict = null
-    /** @type {Verdict|null} the lost verdict that retired an active consumer-protocol round */
-    this.retiredVerdict = null
+    /** @type {WeakMap<object, Verdict>} first lost verdict latched per retired round context */
+    this.retiredVerdicts = new WeakMap()
     /** Consecutive rounds in the current chain. */
     this.rounds = 0
     /**
@@ -252,7 +254,6 @@ module.exports = class RebalanceCoordinator {
       // A chain that threw must not hand its pending reason to the next one: the trigger belonged
       // to the membership that chain was replacing, and the next chain would run a round for it.
       this.rejoinRequested = null
-      this.retiredVerdict = null
       // A chain that threw must not leave stale-assignment detection off for the life of the
       // group: the latch is cleared here as well as by a successful apply.
       this.consumerGroup.clearStaleAssignmentPending()
@@ -279,10 +280,12 @@ module.exports = class RebalanceCoordinator {
     try {
       await this.runRounds(reason, kind, recovery)
     } catch (error) {
-      const retired = this.retiredVerdict?.error === error ? this.retiredVerdict : null
+      const round = this.consumerGroup.roundContext
+      const latched = round?.retiredVerdict?.() ?? (round ? this.retiredVerdicts.get(round) : null)
+      const retired = latched?.error === error ? latched : null
       if (
         this.consumerGroup.kind === 'consumer' &&
-        this.consumerGroup.roundContext?.guard() === error &&
+        round?.guard() === error &&
         (retired
           ? retired.kind === 'lost' && !isObsoleteVerdict(this.consumerGroup.ownership, retired)
           : !obsoleteOwnership(this.consumerGroup.ownership, error) &&
@@ -724,8 +727,12 @@ module.exports = class RebalanceCoordinator {
    * @returns {void}
    */
   retireRound(verdict) {
-    this.retiredVerdict = verdict
-    this.consumerGroup.roundContext?.retire(verdict.error)
+    const round = this.consumerGroup.roundContext
+    if (!round) return
+    if (!this.retiredVerdicts.has(round)) {
+      this.retiredVerdicts.set(round, verdict)
+    }
+    round.retire(verdict.error, verdict)
   }
 
   requestRejoin(verdict) {
@@ -734,7 +741,7 @@ module.exports = class RebalanceCoordinator {
     if (isObsoleteVerdict(this.consumerGroup.ownership, verdict)) return
     if (verdict.kind === 'lost') {
       const ownership = this.consumerGroup.ownership
-      ownership?.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token())
+      ownership?.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token(), verdict)
     }
     if (this.runner.stopRequested) {
       return
@@ -877,18 +884,22 @@ module.exports = class RebalanceCoordinator {
       return null
     }
 
-    if (resolved.action === 'lost' && ownership) {
-      ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token())
-    }
-
-    return {
+    const verdict = {
       kind: resolved.action,
       reason: resolved.reason,
       error: resolved.error,
       fatal: resolved.fatal,
+      heartbeatFatal: resolved.heartbeatFatal,
       sentOwnership: resolved.sentOwnership ?? null,
       sentGeneration: resolved.sentGeneration ?? null,
+      sentMembership: resolved.sentMembership ?? null,
     }
+
+    if (verdict.kind === 'lost' && ownership) {
+      ownership.lose(verdict.error, verdict.sentOwnership ?? ownership.token(), verdict)
+    }
+
+    return verdict
   }
 
   /** @returns {Verdict|null} the slot, cleared */

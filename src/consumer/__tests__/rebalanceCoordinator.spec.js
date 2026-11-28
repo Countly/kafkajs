@@ -10,8 +10,11 @@ const { events } = require('../instrumentationEvents')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { stampHeartbeatFatal } = require('../rebalanceErrorContract')
 const {
+  isStaleMembershipVerdict,
+  learnOwnershipLoss,
   pollIntervalExceededError,
   stampGeneration,
+  stampMembership,
   stampOffsetCommit,
   stampOwnership,
   REBALANCE_PATHS,
@@ -2847,8 +2850,10 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       reason: 'lost',
       error: depth7Wrapper,
       fatal: false,
+      heartbeatFatal: false,
       sentOwnership: null,
       sentGeneration: null,
+      sentMembership: null,
     })
     expect(ownership.refused()).toBe(true)
 
@@ -2918,8 +2923,10 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       reason: 'lost',
       error: depth7Commit69,
       fatal: false,
+      heartbeatFatal: false,
       sentOwnership: currentToken,
       sentGeneration: null,
+      sentMembership: null,
     })
     expect(ownership.refused()).toBe(true)
     expect(runner.rebalanceCoordinator.isFatalVerdict(verdict)).toBe(false)
@@ -2959,8 +2966,10 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       reason: 'lost',
       error: depth6Commit69,
       fatal: true,
+      heartbeatFatal: true,
       sentOwnership: controlToken,
       sentGeneration: null,
+      sentMembership: null,
     })
     expect(control.runner.rebalanceCoordinator.isFatalVerdict(controlVerdict)).toBe(true)
 
@@ -2972,5 +2981,200 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
     expect(control.ownership.permanent).toBe(depth6Commit69)
     expect(control.ownership.refused()).toBe(true)
     expect(control.consumerGroup.joinAndSync).not.toHaveBeenCalled()
+  })
+
+  it('carries bounded generation and membership attribution into real classic ownership loss and member-id recovery', async () => {
+    const setupClassicWithRealStaleness = (generationId = 2, membershipRevision = 2) => {
+      const built = createRealRunner({ mode: COOPERATIVE })
+      let currentRevision = membershipRevision
+      built.consumerGroup.kind = 'classic'
+      built.consumerGroup.generationId = generationId
+      built.consumerGroup.ownership = new GroupOwnership({
+        isStale: (cause, verdict) =>
+          isStaleMembershipVerdict(
+            verdict ?? { kind: 'lost', error: cause },
+            built.consumerGroup.kind,
+            built.consumerGroup.generationId
+          ),
+      })
+      built.consumerGroup.forgetMemberId = jest.fn((revision) => {
+        if (revision !== undefined && revision !== currentRevision) return false
+        currentRevision += 1
+        return true
+      })
+      built.consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+        built.consumerGroup.ownership.renew()
+        return { assignment: [], added: [], revoked: [] }
+      })
+      return {
+        ...built,
+        ownership: built.consumerGroup.ownership,
+        revision: () => currentRevision,
+      }
+    }
+
+    // Past boundary: depth-7 unstamped code 22 wrapping depth-8 old-generation stamp.
+    const past = setupClassicWithRealStaleness(2)
+    const pastToken = past.ownership.token()
+    const depth8OldGen = stampGeneration(createErrorFromCode(ILLEGAL_GENERATION), 1)
+    const depth7Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: depth8OldGen,
+    })
+    const pastBoundary = wrapTransparent(depth7Code22, 7)
+
+    const verdict = past.runner.rebalanceCoordinator.classify(pastBoundary, REBALANCE_PATHS.FETCH)
+    expect(verdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth7Code22,
+      fatal: false,
+      heartbeatFatal: false,
+      sentOwnership: null,
+      sentGeneration: null,
+      sentMembership: null,
+    })
+    // Commit authority must be closed synchronously before any await.
+    expect(past.ownership.refused()).toBe(true)
+    expect(past.ownership.refusal(pastToken)).not.toBeNull()
+
+    // Direct learnOwnershipLoss also uses bounded generation attribution synchronously.
+    const directOwnership = new GroupOwnership({
+      isStale: (cause, v) =>
+        isStaleMembershipVerdict(v ?? { kind: 'lost', error: cause }, 'classic', 2),
+    })
+    expect(
+      learnOwnershipLoss(directOwnership, pastBoundary, REBALANCE_PATHS.FETCH, 'classic')
+    ).toBe(true)
+    expect(directOwnership.refused()).toBe(true)
+
+    past.runner.rebalanceCoordinator.requestRejoin(verdict)
+    await past.runner.handleRebalanceError(past.runner.rebalanceCoordinator.takeVerdict())
+    expect(past.consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(past.ownership.token()).toBeGreaterThan(pastToken)
+    expect(past.ownership.refused()).toBe(false)
+
+    // Within boundary control: depth-6 unstamped code 22 wrapping depth-7 old-generation stamp.
+    const within = setupClassicWithRealStaleness(2)
+    const withinToken = within.ownership.token()
+    const depth7OldGen = stampGeneration(createErrorFromCode(ILLEGAL_GENERATION), 1)
+    const depth6Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: depth7OldGen,
+    })
+    const withinBoundary = wrapTransparent(depth6Code22, 6)
+
+    const withinVerdict = within.runner.rebalanceCoordinator.classify(
+      withinBoundary,
+      REBALANCE_PATHS.FETCH
+    )
+    expect(withinVerdict.sentGeneration).toBe(1)
+    expect(within.ownership.refused()).toBe(false)
+    expect(within.ownership.refusal(withinToken)).toBeNull()
+
+    within.runner.rebalanceCoordinator.requestRejoin(withinVerdict)
+    expect(within.runner.rebalanceCoordinator.takeVerdict()).toBeNull()
+    await within.runner.handleRebalanceError(withinVerdict)
+    expect(within.ownership.refused()).toBe(false)
+    expect(within.consumerGroup.joinAndSync).not.toHaveBeenCalled()
+
+    // Classic UNKNOWN_MEMBER_ID member-id forget path: past boundary vs within boundary.
+    const pastMember = setupClassicWithRealStaleness(2, 2)
+    const depth8OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 1)
+    const depth7Code25 = new KafkaJSError(createErrorFromCode(UNKNOWN_MEMBER_ID), {
+      cause: depth8OldRev,
+    })
+    const pastMemberVerdict = pastMember.runner.rebalanceCoordinator.classify(
+      wrapTransparent(depth7Code25, 7),
+      REBALANCE_PATHS.FETCH
+    )
+    expect(pastMemberVerdict.sentMembership).toBeNull()
+    expect(pastMember.ownership.refused()).toBe(true)
+    await pastMember.runner.handleRebalanceError(pastMemberVerdict)
+    expect(pastMember.consumerGroup.forgetMemberId).toHaveBeenCalledWith(undefined)
+    expect(pastMember.revision()).toBe(3)
+
+    const withinMember = setupClassicWithRealStaleness(2, 2)
+    const depth7OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 1)
+    const depth6Code25 = new KafkaJSError(createErrorFromCode(UNKNOWN_MEMBER_ID), {
+      cause: depth7OldRev,
+    })
+    const withinMemberVerdict = withinMember.runner.rebalanceCoordinator.classify(
+      wrapTransparent(depth6Code25, 6),
+      REBALANCE_PATHS.FETCH
+    )
+    expect(withinMemberVerdict.sentMembership).toBe(1)
+    expect(withinMember.ownership.refused()).toBe(true)
+    await withinMember.runner.handleRebalanceError(withinMemberVerdict)
+    expect(withinMember.consumerGroup.forgetMemberId).toHaveBeenCalledWith(1)
+    expect(withinMember.revision()).toBe(2)
+  })
+
+  it('retains the latched retirement verdict when a second lost verdict arrives while a consumer-protocol round unwinds', async () => {
+    const { coordinator, consumerGroup, runner } = build({ mode: COOPERATIVE })
+    const ownership = new GroupOwnership()
+    const oldToken = ownership.token()
+    const staleInner = stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), oldToken)
+    ownership.renew()
+    const currentToken = ownership.token()
+
+    consumerGroup.kind = 'consumer'
+    consumerGroup.ownership = ownership
+    consumerGroup.needsReconciliation = jest.fn(() => false)
+
+    const releaseRound = deferred()
+    let activeRound = null
+    consumerGroup.beginRebalanceRound.mockImplementation(() => {
+      let retired = null
+      let latchedVerdict = null
+      const round = {
+        guard: () => retired,
+        retiredVerdict: () => latchedVerdict,
+        retire: (error, verdict = null) => {
+          if (retired) return
+          retired = error
+          latchedVerdict = verdict
+        },
+        wait: (work) => work(),
+      }
+      activeRound = round
+      consumerGroup.roundContext = round
+      return round
+    })
+    consumerGroup.joinAndSync.mockImplementation(async () => {
+      await releaseRound.promise
+      const reason = activeRound.guard()
+      if (reason) throw reason
+      return { assignment: [], userData: null }
+    })
+
+    // Start a background consumer-protocol round via cooperative revocation.
+    coordinator.requestRejoin({
+      kind: 'revoked',
+      reason: 'assignment-changed',
+      error: createErrorFromCode(REBALANCE_IN_PROGRESS),
+    })
+    await Promise.resolve()
+    expect(activeRound).not.toBeNull()
+
+    // LOST A: actionable depth-7 code 22 over an obsolete depth-8 ownership stamp.
+    const depth7Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: staleInner,
+    })
+    const verdictA = coordinator.classify(wrapTransparent(depth7Code22, 7), REBALANCE_PATHS.FETCH)
+    expect(verdictA.sentOwnership).toBeNull()
+    coordinator.requestRejoin(verdictA)
+
+    // LOST B arrives before the suspended round unwinds.
+    const errorB = stampOwnership(createErrorFromCode(UNKNOWN_MEMBER_ID), currentToken)
+    const verdictB = coordinator.classify(errorB, REBALANCE_PATHS.FETCH)
+    coordinator.requestRejoin(verdictB)
+
+    // Unwind the round: runChain must see A's latched attribution and settle without crashing.
+    releaseRound.resolve()
+    await coordinator.idle()
+
+    expect(activeRound.guard()).toBe(verdictA.error)
+    expect(activeRound.retiredVerdict()).toBe(verdictA)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+    expect(coordinator.takeVerdict()).toBe(verdictA)
   })
 })

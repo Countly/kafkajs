@@ -98,6 +98,7 @@ const HEARTBEAT_ORIGIN = Symbol('rebalance:heartbeat')
 const COMMIT_REFUSAL_ORIGIN = Symbol('rebalance:commitRefusal')
 const requestOwners = new WeakMap()
 const handlerCrashes = new WeakSet()
+const membershipFatalDispositions = new WeakMap()
 
 /**
  * Records the result of handling an independent application failure. The retry error can copy
@@ -112,6 +113,29 @@ const markHandlerCrash = (error) => {
 
 /** @param {Error} error the crash outcome @returns {boolean} whether a handler failure caused it */
 const isHandlerCrash = (error) => handlerCrashes.has(error)
+
+/**
+ * Records the bounded consumer-protocol fatal disposition for a crash error so crash supervision
+ * does not re-walk an inner matched error past the original classification depth limit.
+ * @param {Error} error the crash outcome
+ * @param {boolean} fatal whether the bounded classification was fatal
+ * @returns {Error} the same error
+ */
+const markMembershipCrashFatal = (error, fatal) => {
+  if (error && typeof error === 'object') {
+    membershipFatalDispositions.set(error, Boolean(fatal))
+  }
+  return error
+}
+
+/**
+ * Reads a carried bounded fatal disposition for a crash outcome, or undefined when none was
+ * recorded.
+ * @param {unknown} error the crash outcome
+ * @returns {boolean|undefined}
+ */
+const membershipCrashFatal = (error) =>
+  error && typeof error === 'object' ? membershipFatalDispositions.get(error) : undefined
 
 /**
  * Names this consumer run without keeping its ownership object alive on a public error.
@@ -297,9 +321,15 @@ const rebalanceActionOnLayer = (error, path, { kind }) => {
   }
 
   // Before every other row, and for both protocols: the member id is still valid (only the group
-  // is gone), so this is the ILLEGAL_GENERATION verdict, not the UNKNOWN_MEMBER_ID one.
+  // is gone), so this is the ILLEGAL_GENERATION verdict, not the UNKNOWN_MEMBER_ID one. A single
+  // consumer-protocol layer bearing both commit-origin and heartbeat-fatal stamps keeps its fatal
+  // heartbeat disposition.
   if (isDirectDeletedGroupCommit(error)) {
-    return { action: 'lost', fatal: false, clearsMemberId: false }
+    return {
+      action: 'lost',
+      fatal: kind === 'consumer' && isDirectHeartbeatFatal(error),
+      clearsMemberId: false,
+    }
   }
 
   if (kind === 'consumer') {
@@ -364,9 +394,10 @@ const rebalanceActionOnLayer = (error, path, { kind }) => {
  * @param {string} path one of `REBALANCE_PATHS`
  * @param {{ kind?: 'classic' | 'consumer' | 'manual' }} [membership]
  * @returns {{ error: Error, action: 'lost'|'revoked'|'retry-coordinator'|null, fatal: boolean,
- *   clearsMemberId: boolean,
+ *   heartbeatFatal: boolean, clearsMemberId: boolean,
  *   reason: 'lost'|'fenced'|'poll-interval-exceeded'|'rebalance-in-progress'|'coordinator-changed'|null,
- *   sentOwnership: number|undefined, sentGeneration: number|undefined }|null}
+ *   sentOwnership: number|undefined, sentGeneration: number|undefined,
+ *   sentMembership: number|undefined }|null}
  */
 const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
   if (!PATH_VALUES.has(path)) {
@@ -380,12 +411,20 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
   let matched = null
   let ownershipToken
   let generation
+  let membershipRevision
+  let heartbeatFatal = false
   walkAttributedCauses(error, (cause) => {
     if (ownershipToken === undefined && cause[SENT_OWNERSHIP] != null) {
       ownershipToken = cause[SENT_OWNERSHIP]
     }
     if (generation === undefined && cause[SENT_GENERATION] != null) {
       generation = cause[SENT_GENERATION]
+    }
+    if (membershipRevision === undefined && cause[SENT_MEMBERSHIP] != null) {
+      membershipRevision = cause[SENT_MEMBERSHIP]
+    }
+    if (isDirectHeartbeatFatal(cause)) {
+      heartbeatFatal = true
     }
     if (!matched) {
       const decision = rebalanceActionOnLayer(cause, path, { kind })
@@ -396,7 +435,8 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
           reason: rebalanceReasonOnLayer(cause, { kind }),
         }
       }
-    } else if (kind === 'consumer' && !matched.fatal && isDirectHeartbeatFatal(cause)) {
+    }
+    if (matched && kind === 'consumer' && !matched.fatal && heartbeatFatal) {
       matched.fatal = true
       if (matched.action !== 'lost') {
         matched.action = 'lost'
@@ -407,7 +447,15 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
     return null
   })
 
-  return matched ? { ...matched, sentOwnership: ownershipToken, sentGeneration: generation } : null
+  return matched
+    ? {
+        ...matched,
+        heartbeatFatal,
+        sentOwnership: ownershipToken,
+        sentGeneration: generation,
+        sentMembership: membershipRevision,
+      }
+    : null
 }
 
 const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
@@ -816,15 +864,36 @@ const isObsoleteVerdict = (ownership, verdict) => {
 }
 
 /**
+ * Reads the classic membership revision for a verdict without re-walking past its resolved cause
+ * boundary. Classified verdicts carry `sentMembership` (`number` or `null`); synthetic verdicts
+ * that omit it fall back to reading the stamp from `verdict.error`.
+ * @param {{ error?: Error, sentMembership?: number|null }|null|undefined} verdict
+ * @returns {number|null|undefined}
+ */
+const verdictMembership = (verdict) =>
+  verdict && verdict.sentMembership !== undefined
+    ? verdict.sentMembership
+    : sentMembership(verdict?.error)
+
+/**
  * Learns a path-aware loss before cleanup or a retry can await anything.
  * @param {object|null} ownership the consumer's membership fence
  * @param {Error} error the original, stamped operation error
  * @param {string} path one of REBALANCE_PATHS
  * @param {'classic'|'consumer'|'manual'} kind the assignment protocol
+ * @param {{ kind?: string, error?: Error, sentOwnership?: number|null, sentGeneration?: number|null }} [verdict]
+ *   already-bounded verdict, when available, so ownership loss does not re-walk past the original bound
  * @returns {boolean} whether this current operation learned a path-aware loss
  */
-const learnOwnershipLoss = (ownership, error, path, kind) => {
+const learnOwnershipLoss = (ownership, error, path, kind, verdict) => {
   if (!ownership) return false
+  if (verdict) {
+    if (verdict.kind !== 'lost' || isObsoleteVerdict(ownership, verdict)) {
+      return false
+    }
+    ownership.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token(), verdict)
+    return true
+  }
   const resolved = resolveRebalanceAction(error, path, { kind })
   if (
     resolved?.action !== 'lost' ||
@@ -832,7 +901,11 @@ const learnOwnershipLoss = (ownership, error, path, kind) => {
   ) {
     return false
   }
-  ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token())
+  ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token(), {
+    kind: 'lost',
+    error: resolved.error,
+    sentGeneration: resolved.sentGeneration ?? null,
+  })
   return true
 }
 
@@ -878,6 +951,8 @@ module.exports = {
   isObsoleteLoopError,
   markHandlerCrash,
   isHandlerCrash,
+  markMembershipCrashFatal,
+  membershipCrashFatal,
   stampCommitRefusal,
   stampHeartbeat,
   isConsumerProtocolFatal,
@@ -900,6 +975,7 @@ module.exports = {
   sentMembership,
   obsoleteOwnership,
   verdictOwnership,
+  verdictMembership,
   isObsoleteVerdict,
   learnOwnershipLoss,
 }
