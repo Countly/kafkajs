@@ -888,7 +888,7 @@ describe('Consumer > partition handler retry state', () => {
     run.consumer.on(run.consumer.events.GROUP_JOIN, () => events.push('GROUP_JOIN'))
     run.consumer.on(run.consumer.events.CRASH, () => events.push('CRASH'))
     try {
-      await advanceUntil(() => run.runner.roundLoopError?.error === denied && calls[0] === 1, 5000)
+      await advanceUntil(() => run.runner.roundLoopErrors?.includes(denied) && calls[0] === 1, 5000)
       run.runner.rebalanceCoordinator.requestRejoin({
         kind: 'lost',
         reason: 'lost',
@@ -939,10 +939,15 @@ describe('Consumer > partition handler retry state', () => {
     const events = []
     run.consumer.on(run.consumer.events.GROUP_JOIN, () => events.push('GROUP_JOIN'))
     try {
-      await advanceUntil(() => commitAttempted && calls[0] === 1, 5000)
+      // Wait for the successful sibling's worker to finish while partition 0's handler is still held.
+      await advanceUntil(
+        () => commitAttempted && calls[0] === 1 && run.runner.inFlightHandlers === 1,
+        5000
+      )
       expect(commitAttempted).toBe(true)
       expect(calls[0]).toBe(1)
-      expect(run.runner.roundLoopError).toBeNull()
+      expect(run.runner.inFlightHandlers).toBe(1)
+      expect(run.runner.roundLoopErrors).toEqual([])
       run.runner.rebalanceCoordinator.requestRejoin({
         kind: 'lost',
         reason: 'lost',
@@ -987,9 +992,13 @@ describe('Consumer > partition handler retry state', () => {
     )
     const events = []
     run.consumer.on(run.consumer.events.GROUP_JOIN, () => events.push('GROUP_JOIN'))
+    const rideOutageSpy = jest.spyOn(run.runner, 'rideOutage')
     try {
-      await advanceUntil(() => run.runner.roundLoopError?.error === loading && calls[0] === 1, 5000)
-      expect(run.runner.roundLoopError?.error).toBe(loading)
+      await advanceUntil(
+        () => run.runner.roundLoopErrors?.includes(loading) && calls[0] === 1,
+        5000
+      )
+      expect(run.runner.roundLoopErrors).toEqual([loading])
       expect(calls[0]).toBe(1)
       run.runner.rebalanceCoordinator.requestRejoin({
         kind: 'lost',
@@ -1001,6 +1010,7 @@ describe('Consumer > partition handler retry state', () => {
 
       expect(events).toEqual(['GROUP_JOIN'])
       expect(run.crashes).toEqual([])
+      expect(rideOutageSpy).not.toHaveBeenCalledWith(loading)
       expect(run.runner.outages.commit.since).toBeNull()
       expect(calls[0]).toBe(2)
       await closeClean(run)
@@ -1045,8 +1055,11 @@ describe('Consumer > partition handler retry state', () => {
     let joins = 0
     run.consumer.on(run.consumer.events.GROUP_JOIN, () => joins++)
     try {
-      await advanceUntil(() => run.runner.roundLoopError?.error === deniedA && calls[1] === 1, 5000)
-      expect(run.runner.roundLoopError?.error).toBe(deniedA)
+      await advanceUntil(
+        () => run.runner.roundLoopErrors?.includes(deniedA) && calls[1] === 1,
+        5000
+      )
+      expect(run.runner.roundLoopErrors).toEqual([deniedA])
       expect(calls).toEqual([1, 1])
       const tokenBefore = run.runner.consumerGroup.ownership.token()
 
@@ -1074,6 +1087,132 @@ describe('Consumer > partition handler retry state', () => {
       expect(policy).toHaveBeenCalledTimes(1)
     } finally {
       holdB.resolve()
+    }
+  })
+
+  it('selects a later eligible metadata-refresh error arriving before a cooperative background apply invalidates the manager’s first rejection', async () => {
+    const commitGate = deferred()
+    const refreshGate = deferred()
+    const syncGate = deferred()
+    const holdP2 = deferred()
+    const deniedA = protocolError(29)
+    const terminalB = protocolError(29)
+    const policy = jest.fn(async () => false)
+    const calls = [0, 0, 0]
+    let broker1FetchFailed = false
+    let refreshFailed = false
+    let refreshStarted = false
+    let syncEntered = false
+    const run = await startRetryRun(
+      'cooperative',
+      'eachBatch',
+      async (_payload, partition) => {
+        calls[partition]++
+        if (partition === 0) return
+        if (partition === 2) await holdP2.promise
+      },
+      {
+        partitions: [0, 1, 2],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40], 'topic-a|2': [40] },
+        prepare: async ({ cluster, coordinator }) => {
+          const broker0 = await cluster.findBroker({ nodeId: 0 })
+          const defaultFetch = broker0.fetch.getMockImplementation()
+          const broker1 = {
+            fetch: jest.fn(async () => {
+              broker1FetchFailed = true
+              throw protocolError(6)
+            }),
+          }
+          const broker2 = { fetch: jest.fn(defaultFetch) }
+          cluster.getNodeIds = () => [0, 1, 2]
+          cluster.findTopicPartitionMetadata = () => [
+            { partitionId: 0, leader: 0 },
+            { partitionId: 1, leader: 1 },
+            { partitionId: 2, leader: 2 },
+          ]
+          cluster.findBroker.mockImplementation(async ({ nodeId }) => {
+            if (nodeId === 1) return broker1
+            if (nodeId === 2) return broker2
+            return broker0
+          })
+          const defaultRefresh = cluster.refreshMetadata.getMockImplementation()
+          cluster.refreshMetadata.mockImplementation(async (...args) => {
+            if (!broker1FetchFailed || refreshFailed) return defaultRefresh(...args)
+            refreshFailed = true
+            refreshStarted = true
+            await refreshGate.promise
+            throw terminalB
+          })
+          coordinator.offsetCommit.mockImplementationOnce(async () => {
+            await commitGate.promise
+            throw deniedA
+          })
+        },
+        retry: { retries: 3, restartOnFailure: policy },
+        run: { partitionsConsumedConcurrently: 3 },
+      }
+    )
+    let joins = 0
+    run.consumer.on(run.consumer.events.GROUP_JOIN, () => joins++)
+    const defaultSyncGroup = run.coordinator.syncGroup.getMockImplementation()
+    run.coordinator.syncGroup.mockImplementation(async (...args) => {
+      syncEntered = true
+      await syncGate.promise
+      return defaultSyncGroup(...args)
+    })
+    try {
+      await advanceUntil(
+        () => broker1FetchFailed && refreshStarted && calls[0] === 1 && calls[2] === 1,
+        5000
+      )
+      const tokenBefore = run.runner.consumerGroup.ownership.token()
+
+      run.runner.rebalanceCoordinator.requestRejoin({
+        kind: 'revoked',
+        reason: 'rebalance-in-progress',
+        error: protocolError(REBALANCE_IN_PROGRESS),
+      })
+      await advanceUntil(() => syncEntered, 5000)
+      expect(run.runner.consumerGroup.ownership.token()).toBe(tokenBefore)
+
+      commitGate.resolve()
+      await advanceUntil(
+        () =>
+          run.runner.roundLoopErrors?.includes(deniedA) &&
+          run.runner.fetchManager.getFetchers().length === 2,
+        5000
+      )
+      expect(run.runner.roundLoopErrors).toEqual([deniedA])
+      expect(run.runner.consumerGroup.ownership.token()).toBe(tokenBefore)
+
+      refreshGate.resolve()
+      await advanceUntil(() => run.runner.roundLoopErrors?.includes(terminalB), 5000)
+      expect(run.runner.roundLoopErrors).toEqual([deniedA, terminalB])
+      expect(run.runner.consumerGroup.ownership.token()).toBe(tokenBefore)
+
+      syncGate.resolve()
+      await advanceUntil(
+        () => joins === 1 && run.runner.consumerGroup.ownership.token() !== tokenBefore,
+        5000
+      )
+      expect(joins).toBe(1)
+      expect(run.runner.inFlightHandlers).toBe(1)
+      expect(run.crashes).toEqual([])
+
+      holdP2.resolve()
+      await advanceUntil(() => run.crashes.length > 0, 5000)
+
+      expect(run.crashes).toHaveLength(1)
+      expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(inCauseChain(run.crashes[0].error, terminalB)).toBe(true)
+      expect(inCauseChain(run.crashes[0].error, deniedA)).toBe(false)
+      expect(run.crashes[0].restart).toBe(false)
+      expect(policy).toHaveBeenCalledTimes(1)
+    } finally {
+      commitGate.resolve()
+      refreshGate.resolve()
+      syncGate.resolve()
+      holdP2.resolve()
     }
   })
 
@@ -1119,9 +1258,9 @@ describe('Consumer > partition handler retry state', () => {
     run.consumer.on(run.consumer.events.CRASH, () => events.push('CRASH'))
     try {
       await advanceUntil(() => obsoleteThrown && calls[1] === 1 && calls[2] === 1, 5000)
-      expect(run.runner.roundLoopError).toBeNull()
+      expect(run.runner.roundLoopErrors).toEqual([])
       p1Gate.resolve()
-      await advanceUntil(() => run.runner.roundLoopError?.error === denied, 5000)
+      await advanceUntil(() => run.runner.roundLoopErrors?.includes(denied), 5000)
       run.runner.rebalanceCoordinator.requestRejoin({
         kind: 'lost',
         reason: 'lost',

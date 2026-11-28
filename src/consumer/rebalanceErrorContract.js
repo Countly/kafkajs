@@ -355,10 +355,68 @@ const ownCoordinatorOutage = (error, ownership) => {
 }
 
 /**
+ * Whether a single error layer carries an ownership token that has already been replaced.
+ * @param {object|null|undefined} ownership the run's GroupOwnership
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isLayerObsoleteOwnership = (ownership, cause) => {
+  const token = cause[SENT_OWNERSHIP]
+  return Boolean(ownership && token != null && token !== ownership.token())
+}
+
+/**
+ * Whether an error or a compatible attributed layer in its cause chain carries an ownership token
+ * that has already been replaced. Any outer or intervening layer carrying a conflicting status
+ * code breaks attribution, so an independent outer status cannot inherit an old ownership token
+ * from an unrelated inner cause.
+ * @param {unknown} error the error to inspect
+ * @param {object|null|undefined} ownership the run's GroupOwnership
+ * @returns {boolean}
+ */
+const hasObsoleteAttributedOwnership = (error, ownership) => {
+  if (!ownership) return false
+  return (
+    walkAttributedCauses(error, (cause) => {
+      const token = cause[SENT_OWNERSHIP]
+      if (token == null) return null
+      return token !== ownership.token()
+    }) ?? false
+  )
+}
+
+/**
+ * Whether a single error layer itself represents a rebalance-class answer or loading coordinator,
+ * inspecting stamps directly on `cause` rather than walking causes unrestrictedly.
+ * @param {object} cause one error layer in a cause chain
+ * @param {'classic'|'consumer'|'manual'} kind the membership protocol
+ * @returns {boolean}
+ */
+const isDirectRebalanceOrLoading = (cause, kind) => {
+  if (kind === 'manual') return false
+  if (cause.code === COORDINATOR_LOAD_IN_PROGRESS) return true
+  if (isPollIntervalExceeded(cause)) return true
+  if (cause.code === GROUP_ID_NOT_FOUND && Boolean(cause[OFFSET_COMMIT_ORIGIN])) return true
+  if (
+    kind === 'consumer' &&
+    (Boolean(cause[HEARTBEAT_FATAL]) ||
+      isFatalMembership(cause) ||
+      isFencedInstance(cause) ||
+      cause.code === GROUP_AUTHORIZATION_FAILED ||
+      cause.code === INVALID_REQUEST)
+  ) {
+    return true
+  }
+  return isLostMember(cause) || isStaleCoordinator(cause) || isRevoked(cause)
+}
+
+/**
  * Whether a non-handler loop error is a membership-dependent answer or local authority refusal
  * whose membership or epoch has been replaced, so a rejoin has already made it moot. Independent
  * errors (such as `TOPIC_AUTHORIZATION_FAILED` on an automatic commit) are never obsolete merely
- * because the request carried an earlier ownership token.
+ * because the request carried an earlier ownership token. Ownership, epoch and request-origin
+ * stamps are read directly on each attributed layer so a conflicting status code breaks
+ * attribution end to end.
  * @param {unknown} error the loop error to inspect
  * @param {object} group the current consumer group and its membership authority
  * @returns {boolean} true only for a membership-dependent answer or authority refusal whose
@@ -368,20 +426,26 @@ const isObsoleteLoopError = (error, group) => {
   const { ownership, kind } = group
   return (
     walkAttributedCauses(error, (cause) => {
+      const hasOwnershipStamp = cause[SENT_OWNERSHIP] != null
+      const obsoleteOwner = isLayerObsoleteOwnership(ownership, cause)
       if (cause instanceof KafkaJSCommitFailedError) {
-        return obsoleteOwnership(ownership, cause)
+        return hasOwnershipStamp ? obsoleteOwner : null
       }
-      if (kind === 'consumer' && cause.code === STALE_MEMBER_EPOCH && isOffsetCommitError(cause)) {
-        const epoch = sentGeneration(cause)
+      if (
+        kind === 'consumer' &&
+        cause.code === STALE_MEMBER_EPOCH &&
+        Boolean(cause[OFFSET_COMMIT_ORIGIN])
+      ) {
+        if (obsoleteOwner) return true
+        const epoch = cause[SENT_GENERATION]
         const current = group.generationId
-        return (
-          obsoleteOwnership(ownership, cause) ||
-          (epoch != null && current != null && Number(epoch) !== Number(current))
-        )
+        if (epoch != null && current != null) {
+          return Number(epoch) !== Number(current)
+        }
+        return hasOwnershipStamp ? false : null
       }
-      const { action } = rebalanceAction(cause, REBALANCE_PATHS.FETCH, { kind })
-      if (action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
-        return obsoleteOwnership(ownership, cause)
+      if (hasOwnershipStamp && isDirectRebalanceOrLoading(cause, kind)) {
+        return obsoleteOwner
       }
       return null
     }) ?? false
@@ -410,7 +474,7 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
       cause instanceof KafkaJSCommitFailedError &&
       (offsetCommit || cause[COMMIT_REFUSAL_ORIGIN] === owner)
     ) {
-      if (obsoleteOwnership(ownership, cause)) return 'stale'
+      if (isLayerObsoleteOwnership(ownership, cause)) return 'stale'
       if (verdict) return 'fold'
     }
     const path = offsetCommit
@@ -420,10 +484,10 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
         : null
     if (!path) return null
     if (kind === 'consumer' && offsetCommit && cause.code === STALE_MEMBER_EPOCH) {
-      const epoch = sentGeneration(cause)
+      const epoch = cause[SENT_GENERATION]
       const current = group.generationId
       if (
-        obsoleteOwnership(ownership, cause) ||
+        isLayerObsoleteOwnership(ownership, cause) ||
         (epoch != null && current != null && Number(epoch) !== Number(current))
       ) {
         return 'stale'
@@ -432,7 +496,7 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
     }
     const { action } = rebalanceAction(cause, path, { kind })
     if (action === 'lost' || action === 'revoked') {
-      if (obsoleteOwnership(ownership, cause)) return 'stale'
+      if (isLayerObsoleteOwnership(ownership, cause)) return 'stale'
       return { error: cause, path }
     }
     return null
@@ -694,6 +758,7 @@ module.exports = {
   rebalanceReason,
   handlerRebalanceDisposition,
   ownCoordinatorOutage,
+  hasObsoleteAttributedOwnership,
   isObsoleteLoopError,
   markHandlerCrash,
   isHandlerCrash,

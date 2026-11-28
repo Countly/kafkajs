@@ -15,6 +15,7 @@ const {
   obsoleteOwnership,
   isOffsetCommitError,
   ownCoordinatorOutage,
+  hasObsoleteAttributedOwnership,
   isObsoleteLoopError,
   handlerRebalanceDisposition,
   REBALANCE_PATHS,
@@ -736,6 +737,97 @@ describe('Consumer > rebalance error contract', () => {
           group
         )
       ).toBe('fold')
+    })
+
+    it('breaks obsolete loop-error and ownership attribution across conflicting status codes while rejecting stale requests behind transparent or same-code wrappers', () => {
+      const ownership = new GroupOwnership()
+      const oldToken = ownership.token()
+      const obsoleteOwn14 = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(14), ownership),
+        oldToken
+      )
+      const obsoleteRefusal = stampOwnership(
+        new KafkaJSCommitFailedError('membership lost', { reason: 'lost' }),
+        oldToken
+      )
+      const obsoleteDenial29 = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(29), ownership),
+        oldToken
+      )
+      ownership.renew()
+
+      const classicGroup = { ownership, kind: 'classic', generationId: 2 }
+      const consumerGroup = { ownership, kind: 'consumer', generationId: 2 }
+      const obsoleteEpoch113 = stampGeneration(
+        stampOffsetCommit(createErrorFromCode(113), ownership),
+        1
+      )
+
+      const eligibleClassic = (error) =>
+        Runner.prototype.isEligibleRoundLoopError.call({ consumerGroup: classicGroup }, error)
+      const eligibleConsumer = (error) =>
+        Runner.prototype.isEligibleRoundLoopError.call({ consumerGroup }, error)
+
+      // Counterexample 1: unstamped outer 14 -> 29 -> obsolete stamped own commit 14.
+      const middle29Over14 = new KafkaJSError(createErrorFromCode(29), { cause: obsoleteOwn14 })
+      const outer14Over29 = new KafkaJSError(createErrorFromCode(14), { cause: middle29Over14 })
+      expect(hasObsoleteAttributedOwnership(outer14Over29, ownership)).toBe(false)
+      expect(isObsoleteLoopError(outer14Over29, classicGroup)).toBe(false)
+      expect(eligibleClassic(outer14Over29)).toBe(true)
+
+      // Counterexample 2: foreign outer 113 -> 29 -> obsolete stamped own commit 113.
+      const middle29Over113 = new KafkaJSError(createErrorFromCode(29), {
+        cause: obsoleteEpoch113,
+      })
+      const foreignOuter113 = new KafkaJSError(createErrorFromCode(113), {
+        cause: middle29Over113,
+      })
+      expect(hasObsoleteAttributedOwnership(foreignOuter113, ownership)).toBe(false)
+      expect(isObsoleteLoopError(foreignOuter113, consumerGroup)).toBe(false)
+      expect(eligibleConsumer(foreignOuter113)).toBe(true)
+
+      // Counterexample 3: independent outer 29 -> obsolete stamped 14 (and obsolete refusal).
+      const outer29Over14 = new KafkaJSError(createErrorFromCode(29), { cause: obsoleteOwn14 })
+      const outer29OverRefusal = new KafkaJSError(createErrorFromCode(29), {
+        cause: obsoleteRefusal,
+      })
+      expect(hasObsoleteAttributedOwnership(outer29Over14, ownership)).toBe(false)
+      expect(isObsoleteLoopError(outer29Over14, classicGroup)).toBe(false)
+      expect(eligibleClassic(outer29Over14)).toBe(true)
+      expect(hasObsoleteAttributedOwnership(outer29OverRefusal, ownership)).toBe(false)
+      expect(isObsoleteLoopError(outer29OverRefusal, classicGroup)).toBe(false)
+      expect(eligibleClassic(outer29OverRefusal)).toBe(true)
+
+      // Positive controls: transparent and same-code wrappers around genuinely stale requests.
+      const transparent14 = new Error('loading wrapper', { cause: obsoleteOwn14 })
+      const sameCode14 = new KafkaJSNonRetriableError(obsoleteOwn14, { cause: obsoleteOwn14 })
+      expect(hasObsoleteAttributedOwnership(transparent14, ownership)).toBe(true)
+      expect(isObsoleteLoopError(transparent14, classicGroup)).toBe(true)
+      expect(eligibleClassic(transparent14)).toBe(false)
+      expect(hasObsoleteAttributedOwnership(sameCode14, ownership)).toBe(true)
+      expect(isObsoleteLoopError(sameCode14, classicGroup)).toBe(true)
+      expect(eligibleClassic(sameCode14)).toBe(false)
+
+      const transparent113 = new Error('epoch wrapper', { cause: obsoleteEpoch113 })
+      const sameCode113 = new KafkaJSNonRetriableError(obsoleteEpoch113, {
+        cause: obsoleteEpoch113,
+      })
+      expect(isObsoleteLoopError(transparent113, consumerGroup)).toBe(true)
+      expect(eligibleConsumer(transparent113)).toBe(false)
+      expect(isObsoleteLoopError(sameCode113, consumerGroup)).toBe(true)
+      expect(eligibleConsumer(sameCode113)).toBe(false)
+
+      const transparentRefusal = new Error('refusal wrapper', { cause: obsoleteRefusal })
+      expect(hasObsoleteAttributedOwnership(transparentRefusal, ownership)).toBe(true)
+      expect(isObsoleteLoopError(transparentRefusal, classicGroup)).toBe(true)
+      expect(eligibleClassic(transparentRefusal)).toBe(false)
+
+      const sameCodeDenial29 = new KafkaJSNonRetriableError(obsoleteDenial29, {
+        cause: obsoleteDenial29,
+      })
+      expect(hasObsoleteAttributedOwnership(sameCodeDenial29, ownership)).toBe(true)
+      expect(isObsoleteLoopError(sameCodeDenial29, classicGroup)).toBe(false)
+      expect(eligibleClassic(sameCodeDenial29)).toBe(false)
     })
   })
 })
