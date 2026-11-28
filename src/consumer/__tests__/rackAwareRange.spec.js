@@ -257,7 +257,6 @@ describe('Consumer > rack-aware range', () => {
     }))
     const group = {
       logger: { warn: jest.fn() },
-      decodeSubscription: Classic.prototype.decodeSubscription,
       cluster: {
         brokerPool: {
           metadata: { brokers: freshBrokers.map((b) => ({ ...b, rack: 'stale-rack' })) },

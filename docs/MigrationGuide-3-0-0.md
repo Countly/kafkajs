@@ -810,11 +810,90 @@ says so, `groupProtocol: 'consumer'`.
   coordinator picking `cooperative-sticky` for everyone because it is the only name they share. That
   is safe by construction: an eager member's JoinGroup advertises no owned partitions — it has
   given everything up before it rejoins — and the cooperative algorithm never hands a partition to a
-  member that still owns it. It also withholds a partition that two members claim in the same
-  generation, which is what happens when one of them is working from a membership it has already
-  lost: neither gets it for a round, and the follow-up round hands it to whichever member is still
-  in the group. Going straight to deploy 2 splits the group with `INCONSISTENT_GROUP_PROTOCOL` until
-  the rollout finishes.
+  new member while another member still owns it; the partition either stays with one member that
+  reports owning it or waits a round until its owner has revoked it. It also withholds a partition
+  that two members claim at the highest generation any member claims it in, which is what happens
+  when one of them is working from a membership it has already lost: neither gets it for a round,
+  and the follow-up round hands it to whichever member is still in the group. A tie at an older
+  generation does not stop a member that claims the partition at a newer one from keeping it. Going straight to deploy 2 splits the group with
+  `INCONSISTENT_GROUP_PROTOCOL` until the rollout finishes.
+
+  The group leader computes every plan, so in a rolling upgrade or a mixed group the client version
+  that leads decides the plan. The `cooperative-sticky` assigner in this release withholds a
+  partition from a member that reports owning it from an older generation while a newer owner still
+  claims it, so that partition can arrive one round later than under a leader that hands it over at
+  once. Every cooperative leader in this release also checks every plan before it sends it: it
+  refuses a plan that puts a partition in two members' assignments or that gives a partition to a
+  member that does not report owning it while another member does (`KafkaJSNonRetriableError`,
+  thrown before `beforeSync` and before any SyncGroup is written). Keeping a partition with any one
+  member that reports owning it is always allowed; which one keeps it is the assigner's choice. A
+  custom cooperative assigner must write the `ownedPartitions` it is given into a subscription of
+  version 1 or higher so the leader can see them. See
+  [Custom partition assigner](Consuming.md#custom-partition-assigner).
+
+- **Custom partition assigner contracts tightened (existing error classes reached earlier or in new
+  places; no new public error class is introduced).**
+  - **Real `Array` return contract and null-topic refusal for `assign()`.** In both eager and
+    cooperative modes, `assign()` must return a real `Array` (`Array.isArray`) with a valid
+    non-negative integer `length` and own indexed `{ memberId, memberAssignment }` rows where
+    `memberId` is a string and `memberAssignment` is a genuine `Buffer` (a genuine `Uint8Array`
+    brand with `Buffer.prototype` in its prototype chain and no `Proxy` link before it), a string,
+    or `null`/`undefined`. A `null` or `undefined` `memberAssignment` is normalized at the outgoing
+    plan boundary to a zero-length `Buffer` (`Buffer.alloc(0)`) so SyncGroup always writes valid
+    non-null bytes matching Kafka's non-nullable `BYTES`/`COMPACT_BYTES` schema. Overrides of a
+    real array's `map`, `forEach` or iterator are ignored. Non-array collections, objects with a
+    custom `map`, a `null`/`undefined` or non-string `memberId`, and other `memberAssignment`
+    values (such as a plain `Uint8Array`, a non-byte `TypedArray` with `Buffer.prototype`, a
+    `Uint8Array` with a `Proxy` in its prototype chain, or an object relying on
+    `toString`/`valueOf`), which kafkajs 2.2.4's SyncGroup encoder happened to accept or coerce,
+    are now refused with a `TypeError` before `beforeSync` runs and before any SyncGroup is
+    written. Sparse holes (including inherited prototype slots), invalid array lengths, and
+    non-object rows, which previously failed later inside the SyncGroup encoder, now also fail
+    early with `TypeError` at the same boundary. In addition, any decoded assignment row that names
+    a null topic with partitions is refused with `TypeError` in both eager and cooperative modes
+    before `beforeSync` and SyncGroup (eager opaque assignments that are not valid
+    `ConsumerProtocolAssignment` frames remain preserved). The leader captures the returned array
+    in one ascending indexed pass into frozen rows and private unpooled `Buffer` storage, so
+    mutating returned rows or buffers afterwards has no effect. In TypeScript,
+    `GroupMemberAssignment` is unchanged, while `Assigner.assign` now returns
+    `Promise<AssignerMemberAssignment[]>` (`memberAssignment: Buffer | string | null | undefined`),
+    so callers that invoke an `Assigner` directly through the public declaration must narrow
+    `memberAssignment` (for example with `Buffer.isBuffer(...)`) before calling `Buffer` methods.
+  - **Unreadable owned partitions in cooperative mode.** A cooperative leader reads every member's
+    `ownedPartitions` before calling `assign`. At that leadership ownership gate, any version-0
+    header and any legacy kafkajs 2.2.4 version-1 subscription ending cleanly right after
+    `userData` are accepted as claiming nothing, and bytes after valid `ownedPartitions` are
+    ignored. Passing the ownership gate is separate from successful assignment: once `assign` runs,
+    the built-in `cooperative-sticky` assigner still decodes `topics` and `userData` and enforces
+    Kafka's non-nullable `Topics` schema, so a version-0 subscription with malformed topics
+    (including an encoded null topic list, which public `MemberMetadata.decode` reads as
+    `topics: []`, or a one-element list with a null topic name, which `MemberMetadata.decode` reads
+    as `topics: [null]`) passes the ownership gate and is then rejected by `cooperative-sticky` with
+    `KafkaJSPartialMessageError`. Any other unreadable shape (absent or shorter than the
+    2-byte version header, a negative version, a version of 2 or more ending after `userData`, a
+    truncated count or row, or a null count or topic name) fails the round before `assign`,
+    `beforeSync` and SyncGroup with a retriable `KafkaJSError` (`retriable: true`,
+    `type: 'UNREADABLE_MEMBER_SUBSCRIPTION'`, `memberId`, `reason`, no `cause`), naming the first
+    offending member in sorted written-id order. The join round retries with backoff; exhausting
+    retries surfaces `KafkaJSNumberOfRetriesExceeded` with `restart: true` under the default policy
+    (`retry.restartOnFailure` stays authoritative). The group does not rebalance until that client
+    is fixed or removed. Eager groups are unaffected: an eager leader does not read
+    `ownedPartitions`, and a peer whose topic list cannot be decoded contributes no topics to
+    `groupTopics` without throwing, so an eager assigner reading opaque metadata continues to
+    receive the raw `members` array.
+  - **Offered protocol name collisions, lookup and snapshots.** Two assigners whose different
+    declared names serialize to the same UTF-8 bytes (lone surrogates are written as U+FFFD) fail
+    consumer creation with `KafkaJSNonRetriableError`; two assigners whose `protocol()` calls offer
+    different names with the same UTF-8 bytes fail JoinGroup with `KafkaJSNonRetriableError` before
+    the JoinGroup request is written (after coordinator discovery). JoinGroup offers are
+    snapshotted once into private storage across the member-id handshake and lookup, and the
+    coordinator's selected protocol is matched by the offered wire name rather than only by the
+    assigner's declared `name`.
+  - **Structured `Group assignment` DEBUG log payload.** The leader's `Group assignment` DEBUG log
+    now emits `{ memberId, memberAssignmentBytes }` summary entries instead of raw assignment rows
+    and buffers, and skips building that summary when DEBUG logging is disabled. Applications
+    parsing that structured DEBUG log entry must read `memberAssignmentBytes` instead of
+    `memberAssignment`.
 
 - **Java-compatible assigners are available.** `PartitionAssigners.range`, `.sticky` and
   `.cooperativeSticky` implement the Java algorithms and advertise the Java names `range`, `sticky`
