@@ -2883,13 +2883,15 @@ const createSendMessages = ({
               const left = []
               const perBroker = new Map()
               const attempted = new Set()
+              const liveLeft = () =>
+                left.filter(({ batches }) => batches.some((batch) => unsettled.has(batch)))
               const leave = (lost, error) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
                 if (live.length === 0) return
                 live.forEach((batch) => {
                   deliveries.get(batch).lastError = error
                 })
-                if (error.retriable) left.push(error)
+                if (error.retriable) left.push({ error, batches: live })
                 else live.forEach((batch) => settle(batch, undefined, error))
               }
               for (const topic of topics) {
@@ -2937,7 +2939,7 @@ const createSendMessages = ({
                     perBroker.set(broker, [...(perBroker.get(broker) || []), ...live])
                 }
               }
-              if (perBroker.size === 0 && left.length === 0) {
+              if (perBroker.size === 0 && liveLeft().length === 0) {
                 if (unsettled.size === 0) return
                 const liveTopics = [...new Set([...unsettled].map(({ topic }) => topic))]
                 const liveBlocked = []
@@ -2967,7 +2969,7 @@ const createSendMessages = ({
                   requestsOf(owned).map((request) => produceTo(broker, request))
                 )
               )
-              const genuine = [...left, ...errors].find(
+              const genuine = [...liveLeft().map(({ error }) => error), ...errors].find(
                 (error) => error !== null && !(error instanceof ProduceAttemptRefused)
               )
               if (genuine !== undefined) throw genuine

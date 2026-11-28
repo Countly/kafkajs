@@ -4,6 +4,7 @@ const vm = require('vm')
 const { Kafka, CompressionTypes, CompressionCodecs } = require('../../../index')
 const {
   KafkaJSApplicationRecoverableError,
+  KafkaJSBrokerNotFound,
   KafkaJSDeliveryTimeout,
   KafkaJSInvalidConfigurationError,
   KafkaJSNonRetriableError,
@@ -3212,6 +3213,206 @@ describe('Producer > send options', () => {
         expect(node1Lookups).toBe(1)
         await expectReleased()
       } finally {
+        releaseP0()
+      }
+    })
+
+    test('a plain send waits for a blocked partition after an expired sibling leaves a retryable lookup failure', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
+      let releaseP0
+      let p0Entered = false
+      const p0Parked = new Promise((resolve) => {
+        releaseP0 = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
+            p0Entered = true
+            await p0Parked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+        { id: 2, host: 'node2', port: 9094 },
+      ]
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 3,
+      })
+      cluster.answer('Metadata', () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 1,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 2,
+                leaderId: 2,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      }))
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 1000 }).producer({
+        idempotent: false,
+        batchSize: 64,
+        deliveryTimeout: 5000,
+        linger: 2000,
+        retry: { retries: 0, initialRetryTime: 10, maxRetryTime: 10, factor: 0 },
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+
+      const retryableLookupFailure = new KafkaJSBrokerNotFound('Node 1 unavailable')
+      const terminalLookupFailure = new KafkaJSNonRetriableError(
+        'SASL authentication failed on node 2'
+      )
+      let rejectP2Lookup
+      const p2LookupParked = new Promise((_, reject) => {
+        rejectP2Lookup = reject
+      })
+      p2LookupParked.catch(() => {})
+      let node1Lookups = 0
+      let node2Lookups = 0
+      const originalFindBroker = clientCluster.findBroker.bind(clientCluster)
+      jest.spyOn(clientCluster, 'findBroker').mockImplementation((args) => {
+        if (String(args?.nodeId) === '1') {
+          node1Lookups += 1
+          return Promise.reject(retryableLookupFailure)
+        }
+        if (String(args?.nodeId) === '2') {
+          node2Lookups += 1
+          return p2LookupParked
+        }
+        return originalFindBroker(args)
+      })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+
+      try {
+        const p1 = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [{ value: 'p1-retryable-lookup', partition: 1 }],
+          })
+          .catch((failure) => failure)
+        await waitFor(() => debit.mock.calls.length === 1)
+        await jest.advanceTimersByTimeAsync(1000)
+
+        const p0Predecessor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: p0PredecessorValue, partition: 0 }],
+          ...compressed,
+        })
+        p0Predecessor.catch(() => {})
+        await waitFor(() => p0Entered)
+        expect(rig.produced()).toEqual([])
+        await jest.advanceTimersByTimeAsync(500)
+
+        let p0SuccessorSettled = false
+        const p0Successor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p0-successor', partition: 0 }],
+        })
+        p0Successor.then(
+          () => {
+            p0SuccessorSettled = true
+          },
+          () => {
+            p0SuccessorSettled = true
+          }
+        )
+        const p2 = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [{ value: 'p2-terminal-lookup', partition: 2 }],
+          })
+          .catch((failure) => failure)
+        await waitFor(() => debit.mock.calls.length === 4)
+
+        const flushed = rig.producer.flush()
+        flushed.catch(() => {})
+        await waitFor(() => node1Lookups === 1 && node2Lookups === 1)
+
+        await jest.advanceTimersByTimeAsync(3500)
+        expect(await p1).toMatchObject({
+          name: 'KafkaJSDeliveryTimeout',
+          outcome: 'unsent',
+        })
+        expect(p0SuccessorSettled).toBe(false)
+
+        rejectP2Lookup(terminalLookupFailure)
+        await waitFor(() => orderWaits === 1)
+        await tick()
+        expect(await p2).toBe(terminalLookupFailure)
+        expect(p0SuccessorSettled).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        releaseP0()
+        await expect(p0Predecessor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(p0Successor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(flushed).resolves.toBeUndefined()
+
+        const allBatches = rig.produced().flatMap(({ partitions }) => partitions)
+        const p0Batches = allBatches.filter(({ partition }) => partition === 0)
+        expect(allBatches.filter(({ partition }) => partition !== 0)).toHaveLength(0)
+        expect(p0Batches).toHaveLength(2)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual([p0PredecessorValue, 'p0-successor'])
+        expect(node1Lookups).toBe(1)
+        expect(node2Lookups).toBe(1)
+        await expectReleased()
+      } finally {
+        rejectP2Lookup(terminalLookupFailure)
         releaseP0()
       }
     })
