@@ -897,7 +897,14 @@ describe('Consumer > rebalance error contract', () => {
           outer22Over29,
           REBALANCE_PATHS.FETCH
         )
-      ).toEqual({ kind: 'lost', reason: 'lost', error: outer22Over29 })
+      ).toEqual({
+        kind: 'lost',
+        reason: 'lost',
+        error: outer22Over29,
+        fatal: false,
+        sentOwnership: null,
+        sentGeneration: null,
+      })
       expect(ownership22.refused()).toBe(true)
 
       // 3. Unmarked worker error 14 -> 29 -> obsolete own commit 14 must not enter commit outage.
