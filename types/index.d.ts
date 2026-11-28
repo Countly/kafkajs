@@ -1787,8 +1787,9 @@ export type KafkaMessage = MessageSetEntry | RecordBatchEntry
  * A send's options are read once, when `send()` is called, and converted before anything is
  * queued: `acks` and `timeout` once, `compression` twice (the number hint gives the batch header
  * bits, the string hint the registry key). A value that does not convert to a valid one rejects
- * the call with `KafkaJSInvalidConfigurationError`. A call that is refused, including by a getter or
- * conversion of yours that closes the producer or ends the transaction, changes nothing.
+ * the call with `KafkaJSInvalidConfigurationError`. A refused send admits no records and makes no
+ * producer state changes of its own, preserving any state change made by a caller getter or
+ * conversion (such as closing the producer or ending the transaction).
  */
 export interface ProducerRecord {
   topic: string

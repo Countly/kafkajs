@@ -3485,13 +3485,15 @@ describe('Producer > send options', () => {
       let holdRefresh = false
       let refreshEntered = false
       let refreshCount = 0
+      const refreshNodes = []
       let releaseRefresh
       const refreshHeld = new Promise((resolve) => {
         releaseRefresh = resolve
       })
-      cluster.answer('Metadata', () => {
+      cluster.answer('Metadata', (_fields, record) => {
         if (!holdRefresh) return metadataAnswer()
         refreshCount += 1
+        refreshNodes.push(record.node)
         refreshEntered = true
         return refreshHeld.then(() => metadataAnswer())
       })
@@ -3511,6 +3513,18 @@ describe('Producer > send options', () => {
       rig = new Rig(cluster, producer)
       const [clientCluster] = clusterConnect.mock.contexts
       expect(clientCluster).toBeDefined()
+      // Route post-bootstrap metadata refreshes through the idle node 1 while node 0's
+      // connection queue is parked behind p0's codec call.
+      const originalFindConnectedBroker = clientCluster.brokerPool.findConnectedBroker.bind(
+        clientCluster.brokerPool
+      )
+      const findConnectedBrokerSpy = jest
+        .spyOn(clientCluster.brokerPool, 'findConnectedBroker')
+        .mockImplementation((args) =>
+          clientCluster.brokerPool.hasNode('1')
+            ? clientCluster.brokerPool.findBroker({ nodeId: '1', ...args })
+            : originalFindConnectedBroker(args)
+        )
 
       const leaderUnavailable = createErrorFromCode(5)
       let p1LeaderLookups = 0
@@ -3571,6 +3585,7 @@ describe('Producer > send options', () => {
         flushed.catch(() => {})
         await waitFor(() => refreshEntered)
         expect(refreshCount).toBe(1)
+        expect(refreshNodes).toEqual([1])
         expect(p1LeaderLookups).toBeGreaterThanOrEqual(1)
 
         await jest.advanceTimersByTimeAsync(3500)
@@ -3606,6 +3621,7 @@ describe('Producer > send options', () => {
         expect(refreshCount).toBe(1)
         await expectReleased()
       } finally {
+        findConnectedBrokerSpy.mockRestore()
         holdRefresh = false
         releaseRefresh()
         releaseP0()
@@ -4016,10 +4032,10 @@ describe('Producer > send options', () => {
         expect(p1Failure.cause).toBe(retryableLookupFailure)
         expect(p0SuccessorFailure).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
         expect(p0SuccessorFailure.cause).toBe(retryableLookupFailure)
-        await expect(flushed).resolves.toBeUndefined()
 
         releaseP0()
         await expect(p0Predecessor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(flushed).resolves.toBeUndefined()
 
         const allBatches = rig.produced().flatMap(({ partitions }) => partitions)
         const p0Batches = allBatches.filter(({ partition }) => partition === 0)
