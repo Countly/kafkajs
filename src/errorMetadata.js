@@ -6,7 +6,8 @@
 const constructedClassification = new WeakMap()
 
 /**
- * Sets an error's public `category` and records its library-owned classification at construction.
+ * Sets an error's public `category` and records its library-owned classification at construction,
+ * preserving existing ancestry flags (such as `retriesExceeded`) across subclass restamping.
  * @param {Error} error
  * @param {string} category
  * @param {{ retriesExceeded?: boolean, categoryClass?: boolean }} [flags]
@@ -14,7 +15,10 @@ const constructedClassification = new WeakMap()
  */
 const setConstructedCategory = (error, category, flags) => {
   error.category = category
-  constructedClassification.set(error, flags ? { category, ...flags } : { category })
+  const existing = constructedClassification.get(error)
+  const next = existing ? { ...existing, category } : { category }
+  if (flags) Object.assign(next, flags)
+  constructedClassification.set(error, next)
 }
 
 /**

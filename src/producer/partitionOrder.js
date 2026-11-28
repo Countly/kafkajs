@@ -154,8 +154,8 @@ class PartitionOrder {
    *
    * Its `wait()` method returns a Promise that resolves once the entry either becomes the head of
    * its partition's queue or is released (whichever comes first). It returns a shared resolved
-   * Promise immediately when already released, allocates at most one pending Promise per wait
-   * cycle, and clears its resolver references when woken.
+   * Promise immediately when already at the head or released, allocates at most one pending Promise
+   * per wait cycle, and clears its resolver references when woken.
    * @param {string} topic
    * @param {number} partition
    * @param {{ head: ?object, tail: ?object }} queue
@@ -176,7 +176,7 @@ class PartitionOrder {
        * @returns {Promise<void>}
        */
       wait() {
-        if (this.released) return RESOLVED
+        if (this.released || this.prev === null) return RESOLVED
         if (this.done === null) {
           this.done = new Promise((resolve) => {
             this.wake = resolve

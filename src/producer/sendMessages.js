@@ -228,8 +228,11 @@ const resolveBatch = (batch, metadata) => {
   }
 }
 
-/** Producer-owned settlement outcome for a local codec failure: never written, error kept opaque. */
+/** Producer-owned settlement outcomes for local codec failures: error kept opaque. */
 const LOCAL_CODEC_SETTLEMENT = Object.freeze({ written: false, opaque: true })
+const WRITTEN_OPAQUE_CODEC_SETTLEMENT = Object.freeze({ written: true, opaque: true })
+const codecSettlementFor = (delivery) =>
+  delivery?.everWritten ? WRITTEN_OPAQUE_CODEC_SETTLEMENT : LOCAL_CODEC_SETTLEMENT
 
 /**
  * Rejects one settler with the batch's error and, for its owner, detached failure data.
@@ -1724,7 +1727,7 @@ class DrainLoop {
   #codecFailed(manager, batch, error) {
     this.#failUnwritten(manager, batch)
     if (!this.#eosManager.isTransactional()) {
-      rejectBatch(batch, error, null, LOCAL_CODEC_SETTLEMENT)
+      rejectBatch(batch, error, null, codecSettlementFor(deliveryOf(batch)))
       return
     }
     const surfaced = isFatalCodecError(error)
@@ -2784,7 +2787,13 @@ const createSendMessages = ({
         // Only the batch whose codec failed settles, with the caller's own error; the others go
         // out again in a request of their own.
         if (error instanceof CodecFailure) {
-          settle(error.batch, undefined, error.cause, null, LOCAL_CODEC_SETTLEMENT)
+          settle(
+            error.batch,
+            undefined,
+            error.cause,
+            null,
+            codecSettlementFor(deliveries.get(error.batch))
+          )
         }
         if (refused) return error
         for (const delivery of carried) delivery.lastError = error

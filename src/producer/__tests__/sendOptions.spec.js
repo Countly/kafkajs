@@ -2284,7 +2284,9 @@ describe('Producer > send options', () => {
         jest
           .spyOn(clientCluster.brokerPool, 'findConnectedBroker')
           .mockImplementationOnce(() => clientCluster.findBroker({ nodeId: '0' }))
-        await clientCluster.refreshMetadata()
+        const refreshed = clientCluster.refreshMetadata()
+        refreshed.catch(() => {})
+        await expect(outcome(refreshed)).resolves.toMatchObject({ status: 'fulfilled' })
         expect(Number(clientCluster.cachedLeader(TOPIC, 0))).toBe(0)
         expect(Number(clientCluster.cachedLeader(TOPIC, 1))).toBe(0)
 
@@ -2517,6 +2519,241 @@ describe('Producer > send options', () => {
         await expect(next).resolves.toEqual([expect.objectContaining({ partition: 0 })])
         await expectReleased()
         expect(getterCalls).toBe(0)
+      }
+    )
+
+    const startTwoNodeMixedRetry = async (options, onP1Retry) => {
+      let releaseP0
+      let p0Entered = false
+      const p0Parked = new Promise((resolve) => {
+        releaseP0 = resolve
+      })
+      let p1Calls = 0
+      let releaseP1Retry
+      const p1RetryParked = new Promise((resolve) => {
+        releaseP1Retry = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('p0-held'))) {
+            p0Entered = true
+            await p0Parked
+          }
+          if (encoder.buffer.includes(Buffer.from('p1-retry'))) {
+            p1Calls += 1
+            if (p1Calls === 2) {
+              await p1RetryParked
+              onP1Retry()
+            }
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+      ]
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 2,
+      })
+      cluster.answer('Metadata', () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 1,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      }))
+      const producer = new Kafka(cluster.kafkaOptions()).producer({
+        deliveryTimeout: 5000,
+        linger: 60000,
+        retry: RETRY,
+        ...options,
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      let produceAnswers = 0
+      answerProduce(() => {
+        produceAnswers += 1
+        return 7
+      })
+      return {
+        isP0Entered: () => p0Entered,
+        p1Calls: () => p1Calls,
+        produceAnswers: () => produceAnswers,
+        releaseP0,
+        releaseP1Retry,
+      }
+    }
+
+    test.each(PATHS)(
+      'on %s reports outcome unknown when an unwritten share expires before a previously written share fails codec on retry',
+      async (_, options) => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+        let getterCalls = 0
+        const thrown = new Error('retry codec failed')
+        for (const prop of ['outcome', 'message', 'constructor']) {
+          Object.defineProperty(thrown, prop, {
+            get() {
+              getterCalls += 1
+              throw new Error(`${prop} getter threw`)
+            },
+          })
+        }
+        const state = await startTwoNodeMixedRetry(options, () => {
+          throw thrown
+        })
+
+        try {
+          const older = rig.producer
+            .send({
+              topic: TOPIC,
+              messages: [{ value: 'p0-held', partition: 0 }],
+              ...compressed,
+            })
+            .catch((failure) => failure)
+          await waitFor(() => debit.mock.calls.length === 1)
+          await jest.advanceTimersByTimeAsync(2000)
+
+          const mixed = rig.producer
+            .send({
+              topic: TOPIC,
+              messages: [
+                { value: 'p0-joined', partition: 0 },
+                { value: 'p1-retry', partition: 1 },
+              ],
+              ...compressed,
+            })
+            .catch((failure) => failure)
+          await waitFor(() => debit.mock.calls.length === 2)
+
+          const flushed = rig.producer.flush()
+          flushed.catch(() => {})
+          await waitFor(() => state.isP0Entered() && state.produceAnswers() === 1)
+          await jest.advanceTimersByTimeAsync(100)
+          await waitFor(() => state.p1Calls() === 2)
+
+          await jest.advanceTimersByTimeAsync(3000)
+          expect(await older).toMatchObject({
+            name: 'KafkaJSDeliveryTimeout',
+            outcome: 'unsent',
+          })
+
+          state.releaseP1Retry()
+          const error = await mixed
+          expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+          expect(error.outcome).toBe('unknown')
+          expect(error.cause).toMatchObject({
+            name: 'KafkaJSDeliveryTimeout',
+            outcome: 'unsent',
+          })
+          expect(getterCalls).toBe(0)
+          await expect(flushed).resolves.toBeUndefined()
+          state.releaseP0()
+          await expectReleased()
+        } finally {
+          state.releaseP1Retry()
+          state.releaseP0()
+        }
+      }
+    )
+
+    test.each(PATHS)(
+      'on %s preserves exact codec error identity when a previously written share fails codec on retry before an unwritten share settles',
+      async (_, options) => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+        let getterCalls = 0
+        const thrown = new Error('retry codec failed first')
+        for (const prop of ['outcome', 'message', 'constructor']) {
+          Object.defineProperty(thrown, prop, {
+            get() {
+              getterCalls += 1
+              throw new Error(`${prop} getter threw`)
+            },
+          })
+        }
+        const state = await startTwoNodeMixedRetry(options, () => {
+          throw thrown
+        })
+
+        try {
+          const older = rig.producer
+            .send({
+              topic: TOPIC,
+              messages: [{ value: 'p0-held', partition: 0 }],
+              ...compressed,
+            })
+            .catch((failure) => failure)
+          await waitFor(() => debit.mock.calls.length === 1)
+          await jest.advanceTimersByTimeAsync(2000)
+
+          const mixed = rig.producer
+            .send({
+              topic: TOPIC,
+              messages: [
+                { value: 'p0-joined', partition: 0 },
+                { value: 'p1-retry', partition: 1 },
+              ],
+              ...compressed,
+            })
+            .catch((failure) => failure)
+          await waitFor(() => debit.mock.calls.length === 2)
+
+          const flushed = rig.producer.flush()
+          flushed.catch(() => {})
+          await waitFor(() => state.isP0Entered() && state.produceAnswers() === 1)
+          await jest.advanceTimersByTimeAsync(100)
+          await waitFor(() => state.p1Calls() === 2)
+
+          state.releaseP1Retry()
+          for (let i = 0; i < 10; i += 1) await tick()
+
+          await jest.advanceTimersByTimeAsync(3000)
+          expect(await older).toMatchObject({
+            name: 'KafkaJSDeliveryTimeout',
+            outcome: 'unsent',
+          })
+          expect(await mixed).toBe(thrown)
+          expect(getterCalls).toBe(0)
+          await expect(flushed).resolves.toBeUndefined()
+          state.releaseP0()
+          await expectReleased()
+        } finally {
+          state.releaseP1Retry()
+          state.releaseP0()
+        }
       }
     )
 
@@ -2861,6 +3098,50 @@ describe('Producer > send options', () => {
       }
     )
 
+    test('keeps a fatal transactional codec error with a throwing cause getter opaque and arms the intended fatal wrapper', async () => {
+      let causeReads = 0
+      rig = await Rig.start({ transactionalId: 'opaque-fatal-codec-error' }, { profile: 'tv2' })
+      rig.cluster.answer('EndTxn', () => ({ throttleTime: 0 }))
+      rig.cluster.answer('InitProducerId', ({ producerEpoch }) => ({
+        throttleTime: 0,
+        producerId: '1000',
+        producerEpoch: producerEpoch + 1,
+      }))
+      const { producer } = rig
+      const thrown = new KafkaJSApplicationRecoverableError('fatal codec error')
+      Object.defineProperty(thrown, 'cause', {
+        get() {
+          causeReads += 1
+          throw new Error('cause getter threw')
+        },
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        compress: () => Promise.reject(thrown),
+      })
+
+      const transaction = await producer.transaction()
+      const error = await transaction
+        .send({ topic: TOPIC, messages: MESSAGES, ...compressed })
+        .catch((failure) => failure)
+
+      expect(causeReads).toBe(0)
+      expect(error).toBeInstanceOf(KafkaJSApplicationRecoverableError)
+      expect(error.message).toBe(
+        'A custom compression codec failed with a fatal error inside a transaction'
+      )
+      expect(error.cause).toBe(thrown)
+      const endTxnsBefore = apiCount('EndTxn')
+      await expect(transaction.commit()).rejects.toBe(error)
+      expect(apiCount('EndTxn')).toBe(endTxnsBefore)
+      await expect(transaction.abort()).rejects.toBe(error)
+      await expect(producer.transaction()).rejects.toBe(error)
+      await expectReleased()
+      await rig.close()
+      rig = null
+      expect(causeReads).toBe(0)
+    })
+
     test.each([
       ['ordinary Error', () => new Error('codec failed'), false],
       [
@@ -2910,6 +3191,19 @@ describe('Producer > send options', () => {
             }),
           }),
         true,
+      ],
+      [
+        'KafkaJSNonRetriableError wrapping KafkaJSApplicationRecoverableError wrapping KafkaJSNumberOfRetriesExceeded',
+        () =>
+          new KafkaJSNonRetriableError('generic over explicit over exhaustion', {
+            cause: new KafkaJSApplicationRecoverableError('fatal over exhaustion', {
+              cause: new KafkaJSNumberOfRetriesExceeded(new Error('retriable'), {
+                retryCount: 2,
+                retryTime: 10,
+              }),
+            }),
+          }),
+        false,
       ],
     ])(
       'in a transaction a codec rejecting with %s preserves its transaction state',

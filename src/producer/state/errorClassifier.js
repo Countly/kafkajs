@@ -133,13 +133,14 @@ const spentRetries = (error) =>
 
 /**
  * Shared transaction-state rule for the default (`applicationRecoverable`) disposition:
- * retry exhaustion stays abortable unless an explicit category class overrode it.
+ * retry exhaustion stays abortable unless an explicit category class overrode it. The exhaustion
+ * check is lazy so an explicit category class short-circuits before any cause-chain traversal.
  * @param {boolean} isExplicitCategoryClass
- * @param {boolean} retriesExceeded
+ * @param {() => boolean} hasSpentRetries
  * @returns {'ABORTABLE_ERROR'|'FATAL_ERROR'}
  */
-const dispositionForApplicationRecoverable = (isExplicitCategoryClass, retriesExceeded) =>
-  !isExplicitCategoryClass && retriesExceeded ? 'ABORTABLE_ERROR' : 'FATAL_ERROR'
+const dispositionForApplicationRecoverable = (isExplicitCategoryClass, hasSpentRetries) =>
+  !isExplicitCategoryClass && hasSpentRetries() ? 'ABORTABLE_ERROR' : 'FATAL_ERROR'
 
 /**
  * The state a transaction moves to when a send or a transactional request fails with `error`,
@@ -176,7 +177,7 @@ const transactionStateFor = (error) => {
         : 'ABORTABLE_ERROR'
     }
     default:
-      return dispositionForApplicationRecoverable(isCategoryClass(error), spentRetries(error))
+      return dispositionForApplicationRecoverable(isCategoryClass(error), () => spentRetries(error))
   }
 }
 
@@ -194,7 +195,7 @@ const localTransactionStateFor = (error) => {
   }
   return dispositionForApplicationRecoverable(
     classification.categoryClass === true,
-    classification.retriesExceeded === true
+    () => classification.retriesExceeded === true
   )
 }
 
