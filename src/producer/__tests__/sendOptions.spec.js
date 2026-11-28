@@ -2606,14 +2606,29 @@ describe('Producer > send options', () => {
           },
         ],
       }))
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
       const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 1000 }).producer({
         deliveryTimeout: 5000,
-        linger: 3000,
+        linger: 2000,
         retry: RETRY,
         ...options,
       })
       await producer.connect()
       rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+      // Route post-bootstrap metadata refreshes through the unblocked node 1 while node 0's
+      // connection queue is parked behind p0's codec call.
+      const originalFindConnectedBroker = clientCluster.brokerPool.findConnectedBroker.bind(
+        clientCluster.brokerPool
+      )
+      jest
+        .spyOn(clientCluster.brokerPool, 'findConnectedBroker')
+        .mockImplementation((args) =>
+          clientCluster.brokerPool.hasNode('1')
+            ? clientCluster.brokerPool.findBroker({ nodeId: '1', ...args })
+            : originalFindConnectedBroker(args)
+        )
       let produceAnswers = 0
       answerProduce(() => {
         produceAnswers += 1
@@ -2655,7 +2670,7 @@ describe('Producer > send options', () => {
             })
             .catch((failure) => failure)
           await waitFor(() => debit.mock.calls.length === 1)
-          await jest.advanceTimersByTimeAsync(2000)
+          await jest.advanceTimersByTimeAsync(1000)
 
           const mixed = rig.producer
             .send({
@@ -2669,9 +2684,14 @@ describe('Producer > send options', () => {
             .catch((failure) => failure)
           await waitFor(() => debit.mock.calls.length === 2)
 
+          // Let p0's linger fire alone so p0 and p1 enter separate sendPartitioned calls and p1
+          // can retry independently on the plain path while p0 stays parked in compress.
+          await jest.advanceTimersByTimeAsync(1000)
+          await waitFor(() => state.isP0Entered())
+
           const flushed = rig.producer.flush()
           flushed.catch(() => {})
-          await waitFor(() => state.isP0Entered() && state.produceAnswers() === 1)
+          await waitFor(() => state.produceAnswers() === 1)
           await waitForWithTimers(() => state.p1Calls() === 2)
 
           await jest.advanceTimersByTimeAsync(3000)
@@ -2726,7 +2746,7 @@ describe('Producer > send options', () => {
             })
             .catch((failure) => failure)
           await waitFor(() => debit.mock.calls.length === 1)
-          await jest.advanceTimersByTimeAsync(2000)
+          await jest.advanceTimersByTimeAsync(1000)
 
           const mixed = rig.producer
             .send({
@@ -2740,9 +2760,14 @@ describe('Producer > send options', () => {
             .catch((failure) => failure)
           await waitFor(() => debit.mock.calls.length === 2)
 
+          // Let p0's linger fire alone so p0 and p1 enter separate sendPartitioned calls and p1
+          // can retry independently on the plain path while p0 stays parked in compress.
+          await jest.advanceTimersByTimeAsync(1000)
+          await waitFor(() => state.isP0Entered())
+
           const flushed = rig.producer.flush()
           flushed.catch(() => {})
-          await waitFor(() => state.isP0Entered() && state.produceAnswers() === 1)
+          await waitFor(() => state.produceAnswers() === 1)
           await waitForWithTimers(() => state.p1Calls() === 2)
 
           state.releaseP1Retry()
