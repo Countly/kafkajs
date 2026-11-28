@@ -65,7 +65,13 @@ const legacyPartitioner = () => () => 0
  * consumer's handler, which gets each record in send order from its partition, with offsets counted
  * per partition, and a sought partition's records again from the sought offset.
  * `threadCpu: false` stands for a Node without `process.threadCpuUsage`; `state.gc` records when the
- * full-GC count started, stopped, counted and closed, in callbacks.
+ * full-GC count started, stopped, counted and closed, in callbacks. Each send tells the listeners
+ * of the producer's request event, as a real producer does before its send resolves, of one
+ * Metadata request and of `requestsPerSend(n)` Produce requests, `n` counting the sends from 0
+ * (`requestApi` names their API, and `lateRequests` keeps them in `state.late` for the test to
+ * tell whenever it chooses, so they never arrive during the run). The producer's `on` returns the function that removes its listener, as both
+ * packages' do; `state.producerSubscriptions` counts the listeners added and `producerListeners`
+ * holds those still added. `leaders` is the broker id the metadata answers for every partition.
  */
 const fakeKafka = ({
   failSend = false,
@@ -77,6 +83,10 @@ const fakeKafka = ({
   metadata = [],
   offsets,
   threadCpu = true,
+  requestsPerSend = () => 1,
+  requestApi = 'Produce',
+  lateRequests = false,
+  leaders = () => 1,
 } = {}) => {
   const state = {
     topics: new Map(),
@@ -98,6 +108,9 @@ const fakeKafka = ({
     seeks: [],
     compressions: [],
     listeners: [],
+    producerListeners: [],
+    producerSubscriptions: 0,
+    late: [],
     delay: { enabledAt: [], disabledAt: [] },
     gc: { startedAt: [], stoppedAt: [], countedAt: [], closedAt: [] },
     allGcs: { started: 0, stopped: 0, resulted: 0, closed: 0 },
@@ -201,13 +214,12 @@ const fakeKafka = ({
         fetchTopicMetadata: async ({ topics }) => {
           const answer = metadata[state.metadataReads++]
           if (answer === 'unknown') throw unknownTopic()
-          const leader = answer === 'no leader' ? -1 : 1
           return {
             topics: topics.map((name) => {
               const { numPartitions } = state.createdTopics.find(({ topic }) => topic === name)
               const partitions = Array.from({ length: numPartitions }, (_, partitionId) => ({
                 partitionId,
-                leader,
+                leader: answer === 'no leader' ? -1 : leaders(partitionId),
               }))
               return { name, partitions }
             }),
@@ -240,12 +252,33 @@ const fakeKafka = ({
     producer(config) {
       state.producerConfigs.push(config)
       return {
+        events: { REQUEST: 'producer.network.request' },
+        on: (event, listener) => {
+          if (event !== 'producer.network.request') return () => {}
+          state.producerListeners.push(listener)
+          state.producerSubscriptions++
+          return () => {
+            const at = state.producerListeners.indexOf(listener)
+            if (at !== -1) state.producerListeners.splice(at, 1)
+          }
+        },
         connect: () => connect('producer'),
         send: async ({ topic, messages, compression }) => {
           if (failSend || state.sends.length === failAfter) throw new Error('send failed')
           const durationMs = sendMs ?? (state.sends.length === 0 ? 1000 : state.sends.length)
           state.compressions.push(compression)
           elapsedNs += BigInt(durationMs) * 1000000n
+          const n = state.sends.length
+          const tell = () => {
+            for (const listener of state.producerListeners) {
+              listener({ payload: { apiName: 'Metadata' } })
+              for (let i = 0; i < requestsPerSend(n); i++) {
+                listener({ payload: { apiName: requestApi } })
+              }
+            }
+          }
+          if (lateRequests) state.late.push(tell)
+          else tell()
           state.sends.push(messages.length)
           state.topics.get(topic).push(...messages)
         },
@@ -365,6 +398,36 @@ const holdReplies = ({ client }) => {
     },
     unanswered: () => waiting.length,
   }
+}
+
+/**
+ * Makes every send of the producers a fake client creates from now on wait until the test settles
+ * it: `calls[n]` is the n-th send (counting from 0) with `resolve()` and `reject(error)`, each of
+ * which notes `settled n` in the fake's event log before it settles the send.
+ */
+const deferSends = ({ client, state }) => {
+  const calls = []
+  const create = client.Kafka.prototype.producer
+  client.Kafka.prototype.producer = function producer(config) {
+    const created = create.call(this, config)
+    created.send = () =>
+      new Promise((resolve, reject) => {
+        const n = calls.length
+        const note = () => state.events.push(`settled ${n}`)
+        calls.push({
+          resolve: () => {
+            note()
+            resolve()
+          },
+          reject: (error) => {
+            note()
+            reject(error)
+          },
+        })
+      })
+    return created
+  }
+  return calls
 }
 
 /** Lets the event loop turn `count` times, so awaited work that is ready can run. */
@@ -623,7 +686,11 @@ describe('Benchmarks > clientCompare', () => {
         ['--workload', 'produce-throughput', '--batch', '8', '--unawaited', '8'],
         ['--workload', 'produce-throughput', '--partitioner', 'custom', '--settings', 'same'],
         ['--workload', 'produce-throughput', '--max-request-bytes', '1048576'],
-        ['--workload', 'produce-throughput', '--concurrency', '4'],
+        ['--workload', 'produce-throughput', '--threads', '4'],
+        ['--workload', 'produce-throughput', '--concurrency', '0'],
+        ['--workload', 'produce-throughput', '--concurrency', '4', '--unawaited', '8'],
+        ['--workload', 'consume-throughput', '--concurrency', '4'],
+        ['--workload', 'produce-latency', '--concurrency', '4'],
       ]) {
         expect(() => parse(...bad)).toThrow(/usage/)
       }
@@ -641,6 +708,85 @@ describe('Benchmarks > clientCompare', () => {
         ['--workload', 'consume-throughput', '--probe', 'on'],
         ['--workload', 'produce-throughput', '--probe', 'off'],
         ['--workload', 'produce-throughput', '--probe'],
+      ]) {
+        expect(() => parse(...bad)).toThrow(/usage/)
+      }
+    })
+
+    test('parseArgs reads --fork-linger as an integer from 0 to 2147483647 and --fork-idempotent as true or false on produce-throughput, and leaves them unset otherwise', () => {
+      const parse = (...extra) =>
+        parseArgs([
+          '--client',
+          '/c',
+          '--package',
+          'kafkajs',
+          '--workload',
+          'produce-throughput',
+          ...extra,
+        ])
+
+      expect(parse('--fork-linger', '0')).toMatchObject({ forkLinger: 0 })
+      expect(parse('--fork-linger', '25')).toMatchObject({ forkLinger: 25 })
+      expect(parse('--fork-linger', '2147483647')).toMatchObject({ forkLinger: 2147483647 })
+      expect(parse('--fork-idempotent', 'false')).toMatchObject({ forkIdempotent: false })
+      expect(parse('--fork-idempotent', 'true')).toMatchObject({ forkIdempotent: true })
+      expect(parse('--fork-linger', '0', '--fork-idempotent', 'false')).toMatchObject({
+        forkLinger: 0,
+        forkIdempotent: false,
+      })
+      const plain = parse()
+      for (const key of ['forkLinger', 'forkIdempotent']) {
+        expect([key, plain[key]]).toEqual([key, undefined])
+      }
+    })
+
+    test('parseArgs refuses --fork-linger and --fork-idempotent outside produce-throughput, with --settings same, and with a value that is not an integer from 0 to 2147483647 or true or false', () => {
+      const parse = (...extra) => parseArgs(['--client', '/c', '--package', 'kafkajs', ...extra])
+
+      for (const bad of [
+        ['--workload', 'produce-latency', '--fork-linger', '0'],
+        ['--workload', 'consume-throughput', '--fork-linger', '0'],
+        ['--workload', 'produce-latency', '--fork-idempotent', 'false'],
+        ['--workload', 'consume-throughput', '--fork-idempotent', 'false'],
+        ['--workload', 'produce-throughput', '--settings', 'same', '--fork-linger', '0'],
+        ['--workload', 'produce-throughput', '--settings', 'same', '--fork-idempotent', 'false'],
+        ['--workload', 'produce-throughput', '--fork-linger', '-1'],
+        ['--workload', 'produce-throughput', '--fork-linger', '1.5'],
+        ['--workload', 'produce-throughput', '--fork-linger', ''],
+        ['--workload', 'produce-throughput', '--fork-linger', 'x'],
+        ['--workload', 'produce-throughput', '--fork-linger', 'Infinity'],
+        ['--workload', 'produce-throughput', '--fork-linger', '2147483648'],
+        ['--workload', 'produce-throughput', '--fork-linger', '9007199254740993'],
+        ['--workload', 'produce-throughput', '--fork-linger', '99999999999999999999'],
+        ['--workload', 'produce-throughput', '--fork-idempotent', 'no'],
+        ['--workload', 'produce-throughput', '--fork-idempotent', '0'],
+        ['--workload', 'produce-throughput', '--fork-linger', '0', '--fork-linger', '1'],
+      ]) {
+        expect(() => parse(...bad)).toThrow(/usage/)
+      }
+    })
+
+    test('parseArgs reads --concurrency as a count from 1 to 64 on produce-throughput with or without --batch, and refuses it elsewhere, with --unawaited and with anything else', () => {
+      const parse = (...extra) => parseArgs(['--client', '/c', '--package', 'kafkajs', ...extra])
+      const produce = ['--workload', 'produce-throughput']
+
+      expect(parse(...produce, '--concurrency', '4')).toMatchObject({ concurrency: 4 })
+      expect(parse(...produce, '--concurrency', '4', '--batch', '8')).toMatchObject({
+        concurrency: 4,
+        batch: 8,
+      })
+      expect(parse(...produce, '--concurrency', '64')).toMatchObject({ concurrency: 64 })
+      expect(parse(...produce).concurrency).toBeUndefined()
+      for (const bad of [
+        [...produce, '--concurrency', '65'],
+        [...produce, '--concurrency', '9007199254740993'],
+        [...produce, '--concurrency', '0'],
+        [...produce, '--concurrency', '1.5'],
+        [...produce, '--concurrency', 'x'],
+        [...produce, '--concurrency'],
+        [...produce, '--concurrency', '4', '--unawaited', '2'],
+        ['--workload', 'produce-latency', '--concurrency', '4'],
+        ['--workload', 'consume-throughput', '--concurrency', '4'],
       ]) {
         expect(() => parse(...bad)).toThrow(/usage/)
       }
@@ -707,6 +853,7 @@ describe('Benchmarks > clientCompare', () => {
         measuredMessages: 1200,
         cpuMicrosPerMessage: 1500 / 1200,
         settings: { defaults: null },
+        leaders: { 1: 3 },
       })
     })
 
@@ -858,6 +1005,7 @@ describe('Benchmarks > clientCompare', () => {
         messagesPerSecond: 5000,
         cpuMicrosPerMessage: 1500 / 150000,
         settings: { defaults: null },
+        leaders: { 1: 3 },
       })
     })
 
@@ -913,7 +1061,58 @@ describe('Benchmarks > clientCompare', () => {
       expect(metrics.measuredMessages).toBe(10)
     })
 
-    test('produce-throughput sends one send at a time unless --unawaited says otherwise', async () => {
+    test('with --unawaited and --probe on, a failed send waits for the other sends of the round to settle before closing the probe and disconnecting the producer, reporting the first error', async () => {
+      const kafka = fakeKafka()
+      const calls = deferSends(kafka)
+      const first = new Error('third send failed')
+      const second = new Error('second send failed later')
+      let outcome
+      let ended = false
+
+      const pending = runWith(
+        'produce-throughput',
+        { messages: 10, durationMs: null, unawaited: 4, probe: 'on' },
+        kafka
+      ).then(
+        () => {
+          ended = true
+        },
+        (error) => {
+          outcome = error
+          ended = true
+        }
+      )
+      await until(() => calls.length === 1)
+      calls[0].resolve()
+      await until(() => calls.length === 5)
+
+      calls[3].reject(first)
+      await turns()
+
+      expect(ended).toBe(false)
+      expect(kafka.state.producerListeners).toHaveLength(1)
+      expect(kafka.state.clearedIntervals).toHaveLength(0)
+      expect(kafka.state.allGcs.closed).toBe(0)
+      expect(kafka.state.closed).not.toContain('producer')
+
+      calls[2].reject(second)
+      calls[1].resolve()
+      calls[4].resolve()
+      await pending
+
+      expect(outcome).toBe(first)
+      expect(calls).toHaveLength(5)
+      expect(kafka.state.producerListeners).toHaveLength(0)
+      expect(kafka.state.clearedIntervals).toHaveLength(1)
+      expect(kafka.state.allGcs.closed).toBe(1)
+      const { events } = kafka.state
+      const closing = events.indexOf('disconnect producer')
+      expect(closing).toBeGreaterThan(events.indexOf('settled 1'))
+      expect(closing).toBeGreaterThan(events.indexOf('settled 2'))
+      expect(closing).toBeGreaterThan(events.indexOf('settled 4'))
+    })
+
+    test('produce-throughput sends one send at a time unless --unawaited or --concurrency says otherwise', async () => {
       const kafka = fakeKafka({ sendMs: 100 })
       const flight = trackInFlight(kafka)
 
@@ -1106,6 +1305,394 @@ describe('Benchmarks > clientCompare', () => {
       expect(windowOf(few)).toEqual(windowOf(many))
     })
 
+    test('--fork-linger and --fork-idempotent set the producer options of the fork only, and a package that is not the fork ignores them and reports that it did', async () => {
+      const asFork = () => {
+        const kafka = fakeKafka()
+        kafka.client.name = '@countly/kafkajs'
+        return kafka
+      }
+      const asBaseline = () => {
+        const kafka = fakeKafka()
+        kafka.client.name = 'kafkajs'
+        return kafka
+      }
+      const flags = { messages: 5, forkLinger: 5, forkIdempotent: false }
+
+      const fork = await runWith('produce-throughput', flags, asFork())
+      const baseline = await runWith('produce-throughput', flags, asBaseline())
+
+      expect(PRODUCER_DEFAULTS['@countly/kafkajs'].linger).toBe(0)
+      expect(fork.state.producerConfigs).toEqual([{ linger: 5, idempotent: false }])
+      expect(fork.metrics.settings).toEqual({
+        defaults: PRODUCER_DEFAULTS['@countly/kafkajs'],
+        overrides: { linger: 5, idempotent: false },
+      })
+      expect(baseline.state.producerConfigs).toEqual([{}])
+      expect(baseline.metrics.settings).toEqual({
+        defaults: PRODUCER_DEFAULTS.kafkajs,
+        ignoredOverrides: { linger: 5, idempotent: false },
+      })
+    })
+
+    test('--fork-linger alone leaves idempotence and every other producer option at its default, and --fork-idempotent alone leaves the linger', async () => {
+      const fork = () => {
+        const kafka = fakeKafka()
+        kafka.client.name = '@countly/kafkajs'
+        return kafka
+      }
+
+      const linger = await runWith('produce-throughput', { messages: 5, forkLinger: 5 }, fork())
+      const plain = await runWith(
+        'produce-throughput',
+        { messages: 5, forkIdempotent: false },
+        fork()
+      )
+      const custom = await runWith(
+        'produce-throughput',
+        { messages: 5, forkLinger: 5, partitioner: 'custom' },
+        fork()
+      )
+
+      expect(linger.state.producerConfigs).toEqual([{ linger: 5 }])
+      expect(linger.metrics.settings.overrides).toEqual({ linger: 5 })
+      expect(plain.state.producerConfigs).toEqual([{ idempotent: false }])
+      expect(plain.metrics.settings.overrides).toEqual({ idempotent: false })
+      expect(custom.state.producerConfigs).toEqual([
+        { createPartitioner: expect.any(Function), linger: 5 },
+      ])
+    })
+
+    test('a run without --fork-linger or --fork-idempotent reports no overrides on either package and leaves the producer options as they were', async () => {
+      const fork = fakeKafka()
+      fork.client.name = '@countly/kafkajs'
+      const baseline = fakeKafka()
+      baseline.client.name = 'kafkajs'
+
+      const forked = await runWith('produce-throughput', { messages: 5 }, fork)
+      const old = await runWith('produce-throughput', { messages: 5 }, baseline)
+
+      expect(forked.state.producerConfigs).toEqual([{}])
+      expect(old.state.producerConfigs).toEqual([{}])
+      expect(forked.metrics.settings).toEqual({ defaults: PRODUCER_DEFAULTS['@countly/kafkajs'] })
+      expect(old.metrics.settings).toEqual({ defaults: PRODUCER_DEFAULTS.kafkajs })
+    })
+
+    test('produce-throughput with --probe on reports the Produce requests each round completed, as a median and a maximum, counting no request outside a round of the window', async () => {
+      // Sends 0 (the first), 1, 2 and 3 take 1, 2, 4 and 3 Produce requests; only 1 to 3 are rounds
+      // of the window.
+      const requests = [1, 2, 4, 3]
+      const kafka = fakeKafka({ requestsPerSend: (n) => requests[n] })
+
+      const { metrics, state } = await runWith(
+        'produce-throughput',
+        { messages: 1500, durationMs: null, probe: 'on' },
+        kafka
+      )
+
+      expect(state.sends).toEqual([1, 500, 500, 500])
+      expect(metrics.produceRequestsPerRoundP50).toBe(3)
+      expect(metrics.produceRequestsPerRoundMax).toBe(4)
+      expect(metrics.messagesPerProduceRequest).toBe(1500 / 9)
+    })
+
+    test('the rounds of the warm-up and the Metadata requests of every send do not reach the Produce request figures', async () => {
+      // 50 warm-up sends of 100 ms, then the window; a warm-up send takes 7 requests and a send of
+      // the window 1.
+      const kafka = fakeKafka({ sendMs: 100, requestsPerSend: (n) => (n <= 50 ? 7 : 1) })
+
+      const { metrics } = await runWith(
+        'produce-throughput',
+        { messages: null, durationMs: 30000, probe: 'on' },
+        kafka
+      )
+
+      expect(metrics.produceRequestsPerRoundP50).toBe(1)
+      expect(metrics.produceRequestsPerRoundMax).toBe(1)
+    })
+
+    test('with --unawaited a round is every send issued together, so its requests are the sum over those sends', async () => {
+      const kafka = fakeKafka({ requestsPerSend: (n) => (n === 0 ? 9 : 1) })
+
+      const { metrics, state } = await runWith(
+        'produce-throughput',
+        { messages: 8, durationMs: null, unawaited: 4, probe: 'on' },
+        kafka
+      )
+
+      expect(state.sends).toEqual(Array(9).fill(1))
+      expect(metrics.produceRequestsPerRoundP50).toBe(4)
+      expect(metrics.produceRequestsPerRoundMax).toBe(4)
+    })
+
+    test('a run listens for the producer request event only with --probe on, and reports no request count without it', async () => {
+      const plain = await runWith('produce-throughput', { messages: 1000 })
+      const probed = await runWith('produce-throughput', { messages: 1000, probe: 'on' })
+
+      expect(plain.state.producerListeners).toEqual([])
+      expect(Object.keys(plain.metrics).filter((key) => key.startsWith('produceRequests'))).toEqual(
+        []
+      )
+      expect(plain.state.producerSubscriptions).toBe(0)
+      expect(probed.state.producerSubscriptions).toBe(1)
+      expect(
+        Object.keys(probed.metrics).filter((key) => key.startsWith('produceRequests'))
+      ).toEqual(['produceRequestsPerRoundP50', 'produceRequestsPerRoundMax'])
+    })
+
+    test('a probed run removes its request listener when it finishes, and when its run fails', async () => {
+      const finished = await runWith('produce-throughput', {
+        messages: 1000,
+        probe: 'on',
+      })
+      const failing = fakeKafka({ failAfter: 2 })
+
+      await expect(
+        runWith('produce-throughput', { messages: 1500, probe: 'on' }, failing)
+      ).rejects.toThrow('send failed')
+
+      expect(finished.state.producerSubscriptions).toBe(1)
+      expect(finished.state.producerListeners).toEqual([])
+      expect(failing.state.producerSubscriptions).toBe(1)
+      expect(failing.state.producerListeners).toEqual([])
+    })
+
+    test.each([
+      ['emitted no Produce request', { requestsPerSend: () => 0 }],
+      ['named another API', { requestApi: 'ProduceRequest' }],
+      ['told the probe only after its run ended', { lateRequests: true }],
+    ])(
+      'a probed run fails, naming the missing observation, when the producer %s in a round that sent messages',
+      async (_, producer) => {
+        const kafka = fakeKafka(producer)
+
+        await expect(
+          runWith('produce-throughput', { messages: 1000, durationMs: null, probe: 'on' }, kafka)
+        ).rejects.toThrow('no Produce request was observed in 2 of its rounds')
+
+        // Requests held back are told now, to a probe that no longer listens.
+        expect(kafka.state.late).toHaveLength(producer.lateRequests ? 3 : 0)
+        expect(kafka.state.producerListeners).toEqual([])
+        for (const tell of kafka.state.late) tell()
+      }
+    )
+
+    test('a probed run fails on a round without a Produce request even when a later round has one, so the window total cannot hide it', async () => {
+      // Send 0 is before the window; send 1 (the first round) completes no request, send 2 one.
+      const kafka = fakeKafka({ requestsPerSend: (n) => (n === 1 ? 0 : 1) })
+
+      await expect(
+        runWith('produce-throughput', { messages: 1000, durationMs: null, probe: 'on' }, kafka)
+      ).rejects.toThrow('no Produce request was observed in 1 of its rounds')
+    })
+
+    test('a probed run with --concurrency fails when its whole window saw no Produce request', async () => {
+      const kafka = fakeKafka({ sendMs: 100, requestsPerSend: () => 0 })
+
+      await expect(
+        runWith(
+          'produce-throughput',
+          { messages: null, durationMs: 30000, concurrency: 2, probe: 'on' },
+          kafka
+        )
+      ).rejects.toThrow('no Produce request was observed in the whole measured window')
+      expect(kafka.state.producerListeners).toEqual([])
+    })
+
+    test('a probed run reports the messages of its window per Produce request, with rounds or with --concurrency', async () => {
+      // The send before the window takes 5 requests and does not count. A window send takes 2.
+      const requestsPerSend = (n) => (n === 0 ? 5 : 2)
+
+      const rounds = await runWith(
+        'produce-throughput',
+        { messages: 24, durationMs: null, batch: 8, probe: 'on' },
+        fakeKafka({ requestsPerSend })
+      )
+      const lanes = await runWith(
+        'produce-throughput',
+        { messages: 24, durationMs: null, batch: 8, concurrency: 3, probe: 'on' },
+        fakeKafka({ requestsPerSend })
+      )
+
+      expect(rounds.metrics.messagesPerProduceRequest).toBe(24 / 6)
+      expect(rounds.metrics.produceRequestsPerRoundP50).toBe(2)
+      expect(lanes.metrics.messagesPerProduceRequest).toBe(24 / 6)
+      expect(Object.keys(lanes.metrics).filter((key) => key.includes('PerRound'))).toEqual([])
+    })
+
+    test('produce-throughput with --concurrency keeps that many sends in flight together, each loop awaiting its own', async () => {
+      const kafka = fakeKafka({ sendMs: 100 })
+      const flight = trackInFlight(kafka)
+
+      const { metrics, state } = await runWith(
+        'produce-throughput',
+        { messages: null, durationMs: 30000, batch: 8, concurrency: 3 },
+        kafka
+      )
+
+      expect(flight.peak).toBe(3)
+      expect(state.sends).toEqual([1, ...Array(50 + 300).fill(8)])
+      expect(metrics).toMatchObject({ elapsedMs: 30000, measuredMessages: 300 * 8 })
+      expect(metrics.settings).toEqual({ defaults: null })
+      expect(metrics.shape).toEqual({ batch: 8, concurrency: 3 })
+    })
+
+    test('produce-throughput with --concurrency and a message count shares the count between the loops and never sends more', async () => {
+      const kafka = fakeKafka()
+      const flight = trackInFlight(kafka)
+
+      const { metrics, state } = await runWith(
+        'produce-throughput',
+        { messages: 20, durationMs: null, batch: 8, concurrency: 3 },
+        kafka
+      )
+
+      expect(state.sends).toEqual([1, 8, 8, 4])
+      expect(flight.peak).toBe(3)
+      expect(metrics.measuredMessages).toBe(20)
+    })
+
+    test('produce-throughput with --concurrency above the sends a message count needs still sends exactly the count, overlapping only those sends', async () => {
+      const kafka = fakeKafka()
+      const flight = trackInFlight(kafka)
+
+      const { metrics, state } = await runWith(
+        'produce-throughput',
+        { messages: 20, durationMs: null, batch: 8, concurrency: 64 },
+        kafka
+      )
+
+      expect(state.sends).toEqual([1, 8, 8, 4])
+      expect(flight.peak).toBe(3)
+      expect(metrics.measuredMessages).toBe(20)
+    })
+
+    test('with --concurrency a replacement send is issued as soon as one loop gets its reply, while the other loops still wait for theirs', async () => {
+      const kafka = fakeKafka()
+      const held = holdReplies(kafka)
+      let finished = false
+
+      const pending = runWith(
+        'produce-throughput',
+        { messages: 80, durationMs: null, batch: 8, concurrency: 3 },
+        kafka
+      ).then(() => {
+        finished = true
+      })
+      await until(() => held.sizes.length === 1)
+      held.answer(1)
+      await until(() => held.sizes.length === 4)
+      expect(held.unanswered()).toBe(3)
+      held.answer(1)
+      await until(() => held.sizes.length === 5)
+
+      expect(held.unanswered()).toBe(3)
+      const isFinished = () => finished
+      for (let i = 0; i < 100 && !isFinished(); i++) {
+        held.answer(Infinity)
+        await turns(2)
+      }
+      await pending
+      expect(held.sizes).toEqual([1, ...Array(10).fill(8)])
+    })
+
+    test.each([
+      ['a message count', { messages: 80, durationMs: null }],
+      ['a duration, in its warm-up', { messages: null, durationMs: 30000 }],
+    ])(
+      'with --concurrency and %s, a failed send stops every loop from starting another and the run ends, with the first error, only once the sends already started have settled',
+      async (_, window) => {
+        const kafka = fakeKafka()
+        const calls = deferSends(kafka)
+        const boom = new Error('second send failed')
+        let outcome
+        let ended = false
+
+        const pending = runWith(
+          'produce-throughput',
+          { ...window, batch: 8, concurrency: 3 },
+          kafka
+        ).then(
+          () => {
+            ended = true
+          },
+          (error) => {
+            outcome = error
+            ended = true
+          }
+        )
+        await until(() => calls.length === 1)
+        calls[0].resolve()
+        await until(() => calls.length === 4)
+        calls[2].reject(boom)
+        await turns()
+
+        expect(ended).toBe(false)
+        expect(kafka.state.closed).not.toContain('producer')
+        calls[1].resolve()
+        calls[3].resolve()
+        await pending
+
+        expect(outcome).toBe(boom)
+        expect(calls).toHaveLength(4)
+        const { events } = kafka.state
+        const closing = events.indexOf('disconnect producer')
+        expect(closing).toBeGreaterThan(events.indexOf('settled 3'))
+        expect(closing).toBeGreaterThan(events.indexOf('settled 1'))
+      }
+    )
+
+    test.each([
+      ['a message count', { messages: 80, durationMs: null }],
+      ['a duration, in its warm-up', { messages: null, durationMs: 30000 }],
+    ])(
+      'with --concurrency and %s, rejecting one send and resolving a sibling in the same turn starts no replacement send',
+      async (_, window) => {
+        const kafka = fakeKafka()
+        const calls = deferSends(kafka)
+        const boom = new Error('same-turn failure')
+        let outcome
+
+        const pending = runWith(
+          'produce-throughput',
+          { ...window, batch: 8, concurrency: 3 },
+          kafka
+        ).then(
+          () => {},
+          (error) => {
+            outcome = error
+          }
+        )
+        await until(() => calls.length === 1)
+        calls[0].resolve()
+        await until(() => calls.length === 4)
+
+        calls[2].reject(boom)
+        calls[1].resolve()
+        await turns()
+        const replacementIssued = calls.length > 4
+
+        calls[3].resolve()
+        for (let i = 4; i < calls.length; i++) calls[i].resolve()
+        await pending
+
+        expect(replacementIssued).toBe(false)
+        expect(calls).toHaveLength(4)
+        expect(outcome).toBe(boom)
+      }
+    )
+
+    test('a produce-throughput run reports how many partitions each broker led, and the other workloads report none', async () => {
+      const kafka = fakeKafka({ leaders: (partition) => (partition % 2) + 1 })
+
+      const produced = await runWith('produce-throughput', { messages: 5, partitions: 3 }, kafka)
+      const latency = await runWith('produce-latency', { messages: 5 })
+      const consumed = await runWith('consume-throughput', { messages: 5 })
+
+      expect(produced.metrics.leaders).toEqual({ 1: 2, 2: 1 })
+      expect(latency.metrics).not.toHaveProperty('leaders')
+      expect(consumed.metrics).not.toHaveProperty('leaders')
+    })
+
     test('produce-throughput with --probe on reports the send-call time, peak memory and collections of the measured window only', async () => {
       const kafka = fakeKafka()
 
@@ -1285,6 +1872,7 @@ describe('Benchmarks > clientCompare', () => {
       expect(Object.keys(three.metrics).sort()).toEqual([
         'cpuMicrosPerMessage',
         'elapsedMs',
+        'leaders',
         'measuredMessages',
         'messagesPerSecond',
         'settings',
