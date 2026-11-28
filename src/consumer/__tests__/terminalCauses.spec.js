@@ -1281,12 +1281,17 @@ describe('Consumer > partition handler retry state', () => {
     const rebalancer = run.runner.rebalanceCoordinator
     const fetches = () => run.log.filter(({ kind }) => kind === 'fetch').length
     const trace = []
+    let syncs = 0
+    let syncsAtAccept = null
     run.consumer.on(run.consumer.events.GROUP_JOIN, ({ payload }) => {
+      if (syncsAtAccept === null) {
+        syncsAtAccept = run.coordinator.syncGroup.mock.calls.length - syncs
+      }
       trace.push(`accepted ${payload.memberAssignment['topic-a']}`)
     })
     try {
       await advanceUntil(() => handler.mock.calls.length === 1)
-      const syncs = run.coordinator.syncGroup.mock.calls.length
+      syncs = run.coordinator.syncGroup.mock.calls.length
       const refresh = run.cluster.refreshMetadata.getMockImplementation()
       run.state.partial.add('topic-a')
       run.coordinator.syncGroup.mockImplementationOnce(async () => {
@@ -1326,7 +1331,8 @@ describe('Consumer > partition handler retry state', () => {
       await advanceUntil(() => run.crashes.length === 1)
 
       expect(trace.slice(0, 4)).toEqual(['sync', 'refresh refused', 'refresh', 'accepted 0,1'])
-      expect(run.coordinator.syncGroup.mock.calls.length - syncs).toBe(1)
+      expect(syncsAtAccept).toBe(1)
+      expect(run.coordinator.syncGroup.mock.calls.length - syncs).toBe(2)
       expect(fetches()).toBe(before)
       expect(handler).toHaveBeenCalledTimes(1)
       expect(run.crashes).toHaveLength(1)
@@ -1553,7 +1559,7 @@ describe('Consumer > partition handler retry state', () => {
           }
         },
         {
-          records: { 'topic-a|0': [40] },
+          records: { 'topic-a|0': [40, 41] },
           prepare: ({ coordinator }) => {
             coordinator.offsetCommit.mockRejectedValueOnce(own16)
           },
@@ -1567,6 +1573,7 @@ describe('Consumer > partition handler retry state', () => {
         gate.resolve()
         await advanceUntil(() => calls === 2, 5000)
 
+        expect(calls).toBe(2)
         expect(thrown).not.toBeNull()
         expect(inCauseChain(thrown, own16)).toBe(true)
         expect(run.crashes).toEqual([])
@@ -1726,7 +1733,7 @@ describe('Consumer > partition handler retry state', () => {
         }
       },
       {
-        records: { 'topic-a|0': [40] },
+        records: { 'topic-a|0': [40, 41, 42, 43, 44, 45, 46, 47, 48, 49] },
         prepare: ({ coordinator }) => {
           coordinator.offsetCommit.mockImplementation(async () => {
             throw protocolError(16)
@@ -1760,6 +1767,7 @@ describe('Consumer > partition handler retry state', () => {
     'keeps a rethrown %s on the coordinator outage path without spending partition retries',
     async (_title, surface, code) => {
       const gate = deferred()
+      const hbGate = deferred()
       const own = protocolError(code)
       let caught = null
       let calls = 0
@@ -1783,14 +1791,7 @@ describe('Consumer > partition handler retry state', () => {
           }
         },
         {
-          records: { 'topic-a|0': [40] },
-          prepare: ({ coordinator }) => {
-            if (surface === 'heartbeat') {
-              coordinator.heartbeat.mockRejectedValueOnce(own)
-            } else {
-              coordinator.offsetCommit.mockRejectedValueOnce(own)
-            }
-          },
+          records: { 'topic-a|0': [40, 41] },
           retry: { retries: 0 },
           run: { autoCommit: false, autoCommitThreshold: 1 },
         }
@@ -1799,9 +1800,20 @@ describe('Consumer > partition handler retry state', () => {
         await advanceUntil(() => calls === 1)
         expect(calls).toBe(1)
         if (surface === 'heartbeat') {
-          await jest.advanceTimersByTimeAsync(500)
+          const hbSent = run.coordinator.heartbeat.mock.calls.length
+          run.coordinator.heartbeat.mockImplementationOnce(async () => {
+            await hbGate.promise
+            throw own
+          })
+          await advanceUntil(() => run.coordinator.heartbeat.mock.calls.length > hbSent, 2000)
+          expect(run.coordinator.heartbeat.mock.calls.length).toBeGreaterThan(hbSent)
+          gate.resolve()
+          await jest.advanceTimersByTimeAsync(10)
+          hbGate.resolve()
+        } else {
+          run.coordinator.offsetCommit.mockRejectedValueOnce(own)
+          gate.resolve()
         }
-        gate.resolve()
         await advanceUntil(() => calls === 2, 5000)
 
         expect(caught).toBe(own)
@@ -1810,6 +1822,7 @@ describe('Consumer > partition handler retry state', () => {
         await closeClean(run)
       } finally {
         gate.resolve()
+        hbGate.resolve()
       }
     }
   )
