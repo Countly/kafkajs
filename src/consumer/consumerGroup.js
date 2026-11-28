@@ -1127,7 +1127,8 @@ module.exports = class ConsumerGroup {
     } = {}
   ) {
     const withdrawn = () => this.ownership.withholdSeq !== withholdSeq
-    const superseded = () => Boolean(this.groupMembership.isResultSuperseded?.(result))
+    const superseded = () =>
+      this.ownership.isWithheld && Boolean(this.groupMembership.isResultSuperseded?.(result))
     const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
     const check = () => {
       const membershipError =
@@ -1245,7 +1246,7 @@ module.exports = class ConsumerGroup {
       withholdSeq,
     })
     if (!installed) return aborted(revoked)
-    return { assignment: currentMemberAssignment, added, revoked }
+    return { assignment: this.assigned(), added, revoked }
   }
 
   /**

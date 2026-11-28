@@ -36,7 +36,7 @@ const createRunner = (consumerGroupOverrides) => {
     generationId: 1,
     leaderId: null,
     groupInstanceId: null,
-    ownership: { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null },
+    ownership: new GroupOwnership(),
     groupMembership: {},
     forgetMemberId() {
       this.memberId = null

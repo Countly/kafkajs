@@ -597,7 +597,7 @@ describe('Network > Connection > session at write', () => {
 })
 
 describe('Network > Connection > a membership frame built at its write', () => {
-  const TOPIC_ID = 'AAAAAAAAAAAAAAAAAAAAAg'
+  const TOPIC_ID = '00000000-0000-0000-0000-000000000002'
 
   const int16 = (n) => {
     const buf = Buffer.alloc(2)
@@ -622,7 +622,7 @@ describe('Network > Connection > a membership frame built at its write', () => {
   const carr = (items) =>
     items == null ? Buffer.from([0]) : Buffer.concat([Buffer.from([items.length + 1]), ...items])
   const tag = () => Buffer.from([0])
-  const uuid = (base64url) => Buffer.from(base64url.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+  const uuid = (value) => Buffer.from(value.replace(/-/g, ''), 'hex')
 
   /** Independent raw Kafka wire framer, sharing neither `Encoder` nor `frameSync`. */
   const rawFrame = (apiKey, apiVersion, correlationId, clientId, flexibleHeader, body) => {
@@ -731,9 +731,8 @@ describe('Network > Connection > a membership frame built at its write', () => {
   })
 
   test('keeps its place behind an unanswered request and is written as the state is when it leaves', async () => {
-    const logger = newLogger()
-    const debug = jest.spyOn(logger, 'debug')
-    const { connection, state } = await connectedConnection({ maxInFlightRequests: 1, logger })
+    const { connection, state } = await connectedConnection({ maxInFlightRequests: 1 })
+    const debug = jest.spyOn(connection.logger, 'debug')
     let owned = [{ topicId: TOPIC_ID, partitions: [0] }]
     const onSent = jest.fn()
     const blocker = connection.send(heartbeat(null)).catch((error) => error)
@@ -780,9 +779,8 @@ describe('Network > Connection > a membership frame built at its write', () => {
   })
 
   test('a frame whose build fails at its write is refused alone and the next request is written', async () => {
-    const logger = newLogger()
-    const debug = jest.spyOn(logger, 'debug')
-    const { connection, state } = await connectedConnection({ logger })
+    const { connection, state } = await connectedConnection()
+    const debug = jest.spyOn(connection.logger, 'debug')
     const failure = new KafkaJSError('the build failed')
     const onSent = jest.fn()
     const failing = connection
@@ -830,13 +828,12 @@ describe('Network > Connection > a membership frame built at its write', () => {
   })
 
   test('a throwing debug log sink after a write-time socket write does not interrupt settlement', async () => {
-    const logger = newLogger()
-    jest.spyOn(logger, 'debug').mockImplementation((message) => {
+    const { connection, state } = await connectedConnection()
+    jest.spyOn(connection.logger, 'debug').mockImplementation((message) => {
       if (message.startsWith('Request ConsumerGroupHeartbeat')) {
         throw new Error('log sink failed')
       }
     })
-    const { connection, state } = await connectedConnection({ logger })
     const onSent = jest.fn()
     const pending = connection
       .send({

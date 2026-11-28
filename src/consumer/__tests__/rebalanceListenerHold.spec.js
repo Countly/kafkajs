@@ -1,4 +1,5 @@
 const SubscriptionState = require('../subscriptionState')
+const GroupOwnership = require('../groupOwnership')
 const Runner = require('../runner')
 const Batch = require('../batch')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
@@ -97,7 +98,7 @@ describe('admission holds against running handlers', () => {
       assignmentEpoch: 0,
       attach: jest.fn(),
       kind: 'classic',
-      ownership: { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null },
+      ownership: new GroupOwnership(),
       subscriptionState: state,
       rebalanceHooks: { has: (name) => name === 'onPartitionsRevoked' },
       isAssigned: (t, p) => state.isAssigned(t, p),

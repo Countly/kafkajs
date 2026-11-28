@@ -1,5 +1,6 @@
 const Runner = require('../runner')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const Batch = require('../batch')
 const createWorker = require('../worker')
 const createWorkerQueue = require('../workerQueue')
@@ -104,7 +105,7 @@ describe('Consumer > Runner', () => {
       isLeader: jest.fn(() => true),
       isPaused: jest.fn().mockReturnValue(false),
       kind: 'classic',
-      ownership: { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null },
+      ownership: new GroupOwnership(),
       heartbeatInterval: jest.fn(() => 3000),
       onStopRequested: jest.fn(),
       // The Fetch-session seams of stop and forced retirement; the real group always has both.

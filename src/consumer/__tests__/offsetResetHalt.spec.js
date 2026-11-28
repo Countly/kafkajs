@@ -503,8 +503,8 @@ test.each([
     const ctx = noneGroup({ committed: '7' })
     ctx.stored[1] = '8'
     await ctx.manager.resolveOffsets()
-    ctx.manager.trackConsumedEpoch(TOPIC, 0, 2)
-    ctx.manager.trackConsumedEpoch(TOPIC, 1, 2)
+    ctx.manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '6', leaderEpoch: 2 })
+    ctx.manager.resolveOffset({ topic: TOPIC, partition: 1, offset: '7', leaderEpoch: 2 })
     const p0 = ctx.group.positionValidator.request(TOPIC, 0, {
       offset: '7',
       trackedEpoch: 2,
@@ -564,7 +564,12 @@ test.each([
     ctx.group.positionValidator.clear()
     ctx.group.offsetManager = ctx.build({ captureResetContext: ctx.captureResetContext })
     await ctx.group.offsetManager.resolveOffsets()
-    ctx.group.offsetManager.trackConsumedEpoch(TOPIC, 0, 2)
+    ctx.group.offsetManager.resolveOffset({
+      topic: TOPIC,
+      partition: 0,
+      offset: '6',
+      leaderEpoch: 2,
+    })
     const healed = ctx.group.positionValidator.request(TOPIC, 0, {
       offset: '7',
       trackedEpoch: 2,
@@ -644,7 +649,7 @@ test.each([
   async (_, expectedHalts, arm) => {
     const ctx = noneGroup({ committed: '7' })
     await ctx.manager.resolveOffsets()
-    ctx.manager.trackConsumedEpoch(TOPIC, 0, 2)
+    ctx.manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '6', leaderEpoch: 2 })
     const p0 = ctx.group.positionValidator.request(TOPIC, 0, {
       offset: '7',
       trackedEpoch: 2,

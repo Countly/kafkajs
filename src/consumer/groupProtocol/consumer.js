@@ -549,8 +549,7 @@ module.exports = class ConsumerGroupProtocol {
   needsReconciliation() {
     return (
       this.target != null &&
-      (Boolean(this.ownership?.isWithheld) ||
-        !this.matchesOwned(this.resolveFromCache(this.target), this.eligibleTopics()))
+      !this.matchesOwned(this.resolveFromCache(this.target), this.eligibleTopics())
     )
   }
 
@@ -663,10 +662,8 @@ module.exports = class ConsumerGroupProtocol {
 
     // The coordinator sees no progress unless something is acknowledged, and an apply that changes
     // nothing never calls `setOwned` with a difference - so a subset that already equals what is
-    // owned is acknowledged here, under the target's bumped local epoch. A withheld member must
-    // still run through its apply (`setOwned`) so only a usable, non-superseded install ends the
-    // withheld state and acknowledges.
-    if (!this.ownership?.isWithheld && this.matchesOwned(resolved, this.eligibleTopics())) {
+    // owned is acknowledged here, under the target's bumped local epoch.
+    if (this.matchesOwned(resolved, this.eligibleTopics())) {
       this.adoptLocalAssignment(
         targetLocalEpoch,
         this.appliedSubsetOf(resolved, this.ownedPartitions)
@@ -1289,6 +1286,7 @@ module.exports = class ConsumerGroupProtocol {
     // acknowledges nothing. A leave states no ownership, so it is written as admitted.
     let provisional = null
     let written = null
+    let answered = false
     const prepareAtWrite = () => {
       provisional = frame()
       return toBrokerPayload(provisional.request)
@@ -1310,6 +1308,7 @@ module.exports = class ConsumerGroupProtocol {
           ...(leaveEpoch == null && { prepareAtWrite, onSent }),
           ...(refusal && { guard: refusal }),
         })
+        answered = true
       } catch (error) {
         const owned =
           leaveEpoch == null
@@ -1343,9 +1342,6 @@ module.exports = class ConsumerGroupProtocol {
       }
 
       if (!current()) return false
-      if (leaveEpoch == null && !written) {
-        return false
-      }
       const { request } = written ?? admitted
       this.sentFields.remember(request)
       if (request.SubscribedTopicRegex !== undefined) {
@@ -1361,8 +1357,10 @@ module.exports = class ConsumerGroupProtocol {
       return true
     } finally {
       // A leave completes whatever happened to its frame, as without a coordinator; an unwritten
-      // ordinary frame acknowledged nothing, so it moves no state.
-      const sent = written ?? (leaveEpoch != null ? admitted : null)
+      // ordinary frame acknowledged nothing, so it moves no state. A successful response from a
+      // transport double that resolved without invoking `prepareAtWrite`/`onSent` stands for the
+      // admitted frame.
+      const sent = written ?? (answered || leaveEpoch != null ? admitted : null)
       if (sent && (leaveEpoch != null ? leaveOwned() : current())) {
         const { stateAtRequest, assignmentAtRequest } = sent
         this.onRequestGenerated({ leaveEpoch, stateAtRequest, assignmentAtRequest })
@@ -1526,7 +1524,6 @@ module.exports = class ConsumerGroupProtocol {
 
     if (changed) {
       this.targetRevision = Symbol('target')
-      this.pendingResolved = null
       this.immediateResolutionRevision = null
       this.cluster.retireFirstAddTopics?.(
         [...byTopicId.keys()].map(
@@ -1558,8 +1555,7 @@ module.exports = class ConsumerGroupProtocol {
     const wasReconciling = this.state === RECONCILING
     const resolved = this.resolveFromCache(this.target)
     const grew = this.recordResolution(resolved)
-    const converged =
-      !this.ownership?.isWithheld && this.matchesOwned(resolved, this.eligibleTopics())
+    const converged = this.matchesOwned(resolved, this.eligibleTopics())
 
     if (
       converged &&
@@ -2135,9 +2131,16 @@ module.exports = class ConsumerGroupProtocol {
    * @returns {void}
    */
   setOwned(topicPartitions) {
-    this.ownedPartitions = topicPartitions
-
     const resolved = this.pendingResolved
+    if (
+      this.ownership?.isWithheld &&
+      resolved?.targetRevision !== undefined &&
+      resolved.targetRevision !== this.targetRevision
+    ) {
+      return
+    }
+
+    this.ownedPartitions = topicPartitions
     this.pendingResolved = null
 
     if (this.state !== RECONCILING) {
@@ -2145,15 +2148,8 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     if (resolved) {
-      if (
-        resolved.targetRevision !== undefined &&
-        resolved.targetRevision !== this.targetRevision
-      ) {
-        return
-      }
       this.adoptLocalAssignment(
-        resolved.targetLocalEpoch ??
-          (this.target ? this.target.localEpoch : this.localAssignment.localEpoch),
+        this.target ? this.target.localEpoch : this.localAssignment.localEpoch,
         this.appliedSubsetOf(resolved, topicPartitions)
       )
     }

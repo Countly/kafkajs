@@ -38,6 +38,7 @@ const {
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { CloseRig, batchAt, until: waitFor } = require('./fixtures/closeRig')
 const { cooperativeSticky, roundRobin } = require('../assigners')
+const { MemberAssignment } = require('../assignerProtocol')
 
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const ID_B = '11121314-1516-1718-191a-1b1c1d1e1f20'
@@ -1466,6 +1467,15 @@ describe('requests queued before their write across a withhold', () => {
             metadata: returnedBuf,
           }
         },
+        async assign({ members, topics }) {
+          return members.map(({ memberId }, index) => ({
+            memberId,
+            memberAssignment: MemberAssignment.encode({
+              version: 0,
+              assignment: index === 0 ? Object.fromEntries(topics.map((t) => [t, [0]])) : {},
+            }),
+          }))
+        },
       }
     }
     const { group } = await running({ consumer: { partitionAssigners: [customAssigner] } })
@@ -1843,7 +1853,10 @@ describe('a withdrawal during a rebalance round', () => {
           shrunk = true
           return result.map((entry) => ({
             ...entry,
-            memberAssignment: { [TOPIC]: [0] },
+            memberAssignment: MemberAssignment.encode({
+              version: 0,
+              assignment: { [TOPIC]: [0] },
+            }),
           }))
         }
         return result
