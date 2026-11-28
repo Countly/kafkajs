@@ -1,6 +1,7 @@
 const createSendMessages = require('./sendMessages')
 const createEosManager = require('./eosManager')
 const Accumulator = require('./state/accumulator')
+const PartitionOrder = require('./partitionOrder')
 const { CONNECTION_STATUS } = require('../network/connectionStatus')
 const { KafkaJSNonRetriableError, KafkaJSInvalidConfigurationError } = require('../errors')
 const sharedPromiseTo = require('../utils/sharedPromiseTo')
@@ -62,6 +63,7 @@ module.exports = ({
   fatalRefusal,
   callbacks,
 }) => {
+  const partitionOrder = new PartitionOrder()
   const idempotentSend = createSendMessages({
     logger,
     cluster,
@@ -76,6 +78,7 @@ module.exports = ({
     budget,
     getGeneration,
     callbacks,
+    partitionOrder,
   })
   let plainSend = null
   /** How many `flush(until)` calls are waiting for their `until`: batches linger only at 0. */
@@ -106,6 +109,7 @@ module.exports = ({
         budget,
         getGeneration,
         callbacks,
+        partitionOrder,
         eosManager: createEosManager({ logger, cluster, transactional: false }),
       })
     return plainSend

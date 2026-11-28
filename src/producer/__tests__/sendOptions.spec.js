@@ -9,6 +9,7 @@ const {
   KafkaJSNonRetriableError,
   KafkaJSNotImplemented,
   KafkaJSProducerClosedError,
+  KafkaJSRecordTooLargeError,
   KafkaJSTransactionAbortableError,
 } = require('../../errors')
 const handlerContext = require('../../consumer/handlerContext')
@@ -27,6 +28,7 @@ const { Admission } = require('../state/admission')
 const Accumulator = require('../state/accumulator')
 const { BATCH_DEBIT, RECORD_OVERHEAD, RequestBudget, SEND_CHARGE } = require('../state/recordSize')
 const DeliveryCallbacks = require('../deliveryCallbacks')
+const PartitionOrder = require('../partitionOrder')
 const { readRequestHeader } = require('../../../testHelpers/fakeSocket')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { TOPIC } = require('../../consumer/__tests__/fixtures/fetchHarness')
@@ -2127,13 +2129,19 @@ describe('Producer > send options', () => {
       const firstFlush = rig.producer.flush()
       await waitFor(() => badEntered)
 
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
       const laterC = rig.producer.send({
         topic: TOPIC,
         messages: [{ value: 'later-c', partition: 0 }],
       })
       await waitFor(() => debit.mock.calls.length === 3)
       const secondFlush = rig.producer.flush()
-      for (let i = 0; i < 20; i += 1) await tick()
+      await waitFor(() => orderWaits === 1)
       expect(rig.produced()).toEqual([])
 
       rejectBad(thrown)
@@ -2152,6 +2160,195 @@ describe('Producer > send options', () => {
       }
       expect(decoded).toEqual(['good-a', 'later-c'])
       await expectReleased()
+    })
+
+    test('on the plain path a blocked partition does not delay a grouped sibling partition or re-encode it', async () => {
+      let releaseFirst
+      let firstEntered = false
+      const firstParked = new Promise((resolve) => {
+        releaseFirst = resolve
+      })
+      const codecCalls = { 'p0-first': 0, 'p0-second': 0, 'p1-sibling': 0 }
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          for (const marker of Object.keys(codecCalls)) {
+            if (encoder.buffer.includes(Buffer.from(marker))) codecCalls[marker] += 1
+          }
+          if (encoder.buffer.includes(Buffer.from('p0-first'))) {
+            firstEntered = true
+            await firstParked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      rig = await Rig.start({ idempotent: false, linger: 60000 })
+      const p0First = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: 'p0-first', partition: 0 }],
+        ...compressed,
+      })
+      await waitFor(() => debit.mock.calls.length === 1)
+      const firstFlush = rig.producer.flush()
+      await waitFor(() => firstEntered)
+
+      const grouped = rig.producer.send({
+        topic: TOPIC,
+        messages: [
+          { value: 'p0-second', partition: 0 },
+          { value: 'p1-sibling', partition: 1 },
+        ],
+        ...compressed,
+      })
+      await waitFor(() => debit.mock.calls.length === 3)
+      const secondFlush = rig.producer.flush()
+      try {
+        await waitFor(() => rig.produced().length === 1)
+        const [written] = rig.produced().flatMap(({ partitions }) => partitions)
+        expect(written.partition).toBe(1)
+        const { records: p1Records } = await RecordBatchDecoder(new Decoder(written.batch))
+        expect(p1Records.map(({ value }) => String(value))).toEqual(['p1-sibling'])
+        expect(codecCalls).toEqual({ 'p0-first': 1, 'p0-second': 0, 'p1-sibling': 1 })
+
+        releaseFirst()
+        await expect(
+          Promise.all([p0First, grouped, firstFlush, secondFlush])
+        ).resolves.toBeDefined()
+
+        const p0Batches = rig
+          .produced()
+          .flatMap(({ partitions }) => partitions)
+          .filter(({ partition }) => partition === 0)
+        expect(p0Batches).toHaveLength(2)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual(['p0-first', 'p0-second'])
+        expect(codecCalls).toEqual({ 'p0-first': 1, 'p0-second': 1, 'p1-sibling': 1 })
+        await expectReleased()
+      } finally {
+        releaseFirst()
+      }
+    })
+
+    test('an implicit downgrade preserves partition order behind an unwritten idempotent batch', async () => {
+      let releaseA
+      let aEntered = false
+      const aParked = new Promise((resolve) => {
+        releaseA = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('idempotent-a'))) {
+            aEntered = true
+            await aParked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+      rig = await Rig.start({ linger: 0 })
+      const firstA = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: 'idempotent-a', partition: 0 }],
+        ...compressed,
+      })
+      try {
+        await waitFor(() => aEntered)
+        expect(rig.producer.isIdempotent()).toBe(true)
+        expect(rig.produced()).toEqual([])
+
+        const secondB = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'downgraded-b', partition: 0 }],
+          acks: 1,
+        })
+        await waitFor(() => orderWaits === 1)
+        expect(rig.producer.isIdempotent()).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        releaseA()
+        await expect(Promise.all([firstA, secondB])).resolves.toHaveLength(2)
+
+        const p0Batches = rig
+          .produced()
+          .flatMap(({ partitions }) => partitions)
+          .filter(({ partition }) => partition === 0)
+        expect(p0Batches).toHaveLength(2)
+        expect(p0Batches[0].producerId >= 0n).toBe(true)
+        expect(p0Batches[0].sequence).toBe(0)
+        expect(p0Batches[1].producerId).toBe(-1n)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual(['idempotent-a', 'downgraded-b'])
+        await expectReleased()
+      } finally {
+        releaseA()
+      }
+    })
+
+    test('expiring a parked idempotent head releases a downgraded plain send on the same partition', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const held = holdCodec()
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+      rig = await Rig.start({ deliveryTimeout: 5000, linger: 0 })
+      const connected = jest.getTimerCount()
+      const expiredA = rig.producer
+        .send({
+          topic: TOPIC,
+          messages: [{ value: 'expired-a', partition: 0 }],
+          ...compressed,
+        })
+        .catch((error) => error)
+      try {
+        await waitFor(() => held.compress.mock.calls.length === 1)
+        const downgradedB = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'downgraded-b', partition: 0 }],
+          acks: 1,
+        })
+        await waitFor(() => orderWaits === 1)
+        expect(rig.producer.isIdempotent()).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        await jest.advanceTimersByTimeAsync(5000)
+        expect(await expiredA).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
+        await expect(downgradedB).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+
+        const p0Batches = rig
+          .produced()
+          .flatMap(({ partitions }) => partitions)
+          .filter(({ partition }) => partition === 0)
+        expect(p0Batches).toHaveLength(1)
+        expect(p0Batches[0].producerId).toBe(-1n)
+        const { records } = await RecordBatchDecoder(new Decoder(p0Batches[0].batch))
+        expect(records.map(({ value }) => String(value))).toEqual(['downgraded-b'])
+
+        held.release()
+        await held.finished
+        await tick()
+        expect(rig.produced()).toHaveLength(1)
+        await expectReleased()
+        expect(jest.getTimerCount()).toBe(connected)
+      } finally {
+        held.release()
+      }
     })
 
     test.each(['throwing message getter', 're-entrant category getter'])(
@@ -2198,12 +2395,19 @@ describe('Producer > send options', () => {
         expect(nestedCall).toBeNull()
         expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
         expect(error.cause).toBe(thrown)
+        const endTxnsBefore = apiCount('EndTxn')
+        await expect(transaction.commit()).rejects.toBe(error)
+        expect(apiCount('EndTxn')).toBe(endTxnsBefore)
         await expect(transaction.abort()).resolves.toBeUndefined()
 
         const next = await producer.transaction()
         await expect(next.send({ topic: TOPIC, messages: MESSAGES })).resolves.toHaveLength(1)
         await expect(next.commit()).resolves.toBeUndefined()
         await expectReleased()
+        await rig.close()
+        rig = null
+        expect(getterCalls).toBe(0)
+        expect(nestedCall).toBeNull()
       }
     )
 
@@ -2212,6 +2416,22 @@ describe('Producer > send options', () => {
       [
         'misleading numeric code',
         () => Object.assign(new Error('fenced lookalike'), { code: 90 }),
+        false,
+      ],
+      [
+        'KafkaJSProducerClosedError',
+        () => new KafkaJSProducerClosedError('other producer closed', { outcome: 'unsent' }),
+        false,
+      ],
+      [
+        'KafkaJSRecordTooLargeError',
+        () =>
+          new KafkaJSRecordTooLargeError('record too large', {
+            reason: 'maxRequestSize',
+            scope: 'record',
+            size: 100,
+            limit: 50,
+          }),
         false,
       ],
       [
@@ -2253,6 +2473,9 @@ describe('Producer > send options', () => {
             KafkaJSApplicationRecoverableError
           )
         } else {
+          const endTxnsBefore = apiCount('EndTxn')
+          await expect(transaction.commit()).rejects.toBe(error)
+          expect(apiCount('EndTxn')).toBe(endTxnsBefore)
           await expect(transaction.abort()).resolves.toBeUndefined()
           const next = await producer.transaction()
           await expect(next.send({ topic: TOPIC, messages: MESSAGES })).resolves.toHaveLength(1)
@@ -2261,6 +2484,70 @@ describe('Producer > send options', () => {
         await expectReleased()
       }
     )
+
+    test('graceful disconnect aborts an open transaction when a pending codec rejects with a throwing code getter', async () => {
+      let codeReads = 0
+      const thrown = new Error('codec failed during disconnect')
+      Object.defineProperty(thrown, 'code', {
+        get() {
+          codeReads += 1
+          throw new Error('code getter threw')
+        },
+      })
+      let rejectCodec
+      let entered = false
+      const parked = new Promise((_, reject) => {
+        rejectCodec = reject
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress() {
+          entered = true
+          return parked
+        },
+      })
+      const endTxns = []
+      rig = await Rig.start(
+        { transactionalId: 'disconnect-throwing-code', linger: 0 },
+        { profile: 'tv2' }
+      )
+      rig.cluster.answer('EndTxn', ({ producerId, producerEpoch, transactionResult }) => {
+        endTxns.push(transactionResult)
+        return { throttleTime: 0, producerId, producerEpoch: producerEpoch + 1 }
+      })
+      rig.cluster.answer('InitProducerId', ({ producerEpoch }) => ({
+        throttleTime: 0,
+        producerId: '1000',
+        producerEpoch: producerEpoch + 1,
+      }))
+      const transaction = await rig.producer.transaction()
+      await expect(
+        transaction.send({ topic: TOPIC, messages: [{ value: 'first-record', partition: 0 }] })
+      ).resolves.toHaveLength(1)
+
+      const second = transaction
+        .send({
+          topic: TOPIC,
+          messages: [{ value: 'second-record', partition: 0 }],
+          ...compressed,
+        })
+        .catch((error) => error)
+      await waitFor(() => entered)
+
+      const committed = transaction.commit().catch((error) => error)
+      const disconnected = rig.producer.disconnect()
+      rejectCodec(thrown)
+
+      const sendError = await second
+      const commitError = await committed
+      await expect(disconnected).resolves.toBeUndefined()
+      expect(sendError).toBeInstanceOf(KafkaJSTransactionAbortableError)
+      expect(sendError.cause).toBe(thrown)
+      expect(commitError).toBe(sendError)
+      expect(codeReads).toBe(0)
+      expect(endTxns).toEqual([false])
+      await expectReleased()
+    })
 
     test('an independent abort of an abort-only transaction settles without waiting for a pending codec', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
@@ -2436,21 +2723,42 @@ describe('Producer > send options', () => {
           },
         })
 
+        const expireOne = async (producer, expectedCall) => {
+          const expired = producer
+            .send({ topic: TOPIC, messages: [{ value: VALUE, partition: 0 }], ...compressed })
+            .catch((error) => error)
+          await waitFor(() => compressCalls === expectedCall)
+          await jest.advanceTimersByTimeAsync(5000)
+          expect(await expired).toMatchObject({
+            name: 'KafkaJSDeliveryTimeout',
+            outcome: 'unsent',
+          })
+        }
+
         const runAndDrop = async () => {
           const localRig = await Rig.start({ ...options, deliveryTimeout: 5000, linger: 0 })
           const ref = new WeakRef(localRig.producer)
+          const batchRefs = []
+          const originalEnqueue = PartitionOrder.prototype.enqueue
+          const enqueueSpy = jest
+            .spyOn(PartitionOrder.prototype, 'enqueue')
+            .mockImplementation(function (delivery) {
+              if (batchRefs.length < 3) batchRefs.push(new WeakRef(delivery.batch))
+              return originalEnqueue.call(this, delivery)
+            })
           try {
             for (let i = 0; i < 3; i += 1) {
-              const expired = localRig.producer
-                .send({ topic: TOPIC, messages: [{ value: VALUE, partition: 0 }], ...compressed })
-                .catch((error) => error)
-              await waitFor(() => compressCalls === i + 1)
-              await jest.advanceTimersByTimeAsync(5000)
-              expect(await expired).toMatchObject({
-                name: 'KafkaJSDeliveryTimeout',
-                outcome: 'unsent',
-              })
+              await expireOne(localRig.producer, i + 1)
             }
+            enqueueSpy.mockRestore()
+            acquire.mockClear()
+            debit.mockClear()
+            for (let i = 0; i < 5 && batchRefs.some((b) => b.deref() !== undefined); i += 1) {
+              await tick()
+              gc()
+            }
+            expect(batchRefs).toHaveLength(3)
+            for (const batchRef of batchRefs) expect(batchRef.deref()).toBeUndefined()
             await expect(
               localRig.producer.send({
                 topic: TOPIC,
@@ -2458,6 +2766,7 @@ describe('Producer > send options', () => {
               })
             ).resolves.toHaveLength(1)
           } finally {
+            enqueueSpy.mockRestore()
             await localRig.close()
           }
           return ref

@@ -22,6 +22,7 @@ const {
   KafkaJSProducerClosedError,
   KafkaJSTimeout,
   KafkaJSTransactionAbortableError,
+  diagnosticMetadataOf,
 } = require('../errors')
 const {
   IN_TRANSACTION,
@@ -57,12 +58,23 @@ const endedTransactionError = () =>
   new KafkaJSNonRetriableError('Cannot continue to use transaction once ended')
 
 /**
- * The code a warning names for a failed commit: the error's own, or else its cause's, which is the
- * Kafka error code of the answer an armed error wraps.
+ * The code a warning names for a failed commit or abort: trusted diagnostic metadata carried on
+ * library-built internal failures takes precedence (so an untrusted `cause` is never inspected),
+ * falling back safely to the error's own code or its cause's code.
  * @param {Error} error
  * @returns {number|string|undefined}
  */
-const codeOf = (error) => error.code ?? error.cause?.code
+const codeOf = (error) => {
+  const trusted = diagnosticMetadataOf(error)
+  if (trusted !== undefined) {
+    return trusted.code
+  }
+  try {
+    return error?.code ?? error?.cause?.code
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * The `timeout` of a `flush` or `disconnect` call, validated before the call changes anything.
@@ -785,6 +797,19 @@ const createProducer = ({
    * @param {Promise<void>|null} joined the commit under way when `disconnect()` began
    * @returns {Promise<void>} never rejects
    */
+  /**
+   * Logs a best-effort warning during shutdown without allowing warning construction or logging
+   * to interrupt cleanup.
+   * @param {() => [string, object]} build
+   * @returns {void}
+   */
+  const warnSafely = (build) => {
+    try {
+      const [message, details] = build()
+      logger.warn(message, details)
+    } catch {}
+  }
+
   const settleCommit = async (joined) => {
     const commit =
       joined ??
@@ -799,12 +824,12 @@ const createProducer = ({
     try {
       await commit
     } catch (error) {
-      logger.warn(
-        error.retriable
+      warnSafely(() => [
+        error?.retriable
           ? 'Disconnecting with the commit unconfirmed; the transaction coordinator completes or aborts the transaction'
           : 'The commit failed while the producer was disconnecting',
-        { transactionalId, code: codeOf(error), error: error.message }
-      )
+        { transactionalId, code: codeOf(error), error: describeThrown(error) },
+      ])
     }
   }
 
@@ -838,11 +863,10 @@ const createProducer = ({
         await lastTransaction.ending()
       }
     } catch (error) {
-      logger.warn('Aborting the open transaction failed while the producer was disconnecting', {
-        transactionalId,
-        code: codeOf(error),
-        error: error.message,
-      })
+      warnSafely(() => [
+        'Aborting the open transaction failed while the producer was disconnecting',
+        { transactionalId, code: codeOf(error), error: describeThrown(error) },
+      ])
     }
   }
 
@@ -864,11 +888,15 @@ const createProducer = ({
       }
       if (lifecycle.closed) return
       await abortOpenTransaction()
-      transactionalEosManager?.stateManager.offsets.release()
     } catch (error) {
-      logger.warn('The producer could not finish delivering while it was disconnecting', {
-        error: error.message,
-      })
+      warnSafely(() => [
+        'The producer could not finish delivering while it was disconnecting',
+        { error: describeThrown(error) },
+      ])
+    } finally {
+      if (!lifecycle.closed) {
+        transactionalEosManager?.stateManager.offsets.release()
+      }
     }
   }
 

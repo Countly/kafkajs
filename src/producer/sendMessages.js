@@ -13,7 +13,10 @@ const {
   KafkaJSTransactionAbortableError,
   KafkaJSRecordTooLargeError,
   KafkaJSProducerClosedError,
+  constructedClassificationOf,
+  setDiagnosticMetadata,
 } = require('../errors')
+const PartitionOrder = require('./partitionOrder')
 const { staleMetadata } = require('../protocol/error')
 const { RETRIABLE_CATEGORIES } = require('../protocol/errorCategories')
 const { CONNECTION_STATUS } = require('../network/connectionStatus')
@@ -295,140 +298,14 @@ class ProduceAttemptTooLarge extends ProduceAttemptRefused {
   }
 }
 
-/** The refusal of a plain request whose partition has an earlier unwritten batch ahead of it. */
+/** The refusal of a request whose partition has an earlier unwritten batch ahead of it. */
 class ProduceAttemptOutOfOrder extends ProduceAttemptRefused {
   /**
-   * @param {object[]} blockers earlier unwritten `PlainOrder` entries on the same partitions
+   * @param {object[]} blockers earlier unwritten `PartitionOrder` entries on the same partitions
    */
   constructor(blockers) {
     super('An earlier unwritten batch on the same partition must write first')
     this.blockers = blockers
-  }
-}
-
-/**
- * Per-partition transmission order across concurrent plain `sendPartitioned()` handoffs. Each
- * batch enters in handoff order and holds its place until it is written or settled, so a later
- * handoff to the same partition cannot write ahead of an earlier unwritten batch (for instance a
- * survivor re-encoding after a sibling batch's codec failure). Unrelated partitions do not wait.
- */
-class PlainOrder {
-  /** @type {Map<string, Map<number, object[]>>} */
-  #queues = new Map()
-
-  /**
-   * Appends a delivery to its partition's queue.
-   * @param {object} delivery
-   * @returns {object} the entry installed on `delivery.order`
-   */
-  enqueue(delivery) {
-    const partition = Number(delivery.batch.partition)
-    const entry = this.#makeEntry(delivery.batch.topic, partition)
-    this.#queueOf(delivery.batch.topic, partition).push(entry)
-    return entry
-  }
-
-  /**
-   * Inserts `head`'s entry immediately ahead of `after` when a never-written batch is cut in two.
-   * @param {object} head
-   * @param {object} after the existing entry of the second half
-   * @returns {object}
-   */
-  insertBefore(head, after) {
-    const partition = Number(head.batch.partition)
-    const entry = this.#makeEntry(head.batch.topic, partition)
-    const queue = this.#queueOf(head.batch.topic, partition)
-    const index = queue.indexOf(after)
-    if (index >= 0) queue.splice(index, 0, entry)
-    else queue.push(entry)
-    return entry
-  }
-
-  /**
-   * The unwritten heads blocking any delivery in `deliveries`, or an empty array when every
-   * delivery is at the head of its partition (or has already released its place).
-   * @param {object[]} deliveries
-   * @returns {object[]}
-   */
-  blockersOf(deliveries) {
-    const blockers = []
-    for (const delivery of deliveries) {
-      const entry = delivery.order
-      if (!entry || entry.released) continue
-      const queue = this.#queues.get(entry.topic)?.get(entry.partition)
-      if (queue && queue.length > 0 && queue[0] !== entry && !blockers.includes(queue[0])) {
-        blockers.push(queue[0])
-      }
-    }
-    return blockers
-  }
-
-  /**
-   * Releases a delivery's place (once it is written or settled) and wakes any later handoff waiting
-   * for it.
-   * @param {object|null|undefined} entry
-   * @returns {void}
-   */
-  release(entry) {
-    if (!entry || entry.released) return
-    entry.released = true
-    const byPartition = this.#queues.get(entry.topic)
-    const queue = byPartition?.get(entry.partition)
-    if (queue) {
-      const index = queue.indexOf(entry)
-      if (index >= 0) queue.splice(index, 1)
-      if (queue.length === 0) {
-        byPartition.delete(entry.partition)
-        if (byPartition.size === 0) this.#queues.delete(entry.topic)
-      }
-    }
-    const { wake } = entry
-    entry.done = null
-    entry.wake = null
-    wake?.()
-  }
-
-  /**
-   * @param {string} topic
-   * @param {number} partition
-   * @returns {object[]}
-   */
-  #queueOf(topic, partition) {
-    let byPartition = this.#queues.get(topic)
-    if (byPartition === undefined) {
-      byPartition = new Map()
-      this.#queues.set(topic, byPartition)
-    }
-    let queue = byPartition.get(partition)
-    if (queue === undefined) {
-      queue = []
-      byPartition.set(partition, queue)
-    }
-    return queue
-  }
-
-  /**
-   * @param {string} topic
-   * @param {number} partition
-   * @returns {object}
-   */
-  #makeEntry(topic, partition) {
-    return {
-      topic,
-      partition,
-      released: false,
-      done: null,
-      wake: null,
-      wait() {
-        if (this.released) return RESOLVED
-        if (this.done === null) {
-          this.done = new Promise((resolve) => {
-            this.wake = resolve
-          })
-        }
-        return this.done
-      },
-    }
   }
 }
 
@@ -497,7 +374,7 @@ class ProduceAttempt {
    *   loop's also settles every other due delivery
    * @param {number} [maxRequestSize=Infinity] cap checked at transmission
    * @param {import('./generation')} [generation] captured lifecycle; never recaptured
-   * @param {PlainOrder} [plainOrder] per-partition transmission gate for the plain path
+   * @param {PartitionOrder} [partitionOrder] shared per-partition unwritten order gate
    */
   constructor(
     deliveries,
@@ -505,14 +382,14 @@ class ProduceAttempt {
     expire,
     maxRequestSize = Infinity,
     generation,
-    plainOrder
+    partitionOrder
   ) {
     this.deliveries = deliveries.slice()
     this.getConnectionStatus = getConnectionStatus
     this.expire = expire
     this.maxRequestSize = maxRequestSize
     this.generation = generation
-    this.plainOrder = plainOrder
+    this.partitionOrder = partitionOrder
     this.written = false
     this.revoked = null
     for (const delivery of this.deliveries) delivery.currentAttempt = this
@@ -584,8 +461,8 @@ class ProduceAttempt {
       this.revoke()
       return new ProduceAttemptTooLarge(frameLength, this.maxRequestSize)
     }
-    if (this.plainOrder) {
-      const blockers = this.plainOrder.blockersOf(this.deliveries)
+    if (this.partitionOrder) {
+      const blockers = this.partitionOrder.blockersOf(this.deliveries)
       if (blockers.length > 0) {
         this.revoke()
         return new ProduceAttemptOutOfOrder(blockers)
@@ -595,7 +472,7 @@ class ProduceAttempt {
     for (const delivery of this.deliveries) {
       delivery.everWritten = true
       delivery.batch.child = null
-      this.plainOrder?.release(delivery.order)
+      this.partitionOrder?.release(delivery.order)
     }
     return null
   }
@@ -619,19 +496,19 @@ class CodecFailure extends ProduceAttemptRefused {
 }
 
 /**
- * Whether a local codec error is one of the client's fatal error classes, checked by prototype
- * only so no getter on the caller's error runs during transaction settlement.
+ * Whether a local codec error carries a library-owned fatal classification recorded at
+ * construction, without reading caller-controlled properties or interpreting broker codes.
  * @param {*} error
  * @returns {boolean}
  */
-const isFatalCodecError = (error) =>
-  error instanceof KafkaJSNonRetriableError &&
-  !(
-    error instanceof KafkaJSTransactionAbortableError ||
-    error instanceof KafkaJSInvalidConfigurationError ||
-    error instanceof KafkaJSDeliveryTimeout ||
-    error instanceof KafkaJSNumberOfRetriesExceeded
+const isFatalCodecError = (error) => {
+  const classification = constructedClassificationOf(error)
+  return (
+    classification !== undefined &&
+    !classification.retriesExceeded &&
+    classification.category === 'applicationRecoverable'
   )
+}
 
 /**
  * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
@@ -772,11 +649,15 @@ class Delivery {
    * @param {Send} send
    * @param {number} deadline when the batch's delivery timeout runs out; Infinity without one
    * @param {(delivery: Delivery) => void} detachDeadline removes this delivery's deadline ownership
+   * @param {(entry: object|null) => void} [releaseOrder] releases this delivery's partition-order
+   *   slot on terminal settlement
    */
-  constructor(send, deadline, detachDeadline) {
+  constructor(send, deadline, detachDeadline, releaseOrder = null) {
     this.send = send
     this.deadline = deadline
     this.detachDeadline = detachDeadline
+    this.releaseOrder = releaseOrder
+    this.order = null
     this.expiryPrevious = null
     this.expiryNext = null
     this.expiryLinked = false
@@ -833,6 +714,7 @@ class Delivery {
     if (this.settled) return
     this.settled = true
     this.detachDeadline(this)
+    this.releaseOrder?.(this.order)
     this.retire()
     this.send.delivered(metadata)
   }
@@ -847,6 +729,7 @@ class Delivery {
     if (this.settled) return
     this.settled = true
     this.detachDeadline(this)
+    this.releaseOrder?.(this.order)
     if (!this.dispatched) {
       if (this.expired) this.batch.retire?.()
       else this.retire()
@@ -917,6 +800,7 @@ class DrainLoop {
   #budget
   #generation
   #callbacks
+  #partitionOrder
   /** @type {Set<Send>} */
   #sends = new Set()
   /** @type {Map<string, Map<number, Fifo<Delivery>>>} every partition's live batches, by enqueue order */
@@ -953,6 +837,8 @@ class DrainLoop {
    * @param {RequestBudget} [options.budget] the request-size plan of each request it drains, and
    *   the `maxRequestSize` its frames are refused above
    * @param {import('./generation')} [options.generation] this loop's captured lifecycle
+   * @param {import('./deliveryCallbacks')} [options.callbacks]
+   * @param {PartitionOrder} [options.partitionOrder] shared per-partition unwritten order gate
    */
   constructor({
     logger,
@@ -965,6 +851,7 @@ class DrainLoop {
     budget = new RequestBudget(),
     generation,
     callbacks,
+    partitionOrder = new PartitionOrder(),
   }) {
     this.#logger = logger
     this.#cluster = cluster
@@ -977,6 +864,7 @@ class DrainLoop {
     this.#budget = budget
     this.#generation = generation
     this.#callbacks = callbacks
+    this.#partitionOrder = partitionOrder
     this.#expiry = new ExpiryTimer(this.#expireDue)
   }
 
@@ -1069,7 +957,8 @@ class DrainLoop {
         const delivery = new Delivery(
           send,
           new Deadline(createdAt, this.#deadlineMs).dueAt,
-          this.#detachDeadline
+          this.#detachDeadline,
+          this.#releaseOrder
         )
         delivery.batch = {
           id: this.#nextId++,
@@ -1096,6 +985,7 @@ class DrainLoop {
           child: null,
           sequenceReset: false,
         }
+        delivery.order = this.#partitionOrder.enqueue(delivery)
         send.deliveries.push(delivery)
         queue.push(delivery)
         return delivery.batch
@@ -1161,11 +1051,15 @@ class DrainLoop {
     }
   }
 
+  /** Releases a delivery's partition-order slot on settlement. */
+  #releaseOrder = (entry) => this.#partitionOrder.release(entry)
+
   /** Forgets a send once its last batch has settled; the last one lets the loop end. */
   #settled = (send) => {
     this.#sends.delete(send)
-    if (this.#sends.size === 0) this.#expiry.clear()
     if (this.#sends.size === 0) {
+      this.#expiry.clear()
+      this.#queues.clear()
       this.#kick()
     }
   }
@@ -1537,7 +1431,8 @@ class DrainLoop {
       this.#getConnectionStatus,
       () => this.#expireDue(Date.now()),
       this.#budget.maxRequestSize,
-      this.#generation
+      this.#generation,
+      this.#partitionOrder
     )
     for (const batch of batches) {
       deliveryOf(batch).dispatched = true
@@ -1779,12 +1674,15 @@ class DrainLoop {
       { ...batch, settlers: batch.settlers.slice(0, -1) },
       Math.floor(batch.messages.length / 2)
     )
-    const delivery = new Delivery(own.send, own.deadline, this.#detachDeadline)
+    const delivery = new Delivery(own.send, own.deadline, this.#detachDeadline, this.#releaseOrder)
     delivery.recordFailure(own.lastError)
     own.recordFailure(own.lastError)
     delivery.retryTime = own.retryTime
     delivery.batch = { ...batch, ...first, id: this.#nextId++, child: {} }
     delivery.batch.settlers.push(delivery)
+    if (own.order && !own.order.released) {
+      delivery.order = this.#partitionOrder.insertBefore(delivery, own.order)
+    }
     Object.assign(batch, second, { child: {} })
     batch.settlers.push(own)
     own.send.add(delivery)
@@ -1844,6 +1742,7 @@ class DrainLoop {
       : new KafkaJSTransactionAbortableError(
           'A custom compression codec failed inside a transaction, which can now only be aborted'
         )
+    setDiagnosticMetadata(surfaced, { code: undefined })
     surfaced.cause = error
     manager.arm(surfaced)
     rejectBatch(batch, surfaced)
@@ -2139,12 +2038,12 @@ const createSendMessages = ({
   budget = new RequestBudget(),
   getGeneration = () => undefined,
   callbacks,
+  partitionOrder = new PartitionOrder(),
 }) => {
   const isIdempotent = () => idempotence !== undefined && idempotence.isEnabled()
   let loop = null
   let loopGeneration
   const plainForces = new Set()
-  const plainOrder = new PlainOrder()
   const customPartitioner = callbacks && !isBuiltIn(partitioner)
   const route = customPartitioner ? callbacks.partitioner(partitioner) : partitioner
 
@@ -2497,6 +2396,7 @@ const createSendMessages = ({
         budget,
         generation,
         callbacks,
+        partitionOrder,
       })
     }
     return loop.send({ acks, timeout, compression, codec, batches })
@@ -2597,7 +2497,7 @@ const createSendMessages = ({
       const delivery = deliveries.get(batch)
       delivery.settled = true
       delivery.currentAttempt?.revoke()
-      plainOrder.release(delivery.order)
+      partitionOrder.release(delivery.order)
       if (!delivery.carried) batch.detach?.()
       if (error !== undefined) failure = failure || error
       else if (value !== undefined) metadata.push(value)
@@ -2644,7 +2544,7 @@ const createSendMessages = ({
         lastError: undefined,
         order: null,
       }
-      delivery.order = plainOrder.enqueue(delivery)
+      delivery.order = partitionOrder.enqueue(delivery)
       deliveries.set(batch, delivery)
     }
     for (const delivery of deliveries.values()) {
@@ -2801,7 +2701,7 @@ const createSendMessages = ({
         order: null,
       }
       if (existing.order && !existing.order.released) {
-        headDelivery.order = plainOrder.insertBefore(headDelivery, existing.order)
+        headDelivery.order = partitionOrder.insertBefore(headDelivery, existing.order)
       }
       deliveries.set(head, headDelivery)
     }
@@ -2834,20 +2734,19 @@ const createSendMessages = ({
     }
 
     /**
-     * Waits until every earlier unwritten head blocking `sent` has written or settled, or until
-     * an unreleased batch in `sent` settles (for example on expiry or forced close).
+     * Waits until an unreleased batch in `sent` becomes the head of its partition's unwritten
+     * queue or settles (for example on expiry or forced close).
      * @param {object[]} sent
-     * @param {object[]} blockers
      * @returns {Promise<void>}
      */
-    const waitForTurn = (sent, blockers) => {
-      const releases = sent
-        .map((batch) => deliveries.get(batch).order)
-        .filter((entry) => entry && !entry.released)
-        .map((entry) => entry.wait())
-      return Promise.race([Promise.all(blockers.map((entry) => entry.wait())), ...releases]).then(
-        ignore
-      )
+    const waitForTurn = (sent) => {
+      const waits = []
+      for (const batch of sent) {
+        const entry = deliveries.get(batch).order
+        if (!entry || entry.released) continue
+        waits.push(partitionOrder.waitTurn(entry))
+      }
+      return waits.length > 0 ? Promise.race(waits).then(ignore) : RESOLVED
     }
 
     /**
@@ -2866,7 +2765,7 @@ const createSendMessages = ({
         expire,
         budget.maxRequestSize,
         generation,
-        plainOrder
+        partitionOrder
       )
       /** The request ended: a batch that settled meanwhile detaches now. @returns {void} */
       const ended = () => {
@@ -2886,7 +2785,7 @@ const createSendMessages = ({
         ended()
         if (generation?.closed) return null
         if (error instanceof ProduceAttemptTooLarge) repartition(sent, error)
-        if (error instanceof ProduceAttemptOutOfOrder) await waitForTurn(sent, error.blockers)
+        if (error instanceof ProduceAttemptOutOfOrder) await waitForTurn(sent)
         // Only the batch whose codec failed settles, with the caller's own error; the others go
         // out again in a request of their own.
         if (error instanceof CodecFailure) settle(error.batch, undefined, error.cause)
@@ -2976,6 +2875,8 @@ const createSendMessages = ({
               if (unsettled.size === 0) return
               const left = []
               const perBroker = new Map()
+              const blocked = []
+              let eligibleCount = 0
               const leave = (lost, error) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
                 if (live.length === 0) return
@@ -2988,23 +2889,30 @@ const createSendMessages = ({
               for (const topic of topics) {
                 const own = headsOf(topic)
                 if (own.length === 0) continue
+                const eligible = []
+                for (const batch of own) {
+                  if (partitionOrder.isHead(deliveries.get(batch).order)) eligible.push(batch)
+                  else blocked.push(batch)
+                }
+                if (eligible.length === 0) continue
+                eligibleCount += eligible.length
                 let lookup
                 try {
                   lookup = leadersOf(
                     topic,
-                    own.map(({ partition }) => partition)
+                    eligible.map(({ partition }) => partition)
                   )
                 } catch (error) {
-                  leave(own, error)
+                  leave(eligible, error)
                   continue
                 }
                 for (const { partition, error } of lookup.failed)
                   leave(
-                    own.filter((batch) => Number(batch.partition) === Number(partition)),
+                    eligible.filter((batch) => Number(batch.partition) === Number(partition)),
                     error
                   )
                 for (const nodeId of keys(lookup.leaders)) {
-                  const candidates = own.filter((batch) =>
+                  const candidates = eligible.filter((batch) =>
                     lookup.leaders[nodeId].some(
                       (partition) => Number(partition) === Number(batch.partition)
                     )
@@ -3024,6 +2932,12 @@ const createSendMessages = ({
                   if (live.length > 0)
                     perBroker.set(broker, [...(perBroker.get(broker) || []), ...live])
                 }
+              }
+              if (eligibleCount === 0 && blocked.length > 0) {
+                await Promise.race(
+                  blocked.map((batch) => partitionOrder.waitTurn(deliveries.get(batch).order))
+                )
+                continue
               }
               const waiting = unsettled.size
               const errors = await Promise.all(
@@ -3077,7 +2991,7 @@ const createSendMessages = ({
         }
       } finally {
         timer.clear()
-        for (const delivery of deliveries.values()) plainOrder.release(delivery.order)
+        for (const delivery of deliveries.values()) partitionOrder.release(delivery.order)
       }
     }
     if (unsettled.size > 0)
