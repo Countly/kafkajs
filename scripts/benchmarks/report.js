@@ -63,10 +63,12 @@ const USAGE =
  * @typedef {{ name: string, command: string[], broker: boolean,
  *   metrics: { key: string, unit: string }[], arms: ('fork'|'kafkajs@2.2.4')[],
  *   adapter?: string, profile?: boolean, namedOnly?: boolean,
- *   diagnostic?: { args: string[], metrics: { key: string, unit: string }[] },
+ *   diagnostic?: { args: string[], metrics: { key: string, unit: string }[],
+ *     expected?: Record<string, number> },
  *   omitted?: { reason: string, decision: string, evidenceRun: string } }} ManifestEntry
  *   `profile` adds one CPU-profiled run per arm; `diagnostic` adds one run per arm with `args`
- *   appended to the command, whose `metrics` are reported from that run alone
+ *   appended to the command, whose `metrics` are reported from that run alone; `expected` names
+ *   the exact value of a metric the row's known case must report (an adapter's check)
  */
 
 /**

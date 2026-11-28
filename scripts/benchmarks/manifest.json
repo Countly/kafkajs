@@ -886,6 +886,215 @@
       "namedOnly": true
     },
     {
+      "name": "compare-produce-throughput-custom-linger0",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--partitions",
+        "12",
+        "--partitioner",
+        "custom",
+        "--fork-linger",
+        "0"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "produceRequestsPerRoundP50", "unit": "requests" },
+          { "key": "produceRequestsPerRoundMax", "unit": "requests" }
+        ]
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
+      "name": "compare-produce-throughput-custom-linger5",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--partitions",
+        "12",
+        "--partitioner",
+        "custom",
+        "--fork-linger",
+        "5"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "produceRequestsPerRoundP50", "unit": "requests" },
+          { "key": "produceRequestsPerRoundMax", "unit": "requests" }
+        ]
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
+      "name": "compare-produce-throughput-custom-concurrent",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--partitions",
+        "12",
+        "--partitioner",
+        "custom",
+        "--concurrency",
+        "4"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "messagesPerProduceRequest", "unit": "messages" }
+        ]
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
+      "name": "compare-produce-throughput-custom-concurrent-idempotent-off",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--partitions",
+        "12",
+        "--partitioner",
+        "custom",
+        "--concurrency",
+        "4",
+        "--fork-idempotent",
+        "false"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "messagesPerProduceRequest", "unit": "messages" }
+        ]
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
+      "name": "compare-produce-throughput-single-send",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--partitions",
+        "1",
+        "--batch",
+        "1"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "produceRequestsPerRoundP50", "unit": "requests" },
+          { "key": "produceRequestsPerRoundMax", "unit": "requests" }
+        ],
+        "expected": { "produceRequestsPerRoundP50": 1 }
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
       "name": "compare-consume-throughput",
       "adapter": "clientCompare",
       "command": [

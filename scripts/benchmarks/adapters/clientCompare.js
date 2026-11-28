@@ -12,12 +12,23 @@
  * others, so what they cost to measure never reaches the rate and CPU of the runs above. A metric
  * in `OPTIONAL_METRICS` is left out of an arm's rows, with a note, only when
  * every run of the arm says its Node cannot measure it; a run that can but did not report it makes
- * the metric, and the arm, an error.
+ * the metric, and the arm, an error. So does a run that did not run with the fork-only overrides
+ * (`--fork-linger`, `--fork-idempotent`) its row's command names, or ignored them on the arm that
+ * must not apply them, and so does a Produce request count of zero or one that differs from the
+ * exact count the row's `diagnostic.expected` gives for its known case: both arms run the real
+ * clients, and a figure the report cannot trust is an error row, never a number.
  */
+const { isDeepStrictEqual } = require('node:util')
 const { readRun, rowsOf } = require('../report')
 
 const RUNS = 5
 const MIN_WINDOW_MS = 30000
+/** Diagnostic metrics that count the Produce requests the probe saw: zero means none was seen. */
+const REQUEST_METRICS = [
+  'produceRequestsPerRoundP50',
+  'produceRequestsPerRoundMax',
+  'messagesPerProduceRequest',
+]
 /**
  * Metrics a run reports only where its Node can measure them: the run's flag that says whether it
  * can, and why the metric is missing when it cannot.
@@ -61,6 +72,100 @@ const valueOf = (command, flag) => {
  * @returns {number|undefined} `(max - min) / median` in percent; undefined for a median of 0
  */
 const spreadOf = ({ median, min, max }) => (median ? ((max - min) / median) * 100 : undefined)
+
+/**
+ * @param {string[]} command
+ * @returns {{ linger?: number, idempotent?: boolean }} the fork-only overrides the command names
+ */
+const overridesOf = (command) => {
+  const linger = valueOf(command, '--fork-linger')
+  const idempotent = valueOf(command, '--fork-idempotent')
+  return {
+    ...(linger !== undefined && { linger: Number(linger) }),
+    ...(idempotent !== undefined && { idempotent: idempotent === 'true' }),
+  }
+}
+
+/**
+ * @param {import('../report').ManifestEntry} entry
+ * @param {string} arm
+ * @param {import('../report').Outcome} outcome
+ * @returns {string|undefined} why a run of the arm did not run with the overrides its row names:
+ *   the fork must report exactly them as `settings.overrides` and nothing as ignored, kafkajs 2.2.4
+ *   exactly them as `settings.ignoredOverrides` and nothing applied; a row that names none expects
+ *   neither key. Every run of the arm counts, the diagnostic one included.
+ */
+const overrideFailure = (entry, arm, outcome) => {
+  const wanted = overridesOf(entry.command)
+  const [applied, ignored] =
+    arm === 'fork' ? ['overrides', 'ignoredOverrides'] : ['ignoredOverrides', 'overrides']
+  for (const [label, { settings }] of labelledRuns(outcome)) {
+    if (
+      !isDeepStrictEqual(settings?.[applied] ?? {}, wanted) ||
+      settings?.[ignored] !== undefined
+    ) {
+      return `${label} of ${arm} reported settings.${applied}=${JSON.stringify(settings?.[applied])} and settings.${ignored}=${JSON.stringify(settings?.[ignored])}, expected ${applied}=${JSON.stringify(wanted)} and no ${ignored}`
+    }
+  }
+  return undefined
+}
+
+/**
+ * @param {import('../report').ManifestEntry} entry
+ * @param {{ metric: string, median?: number }} row a diagnostic row with a number
+ * @returns {string|undefined} why the figure cannot stand: a Produce request count that is not
+ *   positive, or not the exact count `entry.diagnostic.expected` gives for the metric
+ */
+const requestFailure = (entry, { metric, median }) => {
+  if (REQUEST_METRICS.includes(metric) && !(median > 0)) {
+    return `${metric} is ${median}: no Produce request was observed, so the figure is not a measurement`
+  }
+  const expected = entry.diagnostic.expected?.[metric]
+  if (expected !== undefined && median !== expected) {
+    return `${metric} is ${median} where the row's known case expects exactly ${expected}`
+  }
+  return undefined
+}
+
+/**
+ * @param {import('../report').Row[]} rows
+ * @param {string|undefined} reason
+ * @returns {import('../report').Row[]} `rows` with every `valid` or `inconclusive` one made an
+ *   `error` row with `reason`; the rows themselves when there is no reason
+ */
+const asError = (rows, reason) =>
+  reason
+    ? rows.map((row) => (row.status === 'error' ? row : { ...row, status: 'error', reason }))
+    : rows
+
+/**
+ * @param {import('../report').Outcome} outcome
+ * @returns {[string, object][]} each output of the arm with its label: its runs in order, then its
+ *   diagnostic run when it has one
+ */
+const labelledRuns = ({ outputs, diagnostic }) => [
+  ...outputs.map((output, i) => [`run ${i + 1}`, output]),
+  ...(diagnostic?.output ? [['the diagnostic run', diagnostic.output]] : []),
+]
+
+/**
+ * @param {import('../report').Outcome} outcome
+ * @returns {string|undefined} the partitions each broker led at the start of each run that reports
+ *   it (broker id, a colon, partitions; every run has its own topic), undefined when none does
+ */
+const leadersNote = (outcome) => {
+  const seen = labelledRuns(outcome).filter(([, output]) => output.leaders)
+  if (seen.length === 0) return undefined
+  const text = seen
+    .map(
+      ([label, { leaders }]) =>
+        `${label} ${Object.entries(leaders)
+          .map(([broker, partitions]) => `${broker}:${partitions}`)
+          .join(' ')}`
+    )
+    .join('; ')
+  return `partition leaders at the start of each run, broker id:partitions (every run creates a fresh topic, so placement can differ between runs and arms): ${text}`
+}
 
 /**
  * The wall-clock seconds a compare row is planned to take with both arms: a produce row by its
@@ -151,19 +256,24 @@ const notesOf = (output, workload) => {
  * @param {import('../report').Outcome} outcome
  * @returns {import('../report').Row[]} the rows of `entry.diagnostic.metrics` from the arm's one
  *   diagnostic run (`runs` 1, median, minimum and maximum the one value): `error` rows with the
- *   reason when that run or the arm failed, `inconclusive` when its window is under 30 s; none
- *   for an entry without `diagnostic`
+ *   reason when that run or the arm failed, or when a Produce request count is zero or not the
+ *   exact count the entry expects, `inconclusive` when its window is under 30 s; none for an entry
+ *   without `diagnostic`
  */
 const diagnosticRows = (entry, arm, { error, diagnostic }) => {
   if (!entry.diagnostic) return []
   const output = diagnostic?.output
   const failure = output ? undefined : (diagnostic?.error ?? `no diagnostic run: ${error}`)
-  const result = rowsOf(
+  const counted = rowsOf(
     { ...entry, metrics: entry.diagnostic.metrics },
     arm,
     { outputs: output ? [output] : [], error: failure },
     1
   )
+  const result = counted.map((row) => {
+    const reason = row.status === 'valid' ? requestFailure(entry, row) : undefined
+    return reason ? { ...row, status: 'error', reason } : row
+  })
   if (!output || output.elapsedMs >= MIN_WINDOW_MS) return result
   const reason = `diagnostic window ${output.elapsedMs} ms is under ${MIN_WINDOW_MS} ms`
   return result.map((row) =>
@@ -179,7 +289,9 @@ const diagnosticRows = (entry, arm, { error, diagnostic }) => {
  * @returns {{ rows: import('../report').Row[], detail: import('../report').Detail }} the plain
  *   rows, `inconclusive` when a run's window is under 30 s, then the diagnostic rows, and the arm's
  *   spread table (of the plain rows) and notes; an optional metric that every run says it cannot
- *   measure has no row, and an error row, a diagnostic one included, makes the arm an error
+ *   measure has no row, and an error row, a diagnostic one included, makes the arm an error. A run
+ *   whose reported overrides are not the ones its row names (see `overrideFailure`) makes every
+ *   row of the arm an error row
  */
 const rows = (entry, arm, outcome, runs) => {
   const absent = entry.metrics
@@ -205,11 +317,15 @@ const rows = (entry, arm, outcome, runs) => {
       : `every run measured at least ${MIN_WINDOW_MS} ms after its warm-up`,
   }
   const reason = short.length ? `measured window ${window.detail}` : undefined
-  const result = plain.map((row) =>
-    row.status === 'valid' && reason ? { ...row, status: 'inconclusive', reason } : row
+  const mismatch = outcome.error ? undefined : overrideFailure(entry, arm, outcome)
+  const result = asError(
+    plain.map((row) =>
+      row.status === 'valid' && reason ? { ...row, status: 'inconclusive', reason } : row
+    ),
+    mismatch
   )
   const numbered = result.filter((row) => row.median !== undefined)
-  const diagnostic = diagnosticRows(entry, arm, outcome)
+  const diagnostic = asError(diagnosticRows(entry, arm, outcome), mismatch)
   const failed =
     outcome.error ?? [...result, ...diagnostic].find((row) => row.status === 'error')?.reason
   const status = failed ? 'error' : reason ? 'inconclusive' : 'valid'
@@ -223,6 +339,7 @@ const rows = (entry, arm, outcome, runs) => {
       ...(outcome.outputs.length
         ? notesOf(outcome.outputs[0], valueOf(entry.command, '--workload'))
         : []),
+      ...[leadersNote(outcome)].filter(Boolean),
       ...absent.map((key) => `${key}: not reported, ${OPTIONAL_METRICS[key].reason}`),
       ...(outcome.profile
         ? [`CPU profile (one extra run, not in the medians): ${outcome.profile}`]

@@ -10,13 +10,18 @@
  *          [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip]
  *          [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index]
  *          [--headers N] [--partitioner default|custom] [--value-type buffer|string]
- *          [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--brokers host:port,...]
+ *          [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on]
+ *          [--brokers host:port,...]
  * `--client` is an npm install prefix that holds `node_modules/<package>`. Defaults: 20000 messages
  * for `produce-latency`, 200000 for the others, 200 bytes per message, 3 partitions, no
  * compression, each package's own consumer defaults, the three brokers of docker-compose.yml.
  * Shape flags of `produce-throughput`: `--batch N` puts N records in each send (500 by default);
  * `--unawaited N` instead issues N one-record sends without awaiting any, then awaits them all (it
- * excludes `--batch`), so a producer that batches sends over time joins them; `--keys index` gives
+ * excludes `--batch`), so a producer that batches sends over time joins them; `--concurrency N` runs
+ * N independent loops, each awaiting its own send of `--batch` records (500 by default) before it
+ * issues the next, so up to N sends are in flight at once, to the same partitions, and a later send
+ * reaches a partition while an earlier batch of it is unanswered (it excludes `--unawaited`, whose
+ * round issues every send in one tick and waits for all of them); `--keys index` gives
  * record `n` of the measured window a key that is `n` written in seven digits, so the partitioner
  * places it by key and every key is as long as every other, and without it records have no key;
  * `--headers N` gives every record, the first send included, N string headers. `--partitioner
@@ -28,19 +33,23 @@
  * every other produce-throughput run walks the corpus, the walk starting again at the first record
  * when the measured window starts. `--compression gzip` uses the built-in codec both packages ship
  * (`node:zlib`).
- * `--fork-linger N` and `--fork-idempotent true|false` (produce-throughput only, not with
- * `--settings same`) replace the fork's default `linger` (ms) or `idempotent` and nothing else; the
- * run of kafkajs 2.2.4 ignores them and says so, since it has no linger and is not idempotent by
- * default. The run reports what each arm applied or ignored as `settings.overrides` or
- * `settings.ignoredOverrides`.
+ * `--fork-linger N` (an integer from 0 to 2147483647, the longest timer delay) and
+ * `--fork-idempotent true|false` (produce-throughput only, not with `--settings same`) replace the
+ * fork's default `linger` (ms) or `idempotent` and nothing else; the run of kafkajs 2.2.4 ignores
+ * them and says so, since it has no linger and is not idempotent by default. The run reports what
+ * each arm applied or ignored as `settings.overrides` or `settings.ignoredOverrides`, and the
+ * brokers that lead the topic's partitions as `leaders` (broker id to partition count).
  * `--probe on` (produce-throughput only) adds what costs the run something to measure: the time of
  * each `send()` call, the peak memory and the garbage collections of the measured window (a
  * collection counts, with its whole pause, when it started inside the window), and the Produce
  * requests each round (one awaited round of sends) took, counted from the producer's own
  * `producer.network.request` event, which both packages emit and which names no partitions, so the
- * partition batches per request are not counted. A probed run takes the window's two marks and its
- * elapsed time from the performance clock, the clock the collection entries are on, so its rate and
- * its collections share one pair of readings; a run without it stays on the monotonic clock and
+ * partition batches per request are not counted. A probed run fails when a round (with
+ * `--concurrency`, the whole window) completed no Produce request: the event did not reach the
+ * probe, and a count of zero would read as a measurement. A probed run takes the window's two marks
+ * and its elapsed time from the performance clock, the clock the collection entries are on, so its
+ * rate and its collections share one pair of readings; a run without it stays on the monotonic
+ * clock and
  * adds no clock read, timer, observer or event listener of its own; the timed window still reads
  * its clock once per round, as it always did. `--partitioner custom` starts its count again at 0
  * when the measured window starts, like the record numbering.
@@ -68,7 +77,9 @@
  * (the largest of the readings taken every 100 ms and at the window's two ends) and the garbage
  * collections of any kind that started in the window, as a count and a total pause (ms) per
  * 10,000 messages, and `produceRequestsPerRoundP50` and `produceRequestsPerRoundMax` (the median
- * and the most Produce requests completed in one round); `consume-throughput` messagesPerSecond,
+ * and the most Produce requests completed in one round; absent with `--concurrency`, which has no
+ * rounds) and `messagesPerProduceRequest` (the messages of the window per Produce request
+ * completed in it); `consume-throughput` messagesPerSecond,
  * cpuMicrosPerMessage (user plus system), event-loop delay p50, p99 and max (ms), Fetch requests,
  * bytes and messages per Fetch, all over the measured window, plus the Fetch version, the passes
  * and the LZ4 codec. A consume run also
@@ -113,6 +124,8 @@ const KEY_MODES = ['index']
 const PARTITIONERS = ['default', 'custom']
 const PROBE_MODES = ['on']
 const IDEMPOTENT_MODES = ['true', 'false']
+/** The longest `linger` (ms) the fork's producer accepts: the longest timer delay. */
+const MAX_LINGER_MS = 2147483647
 /** The package name of the fork, the only arm the `--fork-*` flags apply to. */
 const FORK_PACKAGE = '@countly/kafkajs'
 /** Digits of a `--keys index` key, so every key has the same length. */
@@ -147,6 +160,7 @@ const FLAGS = [
   '--headers',
   '--partitioner',
   '--value-type',
+  '--concurrency',
   '--fork-linger',
   '--fork-idempotent',
   '--probe',
@@ -160,12 +174,13 @@ const APPLIES_TO = {
   '--headers': ['produce-throughput'],
   '--partitioner': ['produce-throughput'],
   '--value-type': ['produce-latency', 'produce-throughput'],
+  '--concurrency': ['produce-throughput'],
   '--fork-linger': ['produce-throughput'],
   '--fork-idempotent': ['produce-throughput'],
   '--probe': ['produce-throughput'],
 }
 const USAGE =
-  'usage: node scripts/benchmarks/clientCompare.js --client <dir> --package <name> --workload <produce-latency|produce-throughput|consume-throughput> [--messages N] [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip] [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index] [--headers N] [--partitioner default|custom] [--value-type buffer|string] [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--brokers host:port,...]'
+  'usage: node scripts/benchmarks/clientCompare.js --client <dir> --package <name> --workload <produce-latency|produce-throughput|consume-throughput> [--messages N] [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip] [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index] [--headers N] [--partitioner default|custom] [--value-type buffer|string] [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--brokers host:port,...]'
 
 /**
  * The one explicit consumer configuration of `--settings same`: kafkajs 2.2.4's defaults, with the
@@ -308,13 +323,17 @@ const positive = (text) => {
 
 /**
  * @param {string|undefined} text
+ * @param {number} max the largest value allowed
  * @returns {number|undefined} the integer (0 included) `text` holds, undefined when absent
- * @throws {UsageError} when present and not written as a non-negative integer
+ * @throws {UsageError} when present and not written as an integer from 0 to `max`, digits only (a
+ *   longer digit string would round to a different number)
  */
-const nonNegative = (text) => {
+const nonNegative = (text, max) => {
   if (text === undefined) return undefined
   if (!/^\d+$/.test(text)) throw new UsageError(USAGE)
-  return Number(text)
+  const n = Number(text)
+  if (!Number.isSafeInteger(n) || n > max) throw new UsageError(USAGE)
+  return n
 }
 
 /**
@@ -323,13 +342,15 @@ const nonNegative = (text) => {
  *   durationMs: number|null, size: number, partitions: number, compression: 'none'|'lz4'|'gzip',
  *   settings: 'defaults'|'same', passes: number, batch?: number, unawaited?: number,
  *   keys?: 'index', headers?: number, partitioner?: 'default'|'custom',
- *   valueType?: 'buffer'|'string', forkLinger?: number, forkIdempotent?: boolean, probe?: 'on',
- *   brokers: string[] }} the optional fields are absent unless their flag was given
+ *   valueType?: 'buffer'|'string', concurrency?: number, forkLinger?: number,
+ *   forkIdempotent?: boolean, probe?: 'on', brokers: string[] }} the optional fields are
+ *   `undefined` unless their flag was given
  * @throws {UsageError} for a missing, repeated or unknown flag, an unknown workload, compression,
  *   settings, key mode, partitioner, value type, idempotence or probe mode, a count that is not a
- *   positive integer (a linger that is not a non-negative one), `--duration-ms` with `--messages`,
- *   a flag on a workload it does not apply to, `--batch` with `--unawaited`, or `--partitioner
- *   custom`, `--fork-linger` or `--fork-idempotent` with `--settings same`
+ *   positive integer (a linger that is not an integer from 0 to `MAX_LINGER_MS`),
+ *   `--duration-ms` with `--messages`, a flag on a workload it does not apply to, `--batch` or
+ *   `--concurrency` with `--unawaited`, or `--partitioner custom`, `--fork-linger` or
+ *   `--fork-idempotent` with `--settings same`
  */
 const parseArgs = (argv) => {
   const flags = {}
@@ -369,6 +390,7 @@ const parseArgs = (argv) => {
   const forkFlagged = flags['--fork-linger'] !== undefined || idempotent !== undefined
   const conflicting =
     (flags['--batch'] !== undefined && flags['--unawaited'] !== undefined) ||
+    (flags['--concurrency'] !== undefined && flags['--unawaited'] !== undefined) ||
     (partitioner === 'custom' && settings === 'same') ||
     (forkFlagged && settings === 'same')
   if (
@@ -397,7 +419,8 @@ const parseArgs = (argv) => {
     headers: positive(flags['--headers']),
     partitioner,
     valueType,
-    forkLinger: nonNegative(flags['--fork-linger']),
+    concurrency: positive(flags['--concurrency']),
+    forkLinger: nonNegative(flags['--fork-linger'], MAX_LINGER_MS),
     forkIdempotent: idempotent === undefined ? undefined : idempotent === 'true',
     probe,
     brokers: (flags['--brokers'] ?? DEFAULT_BROKERS).split(','),
@@ -778,19 +801,46 @@ const withProducer = async (kafka, work, config = {}) => {
 }
 
 /**
- * Repeats `send` until `ms` milliseconds of `clock` have passed since `started`.
+ * Repeats `send` in `lanes` independent loops, each awaiting its own send before it issues the next,
+ * until `ms` milliseconds of `clock` have passed since `started`.
  * @param {() => bigint|number} clock the monotonic clock (ns, the default) or the performance
  *   clock (ms, with `unitsPerMs` 1)
  * @param {bigint|number} started a reading of `clock`
  * @param {number} ms
  * @param {() => Promise<number>} send one send; resolves to the messages it carried
  * @param {number} [unitsPerMs] the readings of `clock` in one millisecond
- * @returns {Promise<number>} the messages sent
+ * @param {number} [lanes] how many loops run together, so how many sends overlap
+ * @returns {Promise<number>} the messages sent by every lane
  */
-const sendFor = async (clock, started, ms, send, unitsPerMs = 1e6) => {
-  let sent = 0
-  while (Number(clock() - started) / unitsPerMs < ms) sent += await send()
-  return sent
+const sendFor = async (clock, started, ms, send, unitsPerMs = 1e6, lanes = 1) => {
+  const lane = async () => {
+    let sent = 0
+    while (Number(clock() - started) / unitsPerMs < ms) sent += await send()
+    return sent
+  }
+  const sent = await Promise.all(Array.from({ length: lanes }, lane))
+  return sent.reduce((sum, count) => sum + count, 0)
+}
+
+/**
+ * Sends `messages` messages in sends of at most `perSend`, `lanes` loops at a time: a loop takes its
+ * share of the messages before it sends, so the loops never send more than `messages` together.
+ * @param {number} messages
+ * @param {number} perSend
+ * @param {(limit: number) => Promise<number>} send one send of at most `limit` messages
+ * @param {number} lanes
+ * @returns {Promise<void>}
+ */
+const sendCount = async (messages, perSend, send, lanes) => {
+  let taken = 0
+  const lane = async () => {
+    while (taken < messages) {
+      const count = Math.min(perSend, messages - taken)
+      taken += count
+      await send(count)
+    }
+  }
+  await Promise.all(Array.from({ length: lanes }, lane))
 }
 
 /**
@@ -802,9 +852,12 @@ const sendFor = async (clock, started, ms, send, unitsPerMs = 1e6) => {
  * registers the observer, takes a memory reading and starts the sampling timer, so its reading and
  * `finish()`'s are the two endpoint samples, taken immediately outside the window; the timer's
  * readings fall inside it. Nothing is kept per call (the times go into a fixed-size histogram)
- * and `close()` releases the sampling timer and the collection observer when a run fails before
- * `finish()`. It also counts the Produce requests the producer completed in each round (`watch`,
- * `beginRound`, `endRound`), keeping one counter per distinct count rather than one entry per round.
+ * and `close()` releases the sampling timer, the collection observer and the request listener, also
+ * when a run fails before `finish()`. It also counts the Produce requests the producer completed
+ * in the window and in each round (`watch`, `beginRound`, `endRound`), keeping one counter per
+ * distinct count rather than one entry per round. A round, or a window, in which the producer sent
+ * messages but the listener saw no Produce request is not a measurement of zero requests: the
+ * event did not reach the probe, and `finish()` rejects.
  */
 class ProduceProbe {
   #timing
@@ -814,8 +867,10 @@ class ProduceProbe {
   #peakArrayBuffers = 0
   #timer = null
   #gcs = null
+  #unsubscribe = null
   #requests = 0
   #roundFrom = null
+  #unobservedRounds = 0
   /** @type {Map<number, number>} rounds by the number of Produce requests they took */
   #rounds = new Map()
 
@@ -831,11 +886,13 @@ class ProduceProbe {
 
   /**
    * Starts counting the Produce requests the producer completes (its `request` instrumentation
-   * event, which kafkajs 2.2.4 and the fork both emit) while the window is open.
-   * @param {{ on: Function, events: { REQUEST: string } }} producer
+   * event, which kafkajs 2.2.4 and the fork both emit, each before the send that carried the
+   * request resolves) while the window is open; `close()` removes the listener.
+   * @param {{ on: (event: string, listener: Function) => () => void,
+   *   events: { REQUEST: string } }} producer `on` returns the function that removes the listener
    */
   watch(producer) {
-    producer.on(producer.events.REQUEST, ({ payload }) => {
+    this.#unsubscribe = producer.on(producer.events.REQUEST, ({ payload }) => {
       if (this.#measuring && payload.apiName === 'Produce') this.#requests++
     })
   }
@@ -850,6 +907,7 @@ class ProduceProbe {
     if (this.#roundFrom === null) return
     const requests = this.#requests - this.#roundFrom
     this.#roundFrom = null
+    if (requests === 0) this.#unobservedRounds++
     this.#rounds.set(requests, (this.#rounds.get(requests) ?? 0) + 1)
   }
 
@@ -890,10 +948,14 @@ class ProduceProbe {
    * @param {number} messages the messages sent in the window
    * @returns {Promise<{ sendCallMicrosP50: number, sendCallMicrosP99: number, peakRssBytes: number,
    *   peakArrayBuffers: number, gcCountPer10kMessages: number, gcPauseMsPer10kMessages: number,
-   *   produceRequestsPerRoundP50?: number, produceRequestsPerRoundMax?: number }>} the two request
-   *   figures are absent when no round was counted
+   *   messagesPerProduceRequest: number, produceRequestsPerRoundP50?: number,
+   *   produceRequestsPerRoundMax?: number }>} the two per-round figures are absent when no round
+   *   was counted
+   * @throws {Error} when messages were sent in the window and a round of it (or, without rounds,
+   *   the whole window) saw no Produce request
    */
   async finish(messages) {
+    this.#assertObserved(messages)
     this.#stopSampling()
     this.#sample()
     const { count, pauseMs } = await this.#gcs.result()
@@ -905,15 +967,34 @@ class ProduceProbe {
       peakArrayBuffers: this.#peakArrayBuffers,
       gcCountPer10kMessages: (count * 10000) / messages,
       gcPauseMsPer10kMessages: (pauseMs * 10000) / messages,
+      messagesPerProduceRequest: messages / this.#requests,
       ...perRound,
     }
   }
 
-  /** Stops sampling and recording without a result. */
+  /** Stops sampling and recording, and stops listening for requests, without a result. */
   close() {
     this.#measuring = false
     this.#stopSampling()
     this.#gcs?.close()
+    this.#unsubscribe?.()
+    this.#unsubscribe = null
+  }
+
+  /**
+   * @param {number} messages the messages sent in the window
+   * @throws {Error} when `messages` is positive and a round, or the window, saw no Produce request
+   */
+  #assertObserved(messages) {
+    if (messages > 0 && (this.#unobservedRounds > 0 || this.#requests === 0)) {
+      const where =
+        this.#unobservedRounds > 0
+          ? `${this.#unobservedRounds} of its rounds`
+          : 'the whole measured window'
+      throw new Error(
+        `no Produce request was observed in ${where} although messages were sent: the producer's request event did not reach the probe in time or did not name the API as Produce`
+      )
+    }
   }
 
   #stopSampling() {
@@ -1003,8 +1084,10 @@ const produceLatency = (
 
 /**
  * Batched sends of `batch` messages (`BATCH` by default) one after the other, or with `unawaited`
- * rounds of that many one-record sends issued without awaiting any and then all awaited, after an
- * untimed warm-up: one send that pays for metadata, or `WARMUP_MS` of batches with `durationMs`.
+ * rounds of that many one-record sends issued without awaiting any and then all awaited, or with
+ * `concurrency` that many loops of them running together (each awaits its own send, so the sends
+ * overlap and share no round), after an untimed warm-up: one send that pays for metadata, or
+ * `WARMUP_MS` of batches with `durationMs`.
  * With `durationMs` the measured window is that long; otherwise it is `messages` messages. With
  * `keys` message `n` of the window carries the key `keyOf(n)`, and with `headers` every message,
  * the first send included, carries that many string headers; the numbering starts at 0 when the
@@ -1023,18 +1106,20 @@ const produceLatency = (
  * @param {object} kafka
  * @param {object} target topic and codec of every send
  * @param {{ messages: number, durationMs: number|null, values: (Buffer|string)[],
- *   producerSettings: object, batch?: number, unawaited?: number, keys?: 'index',
- *   headers?: number, partitioner?: 'default'|'custom', valueType?: 'buffer'|'string',
- *   probe?: 'on', routing?: { reset: () => void } }} options
+ *   producerSettings: object, batch?: number, unawaited?: number, concurrency?: number,
+ *   keys?: 'index', headers?: number, partitioner?: 'default'|'custom',
+ *   valueType?: 'buffer'|'string', probe?: 'on', routing?: { reset: () => void } }} options
  * @param {Timing} timing
  * @returns {Promise<object>} messagesPerSecond, cpuMicrosPerMessage, measuredMessages, elapsedMs
  *   and, with `probe`, the probe's metrics
+ * @throws {Error} with `probe`, when the producer sent messages in the window and the probe saw no
+ *   Produce request in a round (or, with `concurrency`, in the window)
  */
 const produceThroughput = (kafka, target, options, timing) =>
   withProducer(
     kafka,
     async (producer) => {
-      const { messages, durationMs, values, batch = BATCH, unawaited } = options
+      const { messages, durationMs, values, batch = BATCH, unawaited, concurrency = 1 } = options
       const { now, performanceNow, cpuUsage } = timing
       const shape = {
         keyed: options.keys !== undefined,
@@ -1048,6 +1133,7 @@ const produceThroughput = (kafka, target, options, timing) =>
         options.headers,
         options.partitioner,
         options.valueType,
+        options.concurrency,
       ].some((flag) => flag !== undefined)
       const repeatsFirstValues = durationMs !== null && !flagged
       let issued = 0
@@ -1068,18 +1154,20 @@ const produceThroughput = (kafka, target, options, timing) =>
         return sending
       }
       const perRound = unawaited ?? batch
+      // Overlapping loops have no round: one loop's requests cannot be told from another's.
+      const rounds = probe !== null && concurrency === 1
       const send = async (limit = Infinity) => {
         const count = Math.min(perRound, limit)
-        probe?.beginRound()
+        if (rounds) probe.beginRound()
         if (unawaited) await Promise.all(Array.from({ length: count }, () => call(1)))
         else await call(count)
-        probe?.endRound()
+        if (rounds) probe.endRound()
         return count
       }
       try {
         probe?.watch(producer)
         await call(1)
-        if (durationMs !== null) await sendFor(now, now(), WARMUP_MS, send)
+        if (durationMs !== null) await sendFor(now, now(), WARMUP_MS, send, 1e6, concurrency)
         issued = 0
         options.routing?.reset()
         probe?.start()
@@ -1089,10 +1177,16 @@ const produceThroughput = (kafka, target, options, timing) =>
         const cpu = cpuUsage()
         let measuredMessages = messages
         if (durationMs !== null) {
-          measuredMessages = await sendFor(clock, started, durationMs, send, unitsPerMs)
+          measuredMessages = await sendFor(
+            clock,
+            started,
+            durationMs,
+            send,
+            unitsPerMs,
+            concurrency
+          )
         } else {
-          let left = messages
-          while (left > 0) left -= await send(left)
+          await sendCount(messages, perRound, send, concurrency)
         }
         const ended = clock()
         probe?.stop(ended)
@@ -1265,7 +1359,8 @@ const consumeThroughput = async (kafka, target, options, timing) => {
  * @param {string} topic
  * @param {number} partitions
  * @param {Timing} timing
- * @returns {Promise<void>}
+ * @returns {Promise<Record<number, number>>} the partitions each broker leads, by broker id, in the
+ *   answer that showed every partition led
  * @throws {Error} the last error, or a leaderless answer, once `LEADER_WAIT_MS` have passed
  */
 const waitForLeaders = async (admin, topic, partitions, { now, sleep }) => {
@@ -1275,7 +1370,11 @@ const waitForLeaders = async (admin, topic, partitions, { now, sleep }) => {
     try {
       const [metadata] = (await admin.fetchTopicMetadata({ topics: [topic] })).topics
       const led = metadata.partitions.filter(({ leader }) => leader >= 0).length
-      if (led === partitions) return
+      if (led === partitions) {
+        const leaders = {}
+        for (const { leader } of metadata.partitions) leaders[leader] = (leaders[leader] ?? 0) + 1
+        return leaders
+      }
       failure = new Error(`${topic} has leaders for ${led} of ${partitions} partitions`)
     } catch (error) {
       failure = error
@@ -1322,7 +1421,7 @@ const RUNNERS = {
  * @param {string} workload one of `WORKLOADS`
  * @param {{ messages: number, durationMs?: number|null, size: number, partitions?: number,
  *   compression?: 'none'|'lz4'|'gzip', settings?: 'defaults'|'same', passes?: number,
- *   batch?: number, unawaited?: number, keys?: 'index', headers?: number,
+ *   batch?: number, unawaited?: number, concurrency?: number, keys?: 'index', headers?: number,
  *   partitioner?: 'default'|'custom', valueType?: 'buffer'|'string', forkLinger?: number,
  *   forkIdempotent?: boolean, probe?: 'on', brokers: string[] }} options `forkLinger` and
  *   `forkIdempotent` become the producer's `linger` and `idempotent` on the fork (client name
@@ -1331,15 +1430,16 @@ const RUNNERS = {
  * @returns {Promise<object>} the workload's metrics, with the consumer (consume) or producer
  *   (produce) `settings` in force (the fork's `forkLinger` and `forkIdempotent` as
  *   `settings.overrides`, any other package's as `settings.ignoredOverrides`), an LZ4 or gzip
- *   run's `codec`, and, when any of `batch`,
- *   `unawaited`, `keys`, `headers`, `partitioner` or `valueType` was given, those as `shape`
+ *   run's `codec`, when any of `batch`, `unawaited`, `concurrency`, `keys`, `headers`,
+ *   `partitioner` or `valueType` was given, those as `shape`, and, for `produce-throughput`, the
+ *   partitions each broker led when the run started, as `leaders`
  * @throws {Error} for an unknown workload, or whatever the client throws
  */
 const runWorkload = async (client, workload, options, timing = {}) => {
   if (!RUNNERS[workload]) throw new Error(`unknown workload ${workload}`)
   const { Kafka, logLevel } = client
   const { partitions = DEFAULT_PARTITIONS, compression = 'none', settings = 'defaults' } = options
-  const { batch, unawaited, keys, headers, partitioner, valueType } = options
+  const { batch, unawaited, concurrency, keys, headers, partitioner, valueType } = options
   const consume = workload === 'consume-throughput'
   const codec = codecOf(client, compression)
   const kafka = new Kafka({
@@ -1371,7 +1471,7 @@ const runWorkload = async (client, workload, options, timing = {}) => {
     ...(forked && requested),
   }
   const shape = Object.fromEntries(
-    Object.entries({ batch, unawaited, keys, headers, partitioner, valueType }).filter(
+    Object.entries({ batch, unawaited, concurrency, keys, headers, partitioner, valueType }).filter(
       ([, value]) => value !== undefined
     )
   )
@@ -1407,7 +1507,7 @@ const runWorkload = async (client, workload, options, timing = {}) => {
         ],
         waitForLeaders: false,
       })
-      await waitForLeaders(admin, topic, partitions, clock)
+      const leaders = await waitForLeaders(admin, topic, partitions, clock)
       const pool = valuePool(options.size)
       const values = valueType === 'string' ? pool.map((value) => value.toString()) : pool
       const run = {
@@ -1426,6 +1526,7 @@ const runWorkload = async (client, workload, options, timing = {}) => {
         settings: inForce,
         ...(codec && { codec }),
         ...(Object.keys(shape).length > 0 && { shape }),
+        ...(workload === 'produce-throughput' && { leaders }),
       }
     } finally {
       if (consume) {

@@ -2,6 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const yaml = require('js-yaml')
 const adapter = require('../adapters/clientCompare')
+const { PRODUCER_DEFAULTS } = require('../clientCompare')
 const manifest = require('../manifest.json')
 const { RequestBudget, encodedBound } = require('../../../src/producer/state/recordSize')
 const { Types } = require('../../../src/protocol/message/compression')
@@ -109,6 +110,11 @@ describe('Benchmark report clientCompare adapter', () => {
         'compare-produce-throughput-12p-keyed-idempotent-off': produce('200', 'none', '12'),
         'compare-produce-throughput-fanout-100p-idempotent-off': produce('50', 'none', '100'),
         'compare-produce-throughput-custom-idempotent-off': produce('200', 'none', '12'),
+        'compare-produce-throughput-custom-linger0': produce('200', 'none', '12'),
+        'compare-produce-throughput-custom-linger5': produce('200', 'none', '12'),
+        'compare-produce-throughput-custom-concurrent': produce('200', 'none', '12'),
+        'compare-produce-throughput-custom-concurrent-idempotent-off': produce('200', 'none', '12'),
+        'compare-produce-throughput-single-send': produce('200', 'none', '1'),
         'compare-consume-throughput': ['consume-throughput', '200', 'none', '3', 'defaults'],
         'compare-consume-throughput-same': ['consume-throughput', '200', 'none', '3', 'same'],
         'compare-consume-throughput-1k': ['consume-throughput', '1024', 'none', '3', 'defaults'],
@@ -164,6 +170,7 @@ describe('Benchmark report clientCompare adapter', () => {
         '--headers',
         '--partitioner',
         '--value-type',
+        '--concurrency',
       ]
       const extras = (name) => {
         const row = compareRows.find((candidate) => candidate.name === name)
@@ -199,6 +206,17 @@ describe('Benchmark report clientCompare adapter', () => {
         'compare-produce-throughput-12p-keyed-idempotent-off': { '--keys': 'index' },
         'compare-produce-throughput-fanout-100p-idempotent-off': { '--keys': 'index' },
         'compare-produce-throughput-custom-idempotent-off': { '--partitioner': 'custom' },
+        'compare-produce-throughput-custom-linger0': { '--partitioner': 'custom' },
+        'compare-produce-throughput-custom-linger5': { '--partitioner': 'custom' },
+        'compare-produce-throughput-custom-concurrent': {
+          '--partitioner': 'custom',
+          '--concurrency': '4',
+        },
+        'compare-produce-throughput-custom-concurrent-idempotent-off': {
+          '--partitioner': 'custom',
+          '--concurrency': '4',
+        },
+        'compare-produce-throughput-single-send': { '--batch': '1' },
       })
     })
 
@@ -277,10 +295,17 @@ describe('Benchmark report clientCompare adapter', () => {
       expect(sizeOf('compare-produce-throughput-17k')).toBe(16384 + 1024)
     })
 
-    test('every produce-throughput row measures rate, CPU and window in its five runs, and the send-call, memory and garbage-collection metrics in one extra run with --probe on that no command carries', () => {
+    test('every produce-throughput row measures rate, CPU and window in its five runs, and the send-call, memory, garbage-collection and Produce request metrics in one extra run with --probe on that no command carries, per round without --concurrency and per message of the window with it', () => {
       const produceRows = compareRows.filter(
         (row) => valueOf(row.command, '--workload') === 'produce-throughput'
       )
+      const requestMetrics = (row) =>
+        row.command.includes('--concurrency')
+          ? [{ key: 'messagesPerProduceRequest', unit: 'messages' }]
+          : [
+              { key: 'produceRequestsPerRoundP50', unit: 'requests' },
+              { key: 'produceRequestsPerRoundMax', unit: 'requests' },
+            ]
 
       expect(produceRows.length).toBeGreaterThan(0)
       for (const row of produceRows) {
@@ -293,7 +318,7 @@ describe('Benchmark report clientCompare adapter', () => {
           ],
           false,
         ])
-        expect([row.name, row.diagnostic]).toEqual([
+        expect([row.name, { ...row.diagnostic, expected: undefined }]).toEqual([
           row.name,
           {
             args: ['--probe', 'on'],
@@ -304,9 +329,9 @@ describe('Benchmark report clientCompare adapter', () => {
               { key: 'peakArrayBuffers', unit: 'bytes' },
               { key: 'gcCountPer10kMessages', unit: 'collections' },
               { key: 'gcPauseMsPer10kMessages', unit: 'ms' },
-              { key: 'produceRequestsPerRoundP50', unit: 'requests' },
-              { key: 'produceRequestsPerRoundMax', unit: 'requests' },
+              ...requestMetrics(row),
             ],
+            expected: undefined,
           },
         ])
       }
@@ -385,6 +410,11 @@ describe('Benchmark report clientCompare adapter', () => {
         'compare-produce-throughput-12p-keyed-idempotent-off',
         'compare-produce-throughput-fanout-100p-idempotent-off',
         'compare-produce-throughput-custom-idempotent-off',
+        'compare-produce-throughput-custom-linger0',
+        'compare-produce-throughput-custom-linger5',
+        'compare-produce-throughput-custom-concurrent',
+        'compare-produce-throughput-custom-concurrent-idempotent-off',
+        'compare-produce-throughput-single-send',
       ])
       expect(compareRows.filter((row) => 'namedOnly' in row && row.namedOnly !== true)).toEqual([])
     })
@@ -413,20 +443,108 @@ describe('Benchmark report clientCompare adapter', () => {
       }
     })
 
-    test('only the three -idempotent-off rows set a fork-only flag, --fork-idempotent false, and no row sets --fork-linger', () => {
+    test('only the four -idempotent-off rows set --fork-idempotent false and only the two -linger rows set --fork-linger, 0 and 5', () => {
       const withFlag = (flag) =>
         compareRows
           .filter((row) => row.command.includes(flag))
           .map((row) => [row.name, valueOf(row.command, flag)])
 
-      expect(withFlag('--fork-linger')).toEqual([])
+      expect(withFlag('--fork-linger')).toEqual([
+        ['compare-produce-throughput-custom-linger0', '0'],
+        ['compare-produce-throughput-custom-linger5', '5'],
+      ])
       expect(withFlag('--fork-idempotent')).toEqual(
         [
           'compare-produce-throughput-12p-keyed-idempotent-off',
           'compare-produce-throughput-fanout-100p-idempotent-off',
           'compare-produce-throughput-custom-idempotent-off',
+          'compare-produce-throughput-custom-concurrent-idempotent-off',
         ].map((name) => [name, 'false'])
       )
+    })
+
+    test('the -linger0 and -linger5 rows are the -custom row with only --fork-linger added, 0 and 5, and the one awaited send of each round leaves every batch under the producer batch size, so the 5 ms is wait nothing can end early', () => {
+      const byName = (name) => compareRows.find((row) => row.name === name)
+      const base = byName('compare-produce-throughput-custom')
+      const perSend = Number(valueOf(base.command, '--batch') ?? 500)
+      const partitions = Number(valueOf(base.command, '--partitions'))
+      const size = Number(valueOf(base.command, '--size') ?? 200)
+      const busiest = Math.ceil(perSend / partitions) * size
+
+      for (const [name, linger] of [
+        ['compare-produce-throughput-custom-linger0', '0'],
+        ['compare-produce-throughput-custom-linger5', '5'],
+      ]) {
+        expect([name, byName(name)]).toEqual([
+          name,
+          {
+            ...base,
+            name,
+            command: [...base.command, '--fork-linger', linger],
+            namedOnly: true,
+          },
+        ])
+      }
+      for (const flag of ['--unawaited', '--concurrency', '--keys', '--headers', '--compression']) {
+        expect([flag, valueOf(base.command, flag)]).toEqual([flag, undefined])
+      }
+      expect(busiest).toBe(8400)
+      expect(busiest).toBeLessThan(PRODUCER_DEFAULTS['@countly/kafkajs'].batchSize)
+    })
+
+    test('the -concurrent rows are the -custom row with 4 loops and, for the second, --fork-idempotent false, and one send fits one batch but two sends to the same partitions do not fit one', () => {
+      const byName = (name) => compareRows.find((row) => row.name === name)
+      const base = byName('compare-produce-throughput-custom')
+      const concurrent = byName('compare-produce-throughput-custom-concurrent')
+      const off = byName('compare-produce-throughput-custom-concurrent-idempotent-off')
+      const busiest =
+        Math.ceil(500 / Number(valueOf(base.command, '--partitions'))) *
+        Number(valueOf(base.command, '--size') ?? 200)
+      const { batchSize } = PRODUCER_DEFAULTS['@countly/kafkajs']
+
+      expect(concurrent).toEqual({
+        ...base,
+        name: 'compare-produce-throughput-custom-concurrent',
+        command: [...base.command, '--concurrency', '4'],
+        diagnostic: {
+          ...base.diagnostic,
+          metrics: [
+            ...base.diagnostic.metrics.slice(0, 6),
+            { key: 'messagesPerProduceRequest', unit: 'messages' },
+          ],
+        },
+        namedOnly: true,
+      })
+      expect(off).toEqual({
+        ...concurrent,
+        name: 'compare-produce-throughput-custom-concurrent-idempotent-off',
+        command: [...concurrent.command, '--fork-idempotent', 'false'],
+      })
+      expect(valueOf(base.command, '--batch')).toBeUndefined()
+      expect(busiest).toBeLessThan(batchSize)
+      expect(2 * busiest).toBeGreaterThan(batchSize)
+    })
+
+    test('the single-send row times one record per send to one partition, so one Produce request a round is the known count its diagnostic expects, and no other row expects a count', () => {
+      const row = compareRows.find((r) => r.name === 'compare-produce-throughput-single-send')
+
+      expect([valueOf(row.command, '--partitions'), valueOf(row.command, '--batch')]).toEqual([
+        '1',
+        '1',
+      ])
+      for (const flag of ['--fork-linger', '--fork-idempotent', '--concurrency', '--unawaited']) {
+        expect([flag, valueOf(row.command, flag)]).toEqual([flag, undefined])
+      }
+      expect(row.diagnostic.expected).toEqual({ produceRequestsPerRoundP50: 1 })
+      expect(compareRows.filter((r) => r.diagnostic?.expected).map(({ name }) => name)).toEqual([
+        'compare-produce-throughput-single-send',
+      ])
+      for (const candidate of compareRows.filter((r) => r.diagnostic?.expected)) {
+        const keys = candidate.diagnostic.metrics.map(({ key }) => key)
+        expect(Object.keys(candidate.diagnostic.expected).every((key) => keys.includes(key))).toBe(
+          true
+        )
+      }
     })
 
     test('the 1 KiB same-settings consume row is the 1 KiB consume row with --settings same', () => {
@@ -464,7 +582,7 @@ describe('Benchmark report clientCompare adapter', () => {
         rows.reduce((sum, row) => sum + adapter.plannedSeconds(row), 0) / 60
       const limit = workflow.jobs.bench['timeout-minutes']
 
-      expect(Math.round(minutesOf(compareRows.filter((row) => row.namedOnly)))).toBe(118)
+      expect(Math.round(minutesOf(compareRows.filter((row) => row.namedOnly)))).toBe(155)
       expect(minutesOf(compareRows.filter((row) => row.namedOnly)) + 20).toBeLessThanOrEqual(limit)
       expect(minutesOf(compareRows) + 20).toBeGreaterThan(limit)
     })
@@ -636,6 +754,211 @@ describe('Benchmark report clientCompare adapter', () => {
       expect(rows.map(({ metric }) => metric)).toEqual(['messagesPerSecond', 'elapsedMs'])
       expect(detail.notes.some((note) => note.includes('extra run'))).toBe(false)
     })
+
+    describe('the overrides a row names', () => {
+      const forced = {
+        ...probed,
+        command: [...probed.command, '--fork-linger', '5', '--fork-idempotent', 'false'],
+      }
+      const wanted = { linger: 5, idempotent: false }
+      const run = (settings) => output(100, 30000, { settings })
+      const probeRun = (settings) =>
+        output(50, 30500, { sendCallMicrosP50: 12.5, peakRssBytes: 4e8, settings })
+      // `settingsOf(n)` is what the arm's run n reports; the diagnostic run is run 3.
+      const arm = (entryOf, armName, settingsOf) =>
+        adapter.rows(
+          entryOf,
+          armName,
+          {
+            outputs: [run(settingsOf(1)), run(settingsOf(2))],
+            diagnostic: { output: probeRun(settingsOf(3)) },
+          },
+          2
+        )
+      const statuses = ({ rows }) => [...new Set(rows.map(({ status }) => status))]
+      const reporting = (extra) => ({ defaults: {}, ...extra })
+      const lostAt = (lost) => (n) => reporting(n === lost ? {} : { overrides: wanted })
+
+      test('the fork applying exactly them and 2.2.4 ignoring exactly them leave every row valid', () => {
+        const fork = arm(forced, 'fork', () => reporting({ overrides: wanted }))
+        const base = arm(forced, 'kafkajs@2.2.4', () => reporting({ ignoredOverrides: wanted }))
+        const plain = arm(probed, 'fork', () => reporting({}))
+
+        expect([statuses(fork), fork.detail.status]).toEqual([['valid'], 'valid'])
+        expect([statuses(base), base.detail.status]).toEqual([['valid'], 'valid'])
+        expect([statuses(plain), plain.detail.status]).toEqual([['valid'], 'valid'])
+      })
+
+      test.each([
+        ['a fork run that applied none', 'fork', lostAt(2), 'run 2 of fork'],
+        [
+          'a fork run that applied other values',
+          'fork',
+          () => reporting({ overrides: { linger: 0, idempotent: false } }),
+          'run 1 of fork',
+        ],
+        [
+          'a fork run that applied them and ignored one',
+          'fork',
+          () => reporting({ overrides: wanted, ignoredOverrides: { linger: 5 } }),
+          'run 1 of fork',
+        ],
+        [
+          'a 2.2.4 run that applied them',
+          'kafkajs@2.2.4',
+          () => reporting({ overrides: wanted }),
+          'run 1 of kafkajs@2.2.4',
+        ],
+        [
+          'a 2.2.4 run that ignored none',
+          'kafkajs@2.2.4',
+          () => reporting({}),
+          'run 1 of kafkajs@2.2.4',
+        ],
+        ['a diagnostic run that lost them', 'fork', lostAt(3), 'the diagnostic run of fork'],
+      ])(
+        'every row of an arm is an error row, and the arm an error, with %s',
+        (_, armName, settingsOf, where) => {
+          const result = arm(forced, armName, settingsOf)
+
+          expect(statuses(result)).toEqual(['error'])
+          expect(result.detail.status).toBe('error')
+          expect(result.detail.reason).toContain(where)
+          expect(result.detail.reason).toContain('settings.')
+        }
+      )
+
+      test('a row that names no override expects the arm to report none, and a run that reports one is an error', () => {
+        const result = arm(probed, 'fork', () => ({ defaults: {}, overrides: wanted }))
+
+        expect(statuses(result)).toEqual(['error'])
+        expect(result.detail.reason).toContain('expected overrides={}')
+      })
+    })
+
+    describe('the Produce request counts', () => {
+      const requests = {
+        ...entry,
+        command: ['scripts/benchmarks/clientCompare.js', '--workload', 'produce-throughput'],
+        diagnostic: {
+          args: ['--probe', 'on'],
+          metrics: [
+            { key: 'produceRequestsPerRoundP50', unit: 'requests' },
+            { key: 'produceRequestsPerRoundMax', unit: 'requests' },
+            { key: 'messagesPerProduceRequest', unit: 'messages' },
+          ],
+        },
+      }
+      const known = {
+        ...requests,
+        diagnostic: { ...requests.diagnostic, expected: { produceRequestsPerRoundP50: 1 } },
+      }
+      const outputs = [output(100, 30000), output(110, 31000), output(90, 32000)]
+      const probeOf = (figures) => output(50, 30500, figures)
+      const counted = (figures, entryOf = requests, armName = 'fork') =>
+        adapter.rows(entryOf, armName, { outputs, diagnostic: { output: probeOf(figures) } }, 3)
+      const diagnosticOf = ({ rows }) =>
+        rows.slice(2).map(({ metric, status, reason }) => [metric, status, reason])
+
+      test.each(['fork', 'kafkajs@2.2.4'])(
+        'a count of zero is an error row naming the missing observation on %s, and a positive count is a valid row',
+        (armName) => {
+          const none = counted(
+            {
+              produceRequestsPerRoundP50: 0,
+              produceRequestsPerRoundMax: 0,
+              messagesPerProduceRequest: 0,
+            },
+            requests,
+            armName
+          )
+          const some = counted(
+            {
+              produceRequestsPerRoundP50: 3,
+              produceRequestsPerRoundMax: 4,
+              messagesPerProduceRequest: 125,
+            },
+            requests,
+            armName
+          )
+
+          const reason = (metric) =>
+            `${metric} is 0: no Produce request was observed, so the figure is not a measurement`
+          expect(diagnosticOf(none)).toEqual([
+            ['produceRequestsPerRoundP50', 'error', reason('produceRequestsPerRoundP50')],
+            ['produceRequestsPerRoundMax', 'error', reason('produceRequestsPerRoundMax')],
+            ['messagesPerProduceRequest', 'error', reason('messagesPerProduceRequest')],
+          ])
+          expect(none.detail.status).toBe('error')
+          expect(diagnosticOf(some).map(([, status]) => status)).toEqual([
+            'valid',
+            'valid',
+            'valid',
+          ])
+          expect(some.detail.status).toBe('valid')
+        }
+      )
+
+      test('a run that reports no request figure is an error row, not a zero', () => {
+        const result = counted({ produceRequestsPerRoundMax: 4, messagesPerProduceRequest: 125 })
+
+        expect(diagnosticOf(result)[0]).toEqual([
+          'produceRequestsPerRoundP50',
+          'error',
+          'run 1 of 1: produceRequestsPerRoundP50 is not a finite number',
+        ])
+      })
+
+      test('a known case expects its exact count on every arm: the count passes, another count is an error row', () => {
+        const figures = (p50) => ({
+          produceRequestsPerRoundP50: p50,
+          produceRequestsPerRoundMax: 4,
+          messagesPerProduceRequest: 1,
+        })
+
+        for (const armName of ['fork', 'kafkajs@2.2.4']) {
+          expect(diagnosticOf(counted(figures(1), known, armName))[0]).toEqual([
+            'produceRequestsPerRoundP50',
+            'valid',
+            undefined,
+          ])
+          const wrong = counted(figures(2), known, armName)
+          expect(diagnosticOf(wrong)[0]).toEqual([
+            'produceRequestsPerRoundP50',
+            'error',
+            "produceRequestsPerRoundP50 is 2 where the row's known case expects exactly 1",
+          ])
+          expect(wrong.detail.status).toBe('error')
+        }
+      })
+    })
+
+    test('an arm notes the partitions each broker led at the start of each of its runs, its diagnostic run included, and says nothing without them', () => {
+      const led = (leaders) => output(100, 30000, { leaders })
+      const withLeaders = adapter.rows(
+        probed,
+        'fork',
+        {
+          outputs: [led({ 1: 4, 2: 4, 3: 4 }), led({ 1: 5, 2: 4, 3: 3 })],
+          diagnostic: {
+            output: output(50, 30500, {
+              sendCallMicrosP50: 1,
+              peakRssBytes: 2,
+              leaders: { 1: 12 },
+            }),
+          },
+        },
+        2
+      )
+      const without = adapter.rows(probed, 'fork', { outputs: [output(100, 30000)] }, 1)
+
+      expect(
+        withLeaders.detail.notes.filter((note) => note.startsWith('partition leaders'))
+      ).toEqual([
+        'partition leaders at the start of each run, broker id:partitions (every run creates a fresh topic, so placement can differ between runs and arms): run 1 1:4 2:4 3:4; run 2 1:5 2:4 3:3; the diagnostic run 1:12',
+      ])
+      expect(without.detail.notes.some((note) => note.startsWith('partition leaders'))).toBe(false)
+    })
   })
 
   describe('spreadOf', () => {
@@ -780,7 +1103,15 @@ describe('Benchmark report clientCompare adapter', () => {
     test('an arm notes the overrides it applied, and an arm that ignored the fork-only overrides of its row says so', () => {
       const produce = {
         ...entry,
-        command: ['scripts/benchmarks/clientCompare.js', '--workload', 'produce-throughput'],
+        command: [
+          'scripts/benchmarks/clientCompare.js',
+          '--workload',
+          'produce-throughput',
+          '--fork-linger',
+          '5',
+          '--fork-idempotent',
+          'false',
+        ],
       }
       const overrides = { linger: 5, idempotent: false }
       const forked = output(1, 30000, { settings: { defaults: { linger: 0 }, overrides } })
