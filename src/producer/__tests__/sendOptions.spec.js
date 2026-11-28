@@ -3071,6 +3071,151 @@ describe('Producer > send options', () => {
       }
     })
 
+    test('a plain send waits for a blocked partition after a sibling settles terminally during broker lookup', async () => {
+      let releaseP0
+      let p0Entered = false
+      const p0Parked = new Promise((resolve) => {
+        releaseP0 = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
+            p0Entered = true
+            await p0Parked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+      ]
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 2,
+      })
+      cluster.answer('Metadata', () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 1,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      }))
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 1000 }).producer({
+        idempotent: false,
+        linger: 0,
+        retry: { retries: 0, initialRetryTime: 10, maxRetryTime: 10, factor: 0 },
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+
+      const lookupFailure = new KafkaJSNonRetriableError('SASL authentication failed on node 1')
+      let node1Lookups = 0
+      const originalFindBroker = clientCluster.findBroker.bind(clientCluster)
+      jest.spyOn(clientCluster, 'findBroker').mockImplementation((args) => {
+        if (String(args?.nodeId) === '1') {
+          node1Lookups += 1
+          return Promise.reject(lookupFailure)
+        }
+        return originalFindBroker(args)
+      })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+
+      try {
+        const older = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p0-predecessor', partition: 0 }],
+          ...compressed,
+        })
+        older.catch(() => {})
+        await waitFor(() => p0Entered)
+        expect(rig.produced()).toEqual([])
+
+        let groupedSettled = false
+        const grouped = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [
+              { value: 'p0-successor', partition: 0 },
+              { value: 'p1-failed-lookup', partition: 1 },
+            ],
+          })
+          .then(
+            () => {
+              groupedSettled = true
+              return null
+            },
+            (error) => {
+              groupedSettled = true
+              return error
+            }
+          )
+        await waitFor(() => node1Lookups === 1 && orderWaits === 1)
+        await tick()
+        expect(groupedSettled).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        releaseP0()
+        await expect(older).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        expect(await grouped).toBe(lookupFailure)
+
+        const allBatches = rig.produced().flatMap(({ partitions }) => partitions)
+        const p0Batches = allBatches.filter(({ partition }) => partition === 0)
+        expect(allBatches.filter(({ partition }) => partition === 1)).toHaveLength(0)
+        expect(p0Batches).toHaveLength(2)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual(['p0-predecessor', 'p0-successor'])
+        expect(node1Lookups).toBe(1)
+        await expectReleased()
+      } finally {
+        releaseP0()
+      }
+    })
+
     test.each(['throwing message getter', 're-entrant category getter'])(
       'keeps a transactional codec error with a %s opaque and leaves the producer usable',
       async (kind) => {

@@ -2879,10 +2879,10 @@ const createSendMessages = ({
               await cluster.refreshMetadataIfNecessary({ fence: generation, background: true })
               generation?.check()
               if (unsettled.size === 0) return
+              const waiting = unsettled.size
               const left = []
               const perBroker = new Map()
-              const blocked = []
-              let eligibleCount = 0
+              const attempted = new Set()
               const leave = (lost, error) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
                 if (live.length === 0) return
@@ -2895,13 +2895,11 @@ const createSendMessages = ({
               for (const topic of topics) {
                 const own = headsOf(topic)
                 if (own.length === 0) continue
-                const eligible = []
-                for (const batch of own) {
-                  if (partitionOrder.isHead(deliveries.get(batch).order)) eligible.push(batch)
-                  else blocked.push(batch)
-                }
+                const eligible = own.filter((batch) =>
+                  partitionOrder.isHead(deliveries.get(batch).order)
+                )
                 if (eligible.length === 0) continue
-                eligibleCount += eligible.length
+                eligible.forEach((batch) => attempted.add(batch))
                 let lookup
                 try {
                   lookup = leadersOf(
@@ -2939,13 +2937,31 @@ const createSendMessages = ({
                     perBroker.set(broker, [...(perBroker.get(broker) || []), ...live])
                 }
               }
-              if (eligibleCount === 0 && blocked.length > 0) {
-                await Promise.race(
-                  blocked.map((batch) => partitionOrder.waitTurn(deliveries.get(batch).order))
-                )
-                continue
+              if (perBroker.size === 0 && left.length === 0) {
+                if (unsettled.size === 0) return
+                const liveTopics = [...new Set([...unsettled].map(({ topic }) => topic))]
+                const liveBlocked = []
+                let liveEligible = 0
+                let unattemptedEligible = false
+                for (const topic of liveTopics) {
+                  for (const batch of headsOf(topic)) {
+                    if (partitionOrder.isHead(deliveries.get(batch).order)) {
+                      liveEligible += 1
+                      if (!attempted.has(batch)) unattemptedEligible = true
+                    } else {
+                      liveBlocked.push(batch)
+                    }
+                  }
+                }
+                if (liveEligible === 0 && liveBlocked.length > 0) {
+                  await Promise.race(
+                    liveBlocked.map((batch) => partitionOrder.waitTurn(deliveries.get(batch).order))
+                  )
+                  continue
+                }
+                if (unattemptedEligible) continue
+                throw new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
               }
-              const waiting = unsettled.size
               const errors = await Promise.all(
                 [...perBroker].flatMap(([broker, owned]) =>
                   requestsOf(owned).map((request) => produceTo(broker, request))
