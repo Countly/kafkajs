@@ -237,14 +237,14 @@ const startRetryRun = (protocol, handler, handle, options = {}) => {
 
 /** Routes two partitions to different scripted brokers without changing the Fetch response API. */
 const splitBrokers = async ({ cluster }) => {
-  const broker = await cluster.findBroker(0)
+  const broker = await cluster.findBroker({ nodeId: 0 })
   const other = { fetch: jest.fn(broker.fetch.getMockImplementation()) }
   cluster.getNodeIds = () => [0, 1]
   cluster.findTopicPartitionMetadata = () => [
     { partitionId: 0, leader: 0 },
     { partitionId: 1, leader: 1 },
   ]
-  cluster.findBroker.mockImplementation(async (nodeId) => (nodeId === 1 ? other : broker))
+  cluster.findBroker.mockImplementation(async ({ nodeId }) => (nodeId === 1 ? other : broker))
 }
 
 describe.each(['eager', 'cooperative', 'consumer'])(
@@ -763,13 +763,19 @@ describe('Consumer > partition handler retry state', () => {
     const delivered = []
     const failed = []
     const gate = deferred()
+    const refused = jest.fn(async () => {
+      throw protocolError(7)
+    })
     let other
     const run = await startRetryRun(
       'eager',
       'eachMessage',
       async () => {
         delivered.push(Date.now())
-        if (delivered.length === 3) await gate.promise
+        if (delivered.length === 3) {
+          other.fetch.mockImplementationOnce(refused)
+          await gate.promise
+        }
         failed.push(Date.now())
         throw failure(true)
       },
@@ -778,21 +784,20 @@ describe('Consumer > partition handler retry state', () => {
         records: { 'topic-a|0': [40] },
         prepare: async (built) => {
           await splitBrokers(built)
-          other = await built.cluster.findBroker(1)
+          other = await built.cluster.findBroker({ nodeId: 1 })
         },
         retry: { retries: 5, multiplier: 2 },
         run: { partitionsConsumedConcurrently: 2, autoCommit: false },
       }
     )
     try {
-      await advanceUntil(() => delivered.length === 3)
-      expect(delivered).toHaveLength(3)
-      const refused = jest.fn(async () => {
-        throw protocolError(7)
-      })
-      other.fetch.mockImplementationOnce(refused)
       await advanceUntil(() => refused.mock.calls.length > 0)
+      expect(delivered).toHaveLength(3)
+      expect(failed).toHaveLength(2)
       expect(refused).toHaveBeenCalledTimes(1)
+      expect(refused.mock.calls[0][0].topics).toMatchObject([
+        { topic: 'topic-a', partitions: [{ partition: 1 }] },
+      ])
       gate.resolve()
       await advanceUntil(() => delivered.length === 4, 5000)
       expect(delivered).toHaveLength(4)
