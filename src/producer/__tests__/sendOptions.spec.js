@@ -2596,9 +2596,9 @@ describe('Producer > send options', () => {
           },
         ],
       }))
-      const producer = new Kafka(cluster.kafkaOptions()).producer({
+      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 1000 }).producer({
         deliveryTimeout: 5000,
-        linger: 60000,
+        linger: 3000,
         retry: RETRY,
         ...options,
       })
