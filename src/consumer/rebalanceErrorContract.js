@@ -366,7 +366,7 @@ const rebalanceActionOnLayer = (error, path, { kind }) => {
  * @returns {{ error: Error, action: 'lost'|'revoked'|'retry-coordinator'|null, fatal: boolean,
  *   clearsMemberId: boolean,
  *   reason: 'lost'|'fenced'|'poll-interval-exceeded'|'rebalance-in-progress'|'coordinator-changed'|null,
- *   sentOwnership: number|undefined }|null}
+ *   sentOwnership: number|undefined, sentGeneration: number|undefined }|null}
  */
 const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
   if (!PATH_VALUES.has(path)) {
@@ -379,9 +379,13 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 
   let matched = null
   let ownershipToken
+  let generation
   walkAttributedCauses(error, (cause) => {
     if (ownershipToken === undefined && cause[SENT_OWNERSHIP] != null) {
       ownershipToken = cause[SENT_OWNERSHIP]
+    }
+    if (generation === undefined && cause[SENT_GENERATION] != null) {
+      generation = cause[SENT_GENERATION]
     }
     if (!matched) {
       const decision = rebalanceActionOnLayer(cause, path, { kind })
@@ -403,7 +407,7 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
     return null
   })
 
-  return matched ? { ...matched, sentOwnership: ownershipToken } : null
+  return matched ? { ...matched, sentOwnership: ownershipToken, sentGeneration: generation } : null
 }
 
 const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
@@ -788,6 +792,30 @@ const obsoleteOwnership = (ownership, error) => {
 }
 
 /**
+ * Reads the membership ownership token for a verdict without re-walking past its resolved cause
+ * boundary. Classified verdicts carry `sentOwnership` (`number` or `null`); synthetic verdicts
+ * that omit it fall back to reading the stamp from `verdict.error`.
+ * @param {{ error?: Error, sentOwnership?: number|null }|null|undefined} verdict
+ * @returns {number|null|undefined}
+ */
+const verdictOwnership = (verdict) =>
+  verdict && verdict.sentOwnership !== undefined
+    ? verdict.sentOwnership
+    : sentOwnership(verdict?.error)
+
+/**
+ * Whether a verdict belongs to a membership already replaced. Classified verdicts use their
+ * carried bounded attribution (`sentOwnership`); synthetic verdicts fall back to `verdict.error`.
+ * @param {object|null|undefined} ownership the run's GroupOwnership
+ * @param {{ error?: Error, sentOwnership?: number|null }|null|undefined} verdict
+ * @returns {boolean} true only for a stamped obsolete verdict
+ */
+const isObsoleteVerdict = (ownership, verdict) => {
+  const token = verdictOwnership(verdict)
+  return Boolean(ownership && token != null && token !== ownership.token())
+}
+
+/**
  * Learns a path-aware loss before cleanup or a retry can await anything.
  * @param {object|null} ownership the consumer's membership fence
  * @param {Error} error the original, stamped operation error
@@ -820,7 +848,8 @@ const learnOwnershipLoss = (ownership, error, path, kind) => {
 const isStaleMembershipVerdict = (verdict, kind, generationId) => {
   if (verdict.kind !== 'lost' || isFencedInstance(verdict.error)) return false
   if (kind === 'consumer' || kind === 'manual') return false
-  const sentUnder = sentGeneration(verdict.error)
+  const sentUnder =
+    verdict.sentGeneration !== undefined ? verdict.sentGeneration : sentGeneration(verdict.error)
   return generationId != null && sentUnder != null && sentUnder !== generationId
 }
 
@@ -870,5 +899,7 @@ module.exports = {
   stampMembership,
   sentMembership,
   obsoleteOwnership,
+  verdictOwnership,
+  isObsoleteVerdict,
   learnOwnershipLoss,
 }

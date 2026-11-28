@@ -12,6 +12,7 @@ const { stampHeartbeatFatal } = require('../rebalanceErrorContract')
 const {
   pollIntervalExceededError,
   stampGeneration,
+  stampOffsetCommit,
   stampOwnership,
   REBALANCE_PATHS,
 } = require('../rebalanceErrorContract')
@@ -2801,5 +2802,175 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
       error: handlerFailure,
       cause: joinFailure,
     })
+  })
+})
+
+describe('Consumer > RebalanceCoordinator > bounded verdict attribution across recovery', () => {
+  const wrapTransparent = (inner, count) => {
+    let current = inner
+    for (let i = 0; i < count; i++) {
+      current = new Error(`transparent wrapper ${i + 1}`, { cause: current })
+    }
+    return current
+  }
+
+  const setupConsumerRunner = () => {
+    const built = createRealRunner({ mode: COOPERATIVE })
+    const ownership = new GroupOwnership()
+    built.consumerGroup.kind = 'consumer'
+    built.consumerGroup.ownership = ownership
+    built.consumerGroup.needsReconciliation = jest.fn(() => false)
+    built.consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      ownership.renew()
+      return { assignment: [], added: [], revoked: [] }
+    })
+    return { ...built, ownership }
+  }
+
+  it('preserves bounded ownership attribution when an actionable depth-7 ILLEGAL_GENERATION wraps an obsolete depth-8 stamp', async () => {
+    const { runner, consumerGroup, ownership } = setupConsumerRunner()
+    const oldToken = ownership.token()
+    const staleInner = stampGeneration(
+      stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), oldToken),
+      1
+    )
+    ownership.renew()
+    const currentToken = ownership.token()
+    const depth7Wrapper = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: staleInner,
+    })
+    const pastBoundary = wrapTransparent(depth7Wrapper, 7)
+
+    const verdict = runner.rebalanceCoordinator.classify(pastBoundary, REBALANCE_PATHS.FETCH)
+    expect(verdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth7Wrapper,
+      fatal: false,
+      sentOwnership: null,
+      sentGeneration: null,
+    })
+    expect(ownership.refused()).toBe(true)
+
+    runner.rebalanceCoordinator.requestRejoin(verdict)
+    const queued = runner.rebalanceCoordinator.takeVerdict()
+    expect(queued).toBe(verdict)
+
+    await runner.handleRebalanceError(queued)
+    expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(consumerGroup.discardUncommittedOffsets).toHaveBeenCalledTimes(1)
+    expect(ownership.refused()).toBe(false)
+    expect(ownership.token()).toBeGreaterThan(currentToken)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+
+    // Depth-7 control: when the obsolete own stamp lies within the depth boundary, neither
+    // classification nor recovery refuses current ownership or triggers a rejoin.
+    const control = setupConsumerRunner()
+    const controlOldToken = control.ownership.token()
+    const controlStale = stampGeneration(
+      stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), controlOldToken),
+      1
+    )
+    control.ownership.renew()
+    const controlToken = control.ownership.token()
+    const depth6Wrapper = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: controlStale,
+    })
+    const withinBoundary = wrapTransparent(depth6Wrapper, 6)
+
+    expect(
+      control.runner.rebalanceCoordinator.classify(withinBoundary, REBALANCE_PATHS.FETCH)
+    ).toBeNull()
+    expect(control.ownership.refused()).toBe(false)
+
+    control.runner.rebalanceCoordinator.requestRejoin({
+      kind: 'lost',
+      reason: 'lost',
+      error: withinBoundary,
+    })
+    expect(control.runner.rebalanceCoordinator.takeVerdict()).toBeNull()
+    await control.runner.handleRebalanceError({
+      kind: 'lost',
+      reason: 'lost',
+      error: withinBoundary,
+    })
+    expect(control.ownership.refused()).toBe(false)
+    expect(control.ownership.token()).toBe(controlToken)
+    expect(control.consumerGroup.joinAndSync).not.toHaveBeenCalled()
+  })
+
+  it('preserves bounded fatal attribution when a depth-7 current OffsetCommit code 69 wraps a depth-8 heartbeat-fatal marker', async () => {
+    const { runner, consumerGroup, ownership } = setupConsumerRunner()
+    const currentToken = ownership.token()
+    const depth8Fatal = stampHeartbeatFatal(createErrorFromCode(69))
+    const depth7Commit69 = stampOwnership(
+      stampOffsetCommit(
+        new KafkaJSError(createErrorFromCode(69), { cause: depth8Fatal }),
+        ownership
+      ),
+      currentToken
+    )
+    const pastBoundary = wrapTransparent(depth7Commit69, 7)
+
+    const verdict = runner.rebalanceCoordinator.classify(pastBoundary, REBALANCE_PATHS.FETCH)
+    expect(verdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth7Commit69,
+      fatal: false,
+      sentOwnership: currentToken,
+      sentGeneration: null,
+    })
+    expect(ownership.refused()).toBe(true)
+    expect(runner.rebalanceCoordinator.isFatalVerdict(verdict)).toBe(false)
+
+    runner.rebalanceCoordinator.requestRejoin(verdict)
+    expect(runner.rebalanceCoordinator.hasFatalVerdict()).toBe(false)
+    const queued = runner.rebalanceCoordinator.takeVerdict()
+    expect(queued).toBe(verdict)
+
+    await runner.handleRebalanceError(queued)
+    expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(ownership.permanent).toBeNull()
+    expect(ownership.refused()).toBe(false)
+    expect(ownership.token()).toBeGreaterThan(currentToken)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+
+    // Depth-7 control: when the heartbeat-fatal marker lies within the depth boundary, the
+    // classified verdict is fatal and recovery abandons instead of rejoining.
+    const control = setupConsumerRunner()
+    const controlToken = control.ownership.token()
+    const depth7Fatal = stampHeartbeatFatal(createErrorFromCode(69))
+    const depth6Commit69 = stampOwnership(
+      stampOffsetCommit(
+        new KafkaJSError(createErrorFromCode(69), { cause: depth7Fatal }),
+        control.ownership
+      ),
+      controlToken
+    )
+    const withinBoundary = wrapTransparent(depth6Commit69, 6)
+
+    const controlVerdict = control.runner.rebalanceCoordinator.classify(
+      withinBoundary,
+      REBALANCE_PATHS.FETCH
+    )
+    expect(controlVerdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth6Commit69,
+      fatal: true,
+      sentOwnership: controlToken,
+      sentGeneration: null,
+    })
+    expect(control.runner.rebalanceCoordinator.isFatalVerdict(controlVerdict)).toBe(true)
+
+    control.runner.rebalanceCoordinator.requestRejoin(controlVerdict)
+    expect(control.runner.rebalanceCoordinator.hasFatalVerdict()).toBe(true)
+    const queuedControl = control.runner.rebalanceCoordinator.takeVerdict()
+
+    await expect(control.runner.handleRebalanceError(queuedControl)).rejects.toBe(depth6Commit69)
+    expect(control.ownership.permanent).toBe(depth6Commit69)
+    expect(control.ownership.refused()).toBe(true)
+    expect(control.consumerGroup.joinAndSync).not.toHaveBeenCalled()
   })
 })

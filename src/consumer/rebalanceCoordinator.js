@@ -10,9 +10,10 @@ const {
   pollIntervalExceededError,
   isStaleMembershipVerdict,
   isConsumerProtocolFatal,
-  sentOwnership,
   stampOwnership,
   obsoleteOwnership,
+  verdictOwnership,
+  isObsoleteVerdict,
 } = require('./rebalanceErrorContract')
 const { COOPERATIVE, ConsumerOperation } = require('./groupProtocol/interface')
 const {
@@ -76,6 +77,9 @@ const POLL_TIMEOUT_WARNING =
  * @property {RebalanceAction} kind whether the generation is gone (`lost`) or still good
  * @property {string} reason the `REBALANCING` reason this verdict reports
  * @property {Error} error always error-shaped, because every consumer of a verdict is
+ * @property {boolean} [fatal] whether the classified verdict ends the run
+ * @property {number|null} [sentOwnership] membership token resolved within the bounded cause walk
+ * @property {number|null} [sentGeneration] generation id resolved within the bounded cause walk
  */
 
 /**
@@ -143,6 +147,8 @@ module.exports = class RebalanceCoordinator {
     this.pendingJoinCount = null
     /** @type {Verdict|null} the aborting-path slot */
     this.verdict = null
+    /** @type {Verdict|null} the lost verdict that retired an active consumer-protocol round */
+    this.retiredVerdict = null
     /** Consecutive rounds in the current chain. */
     this.rounds = 0
     /**
@@ -246,6 +252,7 @@ module.exports = class RebalanceCoordinator {
       // A chain that threw must not hand its pending reason to the next one: the trigger belonged
       // to the membership that chain was replacing, and the next chain would run a round for it.
       this.rejoinRequested = null
+      this.retiredVerdict = null
       // A chain that threw must not leave stale-assignment detection off for the life of the
       // group: the latch is cleared here as well as by a successful apply.
       this.consumerGroup.clearStaleAssignmentPending()
@@ -272,13 +279,16 @@ module.exports = class RebalanceCoordinator {
     try {
       await this.runRounds(reason, kind, recovery)
     } catch (error) {
+      const retired = this.retiredVerdict?.error === error ? this.retiredVerdict : null
       if (
         this.consumerGroup.kind === 'consumer' &&
         this.consumerGroup.roundContext?.guard() === error &&
-        !obsoleteOwnership(this.consumerGroup.ownership, error) &&
-        rebalanceAction(error, REBALANCE_PATHS.MEMBERSHIP, {
-          kind: this.consumerGroup.kind,
-        }).action === 'lost'
+        (retired
+          ? retired.kind === 'lost' && !isObsoleteVerdict(this.consumerGroup.ownership, retired)
+          : !obsoleteOwnership(this.consumerGroup.ownership, error) &&
+            rebalanceAction(error, REBALANCE_PATHS.MEMBERSHIP, {
+              kind: this.consumerGroup.kind,
+            }).action === 'lost')
       ) {
         // The retained LOST verdict owns recovery or termination after this chain settles.
         return
@@ -707,13 +717,24 @@ module.exports = class RebalanceCoordinator {
    * @param {Verdict} verdict
    * @returns {void}
    */
+  /**
+   * Retires an active consumer-protocol round for a lost verdict while preserving its resolved
+   * bounded attribution so `runChain` never re-walks `verdict.error` past the original depth limit.
+   * @param {Verdict} verdict
+   * @returns {void}
+   */
+  retireRound(verdict) {
+    this.retiredVerdict = verdict
+    this.consumerGroup.roundContext?.retire(verdict.error)
+  }
+
   requestRejoin(verdict) {
     // A manual run has no membership to rejoin: its offset refusals are returned to their caller.
     if (this.consumerGroup.kind === 'manual') return
-    if (obsoleteOwnership(this.consumerGroup.ownership, verdict.error)) return
+    if (isObsoleteVerdict(this.consumerGroup.ownership, verdict)) return
     if (verdict.kind === 'lost') {
       const ownership = this.consumerGroup.ownership
-      ownership?.lose(verdict.error, sentOwnership(verdict.error) ?? ownership.token())
+      ownership?.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token())
     }
     if (this.runner.stopRequested) {
       return
@@ -740,7 +761,7 @@ module.exports = class RebalanceCoordinator {
     if (aborting) {
       this.verdict = this.mergeVerdict(this.verdict, verdict)
       if (verdict.kind === 'lost' && this.consumerGroup.kind === 'consumer') {
-        this.consumerGroup.roundContext?.retire(verdict.error)
+        this.retireRound(verdict)
       }
       // Not awaited: `stop()` resolves only once every in-flight handler has returned, and on a
       // poll expiry that handler is by definition overrunning. The sink is required - an
@@ -755,7 +776,7 @@ module.exports = class RebalanceCoordinator {
 
     if (
       this.verdict &&
-      (obsoleteOwnership(this.consumerGroup.ownership, this.verdict.error) ||
+      (isObsoleteVerdict(this.consumerGroup.ownership, this.verdict) ||
         this.isStaleGenerationVerdict(this.verdict))
     )
       this.verdict = null
@@ -860,7 +881,14 @@ module.exports = class RebalanceCoordinator {
       ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token())
     }
 
-    return { kind: resolved.action, reason: resolved.reason, error: resolved.error }
+    return {
+      kind: resolved.action,
+      reason: resolved.reason,
+      error: resolved.error,
+      fatal: resolved.fatal,
+      sentOwnership: resolved.sentOwnership ?? null,
+      sentGeneration: resolved.sentGeneration ?? null,
+    }
   }
 
   /** @returns {Verdict|null} the slot, cleared */
@@ -890,7 +918,9 @@ module.exports = class RebalanceCoordinator {
    * @param {Verdict} verdict the classified membership failure
    * @returns {boolean} whether the verdict ends the run
    */
-  isFatalVerdict({ error }) {
+  isFatalVerdict(verdict) {
+    if (typeof verdict?.fatal === 'boolean') return verdict.fatal
+    const error = verdict?.error
     return (
       isFencedInstance(error) ||
       (this.consumerGroup.kind === 'consumer' && isConsumerProtocolFatal(error))

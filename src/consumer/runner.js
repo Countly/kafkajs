@@ -5,7 +5,6 @@ const sleep = require('../utils/sleep')
 const describeThrown = require('../network/describeThrown')
 const {
   isKafkaJSError,
-  isFencedInstance,
   isUnknownMemberId,
   KafkaJSCommitFailedError,
   KafkaJSNonRetriableError,
@@ -40,9 +39,9 @@ const {
   isConsumerProtocolFatal,
   isHeartbeatFatal,
   isJoinDeadline,
-  sentOwnership,
   sentMembership,
-  obsoleteOwnership,
+  verdictOwnership,
+  isObsoleteVerdict,
   consumerStoppingError,
 } = require('./rebalanceErrorContract')
 const { COOPERATIVE, ConsumerOperation, isCallDeadline } = require('./groupProtocol/interface')
@@ -690,7 +689,7 @@ module.exports = class Runner extends EventEmitter {
     const verdict = this.toVerdict(verdictOrError)
 
     if (
-      obsoleteOwnership(this.consumerGroup.ownership, verdict.error) ||
+      isObsoleteVerdict(this.consumerGroup.ownership, verdict) ||
       this.rebalanceCoordinator.isStaleGenerationVerdict(verdict)
     ) {
       this.logger.debug('Ignoring a lost-membership answer for a generation already left', {
@@ -705,9 +704,9 @@ module.exports = class Runner extends EventEmitter {
     const lost = verdict.kind === 'lost'
     if (lost) {
       const ownership = this.consumerGroup.ownership
-      ownership?.lose(verdict.error, sentOwnership(verdict.error) ?? ownership.token())
+      ownership?.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token())
       if (this.consumerGroup.kind === 'consumer') {
-        this.consumerGroup.roundContext?.retire(verdict.error)
+        this.rebalanceCoordinator.retireRound(verdict)
         await this.rebalanceCoordinator.idle()
       }
     }
@@ -796,16 +795,18 @@ module.exports = class Runner extends EventEmitter {
    *   rebalance
    * @param {{ retryCount: number, retryTime: number }} [retryJoin] the foreground retry step
    */
-  async resolveRebalanceVerdict({ kind, reason, error: e, membershipNotified = false }, retryJoin) {
+  async resolveRebalanceVerdict(verdict, retryJoin) {
+    const { kind, reason, error: e, membershipNotified = false } = verdict
     if (this.retirement) return
     const ownership = this.consumerGroup.ownership
-    if (obsoleteOwnership(ownership, e)) return
+    if (isObsoleteVerdict(ownership, verdict)) return
+    const token = verdictOwnership(verdict)
     const runRound = (kind) =>
       retryJoin
         ? this.rebalanceCoordinator.runRound(reason, kind, retryJoin)
         : this.rebalanceCoordinator.runRound(reason, kind)
     if (kind === 'lost') {
-      ownership?.lose(e, sentOwnership(e) ?? ownership.token())
+      ownership?.lose(e, token ?? ownership.token())
       if (!membershipNotified) this.consumerGroup.onMembershipError(e)
       this.logger.error('Membership lost, discarding uncommitted offsets and re-joining', {
         groupId: this.consumerGroup.groupId,
@@ -817,14 +818,10 @@ module.exports = class Runner extends EventEmitter {
 
       // A fatal membership error must never rejoin: an unsupported assignor, an invalid regex, a
       // duplicate instance id, a group at capacity, a revoked group ACL or a malformed request
-      // would loop straight back into itself. The contract's own consumer-protocol set is used, so
-      // the verdict's `fatal: true` and the runner's decision cannot disagree. Gated on the
-      // consumer protocol, because a classic member's handling of the same codes is unchanged.
-      if (
-        isFencedInstance(e) ||
-        (this.consumerGroup.kind === 'consumer' && isConsumerProtocolFatal(e))
-      ) {
-        ownership?.abandon(e, sentOwnership(e) ?? ownership.token())
+      // would loop straight back into itself. Using `isFatalVerdict` preserves the bounded
+      // attribution resolved at classification so recovery cannot disagree with `classify`.
+      if (this.rebalanceCoordinator.isFatalVerdict(verdict)) {
+        ownership?.abandon(e, token ?? ownership.token())
         this.rebalanceCoordinator.abandon('lost')
         throw e
       }
@@ -858,9 +855,19 @@ module.exports = class Runner extends EventEmitter {
           error: error.message,
         })
       }
-      if (ownership?.refusal(ownership.token())) {
+      const refusal = ownership?.refusal(ownership.token())
+      if (refusal) {
+        const queued =
+          this.rebalanceCoordinator.verdict?.error === refusal.cause
+            ? this.rebalanceCoordinator.verdict
+            : null
         return this.resolveRebalanceVerdict(
-          { kind: 'lost', reason: 'lost', error: ownership.refusal(ownership.token()) },
+          queued ?? {
+            kind: 'lost',
+            reason: 'lost',
+            error: refusal,
+            sentOwnership: ownership.token(),
+          },
           retryJoin
         )
       }

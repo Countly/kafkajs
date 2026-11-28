@@ -1066,7 +1066,14 @@ describe('Consumer > rebalance error contract', () => {
             withinBoundary,
             REBALANCE_PATHS.FETCH
           )
-        ).toEqual({ kind: 'lost', reason: 'lost', error: currentCommit69 })
+        ).toEqual({
+          kind: 'lost',
+          reason: 'lost',
+          error: currentCommit69,
+          fatal: false,
+          sentOwnership: classifyOwnership.token(),
+          sentGeneration: null,
+        })
         expect(classifyOwnership.refused()).toBe(true)
 
         const directOwnership = new GroupOwnership()
@@ -1165,7 +1172,14 @@ describe('Consumer > rebalance error contract', () => {
             currentWithin,
             REBALANCE_PATHS.HEARTBEAT
           )
-        ).toEqual({ kind: 'lost', reason: 'lost', error: currentFatal })
+        ).toEqual({
+          kind: 'lost',
+          reason: 'lost',
+          error: currentFatal,
+          fatal: true,
+          sentOwnership: currentOwnership.token(),
+          sentGeneration: null,
+        })
         expect(currentOwnership.refused()).toBe(true)
       }
     })
