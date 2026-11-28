@@ -26,7 +26,6 @@ const GROUP_G = 'group-G'
 const GROUP_H = 'group-H'
 const TXN_T = 'txn-T'
 
-const GROUP_COORDINATOR_NOT_AVAILABLE = 15
 const NOT_COORDINATOR = 16
 const GROUP_AUTHORIZATION_FAILED = 30
 
@@ -56,7 +55,7 @@ const createTestCluster = ({
   sasl = null,
   instrumentationEmitter = null,
   logger = newLogger(),
-  drainTimeout,
+  requestTimeout = 5000,
 }) =>
   new Cluster({
     brokers,
@@ -65,7 +64,7 @@ const createTestCluster = ({
     logger,
     connectionTimeout: 5000,
     authenticationTimeout: 5000,
-    requestTimeout: 5000,
+    requestTimeout,
     enforceRequestTimeout: false,
     metadataMaxAge: 300000,
     allowAutoTopicCreation: false,
@@ -75,7 +74,6 @@ const createTestCluster = ({
     sasl,
     ssl: null,
     instrumentationEmitter,
-    drainTimeout,
   })
 
 describe('Cluster > CoordinatorRegistry', () => {
@@ -288,10 +286,7 @@ describe('Cluster > CoordinatorRegistry', () => {
   })
 
   test('G moves while H writes on their original one-slot transport', async () => {
-    const emitter = new InstrumentationEventEmitter()
-    const disconnectEvents = []
-    emitter.addListener(networkEvents.NETWORK_DISCONNECT, (event) => disconnectEvents.push(event))
-
+    const closedSockets = []
     const schedule = new Schedule()
     const scripted = new ScriptedCluster({
       schedule,
@@ -300,6 +295,7 @@ describe('Cluster > CoordinatorRegistry', () => {
         { id: 101, host: '127.0.0.1', port: 19092 },
       ],
     })
+    scripted.hook({ onSocketClosed: (event) => closedSockets.push(event) })
 
     scripted.answer('Metadata', () => ({
       brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
@@ -324,7 +320,6 @@ describe('Cluster > CoordinatorRegistry', () => {
       brokers: ['127.0.0.1:9092'],
       retry: { retries: 0, initialRetryTime: 1 },
       maxInFlightRequests: 1,
-      instrumentationEmitter: emitter,
     })
     clusters.push(cluster)
 
@@ -358,10 +353,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(bindingG.transport.refs.size).toBe(2)
     expect(bindingG.transport.pool.generation).toBe(1)
     expect(bindingG.transport.pool.generationFor(apiKeys.Heartbeat)).toBe(1)
-    const apiVersionsAfterCoord = scripted
+    const apiVersionsOnNode1AfterCoord = scripted
       .requests()
-      .filter(({ api, node }) => api === 'ApiVersions' && node === 1).length
-    expect(apiVersionsAfterCoord - apiVersionsBeforeCoord).toBe(1)
+      .filter(({ api, node }) => api === 'ApiVersions' && node === 1)
+    expect(apiVersionsOnNode1AfterCoord.length - apiVersionsBeforeCoord).toBe(1)
+    const coord1SocketGen = apiVersionsOnNode1AfterCoord.at(-1).generation
     const originalTransport = bindingG.transport
 
     // Occupy the single in-flight slot on the shared transport with H's first Heartbeat.
@@ -394,9 +390,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(movedBindingG.port).toBe(19092)
     expect(movedBindingG.transport).not.toBe(originalTransport)
     expect(movedBindingG.transport.pool.generation).toBe(1)
-    expect(
-      scripted.requests().filter(({ api, node }) => api === 'ApiVersions' && node === 101)
-    ).toHaveLength(1)
+    const apiVersionsOnNode101 = scripted
+      .requests()
+      .filter(({ api, node }) => api === 'ApiVersions' && node === 101)
+    expect(apiVersionsOnNode101).toHaveLength(1)
+    const coord101SocketGen = apiVersionsOnNode101[0].generation
 
     // G's queued Heartbeat on the old transport was immediately revoked unwritten.
     await expect(gQueued).rejects.toBeInstanceOf(KafkaJSConnectionError)
@@ -428,23 +426,39 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(heartbeatsOnOldPort.map(({ fields }) => fields.memberId)).toEqual(['h-1', 'h-2'])
     expect(heartbeatsOnNewPort.map(({ fields }) => fields.memberId)).toEqual(['g-new'])
 
-    // Last release of H retires and closes only the original coordinator transport; ordinary
+    // Last release of H retires and closes only the original coordinator socket; ordinary
     // Fetch and control sockets remain open at their original generations.
-    const closesBeforeRelease = disconnectEvents.length
+    const closesBeforeRelease = closedSockets.length
     leaseH.release()
     expect(originalTransport.retired).toBe(true)
     expect(movedBindingG.transport.retired).toBe(false)
     await flushMicrotasks()
-    expect(disconnectEvents.length).toBe(closesBeforeRelease + 1)
+    const closesAfterH = closedSockets.slice(closesBeforeRelease)
+    expect(
+      closesAfterH.filter(({ node, generation }) => node === 1 && generation === coord1SocketGen)
+    ).toHaveLength(1)
+    expect(
+      closesAfterH.every(({ node, generation }) => node === 1 && generation === coord1SocketGen)
+    ).toBe(true)
+    expect(ordinaryBroker1.connectionPool.pool[0].isConnected()).toBe(true)
+    expect(ordinaryBroker1.connectionPool.pool[1].isConnected()).toBe(true)
     expect(ordinaryBroker1.connectionPool.generationFor(apiKeys.Heartbeat)).toBe(
       ordinaryControlGenBefore
     )
     expect(ordinaryBroker1.connectionPool.generationFor(apiKeys.Fetch)).toBe(ordinaryFetchGenBefore)
 
+    const closesBeforeGRelease = closedSockets.length
     leaseG.release()
     expect(movedBindingG.transport.retired).toBe(true)
     await flushMicrotasks()
-    expect(disconnectEvents.length).toBe(closesBeforeRelease + 2)
+    const closesAfterG = closedSockets.slice(closesBeforeGRelease)
+    expect(
+      closesAfterG.filter(
+        ({ node, generation }) => node === 101 && generation === coord101SocketGen
+      )
+    ).toHaveLength(1)
+    expect(ordinaryBroker1.connectionPool.pool[0].isConnected()).toBe(true)
+    expect(ordinaryBroker1.connectionPool.pool[1].isConnected()).toBe(true)
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
@@ -701,8 +715,10 @@ describe('Cluster > CoordinatorRegistry', () => {
     malformedLease.release()
 
     // 4. Seed-only transport refusal -> KafkaJSBrokerNotFound -> recovery Metadata write ->
-    //    exact physical attempts (1 at retries=0, 2 at retries=1), retryCount/retryTime,
-    //    and controlled deadline with inner retries isolated.
+    //    deterministic outer retry timing, exact retryCount/retryTime, wire sequence, and
+    //    original caller deadline (both recovery inside budget and expiry at boundary) with
+    //    inner retry policy isolated.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
     const seedSchedule = new Schedule()
     const seedScripted = new ScriptedCluster({
       schedule: seedSchedule,
@@ -718,14 +734,16 @@ describe('Cluster > CoordinatorRegistry', () => {
       coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
     )
 
-    // With retries=0: exactly 1 physical FindCoordinator attempt, retryCount=0, retryTime>=0.
+    // With retries=0 and factor=0: exact retryCount=0, exact retryTime=100, wire sequence
+    // ['FindCoordinator', 'Metadata'].
     const seedCluster0 = createTestCluster({
       scripted: seedScripted,
       brokers: ['127.0.0.1:9092'],
-      retry: { retries: 0, initialRetryTime: 1 },
+      retry: { retries: 0, initialRetryTime: 100, factor: 0, multiplier: 2 },
     })
     clusters.push(seedCluster0)
     await seedCluster0.connect()
+    const seqBefore0 = seedScripted.requests().length
     const holdFail0 = seedSchedule.hold({
       api: 'FindCoordinator',
       node: 1,
@@ -738,29 +756,29 @@ describe('Cluster > CoordinatorRegistry', () => {
     const errSeed0 = await pSeed0.catch((e) => e)
     expect(errSeed0).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
     expect(errSeed0.retryCount).toBe(0)
-    expect(typeof errSeed0.retryTime).toBe('number')
+    expect(errSeed0.retryTime).toBe(100)
     expect(errSeed0.cause).toBeInstanceOf(KafkaJSBrokerNotFound)
     expect(errSeed0.cause.cause).toBeInstanceOf(KafkaJSConnectionError)
     expect(
       seedScripted
         .requests()
-        .filter(
-          ({ api, fields }) =>
-            api === 'FindCoordinator' && fields.coordinatorKeys[0] === 'group-seed-0'
-        )
-    ).toHaveLength(1)
+        .slice(seqBefore0)
+        .filter(({ api }) => api === 'FindCoordinator' || api === 'Metadata')
+        .map(({ api }) => api)
+    ).toEqual(['FindCoordinator', 'Metadata'])
     leaseSeed0.release()
 
-    // With retries=1: attempt 1 fails with seed-only KafkaJSBrokerNotFound, triggers exactly 1
-    // recovery Metadata write, and attempt 2 succeeds (2 physical FindCoordinator attempts total).
+    // With retries=1 and factor=0: attempt 1 fails with seed-only KafkaJSBrokerNotFound, triggers
+    // recovery Metadata, waits the exact 100 ms outer retry delay, and succeeds on attempt 2.
     const seedCluster1 = createTestCluster({
       scripted: seedScripted,
       brokers: ['127.0.0.1:9092'],
-      retry: { retries: 1, initialRetryTime: 1 },
+      retry: { retries: 1, initialRetryTime: 100, factor: 0, multiplier: 2 },
     })
     clusters.push(seedCluster1)
     await seedCluster1.connect()
-    const metadataBefore = seedScripted.requests().filter(({ api }) => api === 'Metadata').length
+    const debugSpy1 = jest.spyOn(seedCluster1.coordinatorRegistry.logger, 'debug')
+    const seqBefore1 = seedScripted.requests().length
     const holdFail1 = seedSchedule.hold({
       api: 'FindCoordinator',
       node: 1,
@@ -770,54 +788,131 @@ describe('Cluster > CoordinatorRegistry', () => {
     const pSeed1 = seedCluster1.resolveCoordinator(leaseSeed1)
     await holdFail1.arrived()
     holdFail1.fail(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }))
-    const recoveredBinding = await pSeed1
-    expect(recoveredBinding.nodeId).toBe(1)
-    const metadataAfter = seedScripted.requests().filter(({ api }) => api === 'Metadata').length
-    expect(metadataAfter - metadataBefore).toBe(1)
+    await flushMicrotasks()
+
+    // Before the 100 ms outer delay elapses, only the first FindCoordinator and recovery Metadata ran.
+    await jest.advanceTimersByTimeAsync(99)
     expect(
       seedScripted
         .requests()
-        .filter(
-          ({ api, fields }) =>
-            api === 'FindCoordinator' && fields.coordinatorKeys[0] === 'group-seed-1'
-        )
-    ).toHaveLength(2)
-    leaseSeed1.release()
+        .slice(seqBefore1)
+        .filter(({ api }) => api === 'FindCoordinator' || api === 'Metadata')
+        .map(({ api }) => api)
+    ).toEqual(['FindCoordinator', 'Metadata'])
 
-    // Controlled deadline isolates caller expiry while inner GROUP_COORDINATOR_NOT_AVAILABLE
-    // retries are in flight on a single peer.
-    seedScripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
-      coordinatorEntry({
-        key: coordinatorKeys[0],
-        nodeId: -1,
-        host: '',
-        port: -1,
-        errorCode: GROUP_COORDINATOR_NOT_AVAILABLE,
-        errorMessage: 'not available',
+    await jest.advanceTimersByTimeAsync(1)
+    const recoveredBinding = await pSeed1
+    expect(recoveredBinding.nodeId).toBe(1)
+    expect(
+      seedScripted
+        .requests()
+        .slice(seqBefore1)
+        .filter(({ api }) => api === 'FindCoordinator' || api === 'Metadata')
+        .map(({ api }) => api)
+    ).toEqual(['FindCoordinator', 'Metadata', 'FindCoordinator'])
+    expect(debugSpy1).toHaveBeenCalledWith(
+      expect.stringContaining('refreshing metadata and trying again'),
+      expect.objectContaining({
+        groupId: 'group-seed-1',
+        retryCount: 0,
+        retryTime: 100,
       })
     )
-    const deadlineLease = seedCluster1.acquireCoordinatorLease({ key: 'group-deadline' })
+    leaseSeed1.release()
+
+    // With retries=1 and both attempts failing on a seed-only cluster: exact retryCount=1 and
+    // retryTime=200 (100 * multiplier 2).
+    const seedCluster1Fail = createTestCluster({
+      scripted: seedScripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 1, initialRetryTime: 100, factor: 0, multiplier: 2 },
+    })
+    clusters.push(seedCluster1Fail)
+    await seedCluster1Fail.connect()
+    jest.spyOn(seedCluster1Fail, 'refreshMetadataBestEffort').mockResolvedValue(undefined)
+    const holdFail1a = seedSchedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === 'group-seed-1-fail',
+    })
+    const leaseSeed1Fail = seedCluster1Fail.acquireCoordinatorLease({ key: 'group-seed-1-fail' })
+    const pSeed1Fail = seedCluster1Fail.resolveCoordinator(leaseSeed1Fail)
+    await holdFail1a.arrived()
+    const holdFail1b = seedSchedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === 'group-seed-1-fail',
+    })
+    holdFail1a.fail(Object.assign(new Error('socket reset 1'), { code: 'ECONNRESET' }))
+    await flushMicrotasks()
+    await jest.advanceTimersByTimeAsync(100)
+    await holdFail1b.arrived()
+    holdFail1b.fail(Object.assign(new Error('socket reset 2'), { code: 'ECONNRESET' }))
+    const errSeed1Fail = await pSeed1Fail.catch((e) => e)
+    expect(errSeed1Fail).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(errSeed1Fail.retryCount).toBe(1)
+    expect(errSeed1Fail.retryTime).toBe(200)
+    expect(errSeed1Fail.cause).toBeInstanceOf(KafkaJSBrokerNotFound)
+    expect(errSeed1Fail.cause.cause).toBeInstanceOf(KafkaJSConnectionError)
+    leaseSeed1Fail.release()
+
+    // Controlled caller deadline with inner retry policy isolated (seed-only failure only drives
+    // the outer retry schedule):
+    // (a) Recovery succeeds inside the original 150 ms budget (outer retry delay = 100 ms).
+    const seedClusterBudgetOk = createTestCluster({
+      scripted: seedScripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 1, initialRetryTime: 100, factor: 0, multiplier: 2 },
+    })
+    clusters.push(seedClusterBudgetOk)
+    await seedClusterBudgetOk.connect()
+    const budgetOkLease = seedClusterBudgetOk.acquireCoordinatorLease({ key: 'group-budget-ok' })
+    const holdBudgetOk = seedSchedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === 'group-budget-ok',
+    })
+    const budgetOkPromise = runWithDeadline('resolve-budget-ok', 150, () =>
+      seedClusterBudgetOk.resolveCoordinator(budgetOkLease)
+    )
+    await holdBudgetOk.arrived()
+    holdBudgetOk.fail(Object.assign(new Error('transient seed reset'), { code: 'ECONNRESET' }))
+    await flushMicrotasks()
+    await jest.advanceTimersByTimeAsync(100)
+    const budgetOkBinding = await budgetOkPromise
+    expect(budgetOkBinding.nodeId).toBe(1)
+    budgetOkLease.release()
+
+    // (b) Expiration at the exact 100 ms boundary while outer retry waits 120 ms.
+    const seedClusterBudgetExp = createTestCluster({
+      scripted: seedScripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 1, initialRetryTime: 120, factor: 0, multiplier: 2 },
+    })
+    clusters.push(seedClusterBudgetExp)
+    await seedClusterBudgetExp.connect()
+    const deadlineLease = seedClusterBudgetExp.acquireCoordinatorLease({ key: 'group-deadline' })
     const holdDeadline = seedSchedule.hold({
       api: 'FindCoordinator',
       node: 1,
       match: ({ fields }) => fields.coordinatorKeys[0] === 'group-deadline',
     })
-    const deadlinePromise = runWithDeadline('resolve-deadline', 25, () =>
-      seedCluster1.resolveCoordinator(deadlineLease)
-    )
+    let deadlineSettled = false
+    const deadlinePromise = runWithDeadline('resolve-deadline', 100, () =>
+      seedClusterBudgetExp.resolveCoordinator(deadlineLease)
+    ).finally(() => {
+      deadlineSettled = true
+    })
     await holdDeadline.arrived()
+    holdDeadline.fail(Object.assign(new Error('seed reset before expiry'), { code: 'ECONNRESET' }))
+    await flushMicrotasks()
+    await jest.advanceTimersByTimeAsync(99)
+    expect(deadlineSettled).toBe(false)
+    await jest.advanceTimersByTimeAsync(1)
     await expect(deadlinePromise).rejects.toBeInstanceOf(KafkaJSTimeout)
     deadlineLease.release()
-    holdDeadline.release(
-      coordinatorEntry({
-        key: 'group-deadline',
-        nodeId: -1,
-        host: '',
-        port: -1,
-        errorCode: GROUP_COORDINATOR_NOT_AVAILABLE,
-        errorMessage: 'not available',
-      })
-    )
+
+    jest.useRealTimers()
 
     // Restore normal FindCoordinator answer for raw seed-only check.
     seedScripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
@@ -931,7 +1026,41 @@ describe('Cluster > CoordinatorRegistry', () => {
       GROUP_H,
     ])
 
-    // Hold one in-flight Heartbeat on the shared transport so a second multi-key OffsetFetch batch
+    // Held-setup snapshot regression: mutating caller's entries array (replacing G with J) while
+    // transport setup is held must not change validation, queue owners, or outgoing wire payload.
+    const leaseJ = cluster.acquireCoordinatorLease({ key: 'group-J' })
+    const bindingJ = await cluster.resolveCoordinator(leaseJ)
+    expect(bindingJ.transport).toBe(bindingG.transport)
+    await bindingG.transport.pool.destroy({ drainTimeout: 0 })
+
+    const holdBatchSetup = schedule.hold({ api: 'ApiVersions', node: 1 })
+    const mutableEntries = [
+      { lease: leaseG, binding: bindingG },
+      { lease: leaseH, binding: bindingH },
+    ]
+    const snapshotBatchPromise = cluster.sendCoordinatorBatch(mutableEntries, (broker, entries) =>
+      broker.offsetFetch({
+        groups: entries.map(({ binding }) => ({ groupId: binding.key, topics: null })),
+      })
+    )
+    await holdBatchSetup.arrived()
+
+    // Mutate caller's array in place while setup is held.
+    mutableEntries[0] = { lease: leaseJ, binding: bindingJ }
+    holdBatchSetup.release()
+    await snapshotBatchPromise
+
+    const offsetFetchesAfterSnapshot = scripted
+      .requests()
+      .filter(({ api }) => api === 'OffsetFetch')
+    expect(offsetFetchesAfterSnapshot).toHaveLength(2)
+    expect(offsetFetchesAfterSnapshot[1].fields.groups.map(({ groupId }) => groupId)).toEqual([
+      GROUP_G,
+      GROUP_H,
+    ])
+    leaseJ.release()
+
+    // Hold one in-flight Heartbeat on the shared transport so a third multi-key OffsetFetch batch
     // queues behind it.
     const holdInflight = schedule.hold({
       api: 'Heartbeat',
@@ -966,9 +1095,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     holdInflight.release({ throttleTime: 0, errorCode: 0 })
     await blocker
 
-    // No second OffsetFetch frame was ever written to the wire.
+    // No third OffsetFetch frame was ever written to the wire.
     const offsetFetchesAfter = scripted.requests().filter(({ api }) => api === 'OffsetFetch')
-    expect(offsetFetchesAfter).toHaveLength(1)
+    expect(offsetFetchesAfter).toHaveLength(2)
 
     // Lifecycle reset on rebootstrap clears slots & retires transports and invalidates old leases.
     const lifecycleBefore = cluster.coordinatorRegistry.lifecycle
@@ -1037,12 +1166,20 @@ describe('Cluster > CoordinatorRegistry', () => {
 
     // Part A: when peer 2's winner revokes attemptQ on peer 1, peer 1's queue-size observer
     // synchronously calls cluster.disconnect({ drainTimeout: 0 }). Because peer 2's frame already
-    // wrote and registered in inflight BEFORE post-write revocation ran, disconnect drains cleanly
-    // and peer 1 never writes attemptQ.
+    // wrote and registered in inflight BEFORE post-write revocation ran, the observer sees both
+    // peer 2's written frame and its in-flight entry before invoking disconnect, disconnect drains
+    // cleanly, and peer 1 never writes attemptQ.
+    const broker2A = await cluster.findBroker({ nodeId: '2' })
     let disconnectPromise = null
+    let peer2FramesAtObserver = -1
+    let peer2InflightAtObserver = -1
     const unsubscribe = emitter.addListener(networkEvents.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
       if (event.payload.broker === '127.0.0.1:9092' && event.payload.queueSize === 0) {
         if (!disconnectPromise) {
+          peer2FramesAtObserver = scripted
+            .requests()
+            .filter(({ api, node }) => api === 'FindCoordinator' && node === 2).length
+          peer2InflightAtObserver = broker2A.connectionPool.pool[0].requestQueue.inflight.size
           disconnectPromise = cluster.disconnect({ drainTimeout: 0 })
         }
       }
@@ -1056,6 +1193,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     await expect(attemptQ).rejects.toBeInstanceOf(KafkaJSConnectionError)
     await expect(attempt1).rejects.toBeInstanceOf(KafkaJSConnectionError)
     expect(disconnectPromise).not.toBeNull()
+    expect(peer2FramesAtObserver).toBe(1)
+    expect(peer2InflightAtObserver).toBe(1)
     await disconnectPromise
     unsubscribe()
 
@@ -1087,6 +1226,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     })
     const pB1 = clusterB.resolveCoordinator(leaseB)
     await holdB1.arrived()
+    const writtenAttemptB1 = leaseB.slot.writtenAttempt
+    expect(writtenAttemptB1).not.toBeNull()
 
     const pBQ = clusterB.resolveCoordinator(leaseB, { force: true })
     await flushMicrotasks()
@@ -1106,7 +1247,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(writeSpy).toHaveBeenCalledTimes(1)
 
     // pB1 is still the writtenAttempt; pB2's failed write did NOT supersede pB1 or revoke pBQ.
-    expect(leaseB.slot.writtenAttempt.id).toBeLessThan(leaseB.slot.currentAttempt.id)
+    expect(leaseB.slot.writtenAttempt).toBe(writtenAttemptB1)
+    expect(writtenAttemptB1.supersededBy).toBeNull()
+    expect(leaseB.slot.pendingAttempt).toBeNull()
 
     holdB1.release(coordinatorEntry({ key: 'group-write-throw', nodeId: 1, port: 19092 }))
     const [resB1, resBQ, resB2] = await Promise.all([pB1, pBQ, pB2])
@@ -1226,7 +1369,14 @@ describe('Cluster > CoordinatorRegistry', () => {
     const pRelease = cluster.resolveCoordinator(leaseRelease)
     await flushMicrotasks()
 
+    // Confirm the retry probe is queued on peer 2 while holdBlocker2 is held, then verify
+    // last release detaches it immediately BEFORE holdBlocker2 is released.
+    const broker2 = await cluster.findBroker({ nodeId: '2' })
+    const peer2Queue = broker2.connectionPool.pool[0].requestQueue
+    expect(peer2Queue.pending).toHaveLength(1)
+
     leaseRelease.release()
+    expect(peer2Queue.pending).toHaveLength(0)
     await expect(pRelease).rejects.toBeInstanceOf(KafkaJSConnectionError)
 
     holdBlocker2.release(coordinatorEntry({ key: GROUP_H, nodeId: 1, port: 9092 }))
@@ -1242,7 +1392,8 @@ describe('Cluster > CoordinatorRegistry', () => {
         )
     ).toHaveLength(0)
 
-    // Part C: a discovery result that never passed the physical write hook cannot promote/publish.
+    // Part C: a discovery result whose supplying probe never committed its physical write cannot
+    // publish — both on probe 1 AND on a 2nd probe after probe 1 wrote physically and failed.
     const leaseNoWrite = cluster.acquireCoordinatorLease({ key: 'group-no-write' })
     jest.spyOn(Broker.prototype, 'findGroupCoordinator').mockResolvedValueOnce({
       host: '127.0.0.1:9092',
@@ -1253,6 +1404,32 @@ describe('Cluster > CoordinatorRegistry', () => {
     )
     expect(leaseNoWrite.binding).toBeNull()
     leaseNoWrite.release()
+
+    // 2nd probe bypasses ON_WRITE after 1st probe wrote physically on peer 1 and failed with
+    // NOT_COORDINATOR (so attempt.written is already true, but probe2.written is false).
+    failNode1 = true
+    const leaseNoWriteProbe2 = cluster.acquireCoordinatorLease({ key: 'group-no-write-probe-2' })
+    const origFind = Broker.prototype.findGroupCoordinator
+    let callIdx = 0
+    const probe2Spy = jest
+      .spyOn(Broker.prototype, 'findGroupCoordinator')
+      .mockImplementation(function (args) {
+        callIdx += 1
+        if (callIdx === 1) {
+          return origFind.call(this, args)
+        }
+        return Promise.resolve({
+          host: '127.0.0.1:9093',
+          coordinator: { nodeId: 1, host: '127.0.0.1', port: 19092 },
+        })
+      })
+    await expect(cluster.resolveCoordinator(leaseNoWriteProbe2)).rejects.toBeInstanceOf(
+      KafkaJSConnectionError
+    )
+    probe2Spy.mockRestore()
+    expect(callIdx).toBe(2)
+    expect(leaseNoWriteProbe2.binding).toBeNull()
+    leaseNoWriteProbe2.release()
 
     leaseG.release()
     leaseH.release()
@@ -1343,6 +1520,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     fence.close(new Error('producer closed'))
     await expect(pFence).rejects.toThrow('producer closed')
     await expect(pDeadline).rejects.toBeInstanceOf(KafkaJSTimeout)
+    // Local waiter registrations are removed immediately on caller fence/deadline exit.
+    expect(leaseA.waiters.size).toBe(0)
+    expect(leaseB.waiters.size).toBe(0)
 
     holdCoalesce.release(coordinatorEntry({ key: 'group-fence-coalesce', nodeId: 2, port: 9093 }))
     const bindingC = await pPeer
@@ -1353,9 +1533,10 @@ describe('Cluster > CoordinatorRegistry', () => {
     await flushMicrotasks()
 
     // Part C: held physical setup (ApiVersions held on node 2:9093) on a shared transport where
-    // both G and H bind -> G moves to port 19092 while H retains the transport -> G's waiter
-    // rejects cleanly, physical setup is NOT aborted, shared setupStates records zero failures,
-    // and H succeeds cleanly!
+    // both G and H bind -> verify H has referenced the held transport, complete G's move to port
+    // 19092 while setup is held, release setup -> original G lookup follows the winning move,
+    // physical setup is NOT aborted, shared setupStates records zero failures, and H stays on its
+    // original transport.
     const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const leaseH = cluster.acquireCoordinatorLease({ key: GROUP_H })
     const holdSetup = schedule.hold({ api: 'ApiVersions', node: 2 })
@@ -1363,17 +1544,28 @@ describe('Cluster > CoordinatorRegistry', () => {
     const pG = cluster.resolveCoordinator(leaseG)
     const pH = cluster.resolveCoordinator(leaseH)
     await holdSetup.arrived()
+    await flushMicrotasks()
+
+    // Prove both G and H have published bindings referencing the exact same held transport.
+    const heldTransport = leaseG.binding?.transport
+    expect(heldTransport).toBeTruthy()
+    expect(leaseH.binding?.transport).toBe(heldTransport)
+    expect(heldTransport.refs.size).toBe(2)
 
     // G moves to port 19092 while node 2:9093 setup is still held; H retains node 2:9093.
     gPort = 19092
     const movedG = await cluster.resolveCoordinator(leaseG, { force: true })
     expect(movedG.port).toBe(19092)
-    await expect(pG).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    expect(heldTransport.retired).toBe(false)
+    expect(heldTransport.refs.size).toBe(1)
 
-    // Release held ApiVersions on node 2:9093 -> H finishes setup cleanly with zero backoff recorded!
+    // Release held ApiVersions on node 2:9093 -> original G lookup follows the winning G move and
+    // H finishes setup cleanly on its original transport with zero backoff recorded.
     holdSetup.release()
+    expect(await pG).toBe(movedG)
     const bindingH = await pH
     expect(bindingH.port).toBe(9093)
+    expect(bindingH.transport).toBe(heldTransport)
     expect(bindingH.transport.retired).toBe(false)
     const setupState = bindingH.transport.pool.setupStates.entries.get('127.0.0.1:9093')
     expect(setupState?.failures ?? 0).toBe(0)
@@ -1509,7 +1701,7 @@ describe('Cluster > CoordinatorRegistry', () => {
       retry: { retries: 0, initialRetryTime: 1 },
       maxInFlightRequests: 1,
       logger: wrapLogger(baseLogger),
-      drainTimeout: 30000,
+      requestTimeout: 30000,
     })
     clusterRef = cluster
     clusters.push(cluster)
@@ -1549,7 +1741,7 @@ describe('Cluster > CoordinatorRegistry', () => {
       brokers: ['127.0.0.1:9092'],
       retry: { retries: 0, initialRetryTime: 1 },
       maxInFlightRequests: 1,
-      drainTimeout: 30000,
+      requestTimeout: 30000,
     })
     clusters.push(cluster2)
     await cluster2.connect()
@@ -1565,23 +1757,26 @@ describe('Cluster > CoordinatorRegistry', () => {
     })
     const bindingFail = await cluster2.resolveCoordinator(leaseFail)
     const closeErr = new Error('background close failed')
-    let rejectBackgroundRetire
-    jest.spyOn(bindingFail.transport.broker, 'retire').mockImplementationOnce(
-      () =>
-        new Promise((_resolve, reject) => {
-          rejectBackgroundRetire = reject
-        })
-    )
-    jest.spyOn(bindingFail.transport.broker, 'disconnect').mockResolvedValueOnce(undefined)
+    let releaseBackgroundFail
+    const origFailRetire = bindingFail.transport.broker.retire.bind(bindingFail.transport.broker)
+    jest.spyOn(bindingFail.transport.broker, 'retire').mockImplementationOnce(async (opts) => {
+      await origFailRetire(opts)
+      await new Promise((resolve) => {
+        releaseBackgroundFail = resolve
+      })
+      throw closeErr
+    })
 
     // Release txn lease -> enters background draining.
     leaseFail.release()
     expect(cluster2.coordinatorRegistry.draining.has(bindingFail.transport)).toBe(true)
 
     const disconnectP = cluster2.disconnect({ drainTimeout: 0 })
-    rejectBackgroundRetire(closeErr)
+    await flushMicrotasks()
+    releaseBackgroundFail()
     await expect(disconnectP).rejects.toBe(closeErr)
     expect(liveRetireSpy).toHaveBeenCalledTimes(1)
+    expect(bindingFail.transport.pool.pool[0].isConnected()).toBe(false)
   })
 
   test('normalizes non-Error, null, and undefined guard throws consistently at early entry, post-encode, and final queue admission', async () => {
@@ -1715,5 +1910,378 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(refusedHeartbeats).toHaveLength(0)
 
     lease.release()
+  })
+
+  test('normal resolve coalesces onto eligible physical winner instead of a queued or unwritten failed forced challenger', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+        { id: 101, host: '127.0.0.1', port: 19092 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 19092 })
+    )
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 1,
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    // (a) Hold a written discovery on peer 1, block peer 2 with an unrelated lookup, and queue a
+    // forced challenger on peer 2. A normal resolve must join the eligible physical winner on peer
+    // 1 rather than the blocked forced challenger on peer 2.
+    const leaseH = cluster.acquireCoordinatorLease({ key: GROUP_H })
+    const holdPeer2Blocker = schedule.hold({
+      api: 'FindCoordinator',
+      node: 2,
+      match: ({ fields }) => fields.coordinatorKeys[0] === GROUP_H,
+    })
+    mockPeerOrder = (items) => [...items].reverse()
+    const blockerH = cluster.resolveCoordinator(leaseH)
+    mockPeerOrder = (items) => items
+    await holdPeer2Blocker.arrived()
+
+    const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const holdWritten = schedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === GROUP_G,
+    })
+    const winnerPromise = cluster.resolveCoordinator(leaseG)
+    await holdWritten.arrived()
+    const writtenAttempt = leaseG.slot.writtenAttempt
+    expect(writtenAttempt).not.toBeNull()
+
+    mockPeerOrder = (items) => [...items].reverse()
+    const queuedChallenger = cluster.resolveCoordinator(leaseG, { force: true })
+    mockPeerOrder = (items) => items
+    await flushMicrotasks()
+
+    // Normal resolve coalesces onto writtenAttempt while queuedChallenger is still blocked on peer 2.
+    const normalJoin = cluster.resolveCoordinator(leaseG)
+    holdWritten.release(coordinatorEntry({ key: GROUP_G, nodeId: 1, port: 19092 }))
+
+    const [winnerBinding, joinedBinding] = await Promise.all([winnerPromise, normalJoin])
+    expect(joinedBinding).toBe(winnerBinding)
+    expect(joinedBinding.port).toBe(19092)
+
+    // Unblock peer 2 so queuedChallenger finishes cleanly.
+    holdPeer2Blocker.release(coordinatorEntry({ key: GROUP_H, nodeId: 1, port: 9092 }))
+    await Promise.all([blockerH, queuedChallenger])
+    leaseG.release()
+
+    // (b) An unwritten failed forced challenger must NOT clear the eligible writtenAttempt.
+    const leaseFailChal = cluster.acquireCoordinatorLease({ key: 'group-unwritten-fail' })
+    const holdWritten2 = schedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === 'group-unwritten-fail',
+    })
+    const winner2 = cluster.resolveCoordinator(leaseFailChal)
+    await holdWritten2.arrived()
+    const writtenAttempt2 = leaseFailChal.slot.writtenAttempt
+    expect(writtenAttempt2).not.toBeNull()
+
+    const broker1 = await cluster.findBroker({ nodeId: '1' })
+    const broker2 = await cluster.findBroker({ nodeId: '2' })
+    jest.spyOn(broker2.connectionPool.pool[0].socket, 'write').mockImplementationOnce(() => {
+      throw new Error('unwritten challenger write error')
+    })
+    jest
+      .spyOn(broker1, 'findGroupCoordinator')
+      .mockRejectedValueOnce(new KafkaJSConnectionError('peer 1 unavailable before write'))
+
+    mockPeerOrder = (items) => [...items].reverse()
+    const failedChallenger = cluster.resolveCoordinator(leaseFailChal, { force: true })
+    mockPeerOrder = (items) => items
+
+    // Challenger fails unwritten on both peers; winner2 stays eligible as writtenAttempt.
+    await expect(failedChallenger).rejects.toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(leaseFailChal.slot.writtenAttempt).toBe(writtenAttempt2)
+
+    const findsBeforeNormal2 = scripted
+      .requests()
+      .filter(
+        ({ api, fields }) =>
+          api === 'FindCoordinator' && fields.coordinatorKeys[0] === 'group-unwritten-fail'
+      ).length
+    const normalJoin2 = cluster.resolveCoordinator(leaseFailChal)
+    await flushMicrotasks()
+    expect(
+      scripted
+        .requests()
+        .filter(
+          ({ api, fields }) =>
+            api === 'FindCoordinator' && fields.coordinatorKeys[0] === 'group-unwritten-fail'
+        )
+    ).toHaveLength(findsBeforeNormal2)
+
+    holdWritten2.release(coordinatorEntry({ key: 'group-unwritten-fail', nodeId: 1, port: 19092 }))
+    const [resWinner2, resNormal2] = await Promise.all([winner2, normalJoin2])
+    expect(resNormal2).toBe(resWinner2)
+    leaseFailChal.release()
+    leaseH.release()
+  })
+
+  test('socket loss between registry readiness and Broker dispatch uses transport-owned renegotiation without G poisoning H', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+        { id: 101, host: '127.0.0.1', port: 19092 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    let gPort = 9093
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      const key = coordinatorKeys[0]
+      return coordinatorEntry({
+        key,
+        nodeId: key === GROUP_G && gPort === 19092 ? 1 : 2,
+        port: key === GROUP_G ? gPort : 9093,
+      })
+    })
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 5,
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const leaseH = cluster.acquireCoordinatorLease({ key: GROUP_H })
+    const [bindingG, bindingH] = await Promise.all([
+      cluster.resolveCoordinator(leaseG),
+      cluster.resolveCoordinator(leaseH),
+    ])
+    expect(bindingG.transport).toBe(bindingH.transport)
+    const sharedTransport = bindingG.transport
+
+    // Inside an async work(broker) callback (AFTER the registry readiness check has passed), drop
+    // the transport socket and trigger Broker dispatch -> renegotiation runs under transport-owned
+    // setup so moving G rejects only G without aborting H's negotiation or recording shared backoff.
+    const holdRenegotiate = schedule.hold({ api: 'ApiVersions', node: 2 })
+    const gSendPromise = cluster.sendToCoordinator(
+      leaseG,
+      async (broker) => {
+        await sharedTransport.pool.destroy({ drainTimeout: 0 })
+        expect(broker.isConnected()).toBe(false)
+        return broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'g-reneg' })
+      },
+      { binding: bindingG }
+    )
+    await holdRenegotiate.arrived()
+
+    // Move G to port 19092 while node 2:9093 ApiVersions renegotiation is held; H retains transport.
+    gPort = 19092
+    const movedG = await cluster.resolveCoordinator(leaseG, { force: true })
+    expect(movedG.port).toBe(19092)
+    await expect(gSendPromise).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    expect(sharedTransport.retired).toBe(false)
+    expect(sharedTransport.refs.size).toBe(1)
+
+    // Release renegotiation -> H completes cleanly with zero shared address backoff recorded.
+    holdRenegotiate.release()
+    await cluster.sendToCoordinator(
+      leaseH,
+      (broker) => broker.heartbeat({ groupId: GROUP_H, groupGenerationId: 1, memberId: 'h-ok' }),
+      { binding: bindingH }
+    )
+    const setupState = sharedTransport.pool.setupStates.entries.get('127.0.0.1:9093')
+    expect(setupState?.failures ?? 0).toBe(0)
+    expect(
+      scripted
+        .requests()
+        .filter(({ api, fields }) => api === 'Heartbeat' && fields.groupId === GROUP_G)
+    ).toHaveLength(0)
+    expect(
+      scripted
+        .requests()
+        .filter(({ api, fields }) => api === 'Heartbeat' && fields.groupId === GROUP_H)
+    ).toHaveLength(1)
+
+    leaseG.release()
+    leaseH.release()
+  })
+
+  test('rebootstrap revokes coordinator lifecycle before ordinary drain observers and nested default disconnect cannot override outer zero drain bound', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    // Part A: synchronous ordinary drain observer during rebootstrap observes coordinator lifecycle
+    // already revoked before the replaced seed or ordinary brokers begin draining.
+    let observeDrain = false
+    let observedLifecycle = null
+    let observedSlotsSize = null
+    let observedLeaseBinding = 'unset'
+    let clusterRef = null
+    let leaseRef = null
+    const baseLogger = newLogger()
+    const wrapLogger = (inner) => ({
+      ...inner,
+      debug: (msg, extra) => {
+        if (observeDrain && msg === 'Waiting for pending requests' && clusterRef && leaseRef) {
+          observeDrain = false
+          observedLifecycle = clusterRef.coordinatorRegistry.lifecycle
+          observedSlotsSize = clusterRef.coordinatorRegistry.slots.size
+          observedLeaseBinding = leaseRef.binding
+        }
+        return inner.debug(msg, extra)
+      },
+      namespace: (name) => wrapLogger(inner.namespace(name)),
+    })
+
+    const clusterA = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 1,
+      logger: wrapLogger(baseLogger),
+      requestTimeout: 30000,
+    })
+    clusterRef = clusterA
+    clusters.push(clusterA)
+
+    await clusterA.connect()
+    await clusterA.refreshMetadata()
+
+    const leaseA = clusterA.acquireCoordinatorLease({ key: GROUP_G })
+    leaseRef = leaseA
+    const bindingA = await clusterA.resolveCoordinator(leaseA)
+    expect(bindingA.port).toBe(9092)
+
+    // Hold an ordinary in-flight request on ordinary broker 1 so closeObsolete triggers the
+    // synchronous drain log observer during rebootstrap.
+    const ordinaryBroker1 = await clusterA.findBroker({ nodeId: '1' })
+    const holdOrdinary = schedule.hold({
+      api: 'Heartbeat',
+      node: 1,
+      match: ({ fields }) => fields.memberId === 'ordinary-rebootstrap-drain',
+    })
+    const ordinaryReq = ordinaryBroker1.heartbeat({
+      groupId: 'ordinary-group',
+      groupGenerationId: 1,
+      memberId: 'ordinary-rebootstrap-drain',
+    })
+    await holdOrdinary.arrived()
+
+    const lifecycleBefore = clusterA.coordinatorRegistry.lifecycle
+    observeDrain = true
+    await clusterA.brokerPool.rebootstrap('required')
+
+    expect(observedLifecycle).toBe(lifecycleBefore + 1)
+    expect(observedSlotsSize).toBe(0)
+    expect(observedLeaseBinding).toBeNull()
+
+    holdOrdinary.release({ throttleTime: 0, errorCode: 0 })
+    await ordinaryReq.catch(() => {})
+
+    // Part B: queued binding revocation inside outer disconnect({ drainTimeout: 0 }) triggers a
+    // nested default-bound disconnect(). Outer zero drain bound is preserved and broker.retire runs
+    // once while the held written RPC is shortened immediately.
+    const emitter = new InstrumentationEventEmitter()
+    const clusterB = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 1,
+      instrumentationEmitter: emitter,
+      requestTimeout: 30000,
+    })
+    clusters.push(clusterB)
+
+    await clusterB.connect()
+    await clusterB.refreshMetadata()
+
+    const leaseB = clusterB.acquireCoordinatorLease({ key: GROUP_G })
+    const bindingB = await clusterB.resolveCoordinator(leaseB)
+    const transportB = bindingB.transport
+
+    const holdWrittenB = schedule.hold({
+      api: 'Heartbeat',
+      node: 1,
+      match: ({ fields }) => fields.memberId === 'written-held',
+    })
+    const writtenB = clusterB.sendToCoordinator(leaseB, (broker) =>
+      broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'written-held' })
+    )
+    await holdWrittenB.arrived()
+
+    const queuedB = clusterB.sendToCoordinator(
+      leaseB,
+      (broker) =>
+        broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'queued-trigger' }),
+      { binding: bindingB }
+    )
+    await flushMicrotasks()
+
+    const retireSpyB = jest.spyOn(transportB.broker, 'retire')
+    let nestedDisconnect = null
+    const unsub = emitter.addListener(networkEvents.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      if (event.payload.queueSize === 0 && !nestedDisconnect) {
+        nestedDisconnect = clusterB.disconnect()
+      }
+    })
+
+    const outerDisconnect = clusterB.disconnect({ drainTimeout: 0 })
+    await Promise.all([outerDisconnect, nestedDisconnect])
+    unsub()
+
+    expect(nestedDisconnect).not.toBeNull()
+    expect(retireSpyB).toHaveBeenCalledTimes(1)
+    await expect(queuedB).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    await expect(writtenB).rejects.toThrow()
+    expect(clusterB.coordinatorRegistry.draining.size).toBe(0)
   })
 })

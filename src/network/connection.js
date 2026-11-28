@@ -1087,8 +1087,9 @@ module.exports = class Connection {
    *                         frame length, and its own refusal wins.
    * @param {(() => Error|null)|null} [protocol.responseGuard=null] original setup/authentication
    *                         guard, checked after decode and parse before publishing side effects
-   * @param {(() => void)|null} [protocol.onWrite=null] trusted private once-only commit immediately
-   *                         before socket.write; never called at encode, enqueue or response
+   * @param {(() => (() => void)|void)|null} [protocol.onWrite=null] trusted private once-only commit
+   *                         immediately before socket.write (may return a synchronous post-write
+   *                         commit callback); never called at encode, enqueue or response
    * @param {((decoded: object) => void)|null} [protocol.onDecoded=null] trusted private observer of
    *                         the decoded reply, called once in the continuation of decode, before
    *                         the response guard, the throttle and parse, so a caller refused after
@@ -1284,7 +1285,7 @@ module.exports = class Connection {
    * @param {((frameLength?: number) => Error|null)|null} guard checked again by the queue at transmission
    * @param {object|null} telemetrySink collector captured at send entry
    * @param {object|null} telemetrySlot slot captured before authentication and encoding
-   * @param {(() => void)|null} onWrite private transmission commit, after the final guard
+   * @param {(() => (() => void)|void)|null} onWrite private transmission commit, after the final guard
    * @param {*|Array<*>|null} owner internal attempt or binding identity for pending revocation
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }} `answered` settles with the response frame; wrapped so that waiting

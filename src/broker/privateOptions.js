@@ -46,15 +46,17 @@ const acceptedIndex = (decoded) => {
 const requestAuthority = new AsyncLocalStorage()
 
 /**
- * Runs `fn` with a private request authority (guard, owner identity, and/or onWrite hook) scoped
- * to a specific `Broker` instance so internal coordinator sends compose authority automatically
- * across any Broker RPC method without leaking to unrelated brokers.
+ * Runs `fn` with a private request authority (guard, owner identity, onWrite hook, and/or
+ * transport-owned readiness hook) scoped to a specific `Broker` instance so internal coordinator
+ * sends compose authority automatically across any Broker RPC method without leaking to unrelated
+ * brokers.
  * @template T
  * @param {{
  *   broker: object,
  *   guard?: ((frameLength?: number) => Error|null)|null,
  *   owner?: *|Array<*>|null,
- *   onWrite?: (() => void)|null
+ *   onWrite?: (() => (() => void)|void)|null,
+ *   ensureReady?: (() => Promise<void>)|null
  * }} authority
  * @param {() => T} fn
  * @returns {T}
@@ -66,7 +68,8 @@ const withRequestAuthority = (authority, fn) => requestAuthority.run(authority, 
  *   broker: object,
  *   guard?: ((frameLength?: number) => Error|null)|null,
  *   owner?: *|Array<*>|null,
- *   onWrite?: (() => void)|null
+ *   onWrite?: (() => (() => void)|void)|null,
+ *   ensureReady?: (() => Promise<void>)|null
  * }|null}
  */
 const currentRequestAuthority = () => requestAuthority.getStore() ?? null

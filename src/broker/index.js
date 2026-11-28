@@ -3157,27 +3157,40 @@ module.exports = class Broker {
     const pool = this.connectionPool
     let generation = pool.generation
     try {
-      const connection = await (guard
-        ? pool.getConnectionByRequest(protocolRequest, { guard })
-        : pool.getConnectionByRequest(protocolRequest))
-      this.throwIfReplaced(pool)
-      currentDeadline()?.check()
-
-      if (
-        protocolRequest.request.apiKey !== apiKeys.ApiVersions &&
-        this.versionsGeneration !== pool.generation
-      ) {
-        await (setupGuard ? this.connect({ guard: setupGuard }) : this.connect())
-        this.throwIfReplaced(pool)
-        currentDeadline()?.check()
-      }
-
-      if (!connection.isConnected()) {
-        await (guard
+      let connection
+      if (scopedAuthority?.ensureReady && protocolRequest.request.apiKey !== apiKeys.ApiVersions) {
+        const index = pool.connectionIndexFor(protocolRequest.request.apiKey)
+        connection = pool.pool[index]
+        if (!connection.isConnected() || this.versionsGeneration !== pool.generation) {
+          this.throwIfRefused(guard)
+          await scopedAuthority.ensureReady()
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+          connection = pool.pool[index]
+        }
+      } else {
+        connection = await (guard
           ? pool.getConnectionByRequest(protocolRequest, { guard })
           : pool.getConnectionByRequest(protocolRequest))
         this.throwIfReplaced(pool)
         currentDeadline()?.check()
+
+        if (
+          protocolRequest.request.apiKey !== apiKeys.ApiVersions &&
+          this.versionsGeneration !== pool.generation
+        ) {
+          await (setupGuard ? this.connect({ guard: setupGuard }) : this.connect())
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+        }
+
+        if (!connection.isConnected()) {
+          await (guard
+            ? pool.getConnectionByRequest(protocolRequest, { guard })
+            : pool.getConnectionByRequest(protocolRequest))
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+        }
       }
 
       this.throwIfRefused(guard)

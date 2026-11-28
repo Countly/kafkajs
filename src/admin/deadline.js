@@ -100,7 +100,7 @@ class MutationHistory {
             wholeCall.add(error)
             throw error
           }
-          protocolRequest.onWrite?.()
+          const afterWrite = protocolRequest.onWrite?.()
           history.first ??= record
           if (keys) {
             for (const key of keys) history.byKey.set(key, record)
@@ -108,6 +108,7 @@ class MutationHistory {
             history.unnamed = record
           }
           written = true
+          return afterWrite
         },
         onDecoded: (response) => {
           record.decoded = true

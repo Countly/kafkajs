@@ -272,7 +272,9 @@ module.exports = class ConnectionPool {
    *                                  resolving it again here would be redundant, since it is
    *                                  always the same connection this request would resolve to
    * @param {object} [options]
-   * @param {() => Error|null} [options.guard] a pre-write check, see `Connection#send`
+   * @param {(frameLength?: number) => Error|null} [options.guard] a pre-write check, see `Connection#send`
+   * @param {(() => (() => void)|void)|null} [options.onWrite] private pre-write hook, see `Connection#send`
+   * @param {*|Array<*>|null} [options.owner] internal attempt or binding identity for pending revocation
    * @param {boolean} [established=false] private: the Broker already acquired the final connection
    *   and captured its generation. With a supplied connection, this path has no await before send
    *   and refuses a disconnected socket instead of reconnecting after that snapshot.

@@ -320,6 +320,9 @@ module.exports = class BrokerPool {
         const installed = await this.createSeedBroker({
           fence,
           isCurrent: () => ownsRouting() && this.seedBroker === seed,
+          onBeforeRetire: () => {
+            this.onRebootstrap?.()
+          },
         })
         fence?.check()
         checked(null)
@@ -338,8 +341,6 @@ module.exports = class BrokerPool {
         this.lastRebootstrapAt = Date.now()
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
-        // Routing listeners wake only once nothing of the old cluster is left to route to.
-        this.onRebootstrap?.()
         this.metadataCache.clear()
         this.logger.warn('Rebootstrapping the client from the configured broker list', { reason })
         this.emit(CLUSTER_REBOOTSTRAP, { reason })
@@ -847,10 +848,12 @@ module.exports = class BrokerPool {
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, a pool built meanwhile is retired unused instead of installed
    * @param {() => boolean} [options.isCurrent] captured recovery routing identity
+   * @param {(() => void)|null} [options.onBeforeRetire] synchronous hook invoked at seed commit
+   *   before retiring the replaced seed broker
    * @returns {Promise<Broker>} installed seed
    * @throws {Error} original caller refusal or superseded recovery identity
    */
-  async createSeedBroker({ fence, isCurrent = () => true } = {}) {
+  async createSeedBroker({ fence, isCurrent = () => true, onBeforeRetire = null } = {}) {
     fence?.check()
     checked(null)
     const previousSeedBroker = this.seedBroker
@@ -873,6 +876,7 @@ module.exports = class BrokerPool {
       connectionPool,
       logger: this.rootLogger,
     })
+    onBeforeRetire?.()
     this.closeObsolete(previousSeedBroker)
     return this.seedBroker
   }
