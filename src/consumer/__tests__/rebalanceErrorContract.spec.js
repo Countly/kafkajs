@@ -4,6 +4,9 @@ const {
   pollIntervalExceededError,
   stampOffsetCommit,
   stampHeartbeat,
+  stampHeartbeatFatal,
+  isHeartbeatFatal,
+  isConsumerProtocolFatal,
   isDeletedGroupCommit,
   stampGeneration,
   sentGeneration,
@@ -404,7 +407,6 @@ describe('Consumer > rebalance error contract', () => {
   })
 
   describe('the consumer-protocol fatal set', () => {
-    const { isConsumerProtocolFatal } = require('../rebalanceErrorContract')
     const { isFatalMembership } = require('../../errors')
 
     test.each([[81], [111], [112], [128], [82], [42], [30]])(
@@ -963,6 +965,208 @@ describe('Consumer > rebalance error contract', () => {
         expect(Runner.prototype.requestClassOf.call(hbRunner, wrappedHeartbeat16)).toBe('heartbeat')
         expect(Runner.prototype.rideOutage.call(hbRunner, wrappedHeartbeat16)).toBe(100)
         expect(hbRunner.outages.heartbeat.since).not.toBeNull()
+      }
+    })
+
+    it('enforces one shared cause-chain depth boundary across commit-loss, heartbeat-fatal, and ownership attribution', () => {
+      const wrapTransparent = (inner, count) => {
+        let current = inner
+        for (let i = 0; i < count; i++) {
+          current = new Error(`transparent wrapper ${i + 1}`, { cause: current })
+        }
+        return current
+      }
+      const wrapUnstamped69 = (inner) => new KafkaJSError(createErrorFromCode(69), { cause: inner })
+
+      // 1. Stale same-code commit chain with stamped request PAST the depth boundary:
+      //    7 transparent wrappers (depths 0..6) -> unstamped code 69 (depth 7) -> obsolete own
+      //    OffsetCommit code 69 with both stamps (depth 8).
+      for (const kind of ['classic', 'consumer']) {
+        const ownership = new GroupOwnership()
+        const oldToken = ownership.token()
+        const staleCommit69 = stampOwnership(
+          stampOffsetCommit(createErrorFromCode(69), ownership),
+          oldToken
+        )
+        ownership.renew()
+        const pastBoundary = wrapTransparent(wrapUnstamped69(staleCommit69), 7)
+
+        expect(isDeletedGroupCommit(pastBoundary)).toBe(false)
+        expect(obsoleteOwnership(ownership, pastBoundary)).toBe(false)
+        expect(hasObsoleteAttributedOwnership(pastBoundary, ownership)).toBe(false)
+        expect(isObsoleteLoopError(pastBoundary, { ownership, kind, generationId: 2 })).toBe(false)
+        expect(rebalanceAction(pastBoundary, REBALANCE_PATHS.FETCH, { kind })).toEqual({
+          action: null,
+          fatal: false,
+          clearsMemberId: false,
+        })
+        expect(rebalanceReason(pastBoundary, { kind })).toBeNull()
+        expect(learnOwnershipLoss(ownership, pastBoundary, REBALANCE_PATHS.FETCH, kind)).toBe(false)
+        expect(
+          RebalanceCoordinator.prototype.classify.call(
+            { consumerGroup: { ownership, kind } },
+            pastBoundary,
+            REBALANCE_PATHS.FETCH
+          )
+        ).toBeNull()
+        expect(ownership.refused()).toBe(false)
+      }
+
+      // 2. Same stale same-code commit chain with the stamped request WITHIN the depth boundary
+      //    (6 transparent wrappers at depths 0..5 -> unstamped code 69 at depth 6 -> obsolete own
+      //    OffsetCommit code 69 at depth 7).
+      for (const kind of ['classic', 'consumer']) {
+        const ownership = new GroupOwnership()
+        const oldToken = ownership.token()
+        const staleCommit69 = stampOwnership(
+          stampOffsetCommit(createErrorFromCode(69), ownership),
+          oldToken
+        )
+        ownership.renew()
+        const withinBoundary = wrapTransparent(wrapUnstamped69(staleCommit69), 6)
+
+        expect(isDeletedGroupCommit(withinBoundary)).toBe(true)
+        expect(obsoleteOwnership(ownership, withinBoundary)).toBe(true)
+        expect(hasObsoleteAttributedOwnership(withinBoundary, ownership)).toBe(true)
+        expect(isObsoleteLoopError(withinBoundary, { ownership, kind, generationId: 2 })).toBe(true)
+        expect(rebalanceAction(withinBoundary, REBALANCE_PATHS.FETCH, { kind })).toEqual({
+          action: 'lost',
+          fatal: false,
+          clearsMemberId: false,
+        })
+        expect(rebalanceReason(withinBoundary, { kind })).toBe('lost')
+        expect(learnOwnershipLoss(ownership, withinBoundary, REBALANCE_PATHS.FETCH, kind)).toBe(
+          false
+        )
+        expect(
+          RebalanceCoordinator.prototype.classify.call(
+            { consumerGroup: { ownership, kind } },
+            withinBoundary,
+            REBALANCE_PATHS.FETCH
+          )
+        ).toBeNull()
+        expect(ownership.refused()).toBe(false)
+      }
+
+      // 3. Current compatible control: current own OffsetCommit code 69 within the depth boundary
+      //    (depth 7) classifies as lost and learns ownership loss on its current token.
+      for (const kind of ['classic', 'consumer']) {
+        const classifyOwnership = new GroupOwnership()
+        const currentCommit69 = stampOwnership(
+          stampOffsetCommit(createErrorFromCode(69), classifyOwnership),
+          classifyOwnership.token()
+        )
+        const withinBoundary = wrapTransparent(wrapUnstamped69(currentCommit69), 6)
+
+        expect(isDeletedGroupCommit(withinBoundary)).toBe(true)
+        expect(obsoleteOwnership(classifyOwnership, withinBoundary)).toBe(false)
+        expect(
+          RebalanceCoordinator.prototype.classify.call(
+            { consumerGroup: { ownership: classifyOwnership, kind } },
+            withinBoundary,
+            REBALANCE_PATHS.FETCH
+          )
+        ).toEqual({ kind: 'lost', reason: 'lost', error: currentCommit69 })
+        expect(classifyOwnership.refused()).toBe(true)
+
+        const directOwnership = new GroupOwnership()
+        const directCurrent69 = stampOwnership(
+          stampOffsetCommit(createErrorFromCode(69), directOwnership),
+          directOwnership.token()
+        )
+        const directWithin = wrapTransparent(wrapUnstamped69(directCurrent69), 6)
+        expect(learnOwnershipLoss(directOwnership, directWithin, REBALANCE_PATHS.FETCH, kind)).toBe(
+          true
+        )
+        expect(directOwnership.refused()).toBe(true)
+      }
+
+      // 4. Heartbeat-fatal marker obeys the exact same single depth boundary.
+      {
+        const pastOwnership = new GroupOwnership()
+        const oldToken = pastOwnership.token()
+        const staleHeartbeatFatal = stampHeartbeatFatal(
+          stampOwnership(createErrorFromCode(69), oldToken)
+        )
+        pastOwnership.renew()
+        const pastBoundary = wrapTransparent(wrapUnstamped69(staleHeartbeatFatal), 7)
+
+        expect(isHeartbeatFatal(pastBoundary)).toBe(false)
+        expect(isConsumerProtocolFatal(pastBoundary)).toBe(false)
+        expect(obsoleteOwnership(pastOwnership, pastBoundary)).toBe(false)
+        expect(
+          rebalanceAction(pastBoundary, REBALANCE_PATHS.HEARTBEAT, { kind: 'consumer' })
+        ).toEqual({
+          action: null,
+          fatal: false,
+          clearsMemberId: false,
+        })
+        expect(rebalanceReason(pastBoundary, { kind: 'consumer' })).toBeNull()
+        expect(
+          learnOwnershipLoss(pastOwnership, pastBoundary, REBALANCE_PATHS.HEARTBEAT, 'consumer')
+        ).toBe(false)
+        expect(
+          RebalanceCoordinator.prototype.classify.call(
+            { consumerGroup: { ownership: pastOwnership, kind: 'consumer' } },
+            pastBoundary,
+            REBALANCE_PATHS.HEARTBEAT
+          )
+        ).toBeNull()
+        expect(pastOwnership.refused()).toBe(false)
+
+        const staleWithinOwnership = new GroupOwnership()
+        const staleWithinToken = staleWithinOwnership.token()
+        const staleWithinFatal = stampHeartbeatFatal(
+          stampOwnership(createErrorFromCode(69), staleWithinToken)
+        )
+        staleWithinOwnership.renew()
+        const staleWithin = wrapTransparent(wrapUnstamped69(staleWithinFatal), 6)
+
+        expect(isHeartbeatFatal(staleWithin)).toBe(true)
+        expect(isConsumerProtocolFatal(staleWithin)).toBe(true)
+        expect(obsoleteOwnership(staleWithinOwnership, staleWithin)).toBe(true)
+        expect(
+          rebalanceAction(staleWithin, REBALANCE_PATHS.HEARTBEAT, { kind: 'consumer' })
+        ).toEqual({
+          action: 'lost',
+          fatal: true,
+          clearsMemberId: false,
+        })
+        expect(rebalanceReason(staleWithin, { kind: 'consumer' })).toBe('lost')
+        expect(
+          learnOwnershipLoss(
+            staleWithinOwnership,
+            staleWithin,
+            REBALANCE_PATHS.HEARTBEAT,
+            'consumer'
+          )
+        ).toBe(false)
+        expect(
+          RebalanceCoordinator.prototype.classify.call(
+            { consumerGroup: { ownership: staleWithinOwnership, kind: 'consumer' } },
+            staleWithin,
+            REBALANCE_PATHS.HEARTBEAT
+          )
+        ).toBeNull()
+        expect(staleWithinOwnership.refused()).toBe(false)
+
+        const currentOwnership = new GroupOwnership()
+        const currentFatal = stampHeartbeatFatal(
+          stampOwnership(createErrorFromCode(69), currentOwnership.token())
+        )
+        const currentWithin = wrapTransparent(wrapUnstamped69(currentFatal), 6)
+
+        expect(isHeartbeatFatal(currentWithin)).toBe(true)
+        expect(isConsumerProtocolFatal(currentWithin)).toBe(true)
+        expect(obsoleteOwnership(currentOwnership, currentWithin)).toBe(false)
+        expect(
+          RebalanceCoordinator.prototype.classify.call(
+            { consumerGroup: { ownership: currentOwnership, kind: 'consumer' } },
+            currentWithin,
+            REBALANCE_PATHS.HEARTBEAT
+          )
+        ).toEqual({ kind: 'lost', reason: 'lost', error: currentFatal })
+        expect(currentOwnership.refused()).toBe(true)
       }
     })
   })

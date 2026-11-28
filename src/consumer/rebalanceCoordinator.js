@@ -7,14 +7,12 @@ const {
   REBALANCE_PATHS,
   resolveRebalanceAction,
   rebalanceAction,
-  rebalanceReason,
   pollIntervalExceededError,
   isStaleMembershipVerdict,
   isConsumerProtocolFatal,
   sentOwnership,
   stampOwnership,
   obsoleteOwnership,
-  learnOwnershipLoss,
 } = require('./rebalanceErrorContract')
 const { COOPERATIVE, ConsumerOperation } = require('./groupProtocol/interface')
 const {
@@ -846,18 +844,23 @@ module.exports = class RebalanceCoordinator {
    * @returns {Verdict|null}
    */
   classify(error, path) {
-    if (obsoleteOwnership(this.consumerGroup.ownership, error)) return null
+    const ownership = this.consumerGroup.ownership
     const kind = this.consumerGroup.kind
     const resolved = resolveRebalanceAction(error, path, { kind })
 
-    if (!resolved || (resolved.action !== 'lost' && resolved.action !== 'revoked')) {
+    if (
+      !resolved ||
+      (resolved.action !== 'lost' && resolved.action !== 'revoked') ||
+      (ownership && resolved.sentOwnership != null && resolved.sentOwnership !== ownership.token())
+    ) {
       return null
     }
 
-    const target = resolved.error
-    learnOwnershipLoss(this.consumerGroup.ownership, target, path, kind)
+    if (resolved.action === 'lost' && ownership) {
+      ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token())
+    }
 
-    return { kind: resolved.action, reason: rebalanceReason(target, { kind }), error: target }
+    return { kind: resolved.action, reason: resolved.reason, error: resolved.error }
   }
 
   /** @returns {Verdict|null} the slot, cleared */

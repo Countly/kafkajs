@@ -163,6 +163,14 @@ const stampOffsetCommit = (error, ownership) => {
 }
 
 /**
+ * Direct per-layer check for a vanished group answering an OffsetCommit.
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isDirectDeletedGroupCommit = (cause) =>
+  cause.code === GROUP_ID_NOT_FOUND && Boolean(cause[OFFSET_COMMIT_ORIGIN])
+
+/**
  * Whether a vanished group answered this member's OffsetCommit.
  *
  * Apache Kafka's `OffsetMetadataManager.validateOffsetCommit` answers `GROUP_ID_NOT_FOUND` (69) at
@@ -178,13 +186,7 @@ const stampOffsetCommit = (error, ownership) => {
  * @returns {boolean}
  */
 const isDeletedGroupCommit = (error) =>
-  Boolean(
-    walkAttributedCauses(error, (cause) =>
-      cause.code === GROUP_ID_NOT_FOUND && Boolean(carried(cause, OFFSET_COMMIT_ORIGIN))
-        ? true
-        : null
-    )
-  )
+  Boolean(walkAttributedCauses(error, (cause) => (isDirectDeletedGroupCommit(cause) ? true : null)))
 
 /**
  * Finds the compatible attributed layer that carries an OffsetCommit origin stamp.
@@ -222,6 +224,13 @@ const stampHeartbeatFatal = (error) => {
 }
 
 /**
+ * Direct per-layer check for a heartbeat answer marked fatal.
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isDirectHeartbeatFatal = (cause) => Boolean(cause[HEARTBEAT_FATAL])
+
+/**
  * @param {unknown} error
  * @returns {boolean} whether a current heartbeat answer marked this error or one it wraps fatal
  */
@@ -230,6 +239,18 @@ const isHeartbeatFatal = (error) => Boolean(carried(error, HEARTBEAT_FATAL))
 /** The message the Java client gives when the cluster cannot speak the new group protocol. */
 const CONSUMER_PROTOCOL_UNSUPPORTED_MESSAGE =
   "The cluster does not support the new CONSUMER group protocol. Set groupProtocol: 'classic' on the consumer until the cluster is upgraded."
+
+/**
+ * Direct per-layer check for an error that ends a consumer-protocol membership for good.
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isDirectConsumerProtocolFatal = (cause) =>
+  isDirectHeartbeatFatal(cause) ||
+  isFatalMembership(cause) ||
+  isFencedInstance(cause) ||
+  cause.code === GROUP_AUTHORIZATION_FAILED ||
+  cause.code === INVALID_REQUEST
 
 /**
  * Every error that ends a consumer-protocol membership for good.
@@ -243,11 +264,9 @@ const CONSUMER_PROTOCOL_UNSUPPORTED_MESSAGE =
  * @returns {boolean}
  */
 const isConsumerProtocolFatal = (error) =>
-  isHeartbeatFatal(error) ||
-  isFatalMembership(error) ||
-  isFencedInstance(error) ||
-  error.code === GROUP_AUTHORIZATION_FAILED ||
-  error.code === INVALID_REQUEST
+  Boolean(
+    walkAttributedCauses(error, (cause) => (isDirectConsumerProtocolFatal(cause) ? true : null))
+  )
 
 /**
  * Classifies one rebalance-class error.
@@ -269,13 +288,17 @@ const isConsumerProtocolFatal = (error) =>
  * @throws {Error} when `path` is not one of the four known paths
  */
 const rebalanceActionOnLayer = (error, path, { kind }) => {
+  if (kind === 'manual') {
+    return { action: null, fatal: false, clearsMemberId: false }
+  }
+
   if (isPollIntervalExceeded(error)) {
     return { action: 'lost', fatal: false, clearsMemberId: true }
   }
 
   // Before every other row, and for both protocols: the member id is still valid (only the group
   // is gone), so this is the ILLEGAL_GENERATION verdict, not the UNKNOWN_MEMBER_ID one.
-  if (isDeletedGroupCommit(error)) {
+  if (isDirectDeletedGroupCommit(error)) {
     return { action: 'lost', fatal: false, clearsMemberId: false }
   }
 
@@ -291,7 +314,7 @@ const rebalanceActionOnLayer = (error, path, { kind }) => {
       return { action: 'retry-coordinator', fatal: false, clearsMemberId: false }
     }
 
-    if (isConsumerProtocolFatal(error)) {
+    if (isDirectConsumerProtocolFatal(error)) {
       return { action: 'lost', fatal: true, clearsMemberId: false }
     }
 
@@ -334,13 +357,16 @@ const rebalanceActionOnLayer = (error, path, { kind }) => {
 }
 
 /**
- * Resolves the compatible attributed layer and its rebalance action across transparent and
- * status-preserving wrappers, stopping at the first conflicting status code.
+ * Resolves the compatible attributed layer, rebalance action, reason, and ownership stamp in one
+ * bounded traversal across transparent and status-preserving wrappers, stopping at the first
+ * conflicting status code.
  * @param {Error} error
  * @param {string} path one of `REBALANCE_PATHS`
  * @param {{ kind?: 'classic' | 'consumer' | 'manual' }} [membership]
  * @returns {{ error: Error, action: 'lost'|'revoked'|'retry-coordinator'|null, fatal: boolean,
- *   clearsMemberId: boolean }|null}
+ *   clearsMemberId: boolean,
+ *   reason: 'lost'|'fenced'|'poll-interval-exceeded'|'rebalance-in-progress'|'coordinator-changed'|null,
+ *   sentOwnership: number|undefined }|null}
  */
 const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
   if (!PATH_VALUES.has(path)) {
@@ -351,13 +377,33 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
     return null
   }
 
-  return walkAttributedCauses(error, (cause) => {
-    const decision = rebalanceActionOnLayer(cause, path, { kind })
-    if (decision.action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
-      return { error: cause, ...decision }
+  let matched = null
+  let ownershipToken
+  walkAttributedCauses(error, (cause) => {
+    if (ownershipToken === undefined && cause[SENT_OWNERSHIP] != null) {
+      ownershipToken = cause[SENT_OWNERSHIP]
+    }
+    if (!matched) {
+      const decision = rebalanceActionOnLayer(cause, path, { kind })
+      if (decision.action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
+        matched = {
+          error: cause,
+          ...decision,
+          reason: rebalanceReasonOnLayer(cause, { kind }),
+        }
+      }
+    } else if (kind === 'consumer' && !matched.fatal && isDirectHeartbeatFatal(cause)) {
+      matched.fatal = true
+      if (matched.action !== 'lost') {
+        matched.action = 'lost'
+        matched.clearsMemberId = false
+        matched.reason = 'lost'
+      }
     }
     return null
   })
+
+  return matched ? { ...matched, sentOwnership: ownershipToken } : null
 }
 
 const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
@@ -434,15 +480,8 @@ const isDirectRebalanceOrLoading = (cause, kind) => {
   if (kind === 'manual') return false
   if (cause.code === COORDINATOR_LOAD_IN_PROGRESS) return true
   if (isPollIntervalExceeded(cause)) return true
-  if (cause.code === GROUP_ID_NOT_FOUND && Boolean(cause[OFFSET_COMMIT_ORIGIN])) return true
-  if (
-    kind === 'consumer' &&
-    (Boolean(cause[HEARTBEAT_FATAL]) ||
-      isFatalMembership(cause) ||
-      isFencedInstance(cause) ||
-      cause.code === GROUP_AUTHORIZATION_FAILED ||
-      cause.code === INVALID_REQUEST)
-  ) {
+  if (isDirectDeletedGroupCommit(cause)) return true
+  if (kind === 'consumer' && isDirectConsumerProtocolFatal(cause)) {
     return true
   }
   return isLostMember(cause) || isStaleCoordinator(cause) || isRevoked(cause)
@@ -532,7 +571,7 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
       }
       return null
     }
-    const { action } = rebalanceAction(cause, path, { kind })
+    const { action } = rebalanceActionOnLayer(cause, path, { kind })
     if (action === 'lost' || action === 'revoked') {
       if (isLayerObsoleteOwnership(ownership, cause)) return 'stale'
       return { error: cause, path }
@@ -561,7 +600,7 @@ const rebalanceReasonOnLayer = (error, { kind }) => {
     return 'poll-interval-exceeded'
   }
 
-  if (isDeletedGroupCommit(error)) {
+  if (isDirectDeletedGroupCommit(error)) {
     return 'lost'
   }
 
@@ -570,7 +609,7 @@ const rebalanceReasonOnLayer = (error, { kind }) => {
       return 'fenced'
     }
 
-    if (isConsumerProtocolFatal(error)) {
+    if (isDirectConsumerProtocolFatal(error)) {
       return 'lost'
     }
   }
@@ -757,13 +796,16 @@ const obsoleteOwnership = (ownership, error) => {
  * @returns {boolean} whether this current operation learned a path-aware loss
  */
 const learnOwnershipLoss = (ownership, error, path, kind) => {
-  if (!ownership || obsoleteOwnership(ownership, error)) return false
+  if (!ownership) return false
   const resolved = resolveRebalanceAction(error, path, { kind })
-  if (resolved?.action === 'lost') {
-    ownership.lose(resolved.error, sentOwnership(error) ?? ownership.token())
-    return true
+  if (
+    resolved?.action !== 'lost' ||
+    (resolved.sentOwnership != null && resolved.sentOwnership !== ownership.token())
+  ) {
+    return false
   }
-  return false
+  ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token())
+  return true
 }
 
 /**
