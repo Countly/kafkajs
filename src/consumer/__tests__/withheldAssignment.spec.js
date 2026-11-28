@@ -1426,7 +1426,7 @@ describe('requests queued before their write across a withhold', () => {
     expect(membership.state).toBe('STABLE')
     const afterSuccess = rig.frames('ConsumerGroupHeartbeat')
     expect(afterSuccess).toHaveLength(framesBefore + 1)
-    expect(membership.sentFields.topicPartitions).toBeDefined()
+    expect(membership.sentFields.localAssignment).toBe(membership.localAssignment)
 
     // 4. Answered broker error as written-epoch control: stamps the written epoch and writes 1 frame.
     const writtenEpoch = membership.memberEpoch
@@ -2431,8 +2431,10 @@ describe('KIP-848 lost recovery through target supersession', () => {
           epochZeroFrames += 1
           epochZeroOwned.push(fields.topicPartitions)
           phase = 'shrink'
-          // Force applyRebalanceResult into refreshMetadata so we can supersede the target mid-apply.
-          group.partitionsPerSubscribedTopic.set(TOPIC, [0])
+          // Force applyRebalanceResult into refreshMetadata after beforeSync builds partitionsPerSubscribedTopic.
+          jest
+            .spyOn(group, 'generatePartitionsPerSubscribedTopic')
+            .mockReturnValueOnce(new Map([[TOPIC, [0]]]))
           return {
             memberId: fields.memberId,
             memberEpoch: 2,
