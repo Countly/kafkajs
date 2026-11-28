@@ -165,7 +165,10 @@ describe('admission holds against running handlers', () => {
   it.each(['orders', '__proto__'])(
     'a held key admits no queued batch but its running handler resolves and commits (%s)',
     async (topic) => {
-      const { runner, state, resolved, commits, entered, held } = await rig(topic, 'eachBatch')
+      const { runner, state, resolved, commits, entered, held, consumerGroup } = await rig(
+        topic,
+        'eachBatch'
+      )
       const running = runner.handleBatch(batchOf(topic, 0, 4))
       await settle()
       expect(entered).toEqual([[0, '4']])
@@ -183,7 +186,7 @@ describe('admission holds against running handlers', () => {
       const waiting = runner
         .waitForPartitions([{ topic, partitions: [0] }], {
           deadlineAt: performance.now() + 5000,
-          identity: { round: round(), membership: 0 },
+          identity: { round: round(consumerGroup.ownership), membership: 0 },
         })
         .then(() => {
           quiescent = true
@@ -205,7 +208,7 @@ describe('admission holds against running handlers', () => {
   )
 
   it('applies the same admission rule to eachMessage and keeps a retained handler independent', async () => {
-    const { runner, state, entered, held } = await rig('orders', 'eachMessage')
+    const { runner, state, entered, held, consumerGroup } = await rig('orders', 'eachMessage')
     const running = runner.handleBatch(batchOf('orders', 0, 4))
     await settle()
     state.hold([{ topic: 'orders', partitions: [0] }], {})
@@ -215,7 +218,7 @@ describe('admission holds against running handlers', () => {
     let waited = false
     const keep = runner.waitForPartitions([{ topic: 'orders', partitions: [1] }], {
       deadlineAt: performance.now() + 5000,
-      identity: { round: round(), membership: 0 },
+      identity: { round: round(consumerGroup.ownership), membership: 0 },
     })
     await keep
     waited = true

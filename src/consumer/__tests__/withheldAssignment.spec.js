@@ -1878,7 +1878,7 @@ describe('requests queued before their write across a withhold', () => {
           ...base,
           generationId: 99,
           memberId: 'stale-member-id',
-          leader: 'stale-leader-id',
+          leaderId: 'stale-leader-id',
         }
       }
       if (joinHits === 2) {
@@ -1889,7 +1889,7 @@ describe('requests queued before their write across a withhold', () => {
           ...base,
           generationId: 2,
           memberId: 'younger-member-id',
-          leader: 'younger-leader-id',
+          leaderId: 'younger-leader-id',
         }
       }
       return originalJoin(fields, record)
@@ -2769,7 +2769,9 @@ describe('KIP-848 lost recovery through target supersession', () => {
       if (phase === 'narrow' && fields.memberEpoch > 0) {
         phase = 'empty'
         // Force applyRebalanceResult into refreshMetadata for target [0].
-        jest.spyOn(group, 'generatePartitionsPerSubscribedTopic').mockReturnValueOnce(new Map())
+        jest
+          .spyOn(group, 'generatePartitionsPerSubscribedTopic')
+          .mockReturnValueOnce(new Map([[TOPIC, []]]))
         return {
           memberId: fields.memberId,
           memberEpoch: 2,
