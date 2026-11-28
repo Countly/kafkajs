@@ -397,6 +397,12 @@ const startClassic = async (
       log.push({ kind: 'CRASH', restart: payload.restart, at: Date.now() })
     )
   }
+  const allPartitions = Array.from(new Set([0, 1, ...partitions]))
+  cluster.findTopicPartitionMetadata = (topic) =>
+    (state.partial.has(topic) ? [0] : allPartitions).map((partitionId) => ({
+      partitionId,
+      leader: 0,
+    }))
   if (prepare) await prepare(built)
   Object.assign(coordinator, {
     joinGroup: jest.fn(async () => {
@@ -418,12 +424,6 @@ const startClassic = async (
     heartbeat: jest.fn(async () => {}),
     leaveGroup: jest.fn(async () => {}),
   })
-  const allPartitions = Array.from(new Set([0, 1, ...partitions]))
-  cluster.findTopicPartitionMetadata = (topic) =>
-    (state.partial.has(topic) ? [0] : allPartitions).map((partitionId) => ({
-      partitionId,
-      leader: 0,
-    }))
   cluster.stageMetadata = jest.fn(async ({ topics }) => ({
     topicMetadata: topics.map((topic) => ({
       topic,
