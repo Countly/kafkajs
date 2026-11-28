@@ -316,6 +316,12 @@ module.exports = ({
    *   connection status, which includes a producer a conversion has closed
    */
   const produce = (startedAt, request, single, generation, refusal, track) => {
+    if (request == null) {
+      const refused = refusal?.() ?? null
+      if (refused !== null) {
+        throw refused
+      }
+    }
     const { acks, timeout, compression, codec, topicMessages, recordError } = capture(
       request,
       single

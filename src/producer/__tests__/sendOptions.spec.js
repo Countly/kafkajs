@@ -535,8 +535,7 @@ describe('Producer > send options', () => {
    */
   const expectWritten = async (make, producerOptions, silent) => {
     rig = await Rig.start(producerOptions, { silent })
-    const state = await outcome(rig.producer.send({ topic: TOPIC, messages: MESSAGES, ...make() }))
-    expect(state.status).toBe('fulfilled')
+    await rig.producer.send({ topic: TOPIC, messages: MESSAGES, ...make() })
     const produced = rig.produced()
     expect(produced).toHaveLength(1)
     return produced[0]
