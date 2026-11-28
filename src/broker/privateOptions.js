@@ -77,7 +77,11 @@ const currentRequestAuthority = () => requestAuthority.getStore() ?? null
 module.exports = {
   /** Admin ownership of InitProducerId and LeaveGroup. */
   ADMIN_MUTATION: Symbol('adminMutation'),
-  /** `offsetCommit`, `endTxn`, and `findGroupCoordinator`: called once, immediately before the request is written to the socket. */
+  /**
+   * `offsetCommit`, `endTxn`, and `findGroupCoordinator`: called once immediately before the
+   * request is written to the socket; an optional returned commit callback runs after a successful
+   * synchronous write and in-flight registration.
+   */
   ON_WRITE: Symbol('onWrite'),
   /** Internal request owner identity (or array of identities) for pending queue revocation. */
   OWNER: Symbol('owner'),

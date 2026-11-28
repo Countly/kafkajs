@@ -1828,7 +1828,7 @@ module.exports = class Cluster {
    * shared coordinator transport.
    * @template T
    * @param {Array<{ lease: object, binding: object }>} entries
-   * @param {(broker: import('../broker'), entries: Array<{ lease: object, binding: object }>) => Promise<T>} work
+   * @param {(broker: import('../broker'), entries: ReadonlyArray<Readonly<{ lease: object, binding: object }>>) => Promise<T>} work
    * @param {object} [options]
    * @returns {Promise<T>}
    */

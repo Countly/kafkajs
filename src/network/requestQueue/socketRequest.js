@@ -54,7 +54,9 @@ module.exports = class SocketRequest {
    * @param {number} [options.frameLength] complete frame bytes, supplied to the transmission guard
    * @param {object|null} [options.telemetrySink=null] private numeric collector
    * @param {object|null} [options.telemetrySlot=null] captured slot reference
-   * @param {Function|null} [options.onWrite=null] private commit immediately before synchronous send
+   * @param {(() => (() => void)|void)|null} [options.onWrite=null] private pre-write hook
+   *   immediately before synchronous send; an optional returned commit callback runs after a
+   *   successful synchronous write and in-flight registration
    * @param {Function} options.send
    * @param {() => void} options.timeout bookkeeping the queue does when this request times out
    * @param {(socketRequest: SocketRequest) => void} [options.afterTimeout] called once the request was rejected with its own

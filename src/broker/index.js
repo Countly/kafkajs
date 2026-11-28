@@ -1506,7 +1506,9 @@ module.exports = class Broker {
    * @param {import("../protocol/coordinatorTypes").CoordinatorType} request.coordinatorType The type of coordinator to find
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
-   * @param {() => void} [request[ON_WRITE]] private hook at physical transmission
+   * @param {() => (() => void)|void} [request[ON_WRITE]] private hook called once immediately before
+   *   physical transmission; an optional returned commit callback runs after a successful
+   *   synchronous socket write and in-flight registration
    * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
    * @returns {Promise<{ coordinator: { nodeId: number, host: string, port: number } }>} an answer
    *   with an error code is thrown as that error before the node is looked at
@@ -1857,10 +1859,11 @@ module.exports = class Broker {
    *   connection was acquired and connected, after the request was authenticated and encoded, and
    *   at the instant of transmission; an error it returns rejects this one request, which is then
    *   written nowhere, takes no in-flight slot and leaves the connection open.
-   * @param {() => void} [options[ON_WRITE]] internal (`./privateOptions`): called once,
+   * @param {() => (() => void)|void} [options[ON_WRITE]] internal (`./privateOptions`): called once,
    *   immediately before the request is written to the socket, so a caller can tell a request
    *   refused before its write from one that may have reached the broker. A synchronous failure
-   *   of the write after it counts as possibly written
+   *   of the write after it counts as possibly written; an optional returned commit callback runs
+   *   only after a successful synchronous write and in-flight registration
    * @param {(decoded: object) => void} [options[ON_DECODED]] internal (`./privateOptions`): called
    *   once with the decoded reply, before a caller refusal, the throttle or parse can end the
    *   request. A reply that does not cover the request never reaches it (see `@throws`)
@@ -2632,8 +2635,10 @@ module.exports = class Broker {
    *   producer id and epoch the coordinator bumped to (KIP-890)
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
-   * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once, immediately
-   *   before the request is written to the socket; a throw rejects the request unwritten
+   * @param {() => (() => void)|void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   immediately before the request is written to the socket; a throw rejects the request
+   *   unwritten, and an optional returned commit callback runs after a successful synchronous
+   *   write and in-flight registration
    * @returns {Promise}
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense
    */
@@ -3097,6 +3102,32 @@ module.exports = class Broker {
   }
 
   /**
+   * Refuses a pre-built request unwritten when renegotiation produced a version table that does
+   * not advertise the request's `{ apiKey, apiVersion }`.
+   * @private
+   * @param {{ request: { apiKey: number, apiVersion?: number } }} protocolRequest
+   * @returns {void}
+   * @throws {KafkaJSError} retriable, so the caller can rebuild against the renegotiated table
+   */
+  assertVersionSupportedAfterNegotiation(protocolRequest) {
+    const { apiKey, apiVersion } = protocolRequest.request
+    if (typeof apiVersion !== 'number' || !this.versions) return
+    const range = this.versions[apiKey]
+    const minVersion = range?.minVersion == null ? 0 : range.minVersion
+    if (
+      !range ||
+      range.maxVersion == null ||
+      apiVersion < minVersion ||
+      apiVersion > range.maxVersion
+    ) {
+      throw new KafkaJSError(
+        `Renegotiated API versions for ${this.connectionPool.brokerAddress} no longer support API key ${apiKey} v${apiVersion}`,
+        { retriable: true }
+      )
+    }
+  }
+
+  /**
    * Dispatches one built request over the pool.
    *
    * The connection is obtained **before** dispatching so a socket the pool has just
@@ -3166,8 +3197,11 @@ module.exports = class Broker {
           await scopedAuthority.ensureReady()
           this.throwIfReplaced(pool)
           currentDeadline()?.check()
+          this.assertVersionSupportedAfterNegotiation(protocolRequest)
           connection = pool.pool[index]
         }
+        pool.throwIfRetired()
+        pool.throwIfAuthenticationBlackedOut(connection)
       } else {
         connection = await (guard
           ? pool.getConnectionByRequest(protocolRequest, { guard })

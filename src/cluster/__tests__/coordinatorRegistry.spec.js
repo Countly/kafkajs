@@ -13,9 +13,11 @@ const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const {
   KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
+  KafkaJSError,
   KafkaJSGroupCoordinatorNotFound,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
+  KafkaJSSASLAuthenticationError,
   KafkaJSTimeout,
 } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
@@ -894,6 +896,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     })
     clusters.push(seedClusterBudgetExp)
     await seedClusterBudgetExp.connect()
+    const seqBeforeDeadline = seedScripted.requests().length
     const deadlineLease = seedClusterBudgetExp.acquireCoordinatorLease({ key: 'group-deadline' })
     const holdDeadline = seedSchedule.hold({
       api: 'FindCoordinator',
@@ -901,19 +904,53 @@ describe('Cluster > CoordinatorRegistry', () => {
       match: ({ fields }) => fields.coordinatorKeys[0] === 'group-deadline',
     })
     let deadlineSettled = false
-    const deadlinePromise = runWithDeadline('resolve-deadline', 100, () =>
+    let deadlineError = null
+    const deadlineSettledPromise = runWithDeadline('resolve-deadline', 100, () =>
       seedClusterBudgetExp.resolveCoordinator(deadlineLease)
-    ).finally(() => {
-      deadlineSettled = true
-    })
+    ).then(
+      () => {
+        deadlineSettled = true
+      },
+      (error) => {
+        deadlineSettled = true
+        deadlineError = error
+      }
+    )
     await holdDeadline.arrived()
     holdDeadline.fail(Object.assign(new Error('seed reset before expiry'), { code: 'ECONNRESET' }))
     await flushMicrotasks()
     await jest.advanceTimersByTimeAsync(99)
     expect(deadlineSettled).toBe(false)
+    expect(
+      seedScripted
+        .requests()
+        .slice(seqBeforeDeadline)
+        .filter(({ api }) => api === 'FindCoordinator' || api === 'Metadata')
+        .map(({ api }) => api)
+    ).toEqual(['FindCoordinator', 'Metadata'])
+
     await jest.advanceTimersByTimeAsync(1)
-    await expect(deadlinePromise).rejects.toBeInstanceOf(KafkaJSTimeout)
+    await deadlineSettledPromise
+    expect(deadlineSettled).toBe(true)
+    expect(deadlineError).toBeInstanceOf(KafkaJSTimeout)
+    expect(
+      seedScripted
+        .requests()
+        .slice(seqBeforeDeadline)
+        .filter(({ api }) => api === 'FindCoordinator' || api === 'Metadata')
+        .map(({ api }) => api)
+    ).toEqual(['FindCoordinator', 'Metadata'])
+
     deadlineLease.release()
+    await jest.advanceTimersByTimeAsync(200)
+    await flushMicrotasks()
+    expect(
+      seedScripted
+        .requests()
+        .slice(seqBeforeDeadline)
+        .filter(({ api }) => api === 'FindCoordinator' || api === 'Metadata')
+        .map(({ api }) => api)
+    ).toEqual(['FindCoordinator', 'Metadata'])
 
     jest.useRealTimers()
 
@@ -2286,5 +2323,300 @@ describe('Cluster > CoordinatorRegistry', () => {
     await expect(queuedB).rejects.toBeInstanceOf(KafkaJSConnectionError)
     await expect(writtenB).rejects.toThrow()
     expect(clusterB.coordinatorRegistry.draining.size).toBe(0)
+  })
+
+  test('shared SASL blackout gates stale scoped dispatch while authenticated ordinary sibling continues serving', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      profile: 'sasl',
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 2, port: 9093 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 5,
+      sasl: { mechanism: 'plain', username: 'u', password: 'p' },
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    const ordinaryBroker2 = await cluster.findBroker({ nodeId: '2' })
+    expect(ordinaryBroker2.isConnected()).toBe(true)
+    expect(ordinaryBroker2.connectionPool.pool[0].isAuthenticated()).toBe(true)
+
+    const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const bindingG = await cluster.resolveCoordinator(leaseG)
+    const coordConnection = bindingG.transport.pool.pool[0]
+    expect(coordConnection.isConnected()).toBe(true)
+    expect(coordConnection.isAuthenticated()).toBe(true)
+    expect(bindingG.transport.pool.authenticationBlackout).toBe(
+      ordinaryBroker2.connectionPool.authenticationBlackout
+    )
+
+    const saslBefore = scripted
+      .requests()
+      .filter(
+        ({ api, node }) => node === 2 && (api === 'SaslHandshake' || api === 'SaslAuthenticate')
+      ).length
+
+    const gOnWrite = jest.fn()
+    const sendPromise = cluster.sendToCoordinator(
+      leaseG,
+      (broker) => {
+        // Between registry readiness and RPC dispatch, the coordinator session becomes stale and
+        // another role populates the shared address-wide SASL blackout for 127.0.0.1:9093.
+        coordConnection.authenticatedAt = null
+        ordinaryBroker2.connectionPool.recordAuthenticationFailure('peer SASL failure')
+        return broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'g-blackout' })
+      },
+      { binding: bindingG, onWrite: gOnWrite }
+    )
+
+    await expect(sendPromise).rejects.toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(gOnWrite).not.toHaveBeenCalled()
+    expect(
+      scripted
+        .requests()
+        .filter(
+          ({ api, node }) => node === 2 && (api === 'SaslHandshake' || api === 'SaslAuthenticate')
+        )
+    ).toHaveLength(saslBefore)
+    expect(
+      scripted
+        .requests()
+        .filter(({ api, fields }) => api === 'Heartbeat' && fields.groupId === GROUP_G)
+    ).toHaveLength(0)
+
+    // The already-authenticated ordinary sibling on the same listener continues serving untouched.
+    await ordinaryBroker2.heartbeat({
+      groupId: 'ordinary-group',
+      groupGenerationId: 1,
+      memberId: 'ordinary-alive',
+    })
+    expect(
+      scripted
+        .requests()
+        .filter(({ api, fields }) => api === 'Heartbeat' && fields.groupId === 'ordinary-group')
+    ).toHaveLength(1)
+
+    leaseG.release()
+  })
+
+  test('scoped reconnect refuses pre-built request unwritten when renegotiated ApiVersions excludes its version', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 2, port: 9093 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 5,
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const leaseH = cluster.acquireCoordinatorLease({ key: GROUP_H })
+    const [bindingG, bindingH] = await Promise.all([
+      cluster.resolveCoordinator(leaseG),
+      cluster.resolveCoordinator(leaseH),
+    ])
+    const sharedTransport = bindingG.transport
+    expect(sharedTransport.broker.versions[apiKeys.Heartbeat]).toEqual({
+      minVersion: 4,
+      maxVersion: 4,
+    })
+
+    // On the replacement socket, node 2 advertises a narrowed Heartbeat range (v0-v3) that
+    // excludes the v4 Heartbeat request pre-built from the old lookup table.
+    const defaultAnswer = scripted.apiVersionsAnswer()
+    const narrowedApiKeys = defaultAnswer.apiKeys.map((entry) =>
+      entry.apiKey === apiKeys.Heartbeat ? { ...entry, minVersion: 0, maxVersion: 3 } : entry
+    )
+    scripted.answer('ApiVersions', (_fields, { node }) =>
+      node === 2 ? { ...defaultAnswer, apiKeys: narrowedApiKeys } : defaultAnswer
+    )
+
+    const gOnWrite = jest.fn()
+    const error = await cluster
+      .sendToCoordinator(
+        leaseG,
+        async (broker) => {
+          await sharedTransport.pool.destroy({ drainTimeout: 0 })
+          expect(broker.isConnected()).toBe(false)
+          return broker.heartbeat({
+            groupId: GROUP_G,
+            groupGenerationId: 1,
+            memberId: 'g-stale-v4',
+          })
+        },
+        { binding: bindingG, onWrite: gOnWrite }
+      )
+      .catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSError)
+    expect(error.retriable).toBe(true)
+    expect(error).not.toBeInstanceOf(KafkaJSConnectionError)
+    expect(gOnWrite).not.toHaveBeenCalled()
+    expect(scripted.requests().filter(({ api }) => api === 'Heartbeat')).toHaveLength(0)
+    expect(sharedTransport.broker.versions[apiKeys.Heartbeat]).toEqual({
+      minVersion: 0,
+      maxVersion: 3,
+    })
+    expect(sharedTransport.broker.isConnected()).toBe(true)
+    expect(sharedTransport.retired).toBe(false)
+
+    // Supported RPCs continue cleanly on the renegotiated transport for coalesced peer H.
+    const answerH = await cluster.sendToCoordinator(
+      leaseH,
+      (broker) =>
+        broker.findGroupCoordinator({
+          groupId: GROUP_H,
+          coordinatorType: COORDINATOR_TYPES.GROUP,
+        }),
+      { binding: bindingH }
+    )
+    expect(answerH.coordinator.nodeId).toBe(2)
+
+    leaseG.release()
+    leaseH.release()
+  })
+
+  test('seed-only rebootstrap reserves outgoing seed drain before coordinator reset observers can reenter zero-bound disconnect', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const emitter = new InstrumentationEventEmitter()
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 1,
+      instrumentationEmitter: emitter,
+      requestTimeout: 30000,
+    })
+    clusters.push(cluster)
+
+    // Seed-only state: connect without refreshing Metadata so the old seed has no ordinary-table alias.
+    await cluster.connect()
+    expect(Object.keys(cluster.brokerPool.brokers)).toHaveLength(0)
+    const oldSeed = cluster.brokerPool.seedBroker
+    expect(oldSeed).toBeTruthy()
+
+    const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const bindingG = await cluster.resolveCoordinator(leaseG)
+    expect(bindingG.port).toBe(9092)
+
+    // Hold a written request on the old seed broker.
+    const holdOldSeed = schedule.hold({
+      api: 'Heartbeat',
+      node: 1,
+      match: ({ fields }) => fields.memberId === 'old-seed-held',
+    })
+    const oldSeedReq = oldSeed.heartbeat({
+      groupId: 'seed-only-group',
+      groupGenerationId: 1,
+      memberId: 'old-seed-held',
+    })
+    await holdOldSeed.arrived()
+
+    // Hold a written coordinator RPC and queue a second so coordinatorRegistry.reset() synchronously
+    // revokes the queued entry and triggers the queue-size observer during onBeforeRetire.
+    const holdCoordWritten = schedule.hold({
+      api: 'Heartbeat',
+      node: 1,
+      match: ({ fields }) => fields.memberId === 'coord-seed-written',
+    })
+    const coordWritten = cluster.sendToCoordinator(leaseG, (broker) =>
+      broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'coord-seed-written' })
+    )
+    await holdCoordWritten.arrived()
+
+    const coordQueued = cluster.sendToCoordinator(
+      leaseG,
+      (broker) =>
+        broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'coord-seed-queued' }),
+      { binding: bindingG }
+    )
+    await flushMicrotasks()
+
+    let observedOldSeedReserved = false
+    let observedSeedSwapped = false
+    let nestedDisconnect = null
+    const unsub = emitter.addListener(networkEvents.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      if (event.payload.queueSize === 0 && !nestedDisconnect) {
+        observedSeedSwapped = cluster.brokerPool.seedBroker !== oldSeed
+        observedOldSeedReserved = cluster.brokerPool.draining.has(oldSeed)
+        nestedDisconnect = cluster.disconnect({ drainTimeout: 0 })
+      }
+    })
+
+    const rebootstrapResult = await cluster.brokerPool.rebootstrap('required').catch((e) => e)
+    unsub()
+
+    expect(nestedDisconnect).not.toBeNull()
+    expect(observedSeedSwapped).toBe(true)
+    expect(observedOldSeedReserved).toBe(true)
+    await nestedDisconnect
+
+    expect(rebootstrapResult).toBeInstanceOf(KafkaJSConnectionError)
+    expect(oldSeed.retired).toBe(true)
+    expect(oldSeed.isConnected()).toBe(false)
+    await expect(oldSeedReq).rejects.toThrow()
+    await expect(coordQueued).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    await expect(coordWritten).rejects.toThrow()
+    expect(cluster.brokerPool.draining.size).toBe(0)
+    expect(cluster.coordinatorRegistry.draining.size).toBe(0)
   })
 })

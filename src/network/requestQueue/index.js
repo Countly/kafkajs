@@ -274,7 +274,9 @@ module.exports = class RequestQueue extends EventEmitter {
    * @property {number} [frameLength] complete encoded frame bytes, including the length prefix
    * @property {object|null} [telemetrySink] private numeric observer captured at send entry
    * @property {object|null} [telemetrySlot] original node slot, never looked up at completion
-   * @property {Function|null} [onWrite] private commit; a thrown refusal rejects before in-flight ownership
+   * @property {(() => (() => void)|void)|null} [onWrite] private pre-write hook; a thrown refusal
+   *   rejects before in-flight ownership, and an optional returned commit callback runs after a
+   *   successful synchronous write and in-flight registration
    * @property {Function} sendRequest
    * @property {number} [requestTimeout]
    * @property {(frameLength?: number) => Error|null} [guard] checked just before the request is written; an error it

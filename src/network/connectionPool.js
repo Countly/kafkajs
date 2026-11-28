@@ -348,6 +348,31 @@ module.exports = class ConnectionPool {
   }
 
   /**
+   * Throws `KafkaJSSASLAuthenticationError` when this address is in SASL authentication blackout
+   * and `connection` would need to connect or (re)authenticate before serving a request.
+   * Already-connected, already-authenticated connections are untouched.
+   * @public
+   * @param {Connection} connection
+   * @returns {void}
+   * @throws {KafkaJSSASLAuthenticationError}
+   */
+  throwIfAuthenticationBlackedOut(connection) {
+    // The blackout only ever needs to gate a (re)authentication attempt: a connection that
+    // is already connected and authenticated keeps working untouched, on this index and on
+    // its sibling, even while another index is blacked out for this same broker.
+    const needsAuthenticationAttempt =
+      !connection.isConnected() || (this.sasl && !connection.isAuthenticated())
+    if (needsAuthenticationAttempt) {
+      const blackout = this.authenticationBlackoutEntry()
+      if (blackout != null) {
+        throw new KafkaJSSASLAuthenticationError(
+          `SASL authentication recently failed for ${this.brokerAddress} (${blackout.errorMessage}); refusing to reconnect for another ${blackout.remainingMs}ms`
+        )
+      }
+    }
+  }
+
+  /**
    * @public
    * @param {number} [index=0]
    * @param {object} [options]
@@ -362,19 +387,7 @@ module.exports = class ConnectionPool {
     this.throwIfRetired()
     const connection = this.pool[index]
 
-    // The blackout only ever needs to gate a (re)authentication attempt: a connection that
-    // is already connected and authenticated keeps working untouched, on this index and on
-    // its sibling, even while another index is blacked out for this same broker.
-    const needsAuthenticationAttempt =
-      !connection.isConnected() || (this.sasl && !connection.isAuthenticated())
-    if (needsAuthenticationAttempt) {
-      const blackout = this.authenticationBlackoutEntry()
-      if (blackout != null) {
-        throw new KafkaJSSASLAuthenticationError(
-          `SASL authentication recently failed for ${this.brokerAddress} (${blackout.errorMessage}); refusing to reconnect for another ${blackout.remainingMs}ms`
-        )
-      }
-    }
+    this.throwIfAuthenticationBlackedOut(connection)
 
     if (!connection.isConnected()) {
       throwIfRefused(guard)

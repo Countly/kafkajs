@@ -876,8 +876,21 @@ module.exports = class BrokerPool {
       connectionPool,
       logger: this.rootLogger,
     })
-    onBeforeRetire?.()
-    this.closeObsolete(previousSeedBroker)
+    const completePreviousSeedDrain =
+      previousSeedBroker && !this.retiredBrokers.has(previousSeedBroker)
+        ? this.reserveDrain(previousSeedBroker)
+        : null
+    try {
+      onBeforeRetire?.()
+    } finally {
+      try {
+        if (!previousSeedBroker?.retired) {
+          this.closeObsolete(previousSeedBroker)
+        }
+      } finally {
+        completePreviousSeedDrain?.(Promise.resolve())
+      }
+    }
     return this.seedBroker
   }
 
