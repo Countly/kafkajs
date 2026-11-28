@@ -532,7 +532,7 @@ describe('Network > RequestQueue > pending revocation', () => {
     expect(queue.isIdle()).toBe(true)
   })
 
-  it('keeps instrumentation event shapes and counts exact, ignores unowned entries, and requires an explicit error', () => {
+  it('emits exact NETWORK_REQUEST_QUEUE_SIZE payloads without request or timeout events on revocation, ignores unowned entries, and requires an explicit error', () => {
     const emitter = new InstrumentationEventEmitter()
     const queueSizeEvents = []
     const requestEvents = []
@@ -868,5 +868,153 @@ describe('Network > RequestQueue > pending revocation', () => {
     expect(queue.revokePending(ownerH, revokeH)).toBe(1)
     expect(batched3.entry.reject).toHaveBeenCalledTimes(1)
     expect(batched3.entry.reject).toHaveBeenCalledWith(revokeH)
+  })
+
+  it('holds drain publication until a detached reply finishes completing when an acks=0 completion listener revokes the last pending entry', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({ maxInFlightRequests: 1, instrumentationEmitter: emitter })
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const revokeError = new Error('owner G revoked from acks=0 listener')
+    const order = []
+    const written = []
+
+    const g0 = pushRequest(queue, {
+      owner: ownerG,
+      expectResponse: true,
+      sendRequest: () => written.push('G0'),
+      entry: {
+        resolve: jest.fn(() => {
+          order.push('G0:resolve')
+        }),
+      },
+    })
+    const h0 = pushRequest(queue, {
+      owner: ownerH,
+      expectResponse: false,
+      sendRequest: () => written.push('H0'),
+      entry: {
+        resolve: jest.fn(() => {
+          order.push('H0:resolve')
+        }),
+      },
+    })
+    const g1 = pushRequest(queue, {
+      owner: ownerG,
+      expectResponse: true,
+      sendRequest: () => written.push('G1'),
+      entry: {
+        reject: jest.fn(() => {
+          order.push('G1:reject')
+        }),
+      },
+    })
+
+    let revokedFromListener = -1
+    let idleAfterNestedRevoke = null
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST, (event) => {
+      if (event.payload.correlationId !== h0.entry.correlationId) {
+        return
+      }
+      order.push('H0:event:before-revoke')
+      revokedFromListener = queue.revokePending(ownerG, revokeError)
+      idleAfterNestedRevoke = queue.isIdle()
+      order.push('H0:event:after-revoke')
+    })
+
+    queue.once('requestQueueEmpty', () => {
+      order.push('empty-event')
+    })
+    const drainPromise = queue.waitForPendingRequests().then(() => {
+      order.push('drain')
+    })
+
+    try {
+      queue.fulfillRequest({
+        correlationId: g0.entry.correlationId,
+        payload: Buffer.from('g0'),
+        size: 2,
+      })
+
+      expect(revokedFromListener).toBe(1)
+      expect(idleAfterNestedRevoke).toBe(false)
+      expect(written).toEqual(['G0', 'H0'])
+      expect(g0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(h0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+      expect(queue.isIdle()).toBe(true)
+      expect(order).toEqual([
+        'H0:resolve',
+        'H0:event:before-revoke',
+        'G1:reject',
+        'H0:event:after-revoke',
+        'G0:resolve',
+        'empty-event',
+      ])
+
+      await drainPromise
+      expect(order).toEqual([
+        'H0:resolve',
+        'H0:event:before-revoke',
+        'G1:reject',
+        'H0:event:after-revoke',
+        'G0:resolve',
+        'empty-event',
+        'drain',
+      ])
+    } finally {
+      removeListener()
+    }
+  })
+
+  it('resolves waitForPendingRequests when a synchronous debug logger revokes the last pending owner without stranding the waiter', async () => {
+    const logger = newLogger()
+    const originalDebug = logger.debug.bind(logger)
+    const ownerG = Symbol('G')
+    const revokeError = new Error('owner G revoked from drain diagnostic')
+    let debugTriggered = false
+    let revokedFromDebug = 0
+
+    logger.debug = jest.fn((message, extra) => {
+      if (!debugTriggered && message === 'Waiting for pending requests') {
+        debugTriggered = true
+        revokedFromDebug = queue.revokePending(ownerG, revokeError)
+      }
+      originalDebug(message, extra)
+    })
+
+    queue = createQueue({ maxInFlightRequests: 1, logger })
+    const written = []
+
+    queue.maybeThrottle(500)
+    const g1 = pushRequest(queue, {
+      owner: ownerG,
+      sendRequest: () => written.push('G1'),
+    })
+
+    expect(queue.inflight.size).toBe(0)
+    expect(queue.pending).toHaveLength(1)
+    expect(queue.throttleCheckTimeoutId).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(1)
+
+    let drained = false
+    const drainPromise = queue.waitForPendingRequests().then(() => {
+      drained = true
+    })
+
+    expect(debugTriggered).toBe(true)
+    expect(revokedFromDebug).toBe(1)
+    expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+    expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+    expect(queue.throttleCheckTimeoutId).toBeNull()
+    expect(jest.getTimerCount()).toBe(0)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    expect(queue.isIdle()).toBe(true)
+    expect(written).toEqual([])
+
+    await drainPromise
+    expect(drained).toBe(true)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
   })
 })
