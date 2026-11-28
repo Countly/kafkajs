@@ -390,6 +390,29 @@ class KafkaJSTimeout extends KafkaJSNonRetriableError {
   }
 }
 
+/**
+ * A request that changes broker state was written and no usable answer arrived, so it may have
+ * been applied. The client does not send it again: the call rejects with this error instead.
+ * Not retriable: check the state of the items in `requests` before repeating the call.
+ * @class
+ */
+class KafkaJSUnknownOutcomeError extends KafkaJSNonRetriableError {
+  /**
+   * @param {Error|string} e diagnostic message
+   * @param {object} [options]
+   * @param {{ api: string, apiVersion: number, nodeId: number|null, items: any[]|null }[]} [options.requests]
+   *   each written request without an answer and the items it carried (`null` when they could
+   *   not be named)
+   * @param {Error} [options.cause] the error that ended the first of those requests
+   */
+  constructor(e, { requests = [], cause } = {}) {
+    super(e, { cause })
+    this.name = 'KafkaJSUnknownOutcomeError'
+    this.outcome = 'unknown'
+    this.requests = requests
+  }
+}
+
 class KafkaJSLockTimeout extends KafkaJSTimeout {
   constructor() {
     super(...arguments)
@@ -428,7 +451,8 @@ class KafkaJSInvariantViolation extends KafkaJSNonRetriableError {
     this.name = 'KafkaJSInvariantViolation'
 
     if (issueUrl !== null) {
-      const issueTitle = encodeURIComponent(`Invariant violation: ${message}`)
+      // encodeURIComponent throws on a lone surrogate, which a message can carry from a caller's name
+      const issueTitle = encodeURIComponent(`Invariant violation: ${message}`.toWellFormed())
       this.helpUrl = `${issueUrl}/new?assignees=&labels=bug&template=bug_report.md&title=${issueTitle}`
     }
   }
@@ -1011,6 +1035,7 @@ module.exports = {
   KafkaJSStaleTopicMetadataAssignment,
   KafkaJSDeleteGroupsError,
   KafkaJSTimeout,
+  KafkaJSUnknownOutcomeError,
   KafkaJSLockTimeout,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSShareGroupsNotSupportedError,

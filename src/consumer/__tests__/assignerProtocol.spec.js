@@ -1,3 +1,5 @@
+const Encoder = require('../../protocol/encoder')
+const { KafkaJSPartialMessageError } = require('../../errors')
 const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
 const encodeRows = require('./fixtures/encodeRows')
 
@@ -53,7 +55,6 @@ describe('Consumer > assignerProtocol', () => {
     test('decode empty assignment', () => {
       expect(MemberAssignment.decode(Buffer.from([]))).toBe(null)
     })
-
     test('decode gives a topic named in two rows the partitions of both rows, repeats kept', () => {
       const buffer = encodeRows(
         [
@@ -78,6 +79,36 @@ describe('Consumer > assignerProtocol', () => {
       const buffer = MemberAssignment.encode({ version: 1, assignment: { a: [1, 1, 0] } })
 
       expect(MemberAssignment.decode(buffer).assignment).toEqual({ a: [1, 1, 0] })
+    })
+
+    test('decode keeps its output for a null topic list and a one-byte buffer', () => {
+      const nullTopics = new Encoder().writeInt16(1).writeInt32(-1).writeBytes(null).buffer
+
+      expect(MemberAssignment.decode(nullTopics)).toEqual({
+        version: 1,
+        assignment: {},
+        userData: null,
+      })
+      expect(MemberAssignment.decode(Buffer.from([0]))).toBe(null)
+    })
+
+    test('decode keeps reading a null partition list as no partitions', () => {
+      const nullPartitions = new Encoder()
+        .writeInt16(1)
+        .writeArray([new Encoder().writeString('topic-test').writeInt32(-1)])
+        .writeBytes(Buffer.alloc(0)).buffer
+
+      expect(MemberAssignment.decode(nullPartitions)).toEqual({
+        version: 1,
+        assignment: { 'topic-test': [] },
+        userData: Buffer.alloc(0),
+      })
+    })
+
+    test('decode still throws KafkaJSPartialMessageError for an assignment that ends inside its topic list', () => {
+      expect(() => MemberAssignment.decode(Buffer.from('000100000001', 'hex'))).toThrow(
+        KafkaJSPartialMessageError
+      )
     })
   })
 })

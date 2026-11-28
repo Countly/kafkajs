@@ -1,6 +1,6 @@
 const Encoder = require('../protocol/encoder')
 const Decoder = require('../protocol/decoder')
-const { readRows, unionRows } = require('./assignmentRows')
+const { readAssignmentRows, unionRows } = require('./assignmentRows')
 
 /**
  * `ConsumerProtocolSubscription`, versions 0-3. `validVersions 0-3`, `flexibleVersions none`.
@@ -125,18 +125,24 @@ const MemberAssignment = {
   },
 
   /**
-   * Reads the wire as written: a partition named twice stays twice, and a topic written in more
-   * than one row gets the partitions of every row, in row order.
+   * Reads the wire as written: a partition named twice stays twice, a topic written in more than
+   * one row gets the partitions of every row in row order, a null topic or partition list reads as
+   * empty, and a null topic key is coerced to the string `"null"` by `Object.fromEntries`
+   * (outgoing leader plans refuse null topics with partitions before SyncGroup).
    * @param {Buffer} buffer
-   * @returns {Object|null} null when the buffer carries no version header
+   * @returns {Object|null} null when the buffer is shorter than its version
    */
   decode(buffer) {
-    const read = readRows(buffer)
-    if (read === null) {
+    const rows = readAssignmentRows(buffer)
+    if (rows === null) {
       return null
     }
 
-    return { version: read.version, assignment: unionRows(read.rows), userData: read.userData }
+    return {
+      version: rows.version,
+      assignment: unionRows(rows.topics ?? []),
+      userData: rows.userData,
+    }
   },
 }
 

@@ -658,6 +658,24 @@ describe('KafkaJSInvalidFrameError', () => {
   })
 })
 
+describe('KafkaJSInvariantViolation', () => {
+  test('names a string with a lone surrogate in its message and its help link', () => {
+    const error = new errors.KafkaJSInvariantViolation('requested group "team-\uD800"')
+
+    expect(error.name).toBe('KafkaJSInvariantViolation')
+    expect(error.message).toBe(
+      'Invariant violated: requested group "team-\uD800". This is likely a bug and should be reported.'
+    )
+    expect(error.helpUrl).toContain('team-%EF%BF%BD%22')
+  })
+
+  test('puts an ordinary string in its help link as it is', () => {
+    const error = new errors.KafkaJSInvariantViolation('requested group "grüppe"')
+
+    expect(error.helpUrl).toContain('gr%C3%BCppe%22')
+  })
+})
+
 describe('KafkaJSCorruptRecordError', () => {
   test('is non-retriable and carries the rule the batch broke and where it starts', () => {
     const cause = new Error('while decoding')
@@ -1299,4 +1317,26 @@ describe('observational telemetry errors', () => {
     expect(error.name).toBe('KafkaJSTelemetryError')
     expect(() => new KafkaJSTelemetryError('x')).toThrow(TypeError)
   })
+})
+
+test('KafkaJSUnknownOutcomeError carries outcome, requests and cause and is not retriable', () => {
+  const { KafkaJSUnknownOutcomeError, KafkaJSConnectionError } = require('./errors')
+  const cause = new KafkaJSConnectionError('Connection closed')
+  const requests = [
+    { api: 'DeleteRecords', apiVersion: 2, nodeId: 1, items: [{ topic: 't', partition: 0 }] },
+  ]
+  const error = new KafkaJSUnknownOutcomeError('lost', { requests, cause })
+
+  expect(error).toBeInstanceOf(errors.KafkaJSNonRetriableError)
+  expect(error).toMatchObject({
+    name: 'KafkaJSUnknownOutcomeError',
+    message: 'lost',
+    outcome: 'unknown',
+    retriable: false,
+    category: 'applicationRecoverable',
+  })
+  expect(error.requests).toBe(requests)
+  expect(error.cause).toBe(cause)
+  expect(new KafkaJSUnknownOutcomeError('lost').requests).toEqual([])
+  expect(packageEntry.KafkaJSUnknownOutcomeError).toBe(KafkaJSUnknownOutcomeError)
 })

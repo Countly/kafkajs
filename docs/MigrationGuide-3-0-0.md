@@ -97,14 +97,33 @@ notice and what, if anything, to do.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
   restores it (and turns idempotence off for a producer — see the producer items).
 
-- **Produce errors carry per-record detail.** The error thrown by a failed `send()`/`sendBatch()`
-  now carries `topic`, `partition`, the broker's own `errorMessage`, and, when the broker rejected
-  individual records rather than the whole partition, `recordErrors`: an array of
-  `{ batchIndex, record, errorMessage }`, where `record` is the message object you passed in, not a
-  copy or an index into a flattened list. `type`, `code` and `retriable` are unchanged. Which
-  failure is reported is also unchanged — the first failing partition in the response, exactly as
-  before — and there is still no automatic re-batching: a batch containing one rejected record
-  fails as a whole, as it always did.
+- **Produce errors carry per-record detail.** When a matched broker answer identifies at least
+  one record of a failed batch, each participating `send()` or `sendBatch()` gets a fresh native
+  `KafkaJSProtocolError`. An idempotent delivery timeout around that answer gives each send a
+  fresh `KafkaJSDeliveryTimeout` with its own protocol error as the cause. The errors preserve
+  `name`, `message`, `type`, `code`, `retriable`, and `category`. The protocol error also
+  preserves `topic`, `partition` and the broker's `errorMessage`, including null versus absent.
+  The timeout preserves its delivery `outcome`. A cause wrap with matching retriability preserves
+  the category. Routing hints stay on the producer's internal error.
+
+  The protocol error has its own `recordErrors` array, created and cached on first read.
+  `batchIndex` identifies a position in the batch sent to Kafka. The array follows broker order,
+  including duplicate and unresolved indices. Only entries for records owned by this send gain
+  `record`, with detached key, value and header bytes as `Buffer`s. The other entries are shared
+  and frozen. `record.timestamp` is the decimal string of a truthy supported snapshot timestamp.
+  The snapshot normalizes a `Date` or an object with a bigint `value` to a string, so epoch zero
+  in either form is `'0'`. Numeric zero, `0n`, a `null` or omitted timestamp and other timestamp
+  objects omit `record.timestamp`. An empty string is not a timestamp: `send` refuses it with a
+  `KafkaJSInvalidConfigurationError` before the record joins a batch, so no record carries one.
+
+  Whole-request failures, exhausted retries, plain-producer delivery timeouts, ambiguous answers
+  and other failures that cannot be attributed keep the existing error or retry/deadline wrapper
+  and raw entries. The transaction's armed error also keeps its identity. Failure selection and
+  the scope of the failed batch stay the same.
+
+  *What to do:* Treat `stack` as lazily formatted diagnostic text with unspecified frames.
+  If you match stack text, switch to the error class, `type`, `code` or `category`. Each fresh
+  error has its own construction stack.
 
 - **The producer follows leader hints.** When a produce request fails with a leadership error, a
   Kafka 4.x broker also names the node that now leads the partition and, where the client may not
@@ -135,7 +154,7 @@ notice and what, if anything, to do.
   `bufferMemory` until sends reject with `KafkaJSBufferExhaustedError`. If one hot partition
   needs more, raise `batchSize` (and `bufferMemory`), pass arrays of messages per `send()`, or
   spread the records over more partitions: see "Running at high throughput" in the producing guide.
-  At `linger: 0`, an awaited single `send()` of an idempotent producer takes about 2 % longer
+  At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes about 2 % longer
   (about 30 µs on a 1.5 ms send) than with `idempotent: false`, which removes that cost and gives
   up the protection against duplicates and reordering on retry.
 
@@ -231,20 +250,20 @@ notice and what, if anything, to do.
   *What to do:* match results by `topicName`/`partition` rather than by array index. A
   single-partition send is unaffected; so is any caller that already reads the fields.
 
-- **Every producer gathers sends into batches, so a `send()` may wait up to 5 ms before its
-  request leaves.** The accumulator is on for every producer, idempotent or not, with the Java
-  client's defaults: `linger` 5 ms (Java's `linger.ms` moved from 0 to 5 in Kafka 4.0) and
+- **Sends made in the same turn of the event loop are merged into one request.** The accumulator
+  is on for every producer, idempotent or not, with `linger` 0 (the Java client's is 5 ms) and
   `batchSize` 16384 bytes of keys and values. In 2.2.4 every `send()` and `sendBatch()` was its own
-  request; now the records of sends made within `linger` of each other to one topic-partition
-  share a batch, a batch goes out once it reaches `batchSize`, and one `send()` or `sendBatch()`
-  usually makes one Produce request per broker: its records that join a batch an earlier send
-  began leave with that batch, so one call can reach a broker in two requests. On an idempotent
-  producer a partition's next batch also keeps gathering sends while the batch before it waits for
-  its answer.
-  *What to do:* nothing for code that sends without awaiting each send. Code that awaits every
-  `send()` before the next one waits up to `linger` each time: pass `linger: 0`, which sends at
-  once, with no timer, and on an idempotent producer still merges the sends that queue behind a
-  partition's batch in flight.
+  request; now a lone `send()` leaves at once, with no timer, but the records of sends made in the
+  same turn to one topic-partition share a batch, a batch goes out once it reaches `batchSize`, and
+  one `send()` or `sendBatch()` usually makes one Produce request per broker: its records that
+  join a batch an earlier send began leave with that batch, so one call can reach a broker in two
+  requests. On an idempotent producer a partition's next batch also keeps gathering sends while
+  the batch before it waits for its answer.
+  *What to do:* nothing for most code; an awaited `send()` takes one round trip, as in 2.2.4. To
+  batch more under many independent callers that send to the same partitions, pass a `linger`
+  above 0 (for example `linger: 5`): a batch then waits up to that long for more records, so a lone
+  send takes up to `linger` ms longer, and an explicit `deliveryTimeout` must be at least
+  `linger + requestTimeout`.
   No setting restores one request per `send()`; the Java client has none either.
 
 - **Sends to one topic-partition can share a batch, and then succeed or fail together.** A batch
@@ -281,14 +300,14 @@ notice and what, if anything, to do.
 - **`deliveryTimeout` counts the wait for `linger` and for the producer id.** A send's deadline
   starts when the send is made, as the Java client's does, so the `linger` wait - and on an
   idempotent producer the `InitProducerId` wait - count against it. An explicit
-  `deliveryTimeout` must be at least `linger + requestTimeout`: 30005 ms with both defaults.
+  `deliveryTimeout` must be at least `linger + requestTimeout`: 30000 ms with both defaults.
   When `deliveryTimeout` is unset, an explicit `retry.maxTotalTime` may be below that sum.
   *What to do:* nothing unless you set `deliveryTimeout`, new in 3.0.0: give it at least
   `linger + requestTimeout`.
 
 - **One opt-in, off by default**: `leaderEpoch` on the partitions given to `sendOffsets`.
   *What to do:* nothing; leaving it unset changes nothing beyond what the other items describe.
-- **A broker's waiting batches leave together.** When one batch's `linger` runs out, the other
+- **A broker's waiting batches leave together (with a `linger` above 0).** When one batch's `linger` runs out, the other
   waiting batches for the same broker (same `acks`, `timeout` and `compression`) leave with it,
   possibly before their own `linger`, so sends made a few milliseconds apart to partitions of one
   broker are one request. Pulling a batch forward adds no batching delay, but `linger` sets when a
@@ -780,11 +799,90 @@ says so, `groupProtocol: 'consumer'`.
   coordinator picking `cooperative-sticky` for everyone because it is the only name they share. That
   is safe by construction: an eager member's JoinGroup advertises no owned partitions — it has
   given everything up before it rejoins — and the cooperative algorithm never hands a partition to a
-  member that still owns it. It also withholds a partition that two members claim in the same
-  generation, which is what happens when one of them is working from a membership it has already
-  lost: neither gets it for a round, and the follow-up round hands it to whichever member is still
-  in the group. Going straight to deploy 2 splits the group with `INCONSISTENT_GROUP_PROTOCOL` until
-  the rollout finishes.
+  new member while another member still owns it; the partition either stays with one member that
+  reports owning it or waits a round until its owner has revoked it. It also withholds a partition
+  that two members claim at the highest generation any member claims it in, which is what happens
+  when one of them is working from a membership it has already lost: neither gets it for a round,
+  and the follow-up round hands it to whichever member is still in the group. A tie at an older
+  generation does not stop a member that claims the partition at a newer one from keeping it. Going straight to deploy 2 splits the group with
+  `INCONSISTENT_GROUP_PROTOCOL` until the rollout finishes.
+
+  The group leader computes every plan, so in a rolling upgrade or a mixed group the client version
+  that leads decides the plan. The `cooperative-sticky` assigner in this release withholds a
+  partition from a member that reports owning it from an older generation while a newer owner still
+  claims it, so that partition can arrive one round later than under a leader that hands it over at
+  once. Every cooperative leader in this release also checks every plan before it sends it: it
+  refuses a plan that puts a partition in two members' assignments or that gives a partition to a
+  member that does not report owning it while another member does (`KafkaJSNonRetriableError`,
+  thrown before `beforeSync` and before any SyncGroup is written). Keeping a partition with any one
+  member that reports owning it is always allowed; which one keeps it is the assigner's choice. A
+  custom cooperative assigner must write the `ownedPartitions` it is given into a subscription of
+  version 1 or higher so the leader can see them. See
+  [Custom partition assigner](Consuming.md#custom-partition-assigner).
+
+- **Custom partition assigner contracts tightened (existing error classes reached earlier or in new
+  places; no new public error class is introduced).**
+  - **Real `Array` return contract and null-topic refusal for `assign()`.** In both eager and
+    cooperative modes, `assign()` must return a real `Array` (`Array.isArray`) with a valid
+    non-negative integer `length` and own indexed `{ memberId, memberAssignment }` rows where
+    `memberId` is a string and `memberAssignment` is a genuine `Buffer` (a genuine `Uint8Array`
+    brand with `Buffer.prototype` in its prototype chain and no `Proxy` link before it), a string,
+    or `null`/`undefined`. A `null` or `undefined` `memberAssignment` is normalized at the outgoing
+    plan boundary to a zero-length `Buffer` (`Buffer.alloc(0)`) so SyncGroup always writes valid
+    non-null bytes matching Kafka's non-nullable `BYTES`/`COMPACT_BYTES` schema. Overrides of a
+    real array's `map`, `forEach` or iterator are ignored. Non-array collections, objects with a
+    custom `map`, a `null`/`undefined` or non-string `memberId`, and other `memberAssignment`
+    values (such as a plain `Uint8Array`, a non-byte `TypedArray` with `Buffer.prototype`, a
+    `Uint8Array` with a `Proxy` in its prototype chain, or an object relying on
+    `toString`/`valueOf`), which kafkajs 2.2.4's SyncGroup encoder happened to accept or coerce,
+    are now refused with a `TypeError` before `beforeSync` runs and before any SyncGroup is
+    written. Sparse holes (including inherited prototype slots), invalid array lengths, and
+    non-object rows, which previously failed later inside the SyncGroup encoder, now also fail
+    early with `TypeError` at the same boundary. In addition, any decoded assignment row that names
+    a null topic with partitions is refused with `TypeError` in both eager and cooperative modes
+    before `beforeSync` and SyncGroup (eager opaque assignments that are not valid
+    `ConsumerProtocolAssignment` frames remain preserved). The leader captures the returned array
+    in one ascending indexed pass into frozen rows and private unpooled `Buffer` storage, so
+    mutating returned rows or buffers afterwards has no effect. In TypeScript,
+    `GroupMemberAssignment` is unchanged, while `Assigner.assign` now returns
+    `Promise<AssignerMemberAssignment[]>` (`memberAssignment: Buffer | string | null | undefined`),
+    so callers that invoke an `Assigner` directly through the public declaration must narrow
+    `memberAssignment` (for example with `Buffer.isBuffer(...)`) before calling `Buffer` methods.
+  - **Unreadable owned partitions in cooperative mode.** A cooperative leader reads every member's
+    `ownedPartitions` before calling `assign`. At that leadership ownership gate, any version-0
+    header and any legacy kafkajs 2.2.4 version-1 subscription ending cleanly right after
+    `userData` are accepted as claiming nothing, and bytes after valid `ownedPartitions` are
+    ignored. Passing the ownership gate is separate from successful assignment: once `assign` runs,
+    the built-in `cooperative-sticky` assigner still decodes `topics` and `userData` and enforces
+    Kafka's non-nullable `Topics` schema, so a version-0 subscription with malformed topics
+    (including an encoded null topic list, which public `MemberMetadata.decode` reads as
+    `topics: []`, or a one-element list with a null topic name, which `MemberMetadata.decode` reads
+    as `topics: [null]`) passes the ownership gate and is then rejected by `cooperative-sticky` with
+    `KafkaJSPartialMessageError`. Any other unreadable shape (absent or shorter than the
+    2-byte version header, a negative version, a version of 2 or more ending after `userData`, a
+    truncated count or row, or a null count or topic name) fails the round before `assign`,
+    `beforeSync` and SyncGroup with a retriable `KafkaJSError` (`retriable: true`,
+    `type: 'UNREADABLE_MEMBER_SUBSCRIPTION'`, `memberId`, `reason`, no `cause`), naming the first
+    offending member in sorted written-id order. The join round retries with backoff; exhausting
+    retries surfaces `KafkaJSNumberOfRetriesExceeded` with `restart: true` under the default policy
+    (`retry.restartOnFailure` stays authoritative). The group does not rebalance until that client
+    is fixed or removed. Eager groups are unaffected: an eager leader does not read
+    `ownedPartitions`, and a peer whose topic list cannot be decoded contributes no topics to
+    `groupTopics` without throwing, so an eager assigner reading opaque metadata continues to
+    receive the raw `members` array.
+  - **Offered protocol name collisions, lookup and snapshots.** Two assigners whose different
+    declared names serialize to the same UTF-8 bytes (lone surrogates are written as U+FFFD) fail
+    consumer creation with `KafkaJSNonRetriableError`; two assigners whose `protocol()` calls offer
+    different names with the same UTF-8 bytes fail JoinGroup with `KafkaJSNonRetriableError` before
+    the JoinGroup request is written (after coordinator discovery). JoinGroup offers are
+    snapshotted once into private storage across the member-id handshake and lookup, and the
+    coordinator's selected protocol is matched by the offered wire name rather than only by the
+    assigner's declared `name`.
+  - **Structured `Group assignment` DEBUG log payload.** The leader's `Group assignment` DEBUG log
+    now emits `{ memberId, memberAssignmentBytes }` summary entries instead of raw assignment rows
+    and buffers, and skips building that summary when DEBUG logging is disabled. Applications
+    parsing that structured DEBUG log entry must read `memberAssignmentBytes` instead of
+    `memberAssignment`.
 
 - **Java-compatible assigners are available.** `PartitionAssigners.range`, `.sticky` and
   `.cooperativeSticky` implement the Java algorithms and advertise the Java names `range`, `sticky`
@@ -1111,7 +1209,7 @@ For share membership use admin.describeShareGroups. Existing admin.describeGroup
 
 - **Token-admin diagnostics.** Token-admin response data and failure payloads are filtered before logging, including when buffer diagnostics are enabled. Use the stable error class, type/code and broker fields for diagnosis. The authorized caller still receives the token HMAC as a Buffer; do not depend on raw diagnostic payloads.
 
-deleteOffsets returns partition errorCode/error results; group-level refusals reject. fetchOffsetsForGroups returns each group's own result and batches by coordinator, falling back to single-group requests below OffsetFetch v8. requireStable defaults to false; an explicit stable read requires v7 or later. A call deadline does not recall a deletion already transmitted.
+deleteOffsets resolves with one row per requested partition and never throws for a row's own error, so check every row's errorCode (or error) before treating the offsets as deleted. Only the group-level refusals GROUP_AUTHORIZATION_FAILED (30), GROUP_ID_NOT_FOUND (69), INVALID_GROUP_ID (24) and NON_EMPTY_GROUP (68) reject. Any other whole-response error is copied onto every requested partition: COORDINATOR_LOAD_IN_PROGRESS (14) is first sent again to the same coordinator within the retry budget and the call's deadline: if the retry budget is spent first, the rows carry 14, and if the call's deadline passes first, the call rejects with KafkaJSTimeout; COORDINATOR_NOT_AVAILABLE (15) and NOT_COORDINATOR (16) are returned at once on every partition, with no new coordinator lookup, where earlier 3.0.0 prereleases looked the coordinator up again and retried. A resolved call is therefore not proof of deletion. fetchOffsetsForGroups returns each group's own result and batches by coordinator, falling back to single-group requests below OffsetFetch v8. requireStable defaults to false; an explicit stable read requires v7 or later. A call deadline does not recall a deletion already transmitted.
 
 Group visibility and the admin client.
 
@@ -1140,9 +1238,9 @@ Group visibility and the admin client.
   while the other groups come back normally. Every other group-level error that `DescribeGroups`
   itself reports still fails the call and is still retried exactly as before. A coordinator that
   is loading or has moved is retried on the configured budget as before, and a transport or
-  coordinator error that outlives it still fails the call. Rows are not returned in the order the
-  ids were passed, as before. Rows also gain `errorMessage` and `authorizedOperations`, and
-  members gain `groupInstanceId` (static membership). *What to do:* code that tested
+  coordinator error that outlives it still fails the call. Rows now follow the first occurrence
+  of each encoded group id across coordinators and both APIs. Rows also gain `errorMessage`
+  and `authorizedOperations`, and members gain `groupInstanceId` (static membership). *What to do:* code that tested
   `state === 'Dead'` keeps working; code that reads `errorCode: 0` as "the group exists", or
   compares a whole row for deep equality, needs updating.
 - **`createTopics` with `waitForLeaders` no longer fails while a new topic propagates.** On KRaft
@@ -1161,13 +1259,23 @@ Group visibility and the admin client.
   resource whose name is the empty string. That name now stands for the cluster-wide default broker
   config, and all three config methods send it to the controller. Every other resource type still
   needs a non-empty name. *What to do:* nothing.
-- **`createTopics`, `deleteTopics` and `createPartitions` retry a quota refusal.** On a cluster with
-  controller-mutation quotas (KIP-599) a broker now refuses with `THROTTLING_QUOTA_EXCEEDED` a
-  request it used to slow down, because the client negotiates newer versions of these APIs. The
-  client waits the throttle time the broker reports and sends only the refused topics again within
-  the `retry` budget, so a call that succeeded under 2.2.4 still succeeds, a little later; one that
-  outlives the budget rejects with `KafkaJSNumberOfRetriesExceeded`, whose `cause` is the quota
-  error. *What to do:* nothing.
+- **`createTopics`, `deleteTopics` and `createPartitions` retry a quota refusal.** On a cluster
+  with controller-mutation quotas (KIP-599) a broker now refuses with `THROTTLING_QUOTA_EXCEEDED` a
+  request it used to slow down, because the client negotiates CreateTopics v7, DeleteTopics v6 and
+  CreatePartitions v3, where 2.2.4 sent v3, v1 and v1, which the broker throttled but did not
+  refuse. The broker checks the quota before it records anything for a topic, so the client sends
+  only the refused topics again within the `retry` budget and the call's deadline; a topic the
+  broker accepted is never sent again. The connection that received the refusal holds its next
+  request for the throttle time the broker reports; a retry that goes to another broker's
+  connection is not held by it. A call that succeeded under 2.2.4 still succeeds, a little later;
+  one that outlives the budget rejects with `KafkaJSNumberOfRetriesExceeded`, whose `cause` is the
+  quota error (`KafkaJSDeliveryTimeout` when a configured `retry.maxTotalTime` would end before the
+  next attempt). `deleteTopics` and
+  `createPartitions` retry only when every topic that failed in the answer was refused by the
+  quota. `deleteTopics` sends a refused topic again by the topic ID the answer gave for it, also
+  when the call named it, so a topic deleted and recreated under that name during the wait is not
+  deleted; a refusal without an ID (DeleteTopics v5 and older, or a null ID) is final. Errors
+  still name the topics you passed. *What to do:* nothing.
 - **Admin and broker results gain keys.** Nothing was renamed or removed; code that compares whole
   objects sees more keys. `admin.fetchTopicMetadata()` topics gain `topicId` (`null` when the broker
   sends none) and `isInternal`, on the Metadata path and on the new `useDescribeTopicPartitions`
@@ -1193,20 +1301,51 @@ Group visibility and the admin client.
   `fetchTopicMetadata()` with no topics now returns such a partition with its `partitionErrorCode`
   and `leader: -1` instead of waiting. *What to do:* code that used `fetchTopicMetadata()` to wait
   for leaders should name the topics: a named request still waits.
-- **`deleteTopicRecords` retries connection errors.** A retriable error without per-partition
-  detail, such as `KafkaJSConnectionError`, used to hit a `TypeError` in the method's own error
-  handling, which the retrier reported at once as `KafkaJSNonRetriableError`; it is now retried, and
-  the call ends in success or in `KafkaJSNumberOfRetriesExceeded` whose `cause` is the connection
-  error. It also works as an admin's first call now, where 2.2.4 failed with
-  `KafkaJSTopicMetadataNotLoaded`. *What to do:* a transient connection failure no longer aborts
-  `deleteTopicRecords`; if you caught `KafkaJSNonRetriableError` from it, expect
-  `KafkaJSNumberOfRetriesExceeded` after the retry budget instead.
+- **A written admin mutation with no usable answer is never sent again.** If the broker's answer is missing
+  or cannot be decoded, the call rejects with `KafkaJSUnknownOutcomeError` (`retriable: false`).
+  Its `requests` lists the unresolved requests and their items where available. The mutation
+  may already have applied. The call's own deadline (`KafkaJSTimeout`) and close errors take
+  precedence. An unknown outcome takes precedence over ordinary result rows.
+- A broker error after sending is final, including moved-controller, coordinator, leader and
+  request-timeout errors, with two exceptions where the broker refuses before it applies anything:
+  `deleteTopics` sends again, by topic ID, only the topics a controller-mutation quota refused
+  (`THROTTLING_QUOTA_EXCEEDED`, when every topic that failed was refused that way and the answer
+  gives each one's ID), and
+  `deleteOffsets` and `removeMembersFromConsumerGroup` send again a request the group coordinator
+  answered with a top-level `COORDINATOR_LOAD_IN_PROGRESS`. Both stay within the `retry` budget and the call's
+  deadline. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE` stay final for these calls, and a
+  loading coordinator stays final for `deleteGroups`, `alterShareGroupOffsets` and
+  `deleteShareGroupOffsets`, whose broker can report it after part of the change ran. Pre-write
+  failures keep their existing retry policy; for `deleteTopics` that covers the metadata refresh
+  and controller lookup before an ID resend too, where `NOT_CONTROLLER` and
+  `UNKNOWN_TOPIC_OR_PARTITION` are retried.
+- In kafkajs 2.2.4, `deleteTopics`, `deleteTopicRecords`, `alterConfigs`, `createAcls`,
+  `deleteAcls` and `alterPartitionReassignments` retried some such errors (`NOT_CONTROLLER`,
+  `UNKNOWN_TOPIC_OR_PARTITION` from `deleteTopics`, retriable partition errors from
+  `deleteTopicRecords`); they no longer retry them. These methods and `deleteGroups` now report
+  lost replies as `KafkaJSUnknownOutcomeError`. In 2.2.4, `deleteTopicRecords` could instead
+  surface a `TypeError` after a lost reply.
+- **`deleteTopicRecords` retries connection errors before sending.** In 2.2.4 a connection error
+  hit a `TypeError` in the method's own error handling and ended the call at once as
+  `KafkaJSNonRetriableError`. A failure before a leader's request is written is now retried for
+  that leader only, ending in `KafkaJSNumberOfRetriesExceeded` when the budget runs out. A
+  partition error from a broker still rejects as `KafkaJSNonRetriableError` with the
+  `KafkaJSDeleteTopicRecordsError` as its `cause`, listing the refused partitions of every leader.
+- **Calls that keep their retries** include `setOffsets`, `resetOffsets`,
+  `fetchOffsets({ resolveOffsets: true })`, `createTopics`, `createPartitions` and calls
+  whose request carries `validateOnly: true`. Repeating an offset write can overwrite another
+  admin's later write to the same idle group. A creation retry can recreate or grow a topic
+  deleted meanwhile. An already-exists or invalid-partition-count error does not identify which
+  call made the change.
+- Before repeating a call, check the current state of the affected items with the relevant
+  metadata, offsets, group or transaction read. A broker error can follow an applied change.
+- Use `deleteTopics({ topicIds })` to target a specific topic incarnation.
 - **`admin.listGroups` takes filters, and `admin.describeGroups` reports errors per group id.**
   `admin.listGroups({ states, types })` filters server-side with lower-case values, and every row
   now carries `groupState` and `groupType`. `admin.describeGroups` describes classic and consumer
   groups in one shape; `errorCode` is retained on every row, as it always has been, and a group id
   that does not exist comes back as a `Dead` row carrying `errorCode: 69` instead of failing the
-  call. Rows are not returned in the order the ids were passed. See
+  call. Rows follow the first occurrence of each encoded group id. See
   [List groups](Admin.md#list-groups) and [Describe groups](Admin.md#describe-groups).
 - **A `KafkaJSAggregateError` says whether it can be retried.** `admin.createTopics()` and
   `admin.alterPartitionReassignments()` reject with it when topics fail, one child in `errors`
@@ -1236,27 +1375,16 @@ Group visibility and the admin client.
   the `retry` budget; `useDescribeTopicPartitions` has no such cap. *What to do:* replace a
   `TypeError` catch with a check of the error's class or `type`. Read `KafkaJSTimeout` from
   `fetchTopicMetadata()` as "no usable Metadata answer within 10 s", not only as "no leader yet".
-- **`createTopics` and `alterPartitionReassignments` retry only what can still succeed.**
-  KafkaJS 2.2.4 retried these calls only on a top-level `NOT_CONTROLLER`; an answer that named any
-  failed topic or partition ended the call at once, so a retriable failure such as
-  `REQUEST_TIMED_OUT` on one topic failed the call and the topics that had been created were not
-  reported (`createTopics` resolved `false` when every failed topic already existed). Now each
-  retry sends only the items the broker marked retriable, never an item it confirmed, and the call
-  ends with one result over the whole request: it resolves (`createTopics` resolves `false` only
-  when every topic that did not go through already exists), or rejects with a
-  `KafkaJSAggregateError` of the items refused for good (followed by the failures that ended the
-  retries), or, when nothing was refused for good, with what ended the retries, unchanged. For example, reassigning a partition of a topic that
-  does not exist (`UNKNOWN_TOPIC_OR_PARTITION`, which Kafka marks retriable) is now retried until
-  the budget is spent and rejects with `KafkaJSNumberOfRetriesExceeded`, whose `cause.errors` lists
-  it; 2.2.4 rejected at once with the aggregate.
-  `waitForLeaders` waits once, after the last attempt, for the topics the call created; a call
-  whose attempts fail does not enter that wait, and a metadata error or timeout from the wait
-  itself rejects the call directly, not as an aggregate.
-  `alterPartitionReassignments` no longer sends a topic whose `partitionAssignment` is empty.
-  *What to do:* a retrier of your own around these calls that only existed to repeat a retriable
-  topic can go; code that reads `error.errors` finds the items refused for good first (when
-  nothing was refused for good and the retries ran out on failed items, `error.cause.errors` lists
-  them); `retry: { retries: 0 }` makes a single attempt.
+- **`createTopics` retries only topics that can still succeed.** KafkaJS 2.2.4 retried
+  only a top-level `NOT_CONTROLLER`. This version also retries individual topics the broker
+  marks retriable, without resending confirmed topics. The result covers the whole request.
+  It resolves `false` when every failed topic already existed, or rejects with
+  `KafkaJSAggregateError` for terminal item failures, followed by any failures that ended
+  the retries. If no item was refused for good, the retry failure is returned unchanged.
+  `waitForLeaders` waits once for the topics created by the call. A failure during that wait
+  rejects directly.
+  `alterPartitionReassignments` skips topics with empty assignments and reports decoded
+  partition failures in the broker's aggregate after one send.
 - **`deleteTopicRecords` and `alterPartitionReassignments` check all of their input first.**
   Both read and copy their input when they are called, before they return, and refuse the whole
   call with `KafkaJSNonRetriableError` before any request when one entry is invalid. Some input
@@ -1283,13 +1411,13 @@ Group visibility and the admin client.
   `String(offset.value)`.
 - **A DescribeTopicPartitions read shares the call's `apiTimeout` (60000 ms by default).** Metadata discovery, every page, every retry and an unsupported-API Metadata fallback use that one budget. The fallback's shorter Metadata polling cap is nested inside it, never added. At the deadline the call rejects with `KafkaJSTimeout`. A topic recreated between two pages is read again from the start within the remaining budget. *What to do:* increase `apiTimeout` if your cluster needs longer to page.
 
-Admin calls take an `apiTimeout` (default 60 000 ms) and reject with `KafkaJSTimeout` when it passes; a mutation may have been applied. Retries are unchanged, unlike Java's unbounded retries inside the deadline. Configure the default with `kafka.admin({ apiTimeout })`, or override one call. Values must be integers from 1 to 2147483647. A broker-side `timeout` remains independent and is not shortened on the wire.
+Admin calls take an `apiTimeout` (default 60 000 ms) and reject with `KafkaJSTimeout` when it passes; a mutation may have been applied. Retries of reads, of failures before a request is written and of the calls that keep their retries (above) are unchanged, unlike Java's unbounded retries inside the deadline; a sent mutation is not retried. Configure the default with `kafka.admin({ apiTimeout })`, or override one call. Values must be integers from 1 to 2147483647. A broker-side `timeout` remains independent and is not shortened on the wire.
 
 Describe calls can request the optional raw authorized-operations mask; an unsupported field returns null. The mask stays an optional `number | null`, with the signed INT32 value preserved. No mask-type migration is required.
 
 Topic-offset reads accept isolationLevel: 'read_committed' (the unchanged default) or 'read_uncommitted'. During an open transaction, the default high is the last stable offset; use read_uncommitted for high-watermark committed lag and a raw fetchOffsets read with resolveOffsets: false. Missing commits are distinct from zero. Broker errorMessage is separate from stable protocol messages. deleteTopicRecords still returns Promise<void>; inspect the existing error/cause chain for its failing partitions and read low watermarks with fetchTopicOffsets. listTopics remains string[]; fetchTopicMetadata() provides topicId and isInternal from the same fresh Metadata snapshot.
 
-Transaction diagnostics and recovery are available through `describeProducers`, `describeTransactions`, `listTransactions`, `abortTransaction` and `fenceProducers`. The Java `forceTerminateTransaction(id)` equivalent is `admin.fenceProducers({ transactionalIds: [id] })`; there is no separate method. Producer IDs and other 64-bit results are decimal strings. Diagnostic and fence calls return per-item errors, while `abortTransaction` resolves without a value or throws and `listTransactions` fails as a whole if a broker fails. All five calls use the admin `apiTimeout`; expiry cannot recall an abort or fence already sent. Existing producer transaction methods keep their behavior.
+Transaction diagnostics and recovery are available through `describeProducers`, `describeTransactions`, `listTransactions`, `abortTransaction` and `fenceProducers`. The Java `forceTerminateTransaction(id)` equivalent is `admin.fenceProducers({ transactionalIds: [id] })`; there is no separate method. Producer IDs and other 64-bit results are decimal strings. Diagnostic and fence calls return per-item errors. A lost fence reply rejects the whole call with `KafkaJSUnknownOutcomeError` instead of returning rows. `fenceProducers` returns code 51 for a broker that is aborting an ongoing transaction. Once the abort is complete, the caller can fence again. `abortTransaction` resolves without a value or throws and `listTransactions` fails as a whole if a broker fails. All five calls use the admin `apiTimeout`; expiry cannot recall an abort or fence already sent. Existing producer transaction methods keep their behavior.
 
 | Behavior | Configuration | Default | Migration | Area |
 | --- | --- | --- | --- | --- |

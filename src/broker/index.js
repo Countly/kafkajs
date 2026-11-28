@@ -1,7 +1,14 @@
-const { currentDeadline, checked, withAdminGuard, sharedSetup } = require('../admin/deadline')
+const {
+  currentDeadline,
+  currentMutation,
+  checked,
+  withAdminGuard,
+  sharedSetup,
+} = require('../admin/deadline')
 const Lock = require('../utils/lock')
 const describeThrown = require('../network/describeThrown')
 const { Types: Compression } = require('../protocol/message/compression')
+const Encoder = require('../protocol/encoder')
 const { requests, lookup, selectVersion } = require('../protocol/requests')
 const { partitionResults } = require('../protocol/requests/produce/partitionResults')
 const { requireCoverage } = require('../protocol/requests/responseCoverage')
@@ -18,7 +25,10 @@ const {
   KafkaJSTransactionAbortableError,
 } = require('../errors')
 const { attachFailureSource } = require('./failureSource')
-const { ON_WRITE, ON_DECODED, UNCHECKED_ROWS } = require('./privateOptions')
+const { ADMIN_MUTATION, ON_WRITE, ON_DECODED, UNCHECKED_ROWS } = require('./privateOptions')
+const {
+  readResults: readGroupDescriptionResults,
+} = require('../protocol/requests/describeGroups/responseRows')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { GROUP_STATES, GROUP_TYPES, toDisplayName } = require('../protocol/groupTypes')
 const shuffle = require('../utils/shuffle')
@@ -1488,12 +1498,37 @@ module.exports = class Broker {
    * @param {import("../protocol/coordinatorTypes").CoordinatorType} request.coordinatorType The type of coordinator to find
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
-   * @returns {Promise}
+   * @returns {Promise<{ coordinator: { nodeId: number, host: string, port: number } }>} an answer
+   *   with an error code is thrown as that error before the node is looked at
+   * @throws {import('../errors').KafkaJSError} retriable, when a v4 or later answer is for another
+   *   key, or a success names a node id below 0, no host or a port outside 1-65535: a broker names
+   *   no node only with an error. The cluster then asks the next broker.
    */
   async findGroupCoordinator({ groupId, coordinatorType, guard }) {
     this.throwIfRefused(guard)
     const findCoordinator = this.lookupRequest(apiKeys.GroupCoordinator, requests.GroupCoordinator)
-    return await this[PRIVATE.SEND_REQUEST](findCoordinator({ groupId, coordinatorType }), guard)
+    const answer = await this[PRIVATE.SEND_REQUEST](
+      findCoordinator({ groupId, coordinatorType }),
+      guard
+    )
+
+    const { nodeId, host, port } = answer.coordinator
+    if (
+      !Number.isInteger(nodeId) ||
+      nodeId < 0 ||
+      typeof host !== 'string' ||
+      host === '' ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      throw new KafkaJSError(
+        `FindCoordinator response names an unusable coordinator: node ${nodeId} at ${host}:${port}`,
+        { retriable: true }
+      )
+    }
+
+    return answer
   }
 
   /**
@@ -1591,11 +1626,19 @@ module.exports = class Broker {
    *   decoded answer at v3 and later (v0 to v2 answer `{ throttleTime, errorCode }`)
    * @throws {KafkaJSProtocolError} the first member's error (single form), or any top-level error
    */
-  async leaveGroup({ groupId, memberId, groupInstanceId, reason, members, guard }) {
+  async leaveGroup({
+    groupId,
+    memberId,
+    groupInstanceId,
+    reason,
+    members,
+    guard,
+    [ADMIN_MUTATION]: ownership,
+  }) {
     this.throwIfRefused(guard)
     const leaveGroup = this.lookupRequest(apiKeys.LeaveGroup, requests.LeaveGroup)
     return await this[PRIVATE.SEND_REQUEST](
-      leaveGroup({ groupId, memberId, groupInstanceId, reason, members }),
+      leaveGroup({ groupId, memberId, groupInstanceId, reason, members }, ownership),
       guard
     )
   }
@@ -1945,7 +1988,7 @@ module.exports = class Broker {
          * @throws {Error} for an ordinary matching-group protocol failure
          */
         parse: async (data) => {
-          if (apiVersion >= 8 && data.groupId !== groupId) {
+          if (apiVersion >= 8 && !Encoder.isEchoOf(data.groupId, groupId)) {
             throw new KafkaJSInvariantViolation(
               `OffsetFetch requested group "${groupId}" but received group "${data.groupId}"`
             )
@@ -2000,17 +2043,27 @@ module.exports = class Broker {
    * @param {boolean} [request.includeAuthorizedOperations=false] requires v3+; ignored below it
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   caller's operation; it never reaches the request
+   * @param {object} [options]
+   * @param {boolean} [options[UNCHECKED_ROWS]] internal (`./privateOptions`): the caller reads every
+   *   row itself, so no row's code fails the request. Each row is checked alone by this version's
+   *   own rule instead, and a row that rule refuses comes back with the error it would have thrown
+   *   as `error` (a copy of the row; the others are returned as decoded)
    * @returns {Promise<object>} the decoded response
-   * @throws {KafkaJSProtocolError} on any group-level error code other than `GROUP_ID_NOT_FOUND`
+   * @throws {KafkaJSProtocolError} without `UNCHECKED_ROWS`, on any group-level error code other
+   *   than `GROUP_ID_NOT_FOUND` from v6, or any group-level error code below v6
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-1043%3A+Administration+of+groups
    */
-  async describeGroups({ groupIds, includeAuthorizedOperations = false, guard }) {
+  async describeGroups({ groupIds, includeAuthorizedOperations = false, guard }, options = null) {
     this.throwIfRefused(guard)
     const describeGroups = this.lookupRequest(apiKeys.DescribeGroups, requests.DescribeGroups)
-    return await this[PRIVATE.SEND_REQUEST](
-      describeGroups({ groupIds, includeAuthorizedOperations }),
-      guard
-    )
+    const protocolRequest = describeGroups({ groupIds, includeAuthorizedOperations })
+    if (options?.[UNCHECKED_ROWS]) {
+      protocolRequest.response = {
+        ...protocolRequest.response,
+        parse: readGroupDescriptionResults(protocolRequest.request.apiVersion, groupIds),
+      }
+    }
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**
@@ -2372,16 +2425,12 @@ module.exports = class Broker {
     producerId = -1,
     producerEpoch = -1,
     guard,
+    [ADMIN_MUTATION]: ownership,
   }) {
     this.throwIfRefused(guard)
     const initProducerId = this.lookupRequest(apiKeys.InitProducerId, requests.InitProducerId)
     return await this[PRIVATE.SEND_REQUEST](
-      initProducerId({
-        transactionalId,
-        transactionTimeout,
-        producerId,
-        producerEpoch,
-      }),
+      initProducerId({ transactionalId, transactionTimeout, producerId, producerEpoch }, ownership),
       guard
     )
   }
@@ -3070,8 +3119,16 @@ module.exports = class Broker {
    */
   async [PRIVATE.SEND_REQUEST](protocolRequest, guard) {
     const setupGuard = guard
-    guard = withAdminGuard(guard)
-    currentDeadline()?.check()
+    const deadline = currentDeadline()
+    guard = withAdminGuard(guard, deadline ?? null)
+    let latch
+    if (deadline) {
+      deadline.check()
+      if (Object.hasOwn(protocolRequest, 'args')) {
+        latch = currentMutation()?.latch(protocolRequest, this.nodeId)
+        if (latch) protocolRequest = latch.request
+      }
+    }
     const pool = this.connectionPool
     let generation = pool.generation
     try {
@@ -3107,7 +3164,7 @@ module.exports = class Broker {
       if (protocolRequest.request.apiKey !== apiKeys.ShareGroupHeartbeat)
         this.retireSibling(e, generation, pool)
 
-      throw e
+      throw latch ? latch.failed(e) : e
     }
   }
 

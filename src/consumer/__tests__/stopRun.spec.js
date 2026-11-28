@@ -1,7 +1,6 @@
 const { createLogger, LEVELS } = require('../../loggers')
 const RebalanceCoordinator = require('../rebalanceCoordinator')
 const Runner = require('../runner')
-const { MemberAssignment } = require('../assignerProtocol')
 const {
   KafkaJSError,
   KafkaJSCommitFailedError,
@@ -18,6 +17,8 @@ const {
   deferred,
   settled,
   start,
+  eager,
+  startClassic: startOther,
   teardown,
   forget,
   beats,
@@ -175,88 +176,6 @@ const beginJoin = async (options = {}) => {
     expect(end.done).toBe(true)
   }
   return { ...built, coordinators, started }
-}
-
-/** An eager classic assigner, named as the coordinator double's JoinGroup answer names it. */
-const eager = () => ({
-  name: 'eager',
-  version: 0,
-  protocol: () => ({ name: 'eager', metadata: Buffer.alloc(0) }),
-  assign: async () => [],
-})
-
-/**
- * Starts a run of topic-a/0 over the scripted cluster under the classic protocol, as a follower
- * that joins with JoinGroup and SyncGroup, or under manual assignment. Waits until `run()` settled,
- * or, when `joined` holds the first JoinGroup answer, until that JoinGroup was sent. A handler
- * receives the payload and `held`, which the run's teardown resolves.
- * @param {'classic'|'manual'} kind
- * @param {object} [options]
- * @returns {Promise<object>} the run, its runner and its group
- */
-const startOther = async (
-  kind,
-  { eachMessage, eachBatch, hook, joined, config, autoCommitThreshold } = {}
-) => {
-  const runs = jest.spyOn(Runner.prototype, 'start')
-  const built = buildConsumer({ groupProtocol: 'classic', partitionAssigners: [eager], ...config })
-  const { consumer, coordinator, cluster, state } = built
-  Object.assign(coordinator, {
-    joinGroup: jest.fn(async () => {
-      await joined?.promise
-      return {
-        generationId: 1,
-        leaderId: 'another-member',
-        memberId: 'member-1',
-        members: [],
-        groupProtocol: 'eager',
-      }
-    }),
-    syncGroup: jest.fn(async () => ({
-      memberAssignment: MemberAssignment.encode({ version: 0, assignment: { 'topic-a': [0] } }),
-    })),
-    heartbeat: jest.fn(async () => {}),
-    leaveGroup: jest.fn(async () => {}),
-  })
-  cluster.stageMetadata = jest.fn(async ({ topics }) => ({
-    topicMetadata: topics.map((topic) => ({
-      topic,
-      partitionMetadata: [{ partitionId: 0 }, { partitionId: 1 }],
-    })),
-  }))
-  if (eachMessage || eachBatch) state.queue['topic-a|0'] = [40]
-  if (kind === 'manual') {
-    const assigned = settled(consumer.assign([{ topic: 'topic-a', partitions: [0] }]))
-    await advanceUntil(() => assigned.done, 1000)
-    expect(assigned).toMatchObject({ done: true, value: undefined })
-  } else {
-    await consumer.subscribe({ topic: 'topic-a' })
-  }
-  const held = deferred()
-  const started = settled(
-    consumer.run({
-      eachMessage: eachMessage && ((payload) => eachMessage(payload, held)),
-      eachBatch: eachBatch && ((payload) => eachBatch(payload, held)),
-      ...(hook && { rebalanceListener: hook }),
-      ...(autoCommitThreshold && { autoCommitThreshold }),
-    })
-  )
-  closeJoin = async () => {
-    held.resolve()
-    const end = settled(consumer.disconnect({ timeout: 0 }))
-    await jest.advanceTimersByTimeAsync(10)
-    expect(end.done).toBe(true)
-  }
-  if (joined) {
-    await advanceUntil(() => coordinator.joinGroup.mock.calls.length > 0)
-    expect(started.done).toBe(false)
-  } else {
-    await advanceUntil(() => started.done)
-    expect(started).toMatchObject({ done: true, value: undefined })
-  }
-  expect(runs).toHaveBeenCalledTimes(1)
-  const runner = runs.mock.contexts[0]
-  return { ...built, held, started, runner, group: runner.consumerGroup }
 }
 
 describe('Consumer > a run stopped for good with an error', () => {
@@ -1824,6 +1743,159 @@ describe('Consumer > a run stopped for good with an error', () => {
       expect(again).toMatchObject({ done: true, value: undefined })
       expect(coordinator.joinGroup.mock.calls[joins][0].groupProtocols).toEqual([
         { name: 'eager', metadata: Buffer.from('null') },
+      ])
+    }, 30000)
+
+    it('a close with a zero timeout retires the run before its stop and the assigners are cleared once, before the first JoinGroup of the next run', async () => {
+      let retained = null
+      let clears = 0
+      const retaining = {
+        ...eager(),
+        protocol: () => ({ name: 'eager', metadata: Buffer.from(JSON.stringify(retained)) }),
+        onAssignment: (assignment, { generationId }) => {
+          if (assignment === null) clears++
+          retained = assignment && { partitions: assignment.partitions, generationId }
+        },
+      }
+      const run = await startOther('classic', {
+        config: { partitionAssigners: [() => retaining] },
+      })
+      const { runner, coordinator } = run
+      await advanceUntil(() => retained !== null, 1000)
+      expect(retained).toMatchObject({ generationId: 1 })
+
+      const closing = settled(run.consumer.disconnect({ timeout: 0 }))
+      await advanceUntil(() => closing.done, 2000)
+
+      expect(closing).toMatchObject({ done: true, value: undefined })
+      expect(runner.retirement).not.toBeNull()
+      expect(coordinator.leaveGroup).not.toHaveBeenCalled()
+      expect(clears).toBe(0)
+      expect(retained).toMatchObject({ generationId: 1 })
+
+      const joins = coordinator.joinGroup.mock.calls.length
+      const again = settled(run.consumer.run({ eachMessage: async () => {} }))
+      await advanceUntil(() => again.done && coordinator.joinGroup.mock.calls.length > joins, 2000)
+
+      expect(again).toMatchObject({ done: true, value: undefined })
+      expect(clears).toBe(1)
+      expect(coordinator.joinGroup.mock.calls[joins][0].groupProtocols).toEqual([
+        { name: 'eager', metadata: Buffer.from('null') },
+      ])
+    }, 30000)
+
+    it('a clear owed by a classic run closed with a zero timeout is not taken by a manual-assignment run: the next classic run clears the assigners once, before its first JoinGroup', async () => {
+      let retained = null
+      let clears = 0
+      const clearsAtJoin = []
+      const retaining = {
+        ...eager(),
+        protocol: () => ({ name: 'eager', metadata: Buffer.from(JSON.stringify(retained)) }),
+        onAssignment: (assignment, { generationId }) => {
+          if (assignment === null) clears++
+          retained = assignment && { partitions: assignment.partitions, generationId }
+        },
+      }
+      const run = await startOther('classic', {
+        config: { partitionAssigners: [() => retaining] },
+      })
+      const { runner, coordinator, consumer } = run
+      await advanceUntil(() => retained !== null, 1000)
+      expect(retained).toMatchObject({ generationId: 1 })
+      const join = coordinator.joinGroup.getMockImplementation()
+      coordinator.joinGroup.mockImplementation(async (request) => {
+        clearsAtJoin.push(clears)
+        return join(request)
+      })
+
+      const closing = settled(consumer.disconnect({ timeout: 0 }))
+      await advanceUntil(() => closing.done, 2000)
+      expect(closing).toMatchObject({ done: true, value: undefined })
+      expect(runner.retirement).not.toBeNull()
+      expect(clears).toBe(0)
+
+      const runs = jest.spyOn(Runner.prototype, 'start')
+      const manual = settled(
+        (async () => {
+          await consumer.unsubscribe()
+          await consumer.assign([{ topic: 'topic-a', partitions: [0] }])
+          await consumer.run({ eachMessage: async () => {} })
+        })()
+      )
+      await advanceUntil(() => manual.done, 2000)
+      expect(manual).toMatchObject({ done: true, value: undefined })
+      const manualRunner = runs.mock.contexts[runs.mock.contexts.length - 1]
+      expect(manualRunner.consumerGroup.kind).toBe('manual')
+      expect(manualRunner.running).toBe(true)
+      expect(clears).toBe(0)
+
+      const switching = settled(
+        (async () => {
+          await consumer.unsubscribe()
+          await consumer.subscribe({ topic: 'topic-a' })
+        })()
+      )
+      await advanceUntil(() => switching.done, 2000)
+      expect(switching).toMatchObject({ done: true, value: undefined })
+      expect(clears).toBe(0)
+      expect(clearsAtJoin).toEqual([])
+
+      const joins = coordinator.joinGroup.mock.calls.length
+      const again = settled(consumer.run({ eachMessage: async () => {} }))
+      await advanceUntil(() => again.done && coordinator.joinGroup.mock.calls.length > joins, 2000)
+
+      expect(again).toMatchObject({ done: true, value: undefined })
+      expect(clearsAtJoin[0]).toBe(1)
+      expect(clears).toBe(1)
+      expect(coordinator.joinGroup.mock.calls[joins][0].groupProtocols).toEqual([
+        { name: 'eager', metadata: Buffer.from('null') },
+      ])
+    }, 30000)
+
+    it('a manual-assignment run closed with a zero timeout owes the assigners no clear: the next classic run joins without calling them with null', async () => {
+      let clears = 0
+      const clearsAtJoin = []
+      const counting = {
+        ...eager(),
+        onAssignment: (assignment) => {
+          if (assignment === null) clears++
+        },
+      }
+      const run = await startOther('manual', {
+        config: { partitionAssigners: [() => counting] },
+      })
+      const { runner, coordinator, consumer } = run
+      expect(runner.consumerGroup.kind).toBe('manual')
+      expect(runner.running).toBe(true)
+      const join = coordinator.joinGroup.getMockImplementation()
+      coordinator.joinGroup.mockImplementation(async (request) => {
+        clearsAtJoin.push(clears)
+        return join(request)
+      })
+
+      const closing = settled(consumer.disconnect({ timeout: 0 }))
+      await advanceUntil(() => closing.done, 2000)
+      expect(closing).toMatchObject({ done: true, value: undefined })
+      expect(runner.retirement).not.toBeNull()
+      expect(clears).toBe(0)
+
+      const switching = settled(
+        (async () => {
+          await consumer.unsubscribe()
+          await consumer.subscribe({ topic: 'topic-a' })
+        })()
+      )
+      await advanceUntil(() => switching.done, 2000)
+      expect(switching).toMatchObject({ done: true, value: undefined })
+
+      const again = settled(consumer.run({ eachMessage: async () => {} }))
+      await advanceUntil(() => again.done && coordinator.joinGroup.mock.calls.length > 0, 2000)
+
+      expect(again).toMatchObject({ done: true, value: undefined })
+      expect(clearsAtJoin[0]).toBe(0)
+      expect(clears).toBe(0)
+      expect(coordinator.joinGroup.mock.calls[0][0].groupProtocols).toEqual([
+        { name: 'eager', metadata: Buffer.alloc(0) },
       ])
     }, 30000)
 
