@@ -8,6 +8,7 @@ const RebalanceCoordinator = require('../rebalanceCoordinator')
 const IdleWait = require('../idleWait')
 const PollTimer = require('../pollTimer')
 const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
+const Encoder = require('../../protocol/encoder')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
@@ -1428,7 +1429,13 @@ describe('Consumer > cooperative rebalance apply', () => {
           memberId: 'member-1',
           memberMetadata: MemberMetadata.encode({ version: 0, topics: [TOPIC_A] }),
         },
-        { memberId: 'member-2', memberMetadata: Buffer.alloc(0) },
+        {
+          memberId: 'member-2',
+          memberMetadata: new Encoder()
+            .writeInt16(1)
+            .writeArray([TOPIC_A])
+            .writeBytes(Buffer.alloc(0)).buffer,
+        },
       ]
 
       await expect(

@@ -1,4 +1,5 @@
 const { MemberMetadata } = require('../assignerProtocol')
+const { readTopics, readOwnedPartitions } = require('../groupProtocol/subscriptionReaders')
 const Encoder = require('../../protocol/encoder')
 const Decoder = require('../../protocol/decoder')
 const { KafkaJSPartialMessageError } = require('../../errors')
@@ -192,20 +193,25 @@ describe('Consumer > subscription codec', () => {
   })
 
   describe('partial readers (readTopics and readOwnedPartitions)', () => {
+    it('keeps selective readers internal and off the public MemberMetadata serializer', () => {
+      expect(MemberMetadata.readTopics).toBeUndefined()
+      expect(MemberMetadata.readOwnedPartitions).toBeUndefined()
+    })
+
     it('returns empty owned partitions for version 0 without reading userData', () => {
       // Valid v0 version + topics followed by a huge unreadable userData length (0x7fffffff).
       const bytes = new Encoder().writeInt16(0).writeArray(TOPICS).writeInt32(0x7fffffff).buffer
 
-      expect(MemberMetadata.readTopics(bytes)).toEqual(TOPICS)
-      expect(MemberMetadata.readOwnedPartitions(bytes)).toEqual([])
+      expect(readTopics(bytes)).toEqual(TOPICS)
+      expect(readOwnedPartitions(bytes)).toEqual([])
       expect(() => MemberMetadata.decode(bytes)).toThrow(KafkaJSPartialMessageError)
     })
 
     it('accepts a legacy v1 subscription ending right after userData as owning nothing', () => {
       const shipped = Buffer.from(require('./fixtures/roundRobinAssigner/memberMetadata.json'))
 
-      expect(MemberMetadata.readTopics(shipped)).toEqual(['topic-test'])
-      expect(MemberMetadata.readOwnedPartitions(shipped)).toEqual([])
+      expect(readTopics(shipped)).toEqual(['topic-test'])
+      expect(readOwnedPartitions(shipped)).toEqual([])
     })
 
     it('reads owned partitions from v1, v2 and v3 subscriptions, including null userData and a broken rack', () => {
@@ -234,17 +240,22 @@ describe('Consumer > subscription codec', () => {
       ])
       v3BrokenRack.writeInt16BE(3, 0)
 
-      expect(MemberMetadata.readOwnedPartitions(v1)).toEqual([
-        { topic: 'topic-a', partitions: [0, 2] },
-      ])
-      expect(MemberMetadata.readOwnedPartitions(v2)).toEqual([
-        { topic: 'topic-b', partitions: [1] },
-      ])
-      expect(MemberMetadata.readTopics(v3BrokenRack)).toEqual(TOPICS)
-      expect(MemberMetadata.readOwnedPartitions(v3BrokenRack)).toEqual([
-        { topic: 'topic-a', partitions: [3] },
-      ])
+      expect(readOwnedPartitions(v1)).toEqual([{ topic: 'topic-a', partitions: [0, 2] }])
+      expect(readOwnedPartitions(v2)).toEqual([{ topic: 'topic-b', partitions: [1] }])
+      expect(readTopics(v3BrokenRack)).toEqual(TOPICS)
+      expect(readOwnedPartitions(v3BrokenRack)).toEqual([{ topic: 'topic-a', partitions: [3] }])
       expect(() => MemberMetadata.decode(v3BrokenRack)).toThrow(KafkaJSPartialMessageError)
+    })
+
+    it('rejects absent, under-2-byte, and negative-version subscriptions in readOwnedPartitions', () => {
+      const negativeVersion = new Encoder()
+        .writeInt16(-1)
+        .writeArray(['topic-a'])
+        .writeBytes(Buffer.alloc(0)).buffer
+
+      for (const bad of [null, undefined, Buffer.alloc(0), Buffer.from([0x00]), negativeVersion]) {
+        expect(() => readOwnedPartitions(bad)).toThrow(KafkaJSPartialMessageError)
+      }
     })
 
     it.each([1, 2, 3])(
@@ -256,9 +267,7 @@ describe('Consumer > subscription codec', () => {
           .writeBytes(Buffer.alloc(0)).buffer
         const truncated = Buffer.concat([legacyV1, Buffer.alloc(trailingBytes)])
 
-        expect(() => MemberMetadata.readOwnedPartitions(truncated)).toThrow(
-          KafkaJSPartialMessageError
-        )
+        expect(() => readOwnedPartitions(truncated)).toThrow(KafkaJSPartialMessageError)
       }
     )
 
@@ -270,9 +279,7 @@ describe('Consumer > subscription codec', () => {
           .writeArray(['topic-a'])
           .writeBytes(Buffer.alloc(0)).buffer
 
-        expect(() => MemberMetadata.readOwnedPartitions(prefixOnly)).toThrow(
-          KafkaJSPartialMessageError
-        )
+        expect(() => readOwnedPartitions(prefixOnly)).toThrow(KafkaJSPartialMessageError)
       }
     )
 
@@ -327,8 +334,8 @@ describe('Consumer > subscription codec', () => {
         Buffer.from([0x00, 0x00]),
       ])
 
-      expect(() => MemberMetadata.readTopics(nullTopics)).toThrow(KafkaJSPartialMessageError)
-      expect(() => MemberMetadata.readTopics(nullTopicName)).toThrow(KafkaJSPartialMessageError)
+      expect(() => readTopics(nullTopics)).toThrow(KafkaJSPartialMessageError)
+      expect(() => readTopics(nullTopicName)).toThrow(KafkaJSPartialMessageError)
       for (const bad of [
         nullTopics,
         nullTopicName,
@@ -340,7 +347,7 @@ describe('Consumer > subscription codec', () => {
         nullOwnedPartitions,
         truncatedPartition,
       ]) {
-        expect(() => MemberMetadata.readOwnedPartitions(bad)).toThrow(KafkaJSPartialMessageError)
+        expect(() => readOwnedPartitions(bad)).toThrow(KafkaJSPartialMessageError)
       }
     })
   })

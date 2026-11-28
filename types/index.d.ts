@@ -593,8 +593,12 @@ export type Assigner = {
    * the assigner chooses which one keeps it; to favour the live owner, rank them by a member's
    * `generationId` when it is 0 or more (-1 means the subscription carries none) and otherwise by
    * the assigner's own userData, as the built-in `cooperative-sticky` assigner does. The leader
-   * does not rank claims, and the built-in assigner has no exemption. The leader checks and sends
-   * its own copy of the returned array, so changing it after `assign` resolves has no effect.
+   * The leader captures the returned value in one ascending indexed pass: `assign()` must return a
+   * real `Array` of `{ memberId: string, memberAssignment: Buffer | string | null | undefined }`
+   * rows (non-arrays, holes, non-object rows, non-string `memberId`s and other `memberAssignment`
+   * values throw `TypeError` before `beforeSync` and before any SyncGroup is sent). The leader
+   * checks and sends its own frozen copy of the returned array and bytes, so changing them after
+   * `assign` resolves has no effect.
    */
   assign(group: {
     members: GroupMember[]

@@ -74,6 +74,11 @@ class OwnedPartitionClaims {
 
       for (const { topic, partitions } of (rows && rows.topics) || []) {
         if (!partitions || partitions.length === 0) continue
+        if (topic === null) {
+          throw new KafkaJSNonRetriableError(
+            `Cooperative rebalance would assign partitions [${partitions.join(', ')}] of a null topic to ${memberId}; every assigned topic row must name a topic`
+          )
+        }
         let held = holders.get(topic)
         if (held === undefined) holders.set(topic, (held = new Map()))
         const claimed = this.claimants.get(topic)
