@@ -600,9 +600,11 @@ module.exports = class RequestQueue extends EventEmitter {
 
   /**
    * Resolves once the queue has no pending, in-flight, or detached-settling requests.
-   * Registers the drain listener before running the debug diagnostic (with error containment)
-   * so a synchronous logger callback that empties the queue immediately wakes and removes the
-   * waiter instead of stranding it.
+   * Registers the drain listener before running the debug diagnostic so a synchronous logger
+   * callback that empties the queue immediately wakes and removes the waiter instead of stranding
+   * it. If a throwing logger object throws before the queue empties, the listener is removed so
+   * callers (such as `Connection#disconnect`) receive the original failure without leaking a
+   * waiter.
    * @public
    * @returns {Promise<void>}
    */
@@ -612,14 +614,20 @@ module.exports = class RequestQueue extends EventEmitter {
         return resolve()
       }
 
-      this.once(REQUEST_QUEUE_EMPTY, () => resolve())
+      const onEmpty = () => resolve()
+      this.once(REQUEST_QUEUE_EMPTY, onEmpty)
 
-      this.debugContained('Waiting for pending requests', {
-        clientId: this.clientId,
-        broker: this.broker,
-        currentInflightRequests: this.inflight.size,
-        currentPendingQueueSize: this.pending.length,
-      })
+      try {
+        this.logger.debug('Waiting for pending requests', {
+          clientId: this.clientId,
+          broker: this.broker,
+          currentInflightRequests: this.inflight.size,
+          currentPendingQueueSize: this.pending.length,
+        })
+      } catch (error) {
+        this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
+        throw error
+      }
     })
   }
 

@@ -12271,6 +12271,7 @@
         "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation snapshots batched owner membership at enqueue so mutating the caller array cannot affect revocation",
         "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation holds drain publication until a detached reply finishes completing when an acks=0 completion listener revokes the last pending entry",
         "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation resolves waitForPendingRequests when a synchronous debug logger revokes the last pending owner without stranding the waiter",
+        "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation removes the drain waiter and propagates the error when the debug logger throws before the queue empties",
         "src/network/requestQueue/socketRequest.spec.js \u203a Network > SocketRequest #completed does not call resolve more than once",
         "src/network/requestQueue/socketRequest.spec.js \u203a Network > SocketRequest #completed resolves the promise",
         "src/network/requestQueue/socketRequest.spec.js \u203a Network > SocketRequest #matchesOwner clears owner identity when completed or rejected",

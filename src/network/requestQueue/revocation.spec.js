@@ -1017,4 +1017,22 @@ describe('Network > RequestQueue > pending revocation', () => {
     expect(drained).toBe(true)
     expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
   })
+
+  it('removes the drain waiter and propagates the error when the debug logger throws before the queue empties', async () => {
+    const logger = newLogger()
+    const loggerFailure = new Error('drain debug failed')
+    logger.debug = jest.fn((message) => {
+      if (message === 'Waiting for pending requests') {
+        throw loggerFailure
+      }
+    })
+
+    queue = createQueue({ maxInFlightRequests: 1, logger })
+    queue.maybeThrottle(500)
+    pushRequest(queue, { owner: Symbol('G'), sendRequest: () => {} })
+
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    await expect(queue.waitForPendingRequests()).rejects.toBe(loggerFailure)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
 })
