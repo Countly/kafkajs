@@ -160,10 +160,10 @@ describe('ConnectionPool structural invariant', () => {
 
   it('revokes only matching pending owner requests across pool slots', async () => {
     const sockets = []
-    const factory = () => {
+    const factory = (opts) => {
       const created = createFakeSocketFactory()
       sockets.push(created.state)
-      return created.factory()
+      return created.factory(opts)
     }
     const widthTwo = new ConnectionPool(
       connectionOpts({

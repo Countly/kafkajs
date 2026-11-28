@@ -326,10 +326,13 @@ describe('Cluster > CoordinatorRegistry', () => {
     await cluster.connect()
     await cluster.refreshMetadata()
 
-    // Warm BOTH ordinary slots (control slot 0 + Fetch slot 1) on ordinary broker 1.
+    // Warm BOTH ordinary slots (control slot 0 + Fetch slot 1) on ordinary broker 1, then
+    // re-negotiate ApiVersions for the generation-2 pool so later discovery does not trigger
+    // an ordinary ApiVersions round-trip on node 1.
     const ordinaryBroker1 = await cluster.findBroker({ nodeId: '1' })
     await ordinaryBroker1.connectionPool.getConnection(0)
     await ordinaryBroker1.connectionPool.getConnection(1)
+    await ordinaryBroker1.connect()
     const ordinaryControlGenBefore = ordinaryBroker1.connectionPool.generationFor(apiKeys.Heartbeat)
     const ordinaryFetchGenBefore = ordinaryBroker1.connectionPool.generationFor(apiKeys.Fetch)
     expect(ordinaryControlGenBefore).toBeGreaterThan(0)
