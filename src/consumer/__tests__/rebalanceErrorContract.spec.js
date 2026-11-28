@@ -13,11 +13,15 @@ const {
   isStaleMembershipVerdict,
   obsoleteOwnership,
   isOffsetCommitError,
+  ownCoordinatorOutage,
+  isObsoleteLoopError,
   REBALANCE_PATHS,
 } = require('../rebalanceErrorContract')
 const Runner = require('../runner')
 const GroupOwnership = require('../groupOwnership')
 const {
+  KafkaJSError,
+  KafkaJSCommitFailedError,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSDeliveryTimeout,
@@ -586,6 +590,74 @@ describe('Consumer > rebalance error contract', () => {
 
       expect(isOffsetCommitError(wrapped(raw))).toBe(false)
       expect(rebalanceAction(wrapped(raw), REBALANCE_PATHS.FETCH).action).toBeNull()
+    })
+
+    it('rejects a foreign code 16 whose cause is an own non-outage commit error', () => {
+      const ownership = new GroupOwnership()
+      const savedDenial = stampOffsetCommit(createErrorFromCode(29), ownership)
+      const mixed = new KafkaJSError(createErrorFromCode(16), { cause: savedDenial })
+      const requestClasses = new WeakMap([[mixed, 'handler']])
+
+      expect(ownCoordinatorOutage(mixed, ownership)).toBeNull()
+      expect(
+        Runner.prototype.requestClassOf.call(
+          { requestClasses, consumerGroup: { ownership } },
+          mixed
+        )
+      ).toBeUndefined()
+    })
+
+    it('keeps an own commit outage wrapped once and twice by plain Errors, returning the matched request error', () => {
+      const ownership = new GroupOwnership()
+      const raw = stampOffsetCommit(createErrorFromCode(16), ownership)
+      const once = new Error('layer 1', { cause: raw })
+      const twice = new Error('layer 2', { cause: once })
+      const requestClasses = new WeakMap([
+        [once, 'handler'],
+        [twice, 'handler'],
+      ])
+
+      expect(ownCoordinatorOutage(once, ownership)).toEqual({ requestClass: 'commit', error: raw })
+      expect(ownCoordinatorOutage(twice, ownership)).toEqual({ requestClass: 'commit', error: raw })
+      expect(
+        Runner.prototype.requestClassOf.call({ requestClasses, consumerGroup: { ownership } }, once)
+      ).toBe('commit')
+      expect(
+        Runner.prototype.requestClassOf.call(
+          { requestClasses, consumerGroup: { ownership } },
+          twice
+        )
+      ).toBe('commit')
+    })
+
+    it('preserves an independent outer status over an own outage cause and treats AggregateError without cause as independent', () => {
+      const ownership = new GroupOwnership()
+      const ownOutage = stampOffsetCommit(createErrorFromCode(16), ownership)
+      const independentOuter = new KafkaJSError(createErrorFromCode(29), { cause: ownOutage })
+      const aggregate = new AggregateError([createErrorFromCode(16), ownOutage], 'both failed')
+
+      expect(ownCoordinatorOutage(independentOuter, ownership)).toBeNull()
+      expect(ownCoordinatorOutage(aggregate, ownership)).toBeNull()
+    })
+
+    it('marks obsolete membership answers and commit refusals moot while preserving independent commit errors', () => {
+      const ownership = new GroupOwnership()
+      const oldToken = ownership.token()
+      const denial = stampOwnership(stampOffsetCommit(createErrorFromCode(29), ownership), oldToken)
+      const refusal = stampOwnership(
+        new KafkaJSCommitFailedError('membership lost', { reason: 'lost' }),
+        oldToken
+      )
+      const staleGen = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(22), ownership),
+        oldToken
+      )
+      ownership.renew()
+      const group = { ownership, kind: 'classic', generationId: 2 }
+
+      expect(isObsoleteLoopError(denial, group)).toBe(false)
+      expect(isObsoleteLoopError(refusal, group)).toBe(true)
+      expect(isObsoleteLoopError(staleGen, group)).toBe(true)
     })
   })
 })

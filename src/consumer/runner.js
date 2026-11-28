@@ -12,7 +12,6 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRebalanceListenerError,
   KafkaJSRebalanceNotConvergedError,
-  COORDINATOR_LOAD_IN_PROGRESS_CODE,
 } = require('../errors')
 const handlerContext = require('./handlerContext')
 const RebalanceHooks = require('./rebalanceHooks')
@@ -31,7 +30,8 @@ const {
   isOffsetCommitError,
   rebalanceReason,
   handlerRebalanceDisposition,
-  ownRequestPath,
+  ownCoordinatorOutage,
+  isObsoleteLoopError,
   markHandlerCrash,
   stampCommitRefusal,
   stampHeartbeat,
@@ -53,6 +53,23 @@ const CONSUMING_START = 'consuming-start'
 const CONSUMING_STOP = 'consuming-stop'
 const HANDLERS_IDLE = 'handlers-idle'
 const HANDLER_DELIVERY = Symbol('handler delivery')
+
+/**
+ * Resolves the outage request class and the error object whose status `Outage#absorbs` inspects.
+ * For a handler error, the consumer's request stamp and the outage code must sit on the same
+ * error object in the cause chain.
+ * @param {Runner} runner
+ * @param {unknown} error
+ * @returns {{ requestClass: 'fetch'|'heartbeat'|'commit', error: Error }|null}
+ */
+const resolveOutageTarget = (runner, error) => {
+  const requestClass = runner.requestClasses.get(error)
+  if (requestClass === 'handler') {
+    return ownCoordinatorOutage(error, runner.consumerGroup.ownership)
+  }
+  const resolved = requestClass ?? (isOffsetCommitError(error) ? 'commit' : undefined)
+  return resolved ? { requestClass: resolved, error } : null
+}
 
 /**
  * The close callback a forced fatal claim delivered.
@@ -556,9 +573,16 @@ module.exports = class Runner extends EventEmitter {
 
       const result = this.accountHandlerFailures(independent, verdict)
       if (result.error) return bail(markHandlerCrash(result.error))
-      const candidate =
-        failure && !fetchVerdict && (!verdict || handlers.length) ? failure.error : result.outage
-      const error = candidate && !obsoleteOwnership(group.ownership, candidate) ? candidate : null
+      const loopError =
+        failure &&
+        !fetchVerdict &&
+        (!verdict || handlers.length || !createRetry.isRetriable(failure.error)) &&
+        !isObsoleteLoopError(failure.error, group)
+          ? failure.error
+          : null
+      const error =
+        loopError ??
+        (result.outage && !isObsoleteLoopError(result.outage, group) ? result.outage : null)
       const ride = error ? this.rideOutage(error) : undefined
       if (
         ride === undefined &&
@@ -1301,20 +1325,7 @@ module.exports = class Runner extends EventEmitter {
    *   errors the loop's own requests did not raise
    */
   requestClassOf(error) {
-    const requestClass = this.requestClasses.get(error)
-    if (requestClass === 'handler') {
-      const path = ownRequestPath(error, this.consumerGroup.ownership)
-      if (path === REBALANCE_PATHS.HEARTBEAT) {
-        return error.code === NOT_COORDINATOR ? 'heartbeat' : undefined
-      }
-      if (path === REBALANCE_PATHS.OFFSET_COMMIT) {
-        return error.code === NOT_COORDINATOR || error.code === COORDINATOR_LOAD_IN_PROGRESS_CODE
-          ? 'commit'
-          : undefined
-      }
-      return undefined
-    }
-    return requestClass ?? (isOffsetCommitError(error) ? 'commit' : undefined)
+    return resolveOutageTarget(this, error)?.requestClass
   }
 
   /**
@@ -1328,11 +1339,11 @@ module.exports = class Runner extends EventEmitter {
    *   ridden out, which leaves it to the retrier's counted retries
    */
   rideOutage(error, nodeId = this.fetchNodes.get(error)) {
-    const requestClass = this.requestClassOf(error)
+    const target = resolveOutageTarget(this, error)
     if (
-      !requestClass ||
+      !target ||
       !this.ridesOutages() ||
-      !this.outages[requestClass].absorbs(error, performance.now(), nodeId)
+      !this.outages[target.requestClass].absorbs(target.error, performance.now(), nodeId)
     ) {
       return undefined
     }
@@ -1342,7 +1353,7 @@ module.exports = class Runner extends EventEmitter {
       groupId: this.consumerGroup.groupId,
       memberId: this.consumerGroup.memberId,
       error: error.message,
-      requestClass,
+      requestClass: target.requestClass,
       delay,
     })
     return delay

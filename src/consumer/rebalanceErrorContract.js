@@ -27,6 +27,7 @@ const REBALANCE_PATHS = {
 const PATH_VALUES = new Set(Object.values(REBALANCE_PATHS))
 
 const COORDINATOR_LOAD_IN_PROGRESS = 14
+const NOT_COORDINATOR = 16
 const GROUP_AUTHORIZATION_FAILED = 30
 const INVALID_REQUEST = 42
 const UNKNOWN_MEMBER_ID = 25
@@ -296,27 +297,71 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 }
 
 /**
- * Names the request of this consumer that produced an error, through application wrappers. The
- * stamp is a symbol-keyed property set on the error when the request fails; it names the consumer
- * through a weakly held owner, so it retains nothing once the error is dropped. Another client's
- * error carrying the same code has no such stamp.
+ * Finds the consumer request error behind a coordinator outage a handler rethrew, including
+ * through transparent application wrappers. Both this consumer's request stamp and the outage
+ * code must sit on the same error object, and an outer error carrying a different status code
+ * keeps its independent status instead of being treated as a coordinator outage.
  * @param {unknown} error what a handler threw
  * @param {object|undefined} ownership the consumer's membership fence
- * @returns {string|null} `REBALANCE_PATHS.OFFSET_COMMIT` or `REBALANCE_PATHS.HEARTBEAT` for this
- *   consumer's own request, otherwise null
+ * @returns {{ requestClass: 'commit'|'heartbeat', error: Error }|null} the matched request error
+ *   and outage class, or null when the error is not this consumer's coordinator outage
  */
-const ownRequestPath = (error, ownership) => {
+const ownCoordinatorOutage = (error, ownership) => {
   const owner = ownership && requestOwners.get(ownership)
   if (!owner) return null
+  let outerCode
   for (
     let cause = error, depth = 0;
     cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
     cause = cause.cause, depth++
   ) {
-    if (cause[OFFSET_COMMIT_ORIGIN] === owner) return REBALANCE_PATHS.OFFSET_COMMIT
-    if (cause[HEARTBEAT_ORIGIN] === owner) return REBALANCE_PATHS.HEARTBEAT
+    const commitOutage =
+      cause[OFFSET_COMMIT_ORIGIN] === owner &&
+      (cause.code === NOT_COORDINATOR || cause.code === COORDINATOR_LOAD_IN_PROGRESS)
+    const heartbeatOutage = cause[HEARTBEAT_ORIGIN] === owner && cause.code === NOT_COORDINATOR
+    if (commitOutage || heartbeatOutage) {
+      if (outerCode != null && outerCode !== cause.code) return null
+      return { requestClass: commitOutage ? 'commit' : 'heartbeat', error: cause }
+    }
+    if (outerCode == null && cause.code != null) outerCode = cause.code
   }
   return null
+}
+
+/**
+ * Whether a non-handler loop error is a membership-dependent answer or local authority refusal
+ * whose membership or epoch has been replaced, so a rejoin has already made it moot. Independent
+ * errors (such as `TOPIC_AUTHORIZATION_FAILED` on an automatic commit) are never obsolete merely
+ * because the request carried an earlier ownership token.
+ * @param {unknown} error the loop error to inspect
+ * @param {object} group the current consumer group and its membership authority
+ * @returns {boolean} true only for a membership-dependent answer or authority refusal whose
+ *   membership or epoch has been replaced
+ */
+const isObsoleteLoopError = (error, group) => {
+  const { ownership, kind } = group
+  for (
+    let cause = error, depth = 0;
+    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
+    cause = cause.cause, depth++
+  ) {
+    if (cause instanceof KafkaJSCommitFailedError) {
+      return obsoleteOwnership(ownership, cause)
+    }
+    if (kind === 'consumer' && cause.code === STALE_MEMBER_EPOCH && isOffsetCommitError(cause)) {
+      const epoch = sentGeneration(cause)
+      const current = group.generationId
+      return (
+        obsoleteOwnership(ownership, cause) ||
+        (epoch != null && current != null && Number(epoch) !== Number(current))
+      )
+    }
+    const { action } = rebalanceAction(cause, REBALANCE_PATHS.FETCH, { kind })
+    if (action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
+      return obsoleteOwnership(ownership, cause)
+    }
+  }
+  return false
 }
 
 /**
@@ -627,7 +672,8 @@ module.exports = {
   rebalanceAction,
   rebalanceReason,
   handlerRebalanceDisposition,
-  ownRequestPath,
+  ownCoordinatorOutage,
+  isObsoleteLoopError,
   markHandlerCrash,
   isHandlerCrash,
   stampCommitRefusal,
