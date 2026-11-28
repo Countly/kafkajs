@@ -2091,13 +2091,15 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(sentGeneration(frameFailure)).toBeUndefined()
       expect(h.protocol.state).toEqual(ACKNOWLEDGING)
 
-      // A transport that resolves without invoking prepareAtWrite/onSent also acknowledges nothing.
-      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async () =>
-        heartbeatResponse({ memberEpoch: 3 })
-      )
+      // The next write succeeds once the frame is actually handed to the socket.
+      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async (request) => {
+        request.prepareAtWrite()
+        request.onSent()
+        return heartbeatResponse({ memberEpoch: 3 })
+      })
       jest.advanceTimersByTime(5000)
       await h.manager.tick()
-      expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+      expect(h.protocol.state).toEqual(STABLE)
 
       // A written broker error stamps the written epoch (control).
       const fenced = createErrorFromCode(110)

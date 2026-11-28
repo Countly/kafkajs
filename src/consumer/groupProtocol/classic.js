@@ -987,10 +987,14 @@ module.exports = class ClassicGroupProtocol {
    */
   decodeSubscription(memberMetadata) {
     // Two bytes is the version header every version of the subscription starts with; anything
-    // shorter cannot be decoded and belongs to a member whose ownership is simply unknown.
-    return memberMetadata && memberMetadata.length >= 2
-      ? MemberMetadata.decode(memberMetadata)
-      : null
+    // shorter or carrying opaque non-ConsumerProtocolSubscription bytes cannot be decoded and
+    // belongs to a member whose ownership is simply unknown.
+    if (!memberMetadata || memberMetadata.length < 2) return null
+    try {
+      return MemberMetadata.decode(memberMetadata)
+    } catch {
+      return null
+    }
   }
 
   /**

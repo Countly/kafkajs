@@ -1840,27 +1840,21 @@ describe('a withdrawal during a rebalance round', () => {
     })
     await waitFor(() => seen.joins === 1, 'initial cooperative join')
 
-    // Trigger a cooperative revoke of partition 1 by shrinking the leader's assignment once.
-    const origAssign = groups[0].groupMembership.assigners[0].assign.bind(
-      groups[0].groupMembership.assigners[0]
-    )
+    // Trigger a cooperative revoke of partition 1 by shrinking the SyncGroup assignment once.
     let shrunk = false
-    jest
-      .spyOn(groups[0].groupMembership.assigners[0], 'assign')
-      .mockImplementation(async (args) => {
-        const result = await origAssign(args)
-        if (!shrunk) {
-          shrunk = true
-          return result.map((entry) => ({
-            ...entry,
-            memberAssignment: MemberAssignment.encode({
-              version: 0,
-              assignment: { [TOPIC]: [0] },
-            }),
-          }))
+    const origSync = rig.cluster.answerers.get('SyncGroup')
+    rig.cluster.answer('SyncGroup', (fields, record) => {
+      if (!shrunk) {
+        shrunk = true
+        return {
+          memberAssignment: MemberAssignment.encode({
+            version: 1,
+            assignment: { [TOPIC]: [0] },
+          }).toString('hex'),
         }
-        return result
-      })
+      }
+      return origSync(fields, record)
+    })
     groups[0].rebalanceCoordinator.requestRejoin({
       kind: 'revoked',
       reason: 'rebalance-in-progress',

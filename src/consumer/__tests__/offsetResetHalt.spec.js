@@ -561,6 +561,8 @@ test.each([
 
     // After a heal, a fresh validation reply detects and announces unknown divergence normally.
     ctx.group.ownership.renew()
+    const acquiredAt = ++ctx.group.acquireClock
+    ctx.group.acquired.set(`${TOPIC}|0`, { acquiredAt, changedAt: acquiredAt })
     ctx.group.positionValidator.clear()
     ctx.group.offsetManager = ctx.build({ captureResetContext: ctx.captureResetContext })
     await ctx.group.offsetManager.resolveOffsets()
@@ -587,7 +589,12 @@ test.each([
         {
           topic: TOPIC,
           entries: [
-            { partition: 0, currentLeaderEpoch: 3, generation: healed.generation, requestClock: 2 },
+            {
+              partition: 0,
+              currentLeaderEpoch: 3,
+              generation: healed.generation,
+              requestClock: acquiredAt,
+            },
           ],
         },
       ],
