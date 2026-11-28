@@ -4786,18 +4786,15 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     let depth7Fatal30 = null
     const run = await begin(
       async (_payload, held, call) => {
-        if (call === 1) return
-        if (call === 2) {
+        if (call === 1) {
           await held.promise
         }
       },
       {
-        records: { 'topic-a|0': [40, 41] },
         retry: { ...RETRY, restartOnFailure: policy },
         autoCommitThreshold: 100,
       }
     )
-    await advanceUntil(() => run.calls.length === 2, 5000)
 
     const coordinator = run.coordinators[0]
     const ownership = coordinator.consumerGroup.ownership
@@ -4809,7 +4806,7 @@ describe('Consumer > how a consumer-protocol run ends', () => {
       ),
       ownership.token()
     )
-    jest
+    const commitSpy = jest
       .spyOn(coordinator.consumerGroup, 'commitOffsets')
       .mockRejectedValueOnce(wrapTransparent(depth7Fatal30, 7))
     coordinator.verdict = {
@@ -4822,6 +4819,7 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     await advanceUntil(() => run.crashes.length > 0, 5000)
     await jest.advanceTimersByTimeAsync(1000)
 
+    expect(commitSpy).toHaveBeenCalledTimes(1)
     expect(run.crashes).toHaveLength(1)
     expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
     expect(run.crashes[0].error.code).toBe(30)

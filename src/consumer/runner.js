@@ -1643,7 +1643,9 @@ module.exports = class Runner extends EventEmitter {
         continue
       }
       if (!createRetry.isRetriable(error)) {
-        nonRetriable ??= new KafkaJSNonRetriableError(error, { cause: error })
+        nonRetriable ??= new KafkaJSNonRetriableError(error, {
+          cause: error instanceof Error ? error.cause || error : error,
+        })
         continue
       }
       const key = `${topic}|${partition}`
