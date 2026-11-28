@@ -2875,15 +2875,18 @@ const createSendMessages = ({
             await cluster.addMultipleTargetTopics(topics, ...fenceArgs(generation))
             generation?.check()
             if (unsettled.size === 0) return
+            let waiting = 0
+            let liveLeft = null
+            let errors = null
             try {
               await cluster.refreshMetadataIfNecessary({ fence: generation, background: true })
               generation?.check()
               if (unsettled.size === 0) return
-              const waiting = unsettled.size
+              waiting = unsettled.size
               const left = []
               const perBroker = new Map()
               const attempted = new Set()
-              const liveLeft = () =>
+              liveLeft = () =>
                 left.filter(({ batches }) => batches.some((batch) => unsettled.has(batch)))
               const leave = (lost, error) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
@@ -2964,19 +2967,11 @@ const createSendMessages = ({
                 if (unattemptedEligible) continue
                 throw new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
               }
-              const errors = await Promise.all(
+              errors = await Promise.all(
                 [...perBroker].flatMap(([broker, owned]) =>
                   requestsOf(owned).map((request) => produceTo(broker, request))
                 )
               )
-              const genuine = [...liveLeft().map(({ error }) => error), ...errors].find(
-                (error) => error !== null && !(error instanceof ProduceAttemptRefused)
-              )
-              if (genuine !== undefined) throw genuine
-              if (errors.some((error) => error instanceof ProduceAttemptRefused)) continue
-              if (unsettled.size < waiting) continue
-              if (unsettled.size > 0) throw new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
-              return
             } catch (error) {
               if (unsettled.size === 0) {
                 await sideChannels(error)
@@ -2985,7 +2980,55 @@ const createSendMessages = ({
               generation?.check()
               await recover(error, bail, retryCount, retryTime, generation)
               generation?.check()
+              return
             }
+            const nextLookupFailure = () =>
+              liveLeft().find(
+                ({ error }) => error !== null && !(error instanceof ProduceAttemptRefused)
+              )
+            let lookupFailure = nextLookupFailure()
+            while (lookupFailure !== undefined) {
+              generation?.check()
+              try {
+                await recover(lookupFailure.error, bail, retryCount, retryTime, generation)
+              } catch (recovered) {
+                generation?.check()
+                if (unsettled.size === 0) return
+                if (lookupFailure.batches.some((batch) => unsettled.has(batch))) throw recovered
+                lookupFailure = nextLookupFailure()
+                continue
+              }
+              generation?.check()
+              return
+            }
+            const genuine = errors.find(
+              (error) => error !== null && !(error instanceof ProduceAttemptRefused)
+            )
+            if (genuine !== undefined) {
+              if (unsettled.size === 0) {
+                await sideChannels(genuine)
+                return
+              }
+              generation?.check()
+              await recover(genuine, bail, retryCount, retryTime, generation)
+              generation?.check()
+              return
+            }
+            if (errors.some((error) => error instanceof ProduceAttemptRefused)) continue
+            if (unsettled.size < waiting) continue
+            if (unsettled.size > 0) {
+              generation?.check()
+              await recover(
+                new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA),
+                bail,
+                retryCount,
+                retryTime,
+                generation
+              )
+              generation?.check()
+              return
+            }
+            return
           }
         }
         await handOffRetrier((...args) => {

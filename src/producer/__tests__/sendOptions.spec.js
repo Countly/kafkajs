@@ -19,6 +19,7 @@ const Cluster = require('../../cluster')
 const OffsetOperations = require('../../consumer/offsetManager/offsetOperations')
 const TransactionOffsets = require('../state/transactionOffsets')
 const apiKeys = require('../../protocol/requests/apiKeys')
+const { createErrorFromCode } = require('../../protocol/error')
 const Decoder = require('../../protocol/decoder')
 const RecordBatchDecoder = require('../../protocol/recordBatch/v0/decoder')
 const Broker = require('../../broker')
@@ -3413,6 +3414,611 @@ describe('Producer > send options', () => {
         await expectReleased()
       } finally {
         rejectP2Lookup(terminalLookupFailure)
+        releaseP0()
+      }
+    })
+
+    test('a plain send does not exhaust retries when a retryable lookup failure loses its owner during metadata recovery', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
+      let releaseP0
+      let p0Entered = false
+      const p0Parked = new Promise((resolve) => {
+        releaseP0 = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
+            p0Entered = true
+            await p0Parked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+      ]
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 2,
+      })
+      const metadataAnswer = () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 1,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      })
+      let holdRefresh = false
+      let refreshEntered = false
+      let refreshCount = 0
+      let releaseRefresh
+      const refreshHeld = new Promise((resolve) => {
+        releaseRefresh = resolve
+      })
+      cluster.answer('Metadata', () => {
+        if (!holdRefresh) return metadataAnswer()
+        refreshCount += 1
+        refreshEntered = true
+        return refreshHeld.then(() => metadataAnswer())
+      })
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 10000 }).producer({
+        idempotent: false,
+        batchSize: 64,
+        deliveryTimeout: 5000,
+        linger: 2000,
+        retry: { retries: 0, initialRetryTime: 10, maxRetryTime: 10, factor: 0 },
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+
+      const leaderUnavailable = createErrorFromCode(5)
+      let p1LeaderLookups = 0
+      const originalFindLeader = clientCluster.findLeaderForPartitions.bind(clientCluster)
+      jest
+        .spyOn(clientCluster, 'findLeaderForPartitions')
+        .mockImplementation((topic, partitions) => {
+          if (partitions.some((partition) => Number(partition) === 1)) {
+            p1LeaderLookups += 1
+            throw leaderUnavailable
+          }
+          return originalFindLeader(topic, partitions)
+        })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+
+      try {
+        const p1 = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [{ value: 'p1-recovery-expiry', partition: 1 }],
+          })
+          .catch((failure) => failure)
+        await waitFor(() => debit.mock.calls.length === 1)
+        await jest.advanceTimersByTimeAsync(1000)
+
+        const p0Predecessor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: p0PredecessorValue, partition: 0 }],
+          ...compressed,
+        })
+        p0Predecessor.catch(() => {})
+        await waitFor(() => p0Entered)
+        expect(rig.produced()).toEqual([])
+        await jest.advanceTimersByTimeAsync(500)
+
+        let p0SuccessorSettled = false
+        const p0Successor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p0-successor', partition: 0 }],
+        })
+        p0Successor.then(
+          () => {
+            p0SuccessorSettled = true
+          },
+          () => {
+            p0SuccessorSettled = true
+          }
+        )
+        await waitFor(() => debit.mock.calls.length === 3)
+
+        holdRefresh = true
+        const flushed = rig.producer.flush()
+        flushed.catch(() => {})
+        await waitFor(() => refreshEntered)
+        expect(refreshCount).toBe(1)
+        expect(p1LeaderLookups).toBeGreaterThanOrEqual(1)
+
+        await jest.advanceTimersByTimeAsync(3500)
+        expect(await p1).toMatchObject({
+          name: 'KafkaJSDeliveryTimeout',
+          outcome: 'unsent',
+          cause: leaderUnavailable,
+        })
+        expect(p0SuccessorSettled).toBe(false)
+
+        holdRefresh = false
+        releaseRefresh()
+        await waitFor(() => orderWaits === 1)
+        await tick()
+        expect(p0SuccessorSettled).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        releaseP0()
+        await expect(p0Predecessor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(p0Successor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(flushed).resolves.toBeUndefined()
+
+        const allBatches = rig.produced().flatMap(({ partitions }) => partitions)
+        const p0Batches = allBatches.filter(({ partition }) => partition === 0)
+        expect(allBatches.filter(({ partition }) => partition !== 0)).toHaveLength(0)
+        expect(p0Batches).toHaveLength(2)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual([p0PredecessorValue, 'p0-successor'])
+        expect(refreshCount).toBe(1)
+        await expectReleased()
+      } finally {
+        holdRefresh = false
+        releaseRefresh()
+        releaseP0()
+      }
+    })
+
+    test('a plain send ignores an expired sibling lookup failure after a routed produce request completes', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
+      let releaseP0
+      let p0Entered = false
+      const p0Parked = new Promise((resolve) => {
+        releaseP0 = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
+            p0Entered = true
+            await p0Parked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+        { id: 2, host: 'node2', port: 9094 },
+      ]
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 3,
+      })
+      cluster.answer('Metadata', () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 1,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 2,
+                leaderId: 2,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      }))
+      const okProduce = (topics) => ({
+        responses: topics.map(({ partitions: entries, ...key }) => ({
+          ...key,
+          partitions: entries.map(({ partition }) => ({
+            partition,
+            errorCode: 0,
+            baseOffset: '0',
+            logAppendTime: '-1',
+            logStartOffset: '0',
+            leader: null,
+          })),
+        })),
+        nodeEndpoints: [],
+        throttleTime: 0,
+      })
+      let p2ProduceEntered = false
+      let releaseP2Produce
+      const p2ProduceHeld = new Promise((resolve) => {
+        releaseP2Produce = resolve
+      })
+      cluster.answer('Produce', ({ topics }) => {
+        const hasP2 = topics.some(({ partitions: entries }) =>
+          entries.some(({ partition }) => partition === 2)
+        )
+        if (hasP2) {
+          p2ProduceEntered = true
+          return p2ProduceHeld.then(() => okProduce(topics))
+        }
+        return okProduce(topics)
+      })
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 10000 }).producer({
+        idempotent: false,
+        batchSize: 64,
+        deliveryTimeout: 5000,
+        linger: 2000,
+        retry: { retries: 0, initialRetryTime: 10, maxRetryTime: 10, factor: 0 },
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+
+      const retryableLookupFailure = new KafkaJSBrokerNotFound('Node 1 unavailable')
+      let node1Lookups = 0
+      const originalFindBroker = clientCluster.findBroker.bind(clientCluster)
+      jest.spyOn(clientCluster, 'findBroker').mockImplementation((args) => {
+        if (String(args?.nodeId) === '1') {
+          node1Lookups += 1
+          return Promise.reject(retryableLookupFailure)
+        }
+        return originalFindBroker(args)
+      })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+
+      try {
+        const p1 = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [{ value: 'p1-expired-lookup', partition: 1 }],
+          })
+          .catch((failure) => failure)
+        await waitFor(() => debit.mock.calls.length === 1)
+        await jest.advanceTimersByTimeAsync(1000)
+
+        const p0Predecessor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: p0PredecessorValue, partition: 0 }],
+          ...compressed,
+        })
+        p0Predecessor.catch(() => {})
+        await waitFor(() => p0Entered)
+        expect(rig.produced()).toEqual([])
+        await jest.advanceTimersByTimeAsync(500)
+
+        let p0SuccessorSettled = false
+        const p0Successor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p0-successor', partition: 0 }],
+        })
+        p0Successor.then(
+          () => {
+            p0SuccessorSettled = true
+          },
+          () => {
+            p0SuccessorSettled = true
+          }
+        )
+        const p2 = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p2-routed-produce', partition: 2 }],
+        })
+        p2.catch(() => {})
+        await waitFor(() => debit.mock.calls.length === 4)
+
+        const flushed = rig.producer.flush()
+        flushed.catch(() => {})
+        await waitFor(() => node1Lookups === 1 && p2ProduceEntered)
+
+        await jest.advanceTimersByTimeAsync(3500)
+        expect(await p1).toMatchObject({
+          name: 'KafkaJSDeliveryTimeout',
+          outcome: 'unsent',
+        })
+        expect(p0SuccessorSettled).toBe(false)
+
+        releaseP2Produce()
+        await expect(p2).resolves.toEqual([expect.objectContaining({ partition: 2 })])
+        await waitFor(() => orderWaits === 1)
+        await tick()
+        expect(p0SuccessorSettled).toBe(false)
+
+        releaseP0()
+        await expect(p0Predecessor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(p0Successor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expect(flushed).resolves.toBeUndefined()
+
+        const allBatches = rig.produced().flatMap(({ partitions }) => partitions)
+        const p0Batches = allBatches.filter(({ partition }) => partition === 0)
+        const p2Batches = allBatches.filter(({ partition }) => partition === 2)
+        expect(allBatches.filter(({ partition }) => partition === 1)).toHaveLength(0)
+        expect(p2Batches).toHaveLength(1)
+        expect(p0Batches).toHaveLength(2)
+        const decodedP0 = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decodedP0.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decodedP0).toEqual([p0PredecessorValue, 'p0-successor'])
+        const decodedP2 = []
+        for (const { batch } of p2Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decodedP2.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decodedP2).toEqual(['p2-routed-produce'])
+        expect(node1Lookups).toBe(1)
+        await expectReleased()
+      } finally {
+        releaseP2Produce()
+        releaseP0()
+      }
+    })
+
+    test('a plain send exhausts retries when a retryable lookup failure still has a live owner after a routed produce request completes', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
+      let releaseP0
+      let p0Entered = false
+      const p0Parked = new Promise((resolve) => {
+        releaseP0 = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
+            p0Entered = true
+            await p0Parked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+        { id: 2, host: 'node2', port: 9094 },
+      ]
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 3,
+      })
+      cluster.answer('Metadata', () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 1,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 2,
+                leaderId: 2,
+                leaderEpoch: 5,
+                replicas: [0, 1, 2],
+                isr: [0, 1, 2],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      }))
+      const okProduce = (topics) => ({
+        responses: topics.map(({ partitions: entries, ...key }) => ({
+          ...key,
+          partitions: entries.map(({ partition }) => ({
+            partition,
+            errorCode: 0,
+            baseOffset: '0',
+            logAppendTime: '-1',
+            logStartOffset: '0',
+            leader: null,
+          })),
+        })),
+        nodeEndpoints: [],
+        throttleTime: 0,
+      })
+      let p2ProduceEntered = false
+      let releaseP2Produce
+      const p2ProduceHeld = new Promise((resolve) => {
+        releaseP2Produce = resolve
+      })
+      cluster.answer('Produce', ({ topics }) => {
+        const hasP2 = topics.some(({ partitions: entries }) =>
+          entries.some(({ partition }) => partition === 2)
+        )
+        if (hasP2) {
+          p2ProduceEntered = true
+          return p2ProduceHeld.then(() => okProduce(topics))
+        }
+        return okProduce(topics)
+      })
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 10000 }).producer({
+        idempotent: false,
+        batchSize: 64,
+        deliveryTimeout: 5000,
+        linger: 2000,
+        retry: { retries: 0, initialRetryTime: 10, maxRetryTime: 10, factor: 0 },
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+
+      const retryableLookupFailure = new KafkaJSBrokerNotFound('Node 1 unavailable')
+      let node1Lookups = 0
+      const originalFindBroker = clientCluster.findBroker.bind(clientCluster)
+      jest.spyOn(clientCluster, 'findBroker').mockImplementation((args) => {
+        if (String(args?.nodeId) === '1') {
+          node1Lookups += 1
+          return Promise.reject(retryableLookupFailure)
+        }
+        return originalFindBroker(args)
+      })
+
+      try {
+        const p1 = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [{ value: 'p1-live-lookup', partition: 1 }],
+          })
+          .catch((failure) => failure)
+        await waitFor(() => debit.mock.calls.length === 1)
+        await jest.advanceTimersByTimeAsync(1000)
+
+        const p0Predecessor = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: p0PredecessorValue, partition: 0 }],
+          ...compressed,
+        })
+        p0Predecessor.catch(() => {})
+        await waitFor(() => p0Entered)
+        expect(rig.produced()).toEqual([])
+        await jest.advanceTimersByTimeAsync(500)
+
+        const p0Successor = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [{ value: 'p0-successor', partition: 0 }],
+          })
+          .catch((failure) => failure)
+        const p2 = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p2-routed-produce', partition: 2 }],
+        })
+        p2.catch(() => {})
+        await waitFor(() => debit.mock.calls.length === 4)
+
+        const flushed = rig.producer.flush()
+        flushed.catch(() => {})
+        await waitFor(() => node1Lookups === 1 && p2ProduceEntered)
+
+        releaseP2Produce()
+        await expect(p2).resolves.toEqual([expect.objectContaining({ partition: 2 })])
+
+        const p1Failure = await p1
+        const p0SuccessorFailure = await p0Successor
+        expect(p1Failure).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+        expect(p1Failure.cause).toBe(retryableLookupFailure)
+        expect(p0SuccessorFailure).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+        expect(p0SuccessorFailure.cause).toBe(retryableLookupFailure)
+        await expect(flushed).resolves.toBeUndefined()
+
+        releaseP0()
+        await expect(p0Predecessor).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+
+        const allBatches = rig.produced().flatMap(({ partitions }) => partitions)
+        const p0Batches = allBatches.filter(({ partition }) => partition === 0)
+        const p2Batches = allBatches.filter(({ partition }) => partition === 2)
+        expect(allBatches.filter(({ partition }) => partition === 1)).toHaveLength(0)
+        expect(p2Batches).toHaveLength(1)
+        expect(p0Batches).toHaveLength(1)
+        expect(node1Lookups).toBe(1)
+        await expectReleased()
+      } finally {
+        releaseP2Produce()
         releaseP0()
       }
     })
