@@ -33,6 +33,7 @@ const REQUEST_STATE = {
  * @property {Function} timeout
  * @property {Function} afterTimeout
  * @property {(frameLength?: number) => Error|null} guard
+ * @property {*|null} owner
  *
  * @typedef {Object} RequestEntry
  * @property {string} apiKey
@@ -59,6 +60,7 @@ module.exports = class SocketRequest {
    * @param {(socketRequest: SocketRequest) => void} [options.afterTimeout] called once the request was rejected with its own
    *   timeout error, before the `NETWORK_REQUEST_TIMEOUT` event
    * @param {(frameLength?: number) => Error|null} [options.guard] checked by `refusal()` before the request is written
+   * @param {*|null} [options.owner=null] internal attempt or binding identity (or array of identities for batched requests)
    * @param {import("../../instrumentation/emitter")} [options.instrumentationEmitter=null]
    * @param {import("../../../types").Logger} [options.logger] where a failing event listener is logged
    */
@@ -72,6 +74,7 @@ module.exports = class SocketRequest {
     timeout,
     afterTimeout = null,
     guard = null,
+    owner = null,
     frameLength,
     telemetrySink = null,
     telemetrySlot = null,
@@ -90,6 +93,7 @@ module.exports = class SocketRequest {
     this.timeoutHandler = timeout
     this.afterTimeout = afterTimeout
     this.guard = guard
+    this.owner = owner
     this.frameLength = frameLength
     this.logger = logger
     this.telemetrySink = telemetrySink
@@ -103,6 +107,25 @@ module.exports = class SocketRequest {
     this[PRIVATE.STATE] = REQUEST_STATE.PENDING
     this[PRIVATE.EMIT_EVENT] = (eventName, payload) =>
       instrumentationEmitter && instrumentationEmitter.emit(eventName, payload)
+  }
+
+  /**
+   * Reports whether this request belongs to `owner`.
+   *
+   * Matches either a single owner identity or an array of owner identities captured for a batched
+   * request. Requests without an owner never match.
+   *
+   * @param {*} owner internal attempt or binding identity to match
+   * @returns {boolean} true when this request is owned by `owner`
+   */
+  matchesOwner(owner) {
+    if (owner == null || this.owner == null) {
+      return false
+    }
+    if (this.owner === owner) {
+      return true
+    }
+    return Array.isArray(this.owner) && this.owner.includes(owner)
   }
 
   /**
@@ -187,6 +210,7 @@ module.exports = class SocketRequest {
 
     this[PRIVATE.STATE] = REQUEST_STATE.COMPLETED
     this.duration = Date.now() - this.sentAt
+    this.owner = null
     entry.resolve({ correlationId, entry, size, payload })
 
     if (this.expectResponse && this.telemetrySink) {
@@ -218,6 +242,7 @@ module.exports = class SocketRequest {
 
     this[PRIVATE.STATE] = REQUEST_STATE.REJECTED
     this.duration = Date.now() - this.sentAt
+    this.owner = null
     this.entry.reject(error)
   }
 

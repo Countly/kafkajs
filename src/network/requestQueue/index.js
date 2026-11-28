@@ -190,6 +190,7 @@ module.exports = class RequestQueue extends EventEmitter {
       instrumentationEmitter: this.instrumentationEmitter,
       logger: this.logger,
       guard: pushedRequest.guard,
+      owner: pushedRequest.owner,
       frameLength: pushedRequest.frameLength,
       telemetrySink: pushedRequest.telemetrySink,
       telemetrySlot: pushedRequest.telemetrySlot,
@@ -223,6 +224,7 @@ module.exports = class RequestQueue extends EventEmitter {
    * @property {number} [requestTimeout]
    * @property {(frameLength?: number) => Error|null} [guard] checked just before the request is written; an error it
    *   returns rejects the request, which is then written nowhere and takes no in-flight slot
+   * @property {*|null} [owner] internal attempt or binding identity (or array of identities) for pending eviction
    *
    * @public
    * @param {PushedRequest} pushedRequest
@@ -406,6 +408,85 @@ module.exports = class RequestQueue extends EventEmitter {
     for (const socketRequest of requests) {
       socketRequest.rejected(error)
     }
+  }
+
+  /**
+   * Detaches and rejects every pending (not yet written) request belonging to `owner`, leaving
+   * already-written in-flight requests and other owners' queued requests untouched in their
+   * original order.
+   *
+   * Matching entries are detached before any rejection or observer runs, so re-entrant
+   * revocations or enqueues observe the post-eviction queue and every entry settles at most once.
+   * When an entry's pre-write guard already refuses it, that refusal error wins over `error`. If
+   * neither the guard nor `error` supplies a reason, the entry remains queued. When at least one
+   * entry is detached, the throttle timer is cleared if no pending entries remain and queue-state
+   * observers (including `waitForPendingRequests`) are notified once.
+   *
+   * @public
+   * @param {*} owner internal attempt or binding identity attached to queued requests
+   * @param {Error|null} [error=null] fallback rejection reason when an entry's pre-write guard returns null
+   * @returns {number} number of pending requests detached and rejected
+   */
+  revokePending(owner, error = null) {
+    if (owner == null || this.pending.length === 0) {
+      return 0
+    }
+
+    const matched = []
+    const remaining = []
+    for (const socketRequest of this.pending) {
+      if (socketRequest.matchesOwner(owner)) {
+        matched.push(socketRequest)
+      } else {
+        remaining.push(socketRequest)
+      }
+    }
+
+    if (matched.length === 0) {
+      return 0
+    }
+
+    let revokedCount = 0
+    if (error) {
+      this.pending = remaining
+      revokedCount = matched.length
+      for (const socketRequest of matched) {
+        socketRequest.rejected(socketRequest.refusal() || error)
+      }
+    } else {
+      const refused = []
+      for (const socketRequest of matched) {
+        const reason = socketRequest.refusal()
+        if (reason) {
+          refused.push({ socketRequest, reason })
+        }
+      }
+
+      if (refused.length === 0) {
+        return 0
+      }
+
+      const pendingSet = new Set(this.pending)
+      const toReject = refused.filter(({ socketRequest }) => pendingSet.has(socketRequest))
+      if (toReject.length === 0) {
+        return 0
+      }
+
+      const refusedSet = new Set(toReject.map(({ socketRequest }) => socketRequest))
+      this.pending = this.pending.filter((socketRequest) => !refusedSet.has(socketRequest))
+      revokedCount = toReject.length
+      for (const { socketRequest, reason } of toReject) {
+        socketRequest.rejected(reason)
+      }
+    }
+
+    if (this.pending.length === 0) {
+      clearTimeout(this.throttleCheckTimeoutId)
+      this.throttleCheckTimeoutId = null
+    }
+
+    this.emitQueueState()
+    return revokedCount
   }
 
   /**
