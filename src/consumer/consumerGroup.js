@@ -1916,6 +1916,13 @@ module.exports = class ConsumerGroup {
           throw new KafkaJSError(e)
         }
 
+        // A cooperative member joined with an unreadable owned-partitions section: retry with
+        // backoff until that client is fixed or leaves, and let retry exhaustion surface as
+        // KafkaJSNumberOfRetriesExceeded so the default restart policy applies.
+        if (e.type === 'UNREADABLE_MEMBER_SUBSCRIPTION') {
+          throw e
+        }
+
         bail(e)
       }
     }, round)

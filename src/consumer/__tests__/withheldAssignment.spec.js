@@ -39,7 +39,7 @@ const {
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { CloseRig, batchAt, until: waitFor } = require('./fixtures/closeRig')
 const { cooperativeSticky, roundRobin } = require('../assigners')
-const { MemberAssignment } = require('../assignerProtocol')
+const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
 
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const ID_B = '11121314-1516-1718-191a-1b1c1d1e1f20'
@@ -1485,7 +1485,7 @@ describe('requests queued before their write across a withhold', () => {
     const written = rig.frames('JoinGroup').slice(before)
     expect(written.length).toBeGreaterThan(0)
     const { metadata } = written[0].fields.groupProtocols[0]
-    const subscription = membership.decodeSubscription(Buffer.from(metadata, 'hex'))
+    const subscription = MemberMetadata.decode(Buffer.from(metadata, 'hex'))
     const claimed = (subscription.ownedPartitions ?? []).flatMap(({ partitions }) => partitions)
     expect(claimed).toEqual(withholds ? [] : [0])
   })
@@ -1523,14 +1523,14 @@ describe('requests queued before their write across a withhold', () => {
     await membership.join({ topicsSubscribed: [TOPIC] })
     const written = rig.frames('JoinGroup').slice(before)
     expect(written).toHaveLength(1)
-    const subscription = membership.decodeSubscription(
+    const subscription = MemberMetadata.decode(
       Buffer.from(written[0].fields.groupProtocols[0].metadata, 'hex')
     )
     expect(subscription.ownedPartitions ?? []).toEqual([])
   })
 
   test('a classic assigner that throws null, re-enters, coerces metadata, or mutates its buffer cannot corrupt or wedge a queued JoinGroup', async () => {
-    const opaque = Buffer.from([0xca, 0xfe, 0xba, 0xbe])
+    const opaque = Buffer.from([0x00, 0x00, 0xca, 0xfe, 0xba, 0xbe])
     let mode = 'normal'
     let protocolCalls = 0
     let getterHits = 0
@@ -1717,7 +1717,7 @@ describe('requests queued before their write across a withhold', () => {
     const joins = rig.frames('JoinGroup').slice(beforeJoins)
     expect(joins).toHaveLength(2)
     expect(joins[1].fields.memberId).toBe('assigned-by-handshake')
-    const sub2 = membership.decodeSubscription(
+    const sub2 = MemberMetadata.decode(
       Buffer.from(joins[1].fields.groupProtocols[0].metadata, 'hex')
     )
     expect(sub2.ownedPartitions ?? []).toEqual([])
@@ -1825,7 +1825,7 @@ describe('requests queued before their write across a withhold', () => {
 
       const written = rig.frames('JoinGroup').slice(beforeJoin2)
       expect(written).toHaveLength(1)
-      const sub = membership.decodeSubscription(
+      const sub = MemberMetadata.decode(
         Buffer.from(written[0].fields.groupProtocols[0].metadata, 'hex')
       )
       expect(sub.ownedPartitions ?? []).toEqual([])
