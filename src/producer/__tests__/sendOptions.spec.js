@@ -2160,6 +2160,12 @@ describe('Producer > send options', () => {
         let getterCalls = 0
         let nestedCall = null
         rig = await Rig.start({ transactionalId: 'opaque-codec-error' }, { profile: 'tv2' })
+        rig.cluster.answer('EndTxn', () => ({ throttleTime: 0 }))
+        rig.cluster.answer('InitProducerId', ({ producerEpoch }) => ({
+          throttleTime: 0,
+          producerId: '1000',
+          producerEpoch: producerEpoch + 1,
+        }))
         const { producer } = rig
         const thrown = new Error('original')
         if (kind === 'throwing message getter') {
@@ -2222,6 +2228,12 @@ describe('Producer > send options', () => {
           compress: () => Promise.reject(thrown),
         })
         rig = await Rig.start({ transactionalId: 'codec-txn-state' }, { profile: 'tv2' })
+        rig.cluster.answer('EndTxn', () => ({ throttleTime: 0 }))
+        rig.cluster.answer('InitProducerId', ({ producerEpoch }) => ({
+          throttleTime: 0,
+          producerId: '1000',
+          producerEpoch: producerEpoch + 1,
+        }))
         const { producer } = rig
         const transaction = await producer.transaction()
 
