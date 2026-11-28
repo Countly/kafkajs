@@ -1089,7 +1089,7 @@
           { "key": "produceRequestsPerRoundP50", "unit": "requests" },
           { "key": "produceRequestsPerRoundMax", "unit": "requests" }
         ],
-        "expected": { "produceRequestsPerRoundP50": 1 }
+        "expected": { "produceRequestsPerRoundP50": 1, "produceRequestsPerRoundMax": 1 }
       },
       "arms": ["fork", "kafkajs@2.2.4"],
       "namedOnly": true

@@ -68,8 +68,8 @@ const legacyPartitioner = () => () => 0
  * full-GC count started, stopped, counted and closed, in callbacks. Each send tells the listeners
  * of the producer's request event, as a real producer does before its send resolves, of one
  * Metadata request and of `requestsPerSend(n)` Produce requests, `n` counting the sends from 0
- * (`requestApi` names their API, and `lateRequests` tells the listeners one turn after the send
- * resolved instead). The producer's `on` returns the function that removes its listener, as both
+ * (`requestApi` names their API, and `lateRequests` keeps them in `state.late` for the test to
+ * tell whenever it chooses, so they never arrive during the run). The producer's `on` returns the function that removes its listener, as both
  * packages' do; `state.producerSubscriptions` counts the listeners added and `producerListeners`
  * holds those still added. `leaders` is the broker id the metadata answers for every partition.
  */
@@ -110,6 +110,7 @@ const fakeKafka = ({
     listeners: [],
     producerListeners: [],
     producerSubscriptions: 0,
+    late: [],
     delay: { enabledAt: [], disabledAt: [] },
     gc: { startedAt: [], stoppedAt: [], countedAt: [], closedAt: [] },
     allGcs: { started: 0, stopped: 0, resulted: 0, closed: 0 },
@@ -276,7 +277,7 @@ const fakeKafka = ({
               }
             }
           }
-          if (lateRequests) setImmediate(tell)
+          if (lateRequests) state.late.push(tell)
           else tell()
           state.sends.push(messages.length)
           state.topics.get(topic).push(...messages)
@@ -397,6 +398,36 @@ const holdReplies = ({ client }) => {
     },
     unanswered: () => waiting.length,
   }
+}
+
+/**
+ * Makes every send of the producers a fake client creates from now on wait until the test settles
+ * it: `calls[n]` is the n-th send (counting from 0) with `resolve()` and `reject(error)`, each of
+ * which notes `settled n` in the fake's event log before it settles the send.
+ */
+const deferSends = ({ client, state }) => {
+  const calls = []
+  const create = client.Kafka.prototype.producer
+  client.Kafka.prototype.producer = function producer(config) {
+    const created = create.call(this, config)
+    created.send = () =>
+      new Promise((resolve, reject) => {
+        const n = calls.length
+        const note = () => state.events.push(`settled ${n}`)
+        calls.push({
+          resolve: () => {
+            note()
+            resolve()
+          },
+          reject: (error) => {
+            note()
+            reject(error)
+          },
+        })
+      })
+    return created
+  }
+  return calls
 }
 
 /** Lets the event loop turn `count` times, so awaited work that is ready can run. */
@@ -735,7 +766,7 @@ describe('Benchmarks > clientCompare', () => {
       }
     })
 
-    test('parseArgs reads --concurrency as a positive count on produce-throughput with or without --batch, and refuses it elsewhere, with --unawaited and with anything else', () => {
+    test('parseArgs reads --concurrency as a count from 1 to 64 on produce-throughput with or without --batch, and refuses it elsewhere, with --unawaited and with anything else', () => {
       const parse = (...extra) => parseArgs(['--client', '/c', '--package', 'kafkajs', ...extra])
       const produce = ['--workload', 'produce-throughput']
 
@@ -744,8 +775,11 @@ describe('Benchmarks > clientCompare', () => {
         concurrency: 4,
         batch: 8,
       })
+      expect(parse(...produce, '--concurrency', '64')).toMatchObject({ concurrency: 64 })
       expect(parse(...produce).concurrency).toBeUndefined()
       for (const bad of [
+        [...produce, '--concurrency', '65'],
+        [...produce, '--concurrency', '9007199254740993'],
         [...produce, '--concurrency', '0'],
         [...produce, '--concurrency', '1.5'],
         [...produce, '--concurrency', 'x'],
@@ -1027,7 +1061,7 @@ describe('Benchmarks > clientCompare', () => {
       expect(metrics.measuredMessages).toBe(10)
     })
 
-    test('produce-throughput sends one send at a time unless --unawaited says otherwise', async () => {
+    test('produce-throughput sends one send at a time unless --unawaited or --concurrency says otherwise', async () => {
       const kafka = fakeKafka({ sendMs: 100 })
       const flight = trackInFlight(kafka)
 
@@ -1374,19 +1408,31 @@ describe('Benchmarks > clientCompare', () => {
     test.each([
       ['emitted no Produce request', { requestsPerSend: () => 0 }],
       ['named another API', { requestApi: 'ProduceRequest' }],
-      ['told the probe after the send resolved', { lateRequests: true }],
+      ['told the probe only after its run ended', { lateRequests: true }],
     ])(
       'a probed run fails, naming the missing observation, when the producer %s in a round that sent messages',
       async (_, producer) => {
+        const kafka = fakeKafka(producer)
+
         await expect(
-          runWith(
-            'produce-throughput',
-            { messages: 1000, durationMs: null, probe: 'on' },
-            fakeKafka(producer)
-          )
+          runWith('produce-throughput', { messages: 1000, durationMs: null, probe: 'on' }, kafka)
         ).rejects.toThrow('no Produce request was observed in 2 of its rounds')
+
+        // Requests held back are told now, to a probe that no longer listens.
+        expect(kafka.state.late).toHaveLength(producer.lateRequests ? 3 : 0)
+        expect(kafka.state.producerListeners).toEqual([])
+        for (const tell of kafka.state.late) tell()
       }
     )
+
+    test('a probed run fails on a round without a Produce request even when a later round has one, so the window total cannot hide it', async () => {
+      // Send 0 is before the window; send 1 (the first round) completes no request, send 2 one.
+      const kafka = fakeKafka({ requestsPerSend: (n) => (n === 1 ? 0 : 1) })
+
+      await expect(
+        runWith('produce-throughput', { messages: 1000, durationMs: null, probe: 'on' }, kafka)
+      ).rejects.toThrow('no Produce request was observed in 1 of its rounds')
+    })
 
     test('a probed run with --concurrency fails when its whole window saw no Produce request', async () => {
       const kafka = fakeKafka({ sendMs: 100, requestsPerSend: () => 0 })
@@ -1453,6 +1499,96 @@ describe('Benchmarks > clientCompare', () => {
       expect(flight.peak).toBe(3)
       expect(metrics.measuredMessages).toBe(20)
     })
+
+    test('produce-throughput with --concurrency above the sends a message count needs still sends exactly the count, overlapping only those sends', async () => {
+      const kafka = fakeKafka()
+      const flight = trackInFlight(kafka)
+
+      const { metrics, state } = await runWith(
+        'produce-throughput',
+        { messages: 20, durationMs: null, batch: 8, concurrency: 64 },
+        kafka
+      )
+
+      expect(state.sends).toEqual([1, 8, 8, 4])
+      expect(flight.peak).toBe(3)
+      expect(metrics.measuredMessages).toBe(20)
+    })
+
+    test('with --concurrency a replacement send is issued as soon as one loop gets its reply, while the other loops still wait for theirs', async () => {
+      const kafka = fakeKafka()
+      const held = holdReplies(kafka)
+      let finished = false
+
+      const pending = runWith(
+        'produce-throughput',
+        { messages: 80, durationMs: null, batch: 8, concurrency: 3 },
+        kafka
+      ).then(() => {
+        finished = true
+      })
+      await until(() => held.sizes.length === 1)
+      held.answer(1)
+      await until(() => held.sizes.length === 4)
+      expect(held.unanswered()).toBe(3)
+      held.answer(1)
+      await until(() => held.sizes.length === 5)
+
+      expect(held.unanswered()).toBe(3)
+      const isFinished = () => finished
+      for (let i = 0; i < 100 && !isFinished(); i++) {
+        held.answer(Infinity)
+        await turns(2)
+      }
+      await pending
+      expect(held.sizes).toEqual([1, ...Array(10).fill(8)])
+    })
+
+    test.each([
+      ['a message count', { messages: 80, durationMs: null }],
+      ['a duration, in its warm-up', { messages: null, durationMs: 30000 }],
+    ])(
+      'with --concurrency and %s, a failed send stops every loop from starting another and the run ends, with the first error, only once the sends already started have settled',
+      async (_, window) => {
+        const kafka = fakeKafka()
+        const calls = deferSends(kafka)
+        const boom = new Error('second send failed')
+        let outcome
+        let ended = false
+
+        const pending = runWith(
+          'produce-throughput',
+          { ...window, batch: 8, concurrency: 3 },
+          kafka
+        ).then(
+          () => {
+            ended = true
+          },
+          (error) => {
+            outcome = error
+            ended = true
+          }
+        )
+        await until(() => calls.length === 1)
+        calls[0].resolve()
+        await until(() => calls.length === 4)
+        calls[2].reject(boom)
+        await turns()
+
+        expect(ended).toBe(false)
+        expect(kafka.state.closed).not.toContain('producer')
+        calls[1].resolve()
+        calls[3].resolve()
+        await pending
+
+        expect(outcome).toBe(boom)
+        expect(calls).toHaveLength(4)
+        const { events } = kafka.state
+        const closing = events.indexOf('disconnect producer')
+        expect(closing).toBeGreaterThan(events.indexOf('settled 3'))
+        expect(closing).toBeGreaterThan(events.indexOf('settled 1'))
+      }
+    )
 
     test('a produce-throughput run reports how many partitions each broker led, and the other workloads report none', async () => {
       const kafka = fakeKafka({ leaders: (partition) => (partition % 2) + 1 })

@@ -17,13 +17,16 @@
  * compression, each package's own consumer defaults, the three brokers of docker-compose.yml.
  * Shape flags of `produce-throughput`: `--batch N` puts N records in each send (500 by default);
  * `--unawaited N` instead issues N one-record sends without awaiting any, then awaits them all (it
- * excludes `--batch`), so a producer that batches sends over time joins them; `--concurrency N` runs
- * N independent loops, each awaiting its own send of `--batch` records (500 by default) before it
- * issues the next, so up to N sends are in flight at once, to the same partitions, and a later send
- * reaches a partition while an earlier batch of it is unanswered (it excludes `--unawaited`, whose
- * round issues every send in one tick and waits for all of them); `--keys index` gives
- * record `n` of the measured window a key that is `n` written in seven digits, so the partitioner
- * places it by key and every key is as long as every other, and without it records have no key;
+ * excludes `--batch`), so a producer that batches sends over time joins them; `--concurrency N`
+ * (1 to 64) runs N independent loops, each awaiting its own send of `--batch` records (500 by
+ * default) before it issues the next, so up to N send promises overlap (a send that fails stops
+ * every loop from starting another and the run waits for the sends already started; it excludes
+ * `--unawaited`, whose round issues every send in one tick and waits for all of them). Whether the
+ * overlapping sends reach the same partitions comes from the shape of the workload, not from the
+ * flag: with 12 partitions and the custom partitioner every send reaches all of them. `--keys
+ * index` gives record `n` of the measured window a key that is `n` written in seven digits, so the
+ * partitioner places it by key and every key is as long as every other, and without it records
+ * have no key;
  * `--headers N` gives every record, the first send included, N string headers. `--partitioner
  * custom` (with the default settings only) gives both packages the same plain function that places
  * record `n` in partition `n % partitions`. `--value-type string` (both produce workloads) sends
@@ -38,7 +41,9 @@
  * fork's default `linger` (ms) or `idempotent` and nothing else; the run of kafkajs 2.2.4 ignores
  * them and says so, since it has no linger and is not idempotent by default. The run reports what
  * each arm applied or ignored as `settings.overrides` or `settings.ignoredOverrides`, and the
- * brokers that lead the topic's partitions as `leaders` (broker id to partition count).
+ * brokers that lead the topic's partitions as `leaders` (broker id to partition count), a snapshot
+ * taken while the topic is set up, before the warm-up, not the leader of any one partition and not
+ * a record of changes during the window.
  * `--probe on` (produce-throughput only) adds what costs the run something to measure: the time of
  * each `send()` call, the peak memory and the garbage collections of the measured window (a
  * collection counts, with its whole pause, when it started inside the window), and the Produce
@@ -49,9 +54,12 @@
  * probe, and a count of zero would read as a measurement. A probed run takes the window's two marks
  * and its elapsed time from the performance clock, the clock the collection entries are on, so its
  * rate and its collections share one pair of readings; a run without it stays on the monotonic
- * clock and
- * adds no clock read, timer, observer or event listener of its own; the timed window still reads
- * its clock once per round, as it always did. `--partitioner custom` starts its count again at 0
+ * clock and adds no clock read, timer, observer or event listener of its own; the timed window
+ * still reads its clock once per round, as it always did. The probe can tell an empty serial round
+ * or an empty concurrent window from a counted one; it cannot tell, from counts alone, a partial
+ * loss of request events. The rate is closed-loop throughput: the next send is offered only after
+ * a completion, and `sendCallMicros` is the synchronous time of the `send()` call, not a time to
+ * acknowledgement. `--partitioner custom` starts its count again at 0
  * when the measured window starts, like the record numbering.
  * `--duration-ms` (produce workloads only, never with `--messages`) sends for a fixed measured
  * window after a 5-second warm-up that is not measured. A consume run excludes the first tenth of
@@ -126,6 +134,8 @@ const PROBE_MODES = ['on']
 const IDEMPOTENT_MODES = ['true', 'false']
 /** The longest `linger` (ms) the fork's producer accepts: the longest timer delay. */
 const MAX_LINGER_MS = 2147483647
+/** The most overlapping send loops `--concurrency` allows. */
+const MAX_CONCURRENCY = 64
 /** The package name of the fork, the only arm the `--fork-*` flags apply to. */
 const FORK_PACKAGE = '@countly/kafkajs'
 /** Digits of a `--keys index` key, so every key has the same length. */
@@ -311,13 +321,14 @@ class UsageError extends Error {}
 
 /**
  * @param {string|undefined} text
+ * @param {number} [max] the largest value allowed
  * @returns {number|undefined} the positive integer `text` holds, undefined when absent
- * @throws {UsageError} when present and not a positive integer
+ * @throws {UsageError} when present and not a safe positive integer of at most `max`
  */
-const positive = (text) => {
+const positive = (text, max = Number.MAX_SAFE_INTEGER) => {
   if (text === undefined) return undefined
   const n = Number(text)
-  if (!Number.isInteger(n) || n < 1) throw new UsageError(USAGE)
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) throw new UsageError(USAGE)
   return n
 }
 
@@ -347,7 +358,8 @@ const nonNegative = (text, max) => {
  *   `undefined` unless their flag was given
  * @throws {UsageError} for a missing, repeated or unknown flag, an unknown workload, compression,
  *   settings, key mode, partitioner, value type, idempotence or probe mode, a count that is not a
- *   positive integer (a linger that is not an integer from 0 to `MAX_LINGER_MS`),
+ *   safe positive integer (a linger that is not an integer from 0 to `MAX_LINGER_MS`, a
+ *   `--concurrency` above `MAX_CONCURRENCY`),
  *   `--duration-ms` with `--messages`, a flag on a workload it does not apply to, `--batch` or
  *   `--concurrency` with `--unawaited`, or `--partitioner custom`, `--fork-linger` or
  *   `--fork-idempotent` with `--settings same`
@@ -419,7 +431,7 @@ const parseArgs = (argv) => {
     headers: positive(flags['--headers']),
     partitioner,
     valueType,
-    concurrency: positive(flags['--concurrency']),
+    concurrency: positive(flags['--concurrency'], MAX_CONCURRENCY),
     forkLinger: nonNegative(flags['--fork-linger'], MAX_LINGER_MS),
     forkIdempotent: idempotent === undefined ? undefined : idempotent === 'true',
     probe,
@@ -759,6 +771,38 @@ const shapedMessagesOf = (values, from, count, { keyed, headers }) =>
   })
 
 /**
+ * Runs `lanes` independent loops together and owns their failure: once one loop throws, no loop
+ * starts another step (each checks `stopped()` before it does), every step already started is
+ * awaited to its end, and the first error is thrown only then, so nothing is still sending when
+ * the caller tears down and no rejection goes unhandled.
+ * @template T
+ * @param {number} lanes
+ * @param {(stopped: () => boolean) => Promise<T>} lane one loop; returns its result
+ * @returns {Promise<T[]>} what each loop returned, in loop order
+ * @throws {*} the first error any loop threw, after every loop ended
+ */
+const runLanes = async (lanes, lane) => {
+  let failed = false
+  let failure
+  const stopped = () => failed
+  const results = await Promise.all(
+    Array.from({ length: lanes }, async () => {
+      try {
+        return await lane(stopped)
+      } catch (error) {
+        if (!failed) {
+          failed = true
+          failure = error
+        }
+        return undefined
+      }
+    })
+  )
+  if (failed) throw failure
+  return results
+}
+
+/**
  * Sends `messages` messages in sends of at most `BATCH`, `concurrency` sends at a time.
  * @param {object} producer a connected producer
  * @param {{ topic: string, compression?: number }} target topic and codec of every send
@@ -767,11 +811,12 @@ const shapedMessagesOf = (values, from, count, { keyed, headers }) =>
  * @param {number} [concurrency]
  * @param {number} [partitions] when given, message `n` goes to partition `n % partitions`
  * @returns {Promise<void>}
+ * @throws {*} the first failed send's error, once every started send has settled
  */
 const sendAll = async (producer, target, messages, values, concurrency = 1, partitions) => {
   let next = 0
-  const lane = async () => {
-    while (next < messages) {
+  await runLanes(concurrency, async (stopped) => {
+    while (!stopped() && next < messages) {
       const from = next
       next += Math.min(BATCH, messages - from)
       await producer.send({
@@ -779,8 +824,7 @@ const sendAll = async (producer, target, messages, values, concurrency = 1, part
         messages: messagesOf(values, from, next - from, partitions),
       })
     }
-  }
-  await Promise.all(Array.from({ length: concurrency }, lane))
+  })
 }
 
 /**
@@ -811,36 +855,39 @@ const withProducer = async (kafka, work, config = {}) => {
  * @param {number} [unitsPerMs] the readings of `clock` in one millisecond
  * @param {number} [lanes] how many loops run together, so how many sends overlap
  * @returns {Promise<number>} the messages sent by every lane
+ * @throws {*} the first failed send's error, once every started send has settled and no loop
+ *   started another (`runLanes`)
  */
 const sendFor = async (clock, started, ms, send, unitsPerMs = 1e6, lanes = 1) => {
-  const lane = async () => {
-    let sent = 0
-    while (Number(clock() - started) / unitsPerMs < ms) sent += await send()
-    return sent
-  }
-  const sent = await Promise.all(Array.from({ length: lanes }, lane))
+  const sent = await runLanes(lanes, async (stopped) => {
+    let count = 0
+    while (!stopped() && Number(clock() - started) / unitsPerMs < ms) count += await send()
+    return count
+  })
   return sent.reduce((sum, count) => sum + count, 0)
 }
 
 /**
- * Sends `messages` messages in sends of at most `perSend`, `lanes` loops at a time: a loop takes its
- * share of the messages before it sends, so the loops never send more than `messages` together.
+ * Sends `messages` messages in sends of at most `perSend`, up to `lanes` loops at a time (never
+ * more loops than sends): a loop takes its share of the messages before it sends, so the loops
+ * never send more than `messages` together.
  * @param {number} messages
  * @param {number} perSend
  * @param {(limit: number) => Promise<number>} send one send of at most `limit` messages
  * @param {number} lanes
  * @returns {Promise<void>}
+ * @throws {*} the first failed send's error, once every started send has settled and no loop
+ *   started another (`runLanes`)
  */
 const sendCount = async (messages, perSend, send, lanes) => {
   let taken = 0
-  const lane = async () => {
-    while (taken < messages) {
+  await runLanes(Math.min(lanes, Math.ceil(messages / perSend)), async (stopped) => {
+    while (!stopped() && taken < messages) {
       const count = Math.min(perSend, messages - taken)
       taken += count
       await send(count)
     }
-  }
-  await Promise.all(Array.from({ length: lanes }, lane))
+  })
 }
 
 /**
@@ -1579,6 +1626,9 @@ module.exports = {
   runWorkload,
   main,
   WORKLOADS,
+  BATCH,
+  DEFAULT_SIZE,
+  MAX_CONCURRENCY,
   SAME_SETTINGS,
   PACKAGE_DEFAULTS,
   SAME_PRODUCER_SETTINGS,

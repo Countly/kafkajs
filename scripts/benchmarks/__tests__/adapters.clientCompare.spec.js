@@ -2,7 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const yaml = require('js-yaml')
 const adapter = require('../adapters/clientCompare')
-const { PRODUCER_DEFAULTS } = require('../clientCompare')
+const { PRODUCER_DEFAULTS, BATCH, DEFAULT_SIZE } = require('../clientCompare')
 const manifest = require('../manifest.json')
 const { RequestBudget, encodedBound } = require('../../../src/producer/state/recordSize')
 const { Types } = require('../../../src/protocol/message/compression')
@@ -295,7 +295,7 @@ describe('Benchmark report clientCompare adapter', () => {
       expect(sizeOf('compare-produce-throughput-17k')).toBe(16384 + 1024)
     })
 
-    test('every produce-throughput row measures rate, CPU and window in its five runs, and the send-call, memory, garbage-collection and Produce request metrics in one extra run with --probe on that no command carries, per round without --concurrency and per message of the window with it', () => {
+    test('every produce-throughput row measures rate, CPU and window in its five runs, and the send-call, memory, garbage-collection and Produce request metrics in one extra run with --probe on that no command carries, per round without --concurrency and as messages per Produce request of the window with it', () => {
       const produceRows = compareRows.filter(
         (row) => valueOf(row.command, '--workload') === 'produce-throughput'
       )
@@ -463,12 +463,12 @@ describe('Benchmark report clientCompare adapter', () => {
       )
     })
 
-    test('the -linger0 and -linger5 rows are the -custom row with only --fork-linger added, 0 and 5, and the one awaited send of each round leaves every batch under the producer batch size, so the 5 ms is wait nothing can end early', () => {
+    test('the -linger0 and -linger5 rows are the -custom row with only --fork-linger added, 0 and 5, and by the clientCompare defaults the one awaited send of each round puts fewer value bytes in every partition than the producer batch size, so no full batch can end the wait early', () => {
       const byName = (name) => compareRows.find((row) => row.name === name)
       const base = byName('compare-produce-throughput-custom')
-      const perSend = Number(valueOf(base.command, '--batch') ?? 500)
+      const perSend = Number(valueOf(base.command, '--batch') ?? BATCH)
       const partitions = Number(valueOf(base.command, '--partitions'))
-      const size = Number(valueOf(base.command, '--size') ?? 200)
+      const size = Number(valueOf(base.command, '--size') ?? DEFAULT_SIZE)
       const busiest = Math.ceil(perSend / partitions) * size
 
       for (const [name, linger] of [
@@ -488,7 +488,6 @@ describe('Benchmark report clientCompare adapter', () => {
       for (const flag of ['--unawaited', '--concurrency', '--keys', '--headers', '--compression']) {
         expect([flag, valueOf(base.command, flag)]).toEqual([flag, undefined])
       }
-      expect(busiest).toBe(8400)
       expect(busiest).toBeLessThan(PRODUCER_DEFAULTS['@countly/kafkajs'].batchSize)
     })
 
@@ -497,9 +496,10 @@ describe('Benchmark report clientCompare adapter', () => {
       const base = byName('compare-produce-throughput-custom')
       const concurrent = byName('compare-produce-throughput-custom-concurrent')
       const off = byName('compare-produce-throughput-custom-concurrent-idempotent-off')
-      const busiest =
-        Math.ceil(500 / Number(valueOf(base.command, '--partitions'))) *
-        Number(valueOf(base.command, '--size') ?? 200)
+      const partitions = Number(valueOf(base.command, '--partitions'))
+      const size = Number(valueOf(base.command, '--size') ?? DEFAULT_SIZE)
+      const busiest = Math.ceil(BATCH / partitions) * size
+      const twoSendsLeast = Math.floor((2 * BATCH) / partitions) * size
       const { batchSize } = PRODUCER_DEFAULTS['@countly/kafkajs']
 
       expect(concurrent).toEqual({
@@ -522,10 +522,10 @@ describe('Benchmark report clientCompare adapter', () => {
       })
       expect(valueOf(base.command, '--batch')).toBeUndefined()
       expect(busiest).toBeLessThan(batchSize)
-      expect(2 * busiest).toBeGreaterThan(batchSize)
+      expect(twoSendsLeast).toBeGreaterThan(batchSize)
     })
 
-    test('the single-send row times one record per send to one partition, so one Produce request a round is the known count its diagnostic expects, and no other row expects a count', () => {
+    test('the single-send row times one record per send to one partition, so exactly one Produce request in every round, median and maximum, is the known case its diagnostic expects, and no other row expects a count', () => {
       const row = compareRows.find((r) => r.name === 'compare-produce-throughput-single-send')
 
       expect([valueOf(row.command, '--partitions'), valueOf(row.command, '--batch')]).toEqual([
@@ -535,7 +535,10 @@ describe('Benchmark report clientCompare adapter', () => {
       for (const flag of ['--fork-linger', '--fork-idempotent', '--concurrency', '--unawaited']) {
         expect([flag, valueOf(row.command, flag)]).toEqual([flag, undefined])
       }
-      expect(row.diagnostic.expected).toEqual({ produceRequestsPerRoundP50: 1 })
+      expect(row.diagnostic.expected).toEqual({
+        produceRequestsPerRoundP50: 1,
+        produceRequestsPerRoundMax: 1,
+      })
       expect(compareRows.filter((r) => r.diagnostic?.expected).map(({ name }) => name)).toEqual([
         'compare-produce-throughput-single-send',
       ])
@@ -851,7 +854,10 @@ describe('Benchmark report clientCompare adapter', () => {
       }
       const known = {
         ...requests,
-        diagnostic: { ...requests.diagnostic, expected: { produceRequestsPerRoundP50: 1 } },
+        diagnostic: {
+          ...requests.diagnostic,
+          expected: { produceRequestsPerRoundP50: 1, produceRequestsPerRoundMax: 1 },
+        },
       }
       const outputs = [output(100, 30000), output(110, 31000), output(90, 32000)]
       const probeOf = (figures) => output(50, 30500, figures)
@@ -909,26 +915,37 @@ describe('Benchmark report clientCompare adapter', () => {
         ])
       })
 
-      test('a known case expects its exact count on every arm: the count passes, another count is an error row', () => {
-        const figures = (p50) => ({
+      test('a known case expects its exact median and its exact maximum on every arm: one round with another count is an error row even when the median is right', () => {
+        const figures = (p50, max) => ({
           produceRequestsPerRoundP50: p50,
-          produceRequestsPerRoundMax: 4,
+          produceRequestsPerRoundMax: max,
           messagesPerProduceRequest: 1,
         })
+        const reason = (metric, value) =>
+          `${metric} is ${value} where the row's known case expects exactly 1`
 
         for (const armName of ['fork', 'kafkajs@2.2.4']) {
-          expect(diagnosticOf(counted(figures(1), known, armName))[0]).toEqual([
-            'produceRequestsPerRoundP50',
-            'valid',
-            undefined,
+          const exact = counted(figures(1, 1), known, armName)
+          expect(diagnosticOf(exact).slice(0, 2)).toEqual([
+            ['produceRequestsPerRoundP50', 'valid', undefined],
+            ['produceRequestsPerRoundMax', 'valid', undefined],
           ])
-          const wrong = counted(figures(2), known, armName)
-          expect(diagnosticOf(wrong)[0]).toEqual([
+          expect(exact.detail.status).toBe('valid')
+
+          const wrongMedian = counted(figures(2, 2), known, armName)
+          expect(diagnosticOf(wrongMedian)[0]).toEqual([
             'produceRequestsPerRoundP50',
             'error',
-            "produceRequestsPerRoundP50 is 2 where the row's known case expects exactly 1",
+            reason('produceRequestsPerRoundP50', 2),
           ])
-          expect(wrong.detail.status).toBe('error')
+          expect(wrongMedian.detail.status).toBe('error')
+
+          const extraRound = counted(figures(1, 2), known, armName)
+          expect(diagnosticOf(extraRound).slice(0, 2)).toEqual([
+            ['produceRequestsPerRoundP50', 'valid', undefined],
+            ['produceRequestsPerRoundMax', 'error', reason('produceRequestsPerRoundMax', 2)],
+          ])
+          expect(extraRound.detail.status).toBe('error')
         }
       })
     })
