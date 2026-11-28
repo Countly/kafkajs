@@ -2522,6 +2522,16 @@ describe('Producer > send options', () => {
       }
     )
 
+    /** Yields transport turns and advances fake time in small steps until `predicate` holds. */
+    const waitForWithTimers = async (predicate, { step = 10, maxAdvance = 400 } = {}) => {
+      for (let elapsed = 0; elapsed < maxAdvance && !predicate(); elapsed += step) {
+        await tick()
+        if (predicate()) break
+        await jest.advanceTimersByTimeAsync(step)
+      }
+      await waitFor(predicate)
+    }
+
     const startTwoNodeMixedRetry = async (options, onP1Retry) => {
       let releaseP0
       let p0Entered = false
@@ -2662,8 +2672,7 @@ describe('Producer > send options', () => {
           const flushed = rig.producer.flush()
           flushed.catch(() => {})
           await waitFor(() => state.isP0Entered() && state.produceAnswers() === 1)
-          await jest.advanceTimersByTimeAsync(100)
-          await waitFor(() => state.p1Calls() === 2)
+          await waitForWithTimers(() => state.p1Calls() === 2)
 
           await jest.advanceTimersByTimeAsync(3000)
           expect(await older).toMatchObject({
@@ -2734,8 +2743,7 @@ describe('Producer > send options', () => {
           const flushed = rig.producer.flush()
           flushed.catch(() => {})
           await waitFor(() => state.isP0Entered() && state.produceAnswers() === 1)
-          await jest.advanceTimersByTimeAsync(100)
-          await waitFor(() => state.p1Calls() === 2)
+          await waitForWithTimers(() => state.p1Calls() === 2)
 
           state.releaseP1Retry()
           for (let i = 0; i < 10; i += 1) await tick()
