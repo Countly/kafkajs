@@ -1,5 +1,6 @@
 const Encoder = require('../../protocol/encoder')
 const { KafkaJSNonRetriableError } = require('../../errors')
+const privateBytes = require('./privateBytes')
 
 /**
  * The protocol names a classic member offers in one JoinGroup, each bound to the assigner that
@@ -54,7 +55,7 @@ class AssignerOffers {
       const { name, metadata } = offerOf(assigner)
       return Object.freeze({
         name,
-        metadata: Buffer.isBuffer(metadata) ? Buffer.from(metadata) : metadata,
+        metadata: privateBytes(metadata),
       })
     })
     return new AssignerOffers(assigners, rows)

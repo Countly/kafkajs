@@ -11,15 +11,22 @@ const AssignerOffers = require('../groupProtocol/assignerOffers')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const cooperativeSticky = require('../assigners/cooperativeStickyAssigner')
 const ConsumerGroup = require('../consumerGroup')
+const RebalanceCoordinator = require('../rebalanceCoordinator')
+const PollTimer = require('../pollTimer')
 const IdleWait = require('../idleWait')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const {
-  events: { GROUP_JOIN },
+  events: { GROUP_JOIN, PARTITIONS_REVOKED },
 } = require('../instrumentationEvents')
 const { newLogger } = require('testHelpers')
 const Generation = require('../../producer/generation')
 const GroupOwnership = require('../groupOwnership')
-const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSNonRetriableError,
+  KafkaJSPartialMessageError,
+} = require('../../errors')
+const syncGroupV5 = require('../../protocol/requests/syncGroup/v5/request')
 const { createErrorFromCode } = require('../../protocol/error')
 const sleep = require('../../utils/sleep')
 
@@ -982,6 +989,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
    *   counted from 1; the plain selection of `selected` when absent
    * @param {(broker: object) => void} [options.prepare] called with the real broker before the round
    * @param {number} [options.partitions=0] how many partitions the cluster knows for each topic
+   * @param {object} [options.logger] logger passed to the protocol
    * @returns {Promise<{ outcome: Promise<object>, bodyOf: Function, protocol: ClassicGroupProtocol,
    *   beforeSync: jest.Mock }>} the round's result, the reader of the frames written, the member
    *   and the `beforeSync` callback the round was given
@@ -994,6 +1002,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       joinAnswers = () => joinGroupResponse(selected),
       prepare = () => {},
       partitions = 0,
+      logger = newLogger(),
     } = {}
   ) => {
     let joins = 0
@@ -1019,7 +1028,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       assigners,
       mode,
       instrumentationEmitter: new InstrumentationEventEmitter(),
-      logger: newLogger(),
+      logger,
     })
     const beforeSync = jest.fn()
     const outcome = protocol.rebalance({
@@ -1122,6 +1131,56 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
     expect(other.assign).not.toHaveBeenCalled()
   })
 
+  it('copies offer metadata into private unpooled storage independent of valueOf and SharedArrayBuffer', async () => {
+    const encoded = MemberMetadata.encode({ version: 0, topics: [TOPICS[0]] })
+    const exactBacking = new ArrayBuffer(encoded.length)
+    new Uint8Array(exactBacking).set(encoded)
+    const aliasedOffer = Buffer.from(exactBacking)
+    Object.defineProperty(aliasedOffer, 'valueOf', { value: () => exactBacking })
+
+    const sharedBacking = new SharedArrayBuffer(encoded.length)
+    new Uint8Array(sharedBacking).set(encoded)
+    const sharedOffer = Buffer.from(sharedBacking)
+
+    const first = {
+      name: 'first',
+      protocol: () => ({ name: 'first-offer', metadata: aliasedOffer }),
+      assign: assigns(),
+    }
+    const second = {
+      name: 'second',
+      protocol: () => ({ name: 'second-offer', metadata: sharedOffer }),
+      assign: assigns(),
+    }
+
+    const { outcome, bodyOf } = await roundSelecting([first, second], 'first-offer', {
+      joinAnswers: (joinNumber) => {
+        if (joinNumber > 1) return joinGroupResponse('first-offer')
+        new Uint8Array(exactBacking).fill(0)
+        new Uint8Array(sharedBacking).fill(0)
+        return joinResponse({ errorCode: 79, leaderId: '', memberId: 'assigned-id', members: [] })
+      },
+    })
+
+    await expect(outcome).resolves.toMatchObject({ assignment: expect.any(Object) })
+    const { body } = bodyOf(apiKeys.JoinGroup)
+    const decoder = new Decoder(body)
+    decoder.readString()
+    decoder.readInt32()
+    decoder.readInt32()
+    decoder.readString()
+    decoder.readString()
+    decoder.readString()
+    const sentProtocols = decoder.readArray((d) => ({
+      name: d.readString(),
+      metadata: d.readBytes(),
+    }))
+    expect(sentProtocols).toEqual([
+      { name: 'first-offer', metadata: encoded },
+      { name: 'second-offer', metadata: encoded },
+    ])
+  })
+
   describe('the leader checks every cooperative plan against the partitions members report owning', () => {
     const A = MEMBER_ID
     const B = 'golden-member-2'
@@ -1208,6 +1267,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       mode = COOPERATIVE,
       partitions = 2,
       prepare,
+      logger,
     }) => {
       const members = Object.entries(claims).map(([memberId, claim]) => ({
         memberId,
@@ -1219,6 +1279,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         mode,
         partitions,
         prepare,
+        logger,
         joinAnswers: () => joinResponse({ protocolName: name, members }),
       })
     }
@@ -1254,7 +1315,12 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
     }
 
-    /** @returns {Array<Array<*>>} each case once per broker member order, the order second */
+    /**
+     * Expands a table of `[title, ...rest]` cases into `[title, order, ...rest]` for both broker
+     * member orders (`'as listed'` and `'reversed'`).
+     * @param {Array<[string, ...*]>} cases each row starts with its case label
+     * @returns {Array<[string, string, ...*]>} each case once per broker member order, the order second
+     */
     const inBothOrders = (cases) =>
       cases.flatMap(([title, ...rest]) => ORDERS.map((order) => [title, order, ...rest]))
 
@@ -1414,8 +1480,10 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         'writes a plan that keeps a partition with a member whose subscription ends in an unreadable rack, members %s',
         async (order) => {
           const rows = planOf({ [A]: [0], [B]: [1] })
+          const broken = brokenRack()
+          expect(() => MemberMetadata.decode(broken)).toThrow(KafkaJSPartialMessageError)
           const members = [
-            { memberId: A, groupInstanceId: null, metadata: brokenRack() },
+            { memberId: A, groupInstanceId: null, metadata: broken },
             { memberId: B, groupInstanceId: null, metadata: subscription() },
           ]
           if (order === 'reversed') members.reverse()
@@ -1428,6 +1496,56 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             }),
             rows
           )
+        }
+      )
+
+      test.each(ORDERS)(
+        'refuses a plan that hands a partition away from a member whose subscription ends in an unreadable rack, members %s, and writes no SyncGroup',
+        async (order) => {
+          const rows = planOf({ [A]: [], [B]: [0, 1] })
+          const members = [
+            { memberId: A, groupInstanceId: null, metadata: brokenRack() },
+            { memberId: B, groupInstanceId: null, metadata: subscription() },
+          ]
+          if (order === 'reversed') members.reverse()
+
+          await expectRefused(
+            roundSelecting([returning('custom', rows)], 'custom', {
+              mode: COOPERATIVE,
+              partitions: 2,
+              joinAnswers: () => joinResponse({ protocolName: 'custom', members }),
+            }),
+            `${TOPIC}-0 to ${B} while ${A} still owns it`
+          )
+        }
+      )
+
+      test.each(ORDERS)(
+        'refuses a cooperative round when a member has a truncated owned-partitions count, members %s, and writes no SyncGroup',
+        async (order) => {
+          const truncatedOwned = Buffer.concat([
+            new Encoder().writeInt16(1).writeArray([TOPIC]).writeBytes(Buffer.alloc(0)).buffer,
+            Buffer.from([0x00, 0x00]),
+          ])
+          const rows = planOf({ [A]: [], [B]: [0] })
+          const members = [
+            { memberId: A, groupInstanceId: null, metadata: truncatedOwned },
+            { memberId: B, groupInstanceId: null, metadata: subscription() },
+          ]
+          if (order === 'reversed') members.reverse()
+
+          const { outcome, bodyOf, beforeSync } = await roundSelecting(
+            [returning('custom', rows)],
+            'custom',
+            {
+              mode: COOPERATIVE,
+              partitions: 2,
+              joinAnswers: () => joinResponse({ protocolName: 'custom', members }),
+            }
+          )
+          await expect(outcome).rejects.toBeInstanceOf(KafkaJSPartialMessageError)
+          expect(beforeSync).not.toHaveBeenCalled()
+          expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
         }
       )
     })
@@ -1466,6 +1584,62 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             }),
             planOf({ [WRITTEN]: [0] }).concat(planOf({ [WRITTEN]: [0, 1] }))
           )
+        }
+      )
+
+      test.each(ORDERS)(
+        'keeps two distinct supplementary-character member ids distinct through SyncGroup v3 and v5, members %s',
+        async (order) => {
+          const FIRST = 'golden-member-\u{1F600}'
+          const SECOND = 'golden-member-\u{1F601}'
+          expect(Encoder.sentForm(FIRST)).toBe(FIRST)
+          expect(Encoder.sentForm(SECOND)).toBe(SECOND)
+
+          const validRows = planOf({ [FIRST]: [0], [SECOND]: [1] })
+          await expectWritten(
+            leaderRound({
+              assigner: returning('custom', validRows),
+              name: 'custom',
+              claims: { [FIRST]: { owned: [0] }, [SECOND]: {} },
+              order,
+            }),
+            validRows
+          )
+
+          const duplicateRows = planOf({ [FIRST]: [0], [SECOND]: [0] })
+          await expectRefused(
+            leaderRound({
+              assigner: returning('custom', duplicateRows),
+              name: 'custom',
+              claims: { [FIRST]: { owned: [0] }, [SECOND]: {} },
+              order,
+            }),
+            `${TOPIC}-0 to ${SECOND} while ${FIRST} is assigned it too`
+          )
+
+          const v5 = await syncGroupV5({
+            groupId: GROUP_ID,
+            generationId: GENERATION_ID,
+            memberId: FIRST,
+            groupInstanceId: null,
+            protocolType: 'consumer',
+            protocolName: 'custom',
+            groupAssignment: validRows,
+          }).encode()
+          const decoder = new Decoder(v5.buffer)
+          decoder.readUVarIntString()
+          decoder.readInt32()
+          decoder.readUVarIntString()
+          decoder.readUVarIntString()
+          decoder.readUVarIntString()
+          decoder.readUVarIntString()
+          const v5Rows = decoder.readUVarIntArray((row) => {
+            const memberId = row.readUVarIntString()
+            const memberAssignment = row.readUVarIntBytes()
+            row.readTaggedFields()
+            return { memberId, memberAssignment }
+          })
+          expect(v5Rows).toEqual(validRows)
         }
       )
     })
@@ -1577,92 +1751,142 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             initialRebalanceDelay: 1000,
           })
           try {
-            /** @returns {ClassicGroupProtocol} a cooperative static member claiming `TOPIC` 0 */
-            const member = (groupInstanceId) => {
+            /**
+             * Builds a real cooperative `ConsumerGroup` and `RebalanceCoordinator` wired to the
+             * coordinator double, seeded as owning `TOPIC` 0 so both members claim it in round 1.
+             * @param {string} groupInstanceId static member id for this member
+             * @returns {{ group: ConsumerGroup, rebalanceCoordinator: RebalanceCoordinator,
+             *   revokedEvents: object[] }}
+             */
+            const createMember = (groupInstanceId) => {
               const { broker } = coordinator.connect()
-              const protocol = new ClassicGroupProtocol({
-                cluster: {
-                  findGroupCoordinator: async () => broker,
-                  refreshMetadata: async () => {},
-                  findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
-                },
+              const committedOffsets = {}
+              const emitter = new InstrumentationEventEmitter()
+              const revokedEvents = []
+              emitter.addListener(PARTITIONS_REVOKED, (event) => revokedEvents.push(event))
+              const logger = newLogger()
+              const cluster = {
+                findGroupCoordinator: async () => broker,
+                refreshMetadata: async () => {},
+                refreshMetadataIfNecessary: async () => {},
+                committedOffsets: () => committedOffsets,
+                topicId: () => undefined,
+                findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
+                allowAutoTopicCreation: false,
+              }
+              const group = new ConsumerGroup({
+                cluster,
                 groupId: GROUP_ID,
                 groupInstanceId,
+                topics: [TOPIC],
+                topicConfigurations: { [TOPIC]: {} },
+                logger,
+                instrumentationEmitter: emitter,
+                assigners: [cooperativeSticky({ cluster })],
                 sessionTimeout: SESSION_TIMEOUT,
                 rebalanceTimeout: REBALANCE_TIMEOUT,
-                assigners: [cooperativeSticky({ cluster: {} })],
-                mode: COOPERATIVE,
-                instrumentationEmitter: new InstrumentationEventEmitter(),
-                logger: newLogger(),
+                maxBytesPerPartition: 1048576,
+                minBytes: 1,
+                maxBytes: 1048576,
+                maxWaitTimeInMs: 100,
+                autoCommit: false,
+                autoCommitInterval: null,
+                autoCommitThreshold: null,
+                isolationLevel: 0,
+                rackId: '',
+                checkCrcs: true,
+                rebalanceProtocol: COOPERATIVE,
+                metadataMaxAge: 300000,
+                retry: { retries: 0 },
               })
-              protocol.setOwned([{ topic: TOPIC, partitions: [0] }])
-              return protocol
-            }
-            const members = { a: member('a'), b: member('b') }
-            const joining = order === 'as listed' ? ['a', 'b'] : ['b', 'a']
-            const rebalance = (instance) =>
-              members[instance].rebalance({
-                topics: [TOPIC],
-                topicsSubscribed: [TOPIC],
-                beforeSync: () => {},
-                round: realRound(),
+              const heartbeatManager = {
+                ensureStarted: jest.fn(),
+                stop: jest.fn(),
+                disable: jest.fn(),
+                enable: jest.fn(),
+              }
+              const rebalanceCoordinator = new RebalanceCoordinator({
+                runner: { stopRequested: false, onCrash: jest.fn() },
+                consumerGroup: group,
+                fetchManager: {
+                  start: jest.fn(async () => {}),
+                  stop: jest.fn(async () => {}),
+                  getFetchers: jest.fn(() => []),
+                },
+                heartbeatManager,
+                pollTimer: new PollTimer({ pollDeadline: REBALANCE_TIMEOUT }),
+                instrumentationEmitter: emitter,
+                logger,
+                groupId: GROUP_ID,
               })
-            /** Applies an assignment the way the consumer does: narrow, then set what was applied. */
-            const apply = (instance, { assignment }) => {
-              const applied = Object.entries(assignment).map(([topic, partitions]) => ({
-                topic,
-                partitions,
-              }))
-              members[instance].narrowOwned(applied)
-              members[instance].setOwned(applied)
-            }
-            /** @returns {string[]} the members the last leader SyncGroup gave `TOPIC` 0 */
-            const holders = () => {
-              const plans = coordinator.accepted.filter(
-                ({ api, request }) =>
-                  api === 'SyncGroup' && (request.groupAssignment ?? []).length > 0
-              )
-              const { groupAssignment } = plans[plans.length - 1].request
-              return groupAssignment
-                .filter(({ memberAssignment }) =>
-                  (MemberAssignment.decode(memberAssignment).assignment[TOPIC] ?? []).includes(0)
-                )
-                .map(({ memberId }) => memberId)
+              group.attach({ rebalanceCoordinator, heartbeatManager })
+              group.groupMembership.setOwned([{ topic: TOPIC, partitions: [0] }])
+              return { group, rebalanceCoordinator, revokedEvents }
             }
 
-            // Both claim the partition at one generation, so the leader withholds it from both.
-            const first = {}
+            /**
+             * Reads the member ids assigned `TOPIC` 0 in each leader SyncGroup request so far.
+             * @returns {string[][]} one list of recipient member ids per leader SyncGroup round
+             */
+            const planHoldersByRound = () =>
+              coordinator.accepted
+                .filter(
+                  ({ api, request }) =>
+                    api === 'SyncGroup' && (request.groupAssignment ?? []).length > 0
+                )
+                .map(({ request }) =>
+                  request.groupAssignment
+                    .filter(({ memberAssignment }) =>
+                      (MemberAssignment.decode(memberAssignment).assignment[TOPIC] ?? []).includes(
+                        0
+                      )
+                    )
+                    .map(({ memberId }) => memberId)
+                )
+
+            const members = { a: createMember('a'), b: createMember('b') }
+            const joining = order === 'as listed' ? ['a', 'b'] : ['b', 'a']
+
+            // Both claim TOPIC-0 at the same generation. Round 1 withholds it from both; each
+            // member's real apply revokes it and its RebalanceCoordinator schedules round 2.
+            const chains = {}
             for (const instance of joining) {
-              first[instance] = rebalance(instance)
-              first[instance].catch(() => {})
+              chains[instance] = members[instance].rebalanceCoordinator.runRound(null, 'initial')
+              chains[instance].catch(() => {})
               await coordinator.whenAccepted(
                 'JoinGroup',
                 ({ groupInstanceId }) => groupInstanceId === instance
               )
             }
             jest.advanceTimersByTime(3000)
-            for (const instance of joining) apply(instance, await first[instance])
-            expect(holders()).toEqual([])
-            expect(members.a.owned()).toEqual([])
-            expect(members.b.owned()).toEqual([])
+            await Promise.all(joining.map((instance) => chains[instance]))
 
-            // Both rejoin without the claim, and the leader hands the partition to one of them.
-            const joinsBefore = coordinator.accepted.filter(({ api }) => api === 'JoinGroup').length
-            const second = await Promise.all(joining.map(rebalance))
-            const rejoins = coordinator.accepted
-              .filter(({ api }) => api === 'JoinGroup')
-              .slice(joinsBefore)
-            expect(rejoins).toHaveLength(2)
-            for (const { request } of rejoins) {
+            const joins = coordinator.accepted.filter(({ api }) => api === 'JoinGroup')
+            expect(joins).toHaveLength(4)
+            for (const { request } of joins.slice(0, 2)) {
+              expect(
+                MemberMetadata.readOwnedPartitions(request.groupProtocols[0].metadata)
+              ).toEqual([{ topic: TOPIC, partitions: [0] }])
+            }
+            for (const { request } of joins.slice(2)) {
               expect(
                 MemberMetadata.readOwnedPartitions(request.groupProtocols[0].metadata)
               ).toEqual([])
             }
-            expect(holders()).toHaveLength(1)
-            const received = second.filter(({ assignment }) =>
-              (assignment[TOPIC] ?? []).includes(0)
+
+            const rounds = planHoldersByRound()
+            expect(rounds).toHaveLength(2)
+            expect(rounds[0]).toEqual([])
+            expect(rounds[1]).toHaveLength(1)
+
+            expect(members.a.revokedEvents).toHaveLength(1)
+            expect(members.b.revokedEvents).toHaveLength(1)
+            const finalHolders = ['a', 'b'].filter((instance) =>
+              members[instance].group
+                .assigned()
+                .some(({ topic, partitions }) => topic === TOPIC && partitions.includes(0))
             )
-            expect(received).toHaveLength(1)
+            expect(finalHolders).toHaveLength(1)
           } finally {
             await coordinator.close()
             jest.useRealTimers()
@@ -1893,6 +2117,184 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           }
 
           await expectWritten(round, checked)
+        }
+      )
+
+      test.each(ORDERS)(
+        'writes the plan it checked when a returned Buffer exposes its ArrayBuffer through valueOf or uses a SharedArrayBuffer while the send is held, members %s',
+        async (order) => {
+          const checked = planOf({ [A]: [0], [B]: [1] })
+          const takeover = planOf({ [B]: [0, 1] })[0].memberAssignment
+
+          const exactBacking = new ArrayBuffer(checked[0].memberAssignment.length)
+          new Uint8Array(exactBacking).set(checked[0].memberAssignment)
+          const aliasedBuffer = Buffer.from(exactBacking)
+          Object.defineProperty(aliasedBuffer, 'valueOf', { value: () => exactBacking })
+
+          const sharedBacking = new SharedArrayBuffer(checked[1].memberAssignment.length)
+          new Uint8Array(sharedBacking).set(checked[1].memberAssignment)
+          const sharedBuffer = Buffer.from(sharedBacking)
+
+          const rows = [
+            { memberId: A, memberAssignment: aliasedBuffer },
+            { memberId: B, memberAssignment: sharedBuffer },
+          ]
+          const hold = holdingSyncGroup()
+          const claims = { [A]: { owned: [0] }, [B]: { owned: [1] } }
+
+          const round = await leaderRound({
+            assigner: returning('custom', rows),
+            name: 'custom',
+            claims,
+            order,
+            prepare: hold.prepare,
+          })
+
+          try {
+            await hold.reached
+            new Uint8Array(exactBacking).fill(0)
+            new Uint8Array(sharedBacking).set(takeover.subarray(0, sharedBacking.byteLength))
+          } finally {
+            hold.release()
+          }
+
+          await expectWritten(round, checked)
+        }
+      )
+
+      test.each(ORDERS)(
+        'does not touch returned rows or expose private plan buffers to a DEBUG logger after validation, members %s',
+        async (order) => {
+          const base = planOf({ [A]: [0], [B]: [1] })
+          const toJSONSpy = jest.fn(() => 'should-not-run')
+          const rawRows = base.map((row) => ({ ...row, toJSON: toJSONSpy }))
+          let postCaptureReads = 0
+          let captured = false
+          const proxied = new Proxy(rawRows, {
+            get(target, prop, receiver) {
+              if (captured) postCaptureReads += 1
+              return Reflect.get(target, prop, receiver)
+            },
+          })
+
+          const loggedPayloads = []
+          const logger = newLogger()
+          logger.debug = jest.fn((message, payload) => {
+            if (message === 'Group assignment') {
+              captured = true
+              JSON.stringify(payload)
+              loggedPayloads.push(payload)
+            }
+          })
+
+          const assigner = {
+            ...returning('custom', proxied),
+            assign: jest.fn(async () => proxied),
+          }
+          const claims = { [A]: { owned: [0] }, [B]: { owned: [1] } }
+
+          await expectWritten(
+            leaderRound({ assigner, name: 'custom', claims, order, logger }),
+            base
+          )
+          expect(toJSONSpy).not.toHaveBeenCalled()
+          expect(postCaptureReads).toBe(0)
+          expect(loggedPayloads).toHaveLength(1)
+          for (const entry of loggedPayloads[0].assignment) {
+            expect(Buffer.isBuffer(entry.memberAssignment)).toBe(false)
+            expect(typeof entry.memberId).toBe('string')
+            expect(typeof entry.memberAssignmentBytes).toBe('number')
+          }
+        }
+      )
+
+      test.each(
+        inBothOrders([
+          ['eager', EAGER],
+          ['cooperative', COOPERATIVE],
+        ])
+      )(
+        'writes a map-capable non-array plan without leaking private buffers in %s mode, members %s',
+        async (_label, order, mode) => {
+          const rows = planOf({ [A]: [0], [B]: [1] })
+          const checked = rows.map((row) => ({
+            ...row,
+            memberAssignment: Buffer.from(row.memberAssignment),
+          }))
+          const mapOutputs = []
+          const collection = {
+            map(fn) {
+              const out = rows.map(fn)
+              mapOutputs.push(out)
+              return out
+            },
+          }
+          const assigner = {
+            ...returning('custom', collection),
+            supportedProtocols: () => [mode],
+          }
+          const hold = holdingSyncGroup()
+          const claims = { [A]: { owned: [0] }, [B]: { owned: [1] } }
+
+          const round = await leaderRound({
+            assigner,
+            name: 'custom',
+            claims,
+            order,
+            mode,
+            prepare: hold.prepare,
+          })
+
+          try {
+            await hold.reached
+            for (const row of rows) row.memberAssignment.fill(0)
+          } finally {
+            hold.release()
+          }
+
+          await expectWritten(round, checked)
+          expect(mapOutputs).toEqual([[null, null]])
+        }
+      )
+
+      test.each(ORDERS)(
+        'refuses a non-mappable plan before beforeSync in eager mode, members %s',
+        async (order) => {
+          const nonMappable = { 0: planOf({ [A]: [0] })[0], length: 1 }
+          const assigner = {
+            ...returning('custom', nonMappable),
+            supportedProtocols: () => ['eager'],
+          }
+          const { outcome, bodyOf, beforeSync } = await leaderRound({
+            assigner,
+            name: 'custom',
+            claims: { [A]: {}, [B]: {} },
+            order,
+            mode: EAGER,
+          })
+
+          await expect(outcome).rejects.toBeInstanceOf(TypeError)
+          expect(beforeSync).not.toHaveBeenCalled()
+          expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
+        }
+      )
+
+      test.each(ORDERS)(
+        'refuses a plan row whose memberId is not a string before beforeSync, members %s',
+        async (order) => {
+          const badRows = [
+            { memberId: null, memberAssignment: planOf({ [A]: [0] })[0].memberAssignment },
+          ]
+          const { outcome, bodyOf, beforeSync } = await leaderRound({
+            assigner: returning('custom', badRows),
+            name: 'custom',
+            claims: { [A]: {}, [B]: {} },
+            order,
+          })
+
+          await expect(outcome).rejects.toBeInstanceOf(TypeError)
+          expect(beforeSync).not.toHaveBeenCalled()
+          expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
         }
       )
     })

@@ -16,6 +16,7 @@ const {
 const { EAGER, COOPERATIVE } = require('./interface')
 const AssignerOffers = require('./assignerOffers')
 const OwnedPartitionClaims = require('./ownedPartitionClaims')
+const privateBytes = require('./privateBytes')
 const LeaderUnionWatch = require('../leaderUnionWatch')
 const CoordinatorLookup = require('../coordinatorLookup')
 const {
@@ -48,32 +49,64 @@ const losesCoordinator = (error) =>
   isStaleCoordinator(error)
 
 /**
- * The leader's own copy of the plan an assigner returned, read once and synchronously: a new
- * plain array of new rows, built by index so no `map`, iterator or species of the returned array
- * runs, with each assignment `Buffer` copied, so nothing the assigner keeps can change the plan
- * that is checked and written. A member id is kept in the form the request writes it
- * (`Encoder.sentForm`), and any other non-null assignment becomes the bytes the encoder writes for
- * it, its string in UTF-8, so the check sees exactly what is sent.
- * @param {Array<{ memberId: string, memberAssignment: Buffer|string|null }>} rows as returned
+ * Captures one assignment row into a plain object with a normalized wire member id and private
+ * unpooled assignment bytes.
+ * @param {{ memberId: string, memberAssignment: Buffer|string|null }} row
+ * @returns {{ memberId: string, memberAssignment: Buffer|null }}
+ * @throws {TypeError} when `row` is not an object or `memberId` is not a string
+ */
+const capturePlanRow = (row) => {
+  if (row == null || typeof row !== 'object') {
+    throw new TypeError('Each assignment row must be an object')
+  }
+  const { memberId, memberAssignment } = row
+  if (typeof memberId !== 'string') {
+    throw new TypeError('Each assignment row must have a string memberId')
+  }
+  return {
+    memberId: Encoder.sentForm(memberId),
+    memberAssignment: privateBytes(memberAssignment),
+  }
+}
+
+/**
+ * The leader's own copy of the plan an assigner returned, read once and synchronously into a new
+ * plain array of plain rows with private unpooled `Buffer` storage, so nothing the assigner keeps
+ * (including a `Buffer` subclass, a retained pool slab or a `SharedArrayBuffer`) can change the
+ * plan that is checked and written.
+ *
+ * Real arrays are read by index so no overridden `map`, iterator or species on the returned array
+ * runs. Non-array collections that supply a `map` returning an array — which kafkajs 2.2.4's
+ * SyncGroup encoder accepted — are captured through a single synchronous `map` pass whose callback
+ * stores each copied row in the leader's own array and returns `null`, so the collection never
+ * receives a reference to the private plan or its buffers and is never touched again.
+ *
+ * @param {Array<{ memberId: string, memberAssignment: Buffer|string|null }> |
+ *   { map: (fn: (row: object) => null) => unknown[] }} rows as returned by the assigner
  * @returns {Array<{ memberId: string, memberAssignment: Buffer|null }>}
- * @throws {TypeError} when `rows` is not an array, which no SyncGroup encoder can write
+ * @throws {TypeError} when `rows` is neither an array nor a collection whose `map` returns an
+ *   array, or when any row is not an object or lacks a string `memberId`
  */
 const ownPlan = (rows) => {
-  if (!Array.isArray(rows)) {
+  if (Array.isArray(rows)) {
+    const plan = new Array(rows.length)
+    for (let index = 0; index < plan.length; index++) {
+      plan[index] = capturePlanRow(rows[index])
+    }
+    return plan
+  }
+
+  if (rows == null || typeof rows.map !== 'function') {
     throw new TypeError('A partition assigner must return an array of member assignments')
   }
 
-  const plan = new Array(rows.length)
-  for (let index = 0; index < plan.length; index++) {
-    const { memberId, memberAssignment } = rows[index]
-    plan[index] = {
-      memberId: Encoder.sentForm(memberId),
-      memberAssignment: Buffer.isBuffer(memberAssignment)
-        ? Buffer.from(memberAssignment)
-        : memberAssignment == null
-          ? memberAssignment
-          : Buffer.from(String(memberAssignment), 'utf8'),
-    }
+  const plan = []
+  const mapped = rows.map((row) => {
+    plan.push(capturePlanRow(row))
+    return null
+  })
+  if (!Array.isArray(mapped)) {
+    throw new TypeError('A partition assigner must return an array of member assignments')
   }
   return plan
 }
@@ -599,7 +632,8 @@ module.exports = class ClassicGroupProtocol {
 
   /**
    * Builds the leader union and its authoritative partition snapshot. A member whose subscription
-   * cannot be read adds no topic.
+   * is absent or shorter than its two-byte version header adds no topic; a truncated or malformed
+   * topic list throws `KafkaJSPartialMessageError`.
    * @param {object[]} members decoded JoinGroup members
    * @param {string[]} topicsSubscribed leader subscription, never mutated
    * @param {object} round captured run/attempt, guard and remaining-time wait
@@ -737,7 +771,10 @@ module.exports = class ClassicGroupProtocol {
         groupId,
         generationId,
         groupProtocol,
-        assignment: returned,
+        assignment: assignment.map(({ memberId: assignedMemberId, memberAssignment }) => ({
+          memberId: assignedMemberId,
+          memberAssignmentBytes: memberAssignment === null ? 0 : memberAssignment.length,
+        })),
         topics: topicsSubscribed,
       })
     }

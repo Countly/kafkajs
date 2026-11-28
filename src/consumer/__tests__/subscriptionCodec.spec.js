@@ -1,5 +1,7 @@
 const { MemberMetadata } = require('../assignerProtocol')
+const Encoder = require('../../protocol/encoder')
 const Decoder = require('../../protocol/decoder')
+const { KafkaJSPartialMessageError } = require('../../errors')
 
 const TOPICS = ['topic-a', 'topic-b']
 const USER_DATA = Buffer.from([1, 2, 3, 4])
@@ -186,6 +188,160 @@ describe('Consumer > subscription codec', () => {
 
       expect(() => decodeAs224(bytes)).not.toThrow()
       expect(decodeAs224(bytes)).toEqual({ version: 3, topics: TOPICS, userData: USER_DATA })
+    })
+  })
+
+  describe('partial readers (readTopics and readOwnedPartitions)', () => {
+    it('returns empty owned partitions for version 0 without reading userData', () => {
+      // Valid v0 version + topics followed by a huge unreadable userData length (0x7fffffff).
+      const bytes = new Encoder().writeInt16(0).writeArray(TOPICS).writeInt32(0x7fffffff).buffer
+
+      expect(MemberMetadata.readTopics(bytes)).toEqual(TOPICS)
+      expect(MemberMetadata.readOwnedPartitions(bytes)).toEqual([])
+      expect(() => MemberMetadata.decode(bytes)).toThrow(KafkaJSPartialMessageError)
+    })
+
+    it('accepts a legacy v1 subscription ending right after userData as owning nothing', () => {
+      const shipped = Buffer.from(require('./fixtures/roundRobinAssigner/memberMetadata.json'))
+
+      expect(MemberMetadata.readTopics(shipped)).toEqual(['topic-test'])
+      expect(MemberMetadata.readOwnedPartitions(shipped)).toEqual([])
+    })
+
+    it('reads owned partitions from v1, v2 and v3 subscriptions, including null userData and a broken rack', () => {
+      const v1 = MemberMetadata.encode({
+        version: 1,
+        topics: TOPICS,
+        userData: null,
+        ownedPartitions: [{ topic: 'topic-a', partitions: [0, 2] }],
+      })
+      const v2 = MemberMetadata.encode({
+        version: 2,
+        topics: TOPICS,
+        userData: USER_DATA,
+        ownedPartitions: [{ topic: 'topic-b', partitions: [1] }],
+        generationId: 7,
+      })
+      const v3BrokenRack = Buffer.concat([
+        MemberMetadata.encode({
+          version: 2,
+          topics: TOPICS,
+          userData: null,
+          ownedPartitions: [{ topic: 'topic-a', partitions: [3] }],
+          generationId: 9,
+        }),
+        Buffer.from([0x00, 0x02, 0x61]),
+      ])
+      v3BrokenRack.writeInt16BE(3, 0)
+
+      expect(MemberMetadata.readOwnedPartitions(v1)).toEqual([
+        { topic: 'topic-a', partitions: [0, 2] },
+      ])
+      expect(MemberMetadata.readOwnedPartitions(v2)).toEqual([
+        { topic: 'topic-b', partitions: [1] },
+      ])
+      expect(MemberMetadata.readTopics(v3BrokenRack)).toEqual(TOPICS)
+      expect(MemberMetadata.readOwnedPartitions(v3BrokenRack)).toEqual([
+        { topic: 'topic-a', partitions: [3] },
+      ])
+      expect(() => MemberMetadata.decode(v3BrokenRack)).toThrow(KafkaJSPartialMessageError)
+    })
+
+    it.each([1, 2, 3])(
+      'rejects a v1 subscription with a truncated %i-byte owned-partitions count',
+      (trailingBytes) => {
+        const legacyV1 = new Encoder()
+          .writeInt16(1)
+          .writeArray(['topic-a'])
+          .writeBytes(Buffer.alloc(0)).buffer
+        const truncated = Buffer.concat([legacyV1, Buffer.alloc(trailingBytes)])
+
+        expect(() => MemberMetadata.readOwnedPartitions(truncated)).toThrow(
+          KafkaJSPartialMessageError
+        )
+      }
+    )
+
+    it.each([2, 3])(
+      'rejects a v%i subscription that ends right after userData with no owned-partitions count',
+      (version) => {
+        const prefixOnly = new Encoder()
+          .writeInt16(version)
+          .writeArray(['topic-a'])
+          .writeBytes(Buffer.alloc(0)).buffer
+
+        expect(() => MemberMetadata.readOwnedPartitions(prefixOnly)).toThrow(
+          KafkaJSPartialMessageError
+        )
+      }
+    )
+
+    it('rejects null array counts, null topic names, huge lengths and truncated prefixes or rows', () => {
+      const nullTopics = new Encoder().writeInt16(1).writeInt32(-1).writeInt32(-1).buffer
+      const nullTopicName = new Encoder()
+        .writeInt16(1)
+        .writeInt32(1)
+        .writeInt16(-1)
+        .writeInt32(-1)
+        .writeInt32(0).buffer
+      const hugeUserData = new Encoder()
+        .writeInt16(1)
+        .writeArray(['topic-a'])
+        .writeInt32(0x7fffffff).buffer
+      const negativeUserData = new Encoder()
+        .writeInt16(1)
+        .writeArray(['topic-a'])
+        .writeInt32(-2).buffer
+      const nullOwnedArray = new Encoder()
+        .writeInt16(1)
+        .writeArray(['topic-a'])
+        .writeInt32(-1)
+        .writeInt32(-1).buffer
+      const hugeOwnedArray = new Encoder()
+        .writeInt16(1)
+        .writeArray(['topic-a'])
+        .writeInt32(-1)
+        .writeInt32(0x7fffffff).buffer
+      const nullOwnedTopic = new Encoder()
+        .writeInt16(1)
+        .writeArray(['topic-a'])
+        .writeInt32(-1)
+        .writeInt32(1)
+        .writeInt16(-1)
+        .writeInt32(0).buffer
+      const nullOwnedPartitions = new Encoder()
+        .writeInt16(1)
+        .writeArray(['topic-a'])
+        .writeInt32(-1)
+        .writeInt32(1)
+        .writeString('topic-a')
+        .writeInt32(-1).buffer
+      const truncatedPartition = Buffer.concat([
+        new Encoder()
+          .writeInt16(1)
+          .writeArray(['topic-a'])
+          .writeInt32(-1)
+          .writeInt32(1)
+          .writeString('topic-a')
+          .writeInt32(1).buffer,
+        Buffer.from([0x00, 0x00]),
+      ])
+
+      expect(() => MemberMetadata.readTopics(nullTopics)).toThrow(KafkaJSPartialMessageError)
+      expect(() => MemberMetadata.readTopics(nullTopicName)).toThrow(KafkaJSPartialMessageError)
+      for (const bad of [
+        nullTopics,
+        nullTopicName,
+        hugeUserData,
+        negativeUserData,
+        nullOwnedArray,
+        hugeOwnedArray,
+        nullOwnedTopic,
+        nullOwnedPartitions,
+        truncatedPartition,
+      ]) {
+        expect(() => MemberMetadata.readOwnedPartitions(bad)).toThrow(KafkaJSPartialMessageError)
+      }
     })
   })
 })
