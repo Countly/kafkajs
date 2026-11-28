@@ -10,7 +10,6 @@ const { events } = require('../instrumentationEvents')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { stampHeartbeatFatal } = require('../rebalanceErrorContract')
 const {
-  isStaleMembershipVerdict,
   learnOwnershipLoss,
   pollIntervalExceededError,
   stampGeneration,
@@ -26,7 +25,7 @@ const {
   KafkaJSRebalanceNotConvergedError,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
-const { MemberMetadata } = require('../assignerProtocol')
+const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
 const { newLogger, waitFor } = require('testHelpers')
 
 const ILLEGAL_GENERATION = 22
@@ -2984,37 +2983,94 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
   })
 
   it('carries bounded generation and membership attribution into real classic ownership loss and member-id recovery', async () => {
-    const setupClassicWithRealStaleness = (generationId = 2, membershipRevision = 2) => {
-      const built = createRealRunner({ mode: COOPERATIVE })
-      let currentRevision = membershipRevision
-      built.consumerGroup.kind = 'classic'
-      built.consumerGroup.generationId = generationId
-      built.consumerGroup.ownership = new GroupOwnership({
-        isStale: (cause, verdict) =>
-          isStaleMembershipVerdict(
-            verdict ?? { kind: 'lost', error: cause },
-            built.consumerGroup.kind,
-            built.consumerGroup.generationId
-          ),
+    const setupRealClassic = (generationId = 2) => {
+      const { group, cluster } = createRealGroup({
+        mode: COOPERATIVE,
+        topics: ['test-topic'],
+        partitions: 1,
       })
-      built.consumerGroup.forgetMemberId = jest.fn((revision) => {
-        if (revision !== undefined && revision !== currentRevision) return false
-        currentRevision += 1
-        return true
+      const joinCalls = []
+      const coordinator = {
+        isConnected: () => true,
+        nodeId: 0,
+        joinGroup: jest.fn(async (payload) => {
+          joinCalls.push(payload)
+          return {
+            memberId: payload.memberId || 'rejoined-member',
+            generationId: group.generationId + 1,
+            leaderId: 'other-leader',
+            protocolName: probeAssigner.name,
+            members: [],
+          }
+        }),
+        syncGroup: jest.fn(async () => ({
+          memberAssignment: MemberAssignment.encode({
+            version: 0,
+            assignment: { 'test-topic': [0] },
+          }),
+        })),
+        offsetFetch: jest.fn(async () => ({ responses: [] })),
+        offsetCommit: jest.fn(async () => {}),
+        heartbeat: jest.fn(async () => {}),
+      }
+      cluster.findGroupCoordinator = jest.fn(async () => coordinator)
+      cluster.addMultipleTargetTopics = jest.fn(async () => {})
+      group.assigners = [probeAssigner]
+      group.groupMembership.assigners = [probeAssigner]
+      // Advance membershipRevision from 0 to 1 through the real forgetMemberId path so revision 0
+      // is a genuine prior membership revision.
+      group.forgetMemberId()
+      group.memberId = 'member-1'
+      group.generationId = generationId
+      group.coordinator = coordinator
+      group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
+
+      const Runner = require('../runner')
+      const fetchManager = {
+        start: jest.fn(async () => {}),
+        stop: jest.fn(async () => {}),
+        getFetchers: jest.fn(() => []),
+      }
+      const heartbeatManager = {
+        ensureStarted: jest.fn(),
+        stop: jest.fn(),
+        shutdown: jest.fn(),
+        disable: jest.fn(),
+        enable: jest.fn(),
+      }
+      const runner = new Runner({
+        logger: newLogger(),
+        consumerGroup: group,
+        instrumentationEmitter: group.instrumentationEmitter,
+        concurrency: 1,
+        heartbeatInterval: 3000,
+        maxPollInterval: 300000,
+        eachBatch: async () => {},
+        onCrash: jest.fn(),
       })
-      built.consumerGroup.applyRebalanceResult.mockImplementation(async () => {
-        built.consumerGroup.ownership.renew()
-        return { assignment: [], added: [], revoked: [] }
+      runner.running = true
+      runner.heartbeatManager.stop()
+      runner.fetchManager = fetchManager
+      runner.rebalanceCoordinator.fetchManager = fetchManager
+      runner.heartbeatManager = heartbeatManager
+      runner.rebalanceCoordinator.heartbeatManager = heartbeatManager
+      group.attach({
+        rebalanceCoordinator: runner.rebalanceCoordinator,
+        heartbeatManager,
       })
+      group.startIdleWait()
+      realRunners.push(runner)
       return {
-        ...built,
-        ownership: built.consumerGroup.ownership,
-        revision: () => currentRevision,
+        group,
+        runner,
+        coordinator,
+        joinCalls,
+        ownership: group.ownership,
       }
     }
 
     // Past boundary: depth-7 unstamped code 22 wrapping depth-8 old-generation stamp.
-    const past = setupClassicWithRealStaleness(2)
+    const past = setupRealClassic(2)
     const pastToken = past.ownership.token()
     const depth8OldGen = stampGeneration(createErrorFromCode(ILLEGAL_GENERATION), 1)
     const depth7Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
@@ -3033,28 +3089,35 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       sentGeneration: null,
       sentMembership: null,
     })
-    // Commit authority must be closed synchronously before any await.
+    // Commit authority must be closed synchronously by the real ConsumerGroup isStale callback
+    // before any await.
     expect(past.ownership.refused()).toBe(true)
     expect(past.ownership.refusal(pastToken)).not.toBeNull()
 
-    // Direct learnOwnershipLoss also uses bounded generation attribution synchronously.
-    const directOwnership = new GroupOwnership({
-      isStale: (cause, v) =>
-        isStaleMembershipVerdict(v ?? { kind: 'lost', error: cause }, 'classic', 2),
+    // Direct learnOwnershipLoss against a real ConsumerGroup ownership instance also closes
+    // synchronously.
+    const { group: directGroup } = createRealGroup({
+      mode: COOPERATIVE,
+      topics: ['test-topic'],
+      partitions: 1,
     })
+    directGroup.generationId = 2
+    const directToken = directGroup.ownership.token()
     expect(
-      learnOwnershipLoss(directOwnership, pastBoundary, REBALANCE_PATHS.FETCH, 'classic')
+      learnOwnershipLoss(directGroup.ownership, pastBoundary, REBALANCE_PATHS.FETCH, 'classic')
     ).toBe(true)
-    expect(directOwnership.refused()).toBe(true)
+    expect(directGroup.ownership.refused()).toBe(true)
+    expect(directGroup.ownership.refusal(directToken)).not.toBeNull()
 
     past.runner.rebalanceCoordinator.requestRejoin(verdict)
     await past.runner.handleRebalanceError(past.runner.rebalanceCoordinator.takeVerdict())
-    expect(past.consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(past.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+    expect(past.joinCalls[0].memberId).toBe('member-1')
     expect(past.ownership.token()).toBeGreaterThan(pastToken)
     expect(past.ownership.refused()).toBe(false)
 
     // Within boundary control: depth-6 unstamped code 22 wrapping depth-7 old-generation stamp.
-    const within = setupClassicWithRealStaleness(2)
+    const within = setupRealClassic(2)
     const withinToken = within.ownership.token()
     const depth7OldGen = stampGeneration(createErrorFromCode(ILLEGAL_GENERATION), 1)
     const depth6Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
@@ -3074,11 +3137,14 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
     expect(within.runner.rebalanceCoordinator.takeVerdict()).toBeNull()
     await within.runner.handleRebalanceError(withinVerdict)
     expect(within.ownership.refused()).toBe(false)
-    expect(within.consumerGroup.joinAndSync).not.toHaveBeenCalled()
+    expect(within.coordinator.joinGroup).not.toHaveBeenCalled()
 
-    // Classic UNKNOWN_MEMBER_ID member-id forget path: past boundary vs within boundary.
-    const pastMember = setupClassicWithRealStaleness(2, 2)
-    const depth8OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 1)
+    // Classic UNKNOWN_MEMBER_ID member-id forget path through real ClassicGroupProtocol#forgetMemberId:
+    // past boundary (depth-8 old revision 0 while current revision is 1) clears memberId and sends
+    // empty memberId on the next JoinGroup.
+    const pastMember = setupRealClassic(2)
+    const pastMemberToken = pastMember.ownership.token()
+    const depth8OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 0)
     const depth7Code25 = new KafkaJSError(createErrorFromCode(UNKNOWN_MEMBER_ID), {
       cause: depth8OldRev,
     })
@@ -3087,13 +3153,17 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       REBALANCE_PATHS.FETCH
     )
     expect(pastMemberVerdict.sentMembership).toBeNull()
-    expect(pastMember.ownership.refused()).toBe(true)
+    expect(pastMember.ownership.refusal(pastMemberToken)).not.toBeNull()
     await pastMember.runner.handleRebalanceError(pastMemberVerdict)
-    expect(pastMember.consumerGroup.forgetMemberId).toHaveBeenCalledWith(undefined)
-    expect(pastMember.revision()).toBe(3)
+    expect(pastMember.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+    expect(pastMember.joinCalls[0].memberId).toBe('')
+    expect(pastMember.group.groupMembership.membershipRevision).toBe(2)
 
-    const withinMember = setupClassicWithRealStaleness(2, 2)
-    const depth7OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 1)
+    // Within boundary (depth-7 old revision 0 while current revision is 1) preserves current
+    // memberId and keeps it on the next JoinGroup.
+    const withinMember = setupRealClassic(2)
+    const withinMemberToken = withinMember.ownership.token()
+    const depth7OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 0)
     const depth6Code25 = new KafkaJSError(createErrorFromCode(UNKNOWN_MEMBER_ID), {
       cause: depth7OldRev,
     })
@@ -3101,50 +3171,61 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       wrapTransparent(depth6Code25, 6),
       REBALANCE_PATHS.FETCH
     )
-    expect(withinMemberVerdict.sentMembership).toBe(1)
-    expect(withinMember.ownership.refused()).toBe(true)
+    expect(withinMemberVerdict.sentMembership).toBe(0)
+    expect(withinMember.ownership.refusal(withinMemberToken)).not.toBeNull()
     await withinMember.runner.handleRebalanceError(withinMemberVerdict)
-    expect(withinMember.consumerGroup.forgetMemberId).toHaveBeenCalledWith(1)
-    expect(withinMember.revision()).toBe(2)
+    expect(withinMember.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+    expect(withinMember.joinCalls[0].memberId).toBe('member-1')
+    expect(withinMember.group.groupMembership.membershipRevision).toBe(1)
   })
 
   it('retains the latched retirement verdict when a second lost verdict arrives while a consumer-protocol round unwinds', async () => {
-    const { coordinator, consumerGroup, runner } = build({ mode: COOPERATIVE })
-    const ownership = new GroupOwnership()
+    const { group } = createRealGroup({
+      mode: COOPERATIVE,
+      topics: ['test-topic'],
+      partitions: 1,
+    })
+    group.kind = 'consumer'
+    group.startIdleWait()
+    const ownership = group.ownership
     const oldToken = ownership.token()
     const staleInner = stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), oldToken)
     ownership.renew()
     const currentToken = ownership.token()
 
-    consumerGroup.kind = 'consumer'
-    consumerGroup.ownership = ownership
-    consumerGroup.needsReconciliation = jest.fn(() => false)
+    group.needsReconciliation = jest.fn(() => false)
 
     const releaseRound = deferred()
     let activeRound = null
-    consumerGroup.beginRebalanceRound.mockImplementation(() => {
-      let retired = null
-      let latchedVerdict = null
-      const round = {
-        guard: () => retired,
-        retiredVerdict: () => latchedVerdict,
-        retire: (error, verdict = null) => {
-          if (retired) return
-          retired = error
-          latchedVerdict = verdict
-        },
-        wait: (work) => work(),
-      }
-      activeRound = round
-      consumerGroup.roundContext = round
-      return round
+    const beginRound = group.beginRebalanceRound.bind(group)
+    jest.spyOn(group, 'beginRebalanceRound').mockImplementation(() => {
+      activeRound = beginRound()
+      return activeRound
     })
-    consumerGroup.joinAndSync.mockImplementation(async () => {
+    jest.spyOn(group, 'joinAndSync').mockImplementation(async () => {
       await releaseRound.promise
       const reason = activeRound.guard()
       if (reason) throw reason
       return { assignment: [], userData: null }
     })
+    jest.spyOn(group, 'applyRebalanceResult').mockResolvedValue({
+      assignment: [],
+      added: [],
+      revoked: [],
+    })
+
+    const runner = { stopRequested: false, onCrash: jest.fn() }
+    const coordinator = new RebalanceCoordinator({
+      runner,
+      consumerGroup: group,
+      fetchManager: { start: jest.fn(async () => {}), stop: jest.fn(async () => {}) },
+      heartbeatManager: { ensureStarted: jest.fn(), stop: jest.fn(), shutdown: jest.fn() },
+      pollTimer: new PollTimer({ pollDeadline: 8000 }),
+      instrumentationEmitter: group.instrumentationEmitter,
+      logger: newLogger(),
+      groupId: group.groupId,
+    })
+    group.attach({ rebalanceCoordinator: coordinator, heartbeatManager: null })
 
     // Start a background consumer-protocol round via cooperative revocation.
     coordinator.requestRejoin({
@@ -3153,6 +3234,7 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
       error: createErrorFromCode(REBALANCE_IN_PROGRESS),
     })
     await Promise.resolve()
+    expect(activeRound).toBe(group.roundContext)
     expect(activeRound).not.toBeNull()
 
     // LOST A: actionable depth-7 code 22 over an obsolete depth-8 ownership stamp.

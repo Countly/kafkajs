@@ -55,9 +55,9 @@ class KafkaJSError extends Error {
    * @param {Error} [options.cause]
    */
   constructor(e, { retriable = true, cause } = {}) {
-    super(e, { cause })
+    super(typeof e === 'symbol' ? String(e) : e, { cause })
     Error.captureStackTrace(this, this.constructor)
-    this.message = e?.message || (e == null ? String(e) : e)
+    this.message = e?.message || (e == null || typeof e === 'symbol' ? String(e) : e)
     this.name = 'KafkaJSError'
     this.retriable = retriable
     this.category = initialCategory(e, cause, retriable)

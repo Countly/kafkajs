@@ -149,8 +149,6 @@ module.exports = class RebalanceCoordinator {
     this.pendingJoinCount = null
     /** @type {Verdict|null} the aborting-path slot */
     this.verdict = null
-    /** @type {WeakMap<object, Verdict>} first lost verdict latched per retired round context */
-    this.retiredVerdicts = new WeakMap()
     /** Consecutive rounds in the current chain. */
     this.rounds = 0
     /**
@@ -281,7 +279,7 @@ module.exports = class RebalanceCoordinator {
       await this.runRounds(reason, kind, recovery)
     } catch (error) {
       const round = this.consumerGroup.roundContext
-      const latched = round?.retiredVerdict?.() ?? (round ? this.retiredVerdicts.get(round) : null)
+      const latched = round?.retiredVerdict?.() ?? null
       const retired = latched?.error === error ? latched : null
       if (
         this.consumerGroup.kind === 'consumer' &&
@@ -707,6 +705,16 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
+   * Retires an active consumer-protocol round for a lost verdict while preserving its resolved
+   * bounded attribution so `runChain` never re-walks `verdict.error` past the original depth limit.
+   * @param {Verdict} verdict
+   * @returns {void}
+   */
+  retireRound(verdict) {
+    this.consumerGroup.roundContext?.retire(verdict.error, verdict)
+  }
+
+  /**
    * The single entry for every rebalance trigger: the heartbeat timer, the user's `heartbeat()`
    * callback, the fetch path and `recoverFromFetch`.
    *
@@ -720,21 +728,6 @@ module.exports = class RebalanceCoordinator {
    * @param {Verdict} verdict
    * @returns {void}
    */
-  /**
-   * Retires an active consumer-protocol round for a lost verdict while preserving its resolved
-   * bounded attribution so `runChain` never re-walks `verdict.error` past the original depth limit.
-   * @param {Verdict} verdict
-   * @returns {void}
-   */
-  retireRound(verdict) {
-    const round = this.consumerGroup.roundContext
-    if (!round) return
-    if (!this.retiredVerdicts.has(round)) {
-      this.retiredVerdicts.set(round, verdict)
-    }
-    round.retire(verdict.error, verdict)
-  }
-
   requestRejoin(verdict) {
     // A manual run has no membership to rejoin: its offset refusals are returned to their caller.
     if (this.consumerGroup.kind === 'manual') return

@@ -2048,7 +2048,14 @@ describe('Consumer > partition handler retry state', () => {
   )
 
   it('normalizes nullish and primitive rejections in eachMessage and eachBatch without skipping earlier-progress commits', async () => {
-    for (const rejected of [null, undefined, 'boom']) {
+    const cases = [
+      [null, 'KafkaJSNumberOfRetriesExceeded'],
+      [undefined, 'KafkaJSNumberOfRetriesExceeded'],
+      ['boom', 'KafkaJSNumberOfRetriesExceeded'],
+      [Symbol('boom'), 'KafkaJSNumberOfRetriesExceeded'],
+      [{ retriable: false, cause: 'inner' }, 'KafkaJSNonRetriableError'],
+    ]
+    for (const [rejected, expectedName] of cases) {
       let msgCalls = 0
       const msgRun = await startRetryRun(
         'eager',
@@ -2066,9 +2073,13 @@ describe('Consumer > partition handler retry state', () => {
       )
       await advanceUntil(() => msgRun.crashes.length > 0, 5000)
       expect(msgCalls).toBe(2)
-      expect(msgRun.coordinator.offsetCommit).toHaveBeenCalled()
+      expect(
+        msgRun.coordinator.offsetCommit.mock.calls.map(([{ topics }]) =>
+          String(topics[0].partitions[0].offset)
+        )
+      ).toEqual(['41'])
       expect(msgRun.crashes).toHaveLength(1)
-      expect(msgRun.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(msgRun.crashes[0].error.name).toBe(expectedName)
       expect(msgRun.crashes[0].error.cause).toBe(rejected)
       await teardown()
 
@@ -2086,9 +2097,13 @@ describe('Consumer > partition handler retry state', () => {
         }
       )
       await advanceUntil(() => batchRun.crashes.length > 0, 5000)
-      expect(batchRun.coordinator.offsetCommit).toHaveBeenCalled()
+      expect(
+        batchRun.coordinator.offsetCommit.mock.calls.map(([{ topics }]) =>
+          String(topics[0].partitions[0].offset)
+        )
+      ).toEqual(['41'])
       expect(batchRun.crashes).toHaveLength(1)
-      expect(batchRun.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(batchRun.crashes[0].error.name).toBe(expectedName)
       expect(batchRun.crashes[0].error.cause).toBe(rejected)
       await teardown()
     }
@@ -4744,10 +4759,208 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     expect(run.crashes).toHaveLength(1)
     // Because the depth-8 heartbeat-fatal marker lies past the bound, recover wraps the direct
     // fatal code 30 in KafkaJSNonRetriableError instead of bailing it unchanged as heartbeat-fatal,
-    // while crash supervision still overrides restart to false for the bounded fatal membership.
+    // keeping the matched depth-7 error as its cause while crash supervision still overrides
+    // restart to false for the bounded fatal membership.
     expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
     expect(run.crashes[0].error.code).toBe(30)
+    expect(run.crashes[0].error.cause).toBe(depth7Fatal30)
     expect(run.crashes[0].restart).toBe(false)
     expect(policy).toHaveBeenCalledTimes(1)
+  }, 60000)
+
+  it('carries the terminal verdict through recursive revoked-to-lost recovery when pre-rebalance auto-commit hits a depth-7 fatal code wrapping a depth-8 heartbeat-fatal marker', async () => {
+    const wrapTransparent = (inner, count) => {
+      let current = inner
+      for (let i = 0; i < count; i++) {
+        current = new Error(`wrapper ${i + 1}`, { cause: current })
+      }
+      return current
+    }
+
+    const policy = jest.fn(async () => true)
+    let depth7Fatal30 = null
+    const run = await begin(
+      async (_payload, held, call) => {
+        if (call === 1) return
+        if (call === 2) {
+          await held.promise
+        }
+      },
+      {
+        records: { 'topic-a|0': [40, 41] },
+        retry: { ...RETRY, restartOnFailure: policy },
+        autoCommitThreshold: 100,
+      }
+    )
+    await advanceUntil(() => run.calls.length === 2, 5000)
+
+    const coordinator = run.coordinators[0]
+    const ownership = coordinator.consumerGroup.ownership
+    const depth8HeartbeatFatal = stampHeartbeatFatal(protocolError(30))
+    depth7Fatal30 = stampOwnership(
+      stampOffsetCommit(
+        new KafkaJSError(protocolError(30), { cause: depth8HeartbeatFatal }),
+        ownership
+      ),
+      ownership.token()
+    )
+    jest
+      .spyOn(coordinator.consumerGroup, 'commitOffsets')
+      .mockRejectedValueOnce(wrapTransparent(depth7Fatal30, 7))
+    coordinator.verdict = {
+      kind: 'revoked',
+      reason: 'rebalance-in-progress',
+      error: protocolError(REBALANCE_IN_PROGRESS),
+    }
+    coordinator.fetchManager.stop().catch(() => {})
+    run.held.resolve()
+    await advanceUntil(() => run.crashes.length > 0, 5000)
+    await jest.advanceTimersByTimeAsync(1000)
+
+    expect(run.crashes).toHaveLength(1)
+    expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+    expect(run.crashes[0].error.code).toBe(30)
+    expect(run.crashes[0].error.cause).toBe(depth7Fatal30)
+    expect(run.crashes[0].restart).toBe(false)
+    expect(policy).toHaveBeenCalledTimes(1)
+  }, 60000)
+
+  it('preserves a later Fetch membership verdict during drain ahead of an earlier current topic denial', async () => {
+    // Part 1: Fetch 1 fails with an unrelated current topic denial (29) while Fetch 2 returns a
+    // current consumer-protocol INVALID_REQUEST (42), which is fatal on the Fetch path.
+    const fatalFetch0Gate = deferred()
+    const fatalFetch1Gate = deferred()
+    const deniedFatal = protocolError(29)
+    const invalidRequest = protocolError(42)
+    const fatalPolicy = jest.fn(async () => true)
+    let fatalFetch0Started = false
+    let fatalFetch1Started = false
+    const fatalRun = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: { ...RETRY, restartOnFailure: fatalPolicy },
+      run: { partitionsConsumedConcurrently: 2 },
+      prepare: ({ cluster }) => {
+        const broker0 = {
+          fetch: jest.fn(async () => {
+            fatalFetch0Started = true
+            await fatalFetch0Gate.promise
+            throw deniedFatal
+          }),
+        }
+        const broker1 = {
+          fetch: jest.fn(async () => {
+            fatalFetch1Started = true
+            await fatalFetch1Gate.promise
+            throw invalidRequest
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? broker1 : broker0
+        )
+      },
+    })
+    try {
+      await advanceUntil(() => fatalFetch0Started && fatalFetch1Started, 5000)
+      const coordinator = fatalRun.coordinators[0]
+      fatalFetch0Gate.resolve()
+      await advanceUntil(() => coordinator.runner.roundLoopErrors?.includes(deniedFatal), 5000)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+
+      fatalFetch1Gate.resolve()
+      await advanceUntil(() => fatalRun.crashes.length > 0, 5000)
+      await jest.advanceTimersByTimeAsync(1000)
+
+      expect(fatalRun.crashes).toHaveLength(1)
+      expect(fatalRun.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(fatalRun.crashes[0].error.code).toBe(42)
+      expect(fatalRun.crashes[0].error.cause).toBe(invalidRequest)
+      expect(fatalRun.crashes[0].restart).toBe(false)
+      expect(fatalPolicy).toHaveBeenCalledTimes(1)
+      expect(coordinator.consumerGroup.ownership.permanent).toBe(invalidRequest)
+    } finally {
+      fatalFetch0Gate.resolve()
+      fatalFetch1Gate.resolve()
+      await teardown()
+    }
+
+    // Part 2: Fetch 1 fails with an unrelated current topic denial (29) while Fetch 2 returns a
+    // recoverable LOST (22). Recovery must still run and replace the refused ownership token,
+    // after which the independent non-retriable denial is still reported.
+    const recFetch0Gate = deferred()
+    const recFetch1Gate = deferred()
+    const deniedRec = protocolError(29)
+    const lostRec = protocolError(22)
+    const recPolicy = jest.fn(async () => false)
+    let recFetch0Started = false
+    let recFetch1Started = false
+    let lostSent = false
+    const recRun = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: { ...RETRY, restartOnFailure: recPolicy },
+      run: { partitionsConsumedConcurrently: 2 },
+      prepare: ({ cluster }) => {
+        const broker0 = {
+          fetch: jest.fn(async () => {
+            recFetch0Started = true
+            await recFetch0Gate.promise
+            throw deniedRec
+          }),
+        }
+        const broker1 = {
+          fetch: jest.fn(async () => {
+            recFetch1Started = true
+            await recFetch1Gate.promise
+            if (!lostSent) {
+              lostSent = true
+              throw lostRec
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? broker1 : broker0
+        )
+      },
+    })
+    try {
+      const joined = jest.fn()
+      recRun.consumer.on(recRun.consumer.events.GROUP_JOIN, joined)
+      await advanceUntil(() => recFetch0Started && recFetch1Started, 5000)
+      const coordinator = recRun.coordinators[0]
+      const tokenBefore = coordinator.consumerGroup.ownership.token()
+
+      recFetch0Gate.resolve()
+      await advanceUntil(() => coordinator.runner.roundLoopErrors?.includes(deniedRec), 5000)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+
+      recFetch1Gate.resolve()
+      await advanceUntil(() => recRun.crashes.length > 0, 5000)
+
+      expect(joined).toHaveBeenCalledTimes(1)
+      expect(coordinator.consumerGroup.ownership.token()).toBeGreaterThan(tokenBefore)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+      expect(recRun.crashes).toHaveLength(1)
+      expect(recRun.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(recRun.crashes[0].error.code).toBe(29)
+      expect(recRun.crashes[0].error.cause).toBe(deniedRec)
+    } finally {
+      recFetch0Gate.resolve()
+      recFetch1Gate.resolve()
+      await teardown()
+    }
   }, 60000)
 })

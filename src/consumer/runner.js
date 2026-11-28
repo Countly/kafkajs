@@ -215,6 +215,8 @@ module.exports = class Runner extends EventEmitter {
     this.roundHandlerFailures = null
     /** Non-handler errors observed during the round: failed Fetches or workers' own requests, in arrival order. */
     this.roundLoopErrors = null
+    /** Highest-precedence Fetch verdict learned during the round's drain. */
+    this.roundFetchVerdict = null
     this.handlerRetryDelay = 0
     this.cancelHandlerBackoff = null
     /** Set while an eager rebalance is stopping the world; see `handleRebalanceError`. */
@@ -514,15 +516,17 @@ module.exports = class Runner extends EventEmitter {
        */
       const recover = async (verdict) => {
         for (;;) {
+          const terminal = { verdict: null }
           try {
-            await this.handleRebalanceError(verdict, { retryCount, retryTime })
+            await this.handleRebalanceError(verdict, { retryCount, retryTime }, terminal)
             return !this.running || this.stopRequested
           } catch (error) {
             if (error?.type === 'CONSUMER_STOPPING' && this.stopRequested) return true
-            const sameVerdictError = error === verdict?.error
+            const resolvedVerdict = terminal.verdict ?? verdict
+            const sameVerdictError = error === resolvedVerdict?.error
             const heartbeatFatal =
-              sameVerdictError && typeof verdict.heartbeatFatal === 'boolean'
-                ? verdict.heartbeatFatal
+              sameVerdictError && typeof resolvedVerdict.heartbeatFatal === 'boolean'
+                ? resolvedVerdict.heartbeatFatal
                 : isHeartbeatFatal(error)
             if (!heartbeatFatal && this.rebalanceCoordinator.hasFatalVerdict()) {
               verdict = this.rebalanceCoordinator.takeVerdict()
@@ -534,11 +538,9 @@ module.exports = class Runner extends EventEmitter {
               error instanceof KafkaJSNumberOfRetriesExceeded ||
               heartbeatFatal ||
               isJoinDeadline(error)
-            const outcome = typed
-              ? error
-              : new KafkaJSNonRetriableError(error, { cause: error.cause || error })
-            if (sameVerdictError && typeof verdict.fatal === 'boolean') {
-              markMembershipCrashFatal(outcome, verdict.fatal)
+            const outcome = typed ? error : new KafkaJSNonRetriableError(error, { cause: error })
+            if (sameVerdictError && typeof resolvedVerdict.fatal === 'boolean') {
+              markMembershipCrashFatal(outcome, resolvedVerdict.fatal)
             }
             bail(outcome)
             return true
@@ -555,6 +557,7 @@ module.exports = class Runner extends EventEmitter {
 
       this.roundHandlerFailures = []
       this.roundLoopErrors = []
+      this.roundFetchVerdict = null
       let failure = null
       try {
         this.pollTimer.reset()
@@ -563,8 +566,10 @@ module.exports = class Runner extends EventEmitter {
         failure = this.selectRoundLoopError(error)
       }
       const handlers = this.roundHandlerFailures
+      const drainedFetchVerdict = this.roundFetchVerdict
       this.roundHandlerFailures = null
       this.roundLoopErrors = null
+      this.roundFetchVerdict = null
       if (!handlers?.length) this.handlerRetryDelay = 0
       if (!handlers || this.stopRequested || this.retirement) return
 
@@ -572,7 +577,18 @@ module.exports = class Runner extends EventEmitter {
       const group = this.consumerGroup
       // Freeze the selected failure's pre-recovery disposition before awaiting foreground recovery,
       // so an independent terminal error remains visible after recovery replaces ownership.
-      const fetchVerdict = failure && coordinator.classify(failure.error, REBALANCE_PATHS.FETCH)
+      const selectedFetchVerdict =
+        failure && coordinator.classify(failure.error, REBALANCE_PATHS.FETCH)
+      let fetchVerdict = selectedFetchVerdict
+      if (
+        drainedFetchVerdict &&
+        !isObsoleteVerdict(group.ownership, drainedFetchVerdict) &&
+        !coordinator.isStaleGenerationVerdict(drainedFetchVerdict)
+      ) {
+        fetchVerdict = fetchVerdict
+          ? coordinator.mergeVerdict(fetchVerdict, drainedFetchVerdict)
+          : drainedFetchVerdict
+      }
       let verdict = fetchVerdict ? coordinator.mergeVerdict(pending, fetchVerdict) : pending
       const independent = []
       for (const delivery of handlers) {
@@ -596,7 +612,7 @@ module.exports = class Runner extends EventEmitter {
       if (result.error) return bail(markHandlerCrash(result.error))
       const loopError =
         failure &&
-        !fetchVerdict &&
+        !selectedFetchVerdict &&
         (!verdict || handlers.length || !createRetry.isRetriable(failure.error)) &&
         !isObsoleteLoopError(failure.error, group)
           ? failure.error
@@ -695,7 +711,7 @@ module.exports = class Runner extends EventEmitter {
    * @returns {Promise<void>}
    * @throws {Error} `e` itself for a fenced member, and for anything that is not a rebalance
    */
-  async handleRebalanceError(verdictOrError, retryJoin = false) {
+  async handleRebalanceError(verdictOrError, retryJoin = false, terminal = null) {
     const verdict = this.toVerdict(verdictOrError)
 
     if (
@@ -736,7 +752,7 @@ module.exports = class Runner extends EventEmitter {
       lost || (verdict.kind === 'revoked' && this.consumerGroup.rebalanceProtocol() !== COOPERATIVE)
 
     if (!stopsTheWorld) {
-      return this.resolveRebalanceVerdict(verdict, retryJoin)
+      return this.resolveRebalanceVerdict(verdict, retryJoin, terminal)
     }
 
     if (this.rebalanceHooks) {
@@ -746,7 +762,8 @@ module.exports = class Runner extends EventEmitter {
       try {
         return await this.resolveRebalanceVerdict(
           { ...verdict, membershipNotified: lost },
-          retryJoin
+          retryJoin,
+          terminal
         )
       } finally {
         this.quiescing = false
@@ -767,7 +784,11 @@ module.exports = class Runner extends EventEmitter {
       await this.fetchManager.stop()
       await this.waitForHandlers()
 
-      return await this.resolveRebalanceVerdict({ ...verdict, membershipNotified: lost }, retryJoin)
+      return await this.resolveRebalanceVerdict(
+        { ...verdict, membershipNotified: lost },
+        retryJoin,
+        terminal
+      )
     } finally {
       this.quiescing = false
     }
@@ -809,7 +830,7 @@ module.exports = class Runner extends EventEmitter {
    *   rebalance
    * @param {{ retryCount: number, retryTime: number }} [retryJoin] the foreground retry step
    */
-  async resolveRebalanceVerdict(verdict, retryJoin) {
+  async resolveRebalanceVerdict(verdict, retryJoin, terminal = null) {
     const { kind, reason, error: e, membershipNotified = false } = verdict
     if (this.retirement) return
     const ownership = this.consumerGroup.ownership
@@ -843,6 +864,7 @@ module.exports = class Runner extends EventEmitter {
       if (this.rebalanceCoordinator.isFatalVerdict(verdict)) {
         ownership?.abandon(e, token ?? ownership.token(), verdict)
         this.rebalanceCoordinator.abandon('lost')
+        if (terminal) terminal.verdict = verdict
         throw e
       }
 
@@ -871,7 +893,9 @@ module.exports = class Runner extends EventEmitter {
         }
       } catch (error) {
         const failure = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.OFFSET_COMMIT)
-        if (failure?.kind === 'lost') return this.resolveRebalanceVerdict(failure, retryJoin)
+        if (failure?.kind === 'lost') {
+          return this.resolveRebalanceVerdict(failure, retryJoin, terminal)
+        }
         this.logger.warn('Pre-rebalance offset commit failed; rejoining anyway', {
           error: error.message,
         })
@@ -889,13 +913,15 @@ module.exports = class Runner extends EventEmitter {
             error: refusal,
             sentOwnership: ownership.token(),
           },
-          retryJoin
+          retryJoin,
+          terminal
         )
       }
       await runRound('revoked')
       return
     }
 
+    if (terminal) terminal.verdict = verdict
     throw e
   }
 
@@ -1474,16 +1500,35 @@ module.exports = class Runner extends EventEmitter {
   }
 
   /**
+   * Captures an actionable Fetch verdict learned during drain, merging by membership precedence so
+   * a later Fetch's fatal or recoverable membership decision is never lost behind an earlier
+   * independent Fetch error.
+   * @private
+   * @param {import('./rebalanceCoordinator').Verdict|null} verdict
+   * @returns {void}
+   */
+  recordRoundFetchVerdict(verdict) {
+    if (!this.roundHandlerFailures || !verdict) return
+    this.roundFetchVerdict = this.rebalanceCoordinator.mergeVerdict(this.roundFetchVerdict, verdict)
+  }
+
+  /**
    * Decides whether a failed Fetch can be retried by its own broker fetcher.
    * @param {Error} error the Fetch failure
    * @param {number} nodeId the broker that failed
    * @returns {number|undefined} the local retry delay, or undefined to end the fetcher
    */
   fetchOutageDelay(error, nodeId) {
+    if (this.requestClassOf(error) !== 'fetch') {
+      return undefined
+    }
+    const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.FETCH)
+    if (verdict) {
+      this.recordRoundFetchVerdict(verdict)
+      return undefined
+    }
     if (
-      this.requestClassOf(error) !== 'fetch' ||
       this.rebalanceCoordinator.hasVerdict() ||
-      this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.FETCH) ||
       hasObsoleteAttributedOwnership(error, this.consumerGroup.ownership)
     ) {
       return undefined
@@ -1596,7 +1641,7 @@ module.exports = class Runner extends EventEmitter {
         continue
       }
       if (!createRetry.isRetriable(error)) {
-        nonRetriable ??= new KafkaJSNonRetriableError(error, { cause: error?.cause || error })
+        nonRetriable ??= new KafkaJSNonRetriableError(error, { cause: error })
         continue
       }
       const key = `${topic}|${partition}`
@@ -1656,6 +1701,7 @@ module.exports = class Runner extends EventEmitter {
     this.partitionRetries.clear()
     this.roundHandlerFailures = null
     this.roundLoopErrors = null
+    this.roundFetchVerdict = null
     this.handlerRetryDelay = 0
     this.cancelHandlerBackoff?.()
   }
