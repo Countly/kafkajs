@@ -58,7 +58,7 @@ const COOPERATIVE = 'cooperative'
  *   heartbeat manager reads this and nothing else when it schedules
  * @property {() => boolean} needsReconciliation whether the coordinator wants something this member
  *   does not have yet; always false for a protocol whose assignment is decided at join time
- * @property {(result: { targetRevision?: symbol }) => boolean} isResultSuperseded whether a step
+ * @property {(result: Object) => boolean} isResultSuperseded whether a step
  *   result was superseded by a newer target before its apply published; always false for classic
  *   and manual protocols
  * @property {(error: Error) => void} onMembershipError performs the state move a lost-membership

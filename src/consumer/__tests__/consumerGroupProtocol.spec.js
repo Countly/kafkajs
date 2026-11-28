@@ -2131,7 +2131,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       // Rejoin step resolves target [0, 1] at epoch 5.
       const staleResult = await startStep(h)
       expect(staleResult.assignment).toEqual({ 'topic-a': [0, 1] })
-      expect(staleResult.targetRevision).toBeDefined()
+      expect(h.protocol.isResultSuperseded(staleResult)).toBe(false)
 
       // Before apply publishes, a heartbeat shrinks the target to [0] at epoch 6.
       jest.advanceTimersByTime(5000)

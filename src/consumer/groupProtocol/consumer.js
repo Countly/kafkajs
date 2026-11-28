@@ -296,6 +296,7 @@ module.exports = class ConsumerGroupProtocol {
     /** @type {{ localEpoch: number, byTopicId: Map<string, number[]> }|null} what the coordinator wants */
     this.membershipRevision = Symbol('membership')
     this.targetRevision = Symbol('target')
+    this.resultTargetRevisions = new WeakMap()
     this.immediateResolutionRevision = null
     this.resolutionInFlight = null
     this.target = null
@@ -555,11 +556,15 @@ module.exports = class ConsumerGroupProtocol {
 
   /**
    * Whether a rebalance step result was superseded by a newer target before its apply published.
-   * @param {{ targetRevision?: symbol }} result
+   * @param {Object|null|undefined} result
    * @returns {boolean}
    */
   isResultSuperseded(result) {
-    return result?.targetRevision !== undefined && result.targetRevision !== this.targetRevision
+    const revision =
+      result != null && typeof result === 'object'
+        ? this.resultTargetRevisions.get(result)
+        : undefined
+    return revision !== undefined && revision !== this.targetRevision
   }
 
   /**
@@ -671,7 +676,9 @@ module.exports = class ConsumerGroupProtocol {
         this.acknowledge()
       }
 
-      return { assignment: this.ownedAsObject(), userData: null, targetRevision }
+      const result = { assignment: this.ownedAsObject(), userData: null }
+      this.resultTargetRevisions.set(result, targetRevision)
+      return result
     }
 
     // Owned partitions the subscription dropped while the target still names them: the apply
@@ -682,7 +689,9 @@ module.exports = class ConsumerGroupProtocol {
     this.pendingResolved = { ...resolved, targetRevision, targetLocalEpoch }
     beforeSync()
 
-    return { assignment: resolved.assignment, userData: null, targetRevision }
+    const result = { assignment: resolved.assignment, userData: null }
+    this.resultTargetRevisions.set(result, targetRevision)
+    return result
   }
 
   /**

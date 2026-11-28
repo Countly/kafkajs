@@ -1127,8 +1127,7 @@ module.exports = class ConsumerGroup {
     } = {}
   ) {
     const withdrawn = () => this.ownership.withholdSeq !== withholdSeq
-    const superseded = () =>
-      result?.targetRevision !== undefined && this.groupMembership.isResultSuperseded(result)
+    const superseded = () => Boolean(this.groupMembership.isResultSuperseded?.(result))
     const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
     const check = () => {
       const membershipError =
