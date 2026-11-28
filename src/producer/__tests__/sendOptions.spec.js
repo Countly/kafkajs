@@ -31,7 +31,7 @@ const DeliveryCallbacks = require('../deliveryCallbacks')
 const PartitionOrder = require('../partitionOrder')
 const { readRequestHeader } = require('../../../testHelpers/fakeSocket')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
-const { TOPIC } = require('../../consumer/__tests__/fixtures/fetchHarness')
+const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 
 const VALUE = 'send-option-row'
 const MESSAGES = [{ value: VALUE, timestamp: 1000 }]
@@ -2181,7 +2181,65 @@ describe('Producer > send options', () => {
           return gzip.compress(encoder, ...rest)
         },
       })
-      rig = await Rig.start({ idempotent: false, linger: 60000 })
+      // Park the first partition-0 batch on node 1, then move partition 0 to node 0 so the grouped
+      // send targets one broker (node 0) whose connection is free while partition 0 stays blocked.
+      const nodes = [
+        { id: 0, host: 'node0', port: 9092 },
+        { id: 1, host: 'node1', port: 9093 },
+      ]
+      let p0Leader = 1
+      const cluster = producerScript(createScriptedCluster({ nodes }), {
+        topic: TOPIC,
+        partitions: 2,
+      })
+      cluster.answer('Metadata', () => ({
+        brokers: nodes.map(({ id, host, port }) => ({
+          nodeId: id,
+          host,
+          port,
+          rack: null,
+        })),
+        controllerId: 0,
+        topics: [
+          {
+            errorCode: 0,
+            name: TOPIC,
+            topicId: TOPIC_ID,
+            isInternal: false,
+            topicAuthorizedOperations: -2147483648,
+            partitions: [
+              {
+                errorCode: 0,
+                partitionIndex: 0,
+                leaderId: p0Leader,
+                leaderEpoch: p0Leader === 1 ? 5 : 6,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+              {
+                errorCode: 0,
+                partitionIndex: 1,
+                leaderId: 0,
+                leaderEpoch: 5,
+                replicas: [0, 1],
+                isr: [0, 1],
+                offlineReplicas: [],
+              },
+            ],
+          },
+        ],
+      }))
+      const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      const producer = new Kafka(cluster.kafkaOptions()).producer({
+        idempotent: false,
+        linger: 60000,
+      })
+      await producer.connect()
+      rig = new Rig(cluster, producer)
+      const [clientCluster] = clusterConnect.mock.contexts
+      expect(clientCluster).toBeDefined()
+
       const p0First = rig.producer.send({
         topic: TOPIC,
         messages: [{ value: 'p0-first', partition: 0 }],
@@ -2189,19 +2247,24 @@ describe('Producer > send options', () => {
       })
       await waitFor(() => debit.mock.calls.length === 1)
       const firstFlush = rig.producer.flush()
-      await waitFor(() => firstEntered)
-
-      const grouped = rig.producer.send({
-        topic: TOPIC,
-        messages: [
-          { value: 'p0-second', partition: 0 },
-          { value: 'p1-sibling', partition: 1 },
-        ],
-        ...compressed,
-      })
-      await waitFor(() => debit.mock.calls.length === 3)
-      const secondFlush = rig.producer.flush()
       try {
+        await waitFor(() => firstEntered)
+        p0Leader = 0
+        await clientCluster.refreshMetadata()
+        expect(Number(clientCluster.cachedLeader(TOPIC, 0))).toBe(0)
+        expect(Number(clientCluster.cachedLeader(TOPIC, 1))).toBe(0)
+
+        const grouped = rig.producer.send({
+          topic: TOPIC,
+          messages: [
+            { value: 'p0-second', partition: 0 },
+            { value: 'p1-sibling', partition: 1 },
+          ],
+          ...compressed,
+        })
+        await waitFor(() => debit.mock.calls.length === 3)
+        const secondFlush = rig.producer.flush()
+
         await waitFor(() => rig.produced().length === 1)
         const [written] = rig.produced().flatMap(({ partitions }) => partitions)
         expect(written.partition).toBe(1)
@@ -2214,6 +2277,16 @@ describe('Producer > send options', () => {
           Promise.all([p0First, grouped, firstFlush, secondFlush])
         ).resolves.toBeDefined()
 
+        expect(
+          produceRequests().map(({ node, fields }) => [
+            node,
+            fields.topics.flatMap(({ partitions }) => partitions.map(({ partition }) => partition)),
+          ])
+        ).toEqual([
+          [0, [1]],
+          [1, [0]],
+          [0, [0]],
+        ])
         const p0Batches = rig
           .produced()
           .flatMap(({ partitions }) => partitions)
@@ -2224,7 +2297,7 @@ describe('Producer > send options', () => {
           const { records } = await RecordBatchDecoder(new Decoder(batch))
           decoded.push(...records.map(({ value }) => String(value)))
         }
-        expect(decoded).toEqual(['p0-first', 'p0-second'])
+        expect(new Set(decoded)).toEqual(new Set(['p0-first', 'p0-second']))
         expect(codecCalls).toEqual({ 'p0-first': 1, 'p0-second': 1, 'p1-sibling': 1 })
         await expectReleased()
       } finally {
@@ -2317,6 +2390,7 @@ describe('Producer > send options', () => {
         .catch((error) => error)
       try {
         await waitFor(() => held.compress.mock.calls.length === 1)
+        await jest.advanceTimersByTimeAsync(1000)
         const downgradedB = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: 'downgraded-b', partition: 0 }],
@@ -2326,7 +2400,7 @@ describe('Producer > send options', () => {
         expect(rig.producer.isIdempotent()).toBe(false)
         expect(rig.produced()).toEqual([])
 
-        await jest.advanceTimersByTimeAsync(5000)
+        await jest.advanceTimersByTimeAsync(4000)
         expect(await expiredA).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
         await expect(downgradedB).resolves.toEqual([expect.objectContaining({ partition: 0 })])
 
