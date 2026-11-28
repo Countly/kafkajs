@@ -553,12 +553,13 @@ describe('Cluster > a coordinator answer that names a known node at a new addres
       expect(winner.nodeId).toBe(SEED.id)
       expect(winner.connectionPool.host).toBe(destinations[newer].host)
       expect(winner === seed).toBe(newer === 'seed adoption')
-      // No claim is left pending, and every node is installed where its newest claim points.
+      // Settled routes match the broker table, with null for a removed node's address.
       for (const [nodeId, route] of pool.endpointOrder.routes) {
-        const installed = pool.brokers[nodeId]?.connectionPool
-        expect([nodeId, route.settled, installed && `${installed.host}:${installed.port}`]).toEqual(
-          [nodeId, true, route.address]
-        )
+        const broker = pool.brokers[nodeId]
+        const address = broker
+          ? `${broker.connectionPool.host}:${broker.connectionPool.port}`
+          : null
+        expect([nodeId, route.settled, address]).toEqual([nodeId, true, route.address])
       }
       expect(Object.keys(pool.brokers).every((nodeId) => pool.endpointOrder.route(nodeId))).toBe(
         true
