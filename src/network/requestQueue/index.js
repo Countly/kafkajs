@@ -101,8 +101,23 @@ module.exports = class RequestQueue extends EventEmitter {
      */
     this.settlingCount = 0
 
+    /**
+     * Tracks whether an idle `requestQueueEmpty` publication was suppressed while `settlingCount`
+     * was nonzero, together with a monotonic publication epoch so exceptional outermost releases
+     * can hand off drain notification without duplicating a synchronous `failGeneration` publish.
+     */
+    this.pendingEmptyPublish = false
+    this.emptyPublishEpoch = 0
+    this.emptyPublishScheduled = false
+
     this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY] = () => {
-      if (this.isIdle()) {
+      if (this.pending.length === 0 && this.inflight.size === 0) {
+        if (this.settlingCount > 0) {
+          this.pendingEmptyPublish = true
+          return
+        }
+        this.pendingEmptyPublish = false
+        this.emptyPublishEpoch += 1
         if (this.listenerCount(REQUEST_QUEUE_EMPTY) === 0) {
           return
         }
@@ -146,11 +161,19 @@ module.exports = class RequestQueue extends EventEmitter {
         () => {
           this.inflight.forEach((request) => {
             if (Date.now() - request.sentAt > request.requestTimeout) {
+              const startEpoch = this.emptyPublishEpoch
+              let threw = false
               this.settlingCount += 1
               try {
                 request.timeoutRequest()
+              } catch (error) {
+                threw = true
+                throw error
               } finally {
                 this.settlingCount -= 1
+                if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+                  this.scheduleEmptyHandoff()
+                }
               }
               this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
             }
@@ -333,12 +356,21 @@ module.exports = class RequestQueue extends EventEmitter {
    * own in-flight entry and rejects it before the throw propagates, so no entry is left that
    * neither a reply nor the timeout sweep can settle; bytes already handed to the socket are
    * indeterminate.
+   *
+   * When `queued` is true (dispatched from `checkPendingRequests`), queue-size and empty
+   * publication are left to the caller's post-diagnostic boundary so `NETWORK_REQUEST_QUEUE_SIZE`
+   * precedes `requestQueueEmpty` and a throwing dispatch diagnostic lets `dispatchFailed` close
+   * the transport before drain observers run.
+   *
    * @param {SocketRequest} socketRequest captured pending request
+   * @param {{ queued?: boolean }} [options]
    * @returns {void}
    * @throws {Error} what the send threw, after this request was rejected with it
    */
-  sendSocketRequest(socketRequest) {
+  sendSocketRequest(socketRequest, { queued = false } = {}) {
+    const startEpoch = this.emptyPublishEpoch
     let settling = true
+    let threw = false
     this.settlingCount += 1
     const releaseSettling = () => {
       if (settling) {
@@ -352,7 +384,9 @@ module.exports = class RequestQueue extends EventEmitter {
       if (refusal) {
         socketRequest.rejected(refusal)
         releaseSettling()
-        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+        if (!queued) {
+          this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+        }
         return
       }
 
@@ -362,7 +396,9 @@ module.exports = class RequestQueue extends EventEmitter {
         } catch (error) {
           socketRequest.rejected(error)
           releaseSettling()
-          this.emitQueueState()
+          if (!queued) {
+            this.emitQueueState()
+          }
           return
         }
       }
@@ -375,7 +411,9 @@ module.exports = class RequestQueue extends EventEmitter {
         }
         socketRequest.rejected(error)
         releaseSettling()
-        this.emitQueueState()
+        if (!queued) {
+          this.emitQueueState()
+        }
         throw error
       }
 
@@ -390,10 +428,18 @@ module.exports = class RequestQueue extends EventEmitter {
         this.inflight.delete(socketRequest.correlationId)
         socketRequest.completed({ size: 0, payload: null })
         releaseSettling()
-        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+        if (!queued) {
+          this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+        }
       }
+    } catch (error) {
+      threw = true
+      throw error
     } finally {
       releaseSettling()
+      if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+        this.scheduleEmptyHandoff()
+      }
     }
   }
 
@@ -403,7 +449,9 @@ module.exports = class RequestQueue extends EventEmitter {
    * it is completed even when sending a pending request, or an observer of that, throws: the
    * valid response is delivered and the exception then propagates to the caller. While detached
    * and unsettled, the request is accounted for in `settlingCount` so nested callbacks or
-   * revocations cannot publish drain before completion finishes.
+   * revocations cannot publish drain before completion finishes. If an exception unwinds the
+   * outermost settlement while the queue is idle, drain handoff is scheduled on a microtask so an
+   * enclosing transport error handler can close the connection first without stranding waiters.
    * @public
    * @param {object} response
    * @param {number} response.correlationId
@@ -415,11 +463,13 @@ module.exports = class RequestQueue extends EventEmitter {
     this.lastActivityAt = Date.now()
     const socketRequest = this.inflight.get(correlationId)
     this.inflight.delete(correlationId)
+    const startEpoch = this.emptyPublishEpoch
 
     if (socketRequest) {
       this.settlingCount += 1
     }
 
+    let threw = false
     try {
       try {
         this.checkPendingRequests()
@@ -434,9 +484,15 @@ module.exports = class RequestQueue extends EventEmitter {
           })
         }
       }
+    } catch (error) {
+      threw = true
+      throw error
     } finally {
       if (socketRequest) {
         this.settlingCount -= 1
+      }
+      if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+        this.scheduleEmptyHandoff()
       }
     }
 
@@ -589,6 +645,28 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
+   * Hands off a suppressed or interrupted idle transition on the next microtask so an enclosing
+   * caller's `catch` handler (such as `Connection#onData` -> `failGeneration`) can close the
+   * transport and publish queue state first without stranding drain waiters when no later
+   * publication runs.
+   * @private
+   * @returns {void}
+   */
+  scheduleEmptyHandoff() {
+    if (!this.isIdle() || this.emptyPublishScheduled) {
+      return
+    }
+    const epoch = this.emptyPublishEpoch
+    this.emptyPublishScheduled = true
+    queueMicrotask(() => {
+      this.emptyPublishScheduled = false
+      if (this.emptyPublishEpoch === epoch && this.isIdle()) {
+        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+      }
+    })
+  }
+
+  /**
    * Reports whether no queued, in-flight, or detached-settling request exists. Encoding belongs
    * to Connection and is checked there before this result permits reaping.
    * @public
@@ -600,11 +678,12 @@ module.exports = class RequestQueue extends EventEmitter {
 
   /**
    * Resolves once the queue has no pending, in-flight, or detached-settling requests.
-   * Registers the drain listener before running the debug diagnostic so a synchronous logger
-   * callback that empties the queue immediately wakes and removes the waiter instead of stranding
-   * it. If a throwing logger object throws before the queue empties, the listener is removed so
-   * callers (such as `Connection#disconnect`) receive the original failure without leaking a
-   * waiter.
+   * Registers the drain listener before running the debug diagnostic while deferring fulfillment
+   * until the diagnostic returns: if a synchronous logger callback empties the queue and returns
+   * normally, the latched notification immediately resolves the promise without stranding the
+   * waiter; if a throwing logger object throws (whether before or after emptying the queue), the
+   * listener is removed and the promise rejects with the exact thrown value so callers (such as
+   * `Connection#disconnect`) receive the original failure without leaking a waiter.
    * @public
    * @returns {Promise<void>}
    */
@@ -614,7 +693,15 @@ module.exports = class RequestQueue extends EventEmitter {
         return resolve()
       }
 
-      const onEmpty = () => resolve()
+      let inDiagnostic = true
+      let emptied = false
+      const onEmpty = () => {
+        if (inDiagnostic) {
+          emptied = true
+          return
+        }
+        resolve()
+      }
       this.once(REQUEST_QUEUE_EMPTY, onEmpty)
 
       try {
@@ -627,6 +714,12 @@ module.exports = class RequestQueue extends EventEmitter {
       } catch (error) {
         this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
         throw error
+      } finally {
+        inDiagnostic = false
+      }
+
+      if (emptied) {
+        resolve()
       }
     })
   }
@@ -661,7 +754,7 @@ module.exports = class RequestQueue extends EventEmitter {
   checkPendingRequests() {
     while (this.pending.length > 0 && this.canSendSocketRequestImmediately()) {
       const pendingRequest = this.pending.shift() // first in first out
-      this.sendSocketRequest(pendingRequest)
+      this.sendSocketRequest(pendingRequest, { queued: true })
 
       this.logger.debug(`Consumed pending request`, {
         clientId: this.clientId,
@@ -687,12 +780,17 @@ module.exports = class RequestQueue extends EventEmitter {
    * @returns {void}
    */
   dispatchFailed(error) {
+    const emptyPublishEpoch = this.emptyPublishEpoch
     try {
       this.onDispatchFailure(error)
     } catch (failure) {
       this.reportObserverFailure(failure)
     } finally {
-      if (!this.isIdle()) this.rejectAll(error)
+      if (!this.isIdle()) {
+        this.rejectAll(error)
+      } else if (this.emptyPublishEpoch === emptyPublishEpoch) {
+        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+      }
     }
   }
 

@@ -1,4 +1,5 @@
-const { newLogger } = require('testHelpers')
+const { connectionOpts, newLogger } = require('testHelpers')
+const { createFakeSocketFactory, respondWithFrame } = require('../../../testHelpers/fakeSocket')
 const { currentDeadline, runWithDeadline } = require('../../admin/deadline')
 const {
   KafkaJSInvariantViolation,
@@ -6,11 +7,13 @@ const {
   KafkaJSTimeout,
 } = require('../../errors')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+const Connection = require('../connection')
 const events = require('../instrumentationEvents')
 const RequestQueue = require('./index')
 
 describe('Network > RequestQueue > pending revocation', () => {
   let queue
+  const connections = []
   let correlationId = 1
 
   const createQueue = (args = {}) =>
@@ -51,7 +54,8 @@ describe('Network > RequestQueue > pending revocation', () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(connections.splice(0).map((c) => c.disconnect({ drainTimeout: 0 })))
     queue?.destroy()
     queue = null
     jest.clearAllTimers()
@@ -879,13 +883,22 @@ describe('Network > RequestQueue > pending revocation', () => {
     const order = []
     const written = []
 
+    let resolveG0
+    const g0Promise = new Promise((resolve) => {
+      resolveG0 = resolve
+    })
+    const g0Reaction = g0Promise.then(() => {
+      order.push('G0:then')
+    })
+
     const g0 = pushRequest(queue, {
       owner: ownerG,
       expectResponse: true,
       sendRequest: () => written.push('G0'),
       entry: {
-        resolve: jest.fn(() => {
+        resolve: jest.fn((result) => {
           order.push('G0:resolve')
+          resolveG0(result)
         }),
       },
     })
@@ -953,7 +966,7 @@ describe('Network > RequestQueue > pending revocation', () => {
         'empty-event',
       ])
 
-      await drainPromise
+      await Promise.all([g0Reaction, drainPromise])
       expect(order).toEqual([
         'H0:resolve',
         'H0:event:before-revoke',
@@ -961,6 +974,7 @@ describe('Network > RequestQueue > pending revocation', () => {
         'H0:event:after-revoke',
         'G0:resolve',
         'empty-event',
+        'G0:then',
         'drain',
       ])
     } finally {
@@ -1034,5 +1048,363 @@ describe('Network > RequestQueue > pending revocation', () => {
     expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
     await expect(queue.waitForPendingRequests()).rejects.toBe(loggerFailure)
     expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
+
+  it('rejects waitForPendingRequests with the exact thrown value when the debug logger revokes the last pending owner and then throws', async () => {
+    const logger = newLogger()
+    const ownerG = Symbol('G')
+    const revokeError = new Error('owner G revoked before diagnostic throw')
+    const loggerFailure = { code: 'DRAIN_DIAGNOSTIC_FAILURE' }
+    let revokedFromDebug = 0
+
+    logger.debug = jest.fn((message) => {
+      if (message === 'Waiting for pending requests') {
+        revokedFromDebug = queue.revokePending(ownerG, revokeError)
+        throw loggerFailure
+      }
+    })
+
+    queue = createQueue({ maxInFlightRequests: 1, logger })
+    const written = []
+
+    queue.maybeThrottle(500)
+    const g1 = pushRequest(queue, {
+      owner: ownerG,
+      sendRequest: () => written.push('G1'),
+    })
+
+    expect(queue.inflight.size).toBe(0)
+    expect(queue.pending).toHaveLength(1)
+    expect(queue.throttleCheckTimeoutId).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(1)
+
+    await expect(queue.waitForPendingRequests()).rejects.toBe(loggerFailure)
+
+    expect(revokedFromDebug).toBe(1)
+    expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+    expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    expect(queue.throttleCheckTimeoutId).toBeNull()
+    expect(jest.getTimerCount()).toBe(0)
+    expect(queue.isIdle()).toBe(true)
+    expect(written).toEqual([])
+  })
+
+  it('hands off suppressed drain notification when a throwing acks=0 completion listener revokes the last pending entry on a standalone queue', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({ maxInFlightRequests: 1, instrumentationEmitter: emitter })
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const revokeError = new Error('owner G revoked before listener throw')
+    const listenerError = new Error('acks=0 listener failed')
+    const order = []
+
+    let resolveG0
+    const g0Promise = new Promise((resolve) => {
+      resolveG0 = resolve
+    })
+    const g0Reaction = g0Promise.then(() => {
+      order.push('G0:then')
+    })
+
+    const g0 = pushRequest(queue, {
+      owner: ownerG,
+      expectResponse: true,
+      entry: {
+        resolve: jest.fn((result) => {
+          order.push('G0:resolve')
+          resolveG0(result)
+        }),
+      },
+    })
+    const h0 = pushRequest(queue, {
+      owner: ownerH,
+      expectResponse: false,
+      entry: {
+        resolve: jest.fn(() => {
+          order.push('H0:resolve')
+        }),
+      },
+    })
+    const g1 = pushRequest(queue, {
+      owner: ownerG,
+      expectResponse: true,
+      entry: {
+        reject: jest.fn(() => {
+          order.push('G1:reject')
+        }),
+      },
+    })
+
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST, (event) => {
+      if (event.payload.correlationId !== h0.entry.correlationId) {
+        return
+      }
+      queue.revokePending(ownerG, revokeError)
+      throw listenerError
+    })
+
+    queue.once('requestQueueEmpty', () => {
+      order.push('empty-event')
+    })
+    const drainPromise = queue.waitForPendingRequests().then(() => {
+      order.push('drain')
+    })
+
+    try {
+      expect(() =>
+        queue.fulfillRequest({
+          correlationId: g0.entry.correlationId,
+          payload: Buffer.from('g0'),
+          size: 2,
+        })
+      ).toThrow(listenerError)
+
+      expect(g0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(h0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+      expect(queue.isIdle()).toBe(true)
+
+      await Promise.all([g0Reaction, drainPromise])
+      expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+      expect(order).toEqual([
+        'H0:resolve',
+        'G1:reject',
+        'G0:resolve',
+        'G0:then',
+        'empty-event',
+        'drain',
+      ])
+    } finally {
+      removeListener()
+    }
+  })
+
+  it('preserves close-before-empty ordering on a live connection when a throwing acks=0 listener revokes the last pending entry', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    const fake = createFakeSocketFactory()
+    const connection = new Connection(
+      connectionOpts({
+        socketFactory: fake.factory,
+        maxInFlightRequests: 1,
+        enforceRequestTimeout: false,
+        connectionsMaxIdle: 0,
+        instrumentationEmitter: emitter,
+      })
+    )
+    connections.push(connection)
+    await connection.connect()
+
+    const socket = fake.state.socket
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const revokeError = new Error('owner G revoked on live connection')
+    const listenerError = new Error('acks=0 listener threw without failGeneration')
+
+    const g0 = pushRequest(connection.requestQueue, { owner: ownerG, expectResponse: true })
+    const h0 = pushRequest(connection.requestQueue, { owner: ownerH, expectResponse: false })
+    const g1 = pushRequest(connection.requestQueue, { owner: ownerG, expectResponse: true })
+
+    const seen = []
+    connection.requestQueue.once('requestQueueEmpty', () => {
+      seen.push({ connected: connection.isConnected(), destroyed: socket.destroyed })
+    })
+    const drainPromise = connection.requestQueue.waitForPendingRequests()
+
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST, (event) => {
+      if (event.payload.correlationId !== h0.entry.correlationId) {
+        return
+      }
+      connection.requestQueue.revokePending(ownerG, revokeError)
+      throw listenerError
+    })
+
+    try {
+      respondWithFrame(fake.state, g0.entry.correlationId, 0, Buffer.alloc(4))
+
+      expect(seen).toEqual([{ connected: false, destroyed: true }])
+      expect(g0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(h0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+      expect(connection.isConnected()).toBe(false)
+      expect(socket.destroyed).toBe(true)
+
+      await drainPromise
+      expect(connection.requestQueue.listenerCount('requestQueueEmpty')).toBe(0)
+    } finally {
+      removeListener()
+    }
+  })
+
+  it('hands off suppressed drain notification on a live connection when a throwing acks=0 listener already called failGeneration during settlement', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    const fake = createFakeSocketFactory()
+    const connection = new Connection(
+      connectionOpts({
+        socketFactory: fake.factory,
+        maxInFlightRequests: 1,
+        enforceRequestTimeout: false,
+        connectionsMaxIdle: 0,
+        instrumentationEmitter: emitter,
+      })
+    )
+    connections.push(connection)
+    await connection.connect()
+
+    const socket = fake.state.socket
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const revokeError = new Error('owner G revoked before failGeneration')
+    const closeError = new Error('generation closed inside listener')
+    const listenerError = new Error('acks=0 listener threw after failGeneration')
+
+    const g0 = pushRequest(connection.requestQueue, { owner: ownerG, expectResponse: true })
+    const h0 = pushRequest(connection.requestQueue, { owner: ownerH, expectResponse: false })
+    const g1 = pushRequest(connection.requestQueue, { owner: ownerG, expectResponse: true })
+
+    const seen = []
+    connection.requestQueue.once('requestQueueEmpty', () => {
+      seen.push({ connected: connection.isConnected(), destroyed: socket.destroyed })
+    })
+    const drainPromise = connection.requestQueue.waitForPendingRequests()
+
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST, (event) => {
+      if (event.payload.correlationId !== h0.entry.correlationId) {
+        return
+      }
+      connection.requestQueue.revokePending(ownerG, revokeError)
+      connection.failGeneration(closeError)
+      throw listenerError
+    })
+
+    try {
+      respondWithFrame(fake.state, g0.entry.correlationId, 0, Buffer.alloc(4))
+
+      expect(g0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(h0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+      expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+      expect(connection.isConnected()).toBe(false)
+      expect(socket.destroyed).toBe(true)
+
+      await drainPromise
+      expect(seen).toEqual([{ connected: false, destroyed: true }])
+      expect(connection.requestQueue.listenerCount('requestQueueEmpty')).toBe(0)
+    } finally {
+      removeListener()
+    }
+  })
+
+  it('publishes NETWORK_REQUEST_QUEUE_SIZE before requestQueueEmpty on timer-driven last-item acks=0 and guard-refusal dispatch', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({ maxInFlightRequests: 1, instrumentationEmitter: emitter })
+    const order = []
+
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      order.push(`queue-size:${event.payload.queueSize}`)
+    })
+
+    try {
+      // Subcase 1: timer-driven last-item acks=0 dispatch
+      queue.maybeThrottle(50)
+      const h0 = pushRequest(queue, { expectResponse: false })
+      order.length = 0
+
+      queue.once('requestQueueEmpty', () => {
+        order.push('empty-event')
+      })
+      const firstDrain = queue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await firstDrain
+      expect(h0.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(order).toEqual(['queue-size:0', 'empty-event'])
+
+      // Subcase 2: timer-driven last-item guard-refusal dispatch
+      const refusalError = new Error('guard refused on timer dispatch')
+      queue.maybeThrottle(50)
+      const g0 = pushRequest(queue, {
+        expectResponse: true,
+        guard: () => refusalError,
+      })
+      order.length = 0
+
+      queue.once('requestQueueEmpty', () => {
+        order.push('empty-event')
+      })
+      const secondDrain = queue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await secondDrain
+      expect(g0.entry.reject).toHaveBeenCalledTimes(1)
+      expect(g0.entry.reject).toHaveBeenCalledWith(refusalError)
+      expect(g0.sendRequest).not.toHaveBeenCalled()
+      expect(order).toEqual(['queue-size:0', 'empty-event'])
+    } finally {
+      removeListener()
+    }
+  })
+
+  it('closes a live connection before requestQueueEmpty when the queue logger throws on Consumed pending request during timer-driven dispatch', async () => {
+    const runTimerDiagnosticFailure = async (requestOverrides) => {
+      const fake = createFakeSocketFactory()
+      const connection = new Connection(
+        connectionOpts({
+          socketFactory: fake.factory,
+          maxInFlightRequests: 1,
+          enforceRequestTimeout: false,
+          connectionsMaxIdle: 0,
+        })
+      )
+      connections.push(connection)
+      await connection.connect()
+
+      const socket = fake.state.socket
+      const queueLogger = connection.requestQueue.logger
+      const loggerError = new Error('consumed pending request diagnostic failed')
+      connection.requestQueue.logger = {
+        ...queueLogger,
+        debug: (message, extra) => {
+          if (message === 'Consumed pending request') {
+            throw loggerError
+          }
+          return queueLogger.debug(message, extra)
+        },
+      }
+
+      connection.requestQueue.maybeThrottle(50)
+      const req = pushRequest(connection.requestQueue, requestOverrides)
+      expect(connection.requestQueue.inflight.size).toBe(0)
+      expect(connection.requestQueue.pending).toHaveLength(1)
+
+      const seen = []
+      connection.requestQueue.once('requestQueueEmpty', () => {
+        seen.push({ connected: connection.isConnected(), destroyed: socket.destroyed })
+      })
+      const drainPromise = connection.requestQueue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await drainPromise
+
+      expect(seen).toEqual([{ connected: false, destroyed: true }])
+      expect(connection.isConnected()).toBe(false)
+      expect(socket.destroyed).toBe(true)
+      expect(connection.requestQueue.listenerCount('requestQueueEmpty')).toBe(0)
+      return req
+    }
+
+    const acksZero = await runTimerDiagnosticFailure({ expectResponse: false })
+    expect(acksZero.entry.resolve).toHaveBeenCalledTimes(1)
+
+    const refusalError = new Error('guard refused before consumed diagnostic')
+    const refused = await runTimerDiagnosticFailure({
+      expectResponse: true,
+      guard: () => refusalError,
+    })
+    expect(refused.entry.reject).toHaveBeenCalledTimes(1)
+    expect(refused.entry.reject).toHaveBeenCalledWith(refusalError)
+    expect(refused.sendRequest).not.toHaveBeenCalled()
   })
 })
