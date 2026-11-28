@@ -5,6 +5,7 @@ const { KafkaJSRebalanceNotConvergedError, isFencedInstance } = require('../erro
 const { isRetriable } = require('../retry')
 const {
   REBALANCE_PATHS,
+  resolveRebalanceAction,
   rebalanceAction,
   rebalanceReason,
   pollIntervalExceededError,
@@ -846,15 +847,17 @@ module.exports = class RebalanceCoordinator {
    */
   classify(error, path) {
     if (obsoleteOwnership(this.consumerGroup.ownership, error)) return null
-    learnOwnershipLoss(this.consumerGroup.ownership, error, path, this.consumerGroup.kind)
     const kind = this.consumerGroup.kind
-    const { action } = rebalanceAction(error, path, { kind })
+    const resolved = resolveRebalanceAction(error, path, { kind })
 
-    if (action !== 'lost' && action !== 'revoked') {
+    if (!resolved || (resolved.action !== 'lost' && resolved.action !== 'revoked')) {
       return null
     }
 
-    return { kind: action, reason: rebalanceReason(error, { kind }), error }
+    const target = resolved.error
+    learnOwnershipLoss(this.consumerGroup.ownership, target, path, kind)
+
+    return { kind: resolved.action, reason: rebalanceReason(target, { kind }), error: target }
   }
 
   /** @returns {Verdict|null} the slot, cleared */

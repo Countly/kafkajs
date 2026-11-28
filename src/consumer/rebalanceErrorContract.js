@@ -37,21 +37,52 @@ const GROUP_ID_NOT_FOUND = 69
 const MAX_CAUSE_DEPTH = 8
 
 /**
- * Reads a private stamp off an error or, failing that, off the errors it wraps.
+ * Walks an error's `cause` chain up to `MAX_CAUSE_DEPTH`, enforcing provenance across wrappers:
+ * transparent wrappers (no `code`) and compatible status-preserving wrappers (same `code`) may be
+ * traversed, whereas any intervening or outer layer carrying a conflicting `code` breaks
+ * attribution immediately, even if another layer later in the chain agrees with an outer layer.
+ *
+ * A matched target is only accepted when its own `code` agrees with any preceding coded layer, so
+ * an independent coded wrapper cannot attribute a codeless inner refusal or slot error either.
+ *
+ * @template T
+ * @param {unknown} error the thrown error
+ * @param {(cause: object) => T|null|undefined} match inspects one compatible layer in the chain
+ * @returns {T|null} the first match, or null when no compatible layer matches
+ */
+const walkAttributedCauses = (error, match) => {
+  let requiredCode
+  for (
+    let cause = error, depth = 0;
+    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
+    cause = cause.cause, depth++
+  ) {
+    if (cause.code != null) {
+      if (requiredCode != null && cause.code !== requiredCode) return null
+      requiredCode = cause.code
+    }
+    if (requiredCode == null || cause.code === requiredCode) {
+      const result = match(cause)
+      if (result != null) return result
+    }
+  }
+  return null
+}
+
+/**
+ * Reads a private stamp off an error or a compatible attributed layer in its cause chain.
  *
  * A retrier re-wraps an error it will not retry (`KafkaJSNonRetriableError`, `KafkaJSNumberOfRetriesExceeded`)
  * and the wrapper keeps `type` and `code` but none of the symbol stamps, so without this walk the answer of a
  * request sent under an old generation or membership would read as one about the current one.
+ * Conflicting status codes break attribution so an unrelated outer status cannot inherit stamps from a deeper cause.
  * @param {unknown} error
  * @param {symbol} stamp
- * @returns {*} the stamp's value, undefined when neither the error nor its first causes carry it
+ * @returns {*} the stamp's value, undefined when no compatible layer carries it
  */
 const carried = (error, stamp) => {
-  for (let depth = 0; error && typeof error === 'object' && depth < MAX_CAUSE_DEPTH; depth++) {
-    if (error[stamp] != null) return error[stamp]
-    error = error.cause
-  }
-  return undefined
+  const value = walkAttributedCauses(error, (cause) => cause[stamp])
+  return value === null ? undefined : value
 }
 
 /**
@@ -147,7 +178,21 @@ const stampOffsetCommit = (error, ownership) => {
  * @returns {boolean}
  */
 const isDeletedGroupCommit = (error) =>
-  error.code === GROUP_ID_NOT_FOUND && Boolean(carried(error, OFFSET_COMMIT_ORIGIN))
+  Boolean(
+    walkAttributedCauses(error, (cause) =>
+      cause.code === GROUP_ID_NOT_FOUND && Boolean(carried(cause, OFFSET_COMMIT_ORIGIN))
+        ? true
+        : null
+    )
+  )
+
+/**
+ * Finds the compatible attributed layer that carries an OffsetCommit origin stamp.
+ * @param {unknown} error
+ * @returns {Error|null}
+ */
+const attributedOffsetCommit = (error) =>
+  walkAttributedCauses(error, (cause) => (cause[OFFSET_COMMIT_ORIGIN] != null ? cause : null))
 
 /**
  * Whether an error came from an OffsetCommit this client sent: its coordinator lookup, the request
@@ -156,7 +201,7 @@ const isDeletedGroupCommit = (error) =>
  * @returns {boolean}
  */
 const isOffsetCommitError = (error) =>
-  error !== null && typeof error === 'object' && Boolean(carried(error, OFFSET_COMMIT_ORIGIN))
+  error !== null && typeof error === 'object' && Boolean(attributedOffsetCommit(error))
 
 /**
  * Marks an error a current consumer-group heartbeat answered with a code that ends the membership
@@ -223,15 +268,7 @@ const isConsumerProtocolFatal = (error) =>
  *   clearsMemberId: boolean }}
  * @throws {Error} when `path` is not one of the four known paths
  */
-const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
-  if (!PATH_VALUES.has(path)) {
-    throw new Error(`Unknown rebalance path "${path}"`)
-  }
-
-  if (kind === 'manual') {
-    return { action: null, fatal: false, clearsMemberId: false }
-  }
-
+const rebalanceActionOnLayer = (error, path, { kind }) => {
   if (isPollIntervalExceeded(error)) {
     return { action: 'lost', fatal: false, clearsMemberId: true }
   }
@@ -297,36 +334,37 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 }
 
 /**
- * Walks an error's `cause` chain up to `MAX_CAUSE_DEPTH`, enforcing provenance across wrappers:
- * transparent wrappers (no `code`) and compatible status-preserving wrappers (same `code`) may be
- * traversed, whereas any intervening or outer layer carrying a conflicting `code` breaks
- * attribution immediately, even if another layer later in the chain agrees with an outer layer.
- *
- * A matched target is only accepted when its own `code` agrees with any preceding coded layer, so
- * an independent coded wrapper cannot attribute a codeless inner refusal or slot error either.
- *
- * @template T
- * @param {unknown} error the thrown error
- * @param {(cause: object) => T|null|undefined} match inspects one compatible layer in the chain
- * @returns {T|null} the first match, or null when no compatible layer matches
+ * Resolves the compatible attributed layer and its rebalance action across transparent and
+ * status-preserving wrappers, stopping at the first conflicting status code.
+ * @param {Error} error
+ * @param {string} path one of `REBALANCE_PATHS`
+ * @param {{ kind?: 'classic' | 'consumer' | 'manual' }} [membership]
+ * @returns {{ error: Error, action: 'lost'|'revoked'|'retry-coordinator'|null, fatal: boolean,
+ *   clearsMemberId: boolean }|null}
  */
-const walkAttributedCauses = (error, match) => {
-  let requiredCode
-  for (
-    let cause = error, depth = 0;
-    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
-    cause = cause.cause, depth++
-  ) {
-    if (cause.code != null) {
-      if (requiredCode != null && cause.code !== requiredCode) return null
-      requiredCode = cause.code
-    }
-    if (requiredCode == null || cause.code === requiredCode) {
-      const result = match(cause)
-      if (result != null) return result
-    }
+const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
+  if (!PATH_VALUES.has(path)) {
+    throw new Error(`Unknown rebalance path "${path}"`)
   }
-  return null
+
+  if (kind === 'manual') {
+    return null
+  }
+
+  return walkAttributedCauses(error, (cause) => {
+    const decision = rebalanceActionOnLayer(cause, path, { kind })
+    if (decision.action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
+      return { error: cause, ...decision }
+    }
+    return null
+  })
+}
+
+const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
+  const resolved = resolveRebalanceAction(error, path, { kind })
+  return resolved
+    ? { action: resolved.action, fatal: resolved.fatal, clearsMemberId: resolved.clearsMemberId }
+    : { action: null, fatal: false, clearsMemberId: false }
 }
 
 /**
@@ -518,9 +556,7 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
  *   null for an error that is not a rebalance at all. `assignment-changed` is never returned: it is
  *   supplied by whoever raises the verdict, because no error describes it
  */
-const rebalanceReason = (error, { kind = 'classic' } = {}) => {
-  if (kind === 'manual') return null
-
+const rebalanceReasonOnLayer = (error, { kind }) => {
   if (isPollIntervalExceeded(error)) {
     return 'poll-interval-exceeded'
   }
@@ -552,6 +588,11 @@ const rebalanceReason = (error, { kind = 'classic' } = {}) => {
   }
 
   return null
+}
+
+const rebalanceReason = (error, { kind = 'classic' } = {}) => {
+  if (kind === 'manual') return null
+  return walkAttributedCauses(error, (cause) => rebalanceReasonOnLayer(cause, { kind }))
 }
 
 /**
@@ -717,8 +758,9 @@ const obsoleteOwnership = (ownership, error) => {
  */
 const learnOwnershipLoss = (ownership, error, path, kind) => {
   if (!ownership || obsoleteOwnership(ownership, error)) return false
-  if (rebalanceAction(error, path, { kind }).action === 'lost') {
-    ownership.lose(error, sentOwnership(error) ?? ownership.token())
+  const resolved = resolveRebalanceAction(error, path, { kind })
+  if (resolved?.action === 'lost') {
+    ownership.lose(resolved.error, sentOwnership(error) ?? ownership.token())
     return true
   }
   return false
@@ -754,10 +796,13 @@ module.exports = {
   isStaleMembershipVerdict,
   isFatalTopicError,
   REBALANCE_PATHS,
+  walkAttributedCauses,
+  resolveRebalanceAction,
   rebalanceAction,
   rebalanceReason,
   handlerRebalanceDisposition,
   ownCoordinatorOutage,
+  attributedOffsetCommit,
   hasObsoleteAttributedOwnership,
   isObsoleteLoopError,
   markHandlerCrash,

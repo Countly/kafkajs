@@ -27,7 +27,8 @@ const { FetchOutage } = Outage
 const HeartbeatManager = require('./heartbeatManager')
 const {
   REBALANCE_PATHS,
-  isOffsetCommitError,
+  walkAttributedCauses,
+  attributedOffsetCommit,
   rebalanceReason,
   handlerRebalanceDisposition,
   ownCoordinatorOutage,
@@ -68,8 +69,16 @@ const resolveOutageTarget = (runner, error) => {
   if (requestClass === 'handler') {
     return ownCoordinatorOutage(error, runner.consumerGroup.ownership)
   }
-  const resolved = requestClass ?? (isOffsetCommitError(error) ? 'commit' : undefined)
-  return resolved ? { requestClass: resolved, error } : null
+  if (requestClass) return { requestClass, error }
+  const marked = walkAttributedCauses(error, (cause) => {
+    const causeClass = runner.requestClasses.get(cause)
+    return causeClass === 'fetch' || causeClass === 'heartbeat'
+      ? { requestClass: causeClass, error: cause }
+      : null
+  })
+  if (marked) return marked
+  const commitCause = attributedOffsetCommit(error)
+  return commitCause ? { requestClass: 'commit', error: commitCause } : null
 }
 
 /**
@@ -587,15 +596,9 @@ module.exports = class Runner extends EventEmitter {
         loopError ??
         (result.outage && !isObsoleteLoopError(result.outage, group) ? result.outage : null)
       const ride = error ? this.rideOutage(error) : undefined
-      if (
-        ride === undefined &&
-        (error?.name === 'KafkaJSNotImplemented' || error?.name === 'KafkaJSNoBrokerAvailableError')
-      ) {
-        return bail(error)
-      }
 
-      // The handler round's backoff holds whichever way this attempt ends, so a ridden or counted
-      // loop error never admits the next Fetch sooner than the handler failures allow.
+      // The handler round's backoff holds whichever way this attempt ends, so a ridden, counted,
+      // or terminal loop error never outpaces the handler failures' delay.
       if (result.delay !== undefined)
         await this.waitForHandlerRetry(Math.max(result.delay, ride ?? 0))
       else if (ride !== undefined) await sleep(ride)
@@ -606,16 +609,25 @@ module.exports = class Runner extends EventEmitter {
         return
       }
       if (ride !== undefined) return true
-      if (error) {
+      // Membership can renew during the wait (for example, a background cooperative SyncGroup
+      // accepting); recheck membership-dependent errors before bailing or spending a Fetch retry.
+      const activeError = error && !isObsoleteLoopError(error, group) ? error : null
+      if (
+        activeError?.name === 'KafkaJSNotImplemented' ||
+        activeError?.name === 'KafkaJSNoBrokerAvailableError'
+      ) {
+        return bail(activeError)
+      }
+      if (activeError) {
         this.logger.debug('Error while scheduling fetch manager, trying again...', {
           groupId: group.groupId,
           memberId: group.memberId,
-          error: error.message,
-          stack: error.stack,
+          error: activeError.message,
+          stack: activeError.stack,
           retryCount,
           retryTime,
         })
-        throw error
+        throw activeError
       }
 
       const queued = coordinator.takeVerdict()

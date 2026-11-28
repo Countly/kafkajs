@@ -7,6 +7,8 @@ const {
   KafkaJSCommitFailedError,
   KafkaJSTopicRecreatedError,
   KafkaJSConnectionError,
+  KafkaJSNotImplemented,
+  KafkaJSNoBrokerAvailableError,
 } = require('../../errors')
 const {
   advanceUntil,
@@ -1524,6 +1526,249 @@ describe('Consumer > partition handler retry state', () => {
       expect(run.cluster.connect).toHaveBeenCalledTimes(1)
     } finally {
       gate.resolve()
+    }
+  })
+
+  it('drops an exhausted sibling automatic-commit COORDINATOR_LOAD_IN_PROGRESS when a held cooperative SyncGroup accepts during the handler backoff', async () => {
+    const holdP0 = deferred()
+    const syncGate = deferred()
+    const loading = protocolError(14)
+    const policy = jest.fn(async () => false)
+    const calls = [0, 0]
+    let syncEntered = false
+    const run = await startRetryRun(
+      'cooperative',
+      'eachBatch',
+      async (_payload, partition) => {
+        calls[partition]++
+        if (partition !== 0 || calls[0] > 1) return
+        await holdP0.promise
+        throw failure(true)
+      },
+      {
+        partitions: [0, 1],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+        prepare: ({ coordinator }) => {
+          coordinator.offsetCommit.mockImplementationOnce(async () => {
+            throw loading
+          })
+        },
+        retry: { retries: 1, initialRetryTime: 2000, factor: 0, restartOnFailure: policy },
+        run: { partitionsConsumedConcurrently: 2 },
+      }
+    )
+    let joins = 0
+    run.consumer.on(run.consumer.events.GROUP_JOIN, () => joins++)
+    const defaultSyncGroup = run.coordinator.syncGroup.getMockImplementation()
+    run.coordinator.syncGroup.mockImplementation(async (...args) => {
+      syncEntered = true
+      await syncGate.promise
+      return defaultSyncGroup(...args)
+    })
+    const debugSpy = jest.spyOn(run.runner.logger, 'debug')
+    try {
+      await advanceUntil(
+        () => run.runner.roundLoopErrors?.includes(loading) && calls[0] === 1,
+        5000
+      )
+      expect(run.runner.roundLoopErrors).toEqual([loading])
+      run.runner.outages.commit.since = performance.now() - run.runner.outages.commit.limitMs - 1
+      const tokenBefore = run.runner.consumerGroup.ownership.token()
+
+      run.runner.rebalanceCoordinator.requestRejoin({
+        kind: 'revoked',
+        reason: 'rebalance-in-progress',
+        error: protocolError(REBALANCE_IN_PROGRESS),
+      })
+      await advanceUntil(() => syncEntered, 5000)
+      expect(run.runner.consumerGroup.ownership.token()).toBe(tokenBefore)
+
+      holdP0.resolve()
+      await advanceUntil(() => run.runner.cancelHandlerBackoff !== null, 5000)
+      expect(run.runner.cancelHandlerBackoff).not.toBeNull()
+      expect(run.runner.consumerGroup.ownership.token()).toBe(tokenBefore)
+
+      syncGate.resolve()
+      await advanceUntil(
+        () => joins === 1 && run.runner.consumerGroup.ownership.token() !== tokenBefore,
+        5000
+      )
+      expect(joins).toBe(1)
+
+      await advanceUntil(() => calls[0] === 2, 3000)
+      expect(calls[0]).toBe(2)
+      expect(run.crashes).toEqual([])
+      expect(policy).not.toHaveBeenCalled()
+      expect(debugSpy).not.toHaveBeenCalledWith(
+        'Error while scheduling fetch manager, trying again...',
+        expect.anything()
+      )
+      await closeClean(run)
+    } finally {
+      holdP0.resolve()
+      syncGate.resolve()
+    }
+  })
+
+  it('keeps an independent sibling automatic-commit denial when a held cooperative SyncGroup accepts during the handler backoff', async () => {
+    const holdP0 = deferred()
+    const syncGate = deferred()
+    const denied = protocolError(29)
+    const policy = jest.fn(async () => false)
+    const calls = [0, 0]
+    let syncEntered = false
+    const run = await startRetryRun(
+      'cooperative',
+      'eachBatch',
+      async (_payload, partition) => {
+        calls[partition]++
+        if (partition !== 0 || calls[0] > 1) return
+        await holdP0.promise
+        throw failure(true)
+      },
+      {
+        partitions: [0, 1],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+        prepare: ({ coordinator }) => {
+          coordinator.offsetCommit.mockImplementationOnce(async () => {
+            throw denied
+          })
+        },
+        retry: { retries: 1, initialRetryTime: 2000, factor: 0, restartOnFailure: policy },
+        run: { partitionsConsumedConcurrently: 2 },
+      }
+    )
+    let joins = 0
+    run.consumer.on(run.consumer.events.GROUP_JOIN, () => joins++)
+    const defaultSyncGroup = run.coordinator.syncGroup.getMockImplementation()
+    run.coordinator.syncGroup.mockImplementation(async (...args) => {
+      syncEntered = true
+      await syncGate.promise
+      return defaultSyncGroup(...args)
+    })
+    try {
+      await advanceUntil(() => run.runner.roundLoopErrors?.includes(denied) && calls[0] === 1, 5000)
+      const tokenBefore = run.runner.consumerGroup.ownership.token()
+
+      run.runner.rebalanceCoordinator.requestRejoin({
+        kind: 'revoked',
+        reason: 'rebalance-in-progress',
+        error: protocolError(REBALANCE_IN_PROGRESS),
+      })
+      await advanceUntil(() => syncEntered, 5000)
+      expect(run.runner.consumerGroup.ownership.token()).toBe(tokenBefore)
+
+      holdP0.resolve()
+      await advanceUntil(() => run.runner.cancelHandlerBackoff !== null, 5000)
+      expect(run.runner.cancelHandlerBackoff).not.toBeNull()
+
+      syncGate.resolve()
+      await advanceUntil(
+        () => joins === 1 && run.runner.consumerGroup.ownership.token() !== tokenBefore,
+        5000
+      )
+      expect(joins).toBe(1)
+      expect(run.crashes).toEqual([])
+
+      await advanceUntil(() => run.crashes.length > 0, 3000)
+      expect(run.crashes).toHaveLength(1)
+      expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(inCauseChain(run.crashes[0].error, denied)).toBe(true)
+      expect(run.crashes[0].restart).toBe(false)
+      expect(policy).toHaveBeenCalledTimes(1)
+    } finally {
+      holdP0.resolve()
+      syncGate.resolve()
+    }
+  })
+
+  it('holds KafkaJSNotImplemented and KafkaJSNoBrokerAvailableError loop failures behind the handler backoff and yields to a fatal verdict queued during the wait', async () => {
+    for (const bailError of [
+      new KafkaJSNotImplemented('not implemented'),
+      new KafkaJSNoBrokerAvailableError('no broker'),
+    ]) {
+      const gate = deferred()
+      const policy = jest.fn(async () => false)
+      const run = await startRetryRun(
+        'eager',
+        'eachBatch',
+        async (_payload, partition) => {
+          if (partition !== 0) return
+          await gate.promise
+          throw failure(true)
+        },
+        {
+          partitions: [0, 1],
+          records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+          prepare: ({ coordinator }) => {
+            coordinator.offsetCommit.mockImplementationOnce(async () => {
+              gate.resolve()
+              throw bailError
+            })
+          },
+          retry: { retries: 3, initialRetryTime: 2000, factor: 0, restartOnFailure: policy },
+          run: { partitionsConsumedConcurrently: 2 },
+        }
+      )
+      try {
+        await advanceUntil(() => run.runner.cancelHandlerBackoff !== null, 5000)
+        expect(run.crashes).toEqual([])
+        await jest.advanceTimersByTimeAsync(1000)
+        expect(run.crashes).toEqual([])
+
+        await advanceUntil(() => run.crashes.length > 0, 2000)
+        expect(run.crashes).toHaveLength(1)
+        expect(run.crashes[0].error).toBe(bailError)
+        expect(run.crashes[0].error.name).toBe(bailError.name)
+        expect(run.crashes[0].restart).toBe(false)
+      } finally {
+        gate.resolve()
+        await teardown()
+      }
+    }
+
+    const fatalGate = deferred()
+    const noBroker = new KafkaJSNoBrokerAvailableError('no broker')
+    const permissivePolicy = jest.fn(async () => true)
+    const fatalRun = await startRetryRun(
+      'consumer',
+      'eachBatch',
+      async (_payload, partition) => {
+        if (partition !== 0) return
+        await fatalGate.promise
+        throw failure(true)
+      },
+      {
+        partitions: [0, 1],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+        prepare: ({ coordinator }) => {
+          coordinator.offsetCommit.mockImplementationOnce(async () => {
+            fatalGate.resolve()
+            throw noBroker
+          })
+        },
+        retry: {
+          retries: 3,
+          initialRetryTime: 2000,
+          factor: 0,
+          restartOnFailure: permissivePolicy,
+        },
+        run: { partitionsConsumedConcurrently: 2 },
+      }
+    )
+    try {
+      await advanceUntil(() => fatalRun.runner.cancelHandlerBackoff !== null, 5000)
+      fatalRun.arm()
+      await advanceUntil(() => fatalRun.faultAt() !== null, 1500)
+      expect(fatalRun.crashes).toEqual([])
+
+      await advanceUntil(() => fatalRun.crashes.length > 0, 3000)
+      expect(
+        fatalRun.crashes.map(({ error, restart }) => [error.name, error.code, restart])
+      ).toEqual([['KafkaJSNonRetriableError', 30, false]])
+      expect(inCauseChain(fatalRun.crashes[0].error, noBroker)).toBe(false)
+    } finally {
+      fatalGate.resolve()
     }
   })
 

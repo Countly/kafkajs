@@ -13,6 +13,7 @@ const {
   sentMembership,
   isStaleMembershipVerdict,
   obsoleteOwnership,
+  learnOwnershipLoss,
   isOffsetCommitError,
   ownCoordinatorOutage,
   hasObsoleteAttributedOwnership,
@@ -21,6 +22,8 @@ const {
   REBALANCE_PATHS,
 } = require('../rebalanceErrorContract')
 const Runner = require('../runner')
+const RebalanceCoordinator = require('../rebalanceCoordinator')
+const Outage = require('../outage')
 const GroupOwnership = require('../groupOwnership')
 const {
   KafkaJSError,
@@ -828,6 +831,139 @@ describe('Consumer > rebalance error contract', () => {
       expect(hasObsoleteAttributedOwnership(sameCodeDenial29, ownership)).toBe(true)
       expect(isObsoleteLoopError(sameCodeDenial29, classicGroup)).toBe(false)
       expect(eligibleClassic(sameCodeDenial29)).toBe(false)
+    })
+
+    it('keeps independent coded chains out of classification, ownership loss, and outage dispatch while attributing compatible own-request wrappers', () => {
+      const makeRunnerStub = (ownership, requestClasses = new WeakMap()) => ({
+        requestClasses,
+        fetchNodes: new WeakMap(),
+        consumerGroup: { ownership, kind: 'classic', groupId: 'g', memberId: 'm' },
+        ridesOutages: () => true,
+        outages: {
+          commit: new Outage(30000),
+          heartbeat: new Outage(30000),
+        },
+        backoff: { initial: () => 100 },
+        logger: { warn: jest.fn() },
+      })
+
+      // 1. Independent outer 69 -> 29 -> current own commit 14 must not borrow commit origin.
+      const ownership69 = new GroupOwnership()
+      const currentCommit14 = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(14), ownership69),
+        ownership69.token()
+      )
+      const outer69 = new KafkaJSError(createErrorFromCode(69), {
+        cause: new KafkaJSError(createErrorFromCode(29), { cause: currentCommit14 }),
+      })
+      const runner69 = makeRunnerStub(ownership69)
+      expect(isDeletedGroupCommit(outer69)).toBe(false)
+      expect(rebalanceAction(outer69, REBALANCE_PATHS.FETCH, { kind: 'classic' }).action).toBeNull()
+      expect(
+        rebalanceAction(outer69, REBALANCE_PATHS.FETCH, { kind: 'consumer' }).action
+      ).toBeNull()
+      expect(learnOwnershipLoss(ownership69, outer69, REBALANCE_PATHS.FETCH, 'classic')).toBe(false)
+      expect(ownership69.refused()).toBe(false)
+      expect(
+        RebalanceCoordinator.prototype.classify.call(
+          { consumerGroup: { ownership: ownership69, kind: 'classic' } },
+          outer69,
+          REBALANCE_PATHS.FETCH
+        )
+      ).toBeNull()
+      expect(ownership69.refused()).toBe(false)
+      expect(Runner.prototype.requestClassOf.call(runner69, outer69)).toBeUndefined()
+      expect(Runner.prototype.rideOutage.call(runner69, outer69)).toBeUndefined()
+      expect(runner69.outages.commit.since).toBeNull()
+
+      // 2. Genuine outer membership status 22 over an obsolete inner token with a conflicting code
+      //    must not have its classification suppressed.
+      const ownership22 = new GroupOwnership()
+      const oldToken22 = ownership22.token()
+      const obsoleteInner14 = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(14), ownership22),
+        oldToken22
+      )
+      ownership22.renew()
+      const outer22Over29 = new KafkaJSError(createErrorFromCode(22), {
+        cause: new KafkaJSError(createErrorFromCode(29), { cause: obsoleteInner14 }),
+      })
+      expect(obsoleteOwnership(ownership22, outer22Over29)).toBe(false)
+      expect(
+        RebalanceCoordinator.prototype.classify.call(
+          { consumerGroup: { ownership: ownership22, kind: 'classic' } },
+          outer22Over29,
+          REBALANCE_PATHS.FETCH
+        )
+      ).toEqual({ kind: 'lost', reason: 'lost', error: outer22Over29 })
+      expect(ownership22.refused()).toBe(true)
+
+      // 3. Unmarked worker error 14 -> 29 -> obsolete own commit 14 must not enter commit outage.
+      const ownership14 = new GroupOwnership()
+      const oldToken14 = ownership14.token()
+      const obsoleteOwn14 = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(14), ownership14),
+        oldToken14
+      )
+      ownership14.renew()
+      const outer14Over29 = new KafkaJSError(createErrorFromCode(14), {
+        cause: new KafkaJSError(createErrorFromCode(29), { cause: obsoleteOwn14 }),
+      })
+      const runner14 = makeRunnerStub(ownership14)
+      expect(isOffsetCommitError(outer14Over29)).toBe(false)
+      expect(Runner.prototype.requestClassOf.call(runner14, outer14Over29)).toBeUndefined()
+      expect(Runner.prototype.rideOutage.call(runner14, outer14Over29)).toBeUndefined()
+      expect(runner14.outages.commit.since).toBeNull()
+
+      // 4. Compatible own-request controls (transparent and same-code wrappers) still attribute
+      //    through classify, learnOwnershipLoss, rebalanceAction, and resolveOutageTarget.
+      for (const wrap of [
+        (raw) => new Error('transparent wrap', { cause: raw }),
+        (raw) => new KafkaJSNonRetriableError(raw, { cause: raw }),
+      ]) {
+        const own69Ownership = new GroupOwnership()
+        const raw69 = stampOwnership(
+          stampOffsetCommit(createErrorFromCode(69), own69Ownership),
+          own69Ownership.token()
+        )
+        const wrapped69 = wrap(raw69)
+        expect(isDeletedGroupCommit(wrapped69)).toBe(true)
+        expect(rebalanceAction(wrapped69, REBALANCE_PATHS.FETCH, { kind: 'classic' }).action).toBe(
+          'lost'
+        )
+        const verdict69 = RebalanceCoordinator.prototype.classify.call(
+          { consumerGroup: { ownership: own69Ownership, kind: 'classic' } },
+          wrapped69,
+          REBALANCE_PATHS.FETCH
+        )
+        expect(verdict69).toMatchObject({ kind: 'lost', reason: 'lost' })
+        expect(own69Ownership.refused()).toBe(true)
+
+        const ownOutageOwnership = new GroupOwnership()
+        const raw14 = stampOwnership(
+          stampOffsetCommit(createErrorFromCode(14), ownOutageOwnership),
+          ownOutageOwnership.token()
+        )
+        const wrapped14 = wrap(raw14)
+        const commitRunner = makeRunnerStub(ownOutageOwnership)
+        expect(isOffsetCommitError(wrapped14)).toBe(true)
+        expect(Runner.prototype.requestClassOf.call(commitRunner, wrapped14)).toBe('commit')
+        expect(Runner.prototype.rideOutage.call(commitRunner, wrapped14)).toBe(100)
+        expect(commitRunner.outages.commit.since).not.toBeNull()
+
+        const rawHeartbeat16 = stampOwnership(
+          stampHeartbeat(createErrorFromCode(16), ownOutageOwnership),
+          ownOutageOwnership.token()
+        )
+        const wrappedHeartbeat16 = wrap(rawHeartbeat16)
+        const hbRunner = makeRunnerStub(
+          ownOutageOwnership,
+          new WeakMap([[rawHeartbeat16, 'heartbeat']])
+        )
+        expect(Runner.prototype.requestClassOf.call(hbRunner, wrappedHeartbeat16)).toBe('heartbeat')
+        expect(Runner.prototype.rideOutage.call(hbRunner, wrappedHeartbeat16)).toBe(100)
+        expect(hbRunner.outages.heartbeat.since).not.toBeNull()
+      }
     })
   })
 })
