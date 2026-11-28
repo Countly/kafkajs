@@ -369,6 +369,7 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     await input.handler.run(() =>
       transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) })
     )
+    const blockerTopic = `${TOPIC}-endtxn-blocker`
     let txnBroker = null
     let blockerCall = null
     let arrivedFields = null
@@ -376,7 +377,7 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const origMetadata = input.rig.cluster.answerers.get('Metadata')
     input.rig.cluster.answer('Metadata', async (fields, record) => {
       const names = (fields.topics || []).map((t) => (typeof t === 'string' ? t : t.name))
-      if (txnBroker && arrivedFields === null && names.length === 1 && names[0] === TOPIC) {
+      if (txnBroker && arrivedFields === null && names.length === 1 && names[0] === blockerTopic) {
         arrivedFields = fields
         await opened.promise
       }
@@ -385,14 +386,16 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const endTxn = Broker.prototype.endTxn
     jest.spyOn(Broker.prototype, 'endTxn').mockImplementationOnce(function (...args) {
       txnBroker = this
-      blockerCall = this.metadata([TOPIC])
+      blockerCall = this.metadata([blockerTopic])
       return endTxn.apply(this, args)
     })
 
     const committed = transaction.commit().catch((e) => e)
     try {
       await until(() => arrivedFields !== null, 'EndTxn coordinator Metadata blocker arrived')
-      expect(arrivedFields.topics.map((t) => (typeof t === 'string' ? t : t.name))).toEqual([TOPIC])
+      expect(arrivedFields.topics.map((t) => (typeof t === 'string' ? t : t.name))).toEqual([
+        blockerTopic,
+      ])
       const control = txnBroker.connectionPool.pool[0]
       await until(
         () => control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.EndTxn),
@@ -447,6 +450,7 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
   it('a withheld assignment while TxnOffsetCommit waits in the group coordinator queue writes zero offset commit frames', async () => {
     const input = await openInput()
     const { transaction } = await begin(input)
+    const blockerTopic = `${TOPIC}-txnoffset-blocker`
     let groupBroker = null
     let blockerCall = null
     let arrivedFields = null
@@ -454,7 +458,12 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const origMetadata = input.rig.cluster.answerers.get('Metadata')
     input.rig.cluster.answer('Metadata', async (fields, record) => {
       const names = (fields.topics || []).map((t) => (typeof t === 'string' ? t : t.name))
-      if (groupBroker && arrivedFields === null && names.length === 1 && names[0] === TOPIC) {
+      if (
+        groupBroker &&
+        arrivedFields === null &&
+        names.length === 1 &&
+        names[0] === blockerTopic
+      ) {
         arrivedFields = fields
         await opened.promise
       }
@@ -463,7 +472,7 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const txnOffsetCommit = Broker.prototype.txnOffsetCommit
     jest.spyOn(Broker.prototype, 'txnOffsetCommit').mockImplementationOnce(function (...args) {
       groupBroker = this
-      blockerCall = this.metadata([TOPIC])
+      blockerCall = this.metadata([blockerTopic])
       return txnOffsetCommit.apply(this, args)
     })
 
@@ -475,7 +484,9 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
         () => arrivedFields !== null,
         'TxnOffsetCommit coordinator Metadata blocker arrived'
       )
-      expect(arrivedFields.topics.map((t) => (typeof t === 'string' ? t : t.name))).toEqual([TOPIC])
+      expect(arrivedFields.topics.map((t) => (typeof t === 'string' ? t : t.name))).toEqual([
+        blockerTopic,
+      ])
       const control = groupBroker.connectionPool.pool[0]
       await until(
         () =>

@@ -676,8 +676,8 @@ module.exports = class RebalanceCoordinator {
    * uncommitted offsets) runs first, and no other apply may renew that membership anyway. A LOST
    * queued during the wait runs next, ahead of anything chosen before; a LOST queued for a
    * membership a later join replaced is dropped. A choice taken from a level is replaced by what is
-   * owed now, and ends the chain when nothing is. An explicit re-entry or LOST chosen before the
-   * wait stays.
+   * owed now (including a consumer-protocol withdrawal that arrived during the wait), and ends the
+   * chain when nothing is. An explicit re-entry or LOST chosen before the wait stays.
    * @private
    * @param {{ kind: string, reason: string, level: boolean, lostContinuation?: boolean,
    *   withheldContinuation?: boolean }} chosen the round picked before the wait
@@ -687,9 +687,7 @@ module.exports = class RebalanceCoordinator {
   nextRoundAfterWait(chosen) {
     if (this.runner.stopRequested) return { kind: chosen.kind, reason: null, level: false }
     const continuesLost = Boolean(chosen.lostContinuation && this.canContinueLostRecovery())
-    const continuesWithheld = Boolean(
-      chosen.withheldContinuation && this.canContinueConsumerWithheldRecovery()
-    )
+    const continuesWithheld = this.canContinueConsumerWithheldRecovery()
     const owesLost = chosen.kind === 'lost' || this.pendingKind === 'lost' || continuesLost
     if (!owesLost && this.lossOwed()) return { kind: chosen.kind, reason: null, level: false }
     if (chosen.kind === 'lost' || (!chosen.level && this.pendingKind === null)) return chosen

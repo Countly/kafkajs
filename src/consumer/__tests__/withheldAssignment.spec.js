@@ -2222,45 +2222,85 @@ describe('a withdrawal during a rebalance round', () => {
   })
 
   test('a withdrawal in the PARTITIONS_REVOKED listener of a round that revokes and gains publishes no gain before healing', async () => {
-    const context = await firstRound(() => {})
-    await context.started
-    await waitFor(() => context.seen.joins === 1, 'the first round')
-    const { consumer, groups, withhold, seen } = context
+    const groups = captureGroups()
+    rig = await CloseRig.open({ partitions: 3 })
+    const consumer = rig.consumer({ partitionAssigners: [cooperativeSticky] })
+    const seen = { assigned: [], revoked: [], joins: 0, hooks: 0 }
+    consumer.on(consumer.events.PARTITIONS_ASSIGNED, ({ payload }) => seen.assigned.push(payload))
+    consumer.on(consumer.events.PARTITIONS_REVOKED, ({ payload }) => seen.revoked.push(payload))
+    consumer.on(consumer.events.GROUP_JOIN, () => {
+      seen.joins += 1
+    })
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
     const origSync = rig.cluster.answerers.get('SyncGroup')
-    let syncCount = 0
+    let syncStep = 0
     const healGate = gate()
     rig.cluster.answer('SyncGroup', async (fields, record) => {
-      syncCount += 1
-      if (syncCount === 2) await healGate.promise
+      syncStep += 1
+      if (syncStep === 1) {
+        return {
+          memberAssignment: MemberAssignment.encode({
+            version: 1,
+            assignment: { [TOPIC]: [0, 1] },
+          }).toString('hex'),
+        }
+      }
+      if (syncStep === 2) {
+        return {
+          memberAssignment: MemberAssignment.encode({
+            version: 1,
+            assignment: { [TOPIC]: [0, 2] },
+          }).toString('hex'),
+        }
+      }
+      if (syncStep === 3) {
+        await healGate.promise
+      }
       return origSync(fields, record)
     })
+    await consumer.run({
+      autoCommit: false,
+      rebalanceListener: {
+        onPartitionsAssigned: async () => {
+          seen.hooks += 1
+        },
+      },
+      eachMessage: async () => {},
+    })
+    await waitFor(() => seen.joins === 1, 'initial cooperative join')
+    expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+
     let observedRevoked = false
     const once = consumer.on(consumer.events.PARTITIONS_REVOKED, () => {
       once()
       observedRevoked = true
-      withhold()
+      groups[0].withholdAssignment(refusal())
     })
     groups[0].rebalanceCoordinator.requestRejoin({
       kind: 'revoked',
       reason: 'rebalance-in-progress',
       error: new Error('rejoin'),
     })
-    await waitFor(() => observedRevoked && syncCount === 2, 'revoked round aborted and heal gated')
+    await waitFor(
+      () => observedRevoked && syncStep === 3,
+      'cooperative revoke-and-gain round aborted and heal gated'
+    )
     expect(groups[0].authority.closed).toBe(true)
     expect(groups[0].assigned()).toEqual([])
     expect(seen.assigned).toHaveLength(1)
+    expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+    expect(seen.revoked).toHaveLength(1)
+    expect(seen.revoked[0].partitions).toEqual([{ topic: TOPIC, partitions: [1] }])
     expect(seen.hooks).toBe(1)
     expect(seen.joins).toBe(1)
 
     healGate.release()
     await waitFor(() => seen.joins === 2, 'the healing round')
-    expect(seen.revoked.length).toBeGreaterThanOrEqual(1)
-    expect(seen.revoked[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
     expect(seen.assigned).toHaveLength(2)
-    expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
-    expect(seen.assigned[1].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(seen.assigned[1].partitions).toEqual([{ topic: TOPIC, partitions: [0, 1, 2] }])
     expect(seen.hooks).toBe(2)
-    expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1, 2] }])
   })
 
   test('an assigner whose onAssignment withholds stops the install before the next assigner and the owned set, then heals', async () => {
@@ -2365,11 +2405,11 @@ describe('a withdrawal during a rebalance round', () => {
       partitionAssigners: [cooperativeSticky],
       heartbeatInterval: 30,
     })
-    const seen = { assigned: [], revoked: [], joins: 0, hooks: 0, heartbeats: 0 }
+    const seen = { assigned: [], revoked: [], joins: 0, hooks: 0, heartbeats: [] }
     consumer.on(consumer.events.PARTITIONS_ASSIGNED, ({ payload }) => seen.assigned.push(payload))
     consumer.on(consumer.events.PARTITIONS_REVOKED, ({ payload }) => seen.revoked.push(payload))
-    consumer.on(consumer.events.HEARTBEAT, () => {
-      seen.heartbeats += 1
+    consumer.on(consumer.events.HEARTBEAT, ({ payload }) => {
+      seen.heartbeats.push(payload)
     })
     consumer.on(consumer.events.GROUP_JOIN, () => {
       seen.joins += 1
@@ -2422,7 +2462,6 @@ describe('a withdrawal during a rebalance round', () => {
     await waitFor(() => seen.joins === 1, 'initial cooperative join')
     expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
 
-    const heartbeatsBefore = seen.heartbeats
     groups[0].rebalanceCoordinator.requestRejoin({
       kind: 'revoked',
       reason: 'rebalance-in-progress',
@@ -2443,9 +2482,14 @@ describe('a withdrawal during a rebalance round', () => {
     expect(seen.hooks).toBe(1)
     expect(seen.revoked).toHaveLength(1)
     expect(seen.revoked[0].partitions).toEqual([{ topic: TOPIC, partitions: [1] }])
+    const heartbeatsAtGate = seen.heartbeats.length
+    const expectedGeneration = groups[0].generationId
     await waitFor(
-      () => seen.heartbeats > heartbeatsBefore,
-      'decoded successful HEARTBEAT event while withheld'
+      () =>
+        seen.heartbeats
+          .slice(heartbeatsAtGate)
+          .some((hb) => hb.groupGenerationId === expectedGeneration),
+      'decoded successful HEARTBEAT event for healing generation while withheld'
     )
 
     healGate.release()
@@ -2561,7 +2605,7 @@ describe('KIP-848 lost recovery through target supersession', () => {
   test.each([
     ['narrower non-empty target', 'narrower', [{ topic: TOPIC, partitions: [0] }]],
     ['empty target', 'empty', []],
-    ['filtered or unresolved target', 'unresolved', []],
+    ['unresolved target', 'unresolved', []],
   ])(
     'an aborted KIP-848 LOST apply retries under the same accepted membership when superseded by a %s',
     async (_, mode, expectedAssigned) => {
@@ -2830,6 +2874,162 @@ describe('KIP-848 lost recovery through target supersession', () => {
     expect(epochZeroAfterWithhold).toBe(0)
   })
 
+  test('a KIP-848 withdrawal with an empty target during yieldBetweenRounds completes a usable empty install and reopens Fetch', async () => {
+    const groups = captureGroups()
+    rig = await CloseRig.open({ protocol: 'consumer', partitions: 2 })
+    const consumer = rig.consumer()
+    const revokedEntered = gate()
+    const revokedRelease = gate()
+    let holdNextRevoked = false
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+    await consumer.run({
+      autoCommit: false,
+      rebalanceListener: {
+        onPartitionsRevoked: async ({ partitions }) => {
+          if (!holdNextRevoked || partitions.length === 0) return
+          holdNextRevoked = false
+          revokedEntered.release()
+          await revokedRelease.promise
+        },
+      },
+      eachMessage: async () => {},
+    })
+    const group = groups[0]
+    await waitFor(() => group.groupMembership.state === 'STABLE', 'initial KIP-848 STABLE')
+    const topicId = group.cluster.topicId(TOPIC)
+    expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+
+    const yieldEntered = gate()
+    const yieldRelease = gate()
+    const origYield = group.rebalanceCoordinator.yieldBetweenRounds.bind(group.rebalanceCoordinator)
+    let gatedYield = false
+    jest.spyOn(group.rebalanceCoordinator, 'yieldBetweenRounds').mockImplementation(async () => {
+      if (!gatedYield) {
+        gatedYield = true
+        yieldEntered.release()
+        await yieldRelease.promise
+        return
+      }
+      return origYield()
+    })
+
+    const usableInstalls = []
+    const origApply = group.applyRebalanceResult.bind(group)
+    jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
+      const applied = await origApply(...args)
+      if (!applied.aborted) usableInstalls.push(applied.assignment)
+      return applied
+    })
+
+    let phase = 'shrink'
+    let epochZeroAfterSetup = 0
+    let armWithholdOnHeartbeat = false
+    let withdrewOnHeartbeat = false
+    consumer.on(consumer.events.HEARTBEAT, () => {
+      if (armWithholdOnHeartbeat && !withdrewOnHeartbeat) {
+        withdrewOnHeartbeat = true
+        group.withholdAssignment(refusal())
+      }
+    })
+
+    rig.cluster.answer('ConsumerGroupHeartbeat', (fields) => {
+      if (fields.memberEpoch === 0) {
+        epochZeroAfterSetup += 1
+      }
+      if (phase === 'shrink' && fields.memberEpoch > 0) {
+        phase = 'reexpand'
+        holdNextRevoked = true
+        return {
+          memberId: fields.memberId,
+          memberEpoch: 2,
+          heartbeatIntervalMs: 50,
+          assignment: { topicPartitions: [{ topicId, partitions: [0] }] },
+        }
+      }
+      if (phase === 'reexpand' && fields.memberEpoch >= 2) {
+        phase = 'wait-for-yield'
+        return {
+          memberId: fields.memberId,
+          memberEpoch: 3,
+          heartbeatIntervalMs: 50,
+          assignment: { topicPartitions: [{ topicId, partitions: [0, 1] }] },
+        }
+      }
+      if (phase === 'empty' && gatedYield) {
+        phase = 'steady'
+        armWithholdOnHeartbeat = true
+        return {
+          memberId: fields.memberId,
+          memberEpoch: 4,
+          heartbeatIntervalMs: 50,
+          assignment: { topicPartitions: [] },
+        }
+      }
+      return {
+        memberId: fields.memberId,
+        memberEpoch:
+          phase === 'steady' ? 4 : phase === 'wait-for-yield' || phase === 'empty' ? 3 : 2,
+        heartbeatIntervalMs: 50,
+        assignment: null,
+      }
+    })
+
+    try {
+      // Hold round 1's revoke hook so the client accepts a newer non-empty target [0, 1] while
+      // ownership is still open, then release so the chain enters yieldBetweenRounds with an
+      // ordinary non-withheld assignment-changed level.
+      await revokedEntered.promise
+      await waitFor(
+        () => group.groupMembership.memberEpoch === 3 && group.needsReconciliation(),
+        'client accepted newer non-empty target while revoke hook held'
+      )
+    } finally {
+      revokedRelease.release()
+    }
+
+    try {
+      await yieldEntered.promise
+      expect(group.ownership.isWithheld).toBe(false)
+      expect(group.authority.closed).toBe(false)
+      expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+      usableInstalls.length = 0
+
+      // During the inter-round wait, withhold from the HEARTBEAT listener and deliver an empty
+      // replacement target on that same heartbeat response.
+      const targetRevAtYield = group.groupMembership.targetRevision
+      phase = 'empty'
+      await waitFor(
+        () =>
+          withdrewOnHeartbeat &&
+          group.groupMembership.memberEpoch === 4 &&
+          group.groupMembership.targetRevision !== targetRevAtYield &&
+          group.groupMembership.target.byTopicId.size === 0,
+        'client withheld and accepted empty replacement target during yieldBetweenRounds'
+      )
+      expect(group.ownership.isWithheld).toBe(true)
+      expect(group.authority.closed).toBe(true)
+      expect(group.needsReconciliation()).toBe(false)
+    } finally {
+      yieldRelease.release()
+    }
+
+    await waitFor(
+      () =>
+        !group.authority.closed &&
+        !group.ownership.isWithheld &&
+        group.groupMembership.state === 'STABLE' &&
+        group.groupMembership.sentFields.localAssignment.localEpoch ===
+          group.groupMembership.target.localEpoch,
+      'post-wait withheld round completed empty install, settled acknowledgement, and reopened Fetch'
+    )
+    expect(usableInstalls).toEqual([[]])
+    expect(group.assigned()).toEqual([])
+    expect(group.groupMembership.pendingResolved).toBeNull()
+    expect(group.ownership.lost(group.ownership.token())).toBeNull()
+    expect(epochZeroAfterSetup).toBe(0)
+  })
+
   test('an ordinary non-withheld KIP-848 LOST recovery installs normally without supersession abort', async () => {
     const groups = captureGroups()
     rig = await CloseRig.open({ protocol: 'consumer', partitions: 2 })
@@ -2845,6 +3045,27 @@ describe('KIP-848 lost recovery through target supersession', () => {
     const group = groups[0]
     await waitFor(() => group.groupMembership.state === 'STABLE', 'initial KIP-848 STABLE')
     const topicId = group.cluster.topicId(TOPIC)
+
+    const refreshEntered = gate()
+    const refreshRelease = gate()
+    const origRefresh = group.cluster.refreshMetadata.bind(group.cluster)
+    let gatedRefresh = false
+    jest.spyOn(group.cluster, 'refreshMetadata').mockImplementation(async (...args) => {
+      if (!gatedRefresh) {
+        gatedRefresh = true
+        refreshEntered.release()
+        await refreshRelease.promise
+      }
+      return origRefresh(...args)
+    })
+
+    const usableInstalls = []
+    const origApply = group.applyRebalanceResult.bind(group)
+    jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
+      const applied = await origApply(...args)
+      if (!applied.aborted) usableInstalls.push(applied.assignment)
+      return applied
+    })
 
     let phase = 'fence'
     let epochZeroFrames = 0
@@ -2862,29 +3083,57 @@ describe('KIP-848 lost recovery through target supersession', () => {
       }
       if (fields.memberEpoch === 0) {
         epochZeroFrames += 1
-        phase = 'steady'
+        phase = 'shrink'
+        jest
+          .spyOn(group, 'generatePartitionsPerSubscribedTopic')
+          .mockReturnValueOnce(new Map([[TOPIC, [0]]]))
         return {
           memberId: fields.memberId,
           memberEpoch: 2,
+          heartbeatIntervalMs: 50,
+          assignment: { topicPartitions: [{ topicId, partitions: [0, 1] }] },
+        }
+      }
+      if (phase === 'shrink' && gatedRefresh) {
+        phase = 'steady'
+        return {
+          memberId: fields.memberId,
+          memberEpoch: 3,
           heartbeatIntervalMs: 50,
           assignment: { topicPartitions: [{ topicId, partitions: [0] }] },
         }
       }
       return {
         memberId: fields.memberId,
-        memberEpoch: 2,
+        memberEpoch: phase === 'steady' ? 3 : 2,
         heartbeatIntervalMs: 50,
         assignment: null,
       }
     })
 
+    try {
+      await refreshEntered.promise
+      const targetRevAtHold = group.groupMembership.targetRevision
+      await waitFor(
+        () =>
+          group.groupMembership.memberEpoch === 3 &&
+          group.groupMembership.targetRevision !== targetRevAtHold,
+        'client accepted replacement epoch and target'
+      )
+    } finally {
+      refreshRelease.release()
+    }
+
     await waitFor(
       () =>
-        epochZeroFrames === 1 &&
+        group.groupMembership.state === 'STABLE' &&
         group.assigned().length === 1 &&
         group.assigned()[0].partitions.length === 1,
-      'ordinary LOST recovery installed narrowed assignment'
+      'ordinary LOST recovery installed first target and converged to replacement target'
     )
+    expect(usableInstalls[0]).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+    expect(usableInstalls[usableInstalls.length - 1]).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(epochZeroFrames).toBe(1)
     expect(group.authority.closed).toBe(false)
     expect(group.ownership.isWithheld).toBe(false)
     expect(lostEvents).toHaveLength(1)

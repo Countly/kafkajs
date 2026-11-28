@@ -667,12 +667,16 @@ module.exports = class ConsumerGroupProtocol {
     // owned is acknowledged here, under the target's bumped local epoch.
     if (this.matchesOwned(resolved, this.eligibleTopics())) {
       this.pendingResolved = null
+      const unacknowledged = this.localAssignment.localEpoch !== targetLocalEpoch
       this.adoptLocalAssignment(
         targetLocalEpoch,
         this.appliedSubsetOf(resolved, this.ownedPartitions)
       )
 
       if (this.state === RECONCILING) {
+        this.acknowledge()
+      } else if (unacknowledged && canHandleNewAssignment(this.state)) {
+        this.transitionTo(RECONCILING)
         this.acknowledge()
       }
 
