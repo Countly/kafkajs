@@ -148,8 +148,6 @@ module.exports = class RequestQueue extends EventEmitter {
           })
         )
       }
-
-      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
     }
   }
 
