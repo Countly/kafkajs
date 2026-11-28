@@ -748,6 +748,7 @@ says so, `groupProtocol: 'consumer'`.
   handlers that legitimately run for a long time, set `maxPollInterval` to cover them.
 - Handler retries are counted per partition. A rebalance no longer refills them for a partition you keep. Handle the error or send the failed record to a dead-letter topic inside your handler, or raise `retry.retries`.
 - A handler failure on one partition no longer spends another partition's retries.
+- A `NOT_COORDINATOR` or coordinator-loading error that a handler rethrows is ridden out as a coordinator outage only when it answered the consumer's own commit or `heartbeat()`. The same code from another Kafka client spends the partition's retries like any handler failure, as in kafkajs 2.2.4.
 - A handler failure independent of a queued recoverable rebalance is reported once the rejoin succeeds. A failure that belongs to the rebalance, such as its cause or a refused commit of the replaced membership, is part of the rejoin and is not reported. A concurrent non-retriable handler failure is no longer hidden.
 
 - An error thrown by your `POLL_INTERVAL_EXCEEDED` listener is logged and no longer stops cleanup or the rejoin. There is no option to restore a listener’s ability to strand the consumer.

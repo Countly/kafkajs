@@ -2,7 +2,7 @@ const describeThrown = require('../network/describeThrown')
 const handlerContext = require('./handlerContext')
 const RebalanceHooks = require('./rebalanceHooks')
 const { KafkaJSRebalanceNotConvergedError, isFencedInstance } = require('../errors')
-const { isErrorRetriable } = require('../retry')
+const { isRetriable } = require('../retry')
 const {
   REBALANCE_PATHS,
   rebalanceAction,
@@ -108,7 +108,8 @@ module.exports = class RebalanceCoordinator {
    * @param {() => void} [options.onJoinComplete] called once per completed round, immediately
    *   before `GROUP_JOIN` is delivered, so state it records is visible to every observer of that
    *   event whatever the order public instrumentation reaches them in
-   * @param {import('../retry').Retrier} [options.retryJoin] retries for foreground recovery
+   * @param {(attempt: (bail: (error: Error) => void, retryCount: number, retryTime: number) => Promise<any>, round: object, step: { retryCount: number, retryTime: number }) => Promise<any>} [options.retryJoin]
+   *   runs `attempt` under the fetch loop's retry policy, scoped to `round` and starting at `step`
    */
   constructor({
     runner,
@@ -366,7 +367,7 @@ module.exports = class RebalanceCoordinator {
             lost: kind === 'lost',
             round,
             ...(additionHold && { additionHold }),
-            ...(recovery.step && { recover: (step) => this.withRecovery(round, recovery, step) }),
+            recover: (step) => this.withRecovery(round, recovery, step),
           })
         // A listener's apply awaits user callbacks that carry their own deadline and retirement,
         // so their typed outcome is not raced against the round's wait.
@@ -447,6 +448,10 @@ module.exports = class RebalanceCoordinator {
    * error that escaped it with the fetch loop's retry step. The round keeps its deadline,
    * assignment pin and listener state throughout the backoff. A non-retriable error, such as the
    * join's own `KafkaJSNumberOfRetriesExceeded`, ends the step unchanged.
+   *
+   * The recovery is read when the step fails, so a foreground loss that takes over a round whose
+   * step is already running still gets the retry. The steps of one recovery share its allowance:
+   * each retried attempt advances the carried step, so a later step continues the count.
    * @template T
    * @param {object} round the active round and its cancellation scope
    * @param {{ step?: { retryCount: number, retryTime: number } }} recovery foreground recovery
@@ -457,7 +462,7 @@ module.exports = class RebalanceCoordinator {
   async withRecovery(round, recovery, step) {
     const terminal = (error) =>
       round.guard() ||
-      !isErrorRetriable(error) ||
+      !isRetriable(error) ||
       (this.consumerGroup.kind === 'consumer' && isConsumerProtocolFatal(error))
     try {
       return await step()
@@ -465,7 +470,8 @@ module.exports = class RebalanceCoordinator {
       if (!recovery.step || terminal(firstError)) throw firstError
       let first = true
       return this.retryJoin(
-        async (bail) => {
+        async (bail, retryCount, retryTime) => {
+          recovery.step = { retryCount, retryTime }
           try {
             if (first) {
               first = false

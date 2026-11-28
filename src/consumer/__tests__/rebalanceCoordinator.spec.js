@@ -2684,6 +2684,7 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
         rebuildOffsets: true,
         lost: true,
         round: expect.any(Object),
+        recover: expect.any(Function),
       })
       expect(consumerGroup.forgetOwnedPartitions).toHaveBeenCalled()
     }

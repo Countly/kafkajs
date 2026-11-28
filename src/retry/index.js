@@ -196,7 +196,6 @@ const createRetry = (opts = {}) => {
 }
 
 createRetry.backoff = createBackoff
-createRetry.isErrorRetriable = isErrorRetriable
 
 /**
  * Whether the retrier retries `error`: anything but `retriable: false` or a programming error

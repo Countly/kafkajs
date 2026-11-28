@@ -14,7 +14,17 @@ class GroupOwnership {
     this.isStale = isStale
     this.current = 0
     this.permanent = null
-    this.states = new Map([[0, { cause: null, holders: 0 }]])
+    this.currentState = { cause: null, holders: 0 }
+    this.states = new Map([[0, this.currentState]])
+  }
+
+  /**
+   * Whether the current membership is refused: the allocation-free form of
+   * `refusal(token())` for a per-record check.
+   * @returns {boolean}
+   */
+  refused() {
+    return Boolean(this.currentState.cause || this.permanent)
   }
 
   /** @returns {number} the current membership identity */
@@ -76,7 +86,8 @@ class GroupOwnership {
     const previous = this.states.get(this.current)
     if (previous.holders === 0) this.states.delete(this.current)
     this.current += 1
-    this.states.set(this.current, { cause: null, holders: 0 })
+    this.currentState = { cause: null, holders: 0 }
+    this.states.set(this.current, this.currentState)
     return this.current
   }
 

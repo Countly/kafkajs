@@ -31,6 +31,7 @@ const {
   isOffsetCommitError,
   rebalanceReason,
   handlerRebalanceDisposition,
+  ownRequestPath,
   markHandlerCrash,
   stampCommitRefusal,
   stampHeartbeat,
@@ -572,6 +573,11 @@ module.exports = class Runner extends EventEmitter {
         await this.waitForHandlerRetry(Math.max(result.delay, ride ?? 0))
       else if (ride !== undefined) await sleep(ride)
       if (this.stopRequested || this.retirement) return
+      // A fatal membership answer that arrived during the wait outranks every loop error.
+      if (coordinator.hasFatalVerdict()) {
+        await recover(coordinator.takeVerdict())
+        return
+      }
       if (ride !== undefined) return true
       if (error) {
         this.logger.debug('Error while scheduling fetch manager, trying again...', {
@@ -1284,10 +1290,11 @@ module.exports = class Runner extends EventEmitter {
   /**
    * Which class of the fetch loop's own requests raised `error`.
    *
-   * An OffsetCommit loading error propagated by a handler keeps its request provenance, so a
-   * classic member retries a commit helper's failure within the commit outage. A handler-propagated
-   * `NOT_COORDINATOR` (16) keeps it too: an OffsetCommit 16 rides in the commit class, any other 16
-   * in the heartbeat class. Other handler errors keep their counted retries under both group protocols.
+   * A handler rethrowing a coordinator outage of this consumer's own request keeps that request's
+   * provenance, read from the request's stamp, not from the code: a `NOT_COORDINATOR` (16) or
+   * loading answer to its own OffsetCommit rides in the commit class, a 16 answer to its own
+   * heartbeat in the heartbeat class. Any other handler error, including the same code from another
+   * client, is a handler failure with counted retries under both group protocols.
    * @private
    * @param {unknown} error
    * @returns {'fetch'|'heartbeat'|'commit'|undefined} undefined for other handler errors and for
@@ -1296,10 +1303,16 @@ module.exports = class Runner extends EventEmitter {
   requestClassOf(error) {
     const requestClass = this.requestClasses.get(error)
     if (requestClass === 'handler') {
-      if (error.code === NOT_COORDINATOR) return isOffsetCommitError(error) ? 'commit' : 'heartbeat'
-      return error.code === COORDINATOR_LOAD_IN_PROGRESS_CODE && isOffsetCommitError(error)
-        ? 'commit'
-        : undefined
+      const path = ownRequestPath(error, this.consumerGroup.ownership)
+      if (path === REBALANCE_PATHS.HEARTBEAT) {
+        return error.code === NOT_COORDINATOR ? 'heartbeat' : undefined
+      }
+      if (path === REBALANCE_PATHS.OFFSET_COMMIT) {
+        return error.code === NOT_COORDINATOR || error.code === COORDINATOR_LOAD_IN_PROGRESS_CODE
+          ? 'commit'
+          : undefined
+      }
+      return undefined
     }
     return requestClass ?? (isOffsetCommitError(error) ? 'commit' : undefined)
   }
@@ -1475,7 +1488,7 @@ module.exports = class Runner extends EventEmitter {
         if (!verdict) outage ??= error
         continue
       }
-      if (!createRetry.isErrorRetriable(error)) {
+      if (!createRetry.isRetriable(error)) {
         nonRetriable ??= new KafkaJSNonRetriableError(error, { cause: error.cause || error })
         continue
       }
@@ -2010,7 +2023,7 @@ module.exports = class Runner extends EventEmitter {
       group.kind === 'consumer'
         ? authority.manager.resolveOffset({ topic, partition, offset, leaderEpoch })
         : group.resolveOffset({ topic, partition, offset, leaderEpoch }) === true &&
-          !group.ownership?.refusal(group.ownership.token())
+          !group.ownership?.refused()
     if (resolved && this.partitionRetries.size) this.clearResolvedRetry(batch, offset)
     return resolved === true
   }

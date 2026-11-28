@@ -519,8 +519,10 @@ module.exports = class ConsumerGroup {
    * The membership is also given the pre-release commit, because a leave at epoch > 0 has to
    * commit before it gives its partitions up and the membership cannot reach an offset manager.
    * @param {{ rebalanceCoordinator: Object, heartbeatManager: Object,
-   *   onHeartbeatFatal?: (error: Error) => void }} deps `onHeartbeatFatal` is forwarded to a
-   *   membership that hands its fatal heartbeat answers to the run
+   *   onHeartbeatFatal?: (error: Error) => void, clearPartitionRetry?: (key: string) => void }} deps
+   *   `onHeartbeatFatal` is forwarded to a membership that hands its fatal heartbeat answers to the
+   *   run; `clearPartitionRetry` drops the runner's handler retry record of a `topic|partition` key
+   *   whose assignment or position this group just replaced
    * @returns {void}
    */
   attach({ rebalanceCoordinator, heartbeatManager, onHeartbeatFatal, clearPartitionRetry }) {

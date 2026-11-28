@@ -1,4 +1,5 @@
 const ConsumerGroup = require('../consumerGroup')
+const Runner = require('../runner')
 const { MemberAssignment } = require('../assignerProtocol')
 const { KafkaJSError, KafkaJSTopicRecreatedError, KafkaJSConnectionError } = require('../../errors')
 const {
@@ -887,13 +888,27 @@ describe('Consumer > partition handler retry state', () => {
     run.consumer.on(run.consumer.events.GROUP_JOIN, ({ payload }) => {
       accepted.push({ partitions: payload.memberAssignment['topic-a'], fetches: fetches() })
     })
-    const refusal = new KafkaJSConnectionError('the broker went away')
-    const refreshes = run.cluster.refreshMetadata.mock.calls.length
+    const trace = []
+    const refresh = run.cluster.refreshMetadata.getMockImplementation()
     run.state.partial.add('topic-a')
-    run.coordinator.syncGroup.mockResolvedValueOnce({
-      memberAssignment: MemberAssignment.encode({ version: 0, assignment: { 'topic-a': [0, 1] } }),
+    run.coordinator.syncGroup.mockImplementationOnce(async () => {
+      trace.push('sync')
+      return {
+        memberAssignment: MemberAssignment.encode({
+          version: 0,
+          assignment: { 'topic-a': [0, 1] },
+        }),
+      }
     })
-    run.cluster.refreshMetadata.mockRejectedValueOnce(refusal)
+    run.cluster.refreshMetadata
+      .mockImplementationOnce(async () => {
+        trace.push('refresh refused')
+        throw new KafkaJSConnectionError('the broker went away')
+      })
+      .mockImplementationOnce(async (...args) => {
+        trace.push('refresh')
+        return refresh(...args)
+      })
     run.runner.rebalanceCoordinator.requestRejoin({
       kind: 'revoked',
       reason: 'rebalance-in-progress',
@@ -903,9 +918,219 @@ describe('Consumer > partition handler retry state', () => {
     await advanceUntil(() => accepted.length > 0, 5000)
 
     expect(accepted).toEqual([{ partitions: [0, 1], fetches: before }])
-    expect(run.cluster.refreshMetadata.mock.calls.length - refreshes).toBeGreaterThanOrEqual(2)
+    expect(trace).toEqual(['sync', 'refresh refused', 'refresh'])
     expect(run.crashes).toEqual([])
     await closeClean(run)
+  })
+
+  it('retries a refused metadata refresh already running when a foreground loss takes over cooperative recovery', async () => {
+    const held = deferred()
+    const holdRefresh = deferred()
+    const error = failure(false)
+    const handler = jest.fn(async () => {
+      await held.promise
+      throw error
+    })
+    const run = await startRetryRun('cooperative', 'eachMessage', handler)
+    const rebalancer = run.runner.rebalanceCoordinator
+    const fetches = () => run.log.filter(({ kind }) => kind === 'fetch').length
+    const trace = []
+    run.consumer.on(run.consumer.events.GROUP_JOIN, ({ payload }) => {
+      trace.push(`accepted ${payload.memberAssignment['topic-a']}`)
+    })
+    try {
+      await advanceUntil(() => handler.mock.calls.length === 1)
+      const refresh = run.cluster.refreshMetadata.getMockImplementation()
+      run.state.partial.add('topic-a')
+      run.coordinator.syncGroup.mockImplementationOnce(async () => {
+        trace.push('sync')
+        return {
+          memberAssignment: MemberAssignment.encode({
+            version: 0,
+            assignment: { 'topic-a': [0, 1] },
+          }),
+        }
+      })
+      run.cluster.refreshMetadata
+        .mockImplementationOnce(async () => {
+          trace.push('refresh refused')
+          await holdRefresh.promise
+          throw new KafkaJSConnectionError('the broker went away')
+        })
+        .mockImplementationOnce(async (...args) => {
+          trace.push('refresh')
+          return refresh(...args)
+        })
+      rebalancer.requestRejoin({
+        kind: 'revoked',
+        reason: 'rebalance-in-progress',
+        error: protocolError(REBALANCE_IN_PROGRESS),
+      })
+      await advanceUntil(() => trace.includes('refresh refused'))
+      expect(trace).toEqual(['sync', 'refresh refused'])
+      expect(rebalancer.recovery?.step).toBeUndefined()
+
+      rebalancer.requestRejoin({ kind: 'lost', reason: 'lost', error: protocolError(22) })
+      held.resolve()
+      await advanceUntil(() => rebalancer.recovery?.step)
+      expect(rebalancer.recovery?.step).toMatchObject({ retryCount: 0, retryTime: 300 })
+      const before = fetches()
+      holdRefresh.resolve()
+      await advanceUntil(() => run.crashes.length === 1)
+
+      expect(trace.slice(0, 4)).toEqual(['sync', 'refresh refused', 'refresh', 'accepted 0,1'])
+      expect(fetches()).toBe(before)
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(run.crashes).toHaveLength(1)
+      expect(run.crashes[0].error.cause).toBe(error)
+    } finally {
+      held.resolve()
+      holdRefresh.resolve()
+    }
+  })
+
+  it('a fatal answer that arrives during the handler backoff wins over the refused automatic commit of a sibling, with restart false under a permissive policy', async () => {
+    const gate = deferred()
+    const denied = protocolError(29)
+    const policy = jest.fn(async () => true)
+    const run = await startRetryRun(
+      'consumer',
+      'eachBatch',
+      async (_payload, partition) => {
+        if (partition !== 0) return
+        await gate.promise
+        throw failure(true)
+      },
+      {
+        partitions: [0, 1],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+        prepare: ({ coordinator }) => {
+          coordinator.offsetCommit.mockImplementationOnce(async () => {
+            gate.resolve()
+            throw denied
+          })
+        },
+        retry: { retries: 3, initialRetryTime: 2000, restartOnFailure: policy },
+        run: { partitionsConsumedConcurrently: 2 },
+      }
+    )
+    try {
+      await advanceUntil(() => run.runner.cancelHandlerBackoff !== null)
+      expect(run.runner.cancelHandlerBackoff).not.toBeNull()
+      run.arm()
+      await advanceUntil(() => run.faultAt() !== null, 1500)
+      expect(run.faultAt()).not.toBeNull()
+      expect(run.crashes).toEqual([])
+
+      await advanceUntil(() => run.crashes.length > 0, 3000)
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(run.crashes.map(({ error, restart }) => [error.name, error.code, restart])).toEqual([
+        ['KafkaJSNonRetriableError', 30, false],
+      ])
+      expect(inCauseChain(run.crashes[0].error, denied)).toBe(false)
+      expect(run.cluster.connect).toHaveBeenCalledTimes(1)
+    } finally {
+      gate.resolve()
+    }
+  })
+
+  it.each([
+    ['without a rebalance', false],
+    ['with a queued eager rebalance', true],
+  ])(
+    '%s, a code 16 from another client is charged as a handler failure beside a rethrown code 16 of this consumer’s own commit',
+    async (_title, rebalance) => {
+      const gate = deferred()
+      const own = protocolError(16)
+      const foreign = protocolError(16)
+      const calls = [0, 0]
+      const run = await startRetryRun(
+        'eager',
+        'eachBatch',
+        async ({ batch, resolveOffset, commitOffsetsIfNecessary }, partition) => {
+          if (calls[partition]++ > 0) return
+          await gate.promise
+          if (partition === 1) throw foreign
+          resolveOffset(batch.lastOffset())
+          await commitOffsetsIfNecessary()
+        },
+        {
+          partitions: [0, 1],
+          records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+          prepare: ({ coordinator }) => {
+            coordinator.offsetCommit.mockRejectedValueOnce(own)
+          },
+          retry: { retries: 0 },
+          run: { partitionsConsumedConcurrently: 2, autoCommit: false, autoCommitThreshold: 1 },
+        }
+      )
+      try {
+        await advanceUntil(() => calls.every(Boolean))
+        expect(calls).toEqual([1, 1])
+        const joins = run.coordinator.joinGroup.mock.calls.length
+        if (rebalance) {
+          run.runner.rebalanceCoordinator.requestRejoin({
+            kind: 'revoked',
+            reason: 'rebalance-in-progress',
+            error: protocolError(REBALANCE_IN_PROGRESS),
+          })
+        }
+        gate.resolve()
+        await advanceUntil(() => run.crashes.length > 0, 5000)
+
+        expect(run.crashes).toHaveLength(1)
+        expect(run.crashes[0].error).toMatchObject({
+          name: 'KafkaJSNumberOfRetriesExceeded',
+          retryCount: 0,
+          cause: foreign,
+        })
+        expect(inCauseChain(run.crashes[0].error, own)).toBe(false)
+        expect(run.coordinator.offsetCommit).toHaveBeenCalled()
+        expect(run.coordinator.joinGroup.mock.calls.length - joins).toBe(Number(rebalance))
+      } finally {
+        gate.resolve()
+      }
+    }
+  )
+
+  it('a classic resolution under a refused membership keeps its offset tracking but is not accepted progress', async () => {
+    const resolutions = jest.spyOn(Runner.prototype, 'resolveBatchOffset')
+    const gate = deferred()
+    const ref = {}
+    const run = await startRetryRun(
+      'eager',
+      'eachBatch',
+      async ({ resolveOffset, pause }) => {
+        await gate.promise
+        resolveOffset('40')
+        ref.run.group.ownership.lose(
+          new Error('the membership was lost'),
+          ref.run.group.ownership.token()
+        )
+        resolveOffset('41')
+        pause()
+      },
+      {
+        prepare: ({ state }) => {
+          state.batchSize = 2
+        },
+        records: { 'topic-a|0': [40, 41] },
+        run: { autoCommit: false, eachBatchAutoResolve: false },
+      }
+    )
+    ref.run = run
+    gate.resolve()
+    await advanceUntil(() => resolutions.mock.calls.some(([, offset]) => offset === '41'))
+
+    const accepted = resolutions.mock.calls.map(([, offset], index) => [
+      String(offset),
+      resolutions.mock.results[index].value,
+    ])
+    expect(accepted).toEqual([
+      ['40', true],
+      ['41', false],
+    ])
+    expect(String(run.group.offsetManager.resolvedOffsets['topic-a'][0])).toBe('42')
   })
 
   it.each(['stop', 'disconnect'])(

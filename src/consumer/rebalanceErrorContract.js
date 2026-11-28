@@ -296,6 +296,30 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 }
 
 /**
+ * Names the request of this consumer that produced an error, through application wrappers. The
+ * stamp is a symbol-keyed property set on the error when the request fails; it names the consumer
+ * through a weakly held owner, so it retains nothing once the error is dropped. Another client's
+ * error carrying the same code has no such stamp.
+ * @param {unknown} error what a handler threw
+ * @param {object|undefined} ownership the consumer's membership fence
+ * @returns {string|null} `REBALANCE_PATHS.OFFSET_COMMIT` or `REBALANCE_PATHS.HEARTBEAT` for this
+ *   consumer's own request, otherwise null
+ */
+const ownRequestPath = (error, ownership) => {
+  const owner = ownership && requestOwners.get(ownership)
+  if (!owner) return null
+  for (
+    let cause = error, depth = 0;
+    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
+    cause = cause.cause, depth++
+  ) {
+    if (cause[OFFSET_COMMIT_ORIGIN] === owner) return REBALANCE_PATHS.OFFSET_COMMIT
+    if (cause[HEARTBEAT_ORIGIN] === owner) return REBALANCE_PATHS.HEARTBEAT
+  }
+  return null
+}
+
+/**
  * Finds the consumer operation behind a handler failure, including through application wrappers.
  * Status and scope both matter: an error for another operation can carry the same status code.
  * @param {unknown} error what the handler threw
@@ -603,6 +627,7 @@ module.exports = {
   rebalanceAction,
   rebalanceReason,
   handlerRebalanceDisposition,
+  ownRequestPath,
   markHandlerCrash,
   isHandlerCrash,
   stampCommitRefusal,

@@ -544,16 +544,36 @@ describe('Consumer > rebalance error contract', () => {
       expect(rebalanceAction(wrapped(raw), REBALANCE_PATHS.FETCH, { kind }).action).toBe('lost')
     })
 
-    it.each([[14], [16]])('keeps a wrapped handler code %i on the commit outage path', (code) => {
-      const raw = committed(code)
+    /**
+     * Classifies a wrapped commit answer a handler rethrew, for a consumer holding `ownership`.
+     * @returns {string|undefined} the request class the runner gives the wrapper
+     */
+    const handlerClass = (code, stampedBy, ownership) => {
+      const raw = stampOffsetCommit(createErrorFromCode(code), stampedBy)
       const wrapper = wrapped(raw)
       const requestClasses = new WeakMap([
         [raw, 'handler'],
         [wrapper, 'handler'],
       ])
+      return Runner.prototype.requestClassOf.call(
+        { requestClasses, consumerGroup: { ownership } },
+        wrapper
+      )
+    }
 
-      expect(Runner.prototype.requestClassOf.call({ requestClasses }, wrapper)).toBe('commit')
+    it.each([[14], [16]])('keeps a wrapped handler code %i on the commit outage path', (code) => {
+      const ownership = new GroupOwnership()
+
+      expect(handlerClass(code, ownership, ownership)).toBe('commit')
     })
+
+    it.each([[14], [16]])(
+      'keeps a wrapped handler code %i of another consumer’s commit a handler failure',
+      (code) => {
+        expect(handlerClass(code, new GroupOwnership(), new GroupOwnership())).toBeUndefined()
+        expect(handlerClass(code, undefined, new GroupOwnership())).toBeUndefined()
+      }
+    )
 
     it('keeps the origin through a delivery timeout', () => {
       const raw = committed(69)
