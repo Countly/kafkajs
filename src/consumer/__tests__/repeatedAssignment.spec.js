@@ -1,3 +1,4 @@
+const encodeRows = require('./fixtures/encodeRows')
 const { applyRows, ASSIGNER_NAME, GROUP_ID, TOPIC } = require('./fixtures/repeatedAssignmentApply')
 
 const SESSIONS = [
@@ -20,15 +21,17 @@ const none = (requests) => requests.map(() => [])
  * Fetch or OffsetFetch request carried a partition twice.
  * @param {object} seen what `applyRows` returned
  * @param {number[]} applied the unique partitions of the topic the member should take
+ * @param {boolean} fetchSessions whether incremental Fetch sessions were enabled
  * @returns {void}
  */
-const expectAppliedOnce = (seen, applied) => {
+const expectAppliedOnce = (seen, applied, fetchSessions) => {
   const expected = [...applied].sort(byValue)
   expect(seen.crashes).toEqual([])
   expect(seen.joins).toHaveLength(1)
   expect(seen.joins[0].memberAssignment).toEqual({ [TOPIC]: expected })
   expect(seen.assigned).toHaveLength(1)
   expect(seen.assigned[0].flatMap(({ partitions }) => partitions)).toEqual(expected)
+  expect(seen.fetchSessionEpochs[0]).toBe(fetchSessions ? 0 : -1)
   expect([...seen.fetches[0]].sort(byValue)).toEqual(expected)
   expect(seen.fetches.map(repeats)).toEqual(none(seen.fetches))
   expect([...seen.offsetFetches[0]].sort(byValue)).toEqual(expected)
@@ -44,7 +47,7 @@ describe('Consumer > repeated assignment', () => {
         fetchSessions,
       })
 
-      expectAppliedOnce(seen, [2, 0, 1])
+      expectAppliedOnce(seen, [2, 0, 1], fetchSessions)
       expect(seen.warnings).toHaveLength(1)
       expect(seen.warnings[0]).toMatchObject({
         message: expect.stringContaining('more than once'),
@@ -69,7 +72,7 @@ describe('Consumer > repeated assignment', () => {
         fetchSessions,
       })
 
-      expectAppliedOnce(seen, [0, 2, 1])
+      expectAppliedOnce(seen, [0, 2, 1], fetchSessions)
       expect(seen.warnings).toHaveLength(1)
       expect(seen.warnings[0]).toMatchObject({
         groupId: GROUP_ID,
@@ -93,7 +96,7 @@ describe('Consumer > repeated assignment', () => {
         fetchSessions,
       })
 
-      expectAppliedOnce(seen, [0, 1, 2])
+      expectAppliedOnce(seen, [0, 1, 2], fetchSessions)
       expect(seen.warnings).toHaveLength(1)
       expect(seen.warnings[0]).toMatchObject({
         repeatedPartitions: [{ topic: TOPIC, partitions: [1] }],
@@ -110,8 +113,35 @@ describe('Consumer > repeated assignment', () => {
         fetchSessions,
       })
 
-      expectAppliedOnce(seen, [2, 0, 1])
+      expectAppliedOnce(seen, [2, 0, 1], fetchSessions)
       expect(seen.warnings).toEqual([])
+    }
+  )
+
+  test.each([
+    ['a one-byte assignment', Buffer.from([0])],
+    ['a truncated assignment', Buffer.from('000100000001', 'hex')],
+    ['a null topic list', Buffer.from('0001ffffffff00000000', 'hex')],
+    ['a negative partition', encodeRows([{ topic: TOPIC, partitions: [-1] }])],
+  ])(
+    'a malformed SyncGroup answer (%s) is refused as retriable MALFORMED_GROUP_ANSWER before installing assignment state',
+    async (_label, syncAssignment) => {
+      const seen = await applyRows({
+        rows: [{ topic: TOPIC, partitions: [0] }],
+        fetchSessions: false,
+        syncAssignment,
+      })
+
+      expect(seen.joins).toEqual([])
+      expect(seen.assigned).toEqual([])
+      expect(seen.fetches).toEqual([])
+      expect(seen.offsetFetches).toEqual([])
+      expect(seen.warnings).toEqual([])
+      expect(seen.crashes.length).toBeGreaterThan(0)
+      expect(seen.crashes[0].error).toMatchObject({
+        type: 'MALFORMED_GROUP_ANSWER',
+        retriable: true,
+      })
     }
   )
 })

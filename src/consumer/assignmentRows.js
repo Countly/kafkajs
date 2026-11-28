@@ -52,89 +52,65 @@ const readAssignmentRows = (buffer) => {
 
 /**
  * Joins the rows of each topic, in row order, and keeps every partition as written.
- * A null partition list reads as empty.
+ * A null partition list reads as empty, and a null topic name is normalized to the string key
+ * `"null"` before merging so a null-name row merges with any literal `"null"` topic rows in row
+ * order rather than overwriting them during object conversion.
  * @param {Array<{ topic: string|null, partitions: number[]|null }>} rows
  * @returns {Object<string, number[]>} partitions by topic
  */
 const unionRows = (rows) => {
   const byTopic = new Map()
   for (const { topic, partitions } of rows) {
+    const key = String(topic)
     const list = partitions ?? []
-    const known = byTopic.get(topic)
-    byTopic.set(topic, known ? known.concat(list) : list)
+    let target = byTopic.get(key)
+    if (target === undefined) {
+      target = []
+      byTopic.set(key, target)
+    }
+    for (let i = 0; i < list.length; i++) {
+      target.push(list[i])
+    }
   }
 
   return Object.fromEntries(byTopic)
 }
 
 /**
- * Joins the rows of each topic and keeps each partition once, at its first place.
- * @param {Array<{ topic: string|null, partitions: number[]|null }>} rows
- * @returns {{ assignment: Object<string, number[]>,
- *   repeatedPartitions: Array<{ topic: string|null, partitions: number[] }>,
- *   repeatedTopics: Array<string|null> }} the partitions by topic, the partitions met again, and
- *   the topics written in more than one row
- */
-const collapseRows = (rows) => {
-  const unique = new Map()
-  const repeated = new Map()
-  const repeatedTopics = new Set()
-
-  for (const { topic, partitions } of rows) {
-    let kept = unique.get(topic)
-    if (kept) {
-      repeatedTopics.add(topic)
-    } else {
-      kept = new Set()
-      unique.set(topic, kept)
-    }
-
-    for (const partition of partitions ?? []) {
-      if (!kept.has(partition)) {
-        kept.add(partition)
-        continue
-      }
-      if (!repeated.has(topic)) repeated.set(topic, new Set())
-      repeated.get(topic).add(partition)
-    }
-  }
-
-  return {
-    assignment: Object.fromEntries([...unique].map(([topic, kept]) => [topic, [...kept]])),
-    repeatedPartitions: [...repeated].map(([topic, partitions]) => ({
-      topic,
-      partitions: [...partitions],
-    })),
-    repeatedTopics: [...repeatedTopics],
-  }
-}
-
-/**
- * Decodes the assignment a classic member was handed, for applying it. Each topic is kept once with
- * the partitions of all its rows, each partition once, at its first place, so the member never
- * offset-fetches or fetches a partition twice. Java reads the same assignment into a set. When
- * anything was repeated, logs one warning for the assignment; nothing is thrown, because the
- * collapsed assignment is a valid one. The cost is one pass over the assignment per rebalance.
+ * Decodes and validates the assignment a classic member was handed, for applying it. Delegates to
+ * {@link readSyncAssignment} so malformed SyncGroup answers fail with retriable
+ * `MALFORMED_GROUP_ANSWER` before any assignment state is installed, while zero bytes read as an
+ * empty assignment. For a valid assignment, each topic is kept once with the partitions of all its
+ * rows, each partition once at its first place, so the member never offset-fetches or fetches a
+ * partition twice. When anything was repeated in a valid assignment, logs one warning naming each
+ * repeated topic and each repeated partition once per topic; nothing is thrown.
  *
- * @param {Buffer} buffer the SyncGroup answer's member assignment
+ * @param {Buffer|null} buffer the SyncGroup answer's member assignment
  * @param {{ warn: (message: string, extra: object) => void }} logger
  * @param {{ groupId: string, memberId: string, generationId: number, groupProtocol: string }} context
  *   what the warning names; `groupProtocol` is the assignor the coordinator chose
- * @returns {{ version: number, assignment: Object<string, number[]>, userData: Buffer|null }|null}
- *   null when the buffer carries no version header
+ * @returns {{ assignment: Object<string, number[]>, userData: Buffer|null }}
+ * @throws {import('../errors').KafkaJSError} retriable, type `MALFORMED_GROUP_ANSWER`, when
+ *   `buffer` is malformed
  */
 const decodeApplied = (buffer, logger, context) => {
-  const read = readAssignmentRows(buffer)
-  if (read === null) {
-    return null
+  const { assignment, userData, repeatedTopics, repeated } = readSyncAssignment(buffer)
+  const repeatedByTopic = new Map()
+  for (const { topic, partition } of repeated) {
+    let seen = repeatedByTopic.get(topic)
+    if (seen === undefined) repeatedByTopic.set(topic, (seen = new Set()))
+    seen.add(partition)
   }
+  const repeatedPartitions = Array.from(repeatedByTopic, ([topic, partitions]) => ({
+    topic,
+    partitions: Array.from(partitions),
+  }))
 
-  const { assignment, repeatedPartitions, repeatedTopics } = collapseRows(read.topics ?? [])
   if (repeatedPartitions.length > 0 || repeatedTopics.length > 0) {
     logger.warn(REPEATED_MESSAGE, { ...context, repeatedPartitions, repeatedTopics })
   }
 
-  return { version: read.version, assignment, userData: read.userData }
+  return { assignment, userData }
 }
 
 /**

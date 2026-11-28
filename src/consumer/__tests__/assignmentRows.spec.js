@@ -1,6 +1,11 @@
 const Encoder = require('../../protocol/encoder')
 const { MemberAssignment } = require('../assignerProtocol')
-const { readAssignmentRows, readSyncAssignment, decodeApplied } = require('../assignmentRows')
+const {
+  readAssignmentRows,
+  readSyncAssignment,
+  unionRows,
+  decodeApplied,
+} = require('../assignmentRows')
 const encodeRows = require('./fixtures/encodeRows')
 
 const TOPIC = 'topic-a'
@@ -55,7 +60,6 @@ describe('Consumer > assignmentRows decodeApplied', () => {
     )
 
     expect(decodeApplied(bytes, logger, CONTEXT)).toEqual({
-      version: 0,
       assignment: { a: [2, 0], b: [1, 0] },
       userData: Buffer.from('user'),
     })
@@ -92,6 +96,48 @@ describe('Consumer > assignmentRows decodeApplied', () => {
     })
   })
 
+  test('warns once and reports each repeated partition once when a partition repeats more than twice', () => {
+    const bytes = encodeRows([{ topic: 'a', partitions: [2, 0, 2, 2, 1, 0, 0] }])
+
+    expect(decodeApplied(bytes, logger, CONTEXT).assignment).toEqual({ a: [2, 0, 1] })
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('more than once'), {
+      ...CONTEXT,
+      repeatedPartitions: [{ topic: 'a', partitions: [2, 0] }],
+      repeatedTopics: [],
+    })
+  })
+
+  test('handles repeated __proto__, constructor and toString topics as own data properties', () => {
+    const bytes = encodeRows([
+      { topic: '__proto__', partitions: [1] },
+      { topic: 'constructor', partitions: [0] },
+      { topic: 'toString', partitions: [2] },
+      { topic: '__proto__', partitions: [1, 3] },
+      { topic: 'constructor', partitions: [4] },
+      { topic: 'toString', partitions: [2] },
+    ])
+
+    const { assignment } = decodeApplied(bytes, logger, CONTEXT)
+
+    expect(Object.getPrototypeOf(assignment)).toBe(Object.prototype)
+    for (const topic of ['__proto__', 'constructor', 'toString']) {
+      expect(Object.prototype.hasOwnProperty.call(assignment, topic)).toBe(true)
+    }
+    expect(Object.getOwnPropertyDescriptor(assignment, '__proto__').value).toEqual([1, 3])
+    expect(assignment.constructor).toEqual([0, 4])
+    expect(assignment.toString).toEqual([2])
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('more than once'), {
+      ...CONTEXT,
+      repeatedPartitions: [
+        { topic: '__proto__', partitions: [1] },
+        { topic: 'toString', partitions: [2] },
+      ],
+      repeatedTopics: ['__proto__', 'constructor', 'toString'],
+    })
+  })
+
   test('returns what the wire codec decodes, and logs nothing, when no topic or partition repeats', () => {
     const bytes = MemberAssignment.encode({
       version: 1,
@@ -99,12 +145,43 @@ describe('Consumer > assignmentRows decodeApplied', () => {
       userData: Buffer.from('user'),
     })
 
-    expect(decodeApplied(bytes, logger, CONTEXT)).toEqual(MemberAssignment.decode(bytes))
+    const decoded = MemberAssignment.decode(bytes)
+    expect(decodeApplied(bytes, logger, CONTEXT)).toEqual({
+      assignment: decoded.assignment,
+      userData: decoded.userData,
+    })
     expect(logger.warn).not.toHaveBeenCalled()
   })
 
-  test('returns null, and logs nothing, for a buffer without a version header', () => {
-    expect(decodeApplied(Buffer.alloc(0), logger, CONTEXT)).toBeNull()
+  test('returns an empty assignment, and logs nothing, for a zero-byte buffer', () => {
+    expect(decodeApplied(Buffer.alloc(0), logger, CONTEXT)).toEqual({
+      assignment: {},
+      userData: null,
+    })
+    expect(logger.warn).not.toHaveBeenCalled()
+  })
+
+  test('refuses malformed SyncGroup assignments as retriable MALFORMED_GROUP_ANSWER without warning', () => {
+    const malformed = [
+      null,
+      Buffer.from([0]),
+      Buffer.from('000100000001', 'hex'),
+      Buffer.from('0001ffffffff00000000', 'hex'),
+      rowsOf([{ topic: null, partitions: [0] }]),
+      rowsOf([{ topic: '', partitions: [0] }]),
+      rowsOf([{ topic: TOPIC, partitions: null }]),
+      rowsOf([{ topic: TOPIC, partitions: [-1] }]),
+    ]
+
+    for (const bytes of malformed) {
+      let caught
+      try {
+        decodeApplied(bytes, logger, CONTEXT)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({ type: 'MALFORMED_GROUP_ANSWER', retriable: true })
+    }
     expect(logger.warn).not.toHaveBeenCalled()
   })
 })
@@ -254,6 +331,57 @@ describe('Consumer > assignmentRows', () => {
         repeatedTopics: [],
         repeated: [],
       })
+    })
+  })
+
+  describe('unionRows', () => {
+    test('merges null-name rows with literal "null" topic rows in row order without erasing partitions', () => {
+      const firstRow = [0]
+      const thirdRow = [1]
+
+      expect(
+        unionRows([
+          { topic: 'null', partitions: firstRow },
+          { topic: null, partitions: [] },
+          { topic: 'null', partitions: thirdRow },
+        ])
+      ).toEqual({ null: [0, 1] })
+      expect(firstRow).toEqual([0])
+      expect(thirdRow).toEqual([1])
+
+      expect(
+        unionRows([
+          { topic: null, partitions: [0] },
+          { topic: 'null', partitions: [1] },
+        ])
+      ).toEqual({ null: [0, 1] })
+
+      expect(
+        unionRows([
+          { topic: 'null', partitions: [0] },
+          { topic: null, partitions: [2] },
+          { topic: 'null', partitions: [1] },
+        ])
+      ).toEqual({ null: [0, 2, 1] })
+    })
+
+    test('keeps repeated __proto__, constructor and toString topics as own data properties', () => {
+      const result = unionRows([
+        { topic: '__proto__', partitions: [1] },
+        { topic: 'constructor', partitions: [0] },
+        { topic: 'toString', partitions: [2] },
+        { topic: '__proto__', partitions: [1, 3] },
+        { topic: 'constructor', partitions: [4] },
+        { topic: 'toString', partitions: [2] },
+      ])
+
+      expect(Object.getPrototypeOf(result)).toBe(Object.prototype)
+      for (const topic of ['__proto__', 'constructor', 'toString']) {
+        expect(Object.prototype.hasOwnProperty.call(result, topic)).toBe(true)
+      }
+      expect(Object.getOwnPropertyDescriptor(result, '__proto__').value).toEqual([1, 1, 3])
+      expect(result.constructor).toEqual([0, 4])
+      expect(result.toString).toEqual([2, 2])
     })
   })
 })

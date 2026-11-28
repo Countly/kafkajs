@@ -127,8 +127,9 @@ const MemberAssignment = {
   /**
    * Reads the wire as written: a partition named twice stays twice, a topic written in more than
    * one row gets the partitions of every row in row order, a null topic or partition list reads as
-   * empty, and a null topic key is coerced to the string `"null"` by `Object.fromEntries`
-   * (outgoing leader plans refuse null topics with partitions before SyncGroup).
+   * empty, and a null topic name is normalized to the string key `"null"` before merging so it
+   * joins with any literal `"null"` topic rows in row order instead of overwriting them (outgoing
+   * leader plans refuse null topics with partitions before SyncGroup).
    * @param {Buffer} buffer
    * @returns {Object|null} null when the buffer is shorter than its version
    */

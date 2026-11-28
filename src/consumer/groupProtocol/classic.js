@@ -882,15 +882,19 @@ module.exports = class ClassicGroupProtocol {
       )
     )
 
-    const decoded = decodeApplied(memberAssignment, this.logger, {
-      groupId,
-      memberId,
-      generationId,
-      groupProtocol,
-    })
+    const { assignment: decodedAssignment, userData } = decodeApplied(
+      memberAssignment,
+      this.logger,
+      {
+        groupId,
+        memberId,
+        generationId,
+        groupProtocol,
+      }
+    )
     return {
-      assignment: decoded != null ? decoded.assignment : {},
-      userData: decoded != null ? decoded.userData : null,
+      assignment: decodedAssignment,
+      userData,
       unionSnapshot,
     }
   }

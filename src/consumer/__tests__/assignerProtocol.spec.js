@@ -110,5 +110,47 @@ describe('Consumer > assignerProtocol', () => {
         KafkaJSPartialMessageError
       )
     })
+
+    test('decode merges null-name rows with literal "null" topic rows in row order without erasing partitions', () => {
+      const nullAfterLiteral = encodeRows([
+        { topic: 'null', partitions: [0] },
+        { topic: null, partitions: [] },
+        { topic: 'null', partitions: [1] },
+      ])
+      const nullFirst = encodeRows([
+        { topic: null, partitions: [0] },
+        { topic: 'null', partitions: [1] },
+      ])
+      const nullBetween = encodeRows([
+        { topic: 'null', partitions: [0] },
+        { topic: null, partitions: [2] },
+        { topic: 'null', partitions: [1] },
+      ])
+
+      expect(MemberAssignment.decode(nullAfterLiteral).assignment).toEqual({ null: [0, 1] })
+      expect(MemberAssignment.decode(nullFirst).assignment).toEqual({ null: [0, 1] })
+      expect(MemberAssignment.decode(nullBetween).assignment).toEqual({ null: [0, 2, 1] })
+    })
+
+    test('decode keeps repeated __proto__, constructor and toString topics as own data properties', () => {
+      const buffer = encodeRows([
+        { topic: '__proto__', partitions: [1] },
+        { topic: 'constructor', partitions: [0] },
+        { topic: 'toString', partitions: [2] },
+        { topic: '__proto__', partitions: [1, 3] },
+        { topic: 'constructor', partitions: [4] },
+        { topic: 'toString', partitions: [2] },
+      ])
+
+      const { assignment } = MemberAssignment.decode(buffer)
+
+      expect(Object.getPrototypeOf(assignment)).toBe(Object.prototype)
+      for (const topic of ['__proto__', 'constructor', 'toString']) {
+        expect(Object.prototype.hasOwnProperty.call(assignment, topic)).toBe(true)
+      }
+      expect(Object.getOwnPropertyDescriptor(assignment, '__proto__').value).toEqual([1, 1, 3])
+      expect(assignment.constructor).toEqual([0, 4])
+      expect(assignment.toString).toEqual([2, 2])
+    })
   })
 })

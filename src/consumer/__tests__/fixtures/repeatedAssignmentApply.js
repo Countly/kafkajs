@@ -48,18 +48,22 @@ const rowsAssigner = (rows) => () => ({
  * @param {Array<{ topic: string, partitions: number[] }>} options.rows what the assigner uploads
  * @param {boolean} options.fetchSessions whether the consumer uses incremental Fetch sessions
  * @param {number} [options.partitions=3] how many partitions the topic has
+ * @param {Buffer|string} [options.syncAssignment] optional SyncGroup response assignment bytes
+ *   returned instead of echoing the leader's upload
  * @returns {Promise<{ joins: object[], crashes: object[], assigned: object[][], warnings: object[],
- *   fetches: number[][], offsetFetches: number[][] }>} the observations; `fetches` and
- *   `offsetFetches` list the partitions each request carried, in the order it carried them. The
- *   consumer is disconnected and the scripted cluster checked clean before it returns
+ *   fetches: number[][], fetchSessionEpochs: number[], offsetFetches: number[][] }>} the
+ *   observations; `fetches` and `offsetFetches` list the partitions each request carried, in the
+ *   order it carried them, and `fetchSessionEpochs` lists each Fetch request's wire session epoch.
+ *   The consumer is disconnected and the scripted cluster checked clean before it returns
  * @throws {Error} when neither a fetch nor a crash follows the join in time
  */
-const applyRows = async ({ rows, fetchSessions, partitions = 3 }) => {
+const applyRows = async ({ rows, fetchSessions, partitions = 3, syncAssignment }) => {
   const cluster = groupScript(
     createScriptedCluster({ nodes: [{ id: 0, host: 'node', port: 9092 }] }),
     { partitions, batches: 0 }
   ).answer('SyncGroup', ({ groupAssignment }) => ({
-    memberAssignment: groupAssignment[0].memberAssignment,
+    memberAssignment:
+      syncAssignment !== undefined ? syncAssignment : groupAssignment[0].memberAssignment,
   }))
   const lines = []
   const consumer = new Kafka(
@@ -74,7 +78,7 @@ const applyRows = async ({ rows, fetchSessions, partitions = 3 }) => {
     groupId: GROUP_ID,
     heartbeatInterval: 50,
     maxWaitTimeInMs: 20,
-    retry: { retries: 0 },
+    retry: { retries: 0, restartOnFailure: async () => false },
     fetchSessions,
     partitionAssigners: [rowsAssigner(rows)],
   })
@@ -115,6 +119,10 @@ const applyRows = async ({ rows, fetchSessions, partitions = 3 }) => {
       assigned,
       warnings: lines.filter(({ label }) => label === 'WARN'),
       fetches: carried('Fetch'),
+      fetchSessionEpochs: cluster
+        .requests()
+        .filter((request) => request.api === 'Fetch')
+        .map(({ fields }) => fields.sessionEpoch),
       offsetFetches: carried('OffsetFetch'),
     }
   } finally {
