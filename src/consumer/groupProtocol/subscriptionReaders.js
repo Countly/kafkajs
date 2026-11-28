@@ -79,6 +79,35 @@ const readTopics = (buffer) => {
 }
 
 /**
+ * Reads `ConsumerProtocolSubscription.OwnedPartitions` rows from the current decoder position.
+ * @param {Decoder} decoder
+ * @returns {Array<{topic: string, partitions: number[]}>}
+ * @throws {KafkaJSPartialMessageError} when the count, any topic name, or any partition array is
+ *   null, negative, or cut short
+ */
+const readOwnedPartitionRows = (decoder) => {
+  const rowCount = readNonNullCount(decoder, 'ConsumerProtocolSubscription.OwnedPartitions', 6)
+  const owned = new Array(rowCount)
+  for (let i = 0; i < rowCount; i++) {
+    const topic = Decoder.requireValue(
+      decoder.readString(),
+      'ConsumerProtocolSubscription.OwnedPartitions.Topic'
+    )
+    const partCount = readNonNullCount(
+      decoder,
+      'ConsumerProtocolSubscription.OwnedPartitions.Partitions',
+      4
+    )
+    const partitions = new Array(partCount)
+    for (let j = 0; j < partCount; j++) {
+      partitions[j] = decoder.readInt32()
+    }
+    owned[i] = { topic, partitions }
+  }
+  return owned
+}
+
+/**
  * Reads only the partitions a `ConsumerProtocolSubscription` reports owning: returns immediately
  * for a version-0 subscription (which carries none), skips the topics and nullable `userData` by
  * their encoded lengths without allocating strings, arrays or `Buffer` views, and stops
@@ -119,28 +148,57 @@ const readOwnedPartitions = (buffer) => {
 
   if (version === 1 && !decoder.canReadBytes(1)) return []
 
-  const rowCount = readNonNullCount(decoder, 'ConsumerProtocolSubscription.OwnedPartitions', 6)
-  const owned = new Array(rowCount)
-  for (let i = 0; i < rowCount; i++) {
-    const topic = Decoder.requireValue(
-      decoder.readString(),
-      'ConsumerProtocolSubscription.OwnedPartitions.Topic'
-    )
-    const partCount = readNonNullCount(
-      decoder,
-      'ConsumerProtocolSubscription.OwnedPartitions.Partitions',
-      4
-    )
-    const partitions = new Array(partCount)
-    for (let j = 0; j < partCount; j++) {
-      partitions[j] = decoder.readInt32()
-    }
-    owned[i] = { topic, partitions }
+  return readOwnedPartitionRows(decoder)
+}
+
+/**
+ * Selective subscription reader for the built-in `cooperative-sticky` assigner: reads `version`,
+ * `topics`, `userData`, `ownedPartitions` (for v1+), and any readable `generationId` (for v2+),
+ * then stops before `rackId` so a corrupt rack suffix after valid ownership never fails the
+ * built-in assigner. Internal to `cooperative-sticky`; public `MemberMetadata.decode` is
+ * unchanged.
+ *
+ * @param {Buffer} buffer
+ * @returns {{
+ *   version: number,
+ *   topics: string[],
+ *   userData: Buffer|null,
+ *   ownedPartitions: Array<{topic: string, partitions: number[]}>,
+ *   generationId?: number
+ * }}
+ * @throws {KafkaJSPartialMessageError} when the subscription header, topics, userData, or
+ *   required ownedPartitions are truncated or malformed
+ */
+const readCooperativeStickySubscription = (buffer) => {
+  const decoder = new Decoder(buffer)
+  const version = decoder.readInt16()
+  const count = readNonNullCount(decoder, 'ConsumerProtocolSubscription.Topics', 2)
+  const topics = new Array(count)
+  for (let i = 0; i < count; i++) {
+    topics[i] = Decoder.requireValue(decoder.readString(), 'ConsumerProtocolSubscription.Topics')
   }
-  return owned
+  const userData = decoder.readBytes()
+
+  if (version < 1 || (version === 1 && !decoder.canReadBytes(1))) {
+    return { version, topics, userData, ownedPartitions: [] }
+  }
+
+  const ownedPartitions = readOwnedPartitionRows(decoder)
+  if (version < 2 || !decoder.canReadInt32()) {
+    return { version, topics, userData, ownedPartitions }
+  }
+
+  return {
+    version,
+    topics,
+    userData,
+    ownedPartitions,
+    generationId: decoder.readInt32(),
+  }
 }
 
 module.exports = {
   readTopics,
   readOwnedPartitions,
+  readCooperativeStickySubscription,
 }

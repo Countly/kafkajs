@@ -44,7 +44,21 @@ const WIRE = Object.freeze({
   [apiKeys.LeaveGroup]: leaveGroupV5,
 })
 
-const EMPTY_ASSIGNMENT = Buffer.alloc(0)
+const EMPTY_ASSIGNMENT = Buffer.from(new ArrayBuffer(0))
+
+/**
+ * Copies `bytes` into a fresh, unpooled `Buffer` backed by its own exact-sized `ArrayBuffer`, so
+ * mutating an observer's `.buffer` slab can never reach stored coordinator state or another copy.
+ * @param {Buffer|Uint8Array} bytes
+ * @returns {Buffer}
+ */
+const copyBytes = (bytes) => {
+  const backing = new ArrayBuffer(bytes.byteLength)
+  if (bytes.byteLength > 0) {
+    new Uint8Array(backing).set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+  }
+  return Buffer.from(backing)
+}
 
 /**
  * @param {object} fields
@@ -75,17 +89,17 @@ const syncAnswer = (fields) => ({
 
 /**
  * @param {{ name: string, metadata: Buffer }[]} protocols
- * @returns {{ name: string, metadata: Buffer }[]} the same protocols over copies of their bytes
+ * @returns {{ name: string, metadata: Buffer }[]} the same protocols over unpooled copies of their bytes
  */
 const copyProtocols = (protocols) =>
-  protocols.map(({ name, metadata }) => ({ name, metadata: Buffer.from(metadata) }))
+  protocols.map(({ name, metadata }) => ({ name, metadata: copyBytes(metadata) }))
 
 /**
  * @param {*} value a decoded request, or a part of one
- * @returns {*} an independent copy: arrays and plain objects rebuilt, buffers copied
+ * @returns {*} an independent copy: arrays and plain objects rebuilt, buffers copied into unpooled storage
  */
 const copyOf = (value) => {
-  if (Buffer.isBuffer(value)) return Buffer.from(value)
+  if (Buffer.isBuffer(value)) return copyBytes(value)
   if (Array.isArray(value)) return value.map(copyOf)
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copyOf(part)]))
@@ -111,13 +125,13 @@ const readRequest = (apiKey, body) => {
   if (apiKey === apiKeys.JoinGroup) {
     request.groupProtocols = request.groupProtocols.map(({ name, metadata }) => ({
       name,
-      metadata: Buffer.from(metadata, 'hex'),
+      metadata: copyBytes(Buffer.from(metadata, 'hex')),
     }))
   }
   if (apiKey === apiKeys.SyncGroup) {
     request.groupAssignment = request.groupAssignment.map(({ memberId, memberAssignment }) => ({
       memberId,
-      memberAssignment: Buffer.from(memberAssignment, 'hex'),
+      memberAssignment: copyBytes(Buffer.from(memberAssignment, 'hex')),
     }))
   }
   return request
@@ -139,17 +153,22 @@ const readRequest = (apiKey, body) => {
  * - SyncGroup: member and instance checks (25, 82), generation check (22), protocol check (23),
  *   REBALANCE_IN_PROGRESS (27) while preparing, parked while completing until the leader's
  *   SyncGroup stores its plan once for every member (missing members get zero bytes), the stored
- *   bytes while stable. A rebalance answers parked SyncGroups with 27.
+ *   bytes while stable. A generation-scoped pending-sync deadline starts at join completion for
+ *   the group's rebalance timeout: members that never send SyncGroup (including a leader that
+ *   withholds SyncGroup while still heartbeating, or a late follower after the group becomes
+ *   stable) are removed when it fires, triggering a rebalance that answers surviving parked
+ *   SyncGroups with 27. The deadline is canceled once all members sync, the generation changes, or
+ *   the coordinator unloads. A rebalance answers parked SyncGroups with 27.
  * - Heartbeat: 25, 82, 22, then 27 while preparing.
  * - LeaveGroup: decided by the identity each request member names: an empty member id with an
  *   instance id removes whoever holds the instance; a pending id is removed; otherwise the pair is
  *   validated (25, 82). A removed member's parked JoinGroup is answered 25.
  *
- * Not modelled: session expiry runs only when a test calls `expireSession`; pending-sync expiry,
- * the group size limit and failed metadata writes are absent; the protocol vote breaks ties by
- * the order members joined, and a removed leader is replaced by the earliest member left (Kafka
- * iterates a hash map). A request it cannot read, or for another group, closes its connection
- * with an error and is listed in `failures`.
+ * Not modelled: session expiry runs only when a test calls `expireSession`; the group size limit
+ * and failed metadata writes are absent; the protocol vote breaks ties by the order members joined,
+ * and a removed leader is replaced by the earliest member left (Kafka iterates a hash map). A
+ * request it cannot read, or for another group, closes its connection with an error and is listed
+ * in `failures`.
  *
  * Each `connect()` gives a production `Broker` over its own production `Connection` (real request
  * framing and response decoding) and scripted socket. The broker's API versions are preloaded
@@ -207,6 +226,8 @@ class ClassicGroupCoordinator {
     this.orphans = new Map()
     /** @type {(() => void)|null} cancels the join phase's one timer */
     this.joinTimer = null
+    /** @type {(() => void)|null} cancels the generation-scoped pending-SyncGroup deadline */
+    this.syncTimer = null
     this.nextId = 0
     /** @type {{ api: string, connection: number, request: object }[]} */
     this.requests = []
@@ -245,7 +266,7 @@ class ClassicGroupCoordinator {
       let served = Promise.resolve()
       const write = socket.write
       socket.write = (buffer) => {
-        const frame = Buffer.from(buffer)
+        const frame = copyBytes(buffer)
         served = served
           .then(() => this.serve(id, socket, frame))
           .catch((error) => {
@@ -382,6 +403,7 @@ class ClassicGroupCoordinator {
   unload() {
     this.unloaded = true
     this.cancelJoinTimer()
+    this.cancelSyncTimer()
     for (const member of this.members.values()) {
       this.deliverJoin(member, joinAnswer({ errorCode: CODES.NOT_COORDINATOR }))
       this.deliverSync(member, syncAnswer({ errorCode: CODES.NOT_COORDINATOR }))
@@ -418,7 +440,7 @@ class ClassicGroupCoordinator {
       members: Array.from(this.members.values(), ({ memberId, groupInstanceId, assignment }) => ({
         memberId,
         groupInstanceId,
-        assignment: Buffer.from(assignment),
+        assignment: copyBytes(assignment),
       })),
       pending: Array.from(this.pendingJoin),
       awaitingJoin: Array.from(this.members.values())
@@ -606,6 +628,7 @@ class ClassicGroupCoordinator {
     const member = this.members.get(memberId)
     if (this.state === STATES.STABLE) {
       this.pendingSync.delete(memberId)
+      if (this.pendingSync.size === 0) this.cancelSyncTimer()
       return answer(this.storedSyncAnswer(member))
     }
 
@@ -613,11 +636,12 @@ class ClassicGroupCoordinator {
     if (member.sync) this.orphans.set(member.sync, syncAnswer)
     member.sync = reply
     this.pendingSync.delete(memberId)
+    if (this.pendingSync.size === 0) this.cancelSyncTimer()
     if (memberId === this.leaderId) {
       const plan = new Map(
         request.groupAssignment.map(({ memberId: id, memberAssignment }) => [
           id,
-          Buffer.from(memberAssignment),
+          copyBytes(memberAssignment),
         ])
       )
       for (const each of this.members.values()) {
@@ -809,6 +833,7 @@ class ClassicGroupCoordinator {
     const member = { ...old, memberId: newId, join: null, sync: null }
     this.members.set(newId, member)
     if (this.leaderId === oldId) this.leaderId = newId
+    if (this.pendingSync.delete(oldId)) this.pendingSync.add(newId)
     this.staticMembers.set(request.groupInstanceId, newId)
     this.updateMember(member, request, reply)
 
@@ -860,6 +885,7 @@ class ClassicGroupCoordinator {
     }
     this.pendingJoin.delete(memberId)
     this.pendingSync.delete(memberId)
+    if (this.pendingSync.size === 0) this.cancelSyncTimer()
   }
 
   /** @private @returns {void} */
@@ -899,6 +925,7 @@ class ClassicGroupCoordinator {
       }
     }
     this.pendingSync.clear()
+    this.cancelSyncTimer()
     const initial = this.state === STATES.EMPTY
     this.transitionTo(STATES.PREPARING)
     if (initial) {
@@ -968,6 +995,64 @@ class ClassicGroupCoordinator {
     this.joinTimer = null
   }
 
+  /**
+   * Starts the generation-scoped pending-SyncGroup deadline (`GroupMetadataManager`
+   * `schedulePendingSyncTimeout` / `onPendingSyncTimeout`). Canceled when all members sync, when
+   * the generation changes, or when the coordinator unloads.
+   * @private
+   * @param {number} generationId
+   * @param {number} delay
+   * @returns {void}
+   */
+  scheduleSyncTimeout(generationId, delay) {
+    this.cancelSyncTimer()
+    if (delay <= 0) return
+    const timer = setTimeout(() => {
+      this.syncTimer = null
+      this.onPendingSyncTimeout(generationId)
+    }, delay)
+    this.syncTimer = () => clearTimeout(timer)
+  }
+
+  /** @private @returns {void} */
+  cancelSyncTimer() {
+    if (this.syncTimer === null) return
+    this.syncTimer()
+    this.syncTimer = null
+  }
+
+  /**
+   * Expires every member that has not sent SyncGroup for `generationId`, then transitions the
+   * group through the existing phase transitions (rebalance answering surviving parked SyncGroups
+   * with `REBALANCE_IN_PROGRESS`, or `Empty` when no members remain).
+   * @private
+   * @param {number} generationId
+   * @returns {void}
+   */
+  onPendingSyncTimeout(generationId) {
+    if (
+      this.unloaded ||
+      this.generationId !== generationId ||
+      this.pendingSync.size === 0 ||
+      (this.state !== STATES.COMPLETING && this.state !== STATES.STABLE)
+    ) {
+      return
+    }
+    for (const memberId of Array.from(this.pendingSync)) {
+      if (this.members.has(memberId)) {
+        this.removeCurrentMember(memberId)
+      } else {
+        this.pendingSync.delete(memberId)
+      }
+    }
+    if (this.members.size === 0) {
+      this.protocolName = null
+      this.transitionTo(STATES.EMPTY)
+      return
+    }
+    this.maybePrepareRebalanceOrCompleteJoin()
+  }
+
   /** @private @returns {number} the largest rebalance timeout of the members */
   rebalanceTimeout() {
     let timeout = 0
@@ -1000,6 +1085,7 @@ class ClassicGroupCoordinator {
     }
 
     this.generationId += 1
+    this.cancelSyncTimer()
     this.pendingSync.clear()
     if (this.members.size === 0) {
       this.protocolName = null
@@ -1013,6 +1099,7 @@ class ClassicGroupCoordinator {
       member.isNew = false
       this.pendingSync.add(member.memberId)
     }
+    this.scheduleSyncTimeout(this.generationId, this.rebalanceTimeout())
   }
 
   /**
@@ -1049,7 +1136,7 @@ class ClassicGroupCoordinator {
         ? Array.from(this.members.values(), ({ memberId, groupInstanceId, protocols }) => ({
             memberId,
             groupInstanceId,
-            memberMetadata: Buffer.from(
+            memberMetadata: copyBytes(
               protocols.find(({ name }) => name === this.protocolName).metadata
             ),
           }))
@@ -1066,7 +1153,7 @@ class ClassicGroupCoordinator {
     return syncAnswer({
       protocolType: this.protocolType,
       protocolName: this.protocolName,
-      memberAssignment: Buffer.from(member.assignment),
+      memberAssignment: copyBytes(member.assignment),
     })
   }
 

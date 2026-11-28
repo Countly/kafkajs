@@ -570,6 +570,11 @@ export type GroupMember = {
 
 export type GroupMemberAssignment = { memberId: string; memberAssignment: Buffer }
 
+export type AssignerMemberAssignment = {
+  memberId: string
+  memberAssignment: Buffer | string | null | undefined
+}
+
 export type GroupState = {
   /**
    * The protocol name JoinGroup offers. The coordinator answers with the one it selects, and the
@@ -592,13 +597,16 @@ export type Assigner = {
    * one member that reports owning it, are always allowed. When several members report owning it,
    * the assigner chooses which one keeps it; to favour the live owner, rank them by a member's
    * `generationId` when it is 0 or more (-1 means the subscription carries none) and otherwise by
-   * the assigner's own userData, as the built-in `cooperative-sticky` assigner does. The leader
-   * The leader captures the returned value in one ascending indexed pass: `assign()` must return a
-   * real `Array` of `{ memberId: string, memberAssignment: Buffer | string | null | undefined }`
-   * rows (non-arrays, holes, non-object rows, non-string `memberId`s and other `memberAssignment`
-   * values throw `TypeError` before `beforeSync` and before any SyncGroup is sent). The leader
-   * checks and sends its own frozen copy of the returned array and bytes, so changing them after
-   * `assign` resolves has no effect.
+   * the assigner's own userData, as the built-in `cooperative-sticky` assigner does.
+   *
+   * In both eager and cooperative modes the leader captures the returned value in one ascending
+   * indexed pass: `assign()` must return a real `Array` of
+   * `{ memberId: string, memberAssignment: Buffer | string | null | undefined }` rows (non-arrays,
+   * invalid array lengths, holes or inherited slots, non-object rows, non-string `memberId`s,
+   * other `memberAssignment` values, and decoded rows naming a null topic with partitions throw
+   * `TypeError` before `beforeSync` and before any SyncGroup is sent). The leader checks and sends
+   * its own frozen copy of the returned array and bytes, so changing them after `assign` resolves
+   * has no effect.
    */
   assign(group: {
     members: GroupMember[]
@@ -607,7 +615,7 @@ export type Assigner = {
     groupTopics?: string[]
     /** Authoritative when present; an absent name has no partitions. */
     groupTopicMetadata?: ReadonlyMap<string, PartitionMetadata[]>
-  }): Promise<GroupMemberAssignment[]>
+  }): Promise<AssignerMemberAssignment[]>
   /**
    * A cooperative assigner must write the `ownedPartitions` it is given into a subscription of
    * version 1 or higher; otherwise the leader cannot see what its members own.

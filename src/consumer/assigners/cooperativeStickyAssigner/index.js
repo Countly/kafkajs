@@ -1,6 +1,7 @@
 const Encoder = require('../../../protocol/encoder')
 const Decoder = require('../../../protocol/decoder')
 const { MemberMetadata, MemberAssignment } = require('../../assignerProtocol')
+const { readCooperativeStickySubscription } = require('../../groupProtocol/subscriptionReaders')
 const partitionMetadata = require('../partitionMetadata')
 const { assignSticky, DEFAULT_GENERATION } = require('../stickyAssigner/stickyCore')
 const dictionary = require('../../../utils/dictionary')
@@ -113,7 +114,7 @@ module.exports = ({ cluster }) => ({
    */
   async assign({ members, topics, groupTopics, groupTopicMetadata }) {
     const decoded = members.map((member) => {
-      const metadata = MemberMetadata.decode(member.memberMetadata)
+      const metadata = readCooperativeStickySubscription(member.memberMetadata)
       const ownedPartitions = metadata.ownedPartitions || []
 
       return {

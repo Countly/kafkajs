@@ -134,7 +134,8 @@ describe('ClassicGroupCoordinator', () => {
     return { a, b }
   }
 
-  describe('JoinGroup, as GroupMetadataManager 4.4.0 lines 7036-7449 and 7480-7572', () => {
+  // Models GroupMetadataManager (Kafka 4.4.0 lines 7036-7449 and 7480-7572).
+  describe('JoinGroup', () => {
     test('a new dynamic member is asked for a member id with 79, joins with it and leads generation 1 alone', async () => {
       const ids = []
       const answer = await join(client(), {}, { onMemberIdRequired: (id) => ids.push(id) })
@@ -339,7 +340,8 @@ describe('ClassicGroupCoordinator', () => {
     })
   })
 
-  describe('SyncGroup, as GroupMetadataManager 4.4.0 lines 8273-8359 and 8436-8466', () => {
+  // Models GroupMetadataManager (Kafka 4.4.0 lines 8273-8359 and 8436-8466).
+  describe('SyncGroup', () => {
     test('a SyncGroup naming another generation is answered 22, and the stored assignment is unchanged', async () => {
       const a = await stableLeader()
 
@@ -449,7 +451,8 @@ describe('ClassicGroupCoordinator', () => {
     })
   })
 
-  describe('Heartbeat, as GroupMetadataManager 4.4.0 lines 8532-8597', () => {
+  // Models GroupMetadataManager (Kafka 4.4.0 lines 8532-8597).
+  describe('Heartbeat', () => {
     test('a heartbeat is answered 25 for an unknown member, 82 for an instance another id holds, 22 for another generation, 27 while a rebalance prepares, and success otherwise', async () => {
       const a = await stableLeader()
       const beat = (fields) =>
@@ -476,7 +479,8 @@ describe('ClassicGroupCoordinator', () => {
     })
   })
 
-  describe('LeaveGroup, as GroupMetadataManager 4.4.0 lines 9049-9181', () => {
+  // Models GroupMetadataManager (Kafka 4.4.0 lines 9049-9181).
+  describe('LeaveGroup', () => {
     test("an empty member id with an instance id removes whoever holds the instance, whoever sends it, and the holder's next heartbeat is answered 25", async () => {
       const a = await stableLeader()
 
@@ -540,7 +544,8 @@ describe('ClassicGroupCoordinator', () => {
     })
   })
 
-  describe('session expiry, as GroupMetadataManager 4.4.0 lines 7597-7668', () => {
+  // Models GroupMetadataManager (Kafka 4.4.0 lines 7597-7668).
+  describe('session expiry', () => {
     test('expireSession keeps a member that awaits its SyncGroup, and removes it once it does not, starting a rebalance', async () => {
       const { a, b } = await completingPair()
       const bSync = await followerSync(b)
@@ -756,9 +761,183 @@ describe('ClassicGroupCoordinator', () => {
         request: { groupInstanceId: 'a' },
       })
     })
+    test('backing-store mutation of a small stored assignment or held request leaves coordinator state isolated', async () => {
+      const broker = client()
+      const { memberId, generationId } = await join(broker, { groupInstanceId: 'a' })
+      const held = coordinator.hold('SyncGroup', 'acceptance')
+      const leaderSync = sync(broker, {
+        memberId,
+        generationId,
+        groupInstanceId: 'a',
+        groupAssignment: [{ memberId, memberAssignment: PLAN_A }],
+      })
+
+      const heldRequest = await held.reached
+      const recordedSync = coordinator.requests.find(({ api }) => api === 'SyncGroup').request
+      const heldBytes = heldRequest.groupAssignment[0].memberAssignment
+      const recordedBytes = recordedSync.groupAssignment[0].memberAssignment
+      expect(heldBytes.byteOffset).toBe(0)
+      expect(heldBytes.buffer.byteLength).toBe(PLAN_A.length)
+      expect(recordedBytes.byteOffset).toBe(0)
+      expect(recordedBytes.buffer.byteLength).toBe(PLAN_A.length)
+      expect(heldBytes.buffer).not.toBe(recordedBytes.buffer)
+
+      new Uint8Array(heldBytes.buffer).fill(0)
+      new Uint8Array(recordedBytes.buffer).fill(0xff)
+      held.release()
+
+      await expect(leaderSync).resolves.toMatchObject({ memberAssignment: PLAN_A })
+      const snapshot = coordinator.describe().members[0].assignment
+      expect(snapshot.byteOffset).toBe(0)
+      expect(snapshot.buffer.byteLength).toBe(PLAN_A.length)
+      expect(snapshot).toEqual(PLAN_A)
+
+      new Uint8Array(snapshot.buffer).fill(0)
+      await expect(
+        sync(broker, { memberId, generationId, groupInstanceId: 'a' })
+      ).resolves.toMatchObject({ memberAssignment: PLAN_A })
+      expect(coordinator.describe().members[0].assignment).toEqual(PLAN_A)
+    })
   })
 
-  describe('unload, as GroupMetadataManager 4.4.0 onUnloaded', () => {
+  // Models GroupMetadataManager pending-sync expiry (Kafka 4.0.0 lines 4613-4634, 4.4.0 lines 7456-7488).
+  describe('pending-SyncGroup deadline', () => {
+    /**
+     * Completes a two-member join (leader `a`, follower `b`) with `rebalanceTimeout: 5000` under
+     * fake time, leaving both members in `pendingSync`.
+     * @returns {Promise<{ a: object, b: object }>}
+     */
+    const completingPairTimed = async () => {
+      const aBroker = client()
+      const aJoin = join(aBroker, { groupInstanceId: 'a', rebalanceTimeout: 5000 })
+      const aAnswer = await aJoin
+      await sync(aBroker, {
+        memberId: aAnswer.memberId,
+        generationId: aAnswer.generationId,
+        groupInstanceId: 'a',
+        groupAssignment: [{ memberId: aAnswer.memberId, memberAssignment: PLAN_A }],
+      })
+
+      const bBroker = client()
+      const bJoin = join(bBroker, { groupInstanceId: 'b', rebalanceTimeout: 5000 })
+      await instanceBJoined()
+      const aRejoin = join(aBroker, {
+        memberId: aAnswer.memberId,
+        groupInstanceId: 'a',
+        rebalanceTimeout: 5000,
+      })
+      const [aNext, bNext] = await Promise.all([aRejoin, bJoin])
+      return {
+        a: { broker: aBroker, memberId: aNext.memberId, answer: aNext },
+        b: { broker: bBroker, memberId: bNext.memberId, answer: bNext },
+      }
+    }
+
+    test('removes a leader that withholds SyncGroup even while it keeps heartbeating, answers a parked follower with 27, and lets the follower lead the next generation', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      try {
+        const { a, b } = await completingPairTimed()
+        const bSync = await followerSync(b)
+
+        await expect(
+          heartbeat(a.broker, { memberId: a.memberId, generationId: 2, groupInstanceId: 'a' })
+        ).resolves.toMatchObject({ errorCode: 0 })
+
+        await jest.advanceTimersByTimeAsync(4999)
+        expect(bSync.settled()).toBe(false)
+        expect(coordinator.describe().state).toBe(STATES.COMPLETING)
+
+        await jest.advanceTimersByTimeAsync(1)
+        await expect(bSync.promise).rejects.toMatchObject({
+          type: 'REBALANCE_IN_PROGRESS',
+          code: 27,
+        })
+        expect(coordinator.describe()).toMatchObject({
+          state: STATES.PREPARING,
+          leaderId: b.memberId,
+          members: [{ memberId: b.memberId, groupInstanceId: 'b' }],
+        })
+
+        const bNext = await join(b.broker, {
+          memberId: b.memberId,
+          groupInstanceId: 'b',
+          rebalanceTimeout: 5000,
+        })
+        expect(bNext).toMatchObject({
+          generationId: 3,
+          leaderId: b.memberId,
+          memberId: b.memberId,
+        })
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    test('removes a late follower that never sends SyncGroup after the leader makes the group stable, and triggers a rebalance', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      try {
+        const { a, b } = await completingPairTimed()
+        await expect(
+          sync(a.broker, {
+            memberId: a.memberId,
+            generationId: 2,
+            groupInstanceId: 'a',
+            groupAssignment: [
+              { memberId: a.memberId, memberAssignment: PLAN_A },
+              { memberId: b.memberId, memberAssignment: PLAN_B },
+            ],
+          })
+        ).resolves.toMatchObject({ memberAssignment: PLAN_A })
+        expect(coordinator.describe().state).toBe(STATES.STABLE)
+
+        await jest.advanceTimersByTimeAsync(4999)
+        expect(coordinator.describe().state).toBe(STATES.STABLE)
+        expect(coordinator.describe().members).toHaveLength(2)
+
+        await jest.advanceTimersByTimeAsync(1)
+        expect(coordinator.describe()).toMatchObject({
+          state: STATES.PREPARING,
+          leaderId: a.memberId,
+          members: [{ memberId: a.memberId, groupInstanceId: 'a' }],
+        })
+        await expect(
+          heartbeat(a.broker, { memberId: a.memberId, generationId: 2, groupInstanceId: 'a' })
+        ).rejects.toMatchObject({ type: 'REBALANCE_IN_PROGRESS', code: 27 })
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    test('cancels the pending-SyncGroup deadline once all members sync', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      try {
+        const { a, b } = await completingPairTimed()
+        const bSync = await followerSync(b)
+        await sync(a.broker, {
+          memberId: a.memberId,
+          generationId: 2,
+          groupInstanceId: 'a',
+          groupAssignment: [
+            { memberId: a.memberId, memberAssignment: PLAN_A },
+            { memberId: b.memberId, memberAssignment: PLAN_B },
+          ],
+        })
+        await expect(bSync.promise).resolves.toMatchObject({ memberAssignment: PLAN_B })
+
+        await jest.advanceTimersByTimeAsync(10000)
+        expect(coordinator.describe()).toMatchObject({
+          state: STATES.STABLE,
+          generationId: 2,
+        })
+        expect(coordinator.describe().members).toHaveLength(2)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+  })
+
+  // Models GroupMetadataManager (Kafka 4.4.0 onUnloaded).
+  describe('unload', () => {
     test('unloading answers a parked JoinGroup with 16, and every later request too', async () => {
       const a = await stableLeader()
       const bJoin = watch(join(client(), { groupInstanceId: 'b' }))

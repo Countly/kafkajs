@@ -4,6 +4,7 @@ const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const Encoder = require('../../protocol/encoder')
 const { MemberAssignment } = require('../assignerProtocol')
+const { readAssignmentRows } = require('../assignmentRows')
 const {
   KafkaJSError,
   KafkaJSNonRetriableError,
@@ -51,9 +52,14 @@ const losesCoordinator = (error) =>
   error instanceof KafkaJSRequestTimeoutError ||
   isStaleCoordinator(error)
 
+/** Maximum valid JavaScript array length (2^32 - 1). */
+const MAX_ARRAY_LENGTH = 0xffffffff
+
 /**
  * Captures one assignment row into a frozen plain object with a normalized wire member id and
- * private unpooled assignment bytes.
+ * private unpooled assignment bytes. Validation and copying of `memberAssignment` happen in one
+ * strict operation (`privateBytes.strict`) so non-byte TypedArrays and prototype-flipping proxies
+ * are rejected without reaching string conversion hooks.
  * @param {{ memberId: string, memberAssignment: Buffer|string|null|undefined }} row
  * @returns {Readonly<{ memberId: string, memberAssignment: Buffer|null }>}
  * @throws {TypeError} when `row` is not an object, `memberId` is not a string, or
@@ -67,19 +73,31 @@ const capturePlanRow = (row) => {
   if (typeof memberId !== 'string') {
     throw new TypeError('Each assignment row must have a string memberId')
   }
-  if (
-    memberAssignment != null &&
-    typeof memberAssignment !== 'string' &&
-    !Buffer.isBuffer(memberAssignment)
-  ) {
-    throw new TypeError(
-      'Each assignment row must have a Buffer, string, or nullish memberAssignment'
-    )
-  }
   return Object.freeze({
     memberId: Encoder.sentForm(memberId),
-    memberAssignment: privateBytes(memberAssignment),
+    memberAssignment: privateBytes.strict(memberAssignment),
   })
+}
+
+/**
+ * Refuses any decoded assignment row that assigns partitions under a null topic name. The active
+ * `MemberAssignment.decode` turns a null topic key into the string `"null"` via `Object.fromEntries`,
+ * so both eager and cooperative plans must reject null topics with partitions before `beforeSync`
+ * and before any SyncGroup is written.
+ * @param {string} memberId normalized wire member id
+ * @param {{ topics: Array<{ topic: string|null, partitions: number[]|null }>|null }|null} decoded
+ * @returns {void}
+ * @throws {TypeError} when a topic row has `topic === null` and one or more partitions
+ */
+const assertNoNullTopicWithPartitions = (memberId, decoded) => {
+  for (const { topic, partitions } of (decoded && decoded.topics) || []) {
+    if (!partitions || partitions.length === 0) continue
+    if (topic === null) {
+      throw new TypeError(
+        `Assignment for member "${memberId}" names a null topic with partitions [${partitions.join(', ')}]; every assigned topic row must name a topic`
+      )
+    }
+  }
 }
 
 /**
@@ -89,23 +107,72 @@ const capturePlanRow = (row) => {
  * the plan that is checked and written. Never reads or invokes `map`, `forEach`, an iterator,
  * species, or any `Buffer` method or conversion hook on the assigner's return value.
  *
+ * Validation precedence and cost:
+ * 1. Collection and row capture (O(M) single ascending pass): requires a real `Array`, a valid
+ *    non-negative integer `length` (0..2^32-1), an own property at each index (refusing holes and
+ *    inherited sparse slots), an object row, a string `memberId`, and a strict `Buffer`/string/
+ *    nullish `memberAssignment`, freezing each row and the array (`TypeError` on any violation).
+ * 2. Assignment row decoding and null-topic check (O(total assignment bytes) single pass): decodes
+ *    each non-null `memberAssignment` once and refuses any null topic carrying partitions with
+ *    `TypeError` in both eager and cooperative modes. In eager mode (`requireDecodable: false`),
+ *    opaque bytes that are not valid `ConsumerProtocolAssignment` frames are preserved; in
+ *    cooperative mode (`requireDecodable: true`), truncated assignments throw
+ *    `KafkaJSPartialMessageError`. The decoded rows are returned for reuse by
+ *    {@link OwnedPartitionClaims#assertPlan} so cooperative R1/R2 validation never decodes twice.
+ *
  * @param {Array<{ memberId: string, memberAssignment: Buffer|string|null|undefined }>} rows as
  *   returned by the assigner
- * @returns {ReadonlyArray<Readonly<{ memberId: string, memberAssignment: Buffer|null }>>}
- * @throws {TypeError} when `rows` is not a real Array, contains a hole or non-object row, has a
- *   non-string `memberId`, or has a `memberAssignment` other than a genuine `Buffer`, string, or
- *   nullish value
+ * @param {{ requireDecodable?: boolean }} [options]
+ * @returns {{
+ *   plan: ReadonlyArray<Readonly<{ memberId: string, memberAssignment: Buffer|null }>>,
+ *   decodedRows: Array<{ version: number, topics: Array<{ topic: string|null, partitions: number[]|null }>|null, userData: Buffer|null }|null>
+ * }}
+ * @throws {TypeError} when `rows` is not a real Array, has an invalid length, contains a hole or
+ *   inherited slot, has a non-object row, has a non-string `memberId`, has an unsupported
+ *   `memberAssignment`, or assigns partitions under a null topic name
+ * @throws {KafkaJSPartialMessageError} in cooperative mode (`requireDecodable: true`) when an
+ *   assignment buffer is truncated
  */
-const ownPlan = (rows) => {
+const ownPlan = (rows, { requireDecodable = false } = {}) => {
   if (!Array.isArray(rows)) {
     throw new TypeError('A partition assigner must return an array of member assignments')
   }
   const { length } = rows
+  if (
+    typeof length !== 'number' ||
+    !Number.isInteger(length) ||
+    length < 0 ||
+    length > MAX_ARRAY_LENGTH
+  ) {
+    throw new TypeError('A partition assigner must return an array with a valid length')
+  }
   const plan = new Array(length)
   for (let index = 0; index < length; index++) {
+    if (!Object.prototype.hasOwnProperty.call(rows, index)) {
+      throw new TypeError(`Assignment plan is missing an own row at index ${index}`)
+    }
     plan[index] = capturePlanRow(rows[index])
   }
-  return Object.freeze(plan)
+  Object.freeze(plan)
+
+  const decodedRows = new Array(length)
+  for (let index = 0; index < length; index++) {
+    const { memberId, memberAssignment } = plan[index]
+    let decoded = null
+    if (memberAssignment !== null) {
+      try {
+        decoded = readAssignmentRows(memberAssignment)
+      } catch (error) {
+        if (requireDecodable || !(error instanceof KafkaJSPartialMessageError)) {
+          throw error
+        }
+      }
+    }
+    assertNoNullTopicWithPartitions(memberId, decoded)
+    decodedRows[index] = decoded
+  }
+
+  return { plan, decodedRows }
 }
 
 /**
@@ -776,8 +843,9 @@ module.exports = class ClassicGroupProtocol {
           groupTopicMetadata,
         })
       )
-      assignment = ownPlan(returned)
-      if (ownership) ownership.assertPlan(assignment)
+      const captured = ownPlan(returned, { requireDecodable: Boolean(ownership) })
+      assignment = captured.plan
+      if (ownership) ownership.assertPlan(assignment, captured.decodedRows)
 
       if (this.logger.debugEnabled?.() !== false) {
         this.logger.debug('Group assignment', {

@@ -1,5 +1,9 @@
 const { MemberMetadata } = require('../assignerProtocol')
-const { readTopics, readOwnedPartitions } = require('../groupProtocol/subscriptionReaders')
+const {
+  readTopics,
+  readOwnedPartitions,
+  readCooperativeStickySubscription,
+} = require('../groupProtocol/subscriptionReaders')
 const Encoder = require('../../protocol/encoder')
 const Decoder = require('../../protocol/decoder')
 const { KafkaJSPartialMessageError } = require('../../errors')
@@ -244,6 +248,14 @@ describe('Consumer > subscription codec', () => {
       expect(readOwnedPartitions(v2)).toEqual([{ topic: 'topic-b', partitions: [1] }])
       expect(readTopics(v3BrokenRack)).toEqual(TOPICS)
       expect(readOwnedPartitions(v3BrokenRack)).toEqual([{ topic: 'topic-a', partitions: [3] }])
+      expect(readCooperativeStickySubscription(v3BrokenRack)).toEqual({
+        version: 3,
+        topics: TOPICS,
+        userData: null,
+        ownedPartitions: [{ topic: 'topic-a', partitions: [3] }],
+        generationId: 9,
+      })
+      expect(MemberMetadata.readCooperativeStickySubscription).toBeUndefined()
       expect(() => MemberMetadata.decode(v3BrokenRack)).toThrow(KafkaJSPartialMessageError)
     })
 

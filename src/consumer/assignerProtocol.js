@@ -126,7 +126,9 @@ const MemberAssignment = {
 
   /**
    * Decodes an assignment as kafkajs always has: a topic named in two rows keeps the last row's
-   * partitions, and a null topic or partition list reads as none.
+   * partitions, a null partition list reads as `[]`, and a null topic key is coerced to the string
+   * `"null"` by `Object.fromEntries` (outgoing leader plans refuse null topics with partitions
+   * before SyncGroup).
    * @param {Buffer} buffer
    * @returns {Object|null} null when the buffer is shorter than its version
    */

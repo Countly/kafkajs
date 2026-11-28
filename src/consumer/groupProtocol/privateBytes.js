@@ -1,3 +1,5 @@
+const { types } = require('util')
+
 const TypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype)
 const getArrayBuffer = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'buffer').get
 const getByteOffset = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'byteOffset').get
@@ -5,8 +7,77 @@ const getByteLength = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'byte
 const typedArraySet = TypedArrayPrototype.set
 
 /**
- * Copies `value` into a fresh, unpooled `Buffer` backed by its own exact-sized `ArrayBuffer`,
- * without calling any method or getter on a `Buffer` input.
+ * Whether `value` is both a genuine `Uint8Array` (internal V8 brand, never a `Proxy` or a
+ * non-byte TypedArray such as `Int32Array`) and has `Buffer.prototype` in its prototype chain.
+ * Checking `util.types.isUint8Array` first prevents proxy `getPrototypeOf` traps from running.
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isGenuineBuffer = (value) => types.isUint8Array(value) && Buffer.isBuffer(value)
+
+/**
+ * Copies a genuine `Buffer` into a fresh, unpooled `Buffer` backed by its own exact-sized
+ * `ArrayBuffer`, reading only the intrinsic `TypedArray` internal slots.
+ * @param {Buffer} value
+ * @returns {Buffer}
+ */
+const copyGenuineBuffer = (value) => {
+  const sourceBuffer = getArrayBuffer.call(value)
+  const sourceOffset = getByteOffset.call(value)
+  const byteLength = getByteLength.call(value)
+  const backing = new ArrayBuffer(byteLength)
+  if (byteLength > 0) {
+    typedArraySet.call(
+      new Uint8Array(backing),
+      new Uint8Array(sourceBuffer, sourceOffset, byteLength)
+    )
+  }
+  return Buffer.from(backing)
+}
+
+/**
+ * Encodes a primitive string as UTF-8 into a fresh, unpooled `Buffer` backed by its own
+ * exact-sized `ArrayBuffer`.
+ * @param {string} text
+ * @returns {Buffer}
+ */
+const copyString = (text) => {
+  const byteLength = Buffer.byteLength(text, 'utf8')
+  const backing = new ArrayBuffer(byteLength)
+  const copy = Buffer.from(backing)
+  if (byteLength > 0) {
+    copy.write(text, 0, byteLength, 'utf8')
+  }
+  return copy
+}
+
+/**
+ * Strict byte-copy for the outgoing plan boundary: admits only `null`/`undefined`, primitive
+ * strings, and genuine `Buffer`s (`util.types.isUint8Array` and `Buffer.isBuffer` in one
+ * operation), copying bytes into a fresh unpooled exact-sized `ArrayBuffer` without invoking any
+ * `Buffer` method, proxy trap, or `String` conversion hook.
+ *
+ * @param {Buffer|string|null|undefined} value
+ * @returns {Buffer|null} `null` for `null` or `undefined`, otherwise a private unpooled `Buffer`
+ * @throws {TypeError} when `value` is not a genuine `Buffer`, a primitive string, or nullish
+ */
+const strictPrivateBytes = (value) => {
+  if (value == null) {
+    return null
+  }
+  if (typeof value === 'string') {
+    return copyString(value)
+  }
+  if (isGenuineBuffer(value)) {
+    return copyGenuineBuffer(value)
+  }
+  throw new TypeError('Each assignment row must have a Buffer, string, or nullish memberAssignment')
+}
+
+/**
+ * Compatibility byte-copy for protocol-offer metadata: copies a genuine `Buffer` into a fresh,
+ * unpooled `Buffer` backed by its own exact-sized `ArrayBuffer`, without calling any method or
+ * getter on a `Buffer` input.
  *
  * `Buffer.from(buf)` is unsuitable at a trust boundary: Node invokes `buf.valueOf()` first (so a
  * `Buffer` whose `valueOf` returns an `ArrayBuffer` yields a view onto caller-owned memory), and
@@ -20,42 +91,25 @@ const typedArraySet = TypedArrayPrototype.set
  *
  * @param {Buffer|string|null|undefined} value
  * @returns {Buffer|null} `null` for `null` or `undefined`, otherwise a private unpooled `Buffer`
- * @throws {TypeError} when a forged `Buffer` (such as a `Proxy`) lacks genuine TypedArray slots
+ * @throws {TypeError} when a forged `Buffer` (such as a `Proxy` or non-byte TypedArray with
+ *   `Buffer.prototype`) lacks genuine `Uint8Array` slots
  */
 const privateBytes = (value) => {
   if (value == null) {
     return null
   }
-
+  if (typeof value === 'string') {
+    return copyString(value)
+  }
+  if (isGenuineBuffer(value)) {
+    return copyGenuineBuffer(value)
+  }
   if (Buffer.isBuffer(value)) {
-    let sourceBuffer
-    let sourceOffset
-    let byteLength
-    try {
-      sourceBuffer = getArrayBuffer.call(value)
-      sourceOffset = getByteOffset.call(value)
-      byteLength = getByteLength.call(value)
-    } catch {
-      throw new TypeError('Expected a genuine Buffer')
-    }
-    const backing = new ArrayBuffer(byteLength)
-    if (byteLength > 0) {
-      typedArraySet.call(
-        new Uint8Array(backing),
-        new Uint8Array(sourceBuffer, sourceOffset, byteLength)
-      )
-    }
-    return Buffer.from(backing)
+    throw new TypeError('Expected a genuine Buffer')
   }
-
-  const text = String(value)
-  const byteLength = Buffer.byteLength(text, 'utf8')
-  const backing = new ArrayBuffer(byteLength)
-  const copy = Buffer.from(backing)
-  if (byteLength > 0) {
-    copy.write(text, 0, byteLength, 'utf8')
-  }
-  return copy
+  return copyString(String(value))
 }
+
+privateBytes.strict = strictPrivateBytes
 
 module.exports = privateBytes

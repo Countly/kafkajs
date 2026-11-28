@@ -57,26 +57,43 @@ class OwnedPartitionClaims {
 
   /**
    * Refuses a plan that breaks R1 or R2.
+   *
+   * Precedence and cost: when called from the leader's SyncGroup path, the shared outgoing plan
+   * boundary has already captured, frozen, decoded, and checked every row for null topics with
+   * partitions, and passes `decodedRows` here so each assignment is decoded only once (O(total
+   * assigned partitions) across the plan). Direct callers that omit `decodedRows` decode each row
+   * on demand and still enforce the null-topic `TypeError` before R1/R2.
+   *
    * @param {Array<{ memberId: string, memberAssignment: Buffer|null }>} plan the rows the leader
    *   sends, with member ids in their written form; every topic row of each assignment is
    *   checked, repeated rows included
+   * @param {Array<{ version: number, topics: Array<{ topic: string|null, partitions: number[]|null }>|null,
+   *   userData: Buffer|null }|null>} [decodedRows] pre-decoded rows aligned with `plan`, reused so
+   *   assignment bytes are not parsed twice
    * @returns {void}
+   * @throws {TypeError} when a row assigns partitions under a null topic name
    * @throws {KafkaJSNonRetriableError} naming the topic, the partition, the receiving member, the
    *   member that also receives it or still owns it, and every member that claims it
    * @throws {import('../../errors').KafkaJSPartialMessageError} for a truncated assignment
    */
-  assertPlan(plan) {
+  assertPlan(plan, decodedRows = null) {
     /** @type {Map<string, Map<number, string>>} */
     const holders = new Map()
 
-    for (const { memberId, memberAssignment } of plan) {
-      const rows = Buffer.isBuffer(memberAssignment) ? readAssignmentRows(memberAssignment) : null
+    for (let index = 0; index < plan.length; index++) {
+      const { memberId, memberAssignment } = plan[index]
+      const rows =
+        decodedRows !== null
+          ? decodedRows[index]
+          : Buffer.isBuffer(memberAssignment)
+            ? readAssignmentRows(memberAssignment)
+            : null
 
       for (const { topic, partitions } of (rows && rows.topics) || []) {
         if (!partitions || partitions.length === 0) continue
         if (topic === null) {
-          throw new KafkaJSNonRetriableError(
-            `Cooperative rebalance would assign partitions [${partitions.join(', ')}] of a null topic to ${memberId}; every assigned topic row must name a topic`
+          throw new TypeError(
+            `Assignment for member "${memberId}" names a null topic with partitions [${partitions.join(', ')}]; every assigned topic row must name a topic`
           )
         }
         let held = holders.get(topic)
