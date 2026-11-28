@@ -126,10 +126,15 @@ describe('Consumer > assignerProtocol', () => {
         { topic: null, partitions: [2] },
         { topic: 'null', partitions: [1] },
       ])
+      const nullLast = encodeRows([
+        { topic: 'null', partitions: [0] },
+        { topic: null, partitions: [2] },
+      ])
 
       expect(MemberAssignment.decode(nullAfterLiteral).assignment).toEqual({ null: [0, 1] })
       expect(MemberAssignment.decode(nullFirst).assignment).toEqual({ null: [0, 1] })
       expect(MemberAssignment.decode(nullBetween).assignment).toEqual({ null: [0, 2, 1] })
+      expect(MemberAssignment.decode(nullLast).assignment).toEqual({ null: [0, 2] })
     })
 
     test('decode keeps repeated __proto__, constructor and toString topics as own data properties', () => {

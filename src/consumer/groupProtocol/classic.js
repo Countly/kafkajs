@@ -80,9 +80,10 @@ const capturePlanRow = (row) => {
 }
 
 /**
- * Refuses any decoded assignment row that assigns partitions under a null topic name. The active
- * `MemberAssignment.decode` turns a null topic key into the string `"null"` via `Object.fromEntries`,
- * so both eager and cooperative plans must reject null topics with partitions before `beforeSync`
+ * Refuses any decoded assignment row that assigns partitions under a null topic name. The classic
+ * receive path (`decodeApplied` / `readSyncAssignment`) rejects null topic names on SyncGroup
+ * receipt while public `MemberAssignment.decode` turns a null topic key into `"null"`, so both
+ * eager and cooperative leader plans must reject null topics with partitions before `beforeSync`
  * and before any SyncGroup is written.
  * @param {string} memberId normalized wire member id
  * @param {{ topics: Array<{ topic: string|null, partitions: number[]|null }>|null }|null} decoded

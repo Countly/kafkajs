@@ -363,6 +363,13 @@ describe('Consumer > assignmentRows', () => {
           { topic: 'null', partitions: [1] },
         ])
       ).toEqual({ null: [0, 2, 1] })
+
+      expect(
+        unionRows([
+          { topic: 'null', partitions: [0] },
+          { topic: null, partitions: [2] },
+        ])
+      ).toEqual({ null: [0, 2] })
     })
 
     test('keeps repeated __proto__, constructor and toString topics as own data properties', () => {

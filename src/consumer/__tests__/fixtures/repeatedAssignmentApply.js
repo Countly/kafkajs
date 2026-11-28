@@ -48,7 +48,7 @@ const rowsAssigner = (rows) => () => ({
  * @param {Array<{ topic: string, partitions: number[] }>} options.rows what the assigner uploads
  * @param {boolean} options.fetchSessions whether the consumer uses incremental Fetch sessions
  * @param {number} [options.partitions=3] how many partitions the topic has
- * @param {Buffer|string} [options.syncAssignment] optional SyncGroup response assignment bytes
+ * @param {Buffer|string|null} [options.syncAssignment] optional SyncGroup response assignment bytes
  *   returned instead of echoing the leader's upload
  * @returns {Promise<{ joins: object[], crashes: object[], assigned: object[][], warnings: object[],
  *   fetches: number[][], fetchSessionEpochs: number[], offsetFetches: number[][] }>} the

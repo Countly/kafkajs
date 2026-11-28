@@ -119,6 +119,7 @@ describe('Consumer > repeated assignment', () => {
   )
 
   test.each([
+    ['a compact null assignment', null],
     ['a one-byte assignment', Buffer.from([0])],
     ['a truncated assignment', Buffer.from('000100000001', 'hex')],
     ['a null topic list', Buffer.from('0001ffffffff00000000', 'hex')],
