@@ -1426,7 +1426,7 @@ describe('requests queued before their write across a withhold', () => {
     expect(membership.state).toBe('STABLE')
     const afterSuccess = rig.frames('ConsumerGroupHeartbeat')
     expect(afterSuccess).toHaveLength(framesBefore + 1)
-    expect(membership.sentFields.localAssignment).toBe(membership.localAssignment)
+    expect(membership.sentFields.localAssignment).toStrictEqual(membership.localAssignment)
 
     // 4. Answered broker error as written-epoch control: stamps the written epoch and writes 1 frame.
     const writtenEpoch = membership.memberEpoch
