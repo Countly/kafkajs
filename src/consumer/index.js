@@ -1517,7 +1517,7 @@ module.exports = (params) => {
       if (joining) await joining.promise.catch(() => {})
 
       const isErrorRetriable =
-        e.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause.retriable === true
+        e.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause?.retriable === true
 
       let shouldRestart = isErrorRetriable
       if (retry && retry.restartOnFailure) {
@@ -1533,9 +1533,12 @@ module.exports = (params) => {
         }
       }
 
-      const consumerProtocolFatal =
-        isConsumerProtocol && (membershipCrashFatal(e) ?? isConsumerProtocolFatal(e))
-      if (!isHandlerCrash(e) && (isFencedInstance(e) || consumerProtocolFatal)) {
+      const boundedFatal = membershipCrashFatal(e)
+      const cannotRestart =
+        boundedFatal !== undefined
+          ? isFencedInstance(e) || (isConsumerProtocol && boundedFatal)
+          : isFencedInstance(e) || (isConsumerProtocol && isConsumerProtocolFatal(e))
+      if (!isHandlerCrash(e) && cannotRestart) {
         // A fenced static member (82) has been evicted by a duplicate groupInstanceId elsewhere,
         // and a fatal membership error - unsupported assignor, invalid subscription regex,
         // unreleased instance id, group at capacity, a revoked group ACL, a malformed request, a

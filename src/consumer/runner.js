@@ -57,22 +57,6 @@ const HANDLERS_IDLE = 'handlers-idle'
 const HANDLER_DELIVERY = Symbol('handler delivery')
 
 /**
- * Normalizes a non-object or nullish handler rejection into an `Error` instance while preserving
- * the original thrown value on `cause`, so logging, offset-commit cleanup and retry accounting
- * never raise an incidental `TypeError` on `null`, `undefined`, or primitive rejections.
- * @param {unknown} error the thrown value
- * @returns {object} the original object/Error, or a normalized Error carrying the value as `cause`
- */
-const normalizeHandlerRejection = (error) => {
-  if (error !== null && typeof error === 'object') return error
-  const normalized = new Error(
-    error === null || error === undefined ? String(error) : describeThrown(error)
-  )
-  normalized.cause = error
-  return normalized
-}
-
-/**
  * Resolves the outage request class and the error object whose status `Outage#absorbs` inspects.
  * For a handler error, the consumer's request stamp and the outage code must sit on the same
  * error object in the cause chain.
@@ -741,7 +725,11 @@ module.exports = class Runner extends EventEmitter {
       // The heartbeat response handler is the only thing that moves the membership state machine
       // on its own; a fencing learned on the commit or the fetch path has to be told. Idempotent,
       // because the same fencing can arrive on two paths at once. A no-op under classic.
-      this.consumerGroup.onMembershipError(verdict.error, verdict)
+      if (Object.hasOwn(verdict, 'fatal')) {
+        this.consumerGroup.onMembershipError(verdict.error, verdict)
+      } else {
+        this.consumerGroup.onMembershipError(verdict.error)
+      }
     }
 
     const stopsTheWorld =
@@ -833,7 +821,13 @@ module.exports = class Runner extends EventEmitter {
         : this.rebalanceCoordinator.runRound(reason, kind)
     if (kind === 'lost') {
       ownership?.lose(e, token ?? ownership.token(), verdict)
-      if (!membershipNotified) this.consumerGroup.onMembershipError(e, verdict)
+      if (!membershipNotified) {
+        if (Object.hasOwn(verdict, 'fatal')) {
+          this.consumerGroup.onMembershipError(e, verdict)
+        } else {
+          this.consumerGroup.onMembershipError(e)
+        }
+      }
       this.logger.error('Membership lost, discarding uncommitted offsets and re-joining', {
         groupId: this.consumerGroup.groupId,
         memberId: this.consumerGroup.memberId,
@@ -1595,15 +1589,14 @@ module.exports = class Runner extends EventEmitter {
     const retries = this.retryOptions.retries ?? createRetry.defaults.retries
     const group = this.consumerGroup
     for (const delivery of deliveries) {
-      const { topic, partition, assignmentToken, acquireClock, first, last } = delivery
-      const error = normalizeHandlerRejection(delivery.error)
+      const { topic, partition, assignmentToken, acquireClock, first, last, error } = delivery
       if (handlerRebalanceDisposition(error, verdict, group)) continue
       if (this.requestClassOf(error)) {
         if (!verdict) outage ??= error
         continue
       }
       if (!createRetry.isRetriable(error)) {
-        nonRetriable ??= new KafkaJSNonRetriableError(error, { cause: error.cause || error })
+        nonRetriable ??= new KafkaJSNonRetriableError(error, { cause: error?.cause || error })
         continue
       }
       const key = `${topic}|${partition}`
@@ -1699,15 +1692,14 @@ module.exports = class Runner extends EventEmitter {
           pause,
         })
       } catch (e) {
-        const normalized = normalizeHandlerRejection(e)
-        const failure = this.handlerFailure(normalized, identity, offset, offset, captureDelivery)
-        if (!isKafkaJSError(normalized)) {
+        const failure = this.handlerFailure(e, identity, offset, offset, captureDelivery)
+        if (!isKafkaJSError(e)) {
           this.logger.error(`Error when calling eachMessage`, {
             topic,
             partition,
             offset,
-            stack: normalized.stack,
-            error: normalized,
+            stack: e?.stack,
+            error: e,
           })
         }
 
@@ -1835,21 +1827,20 @@ module.exports = class Runner extends EventEmitter {
           this.consumerGroup.hasSeekOffset({ topic, partition }) || this.isSought(batch),
       })
     } catch (e) {
-      const normalized = normalizeHandlerRejection(e)
       const failure = this.handlerFailure(
-        normalized,
+        e,
         identity,
         deliveredFirst,
         deliveredLast,
         captureDelivery
       )
-      if (!isKafkaJSError(normalized)) {
+      if (!isKafkaJSError(e)) {
         this.logger.error(`Error when calling eachBatch`, {
           topic,
           partition,
           offset: batch.firstOffset(),
-          stack: normalized.stack,
-          error: normalized,
+          stack: e?.stack,
+          error: e,
         })
       }
 

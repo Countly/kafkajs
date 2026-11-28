@@ -749,7 +749,7 @@ const joinDeadlineError = ({ rebalanceTimeoutMs }) => {
  * @param {Error} error
  * @returns {boolean} whether the error is a round's join deadline (see `joinDeadlineError`)
  */
-const isJoinDeadline = (error) => error.type === 'JOIN_DEADLINE_EXCEEDED'
+const isJoinDeadline = (error) => error?.type === 'JOIN_DEADLINE_EXCEEDED'
 
 /**
  * The cluster cannot speak the new group protocol: it answered UNSUPPORTED_VERSION to a heartbeat,

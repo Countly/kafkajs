@@ -57,11 +57,11 @@ class KafkaJSError extends Error {
   constructor(e, { retriable = true, cause } = {}) {
     super(e, { cause })
     Error.captureStackTrace(this, this.constructor)
-    this.message = e.message || e
+    this.message = e?.message || (e == null ? String(e) : e)
     this.name = 'KafkaJSError'
     this.retriable = retriable
     this.category = initialCategory(e, cause, retriable)
-    this.helpUrl = e.helpUrl
+    this.helpUrl = e?.helpUrl
     this.cause = cause
 
     // Protocol errors are frequently re-wrapped on the consumer paths (rebalance, unknown
@@ -188,7 +188,7 @@ class KafkaJSNumberOfRetriesExceeded extends KafkaJSNonRetriableError {
   constructor(e, { retryCount, retryTime }) {
     super(e, { cause: e })
     this.name = 'KafkaJSNumberOfRetriesExceeded'
-    this.stack = `${this.name}\n  Caused by: ${e.stack}`
+    this.stack = `${this.name}\n  Caused by: ${e?.stack}`
     this.retryCount = retryCount
     this.retryTime = retryTime
 

@@ -226,6 +226,8 @@ const settled = (p) => {
   )
   return s
 }
+const originalRunRound = RebalanceCoordinator.prototype.runRound
+
 /** The disconnect owed by the run `start` built last, cleared by `teardown` or `forget`. */
 let cleanup = null
 
@@ -264,10 +266,9 @@ async function start({
   prepare,
 } = {}) {
   const coordinators = []
-  const runRound = RebalanceCoordinator.prototype.runRound
   jest.spyOn(RebalanceCoordinator.prototype, 'runRound').mockImplementation(function (...args) {
     if (!coordinators.includes(this)) coordinators.push(this)
-    return runRound.apply(this, args)
+    return originalRunRound.apply(this, args)
   })
   const built = buildConsumer({
     maxPollInterval: 4000,

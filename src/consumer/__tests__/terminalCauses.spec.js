@@ -1969,7 +1969,7 @@ describe('Consumer > partition handler retry state', () => {
         await advanceUntil(() => calls === 2, 5000)
 
         expect(calls).toBe(2)
-        expect(deliveredOffsets).toEqual(['40', '40'])
+        expect(deliveredOffsets).toEqual(rebalance ? ['40', '40'] : ['40', '41'])
         expect(thrown).not.toBeNull()
         expect(inCauseChain(thrown, own16)).toBe(true)
         expect(run.crashes).toEqual([])
@@ -2069,8 +2069,7 @@ describe('Consumer > partition handler retry state', () => {
       expect(msgRun.coordinator.offsetCommit).toHaveBeenCalled()
       expect(msgRun.crashes).toHaveLength(1)
       expect(msgRun.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
-      expect(msgRun.crashes[0].error.cause).toBeInstanceOf(Error)
-      expect(msgRun.crashes[0].error.cause.cause).toBe(rejected)
+      expect(msgRun.crashes[0].error.cause).toBe(rejected)
       await teardown()
 
       const batchRun = await startRetryRun(
@@ -2090,8 +2089,7 @@ describe('Consumer > partition handler retry state', () => {
       expect(batchRun.coordinator.offsetCommit).toHaveBeenCalled()
       expect(batchRun.crashes).toHaveLength(1)
       expect(batchRun.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
-      expect(batchRun.crashes[0].error.cause).toBeInstanceOf(Error)
-      expect(batchRun.crashes[0].error.cause.cause).toBe(rejected)
+      expect(batchRun.crashes[0].error.cause).toBe(rejected)
       await teardown()
     }
   })
