@@ -3496,7 +3496,11 @@ describe('Producer > send options', () => {
         return refreshHeld.then(() => metadataAnswer())
       })
       const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
-      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 10000 }).producer({
+      const producer = new Kafka({
+        ...cluster.kafkaOptions(),
+        requestTimeout: 1000,
+        enforceRequestTimeout: false,
+      }).producer({
         idempotent: false,
         batchSize: 64,
         deliveryTimeout: 5000,
@@ -3713,7 +3717,11 @@ describe('Producer > send options', () => {
         return okProduce(topics)
       })
       const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
-      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 10000 }).producer({
+      const producer = new Kafka({
+        ...cluster.kafkaOptions(),
+        requestTimeout: 1000,
+        enforceRequestTimeout: false,
+      }).producer({
         idempotent: false,
         batchSize: 64,
         deliveryTimeout: 5000,
@@ -3935,7 +3943,11 @@ describe('Producer > send options', () => {
         return okProduce(topics)
       })
       const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
-      const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 10000 }).producer({
+      const producer = new Kafka({
+        ...cluster.kafkaOptions(),
+        requestTimeout: 1000,
+        enforceRequestTimeout: false,
+      }).producer({
         idempotent: false,
         batchSize: 64,
         deliveryTimeout: 5000,
