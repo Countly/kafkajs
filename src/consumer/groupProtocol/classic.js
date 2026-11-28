@@ -2,9 +2,13 @@ const partitionMetadata = require('../assigners/partitionMetadata')
 const sharedPromiseTo = require('../../utils/sharedPromiseTo')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
-const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
+const Encoder = require('../../protocol/encoder')
+const { MemberAssignment } = require('../assignerProtocol')
+const { readAssignmentRows } = require('../assignmentRows')
 const {
+  KafkaJSError,
   KafkaJSNonRetriableError,
+  KafkaJSPartialMessageError,
   KafkaJSConnectionError,
   KafkaJSRequestTimeoutError,
   isStaleCoordinator,
@@ -13,6 +17,10 @@ const {
   events: { HEARTBEAT },
 } = require('../instrumentationEvents')
 const { EAGER, COOPERATIVE } = require('./interface')
+const AssignerOffers = require('./assignerOffers')
+const OwnedPartitionClaims = require('./ownedPartitionClaims')
+const privateBytes = require('./privateBytes')
+const { readTopics, readOwnedPartitions } = require('./subscriptionReaders')
 const LeaderUnionWatch = require('../leaderUnionWatch')
 const CoordinatorLookup = require('../coordinatorLookup')
 const {
@@ -43,6 +51,145 @@ const losesCoordinator = (error) =>
   error instanceof KafkaJSConnectionError ||
   error instanceof KafkaJSRequestTimeoutError ||
   isStaleCoordinator(error)
+
+/** Maximum valid JavaScript array length (2^32 - 1). */
+const MAX_ARRAY_LENGTH = 0xffffffff
+
+/**
+ * Captures one assignment row into a frozen plain object with a normalized wire member id and
+ * private unpooled assignment bytes. Validation and copying of `memberAssignment` happen in one
+ * strict operation (`privateBytes.strict`) so non-byte TypedArrays and prototype-chain proxies
+ * are rejected without reaching traps or string conversion hooks, and `null`/`undefined`
+ * normalizes to a zero-length `Buffer` for Kafka's non-nullable SyncGroup assignment schema.
+ * @param {{ memberId: string, memberAssignment: Buffer|string|null|undefined }} row
+ * @returns {Readonly<{ memberId: string, memberAssignment: Buffer }>}
+ * @throws {TypeError} when `row` is not an object, `memberId` is not a string, or
+ *   `memberAssignment` is not a genuine `Buffer`, a string, or nullish
+ */
+const capturePlanRow = (row) => {
+  if (row == null || typeof row !== 'object') {
+    throw new TypeError('Each assignment row must be an object')
+  }
+  const { memberId, memberAssignment } = row
+  if (typeof memberId !== 'string') {
+    throw new TypeError('Each assignment row must have a string memberId')
+  }
+  return Object.freeze({
+    memberId: Encoder.sentForm(memberId),
+    memberAssignment: privateBytes.strict(memberAssignment),
+  })
+}
+
+/**
+ * Refuses any decoded assignment row that assigns partitions under a null topic name. The active
+ * `MemberAssignment.decode` turns a null topic key into the string `"null"` via `Object.fromEntries`,
+ * so both eager and cooperative plans must reject null topics with partitions before `beforeSync`
+ * and before any SyncGroup is written.
+ * @param {string} memberId normalized wire member id
+ * @param {{ topics: Array<{ topic: string|null, partitions: number[]|null }>|null }|null} decoded
+ * @returns {void}
+ * @throws {TypeError} when a topic row has `topic === null` and one or more partitions
+ */
+const assertNoNullTopicWithPartitions = (memberId, decoded) => {
+  for (const { topic, partitions } of (decoded && decoded.topics) || []) {
+    if (!partitions || partitions.length === 0) continue
+    if (topic === null) {
+      throw new TypeError(
+        `Assignment for member "${memberId}" names a null topic with partitions [${partitions.join(', ')}]; every assigned topic row must name a topic`
+      )
+    }
+  }
+}
+
+/**
+ * The leader's own copy of the plan an assigner returned, read in one ascending indexed pass into
+ * a frozen array of frozen rows with private unpooled `Buffer` storage, so nothing the assigner
+ * keeps (including a `Buffer` subclass, a retained pool slab or a `SharedArrayBuffer`) can change
+ * the plan that is checked and written. Never reads or invokes `map`, `forEach`, an iterator,
+ * species, or any `Buffer` method or conversion hook on the assigner's return value.
+ *
+ * Validation precedence and cost:
+ * 1. Collection and row capture (O(M) single ascending pass): requires a real `Array`, a valid
+ *    non-negative integer `length` (0..2^32-1), an own property at each index (refusing holes and
+ *    inherited sparse slots), an object row, a string `memberId`, and a strict `Buffer`/string/
+ *    nullish `memberAssignment`, freezing each row and the array (`TypeError` on any violation).
+ * 2. Assignment row decoding and null-topic check (O(total assignment bytes) single pass): decodes
+ *    each non-null `memberAssignment` once and refuses any null topic carrying partitions with
+ *    `TypeError` in both eager and cooperative modes. In eager mode (`requireDecodable: false`),
+ *    opaque bytes that are not valid `ConsumerProtocolAssignment` frames are preserved; in
+ *    cooperative mode (`requireDecodable: true`), truncated assignments throw
+ *    `KafkaJSPartialMessageError`. The decoded rows are returned for reuse by
+ *    {@link OwnedPartitionClaims#assertPlan} so cooperative R1/R2 validation never decodes twice.
+ *
+ * @param {Array<{ memberId: string, memberAssignment: Buffer|string|null|undefined }>} rows as
+ *   returned by the assigner
+ * @param {{ requireDecodable?: boolean }} [options]
+ * @returns {{
+ *   plan: ReadonlyArray<Readonly<{ memberId: string, memberAssignment: Buffer }>>,
+ *   decodedRows: Array<{ version: number, topics: Array<{ topic: string|null, partitions: number[]|null }>|null, userData: Buffer|null }|null>
+ * }}
+ * @throws {TypeError} when `rows` is not a real Array, has an invalid length, contains a hole or
+ *   inherited slot, has a non-object row, has a non-string `memberId`, has an unsupported
+ *   `memberAssignment`, or assigns partitions under a null topic name
+ * @throws {KafkaJSPartialMessageError} in cooperative mode (`requireDecodable: true`) when an
+ *   assignment buffer is truncated
+ */
+const ownPlan = (rows, { requireDecodable = false } = {}) => {
+  if (!Array.isArray(rows)) {
+    throw new TypeError('A partition assigner must return an array of member assignments')
+  }
+  const { length } = rows
+  if (
+    typeof length !== 'number' ||
+    !Number.isInteger(length) ||
+    length < 0 ||
+    length > MAX_ARRAY_LENGTH
+  ) {
+    throw new TypeError('A partition assigner must return an array with a valid length')
+  }
+  const plan = new Array(length)
+  for (let index = 0; index < length; index++) {
+    if (!Object.prototype.hasOwnProperty.call(rows, index)) {
+      throw new TypeError(`Assignment plan is missing an own row at index ${index}`)
+    }
+    plan[index] = capturePlanRow(rows[index])
+  }
+  Object.freeze(plan)
+
+  const decodedRows = new Array(length)
+  for (let index = 0; index < length; index++) {
+    const { memberId, memberAssignment } = plan[index]
+    let decoded = null
+    if (memberAssignment.length > 0) {
+      try {
+        decoded = readAssignmentRows(memberAssignment)
+      } catch (error) {
+        if (requireDecodable || !(error instanceof KafkaJSPartialMessageError)) {
+          throw error
+        }
+      }
+    }
+    assertNoNullTopicWithPartitions(memberId, decoded)
+    decodedRows[index] = decoded
+  }
+
+  return { plan, decodedRows }
+}
+
+/**
+ * Reads a peer subscription's topic list for the leader union, returning an empty list when the
+ * peer's topic list cannot be decoded so eager rounds are never blocked by opaque peer metadata.
+ * @param {Buffer|null|undefined} memberMetadata
+ * @returns {string[]}
+ */
+const readPeerTopics = (memberMetadata) => {
+  try {
+    return readTopics(memberMetadata)
+  } catch (error) {
+    if (error instanceof KafkaJSPartialMessageError) return []
+    throw error
+  }
+}
 
 /**
  * Membership over the classic JoinGroup/SyncGroup protocol.
@@ -133,6 +280,11 @@ module.exports = class ClassicGroupProtocol {
     this.membershipRevision = 0
     this.members = null
     this.groupProtocol = null
+    /**
+     * @type {import('../../../types').Assigner|null} the assigner whose offer the coordinator
+     *   selected in the JoinGroup that joined the current membership
+     */
+    this.selectedAssigner = null
     this.protocolType = null
     this.lastRequest = Date.now()
     this.staticMembershipInactiveWarned = false
@@ -428,7 +580,9 @@ module.exports = class ClassicGroupProtocol {
    * @param {{ topicsSubscribed: string[], round?: object }} context
    * @returns {Promise<void>}
    * @throws {KafkaJSNonRetriableError} for a session timeout refused by the broker, naming
-   *   the client option and broker settings; other failures retain their original identity.
+   *   the client option and broker settings, and, before anything is written, for two assigners
+   *   whose different offered names are written as the same bytes; other failures retain their
+   *   original identity.
    */
   async join({ topicsSubscribed, round }) {
     const { groupId, sessionTimeout, rebalanceTimeout, groupInstanceId, membershipRevision } = this
@@ -440,6 +594,7 @@ module.exports = class ClassicGroupProtocol {
     }
 
     let groupData
+    let offers
 
     /** @returns {Error|null} the round's refusal, else the join-deadline error of a retired membership */
     const joinRefusal = () =>
@@ -460,6 +615,10 @@ module.exports = class ClassicGroupProtocol {
         this.heartbeatManager.disable()
       }
 
+      offers = AssignerOffers.collect(this.assigners, (assigner) =>
+        this.subscriptionFor(assigner, topicsSubscribed)
+      )
+
       groupData = await this.coordinator.joinGroup(
         {
           groupId,
@@ -468,9 +627,7 @@ module.exports = class ClassicGroupProtocol {
           memberId: this.memberId || this.pendingMemberId || '',
           groupInstanceId,
           protocolType: PROTOCOL_TYPE,
-          groupProtocols: this.assigners.map((assigner) =>
-            this.subscriptionFor(assigner, topicsSubscribed)
-          ),
+          groupProtocols: offers.rows,
         },
         {
           guard: joinRefusal,
@@ -501,13 +658,28 @@ module.exports = class ClassicGroupProtocol {
     }
 
     this.joinCount += 1
-    this.leaderId = groupData.leaderId
-    this.members = groupData.members
-    this.groupProtocol = groupData.groupProtocol
-    this.protocolType = groupData.protocolType
+    this.installJoined(groupData, offers)
     // JoinGroup v5's response carries no group_instance_id for this member: it only appears
     // per-entry in `members`, populated for the leader. `this.groupInstanceId` is the value the
     // caller configured and must not be overwritten with undefined here.
+  }
+
+  /**
+   * Keeps what a JoinGroup answer decided about the joined membership: who leads, the members the
+   * leader will assign, the protocol the coordinator selected and the assigner that offered it,
+   * resolved against the offers this JoinGroup sent. They are set together so a leader's SyncGroup
+   * never reads a selection resolved against another join. The offers themselves, with their
+   * metadata bytes, are not kept.
+   * @param {{ leaderId: string, members: object[], groupProtocol: string, protocolType: string }} groupData
+   * @param {AssignerOffers} offers the offers the JoinGroup sent
+   * @returns {void}
+   */
+  installJoined(groupData, offers) {
+    this.leaderId = groupData.leaderId
+    this.members = groupData.members
+    this.groupProtocol = groupData.groupProtocol
+    this.selectedAssigner = offers.assignerFor(groupData.groupProtocol) ?? null
+    this.protocolType = groupData.protocolType
   }
 
   /**
@@ -539,8 +711,8 @@ module.exports = class ClassicGroupProtocol {
   }
 
   /**
-   * Builds the leader union and its authoritative partition snapshot. A member whose subscription
-   * cannot be read adds no topic.
+   * Builds the leader union and its authoritative partition snapshot. A peer whose subscription's
+   * topic list is absent, shorter than its version header, or unreadable contributes no topics.
    * @param {object[]} members decoded JoinGroup members
    * @param {string[]} topicsSubscribed leader subscription, never mutated
    * @param {object} round captured run/attempt, guard and remaining-time wait
@@ -553,9 +725,7 @@ module.exports = class ClassicGroupProtocol {
     const groupTopics = [
       ...new Set([
         ...topicsSubscribed,
-        ...members.flatMap(
-          ({ memberMetadata }) => this.decodeSubscription(memberMetadata)?.topics ?? []
-        ),
+        ...members.flatMap(({ memberMetadata }) => readPeerTopics(memberMetadata)),
       ]),
     ].sort()
     const own = new Set(topicsSubscribed)
@@ -615,7 +785,8 @@ module.exports = class ClassicGroupProtocol {
    *   of the topics only other members subscribe to, for `LeaderUnionWatch`; null for a follower
    *   or when every member shares the leader's subscription
    * @throws {KafkaJSNonRetriableError} when the coordinator picked an assignor this member does
-   *   not have
+   *   not have, and, under the cooperative protocol, when the plan breaks the
+   *   {@link OwnedPartitionClaims} check; no SyncGroup is written then
    */
   async sync({ topics, topicsSubscribed, beforeSync, round }) {
     let assignment = []
@@ -640,13 +811,19 @@ module.exports = class ClassicGroupProtocol {
         memberId,
         topics,
       })
-      const assigner = this.assigners.find(({ name }) => name === groupProtocol)
+      const assigner = this.selectedAssigner
 
       if (!assigner) {
         throw new KafkaJSNonRetriableError(
           `Unsupported partition assigner "${groupProtocol}", the assigner wasn't found in the assigners list`
         )
       }
+
+      // An incremental rebalance must never hand a partition to a member while another member
+      // still owns it: the new owner would fetch it while the old one is still delivering. Every
+      // plan is checked against claims read before `assign` runs, and the plan checked is the
+      // copy that is sent.
+      const ownership = this.mode === COOPERATIVE ? this.ownershipOf(members) : null
 
       await round.wait(() => this.cluster.refreshMetadata({ guard: round.guard }))
       const { groupTopics, groupTopicMetadata } = await this.leaderMetadata(
@@ -659,7 +836,7 @@ module.exports = class ClassicGroupProtocol {
         groupTopics.filter((topic) => !own.has(topic)),
         groupTopicMetadata
       )
-      assignment = await round.wait(() =>
+      const returned = await round.wait(() =>
         assigner.assign({
           members,
           topics: topicsSubscribed,
@@ -667,23 +844,22 @@ module.exports = class ClassicGroupProtocol {
           groupTopicMetadata,
         })
       )
+      const captured = ownPlan(returned, { requireDecodable: Boolean(ownership) })
+      assignment = captured.plan
+      if (ownership) ownership.assertPlan(assignment, captured.decodedRows)
 
-      // An incremental rebalance must never hand a partition to a member while another member
-      // still owns it: the new owner would fetch it while the old one is still delivering.
-      // `cooperative-sticky` guarantees this through its own withhold rule, so it is exempt; any
-      // other assignor configured under this mode has to be checked.
-      // @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-429%3A+Kafka+Consumer+Incremental+Rebalance+Protocol
-      if (this.mode === COOPERATIVE && groupProtocol !== 'cooperative-sticky') {
-        this.assertNoDoubleAssignment({ members, assignment })
+      if (this.logger.debugEnabled?.() !== false) {
+        this.logger.debug('Group assignment', {
+          groupId,
+          generationId,
+          groupProtocol,
+          assignment: assignment.map(({ memberId: assignedMemberId, memberAssignment }) => ({
+            memberId: assignedMemberId,
+            memberAssignmentBytes: memberAssignment.length,
+          })),
+          topics: topicsSubscribed,
+        })
       }
-
-      this.logger.debug('Group assignment', {
-        groupId,
-        generationId,
-        groupProtocol,
-        assignment,
-        topics: topicsSubscribed,
-      })
     }
 
     const refusal = round.guard()
@@ -716,58 +892,60 @@ module.exports = class ClassicGroupProtocol {
   }
 
   /**
-   * Throws when a leader-computed assignment hands a partition to one member while another still
-   * owns it, which an incremental rebalance must never do.
+   * The leader's own reading of what each joined member claims to own, taken before any assigner
+   * sees the members, so an assigner that edits its input cannot change what its plan is checked
+   * against.
    *
-   * A member whose subscription carries no owned partitions - a v0 subscription, or one this
-   * member cannot decode - contributes nothing to the ownership set, so an unknown owner is never
-   * treated as a conflict.
+   * Members are examined in ascending written-id order so the same offending member is named
+   * regardless of the order the broker listed members in. Only the owned partitions are read
+   * (`readOwnedPartitions`), so a field after them, such as the rack, cannot block a plan. A
+   * version-0 subscription, and a legacy version-1 subscription ending cleanly right after
+   * `userData`, claim nothing; every other unreadable shape fails the round with a retriable
+   * `UNREADABLE_MEMBER_SUBSCRIPTION` error carrying no `cause` so the consumer's retry and default
+   * restart path apply.
    *
-   * @param {{ members: Array<{memberId: string, memberMetadata: Buffer}>,
-   *   assignment: Array<{memberId: string, memberAssignment: Buffer}> }} round
-   * @returns {void}
-   * @throws {KafkaJSNonRetriableError} naming the topic, the partition and both member ids
-   */
-  assertNoDoubleAssignment({ members, assignment }) {
-    const ownerOf = new Map()
-
-    for (const { memberId, memberMetadata } of members) {
-      const decoded = this.decodeSubscription(memberMetadata)
-      for (const { topic, partitions } of (decoded && decoded.ownedPartitions) || []) {
-        for (const partition of partitions) {
-          ownerOf.set(`${topic}|${partition}`, memberId)
-        }
-      }
-    }
-
-    for (const { memberId, memberAssignment } of assignment) {
-      const decoded = MemberAssignment.decode(memberAssignment)
-      for (const [topic, partitions] of Object.entries(decoded ? decoded.assignment : {})) {
-        for (const partition of partitions) {
-          const owner = ownerOf.get(`${topic}|${partition}`)
-
-          if (owner !== undefined && owner !== memberId) {
-            throw new KafkaJSNonRetriableError(
-              `Cooperative rebalance would assign ${topic}-${partition} to ${memberId} while ${owner} still owns it; use the cooperative-sticky assigner or an assignor that withholds moved partitions`
-            )
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Decodes one member's subscription, tolerating a buffer this client did not write.
    * @private
-   * @param {Buffer} memberMetadata
-   * @returns {Object|null} null when the buffer carries no readable version header
+   * @param {Array<{memberId: string, memberMetadata: Buffer}>} members the JoinGroup members
+   * @returns {OwnedPartitionClaims}
+   * @throws {KafkaJSError} retriable (`type: 'UNREADABLE_MEMBER_SUBSCRIPTION'`) naming the first
+   *   member in sorted written-id order whose owned partitions cannot be read
    */
-  decodeSubscription(memberMetadata) {
-    // Two bytes is the version header every version of the subscription starts with; anything
-    // shorter cannot be decoded and belongs to a member whose ownership is simply unknown.
-    return memberMetadata && memberMetadata.length >= 2
-      ? MemberMetadata.decode(memberMetadata)
-      : null
+  ownershipOf(members) {
+    const ordered = members
+      .map(({ memberId, memberMetadata }) => ({
+        memberId: Encoder.sentForm(memberId),
+        memberMetadata,
+      }))
+      .sort((a, b) => (a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0))
+
+    const claims = new Array(ordered.length)
+    for (let i = 0; i < ordered.length; i++) {
+      const { memberId, memberMetadata } = ordered[i]
+      try {
+        claims[i] = {
+          memberId,
+          ownedPartitions: readOwnedPartitions(memberMetadata),
+        }
+      } catch (error) {
+        if (!(error instanceof KafkaJSPartialMessageError)) throw error
+        const reason = String(error.message)
+        const refusal = new KafkaJSError(
+          `Cannot read owned partitions from subscription of member "${memberId}": ${reason}`,
+          { retriable: true }
+        )
+        refusal.type = 'UNREADABLE_MEMBER_SUBSCRIPTION'
+        refusal.memberId = memberId
+        refusal.reason = reason
+        this.logger.error('Cannot read owned partitions from member subscription', {
+          groupId: this.groupId,
+          generationId: this.generationId,
+          memberId,
+          reason,
+        })
+        throw refusal
+      }
+    }
+    return new OwnedPartitionClaims(claims)
   }
 
   /**
@@ -916,6 +1094,7 @@ module.exports = class ClassicGroupProtocol {
     this.leaderId = null
     this.members = null
     this.groupProtocol = null
+    this.selectedAssigner = null
     this.protocolType = null
     this.ownedPartitions = []
 

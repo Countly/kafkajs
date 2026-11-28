@@ -570,11 +570,44 @@ export type GroupMember = {
 
 export type GroupMemberAssignment = { memberId: string; memberAssignment: Buffer }
 
-export type GroupState = { name: string; metadata: Buffer }
+export type AssignerMemberAssignment = {
+  memberId: string
+  memberAssignment: Buffer | string | null | undefined
+}
+
+export type GroupState = {
+  /**
+   * The protocol name JoinGroup offers. The coordinator answers with the one it selects, and the
+   * leader runs the assigner that offered it. Two assigners must not offer different names that
+   * are written as the same bytes (a lone surrogate is written as U+FFFD).
+   */
+  name: string
+  metadata: Buffer
+}
 
 export type Assigner = {
   name: string
   version: number
+  /**
+   * Under the cooperative protocol the leader checks the returned plan against the partitions the
+   * members report owning, and refuses one that puts a partition in two assignments, or gives a
+   * partition to a member that does not report owning it while another member does. To move a
+   * partition, leave it out of every assignment this round: its owner sees it missing, revokes it
+   * and rejoins, and the next round can assign it. Withholding, and keeping a partition with any
+   * one member that reports owning it, are always allowed. When several members report owning it,
+   * the assigner chooses which one keeps it; to favour the live owner, rank them by a member's
+   * `generationId` when it is 0 or more (-1 means the subscription carries none) and otherwise by
+   * the assigner's own userData, as the built-in `cooperative-sticky` assigner does.
+   *
+   * In both eager and cooperative modes the leader captures the returned value in one ascending
+   * indexed pass: `assign()` must return a real `Array` of
+   * `{ memberId: string, memberAssignment: Buffer | string | null | undefined }` rows (non-arrays,
+   * invalid array lengths, holes or inherited slots, non-object rows, non-string `memberId`s,
+   * other `memberAssignment` values, and decoded rows naming a null topic with partitions throw
+   * `TypeError` before `beforeSync` and before any SyncGroup is sent). The leader checks and sends
+   * its own frozen copy of the returned array and bytes. Changing them after the leader captures
+   * the result has no effect.
+   */
   assign(group: {
     members: GroupMember[]
     topics: string[]
@@ -582,7 +615,11 @@ export type Assigner = {
     groupTopics?: string[]
     /** Authoritative when present; an absent name has no partitions. */
     groupTopicMetadata?: ReadonlyMap<string, PartitionMetadata[]>
-  }): Promise<GroupMemberAssignment[]>
+  }): Promise<AssignerMemberAssignment[]>
+  /**
+   * A cooperative assigner must write the `ownedPartitions` it is given into a subscription of
+   * version 1 or higher; otherwise the leader cannot see what its members own.
+   */
   protocol(subscription: {
     topics: string[]
     ownedPartitions?: Array<{ topic: string; partitions: number[] }>
