@@ -326,13 +326,18 @@ class ClassicGroupCoordinator {
   /**
    * Holds the next request of `api` at `stage`: before the coordinator accepts it
    * (`'acceptance'`), or after it accepted it and before its reply is sent (`'reply'`).
+   * After `unload()` or `close()`, returns an already-settled gate (`reached` resolves to `null`)
+   * without enqueuing so no late gate can hang a test or park a post-unload request.
    * @param {'JoinGroup'|'SyncGroup'|'Heartbeat'|'LeaveGroup'} api
    * @param {'acceptance'|'reply'} stage
    * @returns {{ reached: Promise<object|null>, release: () => void }} `reached` resolves with a
-   *   copy of the decoded request once it is held, or `null` if `unload()`/`close()` cancels the
-   *   gate before any request reaches it
+   *   copy of the decoded request once it is held, or `null` if `unload()`/`close()` has already
+   *   run or cancels the gate before any request reaches it
    */
   hold(api, stage) {
+    if (this.unloaded || this.closed) {
+      return { reached: Promise.resolve(null), release: () => {} }
+    }
     const reached = deferred()
     const released = deferred()
     this.gates.push({ api, stage, reached, released })
@@ -348,6 +353,7 @@ class ClassicGroupCoordinator {
    * @returns {void}
    */
   faultNextReply(api, transform, { memberId } = {}) {
+    if (this.closed) return
     this.faults.push({ api, memberId, transform })
   }
 
@@ -378,11 +384,12 @@ class ClassicGroupCoordinator {
   /**
    * The member's session expires: Kafka's heartbeat expiry. A pending member is removed; a member
    * is removed unless it awaits a JoinGroup or SyncGroup answer and joined before the current
-   * generation (Kafka's `hasSatisfiedHeartbeat`).
+   * generation (Kafka's `hasSatisfiedHeartbeat`). Inert after `unload()`/`close()`.
    * @param {string} memberId
    * @returns {boolean} whether the member was removed
    */
   expireSession(memberId) {
+    if (this.unloaded || this.closed) return false
     if (this.pendingJoin.has(memberId)) {
       this.remove(memberId)
       if (this.state === STATES.PREPARING && this.allJoined()) this.completeJoin()
@@ -495,7 +502,7 @@ class ClassicGroupCoordinator {
 
     this.requests.push({ api: wire.api, connection, request: copyOf(request) })
     await this.passGate(wire.api, 'acceptance', request)
-    if (socket.destroyed) return
+    if (this.closed || socket.destroyed) return
 
     const answered = this.accept(header.apiKey, request)
     this.#accepted.push({ api: wire.api, request: copyOf(request) })
@@ -513,7 +520,7 @@ class ClassicGroupCoordinator {
     if (fault !== -1) {
       answer = this.faults.splice(fault, 1)[0].transform(answer, copyOf(request))
     }
-    if (socket.destroyed) return
+    if (this.closed || socket.destroyed) return
 
     respondWithFrame(
       { socket },
@@ -531,6 +538,7 @@ class ClassicGroupCoordinator {
    * @returns {Promise<void>}
    */
   async passGate(api, stage, request) {
+    if (this.unloaded || this.closed) return
     const at = this.gates.findIndex((gate) => gate.api === api && gate.stage === stage)
     if (at === -1) return
     const [gate] = this.gates.splice(at, 1)
@@ -990,8 +998,10 @@ class ClassicGroupCoordinator {
    */
   schedule(delay, task) {
     this.cancelJoinTimer()
+    if (this.unloaded || this.closed) return
     const fire = () => {
       this.joinTimer = null
+      if (this.unloaded || this.closed) return
       task()
     }
     if (delay > 0) {
@@ -1021,7 +1031,7 @@ class ClassicGroupCoordinator {
    */
   scheduleSyncTimeout(generationId, delay) {
     this.cancelSyncTimer()
-    if (delay <= 0) return
+    if (this.unloaded || this.closed || delay <= 0) return
     const timer = setTimeout(() => {
       this.syncTimer = null
       this.onPendingSyncTimeout(generationId)

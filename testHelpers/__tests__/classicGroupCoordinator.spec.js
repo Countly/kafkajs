@@ -1069,5 +1069,84 @@ describe('ClassicGroupCoordinator', () => {
       coordinator.unload()
       await expect(replyHb.promise).resolves.toMatchObject({ errorCode: 0 })
     })
+
+    test('late hold() after unload() or close() settles reached immediately with null and does not park a subsequent request', async () => {
+      const a = await stableLeader()
+
+      coordinator.unload()
+
+      const lateAccept = coordinator.hold('Heartbeat', 'acceptance')
+      const lateReply = coordinator.hold('Heartbeat', 'reply')
+      await expect(lateAccept.reached).resolves.toBeNull()
+      await expect(lateReply.reached).resolves.toBeNull()
+      lateAccept.release()
+      lateReply.release()
+      expect(coordinator.gates).toHaveLength(0)
+
+      await expect(
+        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+      ).rejects.toMatchObject({ type: 'NOT_COORDINATOR_FOR_GROUP', code: 16 })
+
+      await coordinator.close()
+      const afterClose = coordinator.hold('JoinGroup', 'acceptance')
+      await expect(afterClose.reached).resolves.toBeNull()
+      afterClose.release()
+      expect(coordinator.gates).toHaveLength(0)
+    })
+
+    test('late expireSession() after unload() on a stable two-member group is inert and schedules no timers', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      try {
+        const { a, b } = await completingPair()
+        const bSync = await followerSync(b)
+        await sync(a.broker, {
+          memberId: a.memberId,
+          generationId: 2,
+          groupInstanceId: 'a',
+          groupAssignment: [
+            { memberId: a.memberId, memberAssignment: PLAN_A },
+            { memberId: b.memberId, memberAssignment: PLAN_B },
+          ],
+        })
+        await expect(bSync.promise).resolves.toMatchObject({ memberAssignment: PLAN_B })
+        expect(jest.getTimerCount()).toBe(0)
+
+        const before = coordinator.describe()
+        coordinator.unload()
+
+        expect(coordinator.expireSession(b.memberId)).toBe(false)
+        expect(jest.getTimerCount()).toBe(0)
+        expect(coordinator.describe()).toEqual(before)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    test('close() while an acceptance or reply gate is actively held releases cleanly without hanging', async () => {
+      const a = await stableLeader()
+      const acceptGate = coordinator.hold('Heartbeat', 'acceptance')
+      const acceptHb = watch(
+        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+      )
+      await expect(acceptGate.reached).resolves.toMatchObject({ memberId: a.memberId })
+      expect(coordinator.held.size).toBe(1)
+
+      await coordinator.close()
+      await expect(acceptHb.promise).rejects.toThrow()
+      expect(coordinator.held.size).toBe(0)
+
+      coordinator = new ClassicGroupCoordinator({ groupId: GROUP })
+      const b = await stableLeader()
+      const replyGate = coordinator.hold('Heartbeat', 'reply')
+      const replyHb = watch(
+        heartbeat(b.broker, { memberId: b.memberId, generationId: 1, groupInstanceId: 'a' })
+      )
+      await expect(replyGate.reached).resolves.toMatchObject({ memberId: b.memberId })
+      expect(coordinator.held.size).toBe(1)
+
+      await coordinator.close()
+      await expect(replyHb.promise).rejects.toThrow()
+      expect(coordinator.held.size).toBe(0)
+    })
   })
 })

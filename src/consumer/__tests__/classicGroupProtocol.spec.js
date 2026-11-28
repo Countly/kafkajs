@@ -1693,10 +1693,16 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           .writeInt16(-1)
           .writeBytes(Buffer.alloc(0)).buffer
 
-        // Public MemberMetadata.decode reads a null topic array count (-1) as [].
+        // Public MemberMetadata.decode reads a null topic array count (-1) as [] and a
+        // one-element list with a null topic name as [null].
         expect(MemberMetadata.decode(v0NullTopics)).toEqual({
           version: 0,
           topics: [],
+          userData: Buffer.alloc(0),
+        })
+        expect(MemberMetadata.decode(v0NullTopicName)).toEqual({
+          version: 0,
+          topics: [null],
           userData: Buffer.alloc(0),
         })
         // The leadership ownership gate accepts any v0 header as zero ownership.
@@ -3440,6 +3446,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       )
       const strictNull = privateBytes.strict(null)
       const strictUndefined = privateBytes.strict(undefined)
+      expect(strictNull.buffer).not.toBe(strictUndefined.buffer)
       for (const empty of [strictNull, strictUndefined]) {
         expect(Buffer.isBuffer(empty)).toBe(true)
         expect(empty.length).toBe(0)
@@ -3454,8 +3461,17 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       Object.setPrototypeOf(subBuf, SubBuffer.prototype)
       expect([...privateBytes.strict(subBuf)]).toEqual([11, 12])
 
-      const crossRealmBuf = vm.runInNewContext('Buffer.from([13, 14])', { Buffer })
-      expect([...privateBytes.strict(crossRealmBuf)]).toEqual([13, 14])
+      const crossRealmBuf = vm.runInNewContext(
+        'const bytes = new Uint8Array([13, 14]); Object.setPrototypeOf(bytes, Object.create(BufferPrototype)); bytes',
+        { BufferPrototype: Buffer.prototype }
+      )
+      expect(crossRealmBuf.buffer instanceof ArrayBuffer).toBe(false)
+      expect(Object.getPrototypeOf(crossRealmBuf)).not.toBe(Buffer.prototype)
+      const copiedCrossRealm = privateBytes.strict(crossRealmBuf)
+      expect(copiedCrossRealm.buffer instanceof ArrayBuffer).toBe(true)
+      expect([...copiedCrossRealm]).toEqual([13, 14])
+      crossRealmBuf[0] = 99
+      expect([...copiedCrossRealm]).toEqual([13, 14])
 
       const trapSpy = jest.fn(() => {
         throw new Error('prototype trap must not run')

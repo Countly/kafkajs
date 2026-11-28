@@ -855,8 +855,9 @@ says so, `groupProtocol: 'consumer'`.
     ignored. Passing the ownership gate is separate from successful assignment: once `assign` runs,
     the built-in `cooperative-sticky` assigner still decodes `topics` and `userData` and enforces
     Kafka's non-nullable `Topics` schema, so a version-0 subscription with malformed topics
-    (including a null topic list or null topic name, which public `MemberMetadata.decode` reads as
-    an empty list) passes the ownership gate and is then rejected by `cooperative-sticky` with
+    (including an encoded null topic list, which public `MemberMetadata.decode` reads as
+    `topics: []`, or a one-element list with a null topic name, which `MemberMetadata.decode` reads
+    as `topics: [null]`) passes the ownership gate and is then rejected by `cooperative-sticky` with
     `KafkaJSPartialMessageError`. Any other unreadable shape (absent or shorter than the
     2-byte version header, a negative version, a version of 2 or more ending after `userData`, a
     truncated count or row, or a null count or topic name) fails the round before `assign`,
