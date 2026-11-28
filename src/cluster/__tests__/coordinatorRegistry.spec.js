@@ -739,7 +739,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(errSeed0).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
     expect(errSeed0.retryCount).toBe(0)
     expect(typeof errSeed0.retryTime).toBe('number')
-    expect(errSeed0.cause).toBeInstanceOf(KafkaJSConnectionError)
+    expect(errSeed0.cause).toBeInstanceOf(KafkaJSBrokerNotFound)
+    expect(errSeed0.cause.cause).toBeInstanceOf(KafkaJSConnectionError)
     expect(
       seedScripted
         .requests()
