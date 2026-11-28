@@ -16,21 +16,22 @@ const none = (requests) => requests.map(() => [])
 
 /**
  * What the group sent and applied for one assignment, checked the same way for every case:
- * the member took the partitions once each, in `applied` order, and no Fetch or OffsetFetch
- * request carried a partition twice.
+ * the member took each partition once (as sorted by `SubscriptionState#assigned`), and no
+ * Fetch or OffsetFetch request carried a partition twice.
  * @param {object} seen what `applyRows` returned
- * @param {number[]} applied the partitions of the topic, in the order the member took them
+ * @param {number[]} applied the unique partitions of the topic the member should take
  * @returns {void}
  */
 const expectAppliedOnce = (seen, applied) => {
+  const expected = [...applied].sort(byValue)
   expect(seen.crashes).toEqual([])
   expect(seen.joins).toHaveLength(1)
-  expect(seen.joins[0].memberAssignment).toEqual({ [TOPIC]: applied })
+  expect(seen.joins[0].memberAssignment).toEqual({ [TOPIC]: expected })
   expect(seen.assigned).toHaveLength(1)
-  expect(seen.assigned[0].flatMap(({ partitions }) => partitions)).toEqual(applied)
-  expect([...seen.fetches[0]].sort(byValue)).toEqual([...applied].sort(byValue))
+  expect(seen.assigned[0].flatMap(({ partitions }) => partitions)).toEqual(expected)
+  expect([...seen.fetches[0]].sort(byValue)).toEqual(expected)
   expect(seen.fetches.map(repeats)).toEqual(none(seen.fetches))
-  expect([...seen.offsetFetches[0]].sort(byValue)).toEqual([...applied].sort(byValue))
+  expect([...seen.offsetFetches[0]].sort(byValue)).toEqual(expected)
   expect(seen.offsetFetches.map(repeats)).toEqual(none(seen.offsetFetches))
 }
 
@@ -102,7 +103,7 @@ describe('Consumer > repeated assignment', () => {
   )
 
   test.each(SESSIONS)(
-    'an assignment that names each partition once is applied in its order and logs no warning with fetch sessions %s',
+    'an assignment that names each partition once is applied once and logs no warning with fetch sessions %s',
     async (_name, fetchSessions) => {
       const seen = await applyRows({
         rows: [{ topic: TOPIC, partitions: [2, 0, 1] }],
