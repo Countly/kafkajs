@@ -340,7 +340,7 @@ describe('Admin > describeGroups > routing', () => {
 
     const { groups } = await admin.describeGroups(['g1', 'g2'])
 
-    expect(groups.map(({ groupId, errorCode }) => [groupId, errorCode]).sort()).toEqual([
+    expect(groups.map(({ groupId, errorCode }) => [groupId, errorCode])).toEqual([
       ['g1', 0],
       ['g2', 0],
     ])
@@ -505,9 +505,9 @@ describe('Admin > describeGroups > routing', () => {
 
     expect(groups).toHaveLength(2)
     expect(groups.every((group) => 'errorCode' in group)).toBe(true)
-    expect(groups.map(({ groupId, groupType }) => [groupId, groupType]).sort()).toEqual([
-      ['classic', 'classic'],
+    expect(groups.map(({ groupId, groupType }) => [groupId, groupType])).toEqual([
       ['modern', 'consumer'],
+      ['classic', 'classic'],
     ])
   })
 
@@ -861,35 +861,51 @@ describe('Admin > describeGroups > routing', () => {
     })
 
     it('is not asked again after its coordinator answered while a sibling coordinator moves', async () => {
-      let moved = false
-      let siblingRefused = false
-      const describeGroups = jest.fn(async (request) => {
-        if (!moved) {
-          moved = true
-          throw createErrorFromCode(NOT_COORDINATOR)
-        }
-        if (request.groupIds.length === 1 && request.groupIds[0] === 'team-b' && !siblingRefused) {
-          siblingRefused = true
-          throw createErrorFromCode(NOT_COORDINATOR)
-        }
-        return classicEcho(request)
-      })
-      const cluster = stubCluster({
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const original = {
+        nodeId: 0,
         consumerGroupDescribe: notConsumerGroup,
-        describeGroups,
-        nodeIdFor: (groupId) => (moved && groupId === 'team-b' ? 1 : 0),
-      })
-      const admin = createAdmin({ logger: newLogger(), retry, cluster })
+        describeGroups: jest
+          .fn(classicEcho)
+          .mockRejectedValueOnce(createErrorFromCode(NOT_COORDINATOR)),
+      }
+      const sibling = {
+        nodeId: 1,
+        consumerGroupDescribe: notConsumerGroup,
+        describeGroups: jest
+          .fn(classicEcho)
+          .mockRejectedValueOnce(createErrorFromCode(NOT_COORDINATOR)),
+      }
+      const nodes = [original, sibling]
+      const cluster = {
+        refreshMetadata: async () => {},
+        withCoordinatorBroker: (nodeId, work) => work(nodes[nodeId]),
+        findGroupCoordinator: async ({ groupId }) =>
+          groupId === 'team-b' && original.describeGroups.mock.calls.length > 0
+            ? sibling
+            : original,
+      }
+      const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster })
 
-      const { groups } = await admin.describeGroups(['team-\uD800', 'team-b'])
+      try {
+        const outcome = observe(admin.describeGroups(['team-\uD800', 'team-b']))
+        await driveUntilSettled(outcome)
 
-      expect(groups.map(({ groupId }) => groupId).sort()).toEqual(['team-b', 'team-\uD800'])
-      expect(describeGroups.mock.calls.map(([request]) => request.groupIds.map(echoOf))).toEqual([
-        ['team-�', 'team-b'],
-        ['team-�'],
-        ['team-b'],
-        ['team-b'],
-      ])
+        expect(outcome.settled).toBe(true)
+        expect(outcome.error).toBeUndefined()
+        expect(outcome.value.groups.map(({ groupId }) => groupId)).toEqual([
+          'team-\uD800',
+          'team-b',
+        ])
+        expect(
+          original.describeGroups.mock.calls.map(([{ groupIds }]) => groupIds.map(echoOf))
+        ).toEqual([['team-�', 'team-b'], ['team-�']])
+        expect(
+          sibling.describeGroups.mock.calls.map(([{ groupIds }]) => groupIds.map(echoOf))
+        ).toEqual([['team-b'], ['team-b']])
+      } finally {
+        jest.useRealTimers()
+      }
     })
 
     it('is still described through DescribeGroups when the consumer-protocol answer is for another id', async () => {
@@ -1125,9 +1141,7 @@ describe('Admin > describeGroups > routing', () => {
 
             const groups = await run({ consumerGroupDescribe, describeGroups }, ids)
 
-            expect(summary(groups).sort()).toEqual(
-              ids.map((groupId) => [groupId, 0, 'consumer']).sort()
-            )
+            expect(summary(groups)).toEqual(ids.map((groupId) => [groupId, 0, 'consumer']))
             expect(describeGroups).not.toHaveBeenCalled()
             expect(consumerGroupDescribe.mock.calls.map(([r]) => r.groupIds.map(echoOf))).toEqual([
               ['team-�', 'other'],
@@ -1747,7 +1761,7 @@ test('does not duplicate an in-flight successful split classic batch', async () 
     )
     await driveUntilSettled(outcome)
     expect(outcome.error).toBeUndefined()
-    expect(outcome.value.groups.map((row) => row.groupId).sort()).toEqual(['a', 'b'])
+    expect(outcome.value.groups.map((row) => row.groupId)).toEqual(['a', 'b'])
     expect(b.describeGroups).toHaveBeenCalledTimes(1)
   } finally {
     jest.useRealTimers()
@@ -2120,7 +2134,7 @@ describe('Admin > describeGroups > two coordinators', () => {
 
       expect(outcome.error).toBeUndefined()
       expect(
-        outcome.value.groups.map(({ groupId, members }) => [groupId, members[0].memberId]).sort()
+        outcome.value.groups.map(({ groupId, members }) => [groupId, members[0].memberId])
       ).toEqual([
         ['a', 'from-a'],
         ['b', 'from-b'],
@@ -2162,7 +2176,7 @@ describe('Admin > describeGroups > two coordinators', () => {
       expect(found).toEqual(['a', 'b'])
       expect(cluster.refreshMetadata).not.toHaveBeenCalled()
       expect(
-        outcome.value.groups.map(({ groupId, members }) => [groupId, members[0].memberId]).sort()
+        outcome.value.groups.map(({ groupId, members }) => [groupId, members[0].memberId])
       ).toEqual([
         ['a', 'from-a'],
         ['b', 'from-b'],
@@ -2698,7 +2712,7 @@ describe('Admin > describeGroups > a coordinator node that moved to another addr
       expect(fixture.state.oldRetired).toBe(true)
       expect(fixture.refreshes).toEqual(failRefresh ? ['failed', 'completed'] : ['completed'])
       expect(fixture.lookups.mock.calls.map(([{ groupId }]) => groupId)).toEqual([...ids, 'move'])
-      expect(outcome.value.groups.map(({ groupId }) => groupId).sort()).toEqual(['load', 'move'])
+      expect(outcome.value.groups.map(({ groupId }) => groupId)).toEqual(ids)
     }
   )
 
