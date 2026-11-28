@@ -58,10 +58,11 @@ const MAX_ARRAY_LENGTH = 0xffffffff
 /**
  * Captures one assignment row into a frozen plain object with a normalized wire member id and
  * private unpooled assignment bytes. Validation and copying of `memberAssignment` happen in one
- * strict operation (`privateBytes.strict`) so non-byte TypedArrays and prototype-flipping proxies
- * are rejected without reaching string conversion hooks.
+ * strict operation (`privateBytes.strict`) so non-byte TypedArrays and prototype-chain proxies
+ * are rejected without reaching traps or string conversion hooks, and `null`/`undefined`
+ * normalizes to a zero-length `Buffer` for Kafka's non-nullable SyncGroup assignment schema.
  * @param {{ memberId: string, memberAssignment: Buffer|string|null|undefined }} row
- * @returns {Readonly<{ memberId: string, memberAssignment: Buffer|null }>}
+ * @returns {Readonly<{ memberId: string, memberAssignment: Buffer }>}
  * @throws {TypeError} when `row` is not an object, `memberId` is not a string, or
  *   `memberAssignment` is not a genuine `Buffer`, a string, or nullish
  */
@@ -124,7 +125,7 @@ const assertNoNullTopicWithPartitions = (memberId, decoded) => {
  *   returned by the assigner
  * @param {{ requireDecodable?: boolean }} [options]
  * @returns {{
- *   plan: ReadonlyArray<Readonly<{ memberId: string, memberAssignment: Buffer|null }>>,
+ *   plan: ReadonlyArray<Readonly<{ memberId: string, memberAssignment: Buffer }>>,
  *   decodedRows: Array<{ version: number, topics: Array<{ topic: string|null, partitions: number[]|null }>|null, userData: Buffer|null }|null>
  * }}
  * @throws {TypeError} when `rows` is not a real Array, has an invalid length, contains a hole or
@@ -159,7 +160,7 @@ const ownPlan = (rows, { requireDecodable = false } = {}) => {
   for (let index = 0; index < length; index++) {
     const { memberId, memberAssignment } = plan[index]
     let decoded = null
-    if (memberAssignment !== null) {
+    if (memberAssignment.length > 0) {
       try {
         decoded = readAssignmentRows(memberAssignment)
       } catch (error) {
@@ -854,7 +855,7 @@ module.exports = class ClassicGroupProtocol {
           groupProtocol,
           assignment: assignment.map(({ memberId: assignedMemberId, memberAssignment }) => ({
             memberId: assignedMemberId,
-            memberAssignmentBytes: memberAssignment === null ? 0 : memberAssignment.length,
+            memberAssignmentBytes: memberAssignment.length,
           })),
           topics: topicsSubscribed,
         })

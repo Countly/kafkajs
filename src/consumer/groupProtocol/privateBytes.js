@@ -1,5 +1,7 @@
 const { types } = require('util')
 
+const BufferPrototype = Buffer.prototype
+const getPrototypeOf = Reflect.getPrototypeOf
 const TypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype)
 const getArrayBuffer = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'buffer').get
 const getByteOffset = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'byteOffset').get
@@ -8,12 +10,23 @@ const typedArraySet = TypedArrayPrototype.set
 
 /**
  * Whether `value` is both a genuine `Uint8Array` (internal V8 brand, never a `Proxy` or a
- * non-byte TypedArray such as `Int32Array`) and has `Buffer.prototype` in its prototype chain.
- * Checking `util.types.isUint8Array` first prevents proxy `getPrototypeOf` traps from running.
+ * non-byte TypedArray such as `Int32Array`) and has `Buffer.prototype` in its prototype chain
+ * without traversing any `Proxy` link. Walking `Reflect.getPrototypeOf` while stopping at any
+ * `util.types.isProxy` node prevents prototype-chain `getPrototypeOf` traps from executing while
+ * preserving ordinary `Buffer` subclasses and cross-realm `Uint8Array` inputs.
  * @param {*} value
  * @returns {boolean}
  */
-const isGenuineBuffer = (value) => types.isUint8Array(value) && Buffer.isBuffer(value)
+const isGenuineBuffer = (value) => {
+  if (!types.isUint8Array(value)) return false
+  let proto = getPrototypeOf(value)
+  while (proto !== null) {
+    if (proto === BufferPrototype) return true
+    if (types.isProxy(proto)) return false
+    proto = getPrototypeOf(proto)
+  }
+  return false
+}
 
 /**
  * Copies a genuine `Buffer` into a fresh, unpooled `Buffer` backed by its own exact-sized
@@ -53,17 +66,21 @@ const copyString = (text) => {
 
 /**
  * Strict byte-copy for the outgoing plan boundary: admits only `null`/`undefined`, primitive
- * strings, and genuine `Buffer`s (`util.types.isUint8Array` and `Buffer.isBuffer` in one
- * operation), copying bytes into a fresh unpooled exact-sized `ArrayBuffer` without invoking any
- * `Buffer` method, proxy trap, or `String` conversion hook.
+ * strings, and genuine `Buffer`s (genuine `Uint8Array` brand with `Buffer.prototype` in its
+ * prototype chain and no `Proxy` links before it), copying bytes into a fresh unpooled
+ * exact-sized `ArrayBuffer` without invoking any `Buffer` method, proxy trap, or `String`
+ * conversion hook.
+ *
+ * `null` and `undefined` normalize to a fresh zero-length `Buffer` (`Buffer.alloc(0)`-equivalent)
+ * representing no assignment in Kafka's non-nullable SyncGroup `BYTES`/`COMPACT_BYTES` schema.
  *
  * @param {Buffer|string|null|undefined} value
- * @returns {Buffer|null} `null` for `null` or `undefined`, otherwise a private unpooled `Buffer`
+ * @returns {Buffer} a private unpooled `Buffer` (zero-length for `null` or `undefined`)
  * @throws {TypeError} when `value` is not a genuine `Buffer`, a primitive string, or nullish
  */
 const strictPrivateBytes = (value) => {
   if (value == null) {
-    return null
+    return Buffer.from(new ArrayBuffer(0))
   }
   if (typeof value === 'string') {
     return copyString(value)

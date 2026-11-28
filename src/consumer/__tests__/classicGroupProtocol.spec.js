@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const vm = require('vm')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const Encoder = require('../../protocol/encoder')
 const Decoder = require('../../protocol/decoder')
@@ -37,6 +38,7 @@ const {
   KafkaJSPartialMessageError,
 } = require('../../errors')
 const syncGroupV5 = require('../../protocol/requests/syncGroup/v5/request')
+const syncGroupV5Wire = require('../../../testHelpers/wire/syncGroupV5')
 const { createErrorFromCode } = require('../../protocol/error')
 const sleep = require('../../utils/sleep')
 
@@ -1680,6 +1682,68 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         }
       )
 
+      test('accepts a v0 subscription with malformed topics at the cooperative ownership gate while the built-in cooperative-sticky assigner rejects a null topic list that MemberMetadata.decode treats as empty', async () => {
+        const v0NullTopics = new Encoder()
+          .writeInt16(0)
+          .writeInt32(-1)
+          .writeBytes(Buffer.alloc(0)).buffer
+        const v0NullTopicName = new Encoder()
+          .writeInt16(0)
+          .writeInt32(1)
+          .writeInt16(-1)
+          .writeBytes(Buffer.alloc(0)).buffer
+
+        // Public MemberMetadata.decode reads a null topic array count (-1) as [].
+        expect(MemberMetadata.decode(v0NullTopics)).toEqual({
+          version: 0,
+          topics: [],
+          userData: Buffer.alloc(0),
+        })
+        // The leadership ownership gate accepts any v0 header as zero ownership.
+        expect(readOwnedPartitions(v0NullTopics)).toEqual([])
+        expect(readOwnedPartitions(v0NullTopicName)).toEqual([])
+
+        const membersWithNullList = [
+          { memberId: A, groupInstanceId: null, metadata: v0NullTopics },
+          { memberId: B, groupInstanceId: null, metadata: subscription() },
+        ]
+        const customRows = planOf({ [A]: [], [B]: [0, 1] })
+        const customAssigner = returning('custom', customRows)
+        await expectWritten(
+          roundSelecting([customAssigner], 'custom', {
+            mode: COOPERATIVE,
+            partitions: 2,
+            joinAnswers: () =>
+              joinResponse({ protocolName: 'custom', members: membersWithNullList }),
+          }),
+          customRows
+        )
+        expect(customAssigner.assign).toHaveBeenCalledTimes(1)
+
+        // The built-in cooperative-sticky assigner still decodes topics and rejects null topic
+        // lists or null topic names with KafkaJSPartialMessageError (not UNREADABLE_MEMBER_SUBSCRIPTION).
+        for (const malformedV0 of [v0NullTopics, v0NullTopicName]) {
+          const members = [
+            { memberId: A, groupInstanceId: null, metadata: malformedV0 },
+            { memberId: B, groupInstanceId: null, metadata: subscription() },
+          ]
+          const { outcome, bodyOf, beforeSync } = await roundSelecting(
+            [cooperativeSticky({ cluster: {} })],
+            STICKY,
+            {
+              mode: COOPERATIVE,
+              partitions: 2,
+              joinAnswers: () => joinResponse({ protocolName: STICKY, members }),
+            }
+          )
+          const err = await outcome.catch((e) => e)
+          expect(err).toBeInstanceOf(KafkaJSPartialMessageError)
+          expect(err.type).not.toBe('UNREADABLE_MEMBER_SUBSCRIPTION')
+          expect(beforeSync).not.toHaveBeenCalled()
+          expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
+        }
+      })
+
       test.each(ORDERS)(
         'refuses a plan that hands a partition away from a member whose subscription ends in an unreadable rack, members %s, and writes no SyncGroup',
         async (order) => {
@@ -2570,6 +2634,20 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             }
           )
 
+          const throwingProtoTrap = jest.fn(() => {
+            throw new Error('prototype trap must not execute')
+          })
+          const trappingProtoProxy = new Proxy(
+            {},
+            {
+              getPrototypeOf: throwingProtoTrap,
+            }
+          )
+          const uint8WithDirectProxyProto = new Uint8Array([1, 2, 3])
+          Object.setPrototypeOf(uint8WithDirectProxyProto, trappingProtoProxy)
+          const uint8WithIndirectProxyProto = new Uint8Array([4, 5, 6])
+          Object.setPrototypeOf(uint8WithIndirectProxyProto, Object.create(trappingProtoProxy))
+
           const invalidPlans = [
             withMapGetter,
             filteringCollection,
@@ -2589,6 +2667,8 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             [{ memberId: A, memberAssignment: new Uint8Array([1, 2, 3]) }],
             [{ memberId: A, memberAssignment: forgedInt32 }],
             [{ memberId: A, memberAssignment: flippingProxy }],
+            [{ memberId: A, memberAssignment: uint8WithDirectProxyProto }],
+            [{ memberId: A, memberAssignment: uint8WithIndirectProxyProto }],
             [{ memberId: A, memberAssignment: 42 }],
             [{ memberId: A, memberAssignment: { toString: hookSpy, valueOf: hookSpy } }],
           ]
@@ -2614,6 +2694,135 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           expect(mapGetter).not.toHaveBeenCalled()
           expect(filteringCollection.map).not.toHaveBeenCalled()
           expect(hookSpy).not.toHaveBeenCalled()
+          expect(throwingProtoTrap).not.toHaveBeenCalled()
+        }
+      )
+
+      test.each([
+        ['eager', EAGER],
+        ['cooperative', COOPERATIVE],
+      ])(
+        'normalizes null and undefined memberAssignment to zero-length non-null SyncGroup bytes across non-flexible v3 and flexible v5 codecs in %s mode',
+        async (_label, mode) => {
+          const nullishPlan = [
+            { memberId: A, memberAssignment: null },
+            { memberId: B, memberAssignment: undefined },
+          ]
+          const assigner = {
+            ...returning('custom', nullishPlan),
+            supportedProtocols: () => [mode],
+          }
+
+          // Non-flexible SyncGroup v3 through production Broker + Connection.
+          const round = await leaderRound({
+            assigner,
+            name: 'custom',
+            claims: { [A]: {}, [B]: {} },
+            order: 'as listed',
+            mode,
+          })
+          await round.outcome
+          expect(round.beforeSync).toHaveBeenCalledTimes(1)
+
+          const v3Body = round.bodyOf(apiKeys.SyncGroup).body
+          const decoder = new Decoder(v3Body)
+          decoder.readString()
+          decoder.readInt32()
+          decoder.readString()
+          decoder.readString()
+          const rowCount = decoder.readInt32()
+          expect(rowCount).toBe(2)
+          const decodedV3Rows = []
+          for (let i = 0; i < rowCount; i++) {
+            const memberId = decoder.readString()
+            const byteLength = decoder.readInt32()
+            // Kafka SyncGroup v0-v3 schema defines Assignment as non-nullable BYTES (length 0, never -1).
+            expect(byteLength).toBe(0)
+            const memberAssignment = decoder.readBytes(byteLength)
+            expect(readSyncAssignment(memberAssignment)).toEqual({
+              assignment: {},
+              userData: null,
+              repeatedTopics: [],
+              repeated: [],
+            })
+            decodedV3Rows.push({ memberId, memberAssignment })
+          }
+          expect(decodedV3Rows).toEqual([
+            { memberId: A, memberAssignment: Buffer.alloc(0) },
+            { memberId: B, memberAssignment: Buffer.alloc(0) },
+          ])
+
+          // Flexible SyncGroup v5 through production Broker + Connection + ClassicGroupCoordinator
+          // (whose wire reader enforces non-nullable COMPACT_BYTES).
+          const coordinator = new ClassicGroupCoordinator({ groupId: GROUP_ID })
+          try {
+            const handle = coordinator.connect()
+            const v5Assigner = {
+              name: 'custom',
+              protocol: () => ({ name: 'custom', metadata: PROTOCOL_METADATA }),
+              supportedProtocols: () => [mode],
+              assign: jest.fn(async ({ members }) => [
+                { memberId: members[0].memberId, memberAssignment: null },
+                { memberId: 'unassigned-peer', memberAssignment: undefined },
+              ]),
+            }
+            const protocol = new ClassicGroupProtocol({
+              cluster: {
+                findGroupCoordinator: async () => handle.broker,
+                refreshMetadata: async () => {},
+                groupMetadata: async ({ topics }) => ({
+                  brokers: [],
+                  topicMetadata: topics.map((topic) => ({
+                    topic,
+                    topicErrorCode: 0,
+                    partitionMetadata: [{ partitionId: 0, leader: 0, replicas: [0] }],
+                  })),
+                }),
+                findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
+              },
+              groupId: GROUP_ID,
+              groupInstanceId: null,
+              sessionTimeout: SESSION_TIMEOUT,
+              rebalanceTimeout: REBALANCE_TIMEOUT,
+              assigners: [v5Assigner],
+              mode,
+              instrumentationEmitter: new InstrumentationEventEmitter(),
+              logger: newLogger(),
+            })
+            const beforeSync = jest.fn()
+            const result = await protocol.rebalance({
+              topics: TOPICS,
+              topicsSubscribed: TOPICS,
+              beforeSync,
+              round: realRound(),
+            })
+            expect(beforeSync).toHaveBeenCalledTimes(1)
+            expect(result.assignment).toEqual({})
+            const syncAccepted = coordinator.accepted.find(({ api }) => api === 'SyncGroup')
+            expect(syncAccepted.request.groupAssignment).toEqual([
+              { memberId: protocol.memberId, memberAssignment: Buffer.alloc(0) },
+              { memberId: 'unassigned-peer', memberAssignment: Buffer.alloc(0) },
+            ])
+
+            // Also verify direct SyncGroup v5 encoding round-trips through syncGroupV5Wire.readRequest.
+            const v5Encoded = await syncGroupV5({
+              groupId: GROUP_ID,
+              generationId: 1,
+              memberId: protocol.memberId,
+              protocolType: 'consumer',
+              protocolName: 'custom',
+              groupAssignment: [
+                { memberId: A, memberAssignment: privateBytes.strict(null) },
+                { memberId: B, memberAssignment: privateBytes.strict(undefined) },
+              ],
+            }).encode()
+            expect(syncGroupV5Wire.readRequest(v5Encoded.buffer).groupAssignment).toEqual([
+              { memberId: A, memberAssignment: '' },
+              { memberId: B, memberAssignment: '' },
+            ])
+          } finally {
+            await coordinator.close()
+          }
         }
       )
 
@@ -3229,18 +3438,45 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           },
         }
       )
-      expect(privateBytes.strict(null)).toBeNull()
-      expect(privateBytes.strict(undefined)).toBeNull()
+      const strictNull = privateBytes.strict(null)
+      const strictUndefined = privateBytes.strict(undefined)
+      for (const empty of [strictNull, strictUndefined]) {
+        expect(Buffer.isBuffer(empty)).toBe(true)
+        expect(empty.length).toBe(0)
+        expect(empty.byteOffset).toBe(0)
+        expect(empty.buffer.byteLength).toBe(0)
+      }
       expect(privateBytes.strict('abc').toString('utf8')).toBe('abc')
       expect([...privateBytes.strict(Buffer.from([7, 8]))]).toEqual([7, 8])
+
+      class SubBuffer extends Buffer {}
+      const subBuf = Buffer.from([11, 12])
+      Object.setPrototypeOf(subBuf, SubBuffer.prototype)
+      expect([...privateBytes.strict(subBuf)]).toEqual([11, 12])
+
+      const crossRealmBuf = vm.runInNewContext('Buffer.from([13, 14])', { Buffer })
+      expect([...privateBytes.strict(crossRealmBuf)]).toEqual([13, 14])
+
+      const trapSpy = jest.fn(() => {
+        throw new Error('prototype trap must not run')
+      })
+      const trappingProto = new Proxy({}, { getPrototypeOf: trapSpy })
+      const u8DirectProxy = new Uint8Array([1, 2])
+      Object.setPrototypeOf(u8DirectProxy, trappingProto)
+      const u8IndirectProxy = new Uint8Array([3, 4])
+      Object.setPrototypeOf(u8IndirectProxy, Object.create(trappingProto))
+
       expect(() => privateBytes.strict(new Uint8Array([1, 2, 3]))).toThrow(TypeError)
       expect(() => privateBytes.strict(forged)).toThrow(TypeError)
       expect(() => privateBytes.strict(forgedInt32)).toThrow(TypeError)
       expect(() => privateBytes.strict(flippingProxy)).toThrow(TypeError)
+      expect(() => privateBytes.strict(u8DirectProxy)).toThrow(TypeError)
+      expect(() => privateBytes.strict(u8IndirectProxy)).toThrow(TypeError)
       expect(() =>
         privateBytes.strict({ toString: hookSpy, valueOf: hookSpy, [Symbol.toPrimitive]: hookSpy })
       ).toThrow(TypeError)
       expect(hookSpy).not.toHaveBeenCalled()
+      expect(trapSpy).not.toHaveBeenCalled()
     })
   })
 })

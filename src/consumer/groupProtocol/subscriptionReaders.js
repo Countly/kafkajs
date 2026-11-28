@@ -109,9 +109,14 @@ const readOwnedPartitionRows = (decoder) => {
 
 /**
  * Reads only the partitions a `ConsumerProtocolSubscription` reports owning: returns immediately
- * for a version-0 subscription (which carries none), skips the topics and nullable `userData` by
- * their encoded lengths without allocating strings, arrays or `Buffer` views, and stops
- * immediately after the owned rows so nothing after them (`generationId` or `rackId`) is read.
+ * for any version-0 header (which carries no owned partitions, without reading `topics` or
+ * `userData`), skips the topics and nullable `userData` by their encoded lengths without
+ * allocating strings, arrays or `Buffer` views, and stops immediately after the owned rows so
+ * nothing after them (`generationId` or `rackId`) is read.
+ *
+ * Accepting a version-0 header here only satisfies the cooperative leadership ownership gate; an
+ * assigner such as the built-in `cooperative-sticky` still decodes `topics` and `userData` when
+ * computing the assignment.
  *
  * A legacy kafkajs 2.2.4 version-1 subscription that ends cleanly right after `userData` (0
  * bytes remaining) is accepted as owning nothing. Every other unreadable shape — absent or
@@ -155,8 +160,13 @@ const readOwnedPartitions = (buffer) => {
  * Selective subscription reader for the built-in `cooperative-sticky` assigner: reads `version`,
  * `topics`, `userData`, `ownedPartitions` (for v1+), and any readable `generationId` (for v2+),
  * then stops before `rackId` so a corrupt rack suffix after valid ownership never fails the
- * built-in assigner. Internal to `cooperative-sticky`; public `MemberMetadata.decode` is
- * unchanged.
+ * built-in assigner.
+ *
+ * Because `ConsumerProtocolSubscription.Topics` is a non-nullable array of non-nullable strings in
+ * the Kafka schema, this reader rejects a null topic list (`-1`), null topic name, or truncated
+ * topic/userData fields on v0+ with `KafkaJSPartialMessageError` (unlike public
+ * `MemberMetadata.decode`, which reads a null topic list as `[]` and remains unchanged).
+ * Internal to `cooperative-sticky`.
  *
  * @param {Buffer} buffer
  * @returns {{

@@ -208,6 +208,7 @@ class ClassicGroupCoordinator {
     this.initialRebalanceDelay = initialRebalanceDelay
     this.exists = false
     this.unloaded = false
+    this.closed = false
     this.state = STATES.EMPTY
     this.previousState = STATES.EMPTY
     this.generationId = 0
@@ -327,8 +328,9 @@ class ClassicGroupCoordinator {
    * (`'acceptance'`), or after it accepted it and before its reply is sent (`'reply'`).
    * @param {'JoinGroup'|'SyncGroup'|'Heartbeat'|'LeaveGroup'} api
    * @param {'acceptance'|'reply'} stage
-   * @returns {{ reached: Promise<object>, release: () => void }} `reached` resolves with a copy of
-   *   the decoded request once it is held
+   * @returns {{ reached: Promise<object|null>, release: () => void }} `reached` resolves with a
+   *   copy of the decoded request once it is held, or `null` if `unload()`/`close()` cancels the
+   *   gate before any request reaches it
    */
   hold(api, stage) {
     const reached = deferred()
@@ -360,14 +362,16 @@ class ClassicGroupCoordinator {
 
   /**
    * Resolves once the coordinator has accepted a request of `api` that `match` selects (at once
-   * when it already has), so the group already shows its effect.
+   * when it already has), so the group already shows its effect. Resolves `null` if unmatched when
+   * `close()` tears down the coordinator.
    * @param {'JoinGroup'|'SyncGroup'|'Heartbeat'|'LeaveGroup'} api
    * @param {(request: object) => boolean} [match]
-   * @returns {Promise<object>} the decoded request
+   * @returns {Promise<object|null>} the decoded request, or `null` on close without a match
    */
   whenAccepted(api, match = () => true) {
     const done = this.#accepted.find((each) => each.api === api && match(copyOf(each.request)))
     if (done) return Promise.resolve(copyOf(done.request))
+    if (this.closed) return Promise.resolve(null)
     return new Promise((resolve) => this.acceptWaiters.push({ api, match, resolve }))
   }
 
@@ -396,8 +400,11 @@ class ClassicGroupCoordinator {
   }
 
   /**
-   * The coordinator moves away: parked JoinGroup and SyncGroup requests and held steps are
-   * answered NOT_COORDINATOR (16), timers stop, and every later request gets 16 too.
+   * The coordinator moves away: parked JoinGroup and SyncGroup requests, requests held at the
+   * `'acceptance'` gate (not yet accepted), and every later request are answered NOT_COORDINATOR
+   * (16); timers stop. A reply already decided and held at the `'reply'` gate is released with
+   * its decided answer unless the connection is closed. Any queued gate that no request reached
+   * settles `reached` with `null` and releases cleanly.
    * @returns {void}
    */
   unload() {
@@ -412,15 +419,23 @@ class ClassicGroupCoordinator {
       reply.resolve(answer({ errorCode: CODES.NOT_COORDINATOR }))
     }
     this.orphans.clear()
-    for (const gate of [...this.gates.splice(0), ...this.held]) gate.released.resolve()
+    for (const gate of this.gates.splice(0)) {
+      gate.reached.resolve(null)
+      gate.released.resolve()
+    }
+    for (const gate of this.held) gate.released.resolve()
   }
 
   /**
-   * Unloads the coordinator and closes every connection. Specs call it after each test.
+   * Unloads the coordinator, settles and releases any unmatched `whenAccepted` observers with
+   * `null`, drops queued reply faults, and closes every connection. Specs call it after each test.
    * @returns {Promise<void>}
    */
   async close() {
+    this.closed = true
     this.unload()
+    for (const waiter of this.acceptWaiters.splice(0)) waiter.resolve(null)
+    this.faults.splice(0)
     await Promise.all(this.connections.map((connection) => connection.close()))
   }
 
@@ -1023,8 +1038,9 @@ class ClassicGroupCoordinator {
 
   /**
    * Expires every member that has not sent SyncGroup for `generationId`, then transitions the
-   * group through the existing phase transitions (rebalance answering surviving parked SyncGroups
-   * with `REBALANCE_IN_PROGRESS`, or `Empty` when no members remain).
+   * group through `maybePrepareRebalanceOrCompleteJoin` (matching Kafka's `GroupMetadataManager`:
+   * surviving parked SyncGroups get `REBALANCE_IN_PROGRESS`, and when every member expired the
+   * empty join phase advances the generation before entering `Empty`).
    * @private
    * @param {number} generationId
    * @returns {void}
@@ -1044,11 +1060,6 @@ class ClassicGroupCoordinator {
       } else {
         this.pendingSync.delete(memberId)
       }
-    }
-    if (this.members.size === 0) {
-      this.protocolName = null
-      this.transitionTo(STATES.EMPTY)
-      return
     }
     this.maybePrepareRebalanceOrCompleteJoin()
   }

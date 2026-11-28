@@ -908,10 +908,53 @@ describe('ClassicGroupCoordinator', () => {
       }
     })
 
-    test('cancels the pending-SyncGroup deadline once all members sync', async () => {
+    test('advances the generation through prepareRebalance and completeJoin before entering Empty when every pending member expires', async () => {
       jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
       try {
+        await completingPairTimed()
+        expect(coordinator.describe()).toMatchObject({
+          state: STATES.COMPLETING,
+          generationId: 2,
+        })
+
+        await jest.advanceTimersByTimeAsync(4999)
+        expect(coordinator.describe()).toMatchObject({
+          state: STATES.COMPLETING,
+          generationId: 2,
+        })
+
+        await jest.advanceTimersByTimeAsync(1)
+        expect(coordinator.describe()).toMatchObject({
+          state: STATES.EMPTY,
+          generationId: 3,
+          leaderId: null,
+          protocolName: null,
+          members: [],
+        })
+
+        const cNext = await join(client(), {
+          groupInstanceId: 'c',
+          rebalanceTimeout: 5000,
+        })
+        expect(cNext).toMatchObject({
+          generationId: 4,
+          leaderId: cNext.memberId,
+        })
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    test('cancels the pending-SyncGroup deadline once all members sync', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      const setTimeoutSpy = jest.spyOn(global, 'setTimeout')
+      const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout')
+      try {
         const { a, b } = await completingPairTimed()
+        const deadlineHandle = setTimeoutSpy.mock.results.at(-1).value
+        expect(jest.getTimerCount()).toBe(1)
+        clearTimeoutSpy.mockClear()
+
         const bSync = await followerSync(b)
         await sync(a.broker, {
           memberId: a.memberId,
@@ -923,6 +966,8 @@ describe('ClassicGroupCoordinator', () => {
           ],
         })
         await expect(bSync.promise).resolves.toMatchObject({ memberAssignment: PLAN_B })
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(deadlineHandle)
+        expect(jest.getTimerCount()).toBe(0)
 
         await jest.advanceTimersByTimeAsync(10000)
         expect(coordinator.describe()).toMatchObject({
@@ -931,6 +976,43 @@ describe('ClassicGroupCoordinator', () => {
         })
         expect(coordinator.describe().members).toHaveLength(2)
       } finally {
+        clearTimeoutSpy.mockRestore()
+        setTimeoutSpy.mockRestore()
+        jest.useRealTimers()
+      }
+    })
+
+    test('cancels the pending-SyncGroup deadline handle directly on rebalance and on unload while a deadline remains pending', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      const setTimeoutSpy = jest.spyOn(global, 'setTimeout')
+      const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout')
+      try {
+        await completingPairTimed()
+        const rebalanceDeadlineHandle = setTimeoutSpy.mock.results.at(-1).value
+        expect(jest.getTimerCount()).toBe(1)
+        clearTimeoutSpy.mockClear()
+
+        const cJoin = watch(join(client(), { groupInstanceId: 'c', rebalanceTimeout: 5000 }))
+        await coordinator.whenAccepted(
+          'JoinGroup',
+          ({ groupInstanceId }) => groupInstanceId === 'c'
+        )
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(rebalanceDeadlineHandle)
+        await coordinator.close()
+        await expect(cJoin.promise).rejects.toThrow()
+
+        coordinator = new ClassicGroupCoordinator({ groupId: GROUP })
+        await completingPairTimed()
+        const unloadDeadlineHandle = setTimeoutSpy.mock.results.at(-1).value
+        expect(jest.getTimerCount()).toBe(1)
+        clearTimeoutSpy.mockClear()
+
+        coordinator.unload()
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(unloadDeadlineHandle)
+        expect(jest.getTimerCount()).toBe(0)
+      } finally {
+        clearTimeoutSpy.mockRestore()
+        setTimeoutSpy.mockRestore()
         jest.useRealTimers()
       }
     })
@@ -952,6 +1034,40 @@ describe('ClassicGroupCoordinator', () => {
       await expect(
         heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
       ).rejects.toMatchObject(notCoordinator)
+    })
+
+    test('teardown answers a request held at acceptance with 16, releases a decided reply held at reply, settles unreached queued gates with null, and releases unmatched whenAccepted observers on close', async () => {
+      const notCoordinator = { type: 'NOT_COORDINATOR_FOR_GROUP', code: 16 }
+      const a = await stableLeader()
+
+      // Acceptance-stage gate: unload releases it into accept(), which answers 16.
+      const acceptGate = coordinator.hold('Heartbeat', 'acceptance')
+      const queuedGate = coordinator.hold('LeaveGroup', 'acceptance')
+      const unmatchedObserver = coordinator.whenAccepted('LeaveGroup', () => false)
+      const acceptHb = watch(
+        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+      )
+      await acceptGate.reached
+
+      coordinator.unload()
+      await expect(acceptHb.promise).rejects.toMatchObject(notCoordinator)
+      await expect(queuedGate.reached).resolves.toBeNull()
+
+      await coordinator.close()
+      await expect(unmatchedObserver).resolves.toBeNull()
+      expect(coordinator.acceptWaiters).toHaveLength(0)
+
+      // Reply-stage gate: the answer was already decided before unload, so unload delivers it.
+      coordinator = new ClassicGroupCoordinator({ groupId: GROUP })
+      const b = await stableLeader()
+      const replyGate = coordinator.hold('Heartbeat', 'reply')
+      const replyHb = watch(
+        heartbeat(b.broker, { memberId: b.memberId, generationId: 1, groupInstanceId: 'a' })
+      )
+      await replyGate.reached
+
+      coordinator.unload()
+      await expect(replyHb.promise).resolves.toMatchObject({ errorCode: 0 })
     })
   })
 })

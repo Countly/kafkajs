@@ -825,11 +825,15 @@ says so, `groupProtocol: 'consumer'`.
   - **Real `Array` return contract and null-topic refusal for `assign()`.** In both eager and
     cooperative modes, `assign()` must return a real `Array` (`Array.isArray`) with a valid
     non-negative integer `length` and own indexed `{ memberId, memberAssignment }` rows where
-    `memberId` is a string and `memberAssignment` is a genuine `Buffer` (both `Buffer.prototype`
-    and a genuine `Uint8Array` brand), a string, or `null`/`undefined`. Overrides of a real array's
-    `map`, `forEach` or iterator are ignored. Non-array collections, objects with a custom `map`,
-    a `null`/`undefined` or non-string `memberId`, and other `memberAssignment` values (such as a
-    plain `Uint8Array`, a non-byte `TypedArray` with `Buffer.prototype`, or an object relying on
+    `memberId` is a string and `memberAssignment` is a genuine `Buffer` (a genuine `Uint8Array`
+    brand with `Buffer.prototype` in its prototype chain and no `Proxy` link before it), a string,
+    or `null`/`undefined`. A `null` or `undefined` `memberAssignment` is normalized at the outgoing
+    plan boundary to a zero-length `Buffer` (`Buffer.alloc(0)`) so SyncGroup always writes valid
+    non-null bytes matching Kafka's non-nullable `BYTES`/`COMPACT_BYTES` schema. Overrides of a
+    real array's `map`, `forEach` or iterator are ignored. Non-array collections, objects with a
+    custom `map`, a `null`/`undefined` or non-string `memberId`, and other `memberAssignment`
+    values (such as a plain `Uint8Array`, a non-byte `TypedArray` with `Buffer.prototype`, a
+    `Uint8Array` with a `Proxy` in its prototype chain, or an object relying on
     `toString`/`valueOf`), which kafkajs 2.2.4's SyncGroup encoder happened to accept or coerce,
     are now refused with a `TypeError` before `beforeSync` runs and before any SyncGroup is
     written. Sparse holes (including inherited prototype slots), invalid array lengths, and
@@ -839,11 +843,21 @@ says so, `groupProtocol: 'consumer'`.
     before `beforeSync` and SyncGroup (eager opaque assignments that are not valid
     `ConsumerProtocolAssignment` frames remain preserved). The leader captures the returned array
     in one ascending indexed pass into frozen rows and private unpooled `Buffer` storage, so
-    mutating returned rows or buffers afterwards has no effect.
+    mutating returned rows or buffers afterwards has no effect. In TypeScript,
+    `GroupMemberAssignment` is unchanged, while `Assigner.assign` now returns
+    `Promise<AssignerMemberAssignment[]>` (`memberAssignment: Buffer | string | null | undefined`),
+    so callers that invoke an `Assigner` directly through the public declaration must narrow
+    `memberAssignment` (for example with `Buffer.isBuffer(...)`) before calling `Buffer` methods.
   - **Unreadable owned partitions in cooperative mode.** A cooperative leader reads every member's
-    `ownedPartitions` before calling `assign`. A version-0 subscription and a legacy kafkajs 2.2.4
-    version-1 subscription ending cleanly right after `userData` claim nothing, and bytes after
-    valid `ownedPartitions` are ignored. Any other unreadable shape (absent or shorter than the
+    `ownedPartitions` before calling `assign`. At that leadership ownership gate, any version-0
+    header and any legacy kafkajs 2.2.4 version-1 subscription ending cleanly right after
+    `userData` are accepted as claiming nothing, and bytes after valid `ownedPartitions` are
+    ignored. Passing the ownership gate is separate from successful assignment: once `assign` runs,
+    the built-in `cooperative-sticky` assigner still decodes `topics` and `userData` and enforces
+    Kafka's non-nullable `Topics` schema, so a version-0 subscription with malformed topics
+    (including a null topic list or null topic name, which public `MemberMetadata.decode` reads as
+    an empty list) passes the ownership gate and is then rejected by `cooperative-sticky` with
+    `KafkaJSPartialMessageError`. Any other unreadable shape (absent or shorter than the
     2-byte version header, a negative version, a version of 2 or more ending after `userData`, a
     truncated count or row, or a null count or topic name) fails the round before `assign`,
     `beforeSync` and SyncGroup with a retriable `KafkaJSError` (`retriable: true`,
