@@ -2976,19 +2976,21 @@ describe('KIP-848 lost recovery through target supersession', () => {
     })
 
     try {
-      // Hold round 1's revoke hook so the client accepts a newer non-empty target [0, 1] while
-      // ownership is still open, then release so the chain enters yieldBetweenRounds with an
-      // ordinary non-withheld assignment-changed level.
-      await revokedEntered.promise
-      await waitFor(
-        () => group.groupMembership.memberEpoch === 3 && group.needsReconciliation(),
-        'client accepted newer non-empty target while revoke hook held'
-      )
-    } finally {
-      revokedRelease.release()
-    }
+      try {
+        // Hold round 1's revoke hook so the client accepts a newer non-empty target [0, 1] while
+        // ownership is still open, then release so the chain enters yieldBetweenRounds with an
+        // ordinary non-withheld assignment-changed level.
+        await revokedEntered.promise
+        await waitFor(
+          () =>
+            group.groupMembership.memberEpoch === 3 &&
+            group.groupMembership.target?.byTopicId.get(topicId)?.join(',') === '0,1',
+          'client accepted newer non-empty target while revoke hook held'
+        )
+      } finally {
+        revokedRelease.release()
+      }
 
-    try {
       await yieldEntered.promise
       expect(group.ownership.isWithheld).toBe(false)
       expect(group.authority.closed).toBe(false)
@@ -3011,6 +3013,7 @@ describe('KIP-848 lost recovery through target supersession', () => {
       expect(group.authority.closed).toBe(true)
       expect(group.needsReconciliation()).toBe(false)
     } finally {
+      revokedRelease.release()
       yieldRelease.release()
     }
 

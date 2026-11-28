@@ -675,7 +675,11 @@ module.exports = class ConsumerGroupProtocol {
 
       if (this.state === RECONCILING) {
         this.acknowledge()
-      } else if (unacknowledged && canHandleNewAssignment(this.state)) {
+      } else if (
+        this.ownership?.isWithheld &&
+        unacknowledged &&
+        canHandleNewAssignment(this.state)
+      ) {
         this.transitionTo(RECONCILING)
         this.acknowledge()
       }
