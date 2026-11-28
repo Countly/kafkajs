@@ -478,7 +478,7 @@ describe('Network > RequestQueue > pending revocation', () => {
     queue.fulfillRequest({ correlationId: h1.entry.correlationId, payload: null, size: 0 })
     queue.fulfillRequest({ correlationId: g2.entry.correlationId, payload: null, size: 0 })
 
-    expect(written).toEqual(['G0', 'H0', 'H1', 'G2', 'H2', 'H3'])
+    expect(written).toEqual(['G0', 'H0', 'G1', 'H1', 'G2', 'H2', 'H3'])
     expect(queue.pending).toHaveLength(0)
 
     queue.fulfillRequest({ correlationId: h2.entry.correlationId, payload: null, size: 0 })
