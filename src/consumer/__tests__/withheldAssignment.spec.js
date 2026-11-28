@@ -1379,12 +1379,13 @@ describe('requests queued before their write across a withhold', () => {
     membership.transitionTo('RECONCILING')
     membership.acknowledge()
     expect(membership.state).toBe('ACKNOWLEDGING')
-    const connection = membership.coordinator.connectionPool.pool[0]
+    const coordinator = membership.coordinator
+    const connection = coordinator.connectionPool.pool[0]
     const framesBefore = rig.frames('ConsumerGroupHeartbeat').length
 
     // 1. Framing fails after the real prepareAtWrite builder runs: no epoch, stays ACKNOWLEDGING, 0 frames written.
-    const origLookup = membership.coordinator.lookupRequest.bind(membership.coordinator)
-    jest.spyOn(membership.coordinator, 'lookupRequest').mockImplementationOnce((...args) => {
+    const origLookup = coordinator.lookupRequest.bind(coordinator)
+    jest.spyOn(coordinator, 'lookupRequest').mockImplementationOnce((...args) => {
       const builder = origLookup(...args)
       return (fields) => {
         const built = builder(fields)
@@ -1407,6 +1408,9 @@ describe('requests queued before their write across a withhold', () => {
     expect(rig.frames('ConsumerGroupHeartbeat')).toHaveLength(framesBefore)
 
     // 2. Synchronous socket.write throws on the real Connection: no epoch, stays ACKNOWLEDGING, 0 frames written.
+    // Restore the cached coordinator dropped by the transport failure above so the write spy intercepts
+    // ConsumerGroupHeartbeat directly rather than FindCoordinator.
+    membership.coordinator = coordinator
     jest.spyOn(connection.socket, 'write').mockImplementationOnce(() => {
       throw new Error('sync socket write failure')
     })
@@ -1738,7 +1742,7 @@ describe('requests queued before their write across a withhold', () => {
     rig.cluster.answer('JoinGroup', async (fields, record) => {
       joinHits += 1
       if (joinHits === 1) {
-        join1Arrived.resolve()
+        join1Arrived.release()
         await holdJoin1.promise
         return {
           errorCode: 79,
@@ -1760,14 +1764,11 @@ describe('requests queued before their write across a withhold', () => {
     try {
       await join1Arrived.promise
 
-      // Retire round 1, withdraw, then heal and reacquire partitions before starting younger join #2.
+      // Retire round 1 while JoinGroup #1 occupies the single in-flight slot, and queue a held
+      // Heartbeat ahead of join #2 so releasing JoinGroup #1 dispatches the Heartbeat and keeps
+      // JoinGroup #2 queued for withdrawal.
       round1Retired = true
-      group.withholdAssignment(refusal())
-      await group.applyRebalanceResult({ assignment: { [TOPIC]: [0] } }, { rebuildOffsets: true })
       expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
-
-      // JoinGroup #1 occupies the single in-flight slot; queue a held Heartbeat ahead of join #2 so
-      // releasing JoinGroup #1 dispatches the Heartbeat and keeps JoinGroup #2 queued for withdrawal.
       const blocker = rig.cluster.schedule.hold({ api: 'Heartbeat' })
       blockers.push(blocker)
       const hbSettled = group.heartbeat({ interval: 0 }).catch((error) => error)
@@ -2397,7 +2398,7 @@ describe('KIP-848 lost recovery through target supersession', () => {
       jest.spyOn(group.cluster, 'refreshMetadata').mockImplementation(async (...args) => {
         if (!gatedRefresh) {
           gatedRefresh = true
-          refreshEntered.resolve()
+          refreshEntered.release()
           await refreshRelease.promise
         }
         return origRefresh(...args)
@@ -2457,12 +2458,15 @@ describe('KIP-848 lost recovery through target supersession', () => {
         }
       })
 
-      await refreshEntered.promise
-      await waitFor(
-        () => delayedWithheldOwned.length > 0,
-        'delayed heartbeat delivering superseded target'
-      )
-      refreshRelease.release()
+      try {
+        await refreshEntered.promise
+        await waitFor(
+          () => delayedWithheldOwned.length > 0,
+          'delayed heartbeat delivering superseded target'
+        )
+      } finally {
+        refreshRelease.release()
+      }
 
       // The active LOST recovery retries under the same accepted membership and heals without stranding Fetch.
       await waitFor(
