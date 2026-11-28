@@ -779,7 +779,7 @@ module.exports = class ClassicGroupProtocol {
       assignment = ownPlan(returned)
       if (ownership) ownership.assertPlan(assignment)
 
-      if (this.logger.debugEnabled()) {
+      if (this.logger.debugEnabled?.() !== false) {
         this.logger.debug('Group assignment', {
           groupId,
           generationId,

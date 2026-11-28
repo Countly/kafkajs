@@ -28,9 +28,16 @@ const privateBytes = (value) => {
   }
 
   if (Buffer.isBuffer(value)) {
-    const sourceBuffer = getArrayBuffer.call(value)
-    const sourceOffset = getByteOffset.call(value)
-    const byteLength = getByteLength.call(value)
+    let sourceBuffer
+    let sourceOffset
+    let byteLength
+    try {
+      sourceBuffer = getArrayBuffer.call(value)
+      sourceOffset = getByteOffset.call(value)
+      byteLength = getByteLength.call(value)
+    } catch {
+      throw new TypeError('Expected a genuine Buffer')
+    }
     const backing = new ArrayBuffer(byteLength)
     if (byteLength > 0) {
       typedArraySet.call(

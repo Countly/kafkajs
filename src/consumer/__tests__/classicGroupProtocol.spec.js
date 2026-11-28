@@ -1023,6 +1023,18 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       cluster: {
         findGroupCoordinator: async () => broker,
         refreshMetadata: async () => {},
+        groupMetadata: async ({ topics }) => ({
+          brokers: [],
+          topicMetadata: topics.map((topic) => ({
+            topic,
+            topicErrorCode: 0,
+            partitionMetadata: Array.from({ length: partitions }, (_, partitionId) => ({
+              partitionId,
+              leader: 0,
+              replicas: [0],
+            })),
+          })),
+        }),
         findTopicPartitionMetadata: () =>
           Array.from({ length: partitions }, (_, partitionId) => ({
             partitionId,
@@ -1764,7 +1776,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           expect(assigner.assign).toHaveBeenCalledTimes(1)
           const passed = assigner.assign.mock.calls[0][0].members
           const badPeer = passed.find(({ memberId }) => memberId === A)
-          expect(badPeer.memberMetadata).toEqual(badMetadata ?? Buffer.alloc(0))
+          expect(badPeer.memberMetadata).toEqual(badMetadata ?? null)
         }
       )
     })
