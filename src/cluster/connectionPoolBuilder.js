@@ -240,7 +240,7 @@ module.exports = ({
      * Builds an unused private pool for an explicit known endpoint, without brokers().
      * @param {object} candidate immutable host/port hint
      * @param {{guard:Function,remaining:Function,sasl?:object,authenticationOwner?:object}} options local authority and copied SASL
-     * @returns {ConnectionPool} dedicated single-slot telemetry pool
+     * @returns {ConnectionPool} two objects, only index zero is ever connected
      * @throws {Error} invalid endpoint or expired local authority
      */
     buildTelemetry: (candidate, { guard, remaining, sasl: privateSasl, authenticationOwner }) => {
@@ -250,8 +250,6 @@ module.exports = ({
       const pool = new ConnectionPool({
         host: candidate.host,
         port: candidate.port,
-        role: 'telemetry',
-        poolSize: 1,
         ssl,
         sasl: privateSasl,
         authenticationOwner,

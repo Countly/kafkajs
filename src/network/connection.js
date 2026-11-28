@@ -1247,10 +1247,6 @@ module.exports = class Connection {
     if (!this.isAuthenticated() && isAuthenticatedRequest(request)) {
       if (this.authenticationOwner) await this[PRIVATE.AUTHENTICATE]({ requestGuard: guard })
       else await this[PRIVATE.AUTHENTICATE]()
-      if (guard) {
-        const refusal = guard()
-        if (refusal) throw refusal
-      }
     }
 
     currentDeadline()?.check()

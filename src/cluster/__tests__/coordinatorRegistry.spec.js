@@ -1,5 +1,5 @@
-let peerOrder = (items) => items
-jest.mock('../../utils/shuffle', () => (items) => peerOrder(items))
+let mockPeerOrder = (items) => items
+jest.mock('../../utils/shuffle', () => (items) => mockPeerOrder(items))
 
 const Cluster = require('../index')
 const Broker = require('../../broker')
@@ -69,7 +69,7 @@ describe('Cluster > CoordinatorRegistry', () => {
   const clusters = []
 
   afterEach(async () => {
-    peerOrder = (items) => items
+    mockPeerOrder = (items) => items
     jest.restoreAllMocks()
     jest.useRealTimers()
     await Promise.all(
@@ -154,10 +154,10 @@ describe('Cluster > CoordinatorRegistry', () => {
     // Route forced attempt2 to broker 2 first so attempt2 physically writes while attemptQ is
     // still queued unwritten on broker 1.
     gDestination = { nodeId: 1, host: '127.0.0.1', port: 19092 }
-    peerOrder = (items) => [...items].reverse()
+    mockPeerOrder = (items) => [...items].reverse()
     const attempt2 = cluster.resolveCoordinator(leaseG, { force: true })
     const bindingAfterPortMove = await attempt2
-    peerOrder = (items) => items
+    mockPeerOrder = (items) => items
 
     // attempt2 wrote physically on broker 2, superseded attempt1 (already written) and revoked
     // attemptQ (queued unwritten on broker 1) BEFORE attemptQ wrote a single byte.
@@ -191,9 +191,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     await holdDelayedRefusal.arrived()
 
     gDestination = { nodeId: 99, host: '127.0.0.1', port: 19099 }
-    peerOrder = (items) => [...items].reverse()
+    mockPeerOrder = (items) => [...items].reverse()
     const bindingUnlisted = await cluster.resolveCoordinator(leaseG, { force: true })
-    peerOrder = (items) => items
+    mockPeerOrder = (items) => items
 
     expect(bindingUnlisted.nodeId).toBe(99)
     expect(bindingUnlisted.port).toBe(19099)
@@ -222,9 +222,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     const loserFailure = cluster.resolveCoordinator(leaseG, { force: true })
     await holdDelayedFailure.arrived()
 
-    peerOrder = (items) => [...items].reverse()
+    mockPeerOrder = (items) => [...items].reverse()
     const bindingStillUnlisted = await cluster.resolveCoordinator(leaseG, { force: true })
-    peerOrder = (items) => items
+    mockPeerOrder = (items) => items
     expect(bindingStillUnlisted).toBe(bindingUnlisted)
 
     holdDelayedFailure.release(
@@ -260,9 +260,9 @@ describe('Cluster > CoordinatorRegistry', () => {
       coordinatorType: COORDINATOR_TYPES.GROUP,
       key: GROUP_G,
     })
-    peerOrder = (items) => [...items].reverse()
+    mockPeerOrder = (items) => [...items].reverse()
     const bindingG2 = await cluster.resolveCoordinator(leaseG2)
-    peerOrder = (items) => items
+    mockPeerOrder = (items) => items
     expect(bindingG2.nodeId).toBe(2)
     expect(bindingG2.port).toBe(9093)
 

@@ -296,7 +296,7 @@ module.exports = class Cluster {
       metadataClusterCheck,
       metadataRecoveryRebootstrapTriggerMs,
       drainTimeout: requestTimeout,
-      onRebootstrap: () => this.coordinatorRegistry.reset(),
+      onRebootstrap: () => this.coordinatorRegistry?.reset(),
     })
     this.coordinatorRegistry = new CoordinatorRegistry({
       cluster: this,
@@ -543,7 +543,7 @@ module.exports = class Cluster {
       const args = options ? [options] : []
       const results = await Promise.allSettled([
         this.brokerPool.disconnect(...args),
-        this.coordinatorRegistry.disconnect(...args),
+        this.coordinatorRegistry?.disconnect(...args),
       ])
       const failure = results.find(({ status }) => status === 'rejected')
       if (failure) throw failure.reason

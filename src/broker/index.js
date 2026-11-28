@@ -3182,14 +3182,21 @@ module.exports = class Broker {
       this.throwIfRefused(guard)
       generation = pool.generation
       const sendOptions =
-        guard || scopedAuthority?.owner != null || scopedAuthority?.onWrite
+        scopedAuthority?.owner != null || scopedAuthority?.onWrite
           ? {
-              ...(guard ? { guard } : {}),
-              ...(scopedAuthority?.owner != null ? { owner: scopedAuthority.owner } : {}),
-              ...(scopedAuthority?.onWrite ? { onWrite: scopedAuthority.onWrite } : {}),
+              ...(guard ? { guard } : null),
+              ...(scopedAuthority.owner != null ? { owner: scopedAuthority.owner } : null),
+              ...(scopedAuthority.onWrite ? { onWrite: scopedAuthority.onWrite } : null),
             }
           : null
-      return checked(await pool.send(protocolRequest, connection, sendOptions, true))
+      return checked(
+        await pool.send(
+          protocolRequest,
+          connection,
+          sendOptions || (guard ? { guard } : null),
+          true
+        )
+      )
     } catch (e) {
       currentDeadline()?.check()
       attachFailureSource(e, { broker: this, generation })
@@ -3256,7 +3263,7 @@ module.exports = class Broker {
    */
   retireSibling(error, generation, pool = this.connectionPool) {
     if (
-      pool.pool.length <= 1 ||
+      pool.poolSize === 1 ||
       describeThrown(error, 'name') !== 'KafkaJSConnectionClosedError' ||
       this.connectionPool !== pool ||
       pool.generation !== generation
