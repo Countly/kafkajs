@@ -698,6 +698,136 @@ describe('a Fetch that crosses a withhold', () => {
     await heal(h, [0])
     await h.group.recoverFromFetch(stale, h.group.authority)
     expect(requestResync).toHaveBeenCalledTimes(1)
+
+    jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce({
+      errorCode: 0,
+      sessionId: 0,
+      responses: [{ topicName: null, topicId: ID_B, partitions: [] }],
+    })
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
+  })
+
+  test('a withhold from the untracked unknown-topic warning sink skips sibling preferred-replica state and refresh until a usable install', async () => {
+    h = await opened({ partitions: [0], knownNodes: [0, 1], fetchSessions: false })
+    const unknownWithSibling = () => ({
+      errorCode: 0,
+      sessionId: 0,
+      responses: [
+        { topicName: null, topicId: ID_B, partitions: [] },
+        {
+          topicName: TOPIC,
+          topicId: ID_A,
+          partitions: [
+            {
+              partition: 0,
+              errorCode: 0,
+              highWatermark: '5',
+              messages: [],
+              preferredReadReplica: 1,
+            },
+          ],
+        },
+      ],
+    })
+    const warn = jest.spyOn(h.group.logger, 'warn').mockImplementation((message) => {
+      if (message.includes('unknown topic id')) h.group.withholdAssignment(refusal())
+    })
+    jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce(unknownWithSibling())
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]).toBeUndefined()
+    expect(h.cluster.refreshMetadata).not.toHaveBeenCalled()
+    warn.mockRestore()
+
+    await heal(h, [0])
+    const info = jest.spyOn(h.group.logger, 'info').mockImplementation((message) => {
+      if (message.includes('Preferred read replica')) h.group.withholdAssignment(refusal())
+    })
+    jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce({
+      errorCode: 0,
+      sessionId: 0,
+      responses: [
+        {
+          topicName: TOPIC,
+          topicId: ID_A,
+          partitions: [
+            {
+              partition: 0,
+              errorCode: 0,
+              highWatermark: '5',
+              messages: [],
+              preferredReadReplica: 1,
+            },
+          ],
+        },
+      ],
+    })
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]?.[0]).toBeUndefined()
+    info.mockRestore()
+
+    await heal(h, [0])
+    jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce(unknownWithSibling())
+    expect(await h.group.fetch(NODE_ID)).toHaveLength(1)
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].nodeId).toBe(1)
+    expect(h.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
+  })
+
+  test('a withhold from the follower-fallback log sink stops routing publication until a usable install', async () => {
+    h = await opened({ partitions: [0], knownNodes: [0, 1] })
+    h.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
+      0: { nodeId: 1, expireAt: Date.now() + 60000 },
+    }
+    const routingChanged = jest.spyOn(h.group, 'routingChanged')
+    let versionAfterWithhold
+    let callsAfterWithhold
+    const info = jest.spyOn(h.group.logger, 'info').mockImplementation((message) => {
+      if (message.includes('fetching from follower')) {
+        h.group.withholdAssignment(refusal())
+        versionAfterWithhold = h.group.routingVersion
+        callsAfterWithhold = routingChanged.mock.calls.length
+      }
+    })
+
+    await expect(
+      h.group.recoverFromOffsetOutOfRange(
+        { topic: TOPIC, partition: 0, offset: '5' },
+        h.group.authority
+      )
+    ).rejects.toThrow('assignment refused')
+    expect(h.group.routingVersion).toBe(versionAfterWithhold)
+    expect(routingChanged).toHaveBeenCalledTimes(callsAfterWithhold)
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].nodeId).toBe(1)
+
+    info.mockRestore()
+    await heal(h, [0])
+    const beforeFallback = h.group.routingVersion
+    await h.group.recoverFromOffsetOutOfRange(
+      { topic: TOPIC, partition: 0, offset: '5' },
+      h.group.authority
+    )
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
+    expect(h.group.routingVersion).toBe(beforeFallback + 1)
+  })
+
+  test('a withhold from the missing-topic-ID warning sink stops subsequent partition error counters until a usable install', async () => {
+    h = await opened({ partitions: [0, 1], knownNodes: [0], fetchSessions: false })
+    jest.spyOn(h.cluster, 'topicId').mockReturnValue(undefined)
+    h.group.consecutiveFetchErrors.set(`${TOPIC}|0`, 4)
+    const warn = jest.spyOn(h.group.logger, 'warn').mockImplementation((message) => {
+      if (message.includes('consecutive fetch errors')) h.group.withholdAssignment(refusal())
+    })
+
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.consecutiveFetchErrors.size).toBe(0)
+    expect(h.cluster.refreshMetadata).not.toHaveBeenCalled()
+
+    warn.mockRestore()
+    await heal(h, [0, 1])
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.consecutiveFetchErrors.get(`${TOPIC}|0`)).toBe(1)
+    expect(h.group.consecutiveFetchErrors.get(`${TOPIC}|1`)).toBe(1)
+    expect(h.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
   })
 
   test("a withhold leaves another node's session untouched (withhold driven directly)", async () => {

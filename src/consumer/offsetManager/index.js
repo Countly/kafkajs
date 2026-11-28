@@ -555,7 +555,12 @@ module.exports = class OffsetManager {
         )
         if (lost) this.onCommitError?.(stamped)
       }
-      if (externalRefusal && !isCallDeadline(externalRefusal) && !isStaleBatch(externalRefusal)) {
+      if (
+        externalRefusal &&
+        !isCallDeadline(externalRefusal) &&
+        !isStaleBatch(externalRefusal) &&
+        (!callerRefusal || GroupOwnership.isAssignmentRefusal(callerRefusal))
+      ) {
         throw stampRefusal(externalRefusal)
       }
       if (callerRefusal) throw stampRefusal(callerRefusal)

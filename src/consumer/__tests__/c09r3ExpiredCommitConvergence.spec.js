@@ -249,14 +249,14 @@ describe('a consumer-protocol commit answered after its public call expired', ()
         api: 'ConsumerGroupHeartbeat',
         match: ({ fields }) => fields.memberEpoch < 0,
       })
-      const disconnecting = m.consumer.disconnect({ timeout: 500 })
-      await Promise.race([leave.arrived(), disconnecting])
-      await disconnecting
+      const stopping = m.consumer.stop()
+      const call = await leave.arrived()
+      expect(call.fields.memberEpoch).toBeLessThan(0)
+      await m.consumer.disconnect({ timeout: 0 })
       expect(m.runner.retirement).not.toBeNull()
-      if (leave.call) {
-        expect(leave.call.fields.memberEpoch).toBeLessThan(0)
-        leave.release()
-      }
+      expect(m.group.offsetManager.coordinator.isConnected()).toBe(false)
+      leave.release()
+      await stopping
     }
 
     test.each([

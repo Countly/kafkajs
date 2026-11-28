@@ -2636,6 +2636,7 @@ module.exports = class ConsumerGroup {
         for (const { topic, partitions } of missing) {
           for (const { partition } of partitions) {
             this.recordFetchError(topic, partition, UNKNOWN_TOPIC_ID_CODE)
+            authority.check()
           }
         }
       }
@@ -2979,6 +2980,7 @@ module.exports = class ConsumerGroup {
         memberId: this.memberId,
         topicId: unknownTopic.topicId,
       })
+      fence?.check()
       await this.refreshCluster({ fence })
       return
     }
@@ -3795,6 +3797,7 @@ module.exports = class ConsumerGroup {
         groupId: this.groupId,
         memberId: this.memberId,
       })
+      fence?.check()
       delete preferredReadReplicas[e.partition]
       this.routingChanged()
     } else if (this.topicConfigurations[e.topic]?.resetPolicy?.kind === 'none') {
