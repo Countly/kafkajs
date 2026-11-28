@@ -1376,6 +1376,7 @@ describe('requests queued before their write across a withhold', () => {
     await waitFor(() => membership.state === 'STABLE', 'a stable member')
     group.rebalanceCoordinator.heartbeatManager.stop()
 
+    membership.transitionTo('RECONCILING')
     membership.acknowledge()
     expect(membership.state).toBe('ACKNOWLEDGING')
     const connection = membership.coordinator.connectionPool.pool[0]
@@ -1756,42 +1757,55 @@ describe('requests queued before their write across a withhold', () => {
     const round1Error = new Error('round 1 retired')
     const round1 = { guard: () => (round1Retired ? round1Error : null) }
     const join1 = membership.join({ topicsSubscribed: [TOPIC], round: round1 }).catch((e) => e)
-    await join1Arrived.promise
+    try {
+      await join1Arrived.promise
 
-    // Retire round 1, withdraw, then heal and reacquire partitions before starting younger join #2.
-    round1Retired = true
-    group.withholdAssignment(refusal())
-    await group.applyRebalanceResult({ assignment: { [TOPIC]: [0] } }, { rebuildOffsets: true })
-    expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+      // Retire round 1, withdraw, then heal and reacquire partitions before starting younger join #2.
+      round1Retired = true
+      group.withholdAssignment(refusal())
+      await group.applyRebalanceResult({ assignment: { [TOPIC]: [0] } }, { rebuildOffsets: true })
+      expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
 
-    const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
-    const beforeJoin2 = rig.frames('JoinGroup').length
-    const round2 = { guard: () => null }
-    const join2 = membership.join({ topicsSubscribed: [TOPIC], round: round2 })
-    await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'younger JoinGroup #2 queued')
+      // JoinGroup #1 occupies the single in-flight slot; queue a held Heartbeat ahead of join #2 so
+      // releasing JoinGroup #1 dispatches the Heartbeat and keeps JoinGroup #2 queued for withdrawal.
+      const blocker = rig.cluster.schedule.hold({ api: 'Heartbeat' })
+      blockers.push(blocker)
+      const hbSettled = group.heartbeat({ interval: 0 }).catch((error) => error)
+      await waitFor(() => queuedRequests(group, 'Heartbeat') === 1, 'blocking Heartbeat queued')
 
-    // Release the late code 79 from join #1: it must not run assigners, store stale pendingMemberId,
-    // or overwrite join #2's pendingJoin slot.
-    const protocolSpy = jest.spyOn(membership.assigners[0], 'protocol')
-    holdJoin1.release()
-    expect(await join1).toBe(round1Error)
-    expect(membership.pendingMemberId).not.toBe('stale-handshake-id')
-    expect(protocolSpy).not.toHaveBeenCalled()
+      const beforeJoin2 = rig.frames('JoinGroup').length
+      const round2 = { guard: () => null }
+      const join2 = membership.join({ topicsSubscribed: [TOPIC], round: round2 })
+      await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'younger JoinGroup #2 queued')
 
-    // Withdraw while younger join #2 is still queued: its intact slot prepares the empty variant
-    // and writes ownedPartitions: [] instead of rejecting unwritten.
-    group.withholdAssignment(refusal())
-    expect(protocolSpy).toHaveBeenCalledTimes(1)
-    blocker.release()
-    await join2
-    await blocker.settled
+      // Release the late code 79 from join #1: it must not run assigners, store stale pendingMemberId,
+      // or overwrite join #2's pendingJoin slot.
+      const protocolSpy = jest.spyOn(membership.assigners[0], 'protocol')
+      holdJoin1.release()
+      expect(await join1).toBe(round1Error)
+      expect(membership.pendingMemberId).not.toBe('stale-handshake-id')
+      expect(protocolSpy).not.toHaveBeenCalled()
 
-    const written = rig.frames('JoinGroup').slice(beforeJoin2)
-    expect(written).toHaveLength(1)
-    const sub = membership.decodeSubscription(
-      Buffer.from(written[0].fields.groupProtocols[0].metadata, 'hex')
-    )
-    expect(sub.ownedPartitions ?? []).toEqual([])
+      await waitFor(() => blocker.call != null, 'blocking Heartbeat on the wire')
+      expect(queuedRequests(group, 'JoinGroup')).toBe(1)
+
+      // Withdraw while younger join #2 is still queued: its intact slot prepares the empty variant
+      // and writes ownedPartitions: [] instead of rejecting unwritten.
+      group.withholdAssignment(refusal())
+      expect(protocolSpy).toHaveBeenCalledTimes(1)
+      blocker.release()
+      await join2
+      await hbSettled
+
+      const written = rig.frames('JoinGroup').slice(beforeJoin2)
+      expect(written).toHaveLength(1)
+      const sub = membership.decodeSubscription(
+        Buffer.from(written[0].fields.groupProtocols[0].metadata, 'hex')
+      )
+      expect(sub.ownedPartitions ?? []).toEqual([])
+    } finally {
+      holdJoin1.release()
+    }
   })
 })
 
@@ -2350,7 +2364,7 @@ describe('KIP-848 lost recovery through target supersession', () => {
     async (_, mode, expectedAssigned) => {
       const groups = captureGroups()
       rig = await CloseRig.open({ protocol: 'consumer', partitions: 2 })
-      const consumer = rig.consumer({ heartbeatInterval: 50 })
+      const consumer = rig.consumer()
       const lostEvents = []
       let lostHooks = 0
       consumer.on(consumer.events.PARTITIONS_LOST, ({ payload }) => lostEvents.push(payload))
@@ -2480,7 +2494,7 @@ describe('KIP-848 lost recovery through target supersession', () => {
   test('an ordinary non-withheld KIP-848 LOST recovery installs normally without supersession abort', async () => {
     const groups = captureGroups()
     rig = await CloseRig.open({ protocol: 'consumer', partitions: 2 })
-    const consumer = rig.consumer({ heartbeatInterval: 50 })
+    const consumer = rig.consumer()
     const lostEvents = []
     consumer.on(consumer.events.PARTITIONS_LOST, ({ payload }) => lostEvents.push(payload))
     await consumer.connect()
