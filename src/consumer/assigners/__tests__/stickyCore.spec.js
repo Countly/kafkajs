@@ -592,6 +592,53 @@ describe('Consumer > assigners > stickyCore > an older tie beside a newer claim'
     }
   )
 
+  /**
+   * Three members claiming x-0: `newest` at generation 9, the other two tied at generation 2.
+   * The newest lists the partition twice, in one owned row or in two.
+   * @param {string} newest
+   * @param {'one row'|'two rows'} form
+   * @returns {object[]} the members in member-id order
+   */
+  const repeating = (newest, form) =>
+    ['member-a', 'member-b', 'member-c'].map((id) => {
+      if (id !== newest) return member(id, { topics: ['x'], owned: { x: [0] }, generationId: 2 })
+      const claimant = member(id, { topics: ['x'], generationId: 9 })
+      claimant.ownedPartitions =
+        form === 'one row'
+          ? [{ topic: 'x', partitions: [0, 0] }]
+          : [
+              { topic: 'x', partitions: [0] },
+              { topic: 'x', partitions: [0] },
+            ]
+      return claimant
+    })
+
+  test.each(
+    ['member-a', 'member-b', 'member-c'].flatMap((newest) =>
+      ['one row', 'two rows'].flatMap((form) =>
+        ['as listed', 'reversed'].map((order) => [newest, form, order])
+      )
+    )
+  )(
+    'lets %s, the newest claimant, keep a partition it lists twice in %s, members %s',
+    (newest, form, order) => {
+      const members = repeating(newest, form)
+      if (order === 'reversed') members.reverse()
+
+      const assignment = assignSticky({
+        partitionsPerTopic: { x: partitions(1) },
+        members,
+        tiesYieldToNewerClaims: true,
+      })
+
+      expect(plain(assignment)).toEqual({
+        'member-a': newest === 'member-a' ? { x: [0] } : {},
+        'member-b': newest === 'member-b' ? { x: [0] } : {},
+        'member-c': newest === 'member-c' ? { x: [0] } : {},
+      })
+    }
+  )
+
   test.each(ORDERS)(
     "keeps Java's behaviour by default: the older tie still stops the newest claimant keeping it, members %s",
     (_order, members) => {

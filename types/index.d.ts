@@ -583,22 +583,18 @@ export type GroupState = {
 export type Assigner = {
   name: string
   version: number
-  assign(group: {
-    members: GroupMember[]
-    topics: string[]
-    /** Sorted union; topics remains the leader's own subscription. */
-    groupTopics?: string[]
-    /** Authoritative when present; an absent name has no partitions. */
-    groupTopicMetadata?: ReadonlyMap<string, PartitionMetadata[]>
-  }): Promise<GroupMemberAssignment[]>
   /**
    * Under the cooperative protocol the leader checks the returned plan against the partitions the
    * members report owning, and refuses one that puts a partition in two assignments, or gives a
    * partition to a member that does not report owning it while another member does. To move a
-   * partition, leave it out this round. Withholding, and keeping a partition with any one member
-   * that reports owning it, are always allowed; when several report owning it, the assigner chooses
-   * which one keeps it (for example by `generationId` or its own userData). The leader does not
-   * rank claims, and the built-in `cooperative-sticky` assigner has no exemption.
+   * partition, leave it out of every assignment this round: its owner sees it missing, revokes it
+   * and rejoins, and the next round can assign it. Withholding, and keeping a partition with any
+   * one member that reports owning it, are always allowed. When several members report owning it,
+   * the assigner chooses which one keeps it; to favour the live owner, rank them by a member's
+   * `generationId` when it is 0 or more (-1 means the subscription carries none) and otherwise by
+   * the assigner's own userData, as the built-in `cooperative-sticky` assigner does. The leader
+   * does not rank claims, and the built-in assigner has no exemption. The leader checks and sends
+   * its own copy of the returned array, so changing it after `assign` resolves has no effect.
    */
   assign(group: {
     members: GroupMember[]

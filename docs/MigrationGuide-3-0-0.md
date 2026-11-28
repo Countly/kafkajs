@@ -782,9 +782,10 @@ says so, `groupProtocol: 'consumer'`.
   given everything up before it rejoins — and the cooperative algorithm never hands a partition to a
   new member while another member still owns it; the partition either stays with one member that
   reports owning it or waits a round until its owner has revoked it. It also withholds a partition
-  that two members claim in the same generation, which is what happens when one of them is working
-  from a membership it has already lost: neither gets it for a round, and the follow-up round hands
-  it to whichever member is still in the group. Going straight to deploy 2 splits the group with
+  that two members claim at the highest generation any member claims it in, which is what happens
+  when one of them is working from a membership it has already lost: neither gets it for a round,
+  and the follow-up round hands it to whichever member is still in the group. A tie at an older
+  generation does not stop a member that claims the partition at a newer one from keeping it. Going straight to deploy 2 splits the group with
   `INCONSISTENT_GROUP_PROTOCOL` until the rollout finishes.
 
   The group leader computes every plan, so in a rolling upgrade or a mixed group the client version

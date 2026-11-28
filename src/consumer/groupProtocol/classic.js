@@ -2,6 +2,7 @@ const partitionMetadata = require('../assigners/partitionMetadata')
 const sharedPromiseTo = require('../../utils/sharedPromiseTo')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
+const Encoder = require('../../protocol/encoder')
 const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
 const {
   KafkaJSNonRetriableError,
@@ -47,22 +48,35 @@ const losesCoordinator = (error) =>
   isStaleCoordinator(error)
 
 /**
- * The leader's own copy of the plan an assigner returned: new rows, each assignment `Buffer`
- * copied, so the plan that is checked and written cannot change after `assign` returns. Any other
- * non-null assignment becomes the bytes the encoder writes for it, its string in UTF-8, so every
- * byte that is sent is checked.
+ * The leader's own copy of the plan an assigner returned, read once and synchronously: a new
+ * plain array of new rows, built by index so no `map`, iterator or species of the returned array
+ * runs, with each assignment `Buffer` copied, so nothing the assigner keeps can change the plan
+ * that is checked and written. A member id is kept in the form the request writes it
+ * (`Encoder.sentForm`), and any other non-null assignment becomes the bytes the encoder writes for
+ * it, its string in UTF-8, so the check sees exactly what is sent.
  * @param {Array<{ memberId: string, memberAssignment: Buffer|string|null }>} rows as returned
  * @returns {Array<{ memberId: string, memberAssignment: Buffer|null }>}
+ * @throws {TypeError} when `rows` is not an array, which no SyncGroup encoder can write
  */
-const ownPlan = (rows) =>
-  rows.map(({ memberId, memberAssignment }) => ({
-    memberId,
-    memberAssignment: Buffer.isBuffer(memberAssignment)
-      ? Buffer.from(memberAssignment)
-      : memberAssignment == null
-        ? memberAssignment
-        : Buffer.from(String(memberAssignment), 'utf8'),
-  }))
+const ownPlan = (rows) => {
+  if (!Array.isArray(rows)) {
+    throw new TypeError('A partition assigner must return an array of member assignments')
+  }
+
+  const plan = new Array(rows.length)
+  for (let index = 0; index < plan.length; index++) {
+    const { memberId, memberAssignment } = rows[index]
+    plan[index] = {
+      memberId: Encoder.sentForm(memberId),
+      memberAssignment: Buffer.isBuffer(memberAssignment)
+        ? Buffer.from(memberAssignment)
+        : memberAssignment == null
+          ? memberAssignment
+          : Buffer.from(String(memberAssignment), 'utf8'),
+    }
+  }
+  return plan
+}
 
 /**
  * Membership over the classic JoinGroup/SyncGroup protocol.
@@ -598,9 +612,7 @@ module.exports = class ClassicGroupProtocol {
     const groupTopics = [
       ...new Set([
         ...topicsSubscribed,
-        ...members.flatMap(
-          ({ memberMetadata }) => this.decodeSubscription(memberMetadata)?.topics ?? []
-        ),
+        ...members.flatMap(({ memberMetadata }) => MemberMetadata.readTopics(memberMetadata)),
       ]),
     ].sort()
     const own = new Set(topicsSubscribed)
@@ -764,8 +776,9 @@ module.exports = class ClassicGroupProtocol {
    * sees the members, so an assigner that edits its input cannot change what its plan is checked
    * against.
    *
-   * Only the owned partitions are read. A member whose subscription carries none - a v0
-   * subscription, or one this member cannot decode - claims nothing.
+   * Only the owned partitions are read (`MemberMetadata.readOwnedPartitions`), so a field after
+   * them, such as the rack, cannot block a plan. A member whose subscription carries none - a v0
+   * subscription, or one shorter than its version header - claims nothing.
    *
    * @private
    * @param {Array<{memberId: string, memberMetadata: Buffer}>} members the JoinGroup members
@@ -775,23 +788,9 @@ module.exports = class ClassicGroupProtocol {
     return new OwnedPartitionClaims(
       members.map(({ memberId, memberMetadata }) => ({
         memberId,
-        ownedPartitions: this.decodeSubscription(memberMetadata)?.ownedPartitions,
+        ownedPartitions: MemberMetadata.readOwnedPartitions(memberMetadata),
       }))
     )
-  }
-
-  /**
-   * Decodes one member's subscription, tolerating a buffer this client did not write.
-   * @private
-   * @param {Buffer} memberMetadata
-   * @returns {Object|null} null when the buffer carries no readable version header
-   */
-  decodeSubscription(memberMetadata) {
-    // Two bytes is the version header every version of the subscription starts with; anything
-    // shorter cannot be decoded and belongs to a member whose ownership is simply unknown.
-    return memberMetadata && memberMetadata.length >= 2
-      ? MemberMetadata.decode(memberMetadata)
-      : null
   }
 
   /**

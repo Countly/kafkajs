@@ -122,8 +122,10 @@ class MembersByLoad {
  * partitions leaves members claiming partitions that no longer exist.
  *
  * Java keeps a partition marked as doubly claimed even after a newer generation claims it, so a
- * stale tie still stops the newest claimant keeping it. With `tiesYieldToNewerClaims` a newer
- * claim clears the mark, and only a tie at the highest generation remains, in any member order.
+ * stale tie still stops the newest claimant keeping it, and it marks a partition one member lists
+ * twice as doubly claimed too. With `tiesYieldToNewerClaims` a newer claim clears the mark and a
+ * member repeating its own claim changes nothing, so only a tie between two members at the
+ * highest generation remains, in any member order.
  *
  * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java
  * @param {object} input
@@ -183,6 +185,10 @@ const resolveOwnership = ({ members, partitionsPerTopic, tiesYieldToNewerClaims 
         if (other === undefined) {
           mine.add(key)
           owner.set(key, memberId)
+          continue
+        }
+
+        if (tiesYieldToNewerClaims && other === memberId) {
           continue
         }
 
@@ -965,8 +971,9 @@ class PartitionMovements {
  * @param {{[topic: string]: number[]}} input.partitionsPerTopic every partition of every topic
  *   any member subscribes to
  * @param {StickyMember[]} input.members
- * @param {boolean} [input.tiesYieldToNewerClaims=false] a newer claim ends an older tie, so the
- *   newest claimant can keep the partition; the eager assigner keeps Java's behaviour
+ * @param {boolean} [input.tiesYieldToNewerClaims=false] a newer claim ends an older tie and a
+ *   member's repeated claim is one claim, so the newest claimant can keep the partition; the eager
+ *   assigner keeps Java's behaviour
  * @returns {Map<string, {[topic: string]: number[]}>} one entry per member, including members
  *   that end up with nothing
  * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java

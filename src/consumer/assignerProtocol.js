@@ -98,6 +98,44 @@ const MemberMetadata = {
 
     return metadata
   },
+
+  /**
+   * Reads only the topics of a subscription, as kafkajs 2.2.4 did, so nothing written after them
+   * can make the read fail.
+   * @param {Buffer|null|undefined} buffer
+   * @returns {string[]} none when the buffer is shorter than its version header
+   * @throws {import('../errors').KafkaJSPartialMessageError} when the topic list itself is cut short
+   */
+  readTopics(buffer) {
+    if (buffer == null || buffer.length < 2) return []
+    const decoder = new Decoder(buffer)
+    decoder.readInt16()
+    return decoder.readArray((d) => d.readString())
+  },
+
+  /**
+   * Reads only the partitions a subscription reports owning: the topics and the length-prefixed
+   * userData are skipped, and nothing after the owned partitions is read. Version-guided and
+   * bytes-limited as `decode` is, so a version-0 subscription, or a version-1 one written without
+   * the field, owns nothing.
+   * @param {Buffer|null|undefined} buffer
+   * @returns {Array<{topic: string, partitions: number[]}>}
+   * @throws {import('../errors').KafkaJSPartialMessageError} when a field up to and including the
+   *   owned partitions is cut short
+   */
+  readOwnedPartitions(buffer) {
+    if (buffer == null || buffer.length < 2) return []
+    const decoder = new Decoder(buffer)
+    const version = decoder.readInt16()
+    decoder.readArray((d) => d.readString())
+    decoder.readBytes()
+    if (version < 1 || !decoder.canReadInt32()) return []
+
+    return decoder.readArray((d) => ({
+      topic: d.readString(),
+      partitions: d.readArray((p) => p.readInt32()),
+    }))
+  },
 }
 
 const MemberAssignment = {

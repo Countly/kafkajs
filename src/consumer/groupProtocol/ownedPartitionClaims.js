@@ -1,3 +1,4 @@
+const Encoder = require('../../protocol/encoder')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { readAssignmentRows } = require('../assignmentRows')
 
@@ -8,7 +9,8 @@ const { readAssignmentRows } = require('../assignmentRows')
  *
  * The leader reads only each subscription's `OwnedPartitions` (a version-0 subscription claims
  * nothing): no `GenerationId`, no userData and no protocol name. Which of several claimants keeps
- * a partition is the assigner's choice, since only the assigner can read its own metadata.
+ * a partition is the assigner's choice, since only the assigner can read its own metadata. Member
+ * ids are compared in the form the request writes them (`Encoder.sentForm`).
  *
  * - R1: a partition may be in only one member's assignment.
  * - R2: a partition that some member claims may go only to a member that claims it.
@@ -28,18 +30,26 @@ class OwnedPartitionClaims {
    *   joined member, with the owned partitions its subscription reported
    */
   constructor(members) {
-    /** @type {Map<string, Map<number, Set<string>>>} topic, then partition, to its claimants */
+    /**
+     * Topic, then partition, to its one claimant's id, or to a set once a second member claims it.
+     * @type {Map<string, Map<number, string|Set<string>>>}
+     */
     this.claimants = new Map()
 
     for (const { memberId, ownedPartitions } of members) {
+      const member = Encoder.sentForm(memberId)
+
       for (const { topic, partitions } of ownedPartitions || []) {
+        if (!partitions || partitions.length === 0) continue
         let byPartition = this.claimants.get(topic)
         if (byPartition === undefined) this.claimants.set(topic, (byPartition = new Map()))
 
-        for (const partition of partitions || []) {
-          const claimants = byPartition.get(partition)
-          if (claimants === undefined) byPartition.set(partition, new Set([memberId]))
-          else claimants.add(memberId)
+        for (const partition of partitions) {
+          const claimed = byPartition.get(partition)
+          if (claimed === undefined) byPartition.set(partition, member)
+          else if (typeof claimed === 'string') {
+            if (claimed !== member) byPartition.set(partition, new Set([claimed, member]))
+          } else claimed.add(member)
         }
       }
     }
@@ -48,10 +58,11 @@ class OwnedPartitionClaims {
   /**
    * Refuses a plan that breaks R1 or R2.
    * @param {Array<{ memberId: string, memberAssignment: Buffer|null }>} plan the rows the leader
-   *   sends; every topic row of each assignment is checked, repeated rows included
+   *   sends, with member ids in their written form; every topic row of each assignment is
+   *   checked, repeated rows included
    * @returns {void}
-   * @throws {KafkaJSNonRetriableError} naming the topic, the partition, the receiving member and
-   *   the other member involved
+   * @throws {KafkaJSNonRetriableError} naming the topic, the partition, the receiving member, the
+   *   member that also receives it or still owns it, and every member that claims it
    * @throws {import('../../errors').KafkaJSPartialMessageError} for a truncated assignment
    */
   assertPlan(plan) {
@@ -62,19 +73,21 @@ class OwnedPartitionClaims {
       const rows = Buffer.isBuffer(memberAssignment) ? readAssignmentRows(memberAssignment) : null
 
       for (const { topic, partitions } of (rows && rows.topics) || []) {
-        let byPartition = holders.get(topic)
-        if (byPartition === undefined) holders.set(topic, (byPartition = new Map()))
+        if (!partitions || partitions.length === 0) continue
+        let held = holders.get(topic)
+        if (held === undefined) holders.set(topic, (held = new Map()))
+        const claimed = this.claimants.get(topic)
 
-        for (const partition of partitions || []) {
-          const holder = byPartition.get(partition)
+        for (const partition of partitions) {
+          const claimants = claimed?.get(partition)
+          const holder = held.get(partition)
           if (holder !== undefined && holder !== memberId) {
-            throw refusal(topic, partition, memberId, `${holder} is assigned it too`)
+            throw refusal(topic, partition, memberId, `${holder} is assigned it too`, claimants)
           }
-          byPartition.set(partition, memberId)
+          held.set(partition, memberId)
 
-          const claimants = this.claimants.get(topic)?.get(partition)
-          if (claimants !== undefined && !claimants.has(memberId)) {
-            const owners = [...claimants].sort()
+          if (claimants !== undefined && !isClaimant(claimants, memberId)) {
+            const owners = sorted(claimants)
             throw refusal(
               topic,
               partition,
@@ -89,15 +102,32 @@ class OwnedPartitionClaims {
 }
 
 /**
+ * @param {string|Set<string>} claimants
+ * @param {string} memberId
+ * @returns {boolean}
+ */
+const isClaimant = (claimants, memberId) =>
+  typeof claimants === 'string' ? claimants === memberId : claimants.has(memberId)
+
+/**
+ * @param {string|Set<string>} claimants
+ * @returns {string[]} the claimants' ids in ascending order
+ */
+const sorted = (claimants) => (typeof claimants === 'string' ? [claimants] : [...claimants].sort())
+
+/**
  * @param {string} topic
  * @param {number} partition
  * @param {string} memberId
  * @param {string} reason
+ * @param {string|Set<string>} [claimants] named after the reason when given
  * @returns {KafkaJSNonRetriableError}
  */
-const refusal = (topic, partition, memberId, reason) =>
+const refusal = (topic, partition, memberId, reason, claimants) =>
   new KafkaJSNonRetriableError(
-    `Cooperative rebalance would assign ${topic}-${partition} to ${memberId} while ${reason}; leave a partition out of every assignment until its owner has revoked it`
+    `Cooperative rebalance would assign ${topic}-${partition} to ${memberId} while ${reason}${
+      claimants === undefined ? '' : `, and ${sorted(claimants).join(', ')} report owning it`
+    }; leave a partition out of every assignment until its owner has revoked it`
   )
 
 module.exports = OwnedPartitionClaims

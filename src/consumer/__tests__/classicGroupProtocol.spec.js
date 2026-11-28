@@ -2,6 +2,8 @@ const fs = require('fs')
 const path = require('path')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const Encoder = require('../../protocol/encoder')
+const Decoder = require('../../protocol/decoder')
+const { ClassicGroupCoordinator } = require('../../../testHelpers/classicGroupCoordinator')
 const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
 const { createFakeCoordinator, trackFixtures } = require('./fixtures/fetchHarness')
 const ClassicGroupProtocol = require('../groupProtocol/classic')
@@ -980,8 +982,9 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
    *   counted from 1; the plain selection of `selected` when absent
    * @param {(broker: object) => void} [options.prepare] called with the real broker before the round
    * @param {number} [options.partitions=0] how many partitions the cluster knows for each topic
-   * @returns {Promise<{ outcome: Promise<object>, bodyOf: Function, protocol: ClassicGroupProtocol }>}
-   *   the round's result, the reader of the frames written and the member
+   * @returns {Promise<{ outcome: Promise<object>, bodyOf: Function, protocol: ClassicGroupProtocol,
+   *   beforeSync: jest.Mock }>} the round's result, the reader of the frames written, the member
+   *   and the `beforeSync` callback the round was given
    */
   const roundSelecting = async (
     assigners,
@@ -1018,14 +1021,15 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       instrumentationEmitter: new InstrumentationEventEmitter(),
       logger: newLogger(),
     })
+    const beforeSync = jest.fn()
     const outcome = protocol.rebalance({
       topics: TOPICS,
       topicsSubscribed: TOPICS,
-      beforeSync: () => {},
+      beforeSync,
       round: realRound(),
     })
     outcome.catch(() => {})
-    return { outcome, bodyOf, protocol }
+    return { outcome, bodyOf, protocol, beforeSync }
   }
 
   it('keeps only the selected assigner once the join is installed, not the offers and the metadata they copied', async () => {
@@ -1128,12 +1132,14 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
 
     /**
      * One member's subscription to `TOPIC`.
-     * @param {{ owned?: number[], version?: number, generation?: number, userData?: Buffer }} [claim]
-     *   `generation` is written from version 2 on
+     * @param {{ owned?: number[], ownedRows?: number[][], version?: number, generation?: number,
+     *   userData?: Buffer }} [claim] `ownedRows` writes one owned row of `TOPIC` per entry, `owned`
+     *   is one row; `generation` is written from version 2 on
      * @returns {Buffer}
      */
     const subscription = ({
       owned = [],
+      ownedRows = [owned],
       version = 3,
       generation = -1,
       userData = Buffer.alloc(0),
@@ -1142,7 +1148,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         version,
         topics: [TOPIC],
         userData,
-        ownedPartitions: [{ topic: TOPIC, partitions: owned }],
+        ownedPartitions: ownedRows.map((partitions) => ({ topic: TOPIC, partitions })),
         generationId: generation,
       })
 
@@ -1163,9 +1169,23 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         }),
       }))
 
-    /** @returns {Buffer} the bytes the SyncGroup request writes for one plan row */
-    const written = ({ memberId, memberAssignment }) =>
-      new Encoder().writeString(memberId).writeBytes(memberAssignment).buffer
+    /**
+     * Reads the plan rows out of a SyncGroup v3 request body (the version this harness's
+     * coordinator negotiates): group id, generation, member id and instance id, then the rows.
+     * @param {Buffer} body the request body without its header
+     * @returns {{ memberId: string, memberAssignment: Buffer }[]} every row, in written order
+     */
+    const sentRows = (body) => {
+      const decoder = new Decoder(body)
+      decoder.readString()
+      decoder.readInt32()
+      decoder.readString()
+      decoder.readString()
+      return decoder.readArray((row) => ({
+        memberId: row.readString(),
+        memberAssignment: row.readBytes(),
+      }))
+    }
 
     /** @returns {object} a cooperative assigner offering `name` whose plan is `rows` */
     const returning = (name, rows) => ({
@@ -1203,17 +1223,34 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       })
     }
 
+    /**
+     * Asserts that the round succeeded, ran `beforeSync` once, and wrote exactly `rows`, in order,
+     * as its SyncGroup plan: the same row count, member ids and assignment bytes.
+     * @param {Promise<{ outcome: Promise<object>, bodyOf: Function, beforeSync: jest.Mock }>} round
+     * @param {{ memberId: string, memberAssignment: Buffer }[]} rows
+     * @returns {Promise<void>}
+     */
     const expectWritten = async (round, rows) => {
-      const { outcome, bodyOf } = await round
+      const { outcome, bodyOf, beforeSync } = await round
       await outcome
-      const { body } = bodyOf(apiKeys.SyncGroup)
-      for (const row of rows) expect(body.includes(written(row))).toBe(true)
+      expect(beforeSync).toHaveBeenCalledTimes(1)
+      expect(sentRows(bodyOf(apiKeys.SyncGroup).body)).toEqual(
+        rows.map(({ memberId, memberAssignment }) => ({ memberId, memberAssignment }))
+      )
     }
 
+    /**
+     * Asserts that the round failed with a `KafkaJSNonRetriableError` carrying `message`, before
+     * `beforeSync` ran and before any SyncGroup was written.
+     * @param {Promise<{ outcome: Promise<object>, bodyOf: Function, beforeSync: jest.Mock }>} round
+     * @param {string|RegExp} message
+     * @returns {Promise<void>}
+     */
     const expectRefused = async (round, message) => {
-      const { outcome, bodyOf } = await round
+      const { outcome, bodyOf, beforeSync } = await round
       await expect(outcome).rejects.toThrow(message)
       await expect(outcome).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(beforeSync).not.toHaveBeenCalled()
       expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
     }
 
@@ -1224,7 +1261,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
     describe('any one claimant may keep a partition several members claim', () => {
       const claims = {
         [A]: { owned: [0], generation: -1, userData: generationData(9) },
-        [B]: { owned: [0], generation: -1, userData: Buffer.from('not a generation') },
+        [B]: { owned: [0], generation: -1, userData: Buffer.from([1, 2, 3]) },
       }
 
       test.each(
@@ -1245,19 +1282,32 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
     })
 
     describe('a custom assigner may keep a partition with a member whose generation only its userData holds', () => {
+      // The leader's member is on version 1 with generation 9 in its userData; whichever member the
+      // plan keeps the partition with, generation ranking plays no part.
+      const versionTwo = { owned: [0], version: 2, generation: 5 }
+      const versionOne = { owned: [0], version: 1, userData: generationData(5) }
+
       test.each(
         inBothOrders([
-          ['a version-2 member at GenerationId 5', { owned: [0], version: 2, generation: 5 }],
-          ['another version-1 member', { owned: [0], version: 1, userData: generationData(5) }],
+          ['the version-1 member, beside a version-2 member at GenerationId 5', versionTwo, A],
+          ['the version-2 member at GenerationId 5, the older claim by userData', versionTwo, B],
+          ['the version-1 member, beside another version-1 member', versionOne, A],
+          ['the version-1 member with the older userData generation', versionOne, B],
         ])
-      )('writes the plan beside %s, members %s', async (_label, order, other) => {
-        const rows = planOf({ [A]: [0], [B]: [] })
-        const claims = { [A]: { owned: [0], version: 1, userData: generationData(9) }, [B]: other }
-        await expectWritten(
-          leaderRound({ assigner: returning('custom', rows), name: 'custom', claims, order }),
-          rows
-        )
-      })
+      )(
+        'writes the plan that keeps the partition with %s, members %s',
+        async (_label, order, other, keeper) => {
+          const rows = planOf({ [keeper]: [0], [keeper === A ? B : A]: [] })
+          const claims = {
+            [A]: { owned: [0], version: 1, userData: generationData(9) },
+            [B]: other,
+          }
+          await expectWritten(
+            leaderRound({ assigner: returning('custom', rows), name: 'custom', claims, order }),
+            rows
+          )
+        }
+      )
     })
 
     describe('a partition its owner claims never goes to a member that does not claim it', () => {
@@ -1282,13 +1332,17 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
 
     describe('a partition is in at most one assignment', () => {
       const twice = planOf({ [A]: [0], [B]: [0] })
-      const inTwoRows = new Encoder()
-        .writeInt16(1)
-        .writeArray([
-          new Encoder().writeString(TOPIC).writeArray([1]),
-          new Encoder().writeString(TOPIC).writeArray([0]),
-        ])
-        .writeBytes(Buffer.alloc(0)).buffer
+      /**
+       * @param {number[][]} rows each a topic row of `TOPIC`, in order
+       * @returns {Buffer} a version-1 assignment that names `TOPIC` once per row
+       */
+      const topicRows = (rows) =>
+        new Encoder()
+          .writeInt16(1)
+          .writeArray(
+            rows.map((partitions) => new Encoder().writeString(TOPIC).writeArray(partitions))
+          )
+          .writeBytes(Buffer.alloc(0)).buffer
       const second = `${TOPIC}-0 to ${B} while ${A} is assigned it too`
 
       test.each(
@@ -1297,9 +1351,15 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           ['one member claims it', { [A]: [0] }, twice, second],
           ['both members claim it', { [A]: [0], [B]: [0] }, twice, second],
           [
-            'the second copy is in a repeated topic row',
+            'the second copy is in the first of two topic rows, before a later row of the topic',
             {},
-            [...planOf({ [B]: [0] }), { memberId: A, memberAssignment: inTwoRows }],
+            [...planOf({ [B]: [0] }), { memberId: A, memberAssignment: topicRows([[0], [1]]) }],
+            `${TOPIC}-0 to ${A} while ${B} is assigned it too`,
+          ],
+          [
+            'the second copy is in the first of two topic rows, before an empty one',
+            {},
+            [...planOf({ [B]: [0] }), { memberId: A, memberAssignment: topicRows([[0], []]) }],
             `${TOPIC}-0 to ${A} while ${B} is assigned it too`,
           ],
         ])
@@ -1310,6 +1370,101 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           await expectRefused(
             leaderRound({ assigner: returning('custom', rows), name: 'custom', claims, order }),
             message
+          )
+        }
+      )
+
+      test.each(ORDERS)(
+        'writes a plan that repeats a partition in two topic rows of one member, members %s',
+        async (order) => {
+          const rows = [
+            { memberId: A, memberAssignment: topicRows([[0], [0, 1]]) },
+            ...planOf({ [B]: [] }),
+          ]
+          const claims = { [A]: { owned: [0] }, [B]: {} }
+          await expectWritten(
+            leaderRound({ assigner: returning('custom', rows), name: 'custom', claims, order }),
+            rows
+          )
+        }
+      )
+
+      test.each(ORDERS)(
+        'names every member that reports owning a partition two members would receive, members %s, and writes no SyncGroup',
+        async (order) => {
+          const claims = { [C]: { owned: [0] }, [B]: { owned: [0] }, [A]: { owned: [0] } }
+          await expectRefused(
+            leaderRound({ assigner: returning('custom', twice), name: 'custom', claims, order }),
+            `${TOPIC}-0 to ${B} while ${A} is assigned it too, and ${A}, ${B}, ${C} report owning it`
+          )
+        }
+      )
+    })
+
+    describe('the leader reads nothing but topics and owned partitions from a subscription', () => {
+      /** @returns {Buffer} a version-3 subscription claiming `TOPIC` 0 whose rack is cut short */
+      const brokenRack = () => {
+        const prefix = subscription({ owned: [0], version: 2, generation: 4 })
+        const bytes = Buffer.concat([prefix, Buffer.from([0x00, 0x02, 0x61])])
+        bytes.writeInt16BE(3, 0)
+        return bytes
+      }
+
+      test.each(ORDERS)(
+        'writes a plan that keeps a partition with a member whose subscription ends in an unreadable rack, members %s',
+        async (order) => {
+          const rows = planOf({ [A]: [0], [B]: [1] })
+          const members = [
+            { memberId: A, groupInstanceId: null, metadata: brokenRack() },
+            { memberId: B, groupInstanceId: null, metadata: subscription() },
+          ]
+          if (order === 'reversed') members.reverse()
+
+          await expectWritten(
+            roundSelecting([returning('custom', rows)], 'custom', {
+              mode: COOPERATIVE,
+              partitions: 2,
+              joinAnswers: () => joinResponse({ protocolName: 'custom', members }),
+            }),
+            rows
+          )
+        }
+      )
+    })
+
+    describe('member ids are compared and written in their wire form', () => {
+      // A lone surrogate is written as U+FFFD, so both spellings name one member on the wire.
+      const WRITTEN = 'golden-member-�'
+      const UNPAIRED = 'golden-member-\uD800'
+
+      test.each(ORDERS)(
+        'writes a plan that keeps a partition with its owner under the spelling the request writes as its id, members %s',
+        async (order) => {
+          const rows = planOf({ [UNPAIRED]: [0], [B]: [1] })
+          await expectWritten(
+            leaderRound({
+              assigner: returning('custom', rows),
+              name: 'custom',
+              claims: { [WRITTEN]: { owned: [0] }, [B]: {} },
+              order,
+            }),
+            planOf({ [WRITTEN]: [0], [B]: [1] })
+          )
+        }
+      )
+
+      test.each(ORDERS)(
+        'writes a plan that gives a free partition to both spellings of one member, members %s',
+        async (order) => {
+          const rows = planOf({ [UNPAIRED]: [0] }).concat(planOf({ [WRITTEN]: [0, 1] }))
+          await expectWritten(
+            leaderRound({
+              assigner: returning('custom', rows),
+              name: 'custom',
+              claims: { [WRITTEN]: {}, [B]: {} },
+              order,
+            }),
+            planOf({ [WRITTEN]: [0] }).concat(planOf({ [WRITTEN]: [0, 1] }))
           )
         }
       )
@@ -1337,7 +1492,18 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
     })
 
     describe('the built-in cooperative-sticky assigner passes the same check by construction', () => {
+      /**
+       * @param {{[memberId: string]: number[]|null}} byMember
+       * @returns {object[]} the rows the built-in assigner returns, which encode version 3
+       */
       const sent = (byMember) => planOf(byMember, 3)
+      /**
+       * A leader round run by a fresh built-in assigner over `partitions` partitions of `TOPIC`.
+       * @param {object} claims as for `leaderRound`
+       * @param {string} order one of `ORDERS`
+       * @param {number} partitions
+       * @returns {Promise<object>} the round, for `expectWritten` or `expectRefused`
+       */
       const builtInRound = (claims, order, partitions) =>
         leaderRound({
           assigner: cooperativeSticky({ cluster: {} }),
@@ -1377,20 +1543,130 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             1,
             sent({ [A]: null, [B]: null, [C]: [0] }),
           ],
+          [
+            'the newest claimant keeps the partition past an older tie though it lists it twice',
+            {
+              [A]: { owned: [0], generation: 2 },
+              [B]: { owned: [0], generation: 2 },
+              [C]: { owned: [0, 0], generation: 9 },
+            },
+            1,
+            sent({ [A]: null, [B]: null, [C]: [0] }),
+          ],
+          [
+            'the newest claimant keeps the partition past an older tie though it claims it in two topic rows',
+            {
+              [A]: { owned: [0], generation: 2 },
+              [B]: { owned: [0], generation: 2 },
+              [C]: { ownedRows: [[0], [0]], generation: 9 },
+            },
+            1,
+            sent({ [A]: null, [B]: null, [C]: [0] }),
+          ],
         ])
       )('writes its plan when %s, members %s', async (_label, order, claims, partitions, rows) => {
         await expectWritten(builtInRound(claims, order, partitions), rows)
       })
 
       test.each(ORDERS)(
-        'writes the tied partition to exactly one member the next round, once both revoked it, members %s',
+        'withholds a tied partition from both members, then writes it to exactly one after both revoke it and rejoin, joining %s',
         async (order) => {
-          const claims = { [A]: { generation: 6 }, [B]: { generation: 6 } }
-          const { outcome, bodyOf } = await builtInRound(claims, order, 1)
-          await outcome
-          const { body } = bodyOf(apiKeys.SyncGroup)
-          const holders = [A, B].filter((id) => body.includes(written(sent({ [id]: [0] })[0])))
-          expect(holders).toHaveLength(1)
+          jest.useFakeTimers({ now: 0, doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+          const coordinator = new ClassicGroupCoordinator({
+            groupId: GROUP_ID,
+            initialRebalanceDelay: 1000,
+          })
+          try {
+            /** @returns {ClassicGroupProtocol} a cooperative static member claiming `TOPIC` 0 */
+            const member = (groupInstanceId) => {
+              const { broker } = coordinator.connect()
+              const protocol = new ClassicGroupProtocol({
+                cluster: {
+                  findGroupCoordinator: async () => broker,
+                  refreshMetadata: async () => {},
+                  findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
+                },
+                groupId: GROUP_ID,
+                groupInstanceId,
+                sessionTimeout: SESSION_TIMEOUT,
+                rebalanceTimeout: REBALANCE_TIMEOUT,
+                assigners: [cooperativeSticky({ cluster: {} })],
+                mode: COOPERATIVE,
+                instrumentationEmitter: new InstrumentationEventEmitter(),
+                logger: newLogger(),
+              })
+              protocol.setOwned([{ topic: TOPIC, partitions: [0] }])
+              return protocol
+            }
+            const members = { a: member('a'), b: member('b') }
+            const joining = order === 'as listed' ? ['a', 'b'] : ['b', 'a']
+            const rebalance = (instance) =>
+              members[instance].rebalance({
+                topics: [TOPIC],
+                topicsSubscribed: [TOPIC],
+                beforeSync: () => {},
+                round: realRound(),
+              })
+            /** Applies an assignment the way the consumer does: narrow, then set what was applied. */
+            const apply = (instance, { assignment }) => {
+              const applied = Object.entries(assignment).map(([topic, partitions]) => ({
+                topic,
+                partitions,
+              }))
+              members[instance].narrowOwned(applied)
+              members[instance].setOwned(applied)
+            }
+            /** @returns {string[]} the members the last leader SyncGroup gave `TOPIC` 0 */
+            const holders = () => {
+              const plans = coordinator.accepted.filter(
+                ({ api, request }) =>
+                  api === 'SyncGroup' && (request.groupAssignment ?? []).length > 0
+              )
+              const { groupAssignment } = plans[plans.length - 1].request
+              return groupAssignment
+                .filter(({ memberAssignment }) =>
+                  (MemberAssignment.decode(memberAssignment).assignment[TOPIC] ?? []).includes(0)
+                )
+                .map(({ memberId }) => memberId)
+            }
+
+            // Both claim the partition at one generation, so the leader withholds it from both.
+            const first = {}
+            for (const instance of joining) {
+              first[instance] = rebalance(instance)
+              first[instance].catch(() => {})
+              await coordinator.whenAccepted(
+                'JoinGroup',
+                ({ groupInstanceId }) => groupInstanceId === instance
+              )
+            }
+            jest.advanceTimersByTime(3000)
+            for (const instance of joining) apply(instance, await first[instance])
+            expect(holders()).toEqual([])
+            expect(members.a.owned()).toEqual([])
+            expect(members.b.owned()).toEqual([])
+
+            // Both rejoin without the claim, and the leader hands the partition to one of them.
+            const joinsBefore = coordinator.accepted.filter(({ api }) => api === 'JoinGroup').length
+            const second = await Promise.all(joining.map(rebalance))
+            const rejoins = coordinator.accepted
+              .filter(({ api }) => api === 'JoinGroup')
+              .slice(joinsBefore)
+            expect(rejoins).toHaveLength(2)
+            for (const { request } of rejoins) {
+              expect(
+                MemberMetadata.readOwnedPartitions(request.groupProtocols[0].metadata)
+              ).toEqual([])
+            }
+            expect(holders()).toHaveLength(1)
+            const received = second.filter(({ assignment }) =>
+              (assignment[TOPIC] ?? []).includes(0)
+            )
+            expect(received).toHaveLength(1)
+          } finally {
+            await coordinator.close()
+            jest.useRealTimers()
+          }
         }
       )
     })
@@ -1421,6 +1697,11 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         }
       }
 
+      /**
+       * @param {object[]} rows
+       * @returns {object} the built-in assigner object with its `assign` replaced by one that
+       *   returns `rows`
+       */
       const replacedAssign = (rows) =>
         Object.assign(cooperativeSticky({ cluster: {} }), { assign: jest.fn(async () => rows) })
 
@@ -1500,7 +1781,9 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
           const assigner = returning('custom', planOf({ [A]: [0, 1], [B]: [] }))
           const plan = assigner.assign.getMockImplementation()
           assigner.assign.mockImplementation(async (group) => {
-            group.members.find(({ memberId }) => memberId === B).memberMetadata = subscription()
+            const owner = group.members.find(({ memberId }) => memberId === B)
+            owner.memberMetadata.fill(0)
+            owner.memberMetadata = subscription()
             return plan(group)
           })
           const claims = { [A]: { owned: [0] }, [B]: { owned: [1] } }
@@ -1513,6 +1796,32 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
         }
       )
 
+      /**
+       * Holds the SyncGroup send at its connection lookup, after the plan is checked and before it
+       * is encoded.
+       * @returns {{ prepare: (broker: object) => void, reached: Promise<void>,
+       *   release: () => void }} `prepare` for `leaderRound`; `reached` settles once the send is
+       *   held; `release` lets it go and may be called more than once
+       */
+      const holdingSyncGroup = () => {
+        let release
+        const held = new Promise((resolve) => (release = resolve))
+        let arrived
+        const reached = new Promise((resolve) => (arrived = resolve))
+        const prepare = (broker) => {
+          const pool = broker.connectionPool
+          const getConnectionByRequest = pool.getConnectionByRequest
+          pool.getConnectionByRequest = async (protocolRequest, ...rest) => {
+            if (protocolRequest.request.apiKey === apiKeys.SyncGroup) {
+              arrived()
+              await held
+            }
+            return getConnectionByRequest.call(pool, protocolRequest, ...rest)
+          }
+        }
+        return { prepare, reached, release }
+      }
+
       test.each(ORDERS)(
         'writes the plan it checked when the assigner changes the rows it returned while the send is held, members %s',
         async (order) => {
@@ -1522,45 +1831,68 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             memberAssignment: Buffer.from(row.memberAssignment),
           }))
           const takeover = planOf({ [B]: [0, 1] })[0].memberAssignment
-
-          let release
-          const held = new Promise((resolve) => (release = resolve))
-          let reached
-          const reachedSync = new Promise((resolve) => (reached = resolve))
-          const holdSync = (broker) => {
-            const pool = broker.connectionPool
-            const getConnectionByRequest = pool.getConnectionByRequest
-            pool.getConnectionByRequest = async (protocolRequest, ...rest) => {
-              if (protocolRequest.request.apiKey === apiKeys.SyncGroup) {
-                reached()
-                await held
-              }
-              return getConnectionByRequest.call(pool, protocolRequest, ...rest)
-            }
-          }
+          const hold = holdingSyncGroup()
           const claims = { [A]: { owned: [0] }, [B]: { owned: [1] } }
 
-          const { outcome, bodyOf } = await leaderRound({
+          const round = await leaderRound({
             assigner: returning('custom', rows),
             name: 'custom',
             claims,
             order,
-            prepare: holdSync,
+            prepare: hold.prepare,
           })
 
-          await reachedSync
-          expect(() => bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
-          rows[0].memberAssignment.fill(0)
-          rows[1].memberAssignment = takeover
-          rows.push({ memberId: C, memberAssignment: takeover })
-          release()
+          try {
+            await hold.reached
+            expect(() => round.bodyOf(apiKeys.SyncGroup)).toThrow('no request written')
+            rows[0].memberAssignment.fill(0)
+            rows[1].memberAssignment = takeover
+            rows.push({ memberId: C, memberAssignment: takeover })
+          } finally {
+            hold.release()
+          }
 
-          await expect(outcome).resolves.toMatchObject({ assignment: expect.any(Object) })
-          const { body } = bodyOf(apiKeys.SyncGroup)
-          expect(body.includes(written(checked[0]))).toBe(true)
-          expect(body.includes(written(checked[1]))).toBe(true)
-          expect(body.includes(takeover)).toBe(false)
-          expect(body.includes(C)).toBe(false)
+          await expectWritten(round, checked)
+        }
+      )
+
+      test.each(ORDERS)(
+        'writes the plan it checked when the returned array maps itself and the assigner changes what its map returned while the send is held, members %s',
+        async (order) => {
+          const rows = planOf({ [A]: [0], [B]: [1] })
+          const checked = rows.map((row) => ({
+            ...row,
+            memberAssignment: Buffer.from(row.memberAssignment),
+          }))
+          const mapped = []
+          rows.map = function (callback) {
+            const result = Array.prototype.map.call(this, callback)
+            mapped.push(result)
+            return result
+          }
+          const hold = holdingSyncGroup()
+          const claims = { [A]: { owned: [0] }, [B]: { owned: [1] } }
+
+          const round = await leaderRound({
+            assigner: returning('custom', rows),
+            name: 'custom',
+            claims,
+            order,
+            prepare: hold.prepare,
+          })
+
+          try {
+            await hold.reached
+            for (const copy of mapped) {
+              for (const row of copy) {
+                if (Buffer.isBuffer(row.memberAssignment)) row.memberAssignment.fill(0)
+              }
+            }
+          } finally {
+            hold.release()
+          }
+
+          await expectWritten(round, checked)
         }
       )
     })
