@@ -164,6 +164,29 @@ describe('Network > SocketRequest', () => {
       expect(rejectedReq.owner).toBeNull()
       expect(rejectedReq.matchesOwner(ownerG)).toBe(false)
     })
+
+    it('snapshots a batched owner array at construction so caller mutations cannot alter ownership', () => {
+      const ownerG = Symbol('G')
+      const ownerH = Symbol('H')
+      const ownerJ = Symbol('J')
+      const ownerK = Symbol('K')
+      const owners = [ownerG, ownerH]
+
+      const batched = createSocketRequest({
+        send: sendRequest,
+        timeout: timeoutHandler,
+        owner: owners,
+      })
+
+      owners[0] = ownerJ
+      owners.push(ownerK)
+
+      expect(Object.isFrozen(batched.owner)).toBe(true)
+      expect(batched.matchesOwner(ownerG)).toBe(true)
+      expect(batched.matchesOwner(ownerH)).toBe(true)
+      expect(batched.matchesOwner(ownerJ)).toBe(false)
+      expect(batched.matchesOwner(ownerK)).toBe(false)
+    })
   })
 
   describe('instrumentation events', () => {

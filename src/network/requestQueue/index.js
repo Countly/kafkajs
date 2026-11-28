@@ -13,6 +13,12 @@ const PRIVATE = {
 const REQUEST_QUEUE_EMPTY = 'requestQueueEmpty'
 const CHECK_PENDING_REQUESTS_INTERVAL = 10
 
+/**
+ * Manages in-flight and queued requests for a single broker connection, enforcing
+ * `maxInFlightRequests`, client-side throttling, per-request timeouts, owner-scoped revocation of
+ * unwritten pending entries, and drain notification once all queued, in-flight, and detached
+ * settling work finishes.
+ */
 module.exports = class RequestQueue extends EventEmitter {
   /**
    * @param {Object} options
@@ -85,8 +91,17 @@ module.exports = class RequestQueue extends EventEmitter {
      */
     this.throttleCheckTimeoutId = null
 
+    /**
+     * Number of detached entries currently settling inside `settleDetachedRequests`. While nonzero,
+     * the queue is not idle and will not publish or resolve drain observers until the outermost
+     * settlement finishes and the live queue is empty.
+     *
+     * @type {number}
+     */
+    this.settlingCount = 0
+
     this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY] = () => {
-      if (this.pending.length === 0 && this.inflight.size === 0) {
+      if (this.isIdle()) {
         if (this.listenerCount(REQUEST_QUEUE_EMPTY) === 0) {
           return
         }
@@ -173,8 +188,17 @@ module.exports = class RequestQueue extends EventEmitter {
     }
   }
 
+  /**
+   * Builds a `SocketRequest` for a pushed request, forwarding its optional `owner` identity (which
+   * `SocketRequest` snapshots when batched and clears on settlement) and capturing `sendRequest`
+   * directly so the send closure does not retain `pushedRequest` or its owner after settlement.
+   *
+   * @param {PushedRequest} pushedRequest
+   * @returns {SocketRequest}
+   */
   createSocketRequest(pushedRequest) {
     const { correlationId } = pushedRequest.entry
+    const { sendRequest } = pushedRequest
     const defaultRequestTimeout = this.requestTimeout
     const customRequestTimeout = pushedRequest.requestTimeout
 
@@ -201,7 +225,7 @@ module.exports = class RequestQueue extends EventEmitter {
           throw new KafkaJSInvariantViolation('Correlation id already exists')
         }
         this.inflight.set(correlationId, socketRequest)
-        pushedRequest.sendRequest()
+        sendRequest()
       },
       timeout: () => {
         this.inflight.delete(correlationId)
@@ -261,11 +285,7 @@ module.exports = class RequestQueue extends EventEmitter {
         if (index < 0 && !enrolling) return
         refused = true
         if (index >= 0) this.pending.splice(index, 1)
-        socketRequest.rejected(error)
-        if (this.pending.length === 0) {
-          clearTimeout(this.throttleCheckTimeoutId)
-          this.throttleCheckTimeoutId = null
-        }
+        this.settleDetachedRequests([socketRequest], error)
         this.emitQueueState()
       })
     if (refused) {
@@ -395,6 +415,41 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
+   * Settles a detached batch of requests with `error`, containing per-entry callback failures so
+   * every remaining entry still settles once and throttle timer cleanup always runs in `finally`.
+   * While any detached entry is still settling, `isIdle()` remains false so nested callbacks
+   * cannot publish or resolve drain observers ahead of remaining entries.
+   *
+   * @private
+   * @param {SocketRequest[]} requests detached entries to reject in order
+   * @param {Error} error rejection reason
+   * @returns {void}
+   */
+  settleDetachedRequests(requests, error) {
+    if (requests.length === 0) {
+      return
+    }
+
+    this.settlingCount += requests.length
+    try {
+      for (const socketRequest of requests) {
+        try {
+          socketRequest.rejected(error)
+        } catch (callbackError) {
+          this.reportObserverFailure(callbackError)
+        } finally {
+          this.settlingCount -= 1
+        }
+      }
+    } finally {
+      if (this.pending.length === 0) {
+        clearTimeout(this.throttleCheckTimeoutId)
+        this.throttleCheckTimeoutId = null
+      }
+    }
+  }
+
+  /**
    * Rejects every in-flight and pending request, in send order, with `error`, after the queue was
    * emptied. A rejection runs no observer, so the queue is settled before anything else can run.
    * @public
@@ -405,29 +460,32 @@ module.exports = class RequestQueue extends EventEmitter {
     this.pending = []
     this.inflight.clear()
 
-    for (const socketRequest of requests) {
-      socketRequest.rejected(error)
-    }
+    this.settleDetachedRequests(requests, error)
   }
 
   /**
-   * Detaches and rejects every pending (not yet written) request belonging to `owner`, leaving
-   * already-written in-flight requests and other owners' queued requests untouched in their
-   * original order.
+   * Detaches and rejects every pending (not yet written) request belonging to `owner` with the
+   * authoritative unwritten rejection `error`, leaving already-written in-flight requests and
+   * other owners' queued requests untouched in their original order.
    *
-   * Matching entries are detached before any rejection or observer runs, so re-entrant
-   * revocations or enqueues observe the post-eviction queue and every entry settles at most once.
-   * When an entry's pre-write guard already refuses it, that refusal error wins over `error`. If
-   * neither the guard nor `error` supplies a reason, the entry remains queued. When at least one
-   * entry is detached, the throttle timer is cleared if no pending entries remain and queue-state
-   * observers (including `waitForPendingRequests`) are notified once.
+   * Revocation never invokes an entry's frame-aware pre-write guard or `onWrite` hook: those
+   * remain strictly on the dispatch path so an unwritten request can never record write
+   * accounting. Matching entries are detached before any rejection callback or observer runs,
+   * per-entry callback failures are contained so every remaining entry still settles once with
+   * full cleanup, the throttle timer is cleared in `finally` if no pending entries remain, and
+   * queue-state and drain observers are published only after the outermost settlement finishes
+   * and the live queue is idle.
    *
    * @public
    * @param {*} owner internal attempt or binding identity attached to queued requests
-   * @param {Error|null} [error=null] fallback rejection reason when an entry's pre-write guard returns null
+   * @param {Error} error authoritative unwritten rejection reason (required)
    * @returns {number} number of pending requests detached and rejected
+   * @throws {KafkaJSInvariantViolation} when `error` is missing
    */
-  revokePending(owner, error = null) {
+  revokePending(owner, error) {
+    if (error == null) {
+      throw new KafkaJSInvariantViolation('revokePending requires an error reason')
+    }
     if (owner == null || this.pending.length === 0) {
       return 0
     }
@@ -446,47 +504,10 @@ module.exports = class RequestQueue extends EventEmitter {
       return 0
     }
 
-    let revokedCount = 0
-    if (error) {
-      this.pending = remaining
-      revokedCount = matched.length
-      for (const socketRequest of matched) {
-        socketRequest.rejected(socketRequest.refusal() || error)
-      }
-    } else {
-      const refused = []
-      for (const socketRequest of matched) {
-        const reason = socketRequest.refusal()
-        if (reason) {
-          refused.push({ socketRequest, reason })
-        }
-      }
-
-      if (refused.length === 0) {
-        return 0
-      }
-
-      const pendingSet = new Set(this.pending)
-      const toReject = refused.filter(({ socketRequest }) => pendingSet.has(socketRequest))
-      if (toReject.length === 0) {
-        return 0
-      }
-
-      const refusedSet = new Set(toReject.map(({ socketRequest }) => socketRequest))
-      this.pending = this.pending.filter((socketRequest) => !refusedSet.has(socketRequest))
-      revokedCount = toReject.length
-      for (const { socketRequest, reason } of toReject) {
-        socketRequest.rejected(reason)
-      }
-    }
-
-    if (this.pending.length === 0) {
-      clearTimeout(this.throttleCheckTimeoutId)
-      this.throttleCheckTimeoutId = null
-    }
-
+    this.pending = remaining
+    this.settleDetachedRequests(matched, error)
     this.emitQueueState()
-    return revokedCount
+    return matched.length
   }
 
   /**
@@ -525,21 +546,23 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
-   * Reports whether neither a queued nor an in-flight request exists. Encoding
-   * belongs to Connection and is checked there before this result permits reaping.
+   * Reports whether no queued, in-flight, or detached-settling request exists. Encoding belongs
+   * to Connection and is checked there before this result permits reaping.
    * @public
-   * @returns {boolean} true only when both populations are empty
+   * @returns {boolean} true only when pending, in-flight, and active settlement counts are all zero
    */
   isIdle() {
-    return this.pending.length === 0 && this.inflight.size === 0
+    return this.pending.length === 0 && this.inflight.size === 0 && this.settlingCount === 0
   }
 
   /**
+   * Resolves once the queue has no pending, in-flight, or detached-settling requests.
    * @public
+   * @returns {Promise<void>}
    */
   waitForPendingRequests() {
     return new Promise((resolve) => {
-      if (this.pending.length === 0 && this.inflight.size === 0) {
+      if (this.isIdle()) {
         return resolve()
       }
 

@@ -33,7 +33,7 @@ const REQUEST_STATE = {
  * @property {Function} timeout
  * @property {Function} afterTimeout
  * @property {(frameLength?: number) => Error|null} guard
- * @property {*|null} owner
+ * @property {*|ReadonlyArray<*>|null} owner
  *
  * @typedef {Object} RequestEntry
  * @property {string} apiKey
@@ -59,8 +59,8 @@ module.exports = class SocketRequest {
    * @param {() => void} options.timeout bookkeeping the queue does when this request times out
    * @param {(socketRequest: SocketRequest) => void} [options.afterTimeout] called once the request was rejected with its own
    *   timeout error, before the `NETWORK_REQUEST_TIMEOUT` event
-   * @param {(frameLength?: number) => Error|null} [options.guard] checked by `refusal()` before the request is written
-   * @param {*|null} [options.owner=null] internal attempt or binding identity (or array of identities for batched requests)
+   * @param {(frameLength?: number) => Error|null} [options.guard] checked by `refusal()` at dispatch just before the request is written
+   * @param {*|Array<*>|null} [options.owner=null] internal attempt or binding identity (or array of identities for batched requests; snapshotted into an immutable copy at construction)
    * @param {import("../../instrumentation/emitter")} [options.instrumentationEmitter=null]
    * @param {import("../../../types").Logger} [options.logger] where a failing event listener is logged
    */
@@ -93,7 +93,7 @@ module.exports = class SocketRequest {
     this.timeoutHandler = timeout
     this.afterTimeout = afterTimeout
     this.guard = guard
-    this.owner = owner
+    this.owner = Array.isArray(owner) ? Object.freeze(owner.slice()) : owner
     this.frameLength = frameLength
     this.logger = logger
     this.telemetrySink = telemetrySink
@@ -112,8 +112,8 @@ module.exports = class SocketRequest {
   /**
    * Reports whether this request belongs to `owner`.
    *
-   * Matches either a single owner identity or an array of owner identities captured for a batched
-   * request. Requests without an owner never match.
+   * Matches either the captured single owner identity or the immutable owner snapshot captured at
+   * construction for a batched request. Requests without an owner never match.
    *
    * @param {*} owner internal attempt or binding identity to match
    * @returns {boolean} true when this request is owned by `owner`
@@ -129,6 +129,10 @@ module.exports = class SocketRequest {
   }
 
   /**
+   * Evaluates the frame-aware pre-write guard immediately before dispatch. Must only be called on
+   * the transmission path because passing `this.frameLength` permits callers to record write
+   * accounting.
+   *
    * @returns {Error|null} why this request must not be written, from its guard; null when it may be.
    *   A guard that throws refuses with the Error it threw, or, for another value, with a
    *   `KafkaJSNonRetriableError` it caused.
@@ -200,6 +204,15 @@ module.exports = class SocketRequest {
     }
   }
 
+  /**
+   * Marks the sent request completed, clears its owner reference so ownership does not outlive
+   * settlement, resolves the entry, records telemetry, and emits `NETWORK_REQUEST`.
+   *
+   * @param {object} result
+   * @param {number} result.size decoded payload size in bytes
+   * @param {*} result.payload decoded response payload
+   * @returns {void}
+   */
   completed({ size, payload }) {
     this.throwIfInvalidState({
       accepted: [REQUEST_STATE.SENT],
@@ -234,6 +247,13 @@ module.exports = class SocketRequest {
     })
   }
 
+  /**
+   * Marks the pending or sent request rejected, clears its owner reference so ownership does not
+   * outlive settlement, and invokes the entry's rejection callback.
+   *
+   * @param {Error} error rejection reason
+   * @returns {void}
+   */
   rejected(error) {
     this.throwIfInvalidState({
       accepted: [REQUEST_STATE.PENDING, REQUEST_STATE.SENT],

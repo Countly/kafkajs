@@ -1,6 +1,10 @@
 const { newLogger } = require('testHelpers')
 const { currentDeadline, runWithDeadline } = require('../../admin/deadline')
-const { KafkaJSRequestTimeoutError, KafkaJSTimeout } = require('../../errors')
+const {
+  KafkaJSInvariantViolation,
+  KafkaJSRequestTimeoutError,
+  KafkaJSTimeout,
+} = require('../../errors')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const events = require('../instrumentationEvents')
 const RequestQueue = require('./index')
@@ -276,13 +280,14 @@ describe('Network > RequestQueue > pending revocation', () => {
     const inflight = pushRequest(queue, { sendRequest: () => written.push('inflight') })
 
     let reentrantFromReject
+    let reentrantRevokeGFromReject = -1
     const g1 = pushRequest(queue, {
       owner: ownerG,
       sendRequest: () => written.push('G1'),
       entry: {
         reject: jest.fn(() => {
           // Re-entrant revoke of G and enqueue of H during rejection
-          expect(queue.revokePending(ownerG, revokeG)).toBe(0)
+          reentrantRevokeGFromReject = queue.revokePending(ownerG, revokeG)
           reentrantFromReject = pushRequest(queue, {
             owner: ownerH,
             sendRequest: () => written.push('H_from_reject'),
@@ -297,20 +302,26 @@ describe('Network > RequestQueue > pending revocation', () => {
 
     let listenerTriggered = false
     let reentrantFromListener
+    let reentrantRevokeGFromListener = -1
+    let reentrantRevokeHFromListener = -1
     const removeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, () => {
       if (listenerTriggered) return
       listenerTriggered = true
-      expect(queue.revokePending(ownerG, revokeG)).toBe(0)
+      reentrantRevokeGFromListener = queue.revokePending(ownerG, revokeG)
       reentrantFromListener = pushRequest(queue, {
         owner: ownerH,
         sendRequest: () => written.push('H_from_listener'),
       })
       // Revoke H re-entrantly from inside the queue-size listener
-      expect(queue.revokePending(ownerH, revokeH)).toBe(2)
+      reentrantRevokeHFromListener = queue.revokePending(ownerH, revokeH)
     })
 
     try {
       expect(queue.revokePending(ownerG, revokeG)).toBe(2)
+      expect(reentrantRevokeGFromReject).toBe(0)
+      expect(listenerTriggered).toBe(true)
+      expect(reentrantRevokeGFromListener).toBe(0)
+      expect(reentrantRevokeHFromListener).toBe(2)
       expect(g1.entry.reject).toHaveBeenCalledTimes(1)
       expect(g2.entry.reject).toHaveBeenCalledTimes(1)
       expect(reentrantFromReject.entry.reject).toHaveBeenCalledTimes(1)
@@ -436,7 +447,7 @@ describe('Network > RequestQueue > pending revocation', () => {
 
     queue = createQueue({
       maxInFlightRequests: 5,
-      requestTimeout: 100,
+      requestTimeout: 150,
       enforceRequestTimeout: true,
       instrumentationEmitter: emitter,
     })
@@ -446,6 +457,7 @@ describe('Network > RequestQueue > pending revocation', () => {
     const ownerH = Symbol('H')
     const written = []
     const revokeError = new Error('owner G revoked at width 5')
+    const sentAt = Date.now()
 
     const g0 = pushRequest(queue, { owner: ownerG, sendRequest: () => written.push('G0') })
     const h0 = pushRequest(queue, { owner: ownerH, sendRequest: () => written.push('H0') })
@@ -460,6 +472,12 @@ describe('Network > RequestQueue > pending revocation', () => {
 
     expect(queue.inflight.size).toBe(5)
     expect(queue.pending).toHaveLength(4)
+
+    // Advance clock between send and revoke so a reset deadline (sentAt + 80 + 150 = sentAt + 230)
+    // is distinguishable from the original deadline (sentAt + 150)
+    jest.advanceTimersByTime(80)
+    expect(g1.entry.reject).not.toHaveBeenCalled()
+    expect(timeoutEvents).toHaveLength(0)
 
     expect(queue.revokePending(ownerG, revokeError)).toBe(2)
     expect(g3.entry.reject).toHaveBeenCalledTimes(1)
@@ -484,12 +502,25 @@ describe('Network > RequestQueue > pending revocation', () => {
     queue.fulfillRequest({ correlationId: h2.entry.correlationId, payload: null, size: 0 })
     queue.fulfillRequest({ correlationId: h3.entry.correlationId, payload: null, size: 0 })
 
-    // Advance past requestTimeout so written G1 times out on its own deadline
-    jest.advanceTimersByTime(200)
+    // First sweep at sentAt + 100 must not prematurely time out G1
+    jest.advanceTimersByTime(20)
+    expect(g1.entry.reject).not.toHaveBeenCalled()
+    expect(timeoutEvents).toHaveLength(0)
+
+    // Second sweep at sentAt + 200 is strictly past original deadline (sentAt + 150) while a
+    // deadline reset at revocation (sentAt + 230) would still be in the future
+    jest.advanceTimersByTime(100)
     expect(g1.entry.reject).toHaveBeenCalledTimes(1)
     expect(g1.entry.reject).toHaveBeenCalledWith(expect.any(KafkaJSRequestTimeoutError))
     expect(timeoutEvents).toHaveLength(1)
-    expect(timeoutEvents[0].payload.correlationId).toBe(g1.entry.correlationId)
+    expect(timeoutEvents[0].payload).toEqual(
+      expect.objectContaining({
+        correlationId: g1.entry.correlationId,
+        createdAt: sentAt,
+        sentAt,
+        pendingDuration: 0,
+      })
+    )
     expect(requestEvents.map((e) => e.payload.correlationId)).toEqual([
       g0.entry.correlationId,
       h0.entry.correlationId,
@@ -501,7 +532,7 @@ describe('Network > RequestQueue > pending revocation', () => {
     expect(queue.isIdle()).toBe(true)
   })
 
-  it('keeps instrumentation event shapes and counts exact and prefers an entry guard refusal over the fallback error', () => {
+  it('keeps instrumentation event shapes and counts exact, ignores unowned entries, and requires an explicit error', () => {
     const emitter = new InstrumentationEventEmitter()
     const queueSizeEvents = []
     const requestEvents = []
@@ -513,34 +544,31 @@ describe('Network > RequestQueue > pending revocation', () => {
     queue = createQueue({ maxInFlightRequests: 1, instrumentationEmitter: emitter })
     const ownerG = Symbol('G')
     const ownerH = Symbol('H')
-    const guardRefusal = new Error('guard refused binding')
-    const fallbackError = new Error('fallback revoke')
+    const revokeError = new Error('owner G revoked')
 
     pushRequest(queue) // unowned inflight
     const unownedPending = pushRequest(queue)
-    const guardedG = pushRequest(queue, {
+    const ownedG = pushRequest(queue, {
       owner: ownerG,
-      guard: () => guardRefusal,
     })
     const batchedGH = pushRequest(queue, {
       owner: [ownerG, ownerH],
-      guard: () => null,
     })
 
-    // Unowned entries are never matched by null or an owner
-    expect(queue.revokePending(null, fallbackError)).toBe(0)
-
-    // Without a fallback error, only entries whose guard refuses are evicted
-    expect(queue.revokePending(ownerG)).toBe(1)
-    expect(guardedG.entry.reject).toHaveBeenCalledTimes(1)
-    expect(guardedG.entry.reject).toHaveBeenCalledWith(guardRefusal)
+    // Missing error is rejected immediately
+    expect(() => queue.revokePending(ownerG)).toThrow(KafkaJSInvariantViolation)
+    expect(ownedG.entry.reject).not.toHaveBeenCalled()
     expect(batchedGH.entry.reject).not.toHaveBeenCalled()
-    expect(unownedPending.entry.reject).not.toHaveBeenCalled()
 
-    // With a fallback error, remaining matching batched entry is evicted
-    expect(queue.revokePending(ownerG, fallbackError)).toBe(1)
+    // Unowned entries are never matched by null or an owner
+    expect(queue.revokePending(null, revokeError)).toBe(0)
+
+    // Revoking G evicts both single-owner G and batched [G, H] while sparing unowned pending
+    expect(queue.revokePending(ownerG, revokeError)).toBe(2)
+    expect(ownedG.entry.reject).toHaveBeenCalledTimes(1)
+    expect(ownedG.entry.reject).toHaveBeenCalledWith(revokeError)
     expect(batchedGH.entry.reject).toHaveBeenCalledTimes(1)
-    expect(batchedGH.entry.reject).toHaveBeenCalledWith(fallbackError)
+    expect(batchedGH.entry.reject).toHaveBeenCalledWith(revokeError)
     expect(unownedPending.entry.reject).not.toHaveBeenCalled()
 
     // Event shapes and counts match existing contract; no written or timeout events for revoked entries
@@ -548,7 +576,6 @@ describe('Network > RequestQueue > pending revocation', () => {
       { broker: 'localhost:9092', clientId: 'KafkaJS', queueSize: 1 },
       { broker: 'localhost:9092', clientId: 'KafkaJS', queueSize: 2 },
       { broker: 'localhost:9092', clientId: 'KafkaJS', queueSize: 3 },
-      { broker: 'localhost:9092', clientId: 'KafkaJS', queueSize: 2 },
       { broker: 'localhost:9092', clientId: 'KafkaJS', queueSize: 1 },
     ])
     expect(queueSizeEvents[queueSizeEvents.length - 1]).toEqual({
@@ -563,5 +590,283 @@ describe('Network > RequestQueue > pending revocation', () => {
     })
     expect(requestEvents).toHaveLength(0)
     expect(timeoutEvents).toHaveLength(0)
+  })
+
+  it('revokes pending entries without invoking frame-aware guards, write accounting, onWrite, or socket writes', () => {
+    queue = createQueue({ maxInFlightRequests: 1 })
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const revokeError = new Error('owner G route revoked')
+    const childSentinel = { id: 'batch-child' }
+
+    const gAccounting = { written: false, everWritten: false, batch: { child: childSentinel } }
+    const gGuard = jest.fn((frameLength) => {
+      if (frameLength !== undefined) {
+        gAccounting.written = true
+        gAccounting.everWritten = true
+        gAccounting.batch.child = null
+      }
+      return null
+    })
+    const gOnWrite = jest.fn()
+    const gSend = jest.fn()
+
+    const hAccounting = { written: false, everWritten: false, batch: { child: childSentinel } }
+    const hGuard = jest.fn((frameLength) => {
+      if (frameLength !== undefined) {
+        hAccounting.written = true
+        hAccounting.everWritten = true
+        hAccounting.batch.child = null
+      }
+      return null
+    })
+    const hOnWrite = jest.fn()
+    const hSend = jest.fn()
+
+    const inflight = pushRequest(queue)
+    const gPending = pushRequest(queue, {
+      owner: ownerG,
+      frameLength: 128,
+      guard: gGuard,
+      onWrite: gOnWrite,
+      sendRequest: gSend,
+    })
+    pushRequest(queue, {
+      owner: ownerH,
+      frameLength: 64,
+      guard: hGuard,
+      onWrite: hOnWrite,
+      sendRequest: hSend,
+    })
+
+    expect(queue.revokePending(ownerG, revokeError)).toBe(1)
+    expect(gPending.entry.reject).toHaveBeenCalledTimes(1)
+    expect(gPending.entry.reject).toHaveBeenCalledWith(revokeError)
+    expect(gGuard).not.toHaveBeenCalled()
+    expect(gAccounting.written).toBe(false)
+    expect(gAccounting.everWritten).toBe(false)
+    expect(gAccounting.batch.child).toBe(childSentinel)
+    expect(gOnWrite).not.toHaveBeenCalled()
+    expect(gSend).not.toHaveBeenCalled()
+
+    // Dispatching surviving H still runs its frame-aware guard, onWrite, and socket write together
+    queue.fulfillRequest({
+      correlationId: inflight.entry.correlationId,
+      payload: null,
+      size: 0,
+    })
+    expect(hGuard).toHaveBeenCalledTimes(1)
+    expect(hGuard).toHaveBeenCalledWith(64)
+    expect(hAccounting.written).toBe(true)
+    expect(hAccounting.everWritten).toBe(true)
+    expect(hAccounting.batch.child).toBeNull()
+    expect(hOnWrite).toHaveBeenCalledTimes(1)
+    expect(hSend).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds drain publication until the outermost detached revocation batch finishes settling across nested revokes', async () => {
+    queue = createQueue({ maxInFlightRequests: 1 })
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const revokeG = new Error('revoke G')
+    const revokeH = new Error('revoke H')
+    const order = []
+
+    queue.maybeThrottle(500)
+
+    let idleDuringG1 = null
+    let idleDuringG2 = null
+    let nestedRevokeCount = -1
+    let nestedDrainPromise = null
+
+    const g1 = pushRequest(queue, {
+      owner: ownerG,
+      entry: {
+        reject: jest.fn(() => {
+          order.push('G1:start')
+          idleDuringG1 = queue.isIdle()
+          pushRequest(queue, {
+            owner: ownerH,
+            entry: {
+              reject: jest.fn(() => {
+                order.push('H1')
+              }),
+            },
+          })
+          nestedRevokeCount = queue.revokePending(ownerH, revokeH)
+          nestedDrainPromise = queue.waitForPendingRequests().then(() => {
+            order.push('nested-drain')
+          })
+          order.push('G1:end')
+        }),
+      },
+    })
+    const g2 = pushRequest(queue, {
+      owner: ownerG,
+      entry: {
+        reject: jest.fn(() => {
+          order.push('G2')
+          idleDuringG2 = queue.isIdle()
+        }),
+      },
+    })
+
+    queue.once('requestQueueEmpty', () => {
+      order.push('empty-event')
+    })
+    const drainPromise = queue.waitForPendingRequests().then(() => {
+      order.push('drain')
+    })
+
+    expect(queue.revokePending(ownerG, revokeG)).toBe(2)
+    expect(nestedRevokeCount).toBe(1)
+    expect(idleDuringG1).toBe(false)
+    expect(idleDuringG2).toBe(false)
+    expect(queue.isIdle()).toBe(true)
+    expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+    expect(g2.entry.reject).toHaveBeenCalledTimes(1)
+    expect(g2.entry.reject).toHaveBeenCalledWith(revokeG)
+    expect(order).toEqual(['G1:start', 'H1', 'G1:end', 'G2', 'empty-event'])
+
+    await Promise.all([drainPromise, nestedDrainPromise])
+    expect(order).toEqual([
+      'G1:start',
+      'H1',
+      'G1:end',
+      'G2',
+      'empty-event',
+      'drain',
+      'nested-drain',
+    ])
+  })
+
+  it('contains a throwing rejection callback so later detached entries settle once with full timer and deadline cleanup before drain', async () => {
+    queue = createQueue({ maxInFlightRequests: 1 })
+    const ownerG = Symbol('G')
+    const revokeError = new Error('owner G revoked')
+    const order = []
+
+    queue.maybeThrottle(500)
+
+    let g1Deadline
+    let g1CleanupsBefore = 0
+    let g1Reject
+    const g1Send = jest.fn()
+    const g1Run = runWithDeadline('throw-g1', 100, () => {
+      g1Deadline = currentDeadline()
+      g1CleanupsBefore = g1Deadline.cleanups.size
+      return new Promise((resolve, reject) => {
+        g1Reject = jest.fn((err) => {
+          order.push('G1')
+          reject(err)
+          throw new Error('G1 callback failed')
+        })
+        queue.push({
+          owner: ownerG,
+          expectResponse: true,
+          sendRequest: g1Send,
+          entry: createEntry({ resolve: jest.fn(resolve), reject: g1Reject }),
+        })
+      })
+    })
+    g1Run.catch(() => {})
+
+    let g2Deadline
+    let g2CleanupsBefore = 0
+    let g2Reject
+    const g2Send = jest.fn()
+    const g2Run = runWithDeadline('settle-g2', 100, () => {
+      g2Deadline = currentDeadline()
+      g2CleanupsBefore = g2Deadline.cleanups.size
+      return new Promise((resolve, reject) => {
+        g2Reject = jest.fn((err) => {
+          order.push('G2')
+          reject(err)
+        })
+        queue.push({
+          owner: ownerG,
+          expectResponse: true,
+          sendRequest: g2Send,
+          entry: createEntry({ resolve: jest.fn(resolve), reject: g2Reject }),
+        })
+      })
+    })
+    g2Run.catch(() => {})
+
+    expect(g1Deadline.cleanups.size).toBe(g1CleanupsBefore + 1)
+    expect(g2Deadline.cleanups.size).toBe(g2CleanupsBefore + 1)
+    expect(queue.throttleCheckTimeoutId).not.toBeNull()
+
+    queue.once('requestQueueEmpty', () => {
+      order.push('empty-event')
+    })
+    const drainPromise = queue.waitForPendingRequests().then(() => {
+      order.push('drain')
+    })
+
+    expect(queue.revokePending(ownerG, revokeError)).toBe(2)
+    expect(g1Reject).toHaveBeenCalledTimes(1)
+    expect(g2Reject).toHaveBeenCalledTimes(1)
+    expect(g2Reject).toHaveBeenCalledWith(revokeError)
+    expect(g1Deadline.cleanups.size).toBe(g1CleanupsBefore)
+    expect(g2Deadline.cleanups.size).toBe(g2CleanupsBefore)
+    expect(queue.throttleCheckTimeoutId).toBeNull()
+    expect(queue.isIdle()).toBe(true)
+    expect(order).toEqual(['G1', 'G2', 'empty-event'])
+
+    await expect(g1Run).rejects.toBe(revokeError)
+    await expect(g2Run).rejects.toBe(revokeError)
+    await drainPromise
+    expect(order).toEqual(['G1', 'G2', 'empty-event', 'drain'])
+    expect(jest.getTimerCount()).toBe(0)
+
+    jest.advanceTimersByTime(1000)
+    expect(g1Reject).toHaveBeenCalledTimes(1)
+    expect(g2Reject).toHaveBeenCalledTimes(1)
+    expect(g1Send).not.toHaveBeenCalled()
+    expect(g2Send).not.toHaveBeenCalled()
+  })
+
+  it('snapshots batched owner membership at enqueue so mutating the caller array cannot affect revocation', () => {
+    queue = createQueue({ maxInFlightRequests: 1 })
+    const ownerG = Symbol('G')
+    const ownerH = Symbol('H')
+    const ownerJ = Symbol('J')
+    const revokeG = new Error('revoke G')
+    const revokeH = new Error('revoke H')
+    const revokeJ = new Error('revoke J')
+
+    pushRequest(queue) // inflight
+
+    const owners1 = [ownerG, ownerH]
+    const batched1 = pushRequest(queue, { owner: owners1 })
+    const owners2 = [ownerG, ownerH]
+    const batched2 = pushRequest(queue, { owner: owners2 })
+
+    // Mutate caller arrays after enqueue
+    owners1[0] = ownerJ
+    owners2.length = 0
+
+    // Mutated-in owner J must not evict batched1
+    expect(queue.revokePending(ownerJ, revokeJ)).toBe(0)
+    expect(batched1.entry.reject).not.toHaveBeenCalled()
+    expect(batched2.entry.reject).not.toHaveBeenCalled()
+
+    // Original owner G still evicts both snapshotted entries
+    expect(queue.revokePending(ownerG, revokeG)).toBe(2)
+    expect(batched1.entry.reject).toHaveBeenCalledTimes(1)
+    expect(batched1.entry.reject).toHaveBeenCalledWith(revokeG)
+    expect(batched2.entry.reject).toHaveBeenCalledTimes(1)
+    expect(batched2.entry.reject).toHaveBeenCalledWith(revokeG)
+    expect(batched1.sendRequest).not.toHaveBeenCalled()
+    expect(batched2.sendRequest).not.toHaveBeenCalled()
+
+    // Also verify clearing the array cannot prevent eviction by the second original owner H
+    const owners3 = [ownerG, ownerH]
+    const batched3 = pushRequest(queue, { owner: owners3 })
+    owners3.length = 0
+    expect(queue.revokePending(ownerH, revokeH)).toBe(1)
+    expect(batched3.entry.reject).toHaveBeenCalledTimes(1)
+    expect(batched3.entry.reject).toHaveBeenCalledWith(revokeH)
   })
 })
