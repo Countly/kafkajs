@@ -418,10 +418,16 @@ const startClassic = async (
     heartbeat: jest.fn(async () => {}),
     leaveGroup: jest.fn(async () => {}),
   })
+  const allPartitions = Array.from(new Set([0, 1, ...partitions]))
+  cluster.findTopicPartitionMetadata = (topic) =>
+    (state.partial.has(topic) ? [0] : allPartitions).map((partitionId) => ({
+      partitionId,
+      leader: 0,
+    }))
   cluster.stageMetadata = jest.fn(async ({ topics }) => ({
     topicMetadata: topics.map((topic) => ({
       topic,
-      partitionMetadata: [{ partitionId: 0 }, { partitionId: 1 }],
+      partitionMetadata: allPartitions.map((partitionId) => ({ partitionId })),
     })),
   }))
   if (records) Object.assign(state.queue, records)
