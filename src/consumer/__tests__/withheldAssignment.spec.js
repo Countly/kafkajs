@@ -1,5 +1,6 @@
 const ConsumerGroup = require('../consumerGroup')
 const GroupOwnership = require('../groupOwnership')
+const RebalanceHooks = require('../rebalanceHooks')
 const OffsetManager = require('../offsetManager')
 const Runner = require('../runner')
 const Generation = require('../../producer/generation')
@@ -31,7 +32,7 @@ const {
 } = require('./fixtures/fetchHarness')
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { CloseRig, batchAt, until: waitFor } = require('./fixtures/closeRig')
-const { cooperativeSticky } = require('../assigners')
+const { cooperativeSticky, roundRobin } = require('../assigners')
 
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const ID_B = '11121314-1516-1718-191a-1b1c1d1e1f20'
@@ -1218,13 +1219,19 @@ const captureGroups = () => {
   return groups
 }
 
-/** @param {object} group a running consumer group @returns {number} requests queued unwritten */
-const queuedRequests = (group) =>
+/**
+ * @param {object} group a running consumer group
+ * @param {string} apiName the API of the requests counted
+ * @returns {number} requests of that API queued unwritten on any connection
+ */
+const queuedRequests = (group, apiName) =>
   Object.values(group.cluster.brokerPool.brokers).reduce(
     (count, broker) =>
       count +
       broker.connectionPool.pool.reduce(
-        (sum, connection) => sum + connection.requestQueue.pending.length,
+        (sum, connection) =>
+          sum +
+          connection.requestQueue.pending.filter(({ entry }) => entry.apiName === apiName).length,
         0
       ),
     0
@@ -1285,12 +1292,17 @@ describe('requests queued before their write across a withhold', () => {
   ])('an OffsetCommit queued behind a held heartbeat %s', async (_, withholds) => {
     const { consumer, group, events } = await running()
     const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
-    const queued = queuedRequests(group)
+    const manager = group.offsetManager
+    const cached = manager.committedOffsets()[TOPIC]?.[0]
+    const lastCommit = manager.lastCommit
     const commit = consumer.commitOffsets([{ topic: TOPIC, partition: 0, offset: '1' }]).then(
       () => 'committed',
       (error) => error
     )
-    await waitFor(() => queuedRequests(group) > queued, 'the commit queued before its write')
+    await waitFor(
+      () => queuedRequests(group, 'OffsetCommit') === 1,
+      'the commit queued before its write'
+    )
     if (withholds) group.withholdAssignment(refusal())
     blocker.release()
     const outcome = await commit
@@ -1301,6 +1313,8 @@ describe('requests queued before their write across a withhold', () => {
       expect(outcome.reason).toBe('assignment-refused')
       expect(rig.frames('OffsetCommit')).toEqual([])
       expect(events).toEqual([])
+      expect(manager.committedOffsets()[TOPIC]?.[0]).toBe(cached)
+      expect(manager.lastCommit).toBe(lastCommit)
     } else {
       expect(outcome).toBe('committed')
       expect(rig.frames('OffsetCommit')).toHaveLength(1)
@@ -1309,50 +1323,43 @@ describe('requests queued before their write across a withhold', () => {
   })
 
   test.each([
-    ['is refused and rebuilt with none when a withhold comes first', true],
-    ['is written with them when no withhold comes first', false],
-  ])('a consumer-protocol heartbeat queued with the owned partitions %s', async (_, withholds) => {
-    const { consumer, group } = await running({ protocol: 'consumer' })
-    const membership = group.groupMembership
-    await waitFor(() => membership.state === 'STABLE', 'a stable member')
-    const blocker = await occupy('OffsetCommit', () =>
-      consumer.commitOffsets([{ topic: TOPIC, partition: 0, offset: '1' }])
-    )
-    const before = rig.frames('ConsumerGroupHeartbeat').length
-    // As after a heartbeat no answer reached: the next one states every field, the owned set too.
-    membership.sentFields.reset()
-    const queued = queuedRequests(group)
-    const heartbeat = membership.sendHeartbeat({ guard: () => null }).catch((error) => error)
-    await waitFor(() => queuedRequests(group) > queued, 'the heartbeat queued before its write')
-    if (withholds) group.withholdAssignment(refusal())
-    blocker.release()
-    expect(await heartbeat).toBe(!withholds)
-    await waitFor(
-      () =>
-        rig
-          .frames('ConsumerGroupHeartbeat')
-          .slice(before)
-          .some(({ fields }) => fields.topicPartitions !== null),
-      'a heartbeat stating the owned set'
-    )
-    await blocker.settled
+    ['is written in its place stating none when a withhold comes first', true],
+    ['is written in its place omitting the unchanged set when no withhold comes first', false],
+  ])(
+    'a consumer-protocol heartbeat queued before its write while the member owns partitions %s',
+    async (_, withholds) => {
+      const { consumer, group } = await running({ protocol: 'consumer' })
+      const membership = group.groupMembership
+      await waitFor(() => membership.state === 'STABLE', 'a stable member')
+      const blocker = await occupy('OffsetCommit', () =>
+        consumer.commitOffsets([{ topic: TOPIC, partition: 0, offset: '1' }])
+      )
+      const before = rig.frames('ConsumerGroupHeartbeat').length
+      // The owned set is unchanged since the last heartbeat, so the field was omitted at admission.
+      const heartbeat = membership.sendHeartbeat({ guard: () => null }).catch((error) => error)
+      await waitFor(
+        () => queuedRequests(group, 'ConsumerGroupHeartbeat') > 0,
+        'the heartbeat queued before its write'
+      )
+      if (withholds) group.withholdAssignment(refusal())
+      blocker.release()
+      expect(await heartbeat).toBe(true)
+      await blocker.settled
 
-    const stated = rig
-      .frames('ConsumerGroupHeartbeat')
-      .slice(before)
-      .map(({ fields }) => fields.topicPartitions)
-      .filter((owned) => owned !== null)
-    const claimed = stated.flatMap((owned) => owned.flatMap(({ partitions }) => partitions))
-    if (withholds) {
-      expect(claimed).toEqual([])
-      expect(stated[0]).toEqual([])
-    } else {
-      expect(claimed).toContain(0)
+      const written = rig
+        .frames('ConsumerGroupHeartbeat')
+        .slice(before)
+        .map(({ fields }) => fields.topicPartitions)
+      expect(written.length).toBeGreaterThan(0)
+      for (const owned of written) {
+        if (withholds) expect(owned).toEqual([])
+        else expect(owned).toBeNull()
+      }
     }
-  })
+  )
 
   test.each([
-    ['is refused and rebuilt with none when a withhold comes first', true],
+    ['is written in its place claiming none when a withhold comes first', true],
     ['is written with them when no withhold comes first', false],
   ])('a cooperative JoinGroup queued with the owned partitions %s', async (_, withholds) => {
     const { group } = await running({ consumer: { partitionAssigners: [cooperativeSticky] } })
@@ -1360,12 +1367,14 @@ describe('requests queued before their write across a withhold', () => {
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
     const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
     const before = rig.frames('JoinGroup').length
-    const queued = queuedRequests(group)
     const joining = membership.join({ topicsSubscribed: [TOPIC] }).then(
       () => 'joined',
       (error) => error
     )
-    await waitFor(() => queuedRequests(group) > queued, 'the JoinGroup queued before its write')
+    await waitFor(
+      () => queuedRequests(group, 'JoinGroup') === 1,
+      'the JoinGroup queued before its write'
+    )
     if (withholds) group.withholdAssignment(refusal())
     blocker.release()
     expect(await joining).toBe('joined')
@@ -1377,6 +1386,211 @@ describe('requests queued before their write across a withhold', () => {
     const subscription = membership.decodeSubscription(Buffer.from(metadata, 'hex'))
     const claimed = (subscription.ownedPartitions ?? []).flatMap(({ partitions }) => partitions)
     expect(claimed).toEqual(withholds ? [] : [0])
+  })
+})
+
+describe('a withdrawal during a rebalance round', () => {
+  let rig = null
+  afterEach(async () => {
+    jest.restoreAllMocks()
+    await rig?.dispose()
+    rig = null
+  })
+
+  /**
+   * A classic consumer whose first round runs through `withholdAt`, and what that round published.
+   * @param {(context: object) => void} arrange registers the withholding point; `context` holds
+   *   `withhold()`, the consumer, the captured groups, and the listener the run gets
+   * @param {object} [consumerOptions] consumer options
+   * @returns {Promise<object>} the context, with `started` (the run's promise) and the counters
+   */
+  const firstRound = async (arrange, consumerOptions = {}) => {
+    const groups = captureGroups()
+    rig = await CloseRig.open()
+    const consumer = rig.consumer(consumerOptions)
+    const seen = { assigned: [], revoked: [], joins: 0, hooks: 0, delivered: 0 }
+    consumer.on(consumer.events.PARTITIONS_ASSIGNED, ({ payload }) => seen.assigned.push(payload))
+    consumer.on(consumer.events.PARTITIONS_REVOKED, ({ payload }) => seen.revoked.push(payload))
+    consumer.on(consumer.events.GROUP_JOIN, () => {
+      seen.joins += 1
+    })
+    const context = {
+      consumer,
+      groups,
+      seen,
+      withhold: () => groups[0].withholdAssignment(refusal()),
+      listener: {
+        onPartitionsAssigned: async () => {
+          seen.hooks += 1
+        },
+      },
+    }
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+    arrange(context)
+    context.started = consumer.run({
+      autoCommit: false,
+      rebalanceListener: context.listener,
+      eachMessage: async () => {
+        seen.delivered += 1
+      },
+    })
+    return context
+  }
+
+  test('an assigned callback scheduled before a withdrawal does not start after it', async () => {
+    const hook = jest.fn(async () => {})
+    const hooks = new RebalanceHooks(
+      { onPartitionsAssigned: hook },
+      { isCurrent: () => true, onExpire: jest.fn() }
+    )
+    let withdrawn = false
+    const invocation = hooks.invoke(
+      'onPartitionsAssigned',
+      { partitions: [] },
+      {
+        deadlineAt: performance.now() + 60000,
+        identity: { run: {}, round: {}, membership: 0, acquisitions: [] },
+        skip: () => withdrawn,
+      }
+    )
+    withdrawn = true
+    await invocation
+    expect(hook).not.toHaveBeenCalled()
+  })
+
+  test('a withdrawal before the install leaves the round no gain, no assigned callback and no join event', async () => {
+    let held
+    const context = await firstRound(() => {
+      held = rig.hold('SyncGroup')
+    })
+    await waitFor(() => held.hits === 1, 'the SyncGroup on the wire')
+    context.withhold()
+    held.release()
+    await context.started
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    const group = context.groups[0]
+    expect(group.assigned()).toEqual([])
+    expect(group.groupMembership.owned()).toEqual([])
+    expect(context.seen.assigned).toEqual([])
+    expect(context.seen.hooks).toBe(0)
+    expect(context.seen.joins).toBe(0)
+    expect(context.seen.delivered).toBe(0)
+  })
+
+  test('a withdrawal in the PARTITIONS_ASSIGNED listener stops the assigned callback and the join event, and a later round heals', async () => {
+    const context = await firstRound(({ consumer, withhold }) => {
+      const once = consumer.on(consumer.events.PARTITIONS_ASSIGNED, () => {
+        once()
+        withhold()
+      })
+    })
+    await context.started
+    await waitFor(() => context.seen.assigned.length === 1, 'the assigned event')
+    const group = context.groups[0]
+    expect(group.assigned()).toEqual([])
+    expect(context.seen.hooks).toBe(0)
+    expect(context.seen.joins).toBe(0)
+
+    group.rebalanceCoordinator.requestRejoin({
+      kind: 'revoked',
+      reason: 'rebalance-in-progress',
+      error: new Error('rejoin'),
+    })
+    await waitFor(() => context.seen.joins === 1, 'the healing round')
+    expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(context.seen.hooks).toBe(1)
+    expect(group.authority.closed).toBe(false)
+  })
+
+  test('a withdrawal inside the assigned callback stops the join event', async () => {
+    const context = await firstRound((ctx) => {
+      ctx.listener.onPartitionsAssigned = async () => {
+        ctx.seen.hooks += 1
+        ctx.withhold()
+      }
+    })
+    await context.started
+    await waitFor(() => context.seen.hooks === 1, 'the assigned callback')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(context.seen.assigned).toHaveLength(1)
+    expect(context.seen.joins).toBe(0)
+    expect(context.groups[0].assigned()).toEqual([])
+  })
+
+  test('a withdrawal in the GROUP_JOIN listener suppresses the joined log', async () => {
+    let info = null
+    const context = await firstRound(({ consumer, groups, withhold }) => {
+      consumer.on(consumer.events.GROUP_JOIN, () => {
+        info = jest.spyOn(groups[0].rebalanceCoordinator.logger, 'info')
+        withhold()
+      })
+    })
+    await context.started
+    await waitFor(() => context.seen.joins === 1, 'the join event')
+    expect(info).not.toBeNull()
+    expect(info).not.toHaveBeenCalledWith('Consumer has joined the group', expect.anything())
+  })
+
+  test('a withdrawal in the PARTITIONS_REVOKED listener of a round that revokes and gains publishes no gain', async () => {
+    const context = await firstRound(() => {})
+    await context.started
+    await waitFor(() => context.seen.joins === 1, 'the first round')
+    const { consumer, groups, withhold, seen } = context
+    const once = consumer.on(consumer.events.PARTITIONS_REVOKED, () => {
+      once()
+      withhold()
+    })
+    groups[0].rebalanceCoordinator.requestRejoin({
+      kind: 'revoked',
+      reason: 'rebalance-in-progress',
+      error: new Error('rejoin'),
+    })
+    await waitFor(() => seen.revoked.length === 1, 'the revoked event')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(seen.assigned).toHaveLength(1)
+    expect(seen.hooks).toBe(1)
+    expect(seen.joins).toBe(1)
+    expect(groups[0].assigned()).toEqual([])
+  })
+
+  test('an assigner whose onAssignment withholds stops the install before the next assigner and the owned set', async () => {
+    const notified = []
+    const named = (name, onAssignment) => (config) => ({
+      ...roundRobin(config),
+      name,
+      onAssignment,
+    })
+    let withhold = null
+    const context = await firstRound(
+      (ctx) => {
+        withhold = ctx.withhold
+      },
+      {
+        // A null assignment is the state clear of a stop, not an install.
+        partitionAssigners: [
+          named('WithholdingAssigner', (assignment) => {
+            if (!assignment) return
+            notified.push('withholding')
+            withhold()
+          }),
+          named('RecordingAssigner', (assignment) => {
+            if (assignment) notified.push('recording')
+          }),
+        ],
+      }
+    )
+    await context.started
+    await waitFor(() => notified.length > 0, 'the assigner notification')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    const group = context.groups[0]
+    expect(notified).toEqual(['withholding'])
+    expect(group.groupMembership.owned()).toEqual([])
+    expect(group.assigned()).toEqual([])
+    expect(context.seen.assigned).toEqual([])
+    expect(context.seen.joins).toBe(0)
   })
 })
 

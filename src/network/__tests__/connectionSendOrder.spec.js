@@ -5,6 +5,7 @@ const Connection = require('../connection')
 const { requests } = require('../../protocol/requests')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const Encoder = require('../../protocol/encoder')
+const { frameSync } = require('../../protocol/request')
 const { KafkaJSError } = require('../../errors')
 const {
   newLogger,
@@ -591,5 +592,80 @@ describe('Network > Connection > session at write', () => {
     expect(outcome).toBeUndefined()
     expect(SASLAuthenticator).not.toHaveBeenCalled()
     expect(writtenApis()).toEqual([apiKeys.Metadata, apiKeys.Produce])
+  })
+})
+
+describe('Network > Connection > a membership frame built at its write', () => {
+  const TOPIC_ID = 'AAAAAAAAAAAAAAAAAAAAAg'
+
+  /** @param {object[]|null} topicPartitions @returns {object} a ConsumerGroupHeartbeat v1 */
+  const heartbeat = (topicPartitions) =>
+    requests.ConsumerGroupHeartbeat.protocol({ version: 1 })({
+      groupId: 'group',
+      memberId: 'member',
+      memberEpoch: 3,
+      topicPartitions,
+    })
+
+  beforeEach(() => {
+    SASLAuthenticator.mockReset()
+  })
+
+  test('keeps its place behind an unanswered request and is written as the state is when it leaves', async () => {
+    const { connection, state } = await connectedConnection({ maxInFlightRequests: 1 })
+    let owned = [{ topicId: TOPIC_ID, partitions: [0] }]
+    const blocker = connection.send(heartbeat(null)).catch((error) => error)
+    const built = connection
+      .send({ ...heartbeat(owned), prepareAtWrite: () => heartbeat(owned).request })
+      .catch((error) => error)
+    const after = connection.send(heartbeat(null)).catch((error) => error)
+    await settle()
+    expect(state.writes).toHaveLength(1)
+
+    owned = []
+    // Any answer frees the one slot; this one does not decode, so its caller is refused.
+    respondWithFrame(state, 0, 1, Buffer.from([0]))
+    await settle()
+    respondWithFrame(state, 1, 1, Buffer.from([0]))
+    await settle()
+    await connection.disconnect()
+    await Promise.all([blocker, built, after])
+
+    expect(state.writes.map((frame) => readRequestHeader(frame).correlationId)).toEqual([0, 1, 2])
+    const expected = frameSync({
+      correlationId: 1,
+      clientId: 'test-client',
+      request: heartbeat([]).request,
+    }).buffer
+    expect(state.writes[1].equals(expected)).toBe(true)
+  })
+
+  test('a frame whose build fails at its write is refused alone and the next request is written', async () => {
+    const { connection, state } = await connectedConnection()
+    const failure = new KafkaJSError('the build failed')
+    const failing = connection
+      .send({
+        ...heartbeat(null),
+        prepareAtWrite: () => {
+          throw failure
+        },
+      })
+      .catch((error) => error)
+    const next = connection.send(heartbeat(null)).catch((error) => error)
+    await settle()
+
+    expect(await failing).toBe(failure)
+    expect(state.writes.map((frame) => readRequestHeader(frame).correlationId)).toEqual([1])
+    await connection.disconnect()
+    await next
+  })
+
+  test('only a membership frame can be built at its write', async () => {
+    const { connection, state } = await connectedConnection()
+    await expect(
+      connection.send({ ...produceRequest([0]), prepareAtWrite: () => produceRequest([0]).request })
+    ).rejects.toThrow('cannot be built at its write')
+    expect(state.writes).toEqual([])
+    await connection.disconnect()
   })
 })

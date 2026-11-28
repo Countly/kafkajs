@@ -8,6 +8,7 @@ const { KafkaJSConnectionError } = require('../../errors')
 const { newLogger } = require('testHelpers')
 const Generation = require('../../producer/generation')
 const GroupOwnership = require('../groupOwnership')
+const { sentGeneration } = require('../rebalanceErrorContract')
 
 const {
   UNSUBSCRIBED,
@@ -126,7 +127,9 @@ const build = ({
 
   const coordinator = {
     // The LAST scripted answer repeats, so a case that scripts one response gets a steady state.
+    // Every scripted answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
       sent.push(request)
       const scripted = queue.length > 1 ? queue.shift() : queue[0]
       const answer = typeof scripted === 'function' ? scripted(request) : scripted
@@ -1812,6 +1815,37 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
     const OWNED = [{ topic: 'topic-a', partitions: [0, 1] }]
 
     /**
+     * A harness whose membership shares a real ownership, as the group's does.
+     * @param {object[]} answers the scripted heartbeat answers
+     * @returns {object} the harness, with `ownership`
+     */
+    const owned = (answers) => {
+      const ownership = new GroupOwnership()
+      return { ...build({ answers, ownership }), ownership }
+    }
+
+    /**
+     * Withholds as the group does: the ownership first, then the membership's withdrawal.
+     * @param {object} h the harness
+     * @returns {void}
+     */
+    const withhold = (h) => {
+      h.ownership.withhold(new Error('assignment refused'))
+      h.protocol.withdrawOwned()
+    }
+
+    /**
+     * A usable install, as the group makes it: the ownership renews, then the membership is told.
+     * @param {object} h the harness
+     * @param {object[]} partitions what the install applies
+     * @returns {void}
+     */
+    const install = (h, partitions) => {
+      h.ownership.renew()
+      h.protocol.setOwned(partitions)
+    }
+
+    /**
      * Applies the next step's result and lets its acknowledgement go out and settle.
      * @param {object} h the harness
      * @returns {Promise<object>} the acknowledgement heartbeat as the coordinator received it
@@ -1819,7 +1853,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
     const applyAndAcknowledge = async (h) => {
       const result = await h.protocol.rebalance(context())
       expect(result.assignment).toEqual({ 'topic-a': [0, 1] })
-      h.protocol.setOwned(OWNED)
+      install(h, OWNED)
       expect(h.protocol.state).toEqual(ACKNOWLEDGING)
       await h.manager.tick()
       return h.sent[h.sent.length - 1]
@@ -1847,20 +1881,18 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
     }
 
     it('a stable member reports no owned partitions under its epoch, acknowledges nothing, and a later apply acknowledges the target', async () => {
-      const h = build({
-        answers: [
-          heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
-          heartbeatResponse({ memberEpoch: 3 }),
-        ],
-      })
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 3 }),
+      ])
       await await startStep(h)
-      h.protocol.setOwned(OWNED)
+      install(h, OWNED)
       await h.manager.tick()
       expect(h.protocol.state).toEqual(STABLE)
       h.rebalanceCoordinator.requestRejoin.mockClear()
       h.manager.calls.length = 0
 
-      h.protocol.withdrawOwned()
+      withhold(h)
 
       expect(h.protocol.owned()).toEqual([])
       expect(h.protocol.memberEpoch).toBe(3)
@@ -1875,21 +1907,19 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       const held = new Promise(
         (resolve) => (release = () => resolve(heartbeatResponse({ memberEpoch: 3 })))
       )
-      const h = build({
-        answers: [
-          heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
-          () => held,
-          heartbeatResponse({ memberEpoch: 3 }),
-        ],
-      })
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        () => held,
+        heartbeatResponse({ memberEpoch: 3 }),
+      ])
       await await startStep(h)
-      h.protocol.setOwned(OWNED)
+      install(h, OWNED)
       const inFlight = h.manager.tick()
       await flushRefresh()
       expect(partitionsSentOn(h.sent[1])).toEqual([[TOPIC_ID_A, [0, 1]]])
       h.rebalanceCoordinator.requestRejoin.mockClear()
 
-      h.protocol.withdrawOwned()
+      withhold(h)
       release()
       await inFlight
 
@@ -1899,22 +1929,20 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
     })
 
     it('a withdrawn member restates the empty owned set on every heartbeat, through a later revocation, until an apply', async () => {
-      const h = build({
-        answers: [
-          heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
-          heartbeatResponse({ memberEpoch: 3 }),
-          heartbeatResponse({ memberEpoch: 3 }),
-          // The coordinator kept the partitions after the withdrawal and revokes them later.
-          heartbeatResponse({ memberEpoch: 4, assignment: assignmentOf([]) }),
-          heartbeatResponse({ memberEpoch: 4 }),
-        ],
-      })
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 3 }),
+        heartbeatResponse({ memberEpoch: 3 }),
+        // The coordinator kept the partitions after the withdrawal and revokes them later.
+        heartbeatResponse({ memberEpoch: 4, assignment: assignmentOf([]) }),
+        heartbeatResponse({ memberEpoch: 4 }),
+      ])
       await await startStep(h)
-      h.protocol.setOwned(OWNED)
+      install(h, OWNED)
       await h.manager.tick()
       expect(h.protocol.state).toEqual(STABLE)
 
-      h.protocol.withdrawOwned()
+      withhold(h)
       await h.manager.tick()
       for (let beat = 0; beat < 3; beat++) {
         jest.advanceTimersByTime(5000)
@@ -1928,7 +1956,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
 
       const applied = await h.protocol.rebalance(context())
       expect(applied.assignment).toEqual({})
-      h.protocol.setOwned([])
+      install(h, [])
       for (let beat = 0; beat < 2; beat++) {
         jest.advanceTimersByTime(5000)
         await h.manager.tick()
@@ -1937,19 +1965,121 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(h.sent[7].topicPartitions).toBeUndefined()
     })
 
-    it('a reconciling member drops the step result it has not applied and acknowledges nothing until a later apply', async () => {
-      const h = build({
-        answers: [
+    it.each([
+      ['a withheld member states the empty owned set on every heartbeat', true],
+      ['a member that withheld nothing omits the unchanged owned set', false],
+    ])(
+      '%s through a fencing, its rejoin, a delayed apply and a later shrink, until a usable apply',
+      async (_, withholds) => {
+        const h = owned([
           heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
           heartbeatResponse({ memberEpoch: 3 }),
-        ],
+          heartbeatResponse({ memberEpoch: 5, assignment: TARGET }),
+          heartbeatResponse({ memberEpoch: 5 }),
+          heartbeatResponse({ memberEpoch: 6, assignment: assignmentOf([[TOPIC_ID_A, [0]]]) }),
+          heartbeatResponse({ memberEpoch: 6 }),
+        ])
+        await await startStep(h)
+        install(h, OWNED)
+        await h.manager.tick()
+        expect(h.protocol.state).toEqual(STABLE)
+
+        if (withholds) withhold(h)
+        h.protocol.onMembershipError(createErrorFromCode(110))
+        // The lost round's forget, then its join: the rejoin is a full request at epoch 0.
+        h.protocol.clearOwnedForRejoin()
+        const step = await startStep(h)
+        expect(h.sent[2].memberEpoch).toBe(0)
+        expect(h.sent[2].topicPartitions).toEqual([])
+        expect(step.assignment).toEqual({ 'topic-a': [0, 1] })
+
+        // The apply is held while the member heartbeats; the coordinator then shrinks the target.
+        for (let beat = 0; beat < 3; beat++) {
+          jest.advanceTimersByTime(5000)
+          await h.manager.tick()
+        }
+        const held = h.sent.slice(3, 6)
+        expect(held.map(({ memberEpoch }) => memberEpoch)).toEqual([5, 5, 6])
+        for (const request of held) {
+          if (withholds) expect(request.topicPartitions).toEqual([])
+          else expect(request.topicPartitions).toBeUndefined()
+        }
+
+        const result = await h.protocol.rebalance(context())
+        expect(result.assignment).toEqual({ 'topic-a': [0] })
+        install(h, [{ topic: 'topic-a', partitions: [0] }])
+        await h.manager.tick()
+        expect(partitionsSentOn(h.sent[6])).toEqual([[TOPIC_ID_A, [0]]])
+        expect(h.protocol.state).toEqual(STABLE)
+        jest.advanceTimersByTime(5000)
+        await h.manager.tick()
+        expect(h.sent).toHaveLength(8)
+        expect(h.sent[7].topicPartitions).toBeUndefined()
+      }
+    )
+
+    it('a heartbeat that waits for its write states the owned set as it is at the write and is remembered as written', async () => {
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 3 }),
+      ])
+      await await startStep(h)
+      install(h, OWNED)
+      await h.manager.tick()
+      expect(h.protocol.state).toEqual(STABLE)
+
+      let write
+      const writable = new Promise((resolve) => (write = resolve))
+      const frames = {}
+      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async (request) => {
+        frames.admitted = request
+        await writable
+        frames.written = request.prepareAtWrite()
+        return heartbeatResponse({ memberEpoch: 3 })
       })
+      jest.advanceTimersByTime(5000)
+      const waiting = h.manager.tick()
+      await flushRefresh()
+      // Built while the member still owned its partitions, unchanged since: the field is omitted.
+      expect(frames.admitted.topicPartitions).toBeUndefined()
+
+      withhold(h)
+      write()
+      await waiting
+
+      expect(frames.written.topicPartitions).toEqual([])
+      expect(frames.written.memberEpoch).toBe(3)
+      expect(h.protocol.sentFields.localAssignment.byTopicId.size).toBe(0)
+    })
+
+    it('a heartbeat that fails before its write acknowledges nothing and carries no epoch', async () => {
+      const h = owned([heartbeatResponse({ memberEpoch: 3, assignment: TARGET })])
+      await await startStep(h)
+      install(h, OWNED)
+      expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+      const lost = new KafkaJSConnectionError('lost before the write')
+      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async () => {
+        throw lost
+      })
+
+      await h.manager.tick()
+
+      expect(h.manager.errors).toEqual([lost])
+      expect(sentGeneration(lost)).toBeUndefined()
+      expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+    })
+
+    it('a reconciling member drops the step result it has not applied and acknowledges nothing until a later apply', async () => {
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 3 }),
+      ])
       await await startStep(h)
       expect(h.protocol.state).toEqual(RECONCILING)
       expect(h.protocol.pendingResolved).not.toBeNull()
       h.manager.calls.length = 0
 
-      h.protocol.withdrawOwned()
+      withhold(h)
 
       expect(h.protocol.pendingResolved).toBeNull()
       expect(h.protocol.state).toEqual(RECONCILING)

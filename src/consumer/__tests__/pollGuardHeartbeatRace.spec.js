@@ -120,6 +120,7 @@ class Coordinator {
     this.offsetFetch = jest.fn(async () => ({ responses: [] }))
     this.offsetCommit = jest.fn(async () => {})
     this.consumerGroupHeartbeat = jest.fn((payload) => {
+      payload.prepareAtWrite?.()
       const { memberEpoch } = payload
       return this.receive(memberEpoch === 0 ? 'join' : memberEpoch < 0 ? 'leave' : 'beat', payload)
     })

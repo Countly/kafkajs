@@ -1165,6 +1165,7 @@ const buildConsumer = (options = {}) => {
     nodeId: 0,
     negotiatedVersion: jest.fn(() => null),
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
       const entry = { kind: 'heartbeat', at: Date.now(), epoch: request.memberEpoch }
       log.push(entry)
       try {

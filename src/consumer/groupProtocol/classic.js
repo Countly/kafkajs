@@ -4,6 +4,7 @@ const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
 const {
+  KafkaJSError,
   KafkaJSNonRetriableError,
   KafkaJSConnectionError,
   KafkaJSRequestTimeoutError,
@@ -12,12 +13,7 @@ const {
 const {
   events: { HEARTBEAT },
 } = require('../instrumentationEvents')
-const {
-  EAGER,
-  COOPERATIVE,
-  ownedWithdrawnRefusal,
-  isOwnedWithdrawnRefusal,
-} = require('./interface')
+const { EAGER, COOPERATIVE } = require('./interface')
 const LeaderUnionWatch = require('../leaderUnionWatch')
 const CoordinatorLookup = require('../coordinatorLookup')
 const {
@@ -144,8 +140,8 @@ module.exports = class ClassicGroupProtocol {
 
     /** @type {import('./interface').TopicPartitions[]} */
     this.ownedPartitions = []
-    /** How many withdrawals there were; a JoinGroup built before the latest one claims nothing. */
-    this.withdrawals = 0
+    /** Moves with every change of `ownedPartitions`, so prepared JoinGroup metadata can be matched. */
+    this.ownedRevision = 0
 
     /** @type {Object|null} set by `attach`, absent until a `Runner` exists */
     this.rebalanceCoordinator = null
@@ -426,8 +422,12 @@ module.exports = class ClassicGroupProtocol {
    * with the retriable join-deadline error, so a late response never restores a departed identity.
    * The same check guards both sends of the handshake, so a membership retired before the
    * MEMBER_ID_REQUIRED answer arrives writes no follow-up JoinGroup that could acquire a member
-   * nothing owns. A request whose metadata claims owned partitions is also refused at its write,
-   * either send, once they were withdrawn (`withdrawOwned`), and is built again at once.
+   * nothing owns.
+   *
+   * The subscription metadata is prepared before the request (`prepareSubscriptions`), so no
+   * assigner code runs inside the connection's queue, and chosen at each write, the
+   * MEMBER_ID_REQUIRED resend included (`selectSubscriptions`): a request that waited while the
+   * owned partitions were withdrawn claims none.
    *
    * The attached heartbeat manager, when there is one, is disabled for the duration of the
    * JoinGroup request and re-enabled in a `finally`, so a join that throws or is retried keeps
@@ -468,40 +468,23 @@ module.exports = class ClassicGroupProtocol {
         this.heartbeatManager.disable()
       }
 
-      // A request that claims owned partitions is written only while no withdrawal came after its
-      // build, the MEMBER_ID_REQUIRED resend included; a refused one is built again from what the
-      // member owns now. Each withdrawal empties the owned set, so the rebuilt one claims nothing.
-      for (;;) {
-        const withdrawals = this.withdrawals
-        const guard =
-          this.ownedPartitions.length > 0
-            ? () =>
-                joinRefusal() || (this.withdrawals === withdrawals ? null : ownedWithdrawnRefusal())
-            : joinRefusal
-        try {
-          groupData = await this.coordinator.joinGroup(
-            {
-              groupId,
-              sessionTimeout,
-              rebalanceTimeout,
-              memberId: this.memberId || this.pendingMemberId || '',
-              groupInstanceId,
-              protocolType: PROTOCOL_TYPE,
-              groupProtocols: this.assigners.map((assigner) =>
-                this.subscriptionFor(assigner, topicsSubscribed)
-              ),
-            },
-            {
-              guard,
-              onMemberIdRequired: (assigned) =>
-                this.keepPendingMemberId(assigned, membershipRevision),
-            }
-          )
-          break
-        } catch (error) {
-          if (!isOwnedWithdrawnRefusal(error)) throw error
+      const subscriptions = this.prepareSubscriptions(topicsSubscribed)
+      groupData = await this.coordinator.joinGroup(
+        {
+          groupId,
+          sessionTimeout,
+          rebalanceTimeout,
+          memberId: this.memberId || this.pendingMemberId || '',
+          groupInstanceId,
+          protocolType: PROTOCOL_TYPE,
+          groupProtocols: subscriptions.owned,
+        },
+        {
+          guard: joinRefusal,
+          onMemberIdRequired: (assigned) => this.keepPendingMemberId(assigned, membershipRevision),
+          selectGroupProtocols: () => this.selectSubscriptions(subscriptions),
         }
-      }
+      )
       const stale = round?.guard()
       if (stale) throw stale
       const installed = this.changeIdentity(membershipRevision, {
@@ -547,19 +530,63 @@ module.exports = class ClassicGroupProtocol {
    * @private
    * @param {import('../../../types').Assigner} assigner
    * @param {string[]} topicsSubscribed
+   * @param {import('./interface').TopicPartitions[]} [owned=this.ownedPartitions] the owned set
+   *   the subscription advertises
    * @returns {{ name: string, metadata: Buffer }}
    */
-  subscriptionFor(assigner, topicsSubscribed) {
+  subscriptionFor(assigner, topicsSubscribed, owned = this.ownedPartitions) {
     return assigner.protocol({
       topics: topicsSubscribed,
       // A copy: `ownedPartitions` reaches third-party code here, and an assigner that sorts or
       // splices its argument would otherwise corrupt the ownership set this object rebalances on.
-      ownedPartitions: this.ownedPartitions.map(({ topic, partitions }) => ({
+      ownedPartitions: owned.map(({ topic, partitions }) => ({
         topic,
         partitions: [...partitions],
       })),
       generationId: this.generationId == null ? -1 : this.generationId,
       rackId: this.rackId,
+    })
+  }
+
+  /**
+   * Prepares, before a JoinGroup is sent, the subscription metadata it may carry: one entry per
+   * assigner for the owned set as it is now and, when that set is not empty, one for an empty set,
+   * which is what the request carries if the owned partitions are withdrawn before its write. A
+   * member that owns partitions therefore calls each assigner's `protocol()` twice per join. Both
+   * are bound to the owned-set revision they were prepared at; no assigner runs at the write.
+   * @private
+   * @param {string[]} topicsSubscribed
+   * @returns {{ revision: number, owned: object[], empty: object[] }}
+   */
+  prepareSubscriptions(topicsSubscribed) {
+    const revision = this.ownedRevision
+    const owned = this.ownedPartitions
+    const forOwned = this.assigners.map((assigner) =>
+      this.subscriptionFor(assigner, topicsSubscribed, owned)
+    )
+    const empty =
+      owned.length === 0
+        ? forOwned
+        : this.assigners.map((assigner) => this.subscriptionFor(assigner, topicsSubscribed, []))
+    return { revision, owned: forOwned, empty }
+  }
+
+  /**
+   * Chooses, at a JoinGroup's write, the prepared metadata that states what the member owns then:
+   * the owned entries while the owned set is the one they were prepared for, the empty ones once
+   * it was emptied. A write with any other owned set is refused unwritten with a retriable error,
+   * so the round joins again with metadata prepared for it; no round changes the owned set while
+   * its own JoinGroup waits, so this is a safety net.
+   * @private
+   * @param {{ revision: number, owned: object[], empty: object[] }} prepared
+   * @returns {object[]} the entries to write
+   * @throws {KafkaJSError} retriable, when no prepared entry matches the owned set
+   */
+  selectSubscriptions(prepared) {
+    if (this.ownedRevision === prepared.revision) return prepared.owned
+    if (this.ownedPartitions.length === 0) return prepared.empty
+    throw new KafkaJSError('The owned partitions changed before the JoinGroup was written', {
+      retriable: true,
     })
   }
 
@@ -833,10 +860,13 @@ module.exports = class ClassicGroupProtocol {
    * consumer and reused across every run and restart, so a stateful one (the sticky family)
    * learns what it owns only through this callback.
    * @param {{ partitions: import('./interface').TopicPartitions[], userData: Buffer|null }} assignment
+   * @param {() => boolean} [isCurrent] checked before each assigner: false stops the notification,
+   *   as when an earlier assigner withheld the assignment
    * @returns {void}
    */
-  notifyAssignment(assignment) {
+  notifyAssignment(assignment, isCurrent = () => true) {
     for (const assigner of this.assigners) {
+      if (!isCurrent()) return
       if (assigner.onAssignment) {
         assigner.onAssignment(assignment, {
           generationId: this.generationId,
@@ -943,6 +973,7 @@ module.exports = class ClassicGroupProtocol {
     this.groupProtocol = null
     this.protocolType = null
     this.ownedPartitions = []
+    this.ownedRevision += 1
 
     this.clearAssignerState()
   }
@@ -975,28 +1006,40 @@ module.exports = class ClassicGroupProtocol {
         }),
       }))
       .filter(({ partitions }) => partitions.length > 0)
+    this.ownedRevision += 1
   }
 
   /**
-   * Widens `owned` to what was actually applied. Both the next JoinGroup's OwnedPartitions and
-   * the next round's `added = assigned - owned` read the result, so an apply that only ever
-   * narrowed would advertise a stale set and over-report what it gained.
+   * Widens `owned` to what was actually applied, by a usable install. Both the next JoinGroup's
+   * OwnedPartitions and the next round's `added = assigned - owned` read the result, so an apply
+   * that only ever narrowed would advertise a stale set and over-report what it gained.
    * @param {import('./interface').TopicPartitions[]} topicPartitions
    * @returns {void}
    */
   setOwned(topicPartitions) {
     this.ownedPartitions = topicPartitions
+    this.ownedRevision += 1
+  }
+
+  /**
+   * Stops advertising ownership before the JoinGroup of a round that gives everything up. It is
+   * not an apply.
+   * @returns {void}
+   */
+  clearOwnedForRejoin() {
+    this.ownedPartitions = []
+    this.ownedRevision += 1
   }
 
   /**
    * Gives up the whole owned set for a withheld assignment: the next JoinGroup advertises no owned
-   * partitions, and the next round counts everything it is assigned as added. A JoinGroup built
-   * before it that claims partitions is refused at its write and built again (`join`).
+   * partitions, and the next round counts everything it is assigned as added. A JoinGroup waiting
+   * for its write takes the empty-ownership metadata prepared for it (`selectSubscriptions`).
    * @returns {void}
    */
   withdrawOwned() {
     this.ownedPartitions = []
-    this.withdrawals += 1
+    this.ownedRevision += 1
   }
 
   /**

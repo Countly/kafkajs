@@ -357,7 +357,8 @@ module.exports = class RebalanceCoordinator {
           })
         // A listener's apply awaits user callbacks that carry their own deadline and retirement,
         // so their typed outcome is not raced against the round's wait.
-        const { revoked, added } = await (hooks ? applyResult() : round.wait(applyResult))
+        const applied = await (hooks ? applyResult() : round.wait(applyResult))
+        const { revoked, added } = applied
 
         // Java's onJoinComplete: the round decides what the two events carry, not the apply. A
         // cooperative round reports the apply's delta; an eager one reports both whole sets; a lost
@@ -365,7 +366,14 @@ module.exports = class RebalanceCoordinator {
         // partitions.
         const refusal = round.guard()
         if (refusal) throw refusal
-        const assignment = this.consumerGroup.assigned()
+        // A withdrawal since the round began, in user code included, stops every later claim of
+        // the round's assignment; what was revoked or lost is still reported, and the round's
+        // cleanup below runs either way.
+        const withdrawn = () =>
+          round.withholdSeq !== undefined && group.ownership.withholdSeq !== round.withholdSeq
+        // Without a withdrawal since the round began, the member's assignment is still this round's
+        // install: only a round of this chain installs. After one, nothing of it is claimed.
+        const assignment = applied.aborted || withdrawn() ? [] : this.consumerGroup.assigned()
         const reportsDelta = cooperative && kind !== 'lost'
         const gaveUp = kind === 'lost' ? [] : reportsDelta ? revoked : previous
         const tookOn = reportsDelta ? added : assignment
@@ -374,38 +382,40 @@ module.exports = class RebalanceCoordinator {
           this.emitPartitions(PARTITIONS_REVOKED, gaveUp)
         }
 
-        if (tookOn.length) {
+        if (tookOn.length && !withdrawn()) {
           this.emitPartitions(PARTITIONS_ASSIGNED, tookOn)
         }
 
-        if (hooks) {
+        if (hooks && !applied.aborted && !withdrawn()) {
           await group.invokeHook(
             round,
             'onPartitionsAssigned',
             tookOn,
-            group.hookIdentity(round, tookOn)
+            group.hookIdentity(round, tookOn),
+            withdrawn
           )
           const stale = round.guard()
           if (stale) throw stale
         }
 
-        const payload = {
-          groupId: this.groupId,
-          memberId: this.consumerGroup.memberId,
-          leaderId: this.consumerGroup.leaderId,
-          isLeader: this.consumerGroup.isLeader(),
-          memberAssignment: Object.fromEntries(
-            assignment.map(({ topic, partitions }) => [topic, partitions])
-          ),
-          groupProtocol: this.consumerGroup.groupProtocol,
-          membershipProtocol: this.consumerGroup.kind || 'classic',
-          duration: Date.now() - roundStartedAt,
-          rebalanceProtocol: this.consumerGroup.rebalanceProtocol(),
-        }
-
         this.onJoinComplete()
-        this.instrumentationEmitter.emit(GROUP_JOIN, payload)
-        this.logger.info('Consumer has joined the group', payload)
+        if (!applied.aborted && !withdrawn()) {
+          const payload = {
+            groupId: this.groupId,
+            memberId: this.consumerGroup.memberId,
+            leaderId: this.consumerGroup.leaderId,
+            isLeader: this.consumerGroup.isLeader(),
+            memberAssignment: Object.fromEntries(
+              assignment.map(({ topic, partitions }) => [topic, partitions])
+            ),
+            groupProtocol: this.consumerGroup.groupProtocol,
+            membershipProtocol: this.consumerGroup.kind || 'classic',
+            duration: Date.now() - roundStartedAt,
+            rebalanceProtocol: this.consumerGroup.rebalanceProtocol(),
+          }
+          this.instrumentationEmitter.emit(GROUP_JOIN, payload)
+          if (!withdrawn()) this.logger.info('Consumer has joined the group', payload)
+        }
 
         this.pollTimer.reset()
 

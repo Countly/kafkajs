@@ -553,11 +553,12 @@ module.exports = class ConsumerGroup {
    * assignment. Java's `onJoinPrepare` does the same (`assignFromSubscribed(emptySet)`) before a
    * round that gives everything up: the JoinGroup then carries no `OwnedPartitions`, so no peer
    * withholds a partition on this member's behalf and the round reports the whole previous
-   * assignment as revoked rather than a delta against a set it no longer holds.
+   * assignment as revoked rather than a delta against a set it no longer holds. It is not an apply:
+   * the membership acknowledges nothing, and a withheld member stays withheld until a usable install.
    * @returns {void}
    */
   forgetOwnedPartitions() {
-    this.groupMembership.setOwned([])
+    this.groupMembership.clearOwnedForRejoin()
   }
 
   /**
@@ -1097,19 +1098,36 @@ module.exports = class ConsumerGroup {
    * whatever learned it (a heartbeat, a commit, a poll expiry): any other apply is refused with that
    * loss before it changes anything, so the runner's LOST round reports and discards it first.
    *
+   * A withdrawal (`withholdAssignment`) since the round began wins over the round: checked at entry,
+   * after the metadata refresh, after the release of revoked partitions and, inside the install,
+   * after every assigner callback, the apply then widens nothing more and resolves with an aborted
+   * result, never with an empty install. A round that begins after the withdrawal installs normally.
+   *
    * @param {{ assignment: Object, userData?: Buffer|null }} result the decoded sync result
-   * @param {{ rebuildOffsets?: boolean, lost?: boolean, round?: object, additionHold?: object }}
-   *   [options] `rebuildOffsets: false` selects the incremental apply; it still builds the first
-   *   manager, because there is nothing to keep. `lost` marks the LOST round's apply.
-   *   `additionHold` is the round's token for the partitions this apply adds: they are held before
-   *   they are published and the caller releases the token once its assigned callback has returned.
-   * @returns {Promise<import('./groupProtocol/interface').RebalanceResult>}
+   * @param {{ rebuildOffsets?: boolean, lost?: boolean, round?: object, additionHold?: object,
+   *   withholdSeq?: number }} [options] `rebuildOffsets: false` selects the incremental apply; it
+   *   still builds the first manager, because there is nothing to keep. `lost` marks the LOST
+   *   round's apply. `additionHold` is the round's token for the partitions this apply adds: they
+   *   are held before they are published and the caller releases the token once its assigned
+   *   callback has returned. `withholdSeq` is the withdrawal count the round began under, the
+   *   round's own by default and the current one without a round
+   * @returns {Promise<import('./groupProtocol/interface').RebalanceResult & { aborted?: true }>}
+   *   `aborted` when a withdrawal intervened: nothing was installed, and `revoked` names only what
+   *   the apply already released
    * @throws {Error} the round's refusal, the fatal error, or the loss the ownership carries
    */
   async applyRebalanceResult(
     result,
-    { rebuildOffsets = true, lost = false, round, additionHold } = {}
+    {
+      rebuildOffsets = true,
+      lost = false,
+      round,
+      additionHold,
+      withholdSeq = round?.withholdSeq ?? this.ownership.withholdSeq,
+    } = {}
   ) {
+    const withdrawn = () => this.ownership.withholdSeq !== withholdSeq
+    const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
     const check = () => {
       const membershipError =
         this.kind === 'consumer' &&
@@ -1125,6 +1143,7 @@ module.exports = class ConsumerGroup {
       }
     }
     check()
+    if (withdrawn()) return aborted()
     const { groupId, generationId, memberId, coordinator } = this
     const topicsSubscribed = round?.pin ? round.pin.names : this.topicsSubscribed
     const decodedAssignment = result.assignment
@@ -1193,6 +1212,7 @@ module.exports = class ConsumerGroup {
         // this operation once since refresh metadata will update metadata for all topics
         await this.cluster.refreshMetadata({ guard: round?.guard })
         check()
+        if (withdrawn()) return aborted()
         this.partitionsPerSubscribedTopic = this.generatePartitionsPerSubscribedTopic()
         break
       }
@@ -1209,9 +1229,10 @@ module.exports = class ConsumerGroup {
     }
 
     check()
+    if (withdrawn()) return aborted(revoked)
     this.ownership.renew()
     this.coordinatorLookup.detach()
-    this.publishAssignment(currentMemberAssignment, {
+    const installed = this.publishAssignment(currentMemberAssignment, {
       identity: { groupId, generationId, memberId, coordinator },
       rebuildOffsets,
       added,
@@ -1220,7 +1241,9 @@ module.exports = class ConsumerGroup {
       additionHold,
       userData: result.userData,
       unionSnapshot: result.unionSnapshot,
+      withholdSeq,
     })
+    if (!installed) return aborted(revoked)
     return { assignment: currentMemberAssignment, added, revoked }
   }
 
@@ -1268,7 +1291,9 @@ module.exports = class ConsumerGroup {
    * @param {Map<string, number[]>} [options.unionSnapshot] the leader's union snapshot to watch
    * @param {boolean} [options.withhold=false] a withhold: the membership withdraws what it owns
    *   instead of being told of an applied assignment, and the assigners are not notified
-   * @returns {void}
+   * @param {number} [options.withholdSeq] an install's withdrawal count: an assigner callback that
+   *   withholds stops the install before the next callback, the widening `setOwned` and the tail
+   * @returns {boolean} false when a withdrawal stopped the install
    */
   publishAssignment(
     currentMemberAssignment,
@@ -1282,6 +1307,7 @@ module.exports = class ConsumerGroup {
       userData,
       unionSnapshot,
       withhold = false,
+      withholdSeq,
     }
   ) {
     if (round?.pin) this.publishSubscription(round.pin)
@@ -1417,20 +1443,28 @@ module.exports = class ConsumerGroup {
     if (withhold) {
       this.groupMembership.withdrawOwned()
     } else {
+      // Assigners are third-party code that may withhold the assignment: an install stops at the
+      // first withdrawal, so it neither tells another assigner nor restores the owned set.
+      const current = () => withholdSeq === undefined || this.ownership.withholdSeq === withholdSeq
       // A copy: the assignment reaches third-party assigners here, and one that sorts or splices
       // its argument would otherwise corrupt the ownership set `setOwned` retains below.
-      this.groupMembership.notifyAssignment({
-        partitions: currentMemberAssignment.map(({ topic, partitions }) => ({
-          topic,
-          partitions: [...partitions],
-        })),
-        userData: userData == null ? null : userData,
-      })
+      this.groupMembership.notifyAssignment(
+        {
+          partitions: currentMemberAssignment.map(({ topic, partitions }) => ({
+            topic,
+            partitions: [...partitions],
+          })),
+          userData: userData == null ? null : userData,
+        },
+        current
+      )
+      if (!current()) return false
       this.groupMembership.setOwned(currentMemberAssignment)
     }
     this.clearStaleAssignmentPending()
     this.leaderUnionWatch.arm(unionSnapshot)
     this.pruneAssignmentState()
+    return true
   }
 
   /**
@@ -1537,15 +1571,17 @@ module.exports = class ConsumerGroup {
    * @param {'onPartitionsRevoked'|'onPartitionsAssigned'|'onPartitionsLost'} name the callback
    * @param {Array<import('./groupProtocol/interface').TopicPartitions>} partitions the callback's set
    * @param {object} identity the invocation identity from `hookIdentity`
+   * @param {() => boolean} [skip] checked when the callback would start: true skips it
    * @returns {Promise<void>} resolves without a listener, or once the callback has settled
    * @throws {Error} the round's refusal, or a non-ordinary callback failure
    */
-  async invokeHook(round, name, partitions, identity) {
+  async invokeHook(round, name, partitions, identity, skip) {
     if (!this.rebalanceHooks?.has(name)) return
     try {
       await this.rebalanceHooks.invoke(name, this.hookPayload(partitions), {
         deadlineAt: round.roundDeadlineAt,
         identity,
+        skip,
       })
     } catch (error) {
       const refusal = round.guard()
@@ -1641,6 +1677,11 @@ module.exports = class ConsumerGroup {
       run,
       leaderAttempt,
       roundDeadlineAt,
+      /**
+       * The withdrawal count when the round began: a withdrawal after it, in any callback, join or
+       * apply of the round, stops everything the round would still claim.
+       */
+      withholdSeq: this.ownership.withholdSeq,
       /** Closed with the round, so work started for it stops dialling and retrying. */
       fence,
       /** The desired subscription this round joins and applies; null without a client pattern. */
@@ -3456,7 +3497,7 @@ module.exports = class ConsumerGroup {
    * @param {number} partition
    * @param {{offset: string|null, reason: 'no-offset'|'offset-out-of-range', error: Error}} marker
    * @param {object|null} context the identity the refusal was raised under
-   * @returns {boolean} whether the halt was installed and reported
+   * @returns {void}
    */
   installReset(topic, partition, marker, context) {
     if (
@@ -3464,9 +3505,7 @@ module.exports = class ConsumerGroup {
       this.acceptHalt(topic, partition, marker, context)
     ) {
       this.reportHalt(topic, partition, marker)
-      return true
     }
-    return false
   }
 
   /**
@@ -4536,9 +4575,9 @@ module.exports = class ConsumerGroup {
    * applied nothing and the partition has since left the validated position: it is no longer
    * owned, or a seek, reset or other position change took the rewind's place. A reposition that
    * applied nothing while the position is still the validated one is announced as before. An
-   * unknown divergence under the `none` policy is announced only when its halt was installed, and
-   * nothing is announced once the preparation's fetch authority closed, also when user code (the
-   * log sink, a halt listener) closed it during this call.
+   * unknown divergence under the `none` policy is announced whether or not its halt was installed.
+   * Nothing is announced when the assignment was withheld since this call began, also by user code
+   * it ran (the log sink, a halt listener); the call then returns.
    *
    * @private
    * @param {string} topic
@@ -4553,6 +4592,7 @@ module.exports = class ConsumerGroup {
    * @throws {Error} the preparation's refusal
    */
   async applyValidationOutcome(topic, partition, offset, outcome, preparation, requestClock) {
+    const { withholdSeq } = this.ownership
     const manager = preparation?.manager ?? this.offsetManager
     const bound =
       requestClock === undefined
@@ -4592,7 +4632,7 @@ module.exports = class ConsumerGroup {
         offset,
       })
       if (this.topicConfigurations[topic]?.resetPolicy?.kind === 'none') {
-        const installed = this.installReset(
+        this.installReset(
           topic,
           partition,
           {
@@ -4606,7 +4646,6 @@ module.exports = class ConsumerGroup {
           },
           preparation && this.fetchedResetContext(preparation, requestClock)
         )
-        if (!installed) return
       } else {
         await manager.setDefaultOffset({ topic, partition }, bound)
         preparation?.check()
@@ -4618,8 +4657,8 @@ module.exports = class ConsumerGroup {
     }
 
     // The log sink and a PARTITION_HALTED listener above run user code, which may withhold the
-    // assignment: the announcement is checked against the fetch authority after them.
-    preparation?.check()
+    // assignment: a withdrawal since this call began announces nothing.
+    if (this.ownership.withholdSeq !== withholdSeq) return
     this.instrumentationEmitter.emit(LOG_TRUNCATION, {
       topic,
       partition,

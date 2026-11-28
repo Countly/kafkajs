@@ -55,7 +55,9 @@ const buildConsumer = (options = {}) => {
     isConnected: () => true,
     nodeId: 0,
     negotiatedVersion: jest.fn(() => null),
+    // Every answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
       const entry = { kind: 'heartbeat', at: Date.now(), epoch: request.memberEpoch }
       log.push(entry)
       try {

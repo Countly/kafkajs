@@ -433,9 +433,52 @@ test.each([
     expect(ctx.group.authority.closed).toBe(true)
     expect(truncations).toEqual([])
     expect(ctx.halts).toHaveLength(halted)
-    expect(outcome).toBe(halted ? cause : 'returned')
+    expect(outcome).toBe('returned')
   }
 )
+
+test.each([
+  [
+    'the partition is already halted',
+    (ctx) =>
+      ctx.group.haltedPartitions.set(KEY, {
+        offset: '7',
+        reason: 'offset-out-of-range',
+        error: new Error('halted earlier'),
+      }),
+  ],
+  [
+    'the log sink seeks the partition',
+    (ctx) => {
+      const warn = ctx.group.logger.warn.bind(ctx.group.logger)
+      jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
+        if (message.startsWith('Log truncation detected but')) {
+          ctx.group.seek({ topic: TOPIC, partition: 0, offset: '3' })
+        }
+        return warn(message, extra)
+      })
+    },
+  ],
+  ['the preparation was replaced', (ctx) => ctx.group.preparationChanged()],
+])('none still announces an unknown divergence when %s, without a withdrawal', async (_, arm) => {
+  const ctx = noneGroup({ committed: '3' })
+  const preparation = new FetchPreparation(
+    ctx.group,
+    ctx.group.authority,
+    PARTS,
+    Infinity,
+    ctx.group.ownership.token()
+  )
+  const truncations = []
+  ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
+  arm(ctx)
+  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: 3 }
+
+  await ctx.group.applyValidationOutcome(TOPIC, 0, '7', unknown, preparation, 2)
+
+  expect(truncations).toHaveLength(1)
+  expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
+})
 
 test('seek recovers a none halt without installing automatic progress', async () => {
   const ctx = noneGroup()

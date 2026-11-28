@@ -106,7 +106,9 @@ const build = ({
 
   const coordinator = {
     // The LAST scripted answer repeats, so a case that scripts one response gets a steady state.
+    // Every scripted answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
       sent.push(request)
       const scripted = queue.length > 1 ? queue.shift() : queue[0]
       const answer = typeof scripted === 'function' ? scripted(request) : scripted

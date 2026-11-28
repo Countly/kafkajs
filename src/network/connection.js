@@ -4,6 +4,7 @@ const describeThrown = require('./describeThrown')
 const createSocket = require('./socket')
 const { detachSocket } = createSocket
 const createRequest = require('../protocol/request')
+const { frameSync } = require('../protocol/request')
 const Decoder = require('../protocol/decoder')
 const { NETWORK_AUTHENTICATION_FAILURE } = require('./instrumentationEvents')
 const {
@@ -89,6 +90,30 @@ const CONFIDENTIAL_API_KEYS = new Set([
 
 /** APIs whose responses carry records. */
 const CONTENT_API_KEYS = new Set([apiKeys.Fetch, apiKeys.ShareFetch])
+
+/**
+ * The only APIs whose frame may be built at the instant of its write: the membership frames, which
+ * must state what the member owns when they leave, not when they were queued.
+ */
+const WRITE_TIME_API_KEYS = new Set([apiKeys.ConsumerGroupHeartbeat, apiKeys.JoinGroup])
+
+/**
+ * Builds a write-time frame from the request as it is now. It must keep the API and version the
+ * request was admitted and will be decoded under.
+ * @param {() => object} prepareAtWrite returns the protocol request, with `encodeSync`
+ * @param {{ apiKey: number, apiVersion: number }} admitted the request the entry was queued as
+ * @param {number} correlationId
+ * @param {string} clientId
+ * @returns {import('../protocol/encoder')} the complete frame
+ * @throws {KafkaJSNonRetriableError} when the built request is of another API or version
+ */
+const frameAtWrite = (prepareAtWrite, admitted, correlationId, clientId) => {
+  const request = prepareAtWrite()
+  if (request.apiKey !== admitted.apiKey || request.apiVersion !== admitted.apiVersion) {
+    throw new KafkaJSNonRetriableError('A request built at its write changed its API or version')
+  }
+  return frameSync({ correlationId, clientId, request })
+}
 
 /**
  * Decides what the DEBUG logs of a response may show, for both the decoded data and the raw bytes
@@ -1093,7 +1118,17 @@ module.exports = class Connection {
    *                         the response guard, the throttle and parse, so a caller refused after
    *                         the broker answered cannot hide what the broker accepted
    * @param {boolean} [protocol.establishedOnly=false] refuse any authentication start or refresh
+   * @param {(() => object)|null} [protocol.prepareAtWrite=null] private, membership frames only
+   *                         (ConsumerGroupHeartbeat, JoinGroup): returns the protocol request as it
+   *                         is at the instant of the write, with a synchronous `encodeSync`. The
+   *                         request is then queued in order like any other but framed at its write,
+   *                         right after the final guard and before the socket write, so it keeps
+   *                         its place and states what is true when it leaves. `request` still gives
+   *                         the API and version, which the built request must keep. The guard is
+   *                         called without a frame length, so it must not depend on one; the
+   *                         request is logged with its actual size after the write
    * @returns {Promise<data>} where data is the return of "response#parse"
+   * @throws {KafkaJSNonRetriableError} when `prepareAtWrite` is given for another API
    */
   async send({
     request,
@@ -1105,7 +1140,11 @@ module.exports = class Connection {
     onWrite = null,
     onDecoded = null,
     establishedOnly = false,
+    prepareAtWrite = null,
   }) {
+    if (prepareAtWrite && !WRITE_TIME_API_KEYS.has(request.apiKey)) {
+      throw new KafkaJSNonRetriableError(`${request.apiName} cannot be built at its write`)
+    }
     if (establishedOnly) {
       const authority = guard
       guard = (frameLength) => {
@@ -1125,7 +1164,13 @@ module.exports = class Connection {
     let tail
     try {
       expectResponse = !request.expectResponse || request.expectResponse()
-      const prepared = this[PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly })
+      const prepared = this[PRIVATE.PREPARE]({
+        request,
+        expectResponse,
+        guard,
+        establishedOnly,
+        atWrite: prepareAtWrite != null,
+      })
       // Callers record a write when given the frame length, so a refused session asks without it.
       const writeGuard =
         this.sasl && isAuthenticatedRequest(request)
@@ -1143,7 +1188,8 @@ module.exports = class Connection {
           writeGuard,
           telemetrySink,
           telemetrySlot,
-          onWrite
+          onWrite,
+          prepareAtWrite
         )
 
       let queued
@@ -1224,15 +1270,16 @@ module.exports = class Connection {
   }
 
   /**
-   * Authenticates when needed and encodes the request under the next correlation id.
+   * Authenticates when needed and encodes the request under the next correlation id. A request
+   * built at its write (`atWrite`) is not encoded here: it only takes its correlation id.
    * @private
-   * @param {{ request: object, expectResponse: boolean, guard: ((frameLength?: number) => Error|null)|null, establishedOnly: boolean }} options
+   * @param {{ request: object, expectResponse: boolean, guard: ((frameLength?: number) => Error|null)|null, establishedOnly: boolean, atWrite?: boolean }} options
    * @returns {Promise<{ request: object, expectResponse: boolean, correlationId: number,
-   *   requestPayload: object }>}
+   *   requestPayload: object|null }>} `requestPayload` is null for a request built at its write
    * @throws {Error} guard refusal after encoding; private requests also check before preparation
    * and after authentication so obsolete private work cannot enter the encoder
    */
-  async [PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly }) {
+  async [PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly, atWrite = false }) {
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
       const refusal = guard()
@@ -1254,16 +1301,19 @@ module.exports = class Connection {
 
     const { clientId } = this
     const correlationId = this.nextCorrelationId()
-    const requestPayload = await createRequest({
-      request,
-      correlationId,
-      clientId,
-    })
-    this.logDebug(`Request ${requestInfo(request)}`, {
-      correlationId,
-      expectResponse,
-      size: Buffer.byteLength(requestPayload.buffer),
-    })
+    let requestPayload = null
+    if (!atWrite) {
+      requestPayload = await createRequest({
+        request,
+        correlationId,
+        clientId,
+      })
+      this.logDebug(`Request ${requestInfo(request)}`, {
+        correlationId,
+        expectResponse,
+        size: Buffer.byteLength(requestPayload.buffer),
+      })
+    }
 
     const refusal = guard && guard()
     if (refusal) {
@@ -1285,6 +1335,8 @@ module.exports = class Connection {
    * @param {object|null} telemetrySink collector captured at send entry
    * @param {object|null} telemetrySlot slot captured before authentication and encoding
    * @param {(() => void)|null} onWrite private transmission commit, after the final guard
+   * @param {(() => object)|null} [prepareAtWrite] builds the request at its write; the frame is
+   *   then built inside the queue's write commit, before `onWrite`, and logged after the write
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }} `answered` settles with the response frame; wrapped so that waiting
    *   for the push does not wait for the response
@@ -1296,7 +1348,8 @@ module.exports = class Connection {
     guard,
     telemetrySink,
     telemetrySlot,
-    onWrite
+    onWrite,
+    prepareAtWrite = null
   ) {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
@@ -1311,17 +1364,37 @@ module.exports = class Connection {
           reject,
         }
 
+        // A frame built at its write: the queue's write commit builds it, after the final guard;
+        // a failure there rejects this request alone, unwritten.
+        let built = null
+        const commit = prepareAtWrite
+          ? () => {
+              built = frameAtWrite(prepareAtWrite, request, correlationId, this.clientId)
+              onWrite?.()
+            }
+          : onWrite
         this.requestQueue.push({
           entry,
           expectResponse,
           requestTimeout,
           guard,
-          frameLength: requestPayload.buffer.length,
+          frameLength: requestPayload ? requestPayload.buffer.length : undefined,
           telemetrySink,
           telemetrySlot,
-          onWrite,
+          onWrite: commit,
           sendRequest: () => {
-            this.socket.write(requestPayload.buffer, 'binary')
+            if (!built) {
+              this.socket.write(requestPayload.buffer, 'binary')
+              return
+            }
+            this.socket.write(built.buffer, 'binary')
+            try {
+              this.logDebug(`Request ${requestInfo(request)}`, {
+                correlationId,
+                expectResponse,
+                size: Buffer.byteLength(built.buffer),
+              })
+            } catch {}
           },
         })
       } catch (e) {

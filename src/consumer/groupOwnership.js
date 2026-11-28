@@ -16,7 +16,11 @@ const freshState = () => ({ cause: null, withheld: null, holders: 0 })
  *   membership is kept) or lost; a loss always wins over a withhold;
  * - the fetch authority (`authority`) fences every Fetch and the refreshes, hints and discoveries
  *   it starts. At most one is open; it closes with its run or at a withhold, and only the next
- *   usable install (`renew`) opens another, so an ordinary install resets no Fetch session.
+ *   usable install (`renew`) opens another, so an ordinary install resets no Fetch session;
+ * - the withdrawal state: `withholdSeq` counts withholds, so work that captured it (a rebalance
+ *   round, a validation outcome) can tell that a withdrawal happened since, and `isWithheld` stays
+ *   true from a withhold through any loss and rejoin until the next usable install or run, so
+ *   what the member advertises keeps saying it owns nothing.
  */
 class GroupOwnership {
   /**
@@ -33,16 +37,21 @@ class GroupOwnership {
     this.runFence = null
     this.releaseAuthority = () => {}
     this.openAuthority()
+    /** How many withholds there were. */
+    this.withholdSeq = 0
+    /** Whether the assignment is withheld and no usable install or new run came since. */
+    this.isWithheld = false
   }
 
   /**
    * Opens the fetch authority of a new run; it closes with `fence`. The previous run's authority
-   * closes with its own run.
+   * closes with its own run. A new run holds no withheld assignment.
    * @param {Generation} fence the run's terminal fence
    * @returns {void}
    */
   startRun(fence) {
     this.runFence = fence
+    this.isWithheld = false
     this.openAuthority()
   }
 
@@ -106,13 +115,16 @@ class GroupOwnership {
   /**
    * Withholds the current identity's assignment while keeping its membership: the token does not
    * change, so answers stamped with it stay current, and a later `lose` still wins. The fetch
-   * authority closes with `cause` in the same step.
+   * authority closes with `cause` in the same step, the withdrawal count moves and the member is
+   * withheld until a usable install.
    * @param {Error} cause the refusal
    * @returns {void}
    */
   withhold(cause) {
     const state = this.states.get(this.current)
     state.withheld ??= cause
+    this.withholdSeq += 1
+    this.isWithheld = true
     this.releaseAuthority()
     this.authority.close(cause)
   }
@@ -131,11 +143,12 @@ class GroupOwnership {
   }
 
   /**
-   * A usable install: opens a new fetch authority when the current one is closed, and starts a
-   * replacement membership unless this run was abandoned.
+   * A usable install: ends a withheld state, opens a new fetch authority when the current one is
+   * closed, and starts a replacement membership unless this run was abandoned.
    * @returns {number} the identity the replacement uses
    */
   renew() {
+    this.isWithheld = false
     if (this.authority.closed) this.openAuthority()
     if (this.permanent) return this.current
     const previous = this.states.get(this.current)
