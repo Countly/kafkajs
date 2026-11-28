@@ -1,3 +1,4 @@
+const { KafkaJSConnectionClosedError } = require('../../src/errors')
 const { ClassicGroupCoordinator, STATES } = require('../classicGroupCoordinator')
 
 const GROUP = 'classic-group'
@@ -1174,6 +1175,25 @@ describe('ClassicGroupCoordinator', () => {
       await expect(
         heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
       ).rejects.toMatchObject(notCoordinator)
+    })
+
+    test('close() refuses reconnection from a retained broker and rejects late connect() calls without dialing a live socket', async () => {
+      const a = await stableLeader()
+      const requestsBeforeClose = coordinator.requests.length
+      const connectionsBeforeClose = coordinator.connections.length
+      expect(a.broker.isConnected()).toBe(true)
+
+      await coordinator.close()
+      expect(a.broker.isConnected()).toBe(false)
+
+      await expect(
+        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+      ).rejects.toBeInstanceOf(KafkaJSConnectionClosedError)
+      expect(a.broker.isConnected()).toBe(false)
+      expect(coordinator.requests).toHaveLength(requestsBeforeClose)
+
+      expect(() => coordinator.connect()).toThrow(KafkaJSConnectionClosedError)
+      expect(coordinator.connections).toHaveLength(connectionsBeforeClose)
     })
   })
 })

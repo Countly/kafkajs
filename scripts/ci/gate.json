@@ -20220,6 +20220,7 @@
         "testHelpers/__tests__/classicGroupCoordinator.spec.js › ClassicGroupCoordinator unload late expireSession() after unload() on a stable two-member group is inert and schedules no timers",
         "testHelpers/__tests__/classicGroupCoordinator.spec.js › ClassicGroupCoordinator unload close() while an acceptance or reply gate is actively held releases cleanly without hanging",
         "testHelpers/__tests__/classicGroupCoordinator.spec.js › ClassicGroupCoordinator unload unload() clears queued reply faults and ignores late faultNextReply() calls so post-unload heartbeats still receive 16",
+        "testHelpers/__tests__/classicGroupCoordinator.spec.js › ClassicGroupCoordinator unload close() refuses reconnection from a retained broker and rejects late connect() calls without dialing a live socket",
         "testHelpers/__tests__/composeFile.spec.js \u203a the compose file the test helpers drive is a relative COMPOSE_FILE, from the repository root",
         "testHelpers/__tests__/composeFile.spec.js \u203a the compose file the test helpers drive is an absolute COMPOSE_FILE, as it is",
         "testHelpers/__tests__/composeFile.spec.js \u203a the compose file the test helpers drive is the root docker-compose.yml by default",

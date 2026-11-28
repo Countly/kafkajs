@@ -1,5 +1,6 @@
 const Broker = require('../src/broker')
 const Connection = require('../src/network/connection')
+const { KafkaJSConnectionClosedError } = require('../src/errors')
 const apiKeys = require('../src/protocol/requests/apiKeys')
 const { lookup } = require('../src/protocol/requests')
 const { responseHeaderVersion } = require('../src/protocol/headers')
@@ -244,7 +245,7 @@ class ClassicGroupCoordinator {
   }
 
   /**
-   * Opens a client connection to this coordinator.
+   * Opens a client connection to this coordinator. Refuses new connections once `close()` has run.
    * @param {object} [options]
    * @param {string} [options.clientId='classic-group-client']
    * @param {number} [options.requestTimeout=30000]
@@ -253,16 +254,29 @@ class ClassicGroupCoordinator {
    *   `Broker`; `id` names this connection in `requests`; `close` closes the connection at once,
    *   failing what is still in flight. Its SyncGroup calls carry `protocolType` and
    *   `protocolName`, as the consumer's do, so they go out at v5.
+   * @throws {KafkaJSConnectionClosedError} when the coordinator is already closed
    */
   connect({
     clientId = 'classic-group-client',
     requestTimeout = 30000,
     enforceRequestTimeout = false,
   } = {}) {
+    if (this.closed) {
+      throw new KafkaJSConnectionClosedError('ClassicGroupCoordinator is closed', {
+        host: '127.0.0.1',
+        port: 9092,
+      })
+    }
     const id = this.connections.length
     const logger = createLogger({ level: NOTHING, logCreator: LoggerConsole })
     const { factory } = createFakeSocketFactory()
     const socketFactory = (options) => {
+      if (this.closed) {
+        throw new KafkaJSConnectionClosedError('ClassicGroupCoordinator is closed', {
+          host: options.host,
+          port: options.port,
+        })
+      }
       const socket = factory(options)
       let served = Promise.resolve()
       const write = socket.write
@@ -297,7 +311,20 @@ class ClassicGroupCoordinator {
       isConnected: () => connection.isConnected(),
       isAuthenticated: () => true,
       getConnection: async () => {
+        if (this.closed) {
+          throw new KafkaJSConnectionClosedError('ClassicGroupCoordinator is closed', {
+            host: pool.host,
+            port: pool.port,
+          })
+        }
         if (!connection.isConnected()) await connection.connect()
+        if (this.closed) {
+          await connection.disconnect({ drainTimeout: 0 })
+          throw new KafkaJSConnectionClosedError('ClassicGroupCoordinator is closed', {
+            host: pool.host,
+            port: pool.port,
+          })
+        }
         return connection
       },
       getConnectionByRequest: async () => pool.getConnection(),
@@ -485,6 +512,10 @@ class ClassicGroupCoordinator {
    */
   async serve(connection, socket, frame) {
     await new Promise(setImmediate)
+    if (this.closed) {
+      if (!socket.destroyed) socket.destroy()
+      return
+    }
     const header = readRequestHeader(frame)
     const wire = WIRE[header.apiKey]
     let request
@@ -503,7 +534,10 @@ class ClassicGroupCoordinator {
 
     this.requests.push({ api: wire.api, connection, request: copyOf(request) })
     await this.passGate(wire.api, 'acceptance', request)
-    if (this.closed || socket.destroyed) return
+    if (this.closed || socket.destroyed) {
+      if (!socket.destroyed) socket.destroy()
+      return
+    }
 
     const answered = this.accept(header.apiKey, request)
     this.#accepted.push({ api: wire.api, request: copyOf(request) })
@@ -523,7 +557,10 @@ class ClassicGroupCoordinator {
         answer = this.faults.splice(fault, 1)[0].transform(answer, copyOf(request))
       }
     }
-    if (this.closed || socket.destroyed) return
+    if (this.closed || socket.destroyed) {
+      if (!socket.destroyed) socket.destroy()
+      return
+    }
 
     respondWithFrame(
       { socket },
