@@ -612,7 +612,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     const refusalError = await cluster.resolveCoordinator(refusalLease).catch((e) => e)
     expect(refusalError).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
     expect(refusalError.cause).toMatchObject({ type: 'GROUP_AUTHORIZATION_FAILED', code: 30 })
-    expect(refusalError.lastError).toMatchObject({ type: 'NOT_COORDINATOR', code: 16 })
+    expect(refusalError.lastError).toMatchObject({ type: 'NOT_COORDINATOR_FOR_GROUP', code: 16 })
     expect(refusalLease.binding).toBeNull()
     refusalLease.release()
 
