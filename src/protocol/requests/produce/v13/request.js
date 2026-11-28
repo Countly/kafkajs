@@ -19,7 +19,8 @@ const { KafkaJSInvariantViolation } = require('../../../../errors')
  * @param timeout {number} see producer request v0
  * @param [compression=CompressionTypes.None] {CompressionTypes}
  * @param [compressionLevel] {number} optional codec level
- * @param [compressionCodec] {Function} the codec factory a producer send pinned
+ * @param [compressionCodec] {Function} the codec factory a producer send pinned; a partition's
+ *   own `compressionCodec` replaces it for that partition's batch
  * @param topicData {Array}
  * @param {Map<string, string>} topicIds topic name to topic id. `TopicId` is a `mapKey`, so each
  *   topic appears exactly once per request - which `src/producer/sendMessages.js` already
@@ -102,11 +103,19 @@ const topicEncoder =
 
 const partitionsEncoder =
   (compression, compressionLevel, compressionCodec) =>
-  async ({ partition, messages, transactionalId, firstSequence, producerId, producerEpoch }) => {
+  async ({
+    partition,
+    messages,
+    transactionalId,
+    firstSequence,
+    producerId,
+    producerEpoch,
+    compressionCodec: own,
+  }) => {
     const recordBatch = await buildRecordBatch({
       compression,
       compressionLevel,
-      compressionCodec,
+      compressionCodec: own ?? compressionCodec,
       messages,
       transactionalId,
       firstSequence,

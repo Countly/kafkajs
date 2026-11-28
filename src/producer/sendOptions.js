@@ -4,6 +4,7 @@ const {
   COMPRESSION_CODEC_MASK,
   unsupportedReason,
 } = require('../protocol/message/compression')
+const { toPrimitive, isObject, NO_PRIMITIVE } = require('../utils/toPrimitive')
 
 /**
  * The texts whose value is a zero: a decimal literal of zero digits with an optional sign and
@@ -13,13 +14,6 @@ const ZERO_LITERAL = /^(?:[+-]?(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?[0-9]+)?|0[xX]0+|
 
 /** No compression: shared, so a send without compression allocates nothing for it. */
 const NONE = Object.freeze({ bits: 0, factory: null })
-
-/**
- * @param {*} value
- * @returns {boolean} whether `value` is an object or a function
- */
-const isObject = (value) =>
-  value !== null && (typeof value === 'object' || typeof value === 'function')
 
 /**
  * Names an option value without converting it, so no caller code runs for the message.
@@ -47,39 +41,32 @@ const describe = (value) => {
  * @param {string} option
  * @param {*} value the value as given
  * @param {string} reason
- * @param {*} [cause] what a conversion threw
  * @returns {KafkaJSInvalidConfigurationError}
  */
-const refusal = (option, value, reason, cause) =>
+const refusal = (option, value, reason) =>
   new KafkaJSInvalidConfigurationError(
-    `Invalid send option ${option} ${describe(value)}: ${reason}`,
-    cause === undefined ? {} : { cause }
+    `Invalid send option ${option} ${describe(value)}: ${reason}`
   )
 
 /**
- * The language's `ToPrimitive` of an object with hint `'number'`, as unary `+` performs it before
- * converting the result: `Symbol.toPrimitive`, else `valueOf`, then `toString`. Each method is
- * invoked with the language's own call operation, never through a `call` property the value could
- * define or shadow.
- * @param {object} object
- * @returns {*} a primitive
- * @throws {TypeError} when no method gives a primitive; whatever a method throws
+ * The primitive an option converts to with the number hint, as unary `+` and `&` take it.
+ * @param {string} option
+ * @param {*} value the option as given
+ * @returns {*} a primitive that converts to a number
+ * @throws {KafkaJSInvalidConfigurationError} an object that converts to no primitive, or a value
+ *   that is or converts to a bigint or a symbol
+ * @throws {*} whatever a getter or conversion method of the caller's throws, unchanged
  */
-const toPrimitive = (object) => {
-  const exotic = object[Symbol.toPrimitive]
-  if (exotic !== undefined && exotic !== null) {
-    if (typeof exotic !== 'function') throw new TypeError('Symbol.toPrimitive is not a function')
-    const result = Reflect.apply(exotic, object, ['number'])
-    if (!isObject(result)) return result
-  } else {
-    const valueOf = object.valueOf
-    const fromValue = typeof valueOf === 'function' ? Reflect.apply(valueOf, object, []) : object
-    if (!isObject(fromValue)) return fromValue
-    const toString = object.toString
-    const fromString = typeof toString === 'function' ? Reflect.apply(toString, object, []) : object
-    if (!isObject(fromString)) return fromString
+const numberPrimitive = (option, value) => {
+  const primitive = isObject(value) ? toPrimitive(value, 'number') : value
+  if (
+    primitive === NO_PRIMITIVE ||
+    typeof primitive === 'symbol' ||
+    typeof primitive === 'bigint'
+  ) {
+    throw refusal(option, value, 'it cannot be converted to a number')
   }
-  throw new TypeError('Cannot convert object to primitive value')
+  return primitive
 }
 
 /**
@@ -102,20 +89,17 @@ const acksOfNumber = (number, value) => {
  * @param {*} value the option as given
  * @returns {-1|0|1}
  * @throws {KafkaJSInvalidConfigurationError} `null`, `false`, an empty or blank string, a bigint, a
- *   symbol, `undefined` from a conversion, anything not -1, 0 or 1 after truncation; a throwing
- *   conversion as `cause`
+ *   symbol, `undefined` from a conversion, an object that converts to no primitive, anything not
+ *   -1, 0 or 1 after truncation
+ * @throws {*} whatever a getter or conversion method of the caller's throws, unchanged
  */
 const classifyAcks = (value) => {
   if (value === undefined) return -1
   if (typeof value === 'number') return acksOfNumber(value, value)
 
-  let primitive = value
-  if (isObject(value)) {
-    try {
-      primitive = toPrimitive(value)
-    } catch (error) {
-      throw refusal('acks', value, 'it cannot be converted to a primitive', error)
-    }
+  const primitive = isObject(value) ? toPrimitive(value, 'number') : value
+  if (primitive === NO_PRIMITIVE) {
+    throw refusal('acks', value, 'it cannot be converted to a primitive')
   }
 
   switch (typeof primitive) {
@@ -143,17 +127,13 @@ const classifyAcks = (value) => {
  * the value must lie in int32 before truncation, then it is truncated toward zero.
  * @param {*} value the option as given
  * @returns {number|undefined} undefined when absent, so the broker default of 30000 is sent
- * @throws {KafkaJSInvalidConfigurationError} a bigint, a symbol, a value outside int32; a throwing
- *   conversion as `cause`
+ * @throws {KafkaJSInvalidConfigurationError} a bigint, a symbol, an object that converts to no
+ *   number, a value outside int32
+ * @throws {*} whatever a getter or conversion method of the caller's throws, unchanged
  */
 const classifyTimeout = (value) => {
   if (value === undefined) return undefined
-  let number
-  try {
-    number = +value
-  } catch (error) {
-    throw refusal('timeout', value, 'it cannot be converted to a number', error)
-  }
+  const number = +numberPrimitive('timeout', value)
   if (Number.isNaN(number)) return 0
   if (!(number >= -2147483648 && number <= 2147483647)) {
     throw refusal('timeout', value, 'timeout must lie between -2147483648 and 2147483647 ms')
@@ -167,17 +147,16 @@ const classifyTimeout = (value) => {
  * is.
  * @param {*} value a string, a number or an object
  * @returns {string|symbol}
- * @throws {*} whatever the conversion throws
+ * @throws {KafkaJSInvalidConfigurationError} an object that converts to no primitive
+ * @throws {*} whatever a getter or conversion method of the caller's throws, unchanged
  */
 const registryKey = (value) => {
-  switch (typeof value) {
-    case 'string':
-      return value
-    case 'number':
-      return String(value)
-    default:
-      return Reflect.ownKeys({ [value]: 0 })[0]
+  if (!isObject(value)) return String(value)
+  const primitive = toPrimitive(value, 'string')
+  if (primitive === NO_PRIMITIVE) {
+    throw refusal('compression', value, 'it cannot be converted to a registry key')
   }
+  return typeof primitive === 'symbol' ? primitive : String(primitive)
 }
 
 /**
@@ -192,8 +171,9 @@ const registryKey = (value) => {
  * @returns {{ bits: number, factory: ?Function }} `factory` null for no compression
  * @throws {KafkaJSInvalidConfigurationError} `null`, a boolean, a bigint, a symbol, a key with no
  *   registered factory, bits 0 or 5-7 on a registered factory, or a factory that is not the one
- *   of its bits' canonical key; a throwing conversion as `cause`
+ *   of its bits' canonical key, an object that converts to no number or no key
  * @throws {KafkaJSNotImplemented} a built-in LZ4 or ZSTD codec this platform cannot run
+ * @throws {*} whatever a getter or conversion method of the caller's throws, unchanged
  */
 const classifyCompression = (value) => {
   if (value === undefined || value === 0) return NONE
@@ -202,13 +182,8 @@ const classifyCompression = (value) => {
     throw refusal('compression', value, 'compression must be one of CompressionTypes')
   }
 
-  let bits, key
-  try {
-    bits = value & COMPRESSION_CODEC_MASK
-    key = registryKey(value)
-  } catch (error) {
-    throw refusal('compression', value, 'it cannot be converted', error)
-  }
+  const bits = numberPrimitive('compression', value) & COMPRESSION_CODEC_MASK
+  const key = registryKey(value)
 
   const factory = Codecs[key]
   if (typeof factory !== 'function') {

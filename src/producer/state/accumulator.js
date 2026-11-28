@@ -1,5 +1,6 @@
 const Long = require('../../utils/long')
 const Fifo = require('../../utils/fifo')
+const { toPrimitive, isObject, NO_PRIMITIVE } = require('../../utils/toPrimitive')
 const {
   KafkaJSApplicationRecoverableError,
   KafkaJSDeliveryTimeout,
@@ -292,18 +293,22 @@ const hasProperties = (value) =>
 
 /**
  * Captures an object timestamp as an exact decimal string. This keeps object zero as the
- * literal epoch. A failed conversion is reported by the record's encodability check.
+ * literal epoch. A value that converts to no integer becomes `NaN`, which the record's
+ * encodability check refuses; what the caller's own getter or conversion method throws
+ * propagates unchanged, so the send rejects with that error.
  * @param {*} timestamp
  * @returns {*}
+ * @throws {*} whatever the timestamp's getters or conversion methods throw
  */
 const ownedTimestamp = (timestamp) => {
-  if (typeof timestamp !== 'object' && typeof timestamp !== 'function') return timestamp
+  if (!isObject(timestamp)) return timestamp
+  if (timestamp instanceof Date) return String(timestamp.getTime())
+  const { value } = timestamp
+  if (typeof value === 'bigint') return String(value)
+  const primitive = toPrimitive(timestamp, 'number')
+  if (primitive === NO_PRIMITIVE) return NaN
   try {
-    if (timestamp instanceof Date) {
-      return String(timestamp.getTime())
-    }
-    const { value } = timestamp
-    return String(typeof value === 'bigint' ? value : BigInt(timestamp))
+    return String(BigInt(primitive))
   } catch {
     return NaN
   }

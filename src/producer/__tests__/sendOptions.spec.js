@@ -13,6 +13,8 @@ const OffsetOperations = require('../../consumer/offsetManager/offsetOperations'
 const TransactionOffsets = require('../state/transactionOffsets')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const Decoder = require('../../protocol/decoder')
+const RecordBatchDecoder = require('../../protocol/recordBatch/v0/decoder')
+const Broker = require('../../broker')
 const gzip = require('../../protocol/message/compression/gzip')
 const snappy = require('../../protocol/message/compression/snappy')
 const lz4 = require('../../protocol/message/compression/lz4')
@@ -66,10 +68,12 @@ const outcome = async (promise, turns = 2000) => {
 
 /**
  * The Produce requests the client wrote, read from their bytes: acks, timeout and, per partition,
- * the codec bits of its one batch, its record count and the batch body after its header.
+ * its whole record batch, the codec bits of that batch, its producer id, epoch and base sequence,
+ * its record count and the batch body after its header.
  * @param {import('../../../testHelpers/scriptedCluster').ScriptedCluster} cluster
  * @returns {Array<{ acks: number, timeout: number, partitions: Array<{ partition: number,
- *   codec: number, count: number, body: Buffer }> }>}
+ *   batch: Buffer, codec: number, producerId: bigint, epoch: number, sequence: number,
+ *   count: number, body: Buffer }> }>}
  */
 const producedBy = (cluster) =>
   cluster
@@ -90,7 +94,11 @@ const producedBy = (cluster) =>
           entry.readTaggedFields()
           return {
             partition,
+            batch: records,
             codec: records.readInt16BE(21) & 7,
+            producerId: records.readBigInt64BE(43),
+            epoch: records.readInt16BE(51),
+            sequence: records.readInt32BE(53),
             count: records.readInt32BE(57),
             body: records.subarray(61, 12 + records.readInt32BE(8)),
           }
@@ -588,23 +596,26 @@ describe('Producer > send options', () => {
       expect(rig.producer.isIdempotent()).toBe(true)
     })
 
-    test('an object whose conversion throws is refused with the throw as cause', async () => {
+    test('an object whose conversion throws rejects the send with that error', async () => {
       const thrown = new Error('acks conversion failed')
-      const error = await expectRefused(() => ({
-        acks: {
-          valueOf() {
-            throw thrown
+      const error = await expectRefused(
+        () => ({
+          acks: {
+            valueOf() {
+              throw thrown
+            },
           },
-        },
-      }))
-      expect(error.cause).toBe(thrown)
+        }),
+        Error
+      )
+      expect(error).toBe(thrown)
     })
 
-    test('an object that converts to no primitive is refused with a TypeError as cause', async () => {
+    test('an object that converts to no primitive is refused with no cause', async () => {
       const error = await expectRefused(() => ({
         acks: { valueOf: () => ({}), toString: () => ({}) },
       }))
-      expect(error.cause).toBeInstanceOf(TypeError)
+      expect(error.cause).toBeUndefined()
     })
   })
 
@@ -621,16 +632,19 @@ describe('Producer > send options', () => {
       }
     )
 
-    test('an object whose conversion throws is refused with the throw as cause', async () => {
+    test('an object whose conversion throws rejects the send with that error', async () => {
       const thrown = new Error('timeout conversion failed')
-      const error = await expectRefused(() => ({
-        timeout: {
-          valueOf() {
-            throw thrown
+      const error = await expectRefused(
+        () => ({
+          timeout: {
+            valueOf() {
+              throw thrown
+            },
           },
-        },
-      }))
-      expect(error.cause).toBe(thrown)
+        }),
+        Error
+      )
+      expect(error).toBe(thrown)
     })
   })
 
@@ -655,17 +669,31 @@ describe('Producer > send options', () => {
       }
     )
 
-    test('an object whose conversion throws is refused with the throw as cause', async () => {
-      const thrown = new Error('compression conversion failed')
-      const error = await expectRefused(() => ({
-        compression: {
-          valueOf() {
-            throw thrown
-          },
-        },
-      }))
-      expect(error.cause).toBe(thrown)
-    })
+    test.each([
+      ['number', 'valueOf'],
+      ['string', 'toString'],
+    ])(
+      'an object whose %s conversion throws rejects the send with that error',
+      async (_, method) => {
+        const thrown = new Error('compression conversion failed')
+        // The number hint runs first and must give bits 1 for the string hint to be reached.
+        const compression =
+          method === 'valueOf'
+            ? {
+                valueOf() {
+                  throw thrown
+                },
+              }
+            : {
+                valueOf: () => 1,
+                toString() {
+                  throw thrown
+                },
+              }
+        const error = await expectRefused(() => ({ compression }), Error)
+        expect(error).toBe(thrown)
+      }
+    )
 
     test('a symbol key with no codec is refused naming the symbol, not as an unconvertible value', async () => {
       const error = await expectRefused(() => ({
@@ -1523,6 +1551,44 @@ describe('Producer > send options', () => {
       }
     )
 
+    const TIMESTAMP_THROWS = {
+      valueOf: (thrown) => ({
+        valueOf() {
+          throw thrown
+        },
+      }),
+      'Symbol.toPrimitive': (thrown) => ({
+        [Symbol.toPrimitive]() {
+          throw thrown
+        },
+      }),
+      'value getter': (thrown) => ({
+        get value() {
+          throw thrown
+        },
+      }),
+    }
+
+    test.each(
+      SENDS.flatMap(([method]) => Object.keys(TIMESTAMP_THROWS).map((kind) => [method, kind]))
+    )(
+      '%s rejects with the error a timestamp %s throws and admits nothing',
+      async (method, kind) => {
+        rig = await Rig.start()
+        const thrown = new Error('timestamp conversion failed')
+        const timestamp = TIMESTAMP_THROWS[kind](thrown)
+
+        await expect(
+          rig.producer[method](requestWith(method, [{ value: VALUE, timestamp }]))
+        ).rejects.toBe(thrown)
+        expect(acquire).not.toHaveBeenCalled()
+        expect(debit).not.toHaveBeenCalled()
+        expect(rig.produced()).toEqual([])
+        expect(rig.producer.isIdempotent()).toBe(true)
+        await expect(rig.producer[method](requestWith(method, MESSAGES))).resolves.toHaveLength(1)
+      }
+    )
+
     const RECORD_FIELDS = {
       key: 'k',
       value: VALUE,
@@ -1719,6 +1785,7 @@ describe('Producer > send options', () => {
       const views = []
       const wrap = jest.spyOn(DeliveryCallbacks.prototype, 'partitioner')
       rig = await Rig.start({
+        linger: 60000,
         createPartitioner:
           () =>
           ({ message }) => {
@@ -1730,24 +1797,46 @@ describe('Producer > send options', () => {
           },
       })
       const messages = [
-        { value: 'first-record', headers: { marker: ['first-header'] }, timestamp: 1000 },
-        { value: 'second-record', headers: { marker: ['second-header'] }, timestamp: 1000 },
+        {
+          key: 'first-key',
+          value: 'first-record',
+          headers: { marker: ['first-header', 'first-again'] },
+          timestamp: 1000,
+        },
+        {
+          key: 'second-key',
+          value: 'second-record',
+          headers: { marker: ['second-header', 'second-again'] },
+          timestamp: 1000,
+        },
       ]
-      await expect(rig.producer.send({ topic: TOPIC, messages })).resolves.toHaveLength(1)
-      expect(views).toHaveLength(2)
+      const sent = rig.producer.send({ topic: TOPIC, messages })
+      await waitFor(() => views.length === 2)
+      // The retained views are tried while the batch still lingers, before anything is encoded.
       expect(views.every((view) => Object.isFrozen(view) && Object.isFrozen(view.headers))).toBe(
         true
       )
       expect(Reflect.set(views[0], 'value', 'late change')).toBe(false)
+      expect(Reflect.set(views[1].headers, 'marker', 'late change')).toBe(false)
+      expect(Reflect.set(views[1].headers.marker, 1, 'late change')).toBe(false)
       expect(views[1].value).toBe('second-record')
-      const [{ body, count }] = rig.produced().flatMap(({ partitions }) => partitions)
+      expect(rig.produced()).toEqual([])
+      await rig.producer.flush()
+      await expect(sent).resolves.toHaveLength(1)
+
+      const [{ batch, count }] = rig.produced().flatMap(({ partitions }) => partitions)
       expect(count).toBe(2)
-      const text = body.toString()
-      expect(text.indexOf('first-record')).toBeGreaterThanOrEqual(0)
-      expect(text.indexOf('second-record')).toBeGreaterThan(text.indexOf('first-record'))
-      expect(text).toContain('first-header')
-      expect(text).toContain('second-header')
-      expect(text).not.toContain('changed')
+      const { records: written } = await RecordBatchDecoder(new Decoder(batch))
+      expect(
+        written.map(({ key, value, headers }) => ({
+          key: String(key),
+          value: String(value),
+          marker: headers.marker.map(String),
+        }))
+      ).toEqual([
+        { key: 'first-key', value: 'first-record', marker: ['first-header', 'first-again'] },
+        { key: 'second-key', value: 'second-record', marker: ['second-header', 'second-again'] },
+      ])
       expect(debit).toHaveBeenCalledWith(BATCH_DEBIT)
       expect(acquire.mock.calls[0][0]).toBe(
         chargeOf([{ topic: TOPIC, messages }], acquire.mock.contexts[0].capacity).total
@@ -1802,6 +1891,211 @@ describe('Producer > send options', () => {
         expect(batches[0].body.toString()).toContain('first')
         expect(batches[1].body.toString()).toContain('last')
         await expectReleased()
+      }
+    )
+
+    /** How many requests of `api` the cluster was sent. */
+    const apiCount = (api) => rig.cluster.requests().filter((request) => request.api === api).length
+
+    /**
+     * Answers each Produce partition with `errorOf()`'s code, called once per partition in order.
+     * @param {() => number} errorOf
+     */
+    const answerProduce = (errorOf) =>
+      rig.cluster.answer('Produce', ({ topics }) => ({
+        responses: topics.map(({ partitions: entries, ...key }) => ({
+          ...key,
+          partitions: entries.map(({ partition }) => ({
+            partition,
+            errorCode: errorOf(),
+            baseOffset: '0',
+            logAppendTime: '-1',
+            logStartOffset: '0',
+            leader: null,
+          })),
+        })),
+        nodeEndpoints: [],
+      }))
+
+    test.each([
+      ['46 (DUPLICATE_SEQUENCE_NUMBER)', 46],
+      ['90 (PRODUCER_FENCED)', 90],
+      ['6 (NOT_LEADER_OR_FOLLOWER)', 6],
+    ])(
+      'an idempotent send whose codec rejects with code %s fails with that error and writes nothing',
+      async (_, code) => {
+        const thrown = Object.assign(new Error('codec failed'), { code })
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          compress: () => Promise.reject(thrown),
+        })
+        rig = await Rig.start()
+        const bad = { topic: TOPIC, messages: [{ value: 'bad-record', partition: 0 }] }
+
+        await expect(rig.producer.send({ ...bad, ...compressed })).rejects.toBe(thrown)
+        expect(rig.produced()).toEqual([])
+        await expect(
+          rig.producer.send({ topic: TOPIC, messages: [{ value: VALUE, partition: 0 }] })
+        ).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        const [written] = rig.produced().flatMap(({ partitions }) => partitions)
+        // The failed batch gave its range back: the next one starts at 0, with no epoch bump.
+        expect(written).toMatchObject({ partition: 0, sequence: 0, count: 1 })
+        expect(written.body.includes(Buffer.from(VALUE))).toBe(true)
+        expect(written.body.includes(Buffer.from('bad-record'))).toBe(false)
+        expect(apiCount('InitProducerId')).toBe(1)
+        expect(rig.producer.isIdempotent()).toBe(true)
+        await expectReleased()
+      }
+    )
+
+    test.each(PATHS)(
+      'on %s a codec failure fails only its own batch; the batch sharing its request is written once',
+      async (_, options) => {
+        const thrown = new Error('codec failed for one batch')
+        const seen = []
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          compress(encoder, ...rest) {
+            const bad = encoder.buffer.includes(Buffer.from('bad-record'))
+            seen.push(bad ? 'bad' : 'good')
+            return bad ? Promise.reject(thrown) : gzip.compress(encoder, ...rest)
+          },
+        })
+        const produce = jest.spyOn(Broker.prototype, 'produce')
+        rig = await Rig.start({ ...options, linger: 60000 })
+        const send = (value, partition) =>
+          rig.producer.send({ topic: TOPIC, messages: [{ value, partition }], ...compressed })
+        const good = send(VALUE, 0)
+        const bad = send('bad-record', 1).catch((error) => error)
+        await waitFor(() => debit.mock.calls.length === 2)
+        await rig.producer.flush()
+
+        expect(await bad).toBe(thrown)
+        await expect(good).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        const attempts = produce.mock.calls.map(([{ topicData }]) =>
+          topicData.flatMap(({ partitions }) => partitions.map(({ partition }) => partition))
+        )
+        // Both batches shared the first request; the good one alone went out again.
+        expect(attempts).toEqual([[0, 1], [0]])
+        expect(seen).toEqual(['good', 'bad', 'good'])
+        const batches = rig.produced().flatMap(({ partitions }) => partitions)
+        expect(batches.map(({ partition, count }) => [partition, count])).toEqual([[0, 1]])
+        expect(await carriesValue(batches[0].body, CompressionTypes.GZIP)).toBe(true)
+        await expectReleased()
+      }
+    )
+
+    test('an independent abort of an abort-only transaction settles without waiting for a pending codec', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const held = holdCodec()
+      rig = await Rig.start(
+        { transactionalId: 'abort-only', linger: 0, maxRequestSize: 4096 },
+        { profile: 'tv2' }
+      )
+      // No throttle on the frozen clock.
+      rig.cluster.answer('EndTxn', () => ({ throttleTime: 0 }))
+      rig.cluster.answer('InitProducerId', () => ({ throttleTime: 0 }))
+      const { producer } = rig
+      const transaction = await producer.transaction()
+      const connected = jest.getTimerCount()
+      const delivery = transaction
+        .send({ topic: TOPIC, messages: MESSAGES, ...compressed })
+        .catch((error) => error)
+      try {
+        await waitFor(() => held.compress.mock.calls.length === 1)
+        const refused = await transaction
+          .send({ topic: TOPIC, messages: [{ value: 'x'.repeat(5000) }] })
+          .catch((error) => error)
+        expect(refused).toMatchObject({ name: 'KafkaJSRecordTooLargeError' })
+        expect(transaction.isActive()).toBe(false)
+
+        expect(await outcome(transaction.abort())).toEqual({
+          status: 'fulfilled',
+          value: undefined,
+        })
+        expect(held.compress.mock.calls).toHaveLength(1)
+        expect(await delivery).toMatchObject({
+          name: 'KafkaJSTransactionAbortableError',
+          message: 'The transaction was aborted while this batch was waiting to be sent',
+        })
+        await expectReleased()
+        expect(produceRequests()).toEqual([])
+        held.release()
+        await held.finished
+        await tick()
+        expect(produceRequests()).toEqual([])
+        await expectReleased()
+        expect(jest.getTimerCount()).toBe(connected)
+      } finally {
+        held.release()
+      }
+    })
+
+    test.each(['tv1', 'tv2'])(
+      'under %s an abort during the compression of a retry an earlier attempt wrote moves the next transaction to a new epoch',
+      async (profile) => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+        let compressions = 0
+        let release
+        const held = new Promise((resolve) => {
+          release = resolve
+        })
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          async compress(encoder, ...rest) {
+            compressions += 1
+            if (compressions === 2) await held
+            return gzip.compress(encoder, ...rest)
+          },
+        })
+        rig = await Rig.start({ transactionalId: 'written-retry', linger: 0 }, { profile })
+        // No throttle on the frozen clock; the coordinator bumps the epoch as Kafka does.
+        rig.cluster.answer('EndTxn', ({ producerId, producerEpoch }) =>
+          profile === 'tv2'
+            ? { throttleTime: 0, producerId, producerEpoch: producerEpoch + 1 }
+            : { throttleTime: 0 }
+        )
+        rig.cluster.answer('InitProducerId', ({ producerEpoch }) => ({
+          throttleTime: 0,
+          producerId: '4000',
+          producerEpoch: producerEpoch + 1,
+        }))
+        let answers = 0
+        // REQUEST_TIMED_OUT once: the first attempt is written, then retried.
+        answerProduce(() => (answers++ === 0 ? 7 : 0))
+        const transaction = await rig.producer.transaction()
+        const delivery = transaction
+          .send({ topic: TOPIC, messages: [{ value: VALUE, partition: 0 }], ...compressed })
+          .catch((error) => error)
+        try {
+          await waitFor(() => answers === 1)
+          await jest.advanceTimersByTimeAsync(1000)
+          await waitFor(() => compressions === 2)
+          expect(produceRequests()).toHaveLength(1)
+
+          expect(await outcome(transaction.abort())).toEqual({
+            status: 'fulfilled',
+            value: undefined,
+          })
+          expect(await delivery).toMatchObject({ name: 'KafkaJSTransactionAbortableError' })
+          release()
+          const next = await rig.producer.transaction()
+          await expect(
+            next.send({ topic: TOPIC, messages: [{ value: 'next-record', partition: 0 }] })
+          ).resolves.toHaveLength(1)
+          await next.commit()
+
+          const frames = rig.produced().flatMap(({ partitions }) => partitions)
+          expect(frames).toHaveLength(2)
+          const [spent, fresh] = frames
+          expect(fresh.producerId).toBe(spent.producerId)
+          expect(fresh.epoch).toBe(spent.epoch + 1)
+          expect(fresh.sequence).toBe(0)
+          expect(apiCount('InitProducerId')).toBe(profile === 'tv2' ? 1 : 2)
+          await expectReleased()
+        } finally {
+          release()
+        }
       }
     )
 
@@ -2006,6 +2300,10 @@ describe('Producer > send options', () => {
               await expect(next.send({ topic: TOPIC, messages: MESSAGES })).resolves.toHaveLength(1)
               await next.commit()
               expect(produceRequests()).toHaveLength(1)
+              // The revoked batch was never written: its range is given back, and no epoch bump.
+              const [written] = rig.produced().flatMap(({ partitions }) => partitions)
+              expect(written.sequence).toBe(0)
+              expect(apiCount('InitProducerId')).toBe(1)
               await expectReleased()
             }
           } else {

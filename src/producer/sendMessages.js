@@ -127,13 +127,16 @@ const leadersOfPartitions = (cluster, topic, partitions) => {
 
 /**
  * The topic data of one Produce request: the drained batches by topic, each partition carrying
- * the sequence its batch was numbered with.
+ * the sequence its batch was numbered with and, given `codecOf`, the codec factory that compresses
+ * that batch alone.
  * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
- * @returns {{ topic: string, partitions: { partition: number, firstSequence: number, messages: object[] }[] }[]}
+ * @param {(batch: object) => ?Function} [codecOf]
+ * @returns {{ topic: string, partitions: { partition: number, firstSequence: number, messages: object[], compressionCodec?: ?Function }[] }[]}
  */
-const topicDataOf = (batches) => {
+const topicDataOf = (batches, codecOf) => {
   const topicData = []
-  for (const { topic, partition, firstSequence, messages } of batches) {
+  for (const batch of batches) {
+    const { topic, partition, firstSequence, messages } = batch
     let entry = topicData.find((candidate) => candidate.topic === topic)
     if (entry === undefined) {
       entry = { topic, partitions: [] }
@@ -141,6 +144,7 @@ const topicDataOf = (batches) => {
     }
     const data = { partition, messages }
     if (firstSequence !== undefined) data.firstSequence = firstSequence
+    if (codecOf) data.compressionCodec = codecOf(batch)
     entry.partitions.push(data)
   }
   return topicData
@@ -394,28 +398,70 @@ class ProduceAttempt {
 }
 
 /**
- * Keeps the pinned factory identity for batching and bounds. Only the actual encoder gets this
- * wrapper, which gives caller factories and compressors their original receivers.
- * @param {?Function} codec
+ * A custom codec factory or compressor failed while one batch of an unwritten request was being
+ * encoded. It carries that batch and the caller's own error as `cause`, so the error is never read
+ * as a broker answer, whatever its `code`: the batch fails alone with the caller's error, and the
+ * other batches of the request go back unwritten, as for any private refusal.
+ */
+class CodecFailure extends ProduceAttemptRefused {
+  /**
+   * @param {object} batch the batch whose compression failed
+   * @param {Error} cause what the caller's factory or compressor threw or rejected with
+   */
+  constructor(batch, cause) {
+    super('A custom compression codec failed', { cause })
+    this.batch = batch
+  }
+}
+
+/**
+ * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
+ * identity for batching and bounds; only the encoder gets this wrapper, which gives the caller's
+ * factory and compressor their original receivers, refuses a revoked attempt, and turns what they
+ * throw into that batch's `CodecFailure`.
+ * @param {Function} codec the caller's pinned factory
  * @param {number} compression
  * @param {ProduceAttempt} attempt
- * @param {import('./deliveryCallbacks')} [callbacks]
- * @returns {?Function}
+ * @param {import('./deliveryCallbacks')} callbacks
+ * @param {object} batch the batch this factory compresses
+ * @returns {Function}
  */
-const codecFor = (codec, compression, attempt, callbacks) => {
-  if (!callbacks || !codec || BUILT_IN[compression] === codec) return codec
+const codecFor = (codec, compression, attempt, callbacks, batch) => {
+  const failed = (error) => {
+    throw new CodecFailure(batch, error)
+  }
   return function guardedFactory() {
     const refused = attempt.guard()
     if (refused) throw refused
-    const implementation = callbacks.codec(codec, this)
+    let implementation
+    try {
+      implementation = callbacks.codec(codec, this)
+    } catch (error) {
+      failed(error)
+    }
     return {
       compress: async (...args) => {
-        const result = await attempt.compress(() => implementation.compress(...args))
+        const result = await attempt.compress(() => implementation.compress(...args).catch(failed))
         return Buffer.isBuffer(result) ? ownedBuffer(result) : result
       },
     }
   }
 }
+
+/**
+ * The per-batch codec factories of one attempt (see `codecFor`), for a send that pinned a codec
+ * the caller registered.
+ * @param {?Function} codec the send's pinned factory
+ * @param {number} compression
+ * @param {ProduceAttempt} attempt
+ * @param {import('./deliveryCallbacks')} [callbacks]
+ * @returns {((batch: object) => Function)|undefined} undefined for no codec or a built-in one,
+ *   which the request's own `compressionCodec` serves
+ */
+const batchCodecs = (codec, compression, attempt, callbacks) =>
+  callbacks && codec && BUILT_IN[compression] !== codec
+    ? (batch) => codecFor(codec, compression, attempt, callbacks, batch)
+    : undefined
 
 /**
  * One `sendPartitioned()` call: it settles once every batch it created has settled, resolving
@@ -1318,7 +1364,10 @@ class DrainLoop {
     const refused = attempt.guard()
     if (refused) throw refused
     const [{ acks, timeout, compression, codec, producerId, producerEpoch }] = batches
-    const topicData = topicDataOf(batches)
+    const topicData = topicDataOf(
+      batches,
+      batchCodecs(codec, compression, attempt, this.#callbacks)
+    )
     const transactional = this.#eosManager.isTransactional()
 
     const answer = broker.produce({
@@ -1328,7 +1377,7 @@ class DrainLoop {
       acks,
       timeout,
       compression,
-      compressionCodec: codecFor(codec, compression, attempt, this.#callbacks),
+      compressionCodec: codec,
       compressionLevel:
         compression === Compression.GZIP
           ? this.#compressionLevels?.gzip
@@ -1421,7 +1470,9 @@ class DrainLoop {
   }
 
   /**
-   * Settles each batch of a request that failed as a whole.
+   * Settles each batch of a request that failed as a whole. A `CodecFailure` fails only its own
+   * batch, with the caller's error; the request's other batches go back unwritten, as for any
+   * private refusal, and are sent again in their order.
    * @param {string} nodeId
    * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
    * @param {Error} error
@@ -1444,6 +1495,7 @@ class DrainLoop {
 
     if (!(error instanceof ProduceAttemptRefused)) this.#sideChannels(error)
     const refused = []
+    let codecFailed = null
     for (const batch of batches) {
       const delivery = deliveryOf(batch)
       if (delivery.settled) {
@@ -1451,13 +1503,17 @@ class DrainLoop {
         delivery.retire()
         continue
       }
-      if (error instanceof ProduceAttemptTooLarge) {
+      if (error instanceof CodecFailure && error.batch === batch) {
+        codecFailed = batch
+      } else if (error instanceof ProduceAttemptTooLarge) {
         refused.push(batch)
       } else if (error instanceof ProduceAttemptRefused) {
         manager.sequencer.requeue(batch, 0, { counted: false })
       } else this.#failed(manager, batch, error)
     }
     if (refused.length > 0) this.#repartition(manager, refused, error)
+    // Last, so that a transaction it arms also rejects the batches just put back in the queue.
+    if (codecFailed !== null) this.#codecFailed(manager, codecFailed, error.cause)
   }
 
   /**
@@ -1538,12 +1594,50 @@ class DrainLoop {
    * @returns {void}
    */
   #tooLarge(manager, batch, refusal) {
-    if (deliveryOf(batch).everWritten) manager.sequencer.markUnresolved(batch)
-    else if (batch.firstSequence !== null) manager.sequencer.rebase(batch)
-    manager.sequencer.fail(batch)
+    this.#failUnwritten(manager, batch)
     const error = tooLarge(batch, refusal)
     rejectBatch(batch, error)
     this.#inTransaction(manager, error)
+  }
+
+  /**
+   * Fails a batch whose caller's codec failed while its request was encoded. Nothing of that
+   * request was written, and the error is the caller's, not a broker answer: it is never
+   * classified, whatever its `code`. Outside a transaction the batch's sends reject with the
+   * caller's own error; inside one, as for any failed batch, the transaction can then only be
+   * aborted, and the sends reject with the `KafkaJSTransactionAbortableError` it is armed with,
+   * the caller's error as its `cause`.
+   * @param {import('./state')} manager
+   * @param {import('./state/partitionSequencer').PartitionBatch} batch
+   * @param {Error} error what the caller's factory or compressor threw or rejected with
+   * @returns {void}
+   */
+  #codecFailed(manager, batch, error) {
+    this.#failUnwritten(manager, batch)
+    if (!this.#eosManager.isTransactional()) {
+      rejectBatch(batch, error)
+      return
+    }
+    const surfaced = new KafkaJSTransactionAbortableError(
+      `A custom compression codec failed inside a transaction, which can now only be aborted: ${error.message}`,
+      { cause: error }
+    )
+    manager.arm(surfaced)
+    rejectBatch(batch, surfaced)
+  }
+
+  /**
+   * Takes a batch refused before any write of its current attempt out of its partition's
+   * sequence: an earlier written attempt leaves its range unresolved; a range never written is
+   * given back.
+   * @param {import('./state')} manager
+   * @param {import('./state/partitionSequencer').PartitionBatch} batch
+   * @returns {void}
+   */
+  #failUnwritten(manager, batch) {
+    if (deliveryOf(batch).everWritten) manager.sequencer.markUnresolved(batch)
+    else if (batch.firstSequence !== null) manager.sequencer.rebase(batch)
+    manager.sequencer.fail(batch)
   }
 
   /**
@@ -2384,13 +2478,13 @@ const createSendMessages = ({
      * @returns {object}
      */
     const requestOf = (sent, attempt) => {
-      const topicData = topicDataOf(sent)
+      const topicData = topicDataOf(sent, batchCodecs(codec, compression, attempt, callbacks))
       return {
         ...plainRequestOf(topicData.map(({ topic }) => topic)),
         acks,
         timeout,
         compression,
-        compressionCodec: codecFor(codec, compression, attempt, callbacks),
+        compressionCodec: codec,
         compressionLevel:
           compression === Compression.GZIP
             ? compressionLevels?.gzip
@@ -2541,6 +2635,9 @@ const createSendMessages = ({
         ended()
         if (generation?.closed) return null
         if (error instanceof ProduceAttemptTooLarge) repartition(sent, error)
+        // Only the batch whose codec failed settles, with the caller's own error; the others go
+        // out again in a request of their own.
+        if (error instanceof CodecFailure) settle(error.batch, undefined, error.cause)
         if (refused) return error
         for (const delivery of carried) delivery.lastError = error
         if (sent.every((batch) => !unsettled.has(batch))) {
