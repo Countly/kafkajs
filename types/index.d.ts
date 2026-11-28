@@ -605,8 +605,8 @@ export type Assigner = {
    * invalid array lengths, holes or inherited slots, non-object rows, non-string `memberId`s,
    * other `memberAssignment` values, and decoded rows naming a null topic with partitions throw
    * `TypeError` before `beforeSync` and before any SyncGroup is sent). The leader checks and sends
-   * its own frozen copy of the returned array and bytes, so changing them after `assign` resolves
-   * has no effect.
+   * its own frozen copy of the returned array and bytes. Changing them after the leader captures
+   * the result has no effect.
    */
   assign(group: {
     members: GroupMember[]

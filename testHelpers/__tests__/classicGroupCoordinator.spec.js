@@ -1,3 +1,4 @@
+const Connection = require('../../src/network/connection')
 const { KafkaJSConnectionClosedError } = require('../../src/errors')
 const { ClassicGroupCoordinator, STATES } = require('../classicGroupCoordinator')
 
@@ -1178,22 +1179,31 @@ describe('ClassicGroupCoordinator', () => {
     })
 
     test('close() refuses reconnection from a retained broker and rejects late connect() calls without dialing a live socket', async () => {
-      const a = await stableLeader()
-      const requestsBeforeClose = coordinator.requests.length
-      const connectionsBeforeClose = coordinator.connections.length
-      expect(a.broker.isConnected()).toBe(true)
+      const connectSpy = jest.spyOn(Connection.prototype, 'connect')
+      try {
+        const a = await stableLeader()
+        const requestsBeforeClose = coordinator.requests.length
+        const connectionsBeforeClose = coordinator.connections.length
+        const dialsBeforeClose = connectSpy.mock.calls.length
+        expect(dialsBeforeClose).toBeGreaterThan(0)
+        expect(a.broker.isConnected()).toBe(true)
 
-      await coordinator.close()
-      expect(a.broker.isConnected()).toBe(false)
+        await coordinator.close()
+        expect(a.broker.isConnected()).toBe(false)
 
-      await expect(
-        heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
-      ).rejects.toBeInstanceOf(KafkaJSConnectionClosedError)
-      expect(a.broker.isConnected()).toBe(false)
-      expect(coordinator.requests).toHaveLength(requestsBeforeClose)
+        await expect(
+          heartbeat(a.broker, { memberId: a.memberId, generationId: 1, groupInstanceId: 'a' })
+        ).rejects.toBeInstanceOf(KafkaJSConnectionClosedError)
+        expect(a.broker.isConnected()).toBe(false)
+        expect(coordinator.requests).toHaveLength(requestsBeforeClose)
+        expect(connectSpy).toHaveBeenCalledTimes(dialsBeforeClose)
 
-      expect(() => coordinator.connect()).toThrow(KafkaJSConnectionClosedError)
-      expect(coordinator.connections).toHaveLength(connectionsBeforeClose)
+        expect(() => coordinator.connect()).toThrow(KafkaJSConnectionClosedError)
+        expect(coordinator.connections).toHaveLength(connectionsBeforeClose)
+        expect(connectSpy).toHaveBeenCalledTimes(dialsBeforeClose)
+      } finally {
+        connectSpy.mockRestore()
+      }
     })
   })
 })
