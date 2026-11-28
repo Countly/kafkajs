@@ -1148,6 +1148,8 @@ class Accumulator {
    * and records that are primitives are kept as they are, and so is a `messages` that is not an
    * array, so validation refuses them as before.
    * @param {{ topic: string, messages: object[] }[]} topicMessages
+   * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
+   *   invoked for each unencodable record field encountered during capture
    * @returns {{ topic: string, messages: object[] }[]}
    */
   static snapshot(topicMessages, captureError) {

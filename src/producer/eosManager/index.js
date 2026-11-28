@@ -1309,21 +1309,13 @@ const createEosManager = ({
       offsetGate = null
       const generation = getGeneration()
       if (refusalOf === NOT_REFUSED) stateManager.transaction.guard('sendOffsets')
-      let input
-      let captureError
-      try {
-        input = captureOffsets(request)
-      } catch (error) {
-        captureError = error
-      }
-      // The caller's values are all read: what they did to the producer or the transaction while
-      // being read is checked once, before the call changes any state.
+      const { groupId, generationId, memberId, groupInstanceId, copied } = captureOffsets(request)
+      // The caller's values are all read without throwing: what they did to the producer or the
+      // transaction while being read is checked once, before the call changes any state.
       const refused = generation?.guard() ?? refusalOf()
       if (refused) {
         throw refused
       }
-      if (!input) throw captureError
-      const { groupId, generationId, memberId, groupInstanceId, copied } = input
       const snapshot = stateManager.offsets.hold(
         cluster.offsetOperations({ groupId }),
         groupId,

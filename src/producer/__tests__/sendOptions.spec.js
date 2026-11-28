@@ -1,11 +1,15 @@
 /* eslint-disable no-new-wrappers -- boxed primitives are inputs under test */
+const v8 = require('v8')
+const vm = require('vm')
 const { Kafka, CompressionTypes, CompressionCodecs } = require('../../../index')
 const {
+  KafkaJSApplicationRecoverableError,
   KafkaJSDeliveryTimeout,
   KafkaJSInvalidConfigurationError,
   KafkaJSNonRetriableError,
   KafkaJSNotImplemented,
   KafkaJSProducerClosedError,
+  KafkaJSTransactionAbortableError,
 } = require('../../errors')
 const handlerContext = require('../../consumer/handlerContext')
 const Cluster = require('../../cluster')
@@ -21,7 +25,7 @@ const lz4 = require('../../protocol/message/compression/lz4')
 const zstd = require('../../protocol/message/compression/zstd')
 const { Admission } = require('../state/admission')
 const Accumulator = require('../state/accumulator')
-const { BATCH_DEBIT, RequestBudget, chargeOf } = require('../state/recordSize')
+const { BATCH_DEBIT, RECORD_OVERHEAD, RequestBudget, SEND_CHARGE } = require('../state/recordSize')
 const DeliveryCallbacks = require('../deliveryCallbacks')
 const { readRequestHeader } = require('../../../testHelpers/fakeSocket')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
@@ -1562,6 +1566,14 @@ describe('Producer > send options', () => {
           throw thrown
         },
       }),
+      'fallback toString': (thrown) => ({
+        valueOf() {
+          return {}
+        },
+        toString() {
+          throw thrown
+        },
+      }),
       'value getter': (thrown) => ({
         get value() {
           throw thrown
@@ -1588,6 +1600,87 @@ describe('Producer > send options', () => {
         await expect(rig.producer[method](requestWith(method, MESSAGES))).resolves.toHaveLength(1)
       }
     )
+
+    test.each(SENDS)(
+      '%s refuses a fractional object-conversion timestamp with no cause and admits nothing',
+      async (method) => {
+        rig = await Rig.start()
+        const timestamp = { valueOf: () => 1.5 }
+        const error = await rig.producer[method](
+          requestWith(method, [{ value: VALUE, timestamp }])
+        ).catch((failure) => failure)
+
+        expect(error).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+        expect(error.cause).toBeUndefined()
+        expect(acquire).not.toHaveBeenCalled()
+        expect(debit).not.toHaveBeenCalled()
+        expect(rig.produced()).toEqual([])
+        expect(rig.producer.isIdempotent()).toBe(true)
+        await expect(rig.producer[method](requestWith(method, MESSAGES))).resolves.toHaveLength(1)
+      }
+    )
+
+    test.each(SENDS)(
+      '%s keeps the error a timestamp valueOf throws after aborting the transaction',
+      async (method) => {
+        rig = await Rig.start({ transactionalId: 'abort-and-throw' }, { profile: 'tv2' })
+        const transaction = await rig.producer.transaction()
+        const sentinel = new Error('timestamp threw after abort')
+        let aborted = null
+        const timestamp = {
+          valueOf() {
+            aborted = transaction.abort()
+            throw sentinel
+          },
+        }
+
+        await expect(
+          transaction[method](requestWith(method, [{ value: VALUE, timestamp }]))
+        ).rejects.toBe(sentinel)
+        expect(aborted).not.toBeNull()
+        await expect(aborted).resolves.toBeUndefined()
+        expect(transaction.isActive()).toBe(false)
+        expect(acquire).not.toHaveBeenCalled()
+        expect(debit).not.toHaveBeenCalled()
+        expect(rig.produced()).toEqual([])
+        const next = await rig.producer.transaction()
+        await expect(next[method](requestWith(method, MESSAGES))).resolves.toHaveLength(1)
+        await next.commit()
+      }
+    )
+
+    test('sendOffsets keeps the error an offset getter throws after aborting the transaction', async () => {
+      rig = await Rig.start({ transactionalId: 'offset-abort-and-throw' }, { profile: 'tv2' })
+      const transaction = await rig.producer.transaction()
+      const sentinel = new Error('offset getter threw after abort')
+      let aborted = null
+      const partition = {
+        partition: 0,
+        get offset() {
+          aborted = transaction.abort()
+          throw sentinel
+        },
+      }
+
+      await expect(
+        transaction.sendOffsets({
+          consumerGroupId: 'group-a',
+          topics: [{ topic: TOPIC, partitions: [partition] }],
+        })
+      ).rejects.toBe(sentinel)
+      expect(aborted).not.toBeNull()
+      await expect(aborted).resolves.toBeUndefined()
+      expect(transaction.isActive()).toBe(false)
+      expect(rig.cluster.requests().filter(({ api }) => api === 'TxnOffsetCommit')).toEqual([])
+      const next = await rig.producer.transaction()
+      await expect(
+        next.sendOffsets({
+          consumerGroupId: 'group-a',
+          topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '1' }] }],
+        })
+      ).resolves.toBeUndefined()
+      await next.commit()
+    })
 
     const RECORD_FIELDS = {
       key: 'k',
@@ -1837,10 +1930,24 @@ describe('Producer > send options', () => {
         { key: 'first-key', value: 'first-record', marker: ['first-header', 'first-again'] },
         { key: 'second-key', value: 'second-record', marker: ['second-header', 'second-again'] },
       ])
+      const HELD_RECORD = 64
+      const HELD_HEADER = 16
+      const fieldBytes = (text) => 1 + Buffer.byteLength(text)
+      const recordCharge = ({ key, value, headers }) =>
+        RECORD_OVERHEAD +
+        HELD_RECORD +
+        fieldBytes(key) +
+        fieldBytes(value) +
+        headers.marker.reduce(
+          (sum, header) => sum + HELD_HEADER + fieldBytes('marker') + fieldBytes(header),
+          0
+        ) +
+        1
+      const expectedCharge = SEND_CHARGE + recordCharge(messages[0]) + recordCharge(messages[1])
+      expect(expectedCharge).toBe(1900)
+      expect(debit).toHaveBeenCalledTimes(1)
       expect(debit).toHaveBeenCalledWith(BATCH_DEBIT)
-      expect(acquire.mock.calls[0][0]).toBe(
-        chargeOf([{ topic: TOPIC, messages }], acquire.mock.contexts[0].capacity).total
-      )
+      expect(acquire.mock.calls[0][0]).toBe(expectedCharge)
       await expectReleased()
       await rig.close()
 
@@ -1982,6 +2089,163 @@ describe('Producer > send options', () => {
         const batches = rig.produced().flatMap(({ partitions }) => partitions)
         expect(batches.map(({ partition, count }) => [partition, count])).toEqual([[0, 1]])
         expect(await carriesValue(batches[0].body, CompressionTypes.GZIP)).toBe(true)
+        await expectReleased()
+      }
+    )
+
+    test('on the plain path a later send to the same partition waits for a surviving batch after a sibling codec failure', async () => {
+      let rejectBad
+      const badParked = new Promise((_, reject) => {
+        rejectBad = reject
+      })
+      const thrown = new Error('sibling codec failed')
+      let badEntered = false
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          if (encoder.buffer.includes(Buffer.from('bad-b'))) {
+            badEntered = true
+            await badParked
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      rig = await Rig.start({ idempotent: false, linger: 60000 })
+      const goodA = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: 'good-a', partition: 0 }],
+        ...compressed,
+      })
+      const badB = rig.producer
+        .send({
+          topic: TOPIC,
+          messages: [{ value: 'bad-b', partition: 1 }],
+          ...compressed,
+        })
+        .catch((error) => error)
+      await waitFor(() => debit.mock.calls.length === 2)
+      const firstFlush = rig.producer.flush()
+      await waitFor(() => badEntered)
+
+      const laterC = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: 'later-c', partition: 0 }],
+      })
+      await waitFor(() => debit.mock.calls.length === 3)
+      const secondFlush = rig.producer.flush()
+      for (let i = 0; i < 20; i += 1) await tick()
+      expect(rig.produced()).toEqual([])
+
+      rejectBad(thrown)
+      expect(await badB).toBe(thrown)
+      await expect(Promise.all([goodA, laterC, firstFlush, secondFlush])).resolves.toBeDefined()
+
+      const p0Batches = rig
+        .produced()
+        .flatMap(({ partitions }) => partitions)
+        .filter(({ partition }) => partition === 0)
+      expect(p0Batches).toHaveLength(2)
+      const decoded = []
+      for (const { batch } of p0Batches) {
+        const { records } = await RecordBatchDecoder(new Decoder(batch))
+        decoded.push(...records.map(({ value }) => String(value)))
+      }
+      expect(decoded).toEqual(['good-a', 'later-c'])
+      await expectReleased()
+    })
+
+    test.each(['throwing message getter', 're-entrant category getter'])(
+      'keeps a transactional codec error with a %s opaque and leaves the producer usable',
+      async (kind) => {
+        let getterCalls = 0
+        let nestedCall = null
+        rig = await Rig.start({ transactionalId: 'opaque-codec-error' }, { profile: 'tv2' })
+        const { producer } = rig
+        const thrown = new Error('original')
+        if (kind === 'throwing message getter') {
+          Object.defineProperty(thrown, 'message', {
+            get() {
+              getterCalls += 1
+              throw new Error('secondary getter failure')
+            },
+          })
+        } else {
+          Object.defineProperty(thrown, 'category', {
+            get() {
+              getterCalls += 1
+              nestedCall = producer.send({ topic: TOPIC, messages: MESSAGES })
+              return 'applicationRecoverable'
+            },
+          })
+        }
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          compress: () => Promise.reject(thrown),
+        })
+
+        const transaction = await producer.transaction()
+        const error = await transaction
+          .send({ topic: TOPIC, messages: MESSAGES, ...compressed })
+          .catch((failure) => failure)
+
+        expect(getterCalls).toBe(0)
+        expect(nestedCall).toBeNull()
+        expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(error.cause).toBe(thrown)
+        await expect(transaction.abort()).resolves.toBeUndefined()
+
+        const next = await producer.transaction()
+        await expect(next.send({ topic: TOPIC, messages: MESSAGES })).resolves.toHaveLength(1)
+        await expect(next.commit()).resolves.toBeUndefined()
+        await expectReleased()
+      }
+    )
+
+    test.each([
+      ['ordinary Error', () => new Error('codec failed'), false],
+      [
+        'misleading numeric code',
+        () => Object.assign(new Error('fenced lookalike'), { code: 90 }),
+        false,
+      ],
+      [
+        'KafkaJSApplicationRecoverableError',
+        () => new KafkaJSApplicationRecoverableError('fatal codec error'),
+        true,
+      ],
+    ])(
+      'in a transaction a codec rejecting with %s preserves its transaction state',
+      async (_, makeError, fatal) => {
+        const thrown = makeError()
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          compress: () => Promise.reject(thrown),
+        })
+        rig = await Rig.start({ transactionalId: 'codec-txn-state' }, { profile: 'tv2' })
+        const { producer } = rig
+        const transaction = await producer.transaction()
+
+        const error = await transaction
+          .send({ topic: TOPIC, messages: MESSAGES, ...compressed })
+          .catch((failure) => failure)
+
+        expect(error).toBeInstanceOf(
+          fatal ? KafkaJSApplicationRecoverableError : KafkaJSTransactionAbortableError
+        )
+        expect(error.cause).toBe(thrown)
+        if (fatal) {
+          await expect(transaction.abort()).rejects.toBeInstanceOf(
+            KafkaJSApplicationRecoverableError
+          )
+          await expect(producer.transaction()).rejects.toBeInstanceOf(
+            KafkaJSApplicationRecoverableError
+          )
+        } else {
+          await expect(transaction.abort()).resolves.toBeUndefined()
+          const next = await producer.transaction()
+          await expect(next.send({ topic: TOPIC, messages: MESSAGES })).resolves.toHaveLength(1)
+          await expect(next.commit()).resolves.toBeUndefined()
+        }
         await expectReleased()
       }
     )
@@ -2141,6 +2405,61 @@ describe('Producer > send options', () => {
         } finally {
           held.release()
         }
+      }
+    )
+
+    test.each(PATHS)(
+      'on %s releases expired batches and producer for collection while a compressor promise stays rooted',
+      async (_, options) => {
+        v8.setFlagsFromString('--expose-gc')
+        const gc = vm.runInNewContext('gc')
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+        const neverSettling = new Promise(() => {})
+        let compressCalls = 0
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          compress: () => {
+            compressCalls += 1
+            return neverSettling
+          },
+        })
+
+        const runAndDrop = async () => {
+          const localRig = await Rig.start({ ...options, deliveryTimeout: 5000, linger: 0 })
+          const ref = new WeakRef(localRig.producer)
+          try {
+            for (let i = 0; i < 3; i += 1) {
+              const expired = localRig.producer
+                .send({ topic: TOPIC, messages: [{ value: VALUE, partition: 0 }], ...compressed })
+                .catch((error) => error)
+              await waitFor(() => compressCalls === i + 1)
+              await jest.advanceTimersByTimeAsync(5000)
+              expect(await expired).toMatchObject({
+                name: 'KafkaJSDeliveryTimeout',
+                outcome: 'unsent',
+              })
+            }
+            await expect(
+              localRig.producer.send({
+                topic: TOPIC,
+                messages: [{ value: VALUE, partition: 0 }],
+              })
+            ).resolves.toHaveLength(1)
+          } finally {
+            await localRig.close()
+          }
+          return ref
+        }
+
+        const producerRef = await runAndDrop()
+        acquire.mockClear()
+        debit.mockClear()
+        for (let i = 0; i < 5 && producerRef.deref() !== undefined; i += 1) {
+          await tick()
+          gc()
+        }
+        expect(producerRef.deref()).toBeUndefined()
+        expect(neverSettling).toBeInstanceOf(Promise)
       }
     )
 

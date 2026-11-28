@@ -4,6 +4,7 @@ const createRetry = require('../retry')
 const {
   KafkaJSError,
   KafkaJSNonRetriableError,
+  KafkaJSApplicationRecoverableError,
   KafkaJSInvalidConfigurationError,
   KafkaJSMetadataNotLoaded,
   KafkaJSInvariantViolation,
@@ -294,6 +295,179 @@ class ProduceAttemptTooLarge extends ProduceAttemptRefused {
   }
 }
 
+/** The refusal of a plain request whose partition has an earlier unwritten batch ahead of it. */
+class ProduceAttemptOutOfOrder extends ProduceAttemptRefused {
+  /**
+   * @param {object[]} blockers earlier unwritten `PlainOrder` entries on the same partitions
+   */
+  constructor(blockers) {
+    super('An earlier unwritten batch on the same partition must write first')
+    this.blockers = blockers
+  }
+}
+
+/**
+ * Per-partition transmission order across concurrent plain `sendPartitioned()` handoffs. Each
+ * batch enters in handoff order and holds its place until it is written or settled, so a later
+ * handoff to the same partition cannot write ahead of an earlier unwritten batch (for instance a
+ * survivor re-encoding after a sibling batch's codec failure). Unrelated partitions do not wait.
+ */
+class PlainOrder {
+  /** @type {Map<string, Map<number, object[]>>} */
+  #queues = new Map()
+
+  /**
+   * Appends a delivery to its partition's queue.
+   * @param {object} delivery
+   * @returns {object} the entry installed on `delivery.order`
+   */
+  enqueue(delivery) {
+    const partition = Number(delivery.batch.partition)
+    const entry = this.#makeEntry(delivery.batch.topic, partition)
+    this.#queueOf(delivery.batch.topic, partition).push(entry)
+    return entry
+  }
+
+  /**
+   * Inserts `head`'s entry immediately ahead of `after` when a never-written batch is cut in two.
+   * @param {object} head
+   * @param {object} after the existing entry of the second half
+   * @returns {object}
+   */
+  insertBefore(head, after) {
+    const partition = Number(head.batch.partition)
+    const entry = this.#makeEntry(head.batch.topic, partition)
+    const queue = this.#queueOf(head.batch.topic, partition)
+    const index = queue.indexOf(after)
+    if (index >= 0) queue.splice(index, 0, entry)
+    else queue.push(entry)
+    return entry
+  }
+
+  /**
+   * The unwritten heads blocking any delivery in `deliveries`, or an empty array when every
+   * delivery is at the head of its partition (or has already released its place).
+   * @param {object[]} deliveries
+   * @returns {object[]}
+   */
+  blockersOf(deliveries) {
+    const blockers = []
+    for (const delivery of deliveries) {
+      const entry = delivery.order
+      if (!entry || entry.released) continue
+      const queue = this.#queues.get(entry.topic)?.get(entry.partition)
+      if (queue && queue.length > 0 && queue[0] !== entry && !blockers.includes(queue[0])) {
+        blockers.push(queue[0])
+      }
+    }
+    return blockers
+  }
+
+  /**
+   * Releases a delivery's place (once it is written or settled) and wakes any later handoff waiting
+   * for it.
+   * @param {object|null|undefined} entry
+   * @returns {void}
+   */
+  release(entry) {
+    if (!entry || entry.released) return
+    entry.released = true
+    const byPartition = this.#queues.get(entry.topic)
+    const queue = byPartition?.get(entry.partition)
+    if (queue) {
+      const index = queue.indexOf(entry)
+      if (index >= 0) queue.splice(index, 1)
+      if (queue.length === 0) {
+        byPartition.delete(entry.partition)
+        if (byPartition.size === 0) this.#queues.delete(entry.topic)
+      }
+    }
+    const { wake } = entry
+    entry.done = null
+    entry.wake = null
+    wake?.()
+  }
+
+  /**
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {object[]}
+   */
+  #queueOf(topic, partition) {
+    let byPartition = this.#queues.get(topic)
+    if (byPartition === undefined) {
+      byPartition = new Map()
+      this.#queues.set(topic, byPartition)
+    }
+    let queue = byPartition.get(partition)
+    if (queue === undefined) {
+      queue = []
+      byPartition.set(partition, queue)
+    }
+    return queue
+  }
+
+  /**
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {object}
+   */
+  #makeEntry(topic, partition) {
+    return {
+      topic,
+      partition,
+      released: false,
+      done: null,
+      wake: null,
+      wait() {
+        if (this.released) return RESOLVED
+        if (this.done === null) {
+          this.done = new Promise((resolve) => {
+            this.wake = resolve
+          })
+        }
+        return this.done
+      },
+    }
+  }
+}
+
+/**
+ * Settles a revocable compression race slot once and clears all of its references so a
+ * caller-rooted promise that never settles retains no batch, attempt or producer objects.
+ * @param {{ resolve: ?Function, reject: ?Function, wrapError: ?Function,
+ *   clearCancel: ?Function }} slot
+ * @param {'resolve'|'reject'|'cancel'} kind
+ * @param {*} value
+ * @returns {void}
+ */
+const settleSlot = (slot, kind, value) => {
+  const cb = kind === 'resolve' ? slot.resolve : slot.reject
+  if (cb === null) return
+  const wrapError = kind === 'reject' ? slot.wrapError : null
+  const clear = slot.clearCancel
+  slot.resolve = null
+  slot.reject = null
+  slot.wrapError = null
+  slot.clearCancel = null
+  clear()
+  cb(wrapError ? wrapError(value) : value)
+}
+
+/**
+ * Attaches settlement reactions to `pending` that close only over `slot`.
+ * @param {Promise<*>} pending
+ * @param {{ resolve: ?Function, reject: ?Function, wrapError: ?Function,
+ *   clearCancel: ?Function }} slot
+ * @returns {void}
+ */
+const attachSlot = (pending, slot) => {
+  Promise.resolve(pending).then(
+    (value) => settleSlot(slot, 'resolve', value),
+    (error) => settleSlot(slot, 'reject', error)
+  )
+}
+
 /**
  * The error a batch fails with when no request under `maxRequestSize` can carry it: one record,
  * or a batch whose earlier attempt was written and so keeps its records together.
@@ -323,13 +497,22 @@ class ProduceAttempt {
    *   loop's also settles every other due delivery
    * @param {number} [maxRequestSize=Infinity] cap checked at transmission
    * @param {import('./generation')} [generation] captured lifecycle; never recaptured
+   * @param {PlainOrder} [plainOrder] per-partition transmission gate for the plain path
    */
-  constructor(deliveries, getConnectionStatus, expire, maxRequestSize = Infinity, generation) {
+  constructor(
+    deliveries,
+    getConnectionStatus,
+    expire,
+    maxRequestSize = Infinity,
+    generation,
+    plainOrder
+  ) {
     this.deliveries = deliveries.slice()
     this.getConnectionStatus = getConnectionStatus
     this.expire = expire
     this.maxRequestSize = maxRequestSize
     this.generation = generation
+    this.plainOrder = plainOrder
     this.written = false
     this.revoked = null
     for (const delivery of this.deliveries) delivery.currentAttempt = this
@@ -347,21 +530,34 @@ class ProduceAttempt {
   }
 
   /**
-   * Keeps a pending custom compressor from holding the request after revocation.
+   * Keeps a pending custom compressor from holding the request after revocation, and clears the
+   * race slot on settlement so a caller-rooted promise retains no batch or producer references.
    * @param {() => Promise<Buffer>} compress
+   * @param {(error: *) => Error} wrapError wraps a compressor failure on the producer side of the race
    * @returns {Promise<Buffer>}
    */
-  async compress(compress) {
+  compress(compress, wrapError) {
     const refused = this.guard()
-    if (refused) throw refused
-    const revoked = new Promise((_, reject) => {
-      this.cancelCodec = reject
+    if (refused) return Promise.reject(refused)
+    return new Promise((resolve, reject) => {
+      const slot = {
+        resolve,
+        reject,
+        wrapError,
+        clearCancel: () => {
+          this.cancelCodec = undefined
+        },
+      }
+      this.cancelCodec = (error) => settleSlot(slot, 'cancel', error)
+      let pending
+      try {
+        pending = compress()
+      } catch (error) {
+        settleSlot(slot, 'reject', error)
+        return
+      }
+      attachSlot(pending, slot)
     })
-    try {
-      return await Promise.race([compress(), revoked])
-    } finally {
-      this.cancelCodec = undefined
-    }
   }
 
   /**
@@ -388,10 +584,18 @@ class ProduceAttempt {
       this.revoke()
       return new ProduceAttemptTooLarge(frameLength, this.maxRequestSize)
     }
+    if (this.plainOrder) {
+      const blockers = this.plainOrder.blockersOf(this.deliveries)
+      if (blockers.length > 0) {
+        this.revoke()
+        return new ProduceAttemptOutOfOrder(blockers)
+      }
+    }
     this.written = true
     for (const delivery of this.deliveries) {
       delivery.everWritten = true
       delivery.batch.child = null
+      this.plainOrder?.release(delivery.order)
     }
     return null
   }
@@ -415,10 +619,25 @@ class CodecFailure extends ProduceAttemptRefused {
 }
 
 /**
+ * Whether a local codec error is one of the client's fatal error classes, checked by prototype
+ * only so no getter on the caller's error runs during transaction settlement.
+ * @param {*} error
+ * @returns {boolean}
+ */
+const isFatalCodecError = (error) =>
+  error instanceof KafkaJSNonRetriableError &&
+  !(
+    error instanceof KafkaJSTransactionAbortableError ||
+    error instanceof KafkaJSInvalidConfigurationError ||
+    error instanceof KafkaJSDeliveryTimeout ||
+    error instanceof KafkaJSNumberOfRetriesExceeded
+  )
+
+/**
  * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
  * identity for batching and bounds; only the encoder gets this wrapper, which gives the caller's
  * factory and compressor their original receivers, refuses a revoked attempt, and turns what they
- * throw into that batch's `CodecFailure`.
+ * throw into that batch's `CodecFailure` on the producer side of the revocation race.
  * @param {Function} codec the caller's pinned factory
  * @param {number} compression
  * @param {ProduceAttempt} attempt
@@ -427,9 +646,7 @@ class CodecFailure extends ProduceAttemptRefused {
  * @returns {Function}
  */
 const codecFor = (codec, compression, attempt, callbacks, batch) => {
-  const failed = (error) => {
-    throw new CodecFailure(batch, error)
-  }
+  const wrapError = (error) => new CodecFailure(batch, error)
   return function guardedFactory() {
     const refused = attempt.guard()
     if (refused) throw refused
@@ -437,11 +654,11 @@ const codecFor = (codec, compression, attempt, callbacks, batch) => {
     try {
       implementation = callbacks.codec(codec, this)
     } catch (error) {
-      failed(error)
+      throw wrapError(error)
     }
     return {
       compress: async (...args) => {
-        const result = await attempt.compress(() => implementation.compress(...args).catch(failed))
+        const result = await attempt.compress(() => implementation.compress(...args), wrapError)
         return Buffer.isBuffer(result) ? ownedBuffer(result) : result
       },
     }
@@ -1603,10 +1820,12 @@ class DrainLoop {
   /**
    * Fails a batch whose caller's codec failed while its request was encoded. Nothing of that
    * request was written, and the error is the caller's, not a broker answer: it is never
-   * classified, whatever its `code`. Outside a transaction the batch's sends reject with the
-   * caller's own error; inside one, as for any failed batch, the transaction can then only be
-   * aborted, and the sends reject with the `KafkaJSTransactionAbortableError` it is armed with,
-   * the caller's error as its `cause`.
+   * classified, whatever its `code`, and no property of the caller's error is read during
+   * settlement. Outside a transaction the batch's sends reject with the caller's own error; inside
+   * one, a fatal typed error preserves its fatal outcome (`KafkaJSApplicationRecoverableError`)
+   * and any other error makes the transaction abort-only (`KafkaJSTransactionAbortableError`), in
+   * both cases with a constant diagnostic and the caller's error attached as `cause` after
+   * construction.
    * @param {import('./state')} manager
    * @param {import('./state/partitionSequencer').PartitionBatch} batch
    * @param {Error} error what the caller's factory or compressor threw or rejected with
@@ -1618,10 +1837,14 @@ class DrainLoop {
       rejectBatch(batch, error)
       return
     }
-    const surfaced = new KafkaJSTransactionAbortableError(
-      `A custom compression codec failed inside a transaction, which can now only be aborted: ${error.message}`,
-      { cause: error }
-    )
+    const surfaced = isFatalCodecError(error)
+      ? new KafkaJSApplicationRecoverableError(
+          'A custom compression codec failed with a fatal error inside a transaction'
+        )
+      : new KafkaJSTransactionAbortableError(
+          'A custom compression codec failed inside a transaction, which can now only be aborted'
+        )
+    surfaced.cause = error
     manager.arm(surfaced)
     rejectBatch(batch, surfaced)
   }
@@ -1921,6 +2144,7 @@ const createSendMessages = ({
   let loop = null
   let loopGeneration
   const plainForces = new Set()
+  const plainOrder = new PlainOrder()
   const customPartitioner = callbacks && !isBuiltIn(partitioner)
   const route = customPartitioner ? callbacks.partitioner(partitioner) : partitioner
 
@@ -2373,6 +2597,7 @@ const createSendMessages = ({
       const delivery = deliveries.get(batch)
       delivery.settled = true
       delivery.currentAttempt?.revoke()
+      plainOrder.release(delivery.order)
       if (!delivery.carried) batch.detach?.()
       if (error !== undefined) failure = failure || error
       else if (value !== undefined) metadata.push(value)
@@ -2417,7 +2642,9 @@ const createSendMessages = ({
         currentAttempt: null,
         carried: false,
         lastError: undefined,
+        order: null,
       }
+      delivery.order = plainOrder.enqueue(delivery)
       deliveries.set(batch, delivery)
     }
     for (const delivery of deliveries.values()) {
@@ -2565,12 +2792,18 @@ const createSendMessages = ({
       Object.assign(batch, second, { child: {} })
       order.splice(order.indexOf(batch), 0, head)
       unsettled.add(head)
-      deliveries.set(head, {
-        ...deliveries.get(batch),
+      const existing = deliveries.get(batch)
+      const headDelivery = {
+        ...existing,
         batch: head,
         currentAttempt: null,
         carried: false,
-      })
+        order: null,
+      }
+      if (existing.order && !existing.order.released) {
+        headDelivery.order = plainOrder.insertBefore(headDelivery, existing.order)
+      }
+      deliveries.set(head, headDelivery)
     }
 
     /**
@@ -2601,6 +2834,23 @@ const createSendMessages = ({
     }
 
     /**
+     * Waits until every earlier unwritten head blocking `sent` has written or settled, or until
+     * an unreleased batch in `sent` settles (for example on expiry or forced close).
+     * @param {object[]} sent
+     * @param {object[]} blockers
+     * @returns {Promise<void>}
+     */
+    const waitForTurn = (sent, blockers) => {
+      const releases = sent
+        .map((batch) => deliveries.get(batch).order)
+        .filter((entry) => entry && !entry.released)
+        .map((entry) => entry.wait())
+      return Promise.race([Promise.all(blockers.map((entry) => entry.wait())), ...releases]).then(
+        ignore
+      )
+    }
+
+    /**
      * Builds one request with fixed membership after filtering all prior awaits.
      * @param {object} broker the broker already looked up
      * @param {object[]} candidates batches proposed for this broker
@@ -2615,7 +2865,8 @@ const createSendMessages = ({
         getConnectionStatus || (() => CONNECTION_STATUS.CONNECTED),
         expire,
         budget.maxRequestSize,
-        generation
+        generation,
+        plainOrder
       )
       /** The request ended: a batch that settled meanwhile detaches now. @returns {void} */
       const ended = () => {
@@ -2635,6 +2886,7 @@ const createSendMessages = ({
         ended()
         if (generation?.closed) return null
         if (error instanceof ProduceAttemptTooLarge) repartition(sent, error)
+        if (error instanceof ProduceAttemptOutOfOrder) await waitForTurn(sent, error.blockers)
         // Only the batch whose codec failed settles, with the caller's own error; the others go
         // out again in a request of their own.
         if (error instanceof CodecFailure) settle(error.batch, undefined, error.cause)
@@ -2825,6 +3077,7 @@ const createSendMessages = ({
         }
       } finally {
         timer.clear()
+        for (const delivery of deliveries.values()) plainOrder.release(delivery.order)
       }
     }
     if (unsettled.size > 0)

@@ -293,9 +293,11 @@ module.exports = ({
 
   /**
    * Converts a send's options, validates it and appends it to the accumulator. Everything the
-   * caller's code can touch is read first; then every refusal is decided (`refusal`, the topic,
-   * the config rule for `acks`, the records, the connection status); only then does the send change
-   * anything. A successful admission can downgrade idempotence for acks other than -1.
+   * caller's code can touch is read first; a caller getter or conversion that throws propagates
+   * unchanged, leaving any nested effect (such as `abort()`) intact and admitting nothing. For a
+   * completed capture, every refusal is decided (`refusal`, the topic, the config rule for `acks`,
+   * the records, the connection status); only then does the send change anything. A successful
+   * admission can downgrade idempotence for acks other than -1.
    * @param {number} startedAt when the public call began, in epoch ms
    * @param {ProduceRequest|SendBatchRequest} request
    * @param {boolean} single
@@ -305,23 +307,19 @@ module.exports = ({
    *   refused with, or null
    * @param {(operation: Promise<object[]>) => Promise<object[]>} [track]
    * @returns {Promise<object[]>}
-   * @throws {Error} what `refusal` returned, or the refusal of the topic, the records, the `acks`
-   *   rule or the connection status, which includes a producer a conversion has closed
+   * @throws {Error} whatever a getter or conversion threw, or what `refusal` returned for a
+   *   completed capture, or the refusal of the topic, the records, the `acks` rule or the
+   *   connection status, which includes a producer a conversion has closed
    */
   const produce = (startedAt, request, single, generation, refusal, track) => {
-    let prepared
-    let captureError
-    try {
-      prepared = capture(request, single)
-    } catch (error) {
-      captureError = error
-    }
+    const { acks, timeout, compression, codec, topicMessages, recordError } = capture(
+      request,
+      single
+    )
     const refused = refusal?.() ?? null
     if (refused !== null) {
       throw refused
     }
-    if (!prepared) throw captureError
-    const { acks, timeout, compression, codec, topicMessages, recordError } = prepared
 
     if (topicMessages.some(({ topic }) => !topic)) {
       throw new KafkaJSNonRetriableError(`Invalid topic`)
