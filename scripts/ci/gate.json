@@ -12285,6 +12285,8 @@
         "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation discharges suppressed requestQueueEmpty on normal return when an immediate response-expected send synchronously rejects the queue",
         "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation publishes updated NETWORK_REQUEST_QUEUE_SIZE when a queued write throws without letting a failing size observer replace the write error",
         "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation publishes NETWORK_REQUEST_QUEUE_SIZE before a single requestQueueEmpty when a rejectAll size listener pushes an immediate acks=0 request",
+        "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation contains a one-shot NETWORK_REQUEST_QUEUE_SIZE listener failure on a queued onWrite refusal without closing a live connection",
+        "src/network/requestQueue/revocation.spec.js \u203a Network > RequestQueue > pending revocation publishes NETWORK_REQUEST_QUEUE_SIZE zero and drains cleanly when a queued onWrite refusal is followed by a throwing Consumed pending request diagnostic",
         "src/network/requestQueue/socketRequest.spec.js \u203a Network > SocketRequest #completed does not call resolve more than once",
         "src/network/requestQueue/socketRequest.spec.js \u203a Network > SocketRequest #completed resolves the promise",
         "src/network/requestQueue/socketRequest.spec.js \u203a Network > SocketRequest #matchesOwner clears owner identity when completed or rejected",

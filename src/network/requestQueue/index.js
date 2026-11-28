@@ -361,11 +361,11 @@ module.exports = class RequestQueue extends EventEmitter {
    * When `queued` is true (dispatched from `checkPendingRequests`), normal queue-size and empty
    * publication are left to the caller's post-diagnostic boundary so `NETWORK_REQUEST_QUEUE_SIZE`
    * precedes `requestQueueEmpty` and a throwing dispatch diagnostic lets `dispatchFailed` close
-   * the transport before drain observers run. If a queued write throws, the updated queue size is
-   * still published (contained) while `settlingCount` keeps `requestQueueEmpty` gated until the
-   * enclosing dispatch failure closes the generation. On normal outermost release, any suppressed
-   * `requestQueueEmpty` notification (such as a synchronous `rejectAll` inside `sendRequest`) is
-   * discharged once the queue is idle.
+   * the transport before drain observers run. If a queued `onWrite` refusal or write throws, the
+   * updated queue size is still published (contained) while `settlingCount` keeps
+   * `requestQueueEmpty` gated until the enclosing dispatch finishes or closes the generation. On
+   * normal outermost release, any suppressed `requestQueueEmpty` notification (such as a
+   * synchronous `rejectAll` inside `sendRequest`) is discharged once the queue is idle.
    *
    * @param {SocketRequest} socketRequest captured pending request
    * @param {{ queued?: boolean }} [options]
@@ -401,9 +401,7 @@ module.exports = class RequestQueue extends EventEmitter {
         } catch (error) {
           socketRequest.rejected(error)
           releaseSettling()
-          if (!queued) {
-            this.emitQueueState()
-          }
+          this.emitQueueState()
           return
         }
       }

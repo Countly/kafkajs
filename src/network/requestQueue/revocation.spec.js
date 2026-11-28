@@ -1980,4 +1980,144 @@ describe('Network > RequestQueue > pending revocation', () => {
     }
     expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
   })
+
+  it('contains a one-shot NETWORK_REQUEST_QUEUE_SIZE listener failure on a queued onWrite refusal without closing a live connection', async () => {
+    const fake = createFakeSocketFactory()
+    const emitter = new InstrumentationEventEmitter()
+    const connection = new Connection(
+      connectionOpts({
+        socketFactory: fake.factory,
+        instrumentationEmitter: emitter,
+        maxInFlightRequests: 1,
+        enforceRequestTimeout: false,
+        connectionsMaxIdle: 0,
+      })
+    )
+    connections.push(connection)
+    await connection.connect()
+
+    const socket = fake.state.socket
+    const loggerError = jest.spyOn(connection.requestQueue.logger, 'error')
+    const onWriteError = new Error('queued onWrite refused')
+    const observerError = { code: 'ONE_SHOT_QUEUE_SIZE_FAILURE' }
+    const sizeValues = []
+    const order = []
+    let emptyEvents = 0
+    let throwOnFirstZero = true
+
+    const removeSizeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      sizeValues.push(event.payload.queueSize)
+      order.push(`queue-size:${event.payload.queueSize}`)
+      if (event.payload.queueSize === 0 && throwOnFirstZero) {
+        throwOnFirstZero = false
+        throw observerError
+      }
+    })
+    const onEmpty = () => {
+      emptyEvents += 1
+      order.push('empty-event')
+    }
+    connection.requestQueue.on('requestQueueEmpty', onEmpty)
+
+    try {
+      connection.requestQueue.maybeThrottle(50)
+      const req = pushRequest(connection.requestQueue, {
+        expectResponse: true,
+        onWrite: () => {
+          throw onWriteError
+        },
+      })
+      expect(connection.requestQueue.inflight.size).toBe(0)
+      expect(connection.requestQueue.pending).toHaveLength(1)
+
+      const drainPromise = connection.requestQueue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await drainPromise
+
+      expect(connection.isConnected()).toBe(true)
+      expect(socket.destroyed).toBe(false)
+      expect(req.entry.reject).toHaveBeenCalledTimes(1)
+      expect(req.entry.reject).toHaveBeenCalledWith(onWriteError)
+      expect(req.sendRequest).not.toHaveBeenCalled()
+      expect(loggerError).toHaveBeenCalledWith(
+        'A queue observer failed',
+        expect.objectContaining({ cause: observerError })
+      )
+      expect(sizeValues).toEqual([1, 0, 0])
+      expect(order).toEqual(['queue-size:1', 'queue-size:0', 'queue-size:0', 'empty-event'])
+      expect(emptyEvents).toBe(1)
+      expect(connection.requestQueue.isIdle()).toBe(true)
+    } finally {
+      connection.requestQueue.removeListener('requestQueueEmpty', onEmpty)
+      removeSizeListener()
+    }
+    expect(connection.requestQueue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
+
+  it('publishes NETWORK_REQUEST_QUEUE_SIZE zero and drains cleanly when a queued onWrite refusal is followed by a throwing Consumed pending request diagnostic', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    const baseLogger = newLogger()
+    const loggerError = new Error('consumed pending request diagnostic failed')
+    const logger = {
+      ...baseLogger,
+      debug: (message, extra) => {
+        if (message === 'Consumed pending request') {
+          throw loggerError
+        }
+        return baseLogger.debug(message, extra)
+      },
+    }
+
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      enforceRequestTimeout: false,
+      instrumentationEmitter: emitter,
+      logger,
+    })
+
+    const onWriteError = new Error('standalone queued onWrite refused')
+    const sizeValues = []
+    const order = []
+    let emptyEvents = 0
+
+    const removeSizeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
+      sizeValues.push(event.payload.queueSize)
+      order.push(`queue-size:${event.payload.queueSize}`)
+    })
+    const onEmpty = () => {
+      emptyEvents += 1
+      order.push('empty-event')
+    }
+    queue.on('requestQueueEmpty', onEmpty)
+
+    try {
+      queue.maybeThrottle(50)
+      const req = pushRequest(queue, {
+        expectResponse: true,
+        onWrite: () => {
+          throw onWriteError
+        },
+      })
+      expect(queue.inflight.size).toBe(0)
+      expect(queue.pending).toHaveLength(1)
+
+      const drainPromise = queue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await drainPromise
+
+      expect(req.entry.reject).toHaveBeenCalledTimes(1)
+      expect(req.entry.reject).toHaveBeenCalledWith(onWriteError)
+      expect(req.sendRequest).not.toHaveBeenCalled()
+      expect(sizeValues).toEqual([1, 0])
+      expect(order).toEqual(['queue-size:1', 'queue-size:0', 'empty-event'])
+      expect(emptyEvents).toBe(1)
+      expect(queue.isIdle()).toBe(true)
+    } finally {
+      queue.removeListener('requestQueueEmpty', onEmpty)
+      removeSizeListener()
+    }
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
 })
