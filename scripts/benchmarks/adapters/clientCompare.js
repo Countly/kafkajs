@@ -19,7 +19,7 @@
  * clients, and a figure the report cannot trust is an error row, never a number.
  */
 const { isDeepStrictEqual } = require('node:util')
-const { readRun, rowsOf } = require('../report')
+const { readRun, rowsOf, finalize, isNumberedRow } = require('../report')
 
 const RUNS = 5
 const MIN_WINDOW_MS = 30000
@@ -131,11 +131,14 @@ const requestFailure = (entry, { metric, median }) => {
  * @param {import('../report').Row[]} rows
  * @param {string|undefined} reason
  * @returns {import('../report').Row[]} `rows` with every `valid` or `inconclusive` one made an
- *   `error` row with `reason`; the rows themselves when there is no reason
+ *   `error` row with `reason` and its numbers stripped (`finalize`); the rows themselves when
+ *   there is no reason
  */
 const asError = (rows, reason) =>
   reason
-    ? rows.map((row) => (row.status === 'error' ? row : { ...row, status: 'error', reason }))
+    ? rows.map((row) =>
+        row.status === 'error' ? row : finalize({ ...row, status: 'error', reason })
+      )
     : rows
 
 /**
@@ -272,7 +275,7 @@ const diagnosticRows = (entry, arm, { error, diagnostic }) => {
   )
   const result = counted.map((row) => {
     const reason = row.status === 'valid' ? requestFailure(entry, row) : undefined
-    return reason ? { ...row, status: 'error', reason } : row
+    return reason ? finalize({ ...row, status: 'error', reason }) : row
   })
   if (!output || output.elapsedMs >= MIN_WINDOW_MS) return result
   const reason = `diagnostic window ${output.elapsedMs} ms is under ${MIN_WINDOW_MS} ms`
@@ -324,8 +327,8 @@ const rows = (entry, arm, outcome, runs) => {
     ),
     mismatch
   )
-  const numbered = result.filter((row) => row.median !== undefined)
   const diagnostic = asError(diagnosticRows(entry, arm, outcome), mismatch)
+  const numbered = result.filter(isNumberedRow)
   const failed =
     outcome.error ?? [...result, ...diagnostic].find((row) => row.status === 'error')?.reason
   const status = failed ? 'error' : reason ? 'inconclusive' : 'valid'

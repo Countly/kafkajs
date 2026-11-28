@@ -1061,6 +1061,57 @@ describe('Benchmarks > clientCompare', () => {
       expect(metrics.measuredMessages).toBe(10)
     })
 
+    test('with --unawaited and --probe on, a failed send waits for the other sends of the round to settle before closing the probe and disconnecting the producer, reporting the first error', async () => {
+      const kafka = fakeKafka()
+      const calls = deferSends(kafka)
+      const first = new Error('third send failed')
+      const second = new Error('second send failed later')
+      let outcome
+      let ended = false
+
+      const pending = runWith(
+        'produce-throughput',
+        { messages: 10, durationMs: null, unawaited: 4, probe: 'on' },
+        kafka
+      ).then(
+        () => {
+          ended = true
+        },
+        (error) => {
+          outcome = error
+          ended = true
+        }
+      )
+      await until(() => calls.length === 1)
+      calls[0].resolve()
+      await until(() => calls.length === 5)
+
+      calls[3].reject(first)
+      await turns()
+
+      expect(ended).toBe(false)
+      expect(kafka.state.producerListeners).toHaveLength(1)
+      expect(kafka.state.clearedIntervals).toHaveLength(0)
+      expect(kafka.state.allGcs.closed).toBe(0)
+      expect(kafka.state.closed).not.toContain('producer')
+
+      calls[2].reject(second)
+      calls[1].resolve()
+      calls[4].resolve()
+      await pending
+
+      expect(outcome).toBe(first)
+      expect(calls).toHaveLength(5)
+      expect(kafka.state.producerListeners).toHaveLength(0)
+      expect(kafka.state.clearedIntervals).toHaveLength(1)
+      expect(kafka.state.allGcs.closed).toBe(1)
+      const { events } = kafka.state
+      const closing = events.indexOf('disconnect producer')
+      expect(closing).toBeGreaterThan(events.indexOf('settled 1'))
+      expect(closing).toBeGreaterThan(events.indexOf('settled 2'))
+      expect(closing).toBeGreaterThan(events.indexOf('settled 4'))
+    })
+
     test('produce-throughput sends one send at a time unless --unawaited or --concurrency says otherwise', async () => {
       const kafka = fakeKafka({ sendMs: 100 })
       const flight = trackInFlight(kafka)
@@ -1587,6 +1638,46 @@ describe('Benchmarks > clientCompare', () => {
         const closing = events.indexOf('disconnect producer')
         expect(closing).toBeGreaterThan(events.indexOf('settled 3'))
         expect(closing).toBeGreaterThan(events.indexOf('settled 1'))
+      }
+    )
+
+    test.each([
+      ['a message count', { messages: 80, durationMs: null }],
+      ['a duration, in its warm-up', { messages: null, durationMs: 30000 }],
+    ])(
+      'with --concurrency and %s, rejecting one send and resolving a sibling in the same turn starts no replacement send',
+      async (_, window) => {
+        const kafka = fakeKafka()
+        const calls = deferSends(kafka)
+        const boom = new Error('same-turn failure')
+        let outcome
+
+        const pending = runWith(
+          'produce-throughput',
+          { ...window, batch: 8, concurrency: 3 },
+          kafka
+        ).then(
+          () => {},
+          (error) => {
+            outcome = error
+          }
+        )
+        await until(() => calls.length === 1)
+        calls[0].resolve()
+        await until(() => calls.length === 4)
+
+        calls[2].reject(boom)
+        calls[1].resolve()
+        await turns()
+        const replacementIssued = calls.length > 4
+
+        calls[3].resolve()
+        for (let i = 4; i < calls.length; i++) calls[i].resolve()
+        await pending
+
+        expect(replacementIssued).toBe(false)
+        expect(calls).toHaveLength(4)
+        expect(outcome).toBe(boom)
       }
     )
 

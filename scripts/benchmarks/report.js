@@ -329,6 +329,14 @@ const omittedRow = (entry) => {
 }
 
 /**
+ * Whether `row` is eligible to show numbers in the main table and in adapter detail tables: only
+ * `valid` and `inconclusive` rows with a finite median.
+ * @param {Row} row
+ * @returns {boolean}
+ */
+const isNumberedRow = (row) => NUMBERED.includes(row.status) && Number.isFinite(row.median)
+
+/**
  * Keeps the status rules whatever an adapter returned: a known status, and numbers only on a
  * `valid` or `inconclusive` row, which must have a finite median. An `inconclusive` row with a
  * reason and no numbers at all stays as it is: a session whose observations formed no
@@ -475,7 +483,7 @@ const renderDetail = ({ benchmark, status, reason, raw, controls, notes, table }
 const renderMarkdown = (rows, meta, details = []) => {
   const line = (cells) => `| ${cells.map(cell).join(' | ')} |`
   const body = rows.map((row) => {
-    const numbered = NUMBERED.includes(row.status) && row.median !== undefined
+    const numbered = isNumberedRow(row)
     return [
       row.benchmark,
       row.arm,
@@ -594,7 +602,18 @@ const main = (
   return 0
 }
 
-module.exports = { lastJsonLine, pick, tail, readRun, rowsOf, runEntry, renderMarkdown, main }
+module.exports = {
+  lastJsonLine,
+  pick,
+  tail,
+  readRun,
+  rowsOf,
+  finalize,
+  isNumberedRow,
+  runEntry,
+  renderMarkdown,
+  main,
+}
 
 if (require.main === module) {
   process.exitCode = main(process.argv.slice(2))

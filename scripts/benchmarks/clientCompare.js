@@ -21,7 +21,8 @@
  * (1 to 64) runs N independent loops, each awaiting its own send of `--batch` records (500 by
  * default) before it issues the next, so up to N send promises overlap (a send that fails stops
  * every loop from starting another and the run waits for the sends already started; it excludes
- * `--unawaited`, whose round issues every send in one tick and waits for all of them). Whether the
+ * `--unawaited`, whose round issues every send in one tick and waits for all of them to settle,
+ * on failure too, before tearing down). Whether the
  * overlapping sends reach the same partitions comes from the shape of the workload, not from the
  * flag: with 12 partitions and the custom partitioner every send reaches all of them. `--keys
  * index` gives record `n` of the measured window a key that is `n` written in seven digits, so the
@@ -37,10 +38,13 @@
  * when the measured window starts. `--compression gzip` uses the built-in codec both packages ship
  * (`node:zlib`).
  * `--fork-linger N` (an integer from 0 to 2147483647, the longest timer delay) and
- * `--fork-idempotent true|false` (produce-throughput only, not with `--settings same`) replace the
- * fork's default `linger` (ms) or `idempotent` and nothing else; the run of kafkajs 2.2.4 ignores
- * them and says so, since it has no linger and is not idempotent by default. The run reports what
- * each arm applied or ignored as `settings.overrides` or `settings.ignoredOverrides`, and the
+ * `--fork-idempotent true|false` (produce-throughput only, not with `--settings same`) pass only
+ * the explicit `linger` (ms) or `idempotent` option to the fork's producer; the run of kafkajs
+ * 2.2.4 ignores them and says so, since it has no linger and is not idempotent by default. The run
+ * reports those explicit options as `settings.overrides` on the fork or `settings.ignoredOverrides`
+ * on 2.2.4; when `linger + requestTimeout` exceeds the fork's 120,000 ms default delivery deadline
+ * (above 90,000 ms with the default 30,000 ms `requestTimeout`), the fork raises its effective
+ * delivery deadline to `linger + requestTimeout`. The run also reports the
  * brokers that lead the topic's partitions as `leaders` (broker id to partition count), a snapshot
  * taken while the topic is set up, before the warm-up, not the leader of any one partition and not
  * a record of changes during the window.
@@ -771,35 +775,73 @@ const shapedMessagesOf = (values, from, count, { keyed, headers }) =>
   })
 
 /**
- * Runs `lanes` independent loops together and owns their failure: once one loop throws, no loop
- * starts another step (each checks `stopped()` before it does), every step already started is
- * awaited to its end, and the first error is thrown only then, so nothing is still sending when
- * the caller tears down and no rejection goes unhandled.
+ * Runs `lanes` independent worker loops together and owns their failure: each worker asks `next()`
+ * for its next step promise (returning `undefined` stops that worker) and awaits it in the
+ * runner's own `try`/`catch`. Recording failure at the same `await` boundary where a sibling
+ * resumes to claim the next step ensures a rejection settled before a sibling resolution in the
+ * same turn stops that sibling from starting another step. Every step already started is awaited
+ * to completion, and the first error is thrown only once every worker has ended, so nothing is
+ * still sending when the caller tears down and no rejection goes unhandled.
  * @template T
  * @param {number} lanes
- * @param {(stopped: () => boolean) => Promise<T>} lane one loop; returns its result
- * @returns {Promise<T[]>} what each loop returned, in loop order
- * @throws {*} the first error any loop threw, after every loop ended
+ * @param {() => Promise<T>|undefined} next starts one step, or returns `undefined` when done
+ * @param {(value: T) => void} [onResult] called with each settled step's value before the next step
+ * @returns {Promise<void>}
+ * @throws {*} the first error any step threw or rejected with, after every worker ended
  */
-const runLanes = async (lanes, lane) => {
+const runLanes = async (lanes, next, onResult) => {
   let failed = false
   let failure
-  const stopped = () => failed
-  const results = await Promise.all(
+  await Promise.all(
     Array.from({ length: lanes }, async () => {
-      try {
-        return await lane(stopped)
-      } catch (error) {
-        if (!failed) {
-          failed = true
-          failure = error
+      while (!failed) {
+        try {
+          const step = next()
+          if (step === undefined) return
+          const value = await step
+          if (!failed && onResult) onResult(value)
+        } catch (error) {
+          if (!failed) {
+            failed = true
+            failure = error
+          }
+          return
         }
-        return undefined
       }
     })
   )
   if (failed) throw failure
-  return results
+}
+
+/**
+ * Starts `count` calls to `start` in one tick, waits for every started promise to settle, and
+ * rethrows the first error (whether thrown synchronously or rejected) only once all of them have
+ * settled, so teardown never begins while sibling sends are still in flight.
+ * @param {number} count
+ * @param {() => Promise<*>} start
+ * @returns {Promise<void>}
+ * @throws {*} the first error thrown or rejected by any call, after every started call settled
+ */
+const settleBatch = async (count, start) => {
+  const started = []
+  let failed = false
+  let failure
+  const record = (error) => {
+    if (!failed) {
+      failed = true
+      failure = error
+    }
+  }
+  for (let i = 0; i < count; i++) {
+    try {
+      started.push(Promise.resolve(start()).catch(record))
+    } catch (error) {
+      record(error)
+      break
+    }
+  }
+  await Promise.all(started)
+  if (failed) throw failure
 }
 
 /**
@@ -815,15 +857,14 @@ const runLanes = async (lanes, lane) => {
  */
 const sendAll = async (producer, target, messages, values, concurrency = 1, partitions) => {
   let next = 0
-  await runLanes(concurrency, async (stopped) => {
-    while (!stopped() && next < messages) {
-      const from = next
-      next += Math.min(BATCH, messages - from)
-      await producer.send({
-        ...target,
-        messages: messagesOf(values, from, next - from, partitions),
-      })
-    }
+  await runLanes(concurrency, () => {
+    if (next >= messages) return undefined
+    const from = next
+    next += Math.min(BATCH, messages - from)
+    return producer.send({
+      ...target,
+      messages: messagesOf(values, from, next - from, partitions),
+    })
   })
 }
 
@@ -859,12 +900,15 @@ const withProducer = async (kafka, work, config = {}) => {
  *   started another (`runLanes`)
  */
 const sendFor = async (clock, started, ms, send, unitsPerMs = 1e6, lanes = 1) => {
-  const sent = await runLanes(lanes, async (stopped) => {
-    let count = 0
-    while (!stopped() && Number(clock() - started) / unitsPerMs < ms) count += await send()
-    return count
-  })
-  return sent.reduce((sum, count) => sum + count, 0)
+  let count = 0
+  await runLanes(
+    lanes,
+    () => (Number(clock() - started) / unitsPerMs < ms ? send() : undefined),
+    (sent) => {
+      count += sent
+    }
+  )
+  return count
 }
 
 /**
@@ -881,12 +925,11 @@ const sendFor = async (clock, started, ms, send, unitsPerMs = 1e6, lanes = 1) =>
  */
 const sendCount = async (messages, perSend, send, lanes) => {
   let taken = 0
-  await runLanes(Math.min(lanes, Math.ceil(messages / perSend)), async (stopped) => {
-    while (!stopped() && taken < messages) {
-      const count = Math.min(perSend, messages - taken)
-      taken += count
-      await send(count)
-    }
+  await runLanes(Math.min(lanes, Math.ceil(messages / perSend)), () => {
+    if (taken >= messages) return undefined
+    const count = Math.min(perSend, messages - taken)
+    taken += count
+    return send(count)
   })
 }
 
@@ -1206,7 +1249,7 @@ const produceThroughput = (kafka, target, options, timing) =>
       const send = async (limit = Infinity) => {
         const count = Math.min(perRound, limit)
         if (rounds) probe.beginRound()
-        if (unawaited) await Promise.all(Array.from({ length: count }, () => call(1)))
+        if (unawaited) await settleBatch(count, () => call(1))
         else await call(count)
         if (rounds) probe.endRound()
         return count

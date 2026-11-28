@@ -2,6 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const yaml = require('js-yaml')
 const adapter = require('../adapters/clientCompare')
+const { renderMarkdown } = require('../report')
 const { PRODUCER_DEFAULTS, BATCH, DEFAULT_SIZE } = require('../clientCompare')
 const manifest = require('../manifest.json')
 const { RequestBudget, encodedBound } = require('../../../src/producer/state/recordSize')
@@ -823,11 +824,21 @@ describe('Benchmark report clientCompare adapter', () => {
         'every row of an arm is an error row, and the arm an error, with %s',
         (_, armName, settingsOf, where) => {
           const result = arm(forced, armName, settingsOf)
+          const report = renderMarkdown(result.rows, { runs: 2 }, [
+            { benchmark: forced.name, ...result.detail, raw: `bench-raw/${forced.name}/` },
+          ])
 
           expect(statuses(result)).toEqual(['error'])
+          expect(result.rows.every((row) => row.median === undefined)).toBe(true)
           expect(result.detail.status).toBe('error')
           expect(result.detail.reason).toContain(where)
           expect(result.detail.reason).toContain('settings.')
+          expect(result.detail.table).toBeUndefined()
+          expect(report).toContain('| messagesPerSecond | error | - | - |')
+          expect(report).not.toContain('| metric | median | min | max | spread % | unit |')
+          expect(report).not.toContain('| messagesPerSecond | 100 |')
+          expect(report).not.toContain('12.5')
+          expect(report).toContain(`- raw evidence: bench-raw/${forced.name}/`)
         }
       )
 
@@ -835,6 +846,8 @@ describe('Benchmark report clientCompare adapter', () => {
         const result = arm(probed, 'fork', () => ({ defaults: {}, overrides: wanted }))
 
         expect(statuses(result)).toEqual(['error'])
+        expect(result.rows.every((row) => row.median === undefined)).toBe(true)
+        expect(result.detail.table).toBeUndefined()
         expect(result.detail.reason).toContain('expected overrides={}')
       })
     })
