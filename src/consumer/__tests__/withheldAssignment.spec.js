@@ -633,6 +633,73 @@ describe('a Fetch that crosses a withhold', () => {
     ])
   })
 
+  test('a withhold from the UNKNOWN_LEADER_EPOCH warning sink leaves cluster leader epoch untouched, skips sibling rows, and recovers after a usable install', async () => {
+    h = await opened({ partitions: [0, 1], knownNodes: [0, 1], liveRouting: true, leaderEpoch: 7 })
+    expect(h.cluster.leaderEpoch(TOPIC, 0)).toBe(7)
+    const warn = jest.spyOn(h.group.logger, 'warn').mockImplementation((message) => {
+      if (message.includes('forgetting it')) h.group.withholdAssignment(refusal())
+    })
+    h.setResponse(
+      reply(42, [
+        { partition: 0, errorCode: 75, records: false },
+        { partition: 1, records: false, preferredReadReplica: 1 },
+      ])
+    )
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.cluster.forgetLeaderEpoch).not.toHaveBeenCalled()
+    expect(h.cluster.leaderEpoch(TOPIC, 0)).toBe(7)
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]?.[1]).toBeUndefined()
+
+    warn.mockRestore()
+    await heal(h, [0, 1])
+    h.setResponse(reply(42, [{ partition: 0, errorCode: 75, records: false }]))
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.cluster.forgetLeaderEpoch).toHaveBeenCalledTimes(1)
+    expect(h.cluster.leaderEpoch(TOPIC, 0)).toBe(-1)
+  })
+
+  test('a withhold from the stale-assignment or unknown-topic warning sink suppresses resync and preferred-replica state until a usable install', async () => {
+    h = await opened({ partitions: [0], knownNodes: [0, 1] })
+    const requestResync = jest.spyOn(h.group, 'requestResync')
+    const warn = jest.spyOn(h.group.logger, 'warn').mockImplementation((message) => {
+      if (message.includes('resync group') || message.includes('unknown topic id')) {
+        h.group.withholdAssignment(refusal())
+      }
+    })
+
+    const stale = Object.assign(new Error('stale assignment'), {
+      name: 'KafkaJSStaleTopicMetadataAssignment',
+      topic: TOPIC,
+      unknownPartitions: [0],
+    })
+    await expect(h.group.recoverFromFetch(stale, h.group.authority)).rejects.toThrow(
+      'assignment refused'
+    )
+    expect(requestResync).not.toHaveBeenCalled()
+
+    await heal(h, [0])
+    jest.spyOn(h.broker, 'fetch').mockResolvedValueOnce({
+      errorCode: 0,
+      sessionId: 0,
+      responses: [
+        { topicName: null, topicId: ID_B, partitions: [] },
+        {
+          topicName: TOPIC,
+          topicId: ID_A,
+          partitions: [{ partition: 0, errorCode: 0, messages: [], preferredReadReplica: 1 }],
+        },
+      ],
+    })
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.group.preferredReadReplicasPerTopicPartition[TOPIC]).toBeUndefined()
+    expect(h.cluster.refreshMetadata).not.toHaveBeenCalled()
+
+    warn.mockRestore()
+    await heal(h, [0])
+    await h.group.recoverFromFetch(stale, h.group.authority)
+    expect(requestResync).toHaveBeenCalledTimes(1)
+  })
+
   test("a withhold leaves another node's session untouched (withhold driven directly)", async () => {
     h = await opened({ partitions: [0, 1], partitionLeaders: { 0: 0, 1: 1 }, knownNodes: [0, 1] })
     h.setResponse(reply(11, [0]))
@@ -1178,6 +1245,51 @@ describe('commits across a withhold', () => {
     }
   )
 
+  test('a loss 69 answered to a KIP-848 commit written before a withhold and runner retirement learns nothing and publishes nothing', async () => {
+    const start = jest.spyOn(Runner.prototype, 'start')
+    const closeRig = await CloseRig.open({ protocol: 'consumer' })
+    try {
+      const { consumer } = await closeRig.started({
+        run: { autoCommit: false },
+      })
+      const runner = start.mock.instances[0]
+      const group = runner.consumerGroup
+      const manager = group.offsetManager
+      const ownership = group.ownership
+      const events = []
+      consumer.on(consumer.events.COMMIT_OFFSETS, (event) => events.push(event))
+      const cachedBefore = manager.committedOffsets()[TOPIC]?.[0]
+      const lose = jest.spyOn(ownership, 'lose')
+      const rejoin = jest.spyOn(runner.rebalanceCoordinator, 'requestRejoin')
+
+      const held = closeRig.cluster.schedule.hold({ api: 'OffsetCommit' })
+      const committing = consumer
+        .commitOffsets([{ topic: TOPIC, partition: 0, offset: '7' }])
+        .catch((error) => error)
+      await held.arrived()
+
+      const token = ownership.token()
+      group.withholdAssignment(refusal())
+      runner.retire(new Error('run retired'))
+      expect(ownership.token()).toBe(token)
+
+      held.release({
+        topics: [
+          { topicId: group.cluster.topicId(TOPIC), partitions: [{ partition: 0, errorCode: 69 }] },
+        ],
+      })
+      const error = await committing
+      expect(error.type).toBe('CONSUMER_STOPPING')
+      expect(lose).not.toHaveBeenCalled()
+      expect(rejoin).not.toHaveBeenCalled()
+      expect(ownership.lost(token)).toBeNull()
+      expect(events).toEqual([])
+      expect(manager.committedOffsets()[TOPIC]?.[0]).toBe(cachedBefore)
+    } finally {
+      await closeRig.dispose()
+    }
+  })
+
   test('a withhold after the answer and before the commit event suppresses the event and the cache write (withhold driven directly)', async () => {
     const c = commitSetup()
     inPublicationGap(c, () => c.ownership.withhold(refusal()))
@@ -1661,6 +1773,118 @@ describe('requests queued before their write across a withhold', () => {
     expect(rig.frames('JoinGroup').slice(before2)).toHaveLength(0)
   })
 
+  test('a queued classic JoinGroup whose written empty variant changes the offered name selects that assigner for leader SyncGroup', async () => {
+    let assignCalls = 0
+    const shiftingAssigner = (config) => {
+      const base = cooperativeSticky(config)
+      return {
+        ...base,
+        name: 'shifting-declared',
+        protocol(args) {
+          const offer = base.protocol(args)
+          return {
+            name: args.ownedPartitions.length > 0 ? 'shifting-owned' : 'shifting-empty',
+            metadata: offer.metadata,
+          }
+        },
+        async assign(args) {
+          assignCalls += 1
+          return base.assign(args)
+        },
+      }
+    }
+    const { group } = await running({ consumer: { partitionAssigners: [shiftingAssigner] } })
+    const membership = group.groupMembership
+    expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+
+    const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
+    const beforeJoin = rig.frames('JoinGroup').length
+    const join = membership.join({ topicsSubscribed: [TOPIC] })
+    await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'shifting JoinGroup queued')
+
+    // Withdraw while queued so the written JoinGroup carries the empty-variant offered name.
+    group.withholdAssignment(refusal())
+    blocker.release()
+    await join
+    await blocker.settled
+
+    const written = rig.frames('JoinGroup').slice(beforeJoin)
+    expect(written).toHaveLength(1)
+    expect(written[0].fields.groupProtocols[0].name).toBe('shifting-empty')
+    expect(membership.groupProtocol).toBe('shifting-empty')
+    expect(membership.selectedAssigner).toBe(membership.assigners[0])
+
+    const callsBeforeSync = assignCalls
+    const beforeSync = rig.frames('SyncGroup').length
+    const synced = await membership.sync({
+      topics: [TOPIC],
+      topicsSubscribed: [TOPIC],
+      beforeSync: () => {},
+      round: { guard: () => null, wait: (work) => work() },
+    })
+    expect(assignCalls).toBe(callsBeforeSync + 1)
+    expect(rig.frames('SyncGroup').slice(beforeSync)).toHaveLength(1)
+    expect(synced.assignment).toEqual({ [TOPIC]: [0] })
+  })
+
+  test('a queued classic JoinGroup whose empty-variant offered names collide refuses the write cleanly', async () => {
+    let collideOnEmpty = false
+    const firstAssigner = (config) => {
+      const base = cooperativeSticky(config)
+      return {
+        ...base,
+        name: 'empty-collision-first',
+        protocol(args) {
+          const offer = base.protocol(args)
+          return {
+            name:
+              collideOnEmpty && args.ownedPartitions.length === 0
+                ? 'collide-\uD800'
+                : 'distinct-first',
+            metadata: offer.metadata,
+          }
+        },
+      }
+    }
+    const secondAssigner = (config) => {
+      const base = cooperativeSticky(config)
+      return {
+        ...base,
+        name: 'empty-collision-second',
+        protocol(args) {
+          const offer = base.protocol(args)
+          return {
+            name:
+              collideOnEmpty && args.ownedPartitions.length === 0
+                ? 'collide-\uD801'
+                : 'distinct-second',
+            metadata: offer.metadata,
+          }
+        },
+      }
+    }
+    const { group } = await running({
+      consumer: { partitionAssigners: [firstAssigner, secondAssigner] },
+    })
+    const membership = group.groupMembership
+    expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+
+    collideOnEmpty = true
+    const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
+    const beforeJoin = rig.frames('JoinGroup').length
+    const join = membership.join({ topicsSubscribed: [TOPIC] }).catch((error) => error)
+    await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'colliding JoinGroup queued')
+
+    group.withholdAssignment(refusal())
+    blocker.release()
+    const err = await join
+    await blocker.settled
+    expect(err.retriable).toBe(true)
+    expect(rig.frames('JoinGroup').slice(beforeJoin)).toHaveLength(0)
+  })
+
   test('a queued MEMBER_ID_REQUIRED JoinGroup resend keeps FIFO order behind a blocker and states empty ownership after withdrawal', async () => {
     const { group } = await running({ consumer: { partitionAssigners: [cooperativeSticky] } })
     const membership = group.groupMembership
@@ -1829,6 +2053,29 @@ describe('requests queued before their write across a withhold', () => {
         Buffer.from(written[0].fields.groupProtocols[0].metadata, 'hex')
       )
       expect(sub.ownedPartitions ?? []).toEqual([])
+
+      const tokenBeforeHeal = group.ownership.token()
+      const authorityBeforeHeal = group.authority
+      expect(authorityBeforeHeal.closed).toBe(true)
+      expect(group.ownership.isWithheld).toBe(true)
+
+      const beforeSync = rig.frames('SyncGroup').length
+      const synced = await membership.sync({
+        topics: [TOPIC],
+        topicsSubscribed: [TOPIC],
+        beforeSync: () => {},
+        round: { guard: () => null, wait: (work) => work() },
+      })
+      expect(rig.frames('SyncGroup').slice(beforeSync)).toHaveLength(1)
+      expect(synced.assignment).toEqual({ [TOPIC]: [0] })
+
+      await group.applyRebalanceResult(synced, { rebuildOffsets: true })
+      expect(group.ownership.isWithheld).toBe(false)
+      expect(group.ownership.token()).toBe(tokenBeforeHeal + 1)
+      expect(group.authority).not.toBe(authorityBeforeHeal)
+      expect(group.authority.closed).toBe(false)
+      expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+      expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
     } finally {
       holdJoin1.release()
       holdJoin2.release()

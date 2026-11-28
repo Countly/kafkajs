@@ -469,7 +469,7 @@ module.exports = class OffsetManager {
    */
   async sendOffsetCommit(
     payload,
-    { guard = null, fence, since, attempt, onAccepted, onWrite } = {}
+    { guard = null, callerGuard = guard, fence, since, attempt, onAccepted, onWrite } = {}
   ) {
     const token = this.ownership?.token()
     const { revision } = this.membership()
@@ -537,14 +537,16 @@ module.exports = class OffsetManager {
         revision
       )
       const callerRefusal = guard?.()
-      // A withheld assignment keeps its membership current, so a loss the broker answered is
-      // learned; the caller's own refusal, saved above, is still what it gets.
-      if (
-        !callerRefusal ||
-        isCallDeadline(callerRefusal) ||
-        (GroupOwnership.isAssignmentRefusal(callerRefusal) &&
+      const externalRefusal = callerGuard?.()
+      const mayLearn = (refusal) =>
+        !refusal ||
+        isCallDeadline(refusal) ||
+        (GroupOwnership.isAssignmentRefusal(refusal) &&
           !(error instanceof KafkaJSCommitFailedError))
-      ) {
+      // A withheld assignment keeps its membership current, so a loss the broker answered is
+      // learned unless run or callback retirement already ended authority; the caller's own
+      // refusal, saved above, is still what it gets.
+      if (mayLearn(externalRefusal) && mayLearn(callerRefusal)) {
         const lost = learnOwnershipLoss(
           this.ownership,
           stamped,
@@ -552,6 +554,9 @@ module.exports = class OffsetManager {
           this.membershipProtocol
         )
         if (lost) this.onCommitError?.(stamped)
+      }
+      if (externalRefusal && !isCallDeadline(externalRefusal) && !isStaleBatch(externalRefusal)) {
+        throw stampRefusal(externalRefusal)
       }
       if (callerRefusal) throw stampRefusal(callerRefusal)
       const refusal = check()
@@ -1506,9 +1511,10 @@ module.exports = class OffsetManager {
     if (!this.ownership && !options.guard) return this.commitWithOwnership(offsets, options)
     const token = this.ownership?.token()
     const release = this.ownership?.retain(token)
-    const guard = () => this.ownership?.refusal(token) || options.guard?.() || null
+    const callerGuard = options.guard || null
+    const guard = () => this.ownership?.refusal(token) || callerGuard?.() || null
     try {
-      return await this.commitWithOwnership(offsets, { ...options, guard, token })
+      return await this.commitWithOwnership(offsets, { ...options, guard, callerGuard, token })
     } finally {
       release?.()
     }
@@ -1532,7 +1538,7 @@ module.exports = class OffsetManager {
    */
   async commitWithOwnership(
     offsets,
-    { partitions = null, auto = false, guard, fence, token } = {}
+    { partitions = null, auto = false, guard, callerGuard, fence, token } = {}
   ) {
     const refusal = this.ownership?.refusal(this.ownership.token()) || guard?.()
     if (refusal) {
@@ -1562,7 +1568,7 @@ module.exports = class OffsetManager {
     }
 
     try {
-      await this.sendAndRecordCommit(payload, topics, { guard, fence, since, token })
+      await this.sendAndRecordCommit(payload, topics, { guard, callerGuard, fence, since, token })
       const refusal = guard?.()
       if (refusal) throw refusal
       this.lastCommit = performance.now()

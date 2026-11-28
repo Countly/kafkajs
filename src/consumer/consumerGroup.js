@@ -2761,10 +2761,12 @@ module.exports = class ConsumerGroup {
             memberId: this.memberId,
             topicId,
           })
+          authority.check()
           needsRefresh = true
           continue
         }
 
+        authority.check()
         const topicRequestData = requestsByTopic.get(topicName)
 
         let preferredReadReplicas = this.preferredReadReplicasPerTopicPartition[topicName]
@@ -3191,6 +3193,7 @@ module.exports = class ConsumerGroup {
       memberId: this.memberId,
       errorCode,
     })
+    fence?.check()
 
     await this.refreshCluster({ fence })
   }
@@ -3243,6 +3246,7 @@ module.exports = class ConsumerGroup {
         highWatermark: partitionData.highWatermark,
         messageCount: partitionData.messages ? partitionData.messages.length : 0,
       })
+      context.fence?.check()
     }
 
     // An answer for a position the partition has left (another node's answer came first, or a
@@ -3269,6 +3273,7 @@ module.exports = class ConsumerGroup {
       }
 
       this.recordFetchError(topicName, partition, errorCode)
+      context.fence?.check()
 
       if (action === 'offset-out-of-range') {
         // The existing recovery, for this partition only: drop the preferred replica if one is
@@ -3290,6 +3295,7 @@ module.exports = class ConsumerGroup {
           topic: topicName,
           partition,
         })
+        context.fence?.check()
         this.cluster.forgetLeaderEpoch(topicName, partition)
       } else if (action === 'stale-metadata') {
         const applied = await this.applyFetchLeaderHint(
@@ -3338,6 +3344,7 @@ module.exports = class ConsumerGroup {
           topic: topicName,
           partition,
         })
+        context.fence?.check()
       }
       preferredReadReplicas[partition] = {
         nodeId: preferredReadReplica,
@@ -3593,6 +3600,7 @@ module.exports = class ConsumerGroup {
         memberId: this.memberId,
         error: e.message,
       })
+      fence?.check()
 
       await this.refreshCluster({ fence })
       fence?.check()
@@ -3607,6 +3615,7 @@ module.exports = class ConsumerGroup {
         topic: e.topic,
         unknownPartitions: e.unknownPartitions,
       })
+      fence?.check()
 
       this.requestResync(e)
       return
@@ -3624,6 +3633,7 @@ module.exports = class ConsumerGroup {
 
     if (e.name === 'KafkaJSBrokerNotFound' || e.name === 'KafkaJSConnectionClosedError') {
       this.logger.debug(`${e.message}, refreshing metadata and retrying...`)
+      fence?.check()
       await this.refreshCluster({ fence })
       fence?.check()
       return

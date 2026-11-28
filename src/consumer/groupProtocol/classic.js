@@ -762,32 +762,23 @@ module.exports = class ClassicGroupProtocol {
     generationId,
     stillCurrent = () => true
   ) {
-    const rows = []
-    for (const assigner of this.assigners) {
-      const raw = assigner.protocol({
-        topics: topicsSubscribed,
-        ownedPartitions: ownedSnapshot.map(({ topic, partitions }) => ({
-          topic,
-          partitions: [...partitions],
-        })),
-        generationId: generationId == null ? -1 : generationId,
-        rackId: this.rackId,
-      })
-      const { name, metadata } = raw
-      const copied = Object.freeze({
-        name,
-        metadata: privateBytes(metadata),
-      })
-      if (
-        this.ownedRevision !== revisionBefore ||
-        this.generationId !== generationId ||
-        !stillCurrent()
-      ) {
-        return null
-      }
-      rows.push(copied)
-    }
-    return new AssignerOffers(this.assigners, rows)
+    return AssignerOffers.collect(
+      this.assigners,
+      (assigner) =>
+        assigner.protocol({
+          topics: topicsSubscribed,
+          ownedPartitions: ownedSnapshot.map(({ topic, partitions }) => ({
+            topic,
+            partitions: [...partitions],
+          })),
+          generationId: generationId == null ? -1 : generationId,
+          rackId: this.rackId,
+        }),
+      () =>
+        this.ownedRevision === revisionBefore &&
+        this.generationId === generationId &&
+        stillCurrent()
+    )
   }
 
   /**
