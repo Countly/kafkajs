@@ -1,4 +1,6 @@
 const Cluster = require('../../cluster')
+const Broker = require('../../broker')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const ConsumerGroup = require('../../consumer/consumerGroup')
 const { producerScript } = require('../../../testHelpers/scriptedCluster')
 const { CloseRig, GROUP, TOPIC, gate } = require('../../consumer/__tests__/fixtures/closeRig')
@@ -350,6 +352,77 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const error = await transaction.commit().catch((e) => e)
     expectFenced(error)
     expect(endResults(input.rig)).toEqual([])
+    await transaction.abort()
+    expect(endResults(input.rig)).toEqual([false])
+    expect(inputs()).toBeNull()
+  })
+
+  it('a withheld assignment while the committing EndTxn waits in the transaction coordinator queue writes zero commit frames and aborts cleanly', async () => {
+    const input = await openInput()
+    const { transaction } = await begin(input)
+    await input.handler.run(() =>
+      transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) })
+    )
+    const blocker = holdAnswer(input.rig.cluster, 'Metadata')
+    let txnBroker = null
+    let blockerCall = null
+    const endTxn = Broker.prototype.endTxn
+    jest.spyOn(Broker.prototype, 'endTxn').mockImplementationOnce(function (...args) {
+      txnBroker = this
+      blockerCall = this.metadata([TOPIC]).catch(() => {})
+      return endTxn.apply(this, args)
+    })
+
+    const committed = transaction.commit().catch((e) => e)
+    await blocker.arrived
+    const control = txnBroker.connectionPool.pool[0]
+    while (!control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.EndTxn)) {
+      await turns(1)
+    }
+    expect(endResults(input.rig)).toEqual([])
+
+    withhold()
+    blocker.release()
+    await blockerCall
+
+    expectFenced(await committed)
+    expect(endResults(input.rig)).toEqual([])
+    await transaction.abort()
+    expect(endResults(input.rig)).toEqual([false])
+    expect(inputs()).toBeNull()
+  })
+
+  it('a withheld assignment while TxnOffsetCommit waits in the group coordinator queue writes zero offset commit frames', async () => {
+    const input = await openInput()
+    const { transaction } = await begin(input)
+    const blocker = holdAnswer(input.rig.cluster, 'Metadata')
+    let groupBroker = null
+    let blockerCall = null
+    const txnOffsetCommit = Broker.prototype.txnOffsetCommit
+    jest.spyOn(Broker.prototype, 'txnOffsetCommit').mockImplementationOnce(function (...args) {
+      groupBroker = this
+      blockerCall = this.metadata([TOPIC]).catch(() => {})
+      return txnOffsetCommit.apply(this, args)
+    })
+
+    const sent = input.handler
+      .run(() => transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) }))
+      .catch((e) => e)
+    await blocker.arrived
+    const control = groupBroker.connectionPool.pool[0]
+    while (
+      !control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.TxnOffsetCommit)
+    ) {
+      await turns(1)
+    }
+    expect(offsetWrites(input.rig)).toEqual([])
+
+    withhold()
+    blocker.release()
+    await blockerCall
+
+    expectFenced(await sent)
+    expect(offsetWrites(input.rig)).toEqual([])
     await transaction.abort()
     expect(endResults(input.rig)).toEqual([false])
     expect(inputs()).toBeNull()

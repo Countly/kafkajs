@@ -67,12 +67,14 @@ describe('Consumer > PollTimer', () => {
 
 describe('Consumer > PollTimer call sites', () => {
   const buildRunner = (options = {}) => {
+    const ownership = { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null }
     const consumerGroup = {
       groupId: 'poll-group',
       memberId: 'm',
       generationId: 1,
       leaderId: 'm',
       groupInstanceId: null,
+      ownership,
       groupMembership: {},
       assignmentEpoch: 1,
       isLeader: () => true,
@@ -101,6 +103,7 @@ describe('Consumer > PollTimer call sites', () => {
       onStopRequested: jest.fn(),
       startIdleWait: jest.fn(() => ({})),
       beginRebalanceRound: jest.fn(() => ({
+        withholdSeq: ownership.withholdSeq,
         guard: () => null,
         wait: (work) => work(),
         retire: jest.fn(),

@@ -174,6 +174,11 @@ class ManualGroupProtocol {
     return false
   }
 
+  /** @returns {boolean} false: manual assignments have no target revision */
+  isResultSuperseded() {
+    return false
+  }
+
   /** @param {Error} error offset refusal, never membership loss @returns {void} */
   onMembershipError(error) {}
   /** @returns {void} retires ownership before teardown awaits */

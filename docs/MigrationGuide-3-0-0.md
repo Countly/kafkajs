@@ -837,7 +837,14 @@ says so, `groupProtocol: 'consumer'`.
   client does. An assigner declaring `version: 0` is byte-identical to before, including the
   built-in round-robin assigner and therefore the default configuration. An assigner declaring
   `version: 1` now emits four more bytes, an empty `OwnedPartitions` list, and higher versions
-  likewise write the fields they define, each omitted value taking its Kafka default. This is what
+  likewise write the fields they define, each omitted value taking its Kafka default. On an
+  ordinary join each configured assigner's `protocol()` is still called once and its returned name
+  and metadata bytes are copied into an immutable snapshot before the request is queued (mutating
+  the returned buffer later has no effect). If the member withdraws its owned partitions while that
+  JoinGroup is waiting for its write, `protocol()` is called once more with an empty
+  `ownedPartitions` list outside the connection queue so the queued frame claims none; if that
+  preparation throws or re-enters, the waiting write is refused with a retriable error and the
+  round joins again. This is what
   makes a custom assigner's subscription readable by a Java group leader, and it is what a mixed
   Java/JavaScript group needs. If you declared a version whose fields you never send, either drop to
   `version: 0` or start sending them; see the custom-assigner example in

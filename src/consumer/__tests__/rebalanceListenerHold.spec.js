@@ -68,7 +68,12 @@ describe('admission holds against running handlers', () => {
       await runner.stop()
     }
   })
-  const round = () => ({ guard: () => null, wait: (work) => work(), retire: jest.fn() })
+  const round = () => ({
+    withholdSeq: 0,
+    guard: () => null,
+    wait: (work) => work(),
+    retire: jest.fn(),
+  })
   const batchOf = (topic, partition, offset) =>
     new Batch(topic, offset, {
       partition,
@@ -92,6 +97,7 @@ describe('admission holds against running handlers', () => {
       assignmentEpoch: 0,
       attach: jest.fn(),
       kind: 'classic',
+      ownership: { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null },
       subscriptionState: state,
       rebalanceHooks: { has: (name) => name === 'onPartitionsRevoked' },
       isAssigned: (t, p) => state.isAssigned(t, p),

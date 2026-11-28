@@ -278,15 +278,16 @@ const elapse = async (ms, { timers = true } = {}) => {
   await flushAll()
 }
 
+const { createRoundOwner } = require('./fixtures/roundOwner')
+
 /**
  * A round owner with the lifecycle boundaries the stop path needs.
  * @param {object} cluster
  * @param {object} [extra] fields laid over it
  * @returns {object} real `ConsumerGroup` round methods
  */
-const roundGroup = (cluster, extra = {}) => {
-  const group = Object.create(ConsumerGroup.prototype)
-  return Object.assign(group, {
+const roundGroup = (cluster, extra = {}) =>
+  createRoundOwner({
     idleWait: new IdleWait(),
     rebalanceTimeout: 1000,
     cluster,
@@ -297,7 +298,6 @@ const roundGroup = (cluster, extra = {}) => {
     coordinatorLookup: { releaseUnfenced() {} },
     ...extra,
   })
-}
 
 /** @param {object} group @returns {void} a terminal stop through the real lifecycle method */
 const stop = (group) => {

@@ -1437,6 +1437,8 @@ module.exports = class Broker {
    * @param {() => object} [request.prepareAtWrite] private: returns the fields of this request as
    *   they are at the instant of its write, synchronously; the frame is then built from them, at
    *   the version negotiated now, instead of from the fields above
+   * @param {() => void} [request.onSent] private: called synchronously right after `socket.write`
+   *   accepts the built frame, never on pre-write or synchronous socket failure
    * @returns {Promise<object>} the decoded response, including a nullable `assignment`
    * @throws {KafkaJSNonRetriableError} when a regex is given and the broker only offers v0
    * @throws {KafkaJSServerDoesNotSupportApiKey} when the broker does not offer the API
@@ -1455,6 +1457,7 @@ module.exports = class Broker {
     topicPartitions = null,
     guard,
     prepareAtWrite,
+    onSent,
   }) {
     this.throwIfRefused(guard)
     // Only a regex needs the version up front, and this method runs once per heartbeat interval:
@@ -1496,6 +1499,7 @@ module.exports = class Broker {
         ? {
             ...protocolRequest,
             prepareAtWrite: () => consumerGroupHeartbeat(prepareAtWrite()).request,
+            ...(onSent && { onSent }),
           }
         : protocolRequest,
       guard

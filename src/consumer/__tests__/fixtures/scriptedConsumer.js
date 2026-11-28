@@ -58,6 +58,7 @@ const buildConsumer = (options = {}) => {
     // Every answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
       request.prepareAtWrite?.()
+      request.onSent?.()
       const entry = { kind: 'heartbeat', at: Date.now(), epoch: request.memberEpoch }
       log.push(entry)
       try {

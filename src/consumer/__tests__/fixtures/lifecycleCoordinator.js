@@ -1,4 +1,5 @@
 const RebalanceCoordinator = require('../../rebalanceCoordinator')
+const GroupOwnership = require('../../groupOwnership')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { events } = require('../../instrumentationEvents')
 const PollTimer = require('../../pollTimer')
@@ -26,6 +27,7 @@ const createCoordinator = ({
 } = {}) => {
   const calls = []
 
+  const ownership = new GroupOwnership()
   const consumerGroup = {
     groupId: 'coordinator-group',
     memberId: 'member-1',
@@ -34,6 +36,7 @@ const createCoordinator = ({
     groupInstanceId: null,
     groupProtocol: 'RoundRobinAssigner',
     kind: 'classic',
+    ownership,
     groupMembership: {},
     isLeader: () => true,
     rebalanceProtocol: () => mode,

@@ -58,6 +58,7 @@ const build = (state, error) => {
     // The fault answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
       request.prepareAtWrite?.()
+      request.onSent?.()
       throw error
     }),
   }

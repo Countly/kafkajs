@@ -142,6 +142,8 @@ module.exports = class RebalanceCoordinator {
     this.verdict = null
     /** Consecutive rounds in the current chain. */
     this.rounds = 0
+    /** Consecutive classic withdrawal-recovery follow-ups in the current chain. */
+    this.withheldRecoveryRounds = 0
     /**
      * Callbacks that end a wait a stop has made pointless, armed by `yieldBetweenRounds` and
      * fired by `notifyStopRequested`.
@@ -234,6 +236,7 @@ module.exports = class RebalanceCoordinator {
     this.inFlight = this.runChain(reason, kind).finally(() => {
       this.inFlight = null
       this.rounds = 0
+      this.withheldRecoveryRounds = 0
       this.pendingKind = null
       this.pendingJoinCount = null
       // A chain that threw must not hand its pending reason to the next one: the trigger belonged
@@ -369,11 +372,13 @@ module.exports = class RebalanceCoordinator {
         // A withdrawal since the round began, in user code included, stops every later claim of
         // the round's assignment; what was revoked or lost is still reported, and the round's
         // cleanup below runs either way.
-        const withdrawn = () =>
-          round.withholdSeq !== undefined && group.ownership.withholdSeq !== round.withholdSeq
-        // Without a withdrawal since the round began, the member's assignment is still this round's
-        // install: only a round of this chain installs. After one, nothing of it is claimed.
-        const assignment = applied.aborted || withdrawn() ? [] : this.consumerGroup.assigned()
+        const withdrawn = () => group.ownership.withholdSeq !== round.withholdSeq
+        // Without a withdrawal since the round began, the member's assignment is this round's
+        // captured install result. After one, nothing of it is claimed.
+        const assignment =
+          applied.aborted || withdrawn()
+            ? []
+            : (applied.assignment ?? this.consumerGroup.assigned())
         const reportsDelta = cooperative && kind !== 'lost'
         const gaveUp = kind === 'lost' ? [] : reportsDelta ? revoked : previous
         const tookOn = reportsDelta ? added : assignment
@@ -430,6 +435,10 @@ module.exports = class RebalanceCoordinator {
         const listenerFailure = hooks && group.takeListenerFailure(round)
         if (listenerFailure) throw listenerFailure
 
+        if (!group.ownership.isWithheld) {
+          this.withheldRecoveryRounds = 0
+        }
+
         ;({ kind, reason } = await this.followUp(revoked.length > 0 && cooperative))
       } finally {
         if (hooks) this.finishListenerRound(round, additionHold)
@@ -439,18 +448,31 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
-   * Picks the round after this one; a consumer-protocol chain waits before it and picks again.
+   * Picks the round after this one; a consumer-protocol chain, and a classic withdrawal-recovery
+   * follow-up, wait before it and pick again. Consecutive classic withdrawal-recovery follow-ups
+   * are bounded by `MAX_CLASSIC_ROUNDS` so repeated refusals cannot spin indefinitely.
    * @private
    * @param {boolean} revokedCooperatively whether a cooperative apply just revoked something; only
    *   a classic chain follows that up at once
    * @returns {Promise<{ kind: 'lost'|'revoked', reason: string|null }>} `reason` null ends the chain
+   * @throws {KafkaJSRebalanceNotConvergedError} when consecutive classic withdrawal recoveries
+   *   reach `MAX_CLASSIC_ROUNDS`
    */
   async followUp(revokedCooperatively) {
     // The MEMBERSHIP kind, not the round kind. Defaulted, because a group object without the
     // accessor is a classic one.
     const protocol = this.consumerGroup.kind || 'classic'
     let next = this.nextRound(revokedCooperatively && protocol === 'classic')
-    if (next.reason && protocol === 'consumer' && !this.runner.stopRequested) {
+    if (next.yieldBefore && ++this.withheldRecoveryRounds >= MAX_CLASSIC_ROUNDS) {
+      throw new KafkaJSRebalanceNotConvergedError(
+        `withheld assignment did not converge in ${MAX_CLASSIC_ROUNDS} rounds`
+      )
+    }
+    if (
+      next.reason &&
+      (protocol === 'consumer' || next.yieldBefore) &&
+      !this.runner.stopRequested
+    ) {
       await this.yieldBetweenRounds()
       next = this.nextRoundAfterWait(next)
     }
@@ -529,7 +551,27 @@ module.exports = class RebalanceCoordinator {
     if (!reason && this.consumerGroup.subscriptionPending?.()) {
       return { kind, reason: 'subscription-changed', level: true }
     }
+    // A classic member whose assignment was withheld during this round still has an unapplied
+    // assignment obligation; schedule a paced, bounded recovery round unless a loss takes
+    // precedence.
+    if (!reason && this.classicWithheldRecoveryOwed()) {
+      return { kind, reason: 'assignment-changed', level: true, yieldBefore: true }
+    }
     return { kind, reason, level: false }
+  }
+
+  /**
+   * Whether a live classic member is still withheld and needs a recovery round. Loss always takes
+   * precedence so a pending LOST verdict runs its own round first.
+   * @private
+   * @returns {boolean}
+   */
+  classicWithheldRecoveryOwed() {
+    return (
+      (this.consumerGroup.kind || 'classic') === 'classic' &&
+      Boolean(this.consumerGroup.ownership?.isWithheld) &&
+      !this.lossOwed()
+    )
   }
 
   /**

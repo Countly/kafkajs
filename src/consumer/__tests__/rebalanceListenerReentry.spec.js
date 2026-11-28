@@ -206,6 +206,7 @@ global.clearTimeout = (timer) => { timers.delete(timer); return cancel(timer) }
 const unhandled = []
 process.on('unhandledRejection', error => unhandled.push(error.name))
 const group = Object.assign(Object.create(ConsumerGroup.prototype), {
+  ownership: { withholdSeq: 0 },
   idleWait: { disposed: false }, rebalanceTimeout: 20,
   cluster: { brokerPool: { allowAutoTopicCreation: false } },
   isStopping: () => false,

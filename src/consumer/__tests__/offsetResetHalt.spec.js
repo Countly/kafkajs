@@ -480,6 +480,216 @@ test.each([
   expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
 })
 
+test.each([
+  [
+    'the log sink',
+    0,
+    (ctx, withhold) => {
+      const warn = ctx.group.logger.warn.bind(ctx.group.logger)
+      jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
+        if (message.startsWith('Log truncation detected but')) withhold()
+        return warn(message, extra)
+      })
+    },
+  ],
+  [
+    'a PARTITION_HALTED listener',
+    1,
+    (ctx, withhold) => ctx.group.instrumentationEmitter.addListener(PARTITION_HALTED, withhold),
+  ],
+])(
+  'a validation reply for none stops at %s withdrawal, skips the stale sibling, and detects again after heal',
+  async (_, halted, arm) => {
+    const ctx = noneGroup({ committed: '7' })
+    ctx.stored[1] = '8'
+    await ctx.manager.resolveOffsets()
+    ctx.manager.trackConsumedEpoch(TOPIC, 0, 2)
+    ctx.manager.trackConsumedEpoch(TOPIC, 1, 2)
+    const p0 = ctx.group.positionValidator.request(TOPIC, 0, {
+      offset: '7',
+      trackedEpoch: 2,
+      currentLeaderEpoch: 3,
+    })
+    const p1 = ctx.group.positionValidator.request(TOPIC, 1, {
+      offset: '8',
+      trackedEpoch: 2,
+      currentLeaderEpoch: 3,
+    })
+    const preparation = new FetchPreparation(
+      ctx.group,
+      ctx.group.authority,
+      PARTS,
+      Infinity,
+      ctx.group.ownership.token()
+    )
+    const truncations = []
+    ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
+    let armed = true
+    arm(ctx, () => {
+      if (!armed) return
+      armed = false
+      ctx.group.withholdAssignment(new Error('assignment refused'))
+    })
+
+    const pending = [
+      {
+        topic: TOPIC,
+        entries: [
+          { partition: 0, currentLeaderEpoch: 3, generation: p0.generation, requestClock: 2 },
+          { partition: 1, currentLeaderEpoch: 3, generation: p1.generation, requestClock: 2 },
+        ],
+      },
+    ]
+    const reply = {
+      topics: [
+        {
+          topic: TOPIC,
+          partitions: [
+            { errorCode: 0, partition: 0, leaderEpoch: -1, endOffset: '-1' },
+            { errorCode: 0, partition: 1, leaderEpoch: -1, endOffset: '-1' },
+          ],
+        },
+      ],
+    }
+
+    await expect(ctx.group.applyValidationResponse(pending, reply, preparation)).rejects.toThrow(
+      'assignment refused'
+    )
+    expect(ctx.halts).toHaveLength(halted)
+    expect(truncations).toEqual([])
+    expect(ctx.group.haltedPartitions.has(`${TOPIC}|1`)).toBe(false)
+
+    // After a heal, a fresh validation reply detects and announces unknown divergence normally.
+    ctx.group.ownership.renew()
+    ctx.group.positionValidator.clear()
+    ctx.group.offsetManager = ctx.build({ captureResetContext: ctx.captureResetContext })
+    await ctx.group.offsetManager.resolveOffsets()
+    ctx.group.offsetManager.trackConsumedEpoch(TOPIC, 0, 2)
+    const healed = ctx.group.positionValidator.request(TOPIC, 0, {
+      offset: '7',
+      trackedEpoch: 2,
+      currentLeaderEpoch: 3,
+    })
+    const nextPrep = new FetchPreparation(
+      ctx.group,
+      ctx.group.authority,
+      PARTS,
+      Infinity,
+      ctx.group.ownership.token()
+    )
+    await ctx.group.applyValidationResponse(
+      [
+        {
+          topic: TOPIC,
+          entries: [
+            { partition: 0, currentLeaderEpoch: 3, generation: healed.generation, requestClock: 2 },
+          ],
+        },
+      ],
+      {
+        topics: [
+          {
+            topic: TOPIC,
+            partitions: [{ errorCode: 0, partition: 0, leaderEpoch: -1, endOffset: '-1' }],
+          },
+        ],
+      },
+      nextPrep
+    )
+    expect(ctx.halts).toHaveLength(halted + 1)
+    expect(truncations).toHaveLength(1)
+    expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
+  }
+)
+
+test.each([
+  [
+    'the partition is already halted',
+    0,
+    (ctx) =>
+      ctx.group.haltedPartitions.set(KEY, {
+        offset: '7',
+        reason: 'offset-out-of-range',
+        error: new Error('halted earlier'),
+      }),
+  ],
+  [
+    'the log sink seeks the partition',
+    0,
+    (ctx) => {
+      const warn = ctx.group.logger.warn.bind(ctx.group.logger)
+      jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
+        if (message.startsWith('Log truncation detected but')) {
+          ctx.group.seek({ topic: TOPIC, partition: 0, offset: '3' })
+        }
+        return warn(message, extra)
+      })
+    },
+  ],
+  [
+    'the log sink supersedes the preparation',
+    0,
+    (ctx) => {
+      const warn = ctx.group.logger.warn.bind(ctx.group.logger)
+      jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
+        if (message.startsWith('Log truncation detected but')) {
+          ctx.group.preparationChanged()
+        }
+        return warn(message, extra)
+      })
+    },
+  ],
+])(
+  'a validation reply for none still announces LOG_TRUNCATION when %s, with distinct halt counts',
+  async (_, expectedHalts, arm) => {
+    const ctx = noneGroup({ committed: '7' })
+    await ctx.manager.resolveOffsets()
+    ctx.manager.trackConsumedEpoch(TOPIC, 0, 2)
+    const p0 = ctx.group.positionValidator.request(TOPIC, 0, {
+      offset: '7',
+      trackedEpoch: 2,
+      currentLeaderEpoch: 3,
+    })
+    const preparation = new FetchPreparation(
+      ctx.group,
+      ctx.group.authority,
+      PARTS,
+      Infinity,
+      ctx.group.ownership.token()
+    )
+    const truncations = []
+    ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
+    arm(ctx)
+
+    const outcome = await ctx.group
+      .applyValidationResponse(
+        [
+          {
+            topic: TOPIC,
+            entries: [
+              { partition: 0, currentLeaderEpoch: 3, generation: p0.generation, requestClock: 2 },
+            ],
+          },
+        ],
+        {
+          topics: [
+            {
+              topic: TOPIC,
+              partitions: [{ errorCode: 0, partition: 0, leaderEpoch: -1, endOffset: '-1' }],
+            },
+          ],
+        },
+        preparation
+      )
+      .catch((error) => error)
+
+    expect(ctx.halts).toHaveLength(expectedHalts)
+    expect(truncations).toHaveLength(1)
+    expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
+    expect(outcome).toBeDefined()
+  }
+)
+
 test('seek recovers a none halt without installing automatic progress', async () => {
   const ctx = noneGroup()
   await ctx.group.seekOffsets(PARTS)

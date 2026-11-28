@@ -148,7 +148,9 @@ const PRIVATE = {
   SESSION_REFUSAL: Symbol('private:Connection:sessionRefusal'),
   AUTHENTICATE: Symbol('private:Connection:authenticate'),
   PREPARE: Symbol('private:Connection:prepare'),
+  PREPARE_AT_WRITE: Symbol('private:Connection:prepareAtWrite'),
   ENQUEUE: Symbol('private:Connection:enqueue'),
+  ENQUEUE_AT_WRITE: Symbol('private:Connection:enqueueAtWrite'),
   QUEUED: Symbol('private:Connection:queued'),
   CONNECT: Symbol('private:Connection:connect'),
   CONNECT_ATTEMPT: Symbol('private:Connection:connectAttempt'),
@@ -1127,6 +1129,8 @@ module.exports = class Connection {
    *                         the API and version, which the built request must keep. The guard is
    *                         called without a frame length, so it must not depend on one; the
    *                         request is logged with its actual size after the write
+   * @param {(() => void)|null} [protocol.onSent=null] private, write-time frames only: called
+   *                         synchronously right after `socket.write` accepts the built frame
    * @returns {Promise<data>} where data is the return of "response#parse"
    * @throws {KafkaJSNonRetriableError} when `prepareAtWrite` is given for another API
    */
@@ -1141,9 +1145,25 @@ module.exports = class Connection {
     onDecoded = null,
     establishedOnly = false,
     prepareAtWrite = null,
+    onSent = null,
   }) {
-    if (prepareAtWrite && !WRITE_TIME_API_KEYS.has(request.apiKey)) {
-      throw new KafkaJSNonRetriableError(`${request.apiName} cannot be built at its write`)
+    if (prepareAtWrite) {
+      if (!WRITE_TIME_API_KEYS.has(request.apiKey)) {
+        throw new KafkaJSNonRetriableError(`${request.apiName} cannot be built at its write`)
+      }
+      return this.sendAtWrite({
+        request,
+        response,
+        requestTimeout,
+        logResponseError,
+        guard,
+        responseGuard,
+        onWrite,
+        onDecoded,
+        establishedOnly,
+        prepareAtWrite,
+        onSent,
+      })
     }
     if (establishedOnly) {
       const authority = guard
@@ -1169,7 +1189,6 @@ module.exports = class Connection {
         expectResponse,
         guard,
         establishedOnly,
-        atWrite: prepareAtWrite != null,
       })
       // Callers record a write when given the frame length, so a refused session asks without it.
       const writeGuard =
@@ -1188,8 +1207,7 @@ module.exports = class Connection {
           writeGuard,
           telemetrySink,
           telemetrySlot,
-          onWrite,
-          prepareAtWrite
+          onWrite
         )
 
       let queued
@@ -1211,6 +1229,128 @@ module.exports = class Connection {
       if (this[PRIVATE.QUEUED] === tail) this[PRIVATE.QUEUED] = EMPTY_QUEUE
       if (attempt === this.connectAttempt) this.preparing -= 1
     }
+    return this.awaitResponse(
+      answered,
+      request,
+      response,
+      expectResponse,
+      logResponseError,
+      responseGuard,
+      onDecoded
+    )
+  }
+
+  /**
+   * Membership-only write-time send strategy: shares authentication, ordered admission, request
+   * lifecycle and response decoding with `send`, while deferring synchronous framing to the
+   * queue's write commit and reporting transmission right after `socket.write`.
+   * @private
+   * @param {object} options
+   * @returns {Promise<*>}
+   */
+  async sendAtWrite({
+    request,
+    response,
+    requestTimeout,
+    logResponseError,
+    guard,
+    responseGuard,
+    onWrite,
+    onDecoded,
+    establishedOnly,
+    prepareAtWrite,
+    onSent,
+  }) {
+    if (establishedOnly) {
+      const authority = guard
+      guard = (frameLength) => {
+        const refusal = authority && authority(frameLength)
+        if (refusal) return refusal
+        return this.sasl && (!this.isAuthenticated() || this.authEpisode)
+          ? new KafkaJSConnectionError('Telemetry final requires established authentication')
+          : null
+      }
+    }
+    const attempt = this.connectAttempt
+    const telemetrySink = this.telemetrySink
+    const telemetrySlot = telemetrySink ? this.telemetrySlot : null
+    this.preparing += 1
+    let answered
+    let expectResponse
+    let tail
+    try {
+      expectResponse = !request.expectResponse || request.expectResponse()
+      const prepared = this[PRIVATE.PREPARE_AT_WRITE]({
+        request,
+        expectResponse,
+        guard,
+        establishedOnly,
+      })
+      const writeGuard =
+        this.sasl && isAuthenticatedRequest(request)
+          ? (frameLength) => {
+              const refusal = this[PRIVATE.SESSION_REFUSAL]()
+              if (refusal) return (guard && guard()) || refusal
+              return guard && guard(frameLength)
+            }
+          : guard
+      const enqueue = (encoded) =>
+        this[PRIVATE.ENQUEUE_AT_WRITE](
+          encoded,
+          requestTimeout,
+          attempt,
+          writeGuard,
+          telemetrySink,
+          telemetrySlot,
+          onWrite,
+          prepareAtWrite,
+          onSent
+        )
+
+      let queued
+      if (isAuthenticatedRequest(request)) {
+        prepared.catch(() => {})
+        queued = this[PRIVATE.QUEUED].then(() => prepared).then(enqueue)
+        tail = queued.then(
+          () => {},
+          () => {}
+        )
+        this[PRIVATE.QUEUED] = tail
+      } else {
+        queued = prepared.then(enqueue)
+      }
+
+      ;({ answered } = await queued)
+    } finally {
+      if (this[PRIVATE.QUEUED] === tail) this[PRIVATE.QUEUED] = EMPTY_QUEUE
+      if (attempt === this.connectAttempt) this.preparing -= 1
+    }
+    return this.awaitResponse(
+      answered,
+      request,
+      response,
+      expectResponse,
+      logResponseError,
+      responseGuard,
+      onDecoded
+    )
+  }
+
+  /**
+   * Decodes, parses, throttles and logs the response to an already-enqueued request.
+   * @private
+   * @param {object} options
+   * @returns {Promise<*>}
+   */
+  async awaitResponse(
+    answered,
+    request,
+    response,
+    expectResponse,
+    logResponseError,
+    responseGuard,
+    onDecoded
+  ) {
     const { correlationId, size, entry, payload } = await answered
 
     if (!expectResponse) {
@@ -1270,16 +1410,15 @@ module.exports = class Connection {
   }
 
   /**
-   * Authenticates when needed and encodes the request under the next correlation id. A request
-   * built at its write (`atWrite`) is not encoded here: it only takes its correlation id.
+   * Authenticates when needed and encodes the request under the next correlation id.
    * @private
-   * @param {{ request: object, expectResponse: boolean, guard: ((frameLength?: number) => Error|null)|null, establishedOnly: boolean, atWrite?: boolean }} options
+   * @param {{ request: object, expectResponse: boolean, guard: ((frameLength?: number) => Error|null)|null, establishedOnly: boolean }} options
    * @returns {Promise<{ request: object, expectResponse: boolean, correlationId: number,
-   *   requestPayload: object|null }>} `requestPayload` is null for a request built at its write
+   *   requestPayload: object }>}
    * @throws {Error} guard refusal after encoding; private requests also check before preparation
    * and after authentication so obsolete private work cannot enter the encoder
    */
-  async [PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly, atWrite = false }) {
+  async [PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly }) {
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
       const refusal = guard()
@@ -1301,19 +1440,17 @@ module.exports = class Connection {
 
     const { clientId } = this
     const correlationId = this.nextCorrelationId()
-    let requestPayload = null
-    if (!atWrite) {
-      requestPayload = await createRequest({
-        request,
-        correlationId,
-        clientId,
-      })
-      this.logDebug(`Request ${requestInfo(request)}`, {
-        correlationId,
-        expectResponse,
-        size: Buffer.byteLength(requestPayload.buffer),
-      })
-    }
+    const requestPayload = await createRequest({
+      request,
+      correlationId,
+      clientId,
+    })
+
+    this.logDebug(`Request ${requestInfo(request)}`, {
+      correlationId,
+      expectResponse,
+      size: Buffer.byteLength(requestPayload.buffer),
+    })
 
     const refusal = guard && guard()
     if (refusal) {
@@ -1321,6 +1458,42 @@ module.exports = class Connection {
     }
 
     return { request, expectResponse, correlationId, requestPayload }
+  }
+
+  /**
+   * Authenticates when needed and reserves a correlation id for a membership request framed at
+   * its write.
+   * @private
+   * @param {{ request: object, expectResponse: boolean, guard: ((frameLength?: number) => Error|null)|null, establishedOnly: boolean }} options
+   * @returns {Promise<{ request: object, expectResponse: boolean, correlationId: number }>}
+   */
+  async [PRIVATE.PREPARE_AT_WRITE]({ request, expectResponse, guard, establishedOnly }) {
+    currentDeadline()?.check()
+    if (this.authenticationOwner && guard) {
+      const refusal = guard()
+      if (refusal) throw refusal
+    }
+    if (establishedOnly && this.sasl && (!this.isAuthenticated() || this.authEpisode))
+      throw new KafkaJSConnectionError('Telemetry final requires established authentication')
+    if (!this.isAuthenticated() && isAuthenticatedRequest(request)) {
+      if (this.authenticationOwner) await this[PRIVATE.AUTHENTICATE]({ requestGuard: guard })
+      else await this[PRIVATE.AUTHENTICATE]()
+    }
+
+    currentDeadline()?.check()
+    if (this.authenticationOwner && guard) {
+      const refusal = guard()
+      if (refusal) throw refusal
+    }
+    this.failIfNotConnected()
+
+    const correlationId = this.nextCorrelationId()
+    const refusal = guard && guard()
+    if (refusal) {
+      throw refusal
+    }
+
+    return { request, expectResponse, correlationId }
   }
 
   /**
@@ -1335,8 +1508,6 @@ module.exports = class Connection {
    * @param {object|null} telemetrySink collector captured at send entry
    * @param {object|null} telemetrySlot slot captured before authentication and encoding
    * @param {(() => void)|null} onWrite private transmission commit, after the final guard
-   * @param {(() => object)|null} [prepareAtWrite] builds the request at its write; the frame is
-   *   then built inside the queue's write commit, before `onWrite`, and logged after the write
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }} `answered` settles with the response frame; wrapped so that waiting
    *   for the push does not wait for the response
@@ -1348,8 +1519,7 @@ module.exports = class Connection {
     guard,
     telemetrySink,
     telemetrySlot,
-    onWrite,
-    prepareAtWrite = null
+    onWrite
   ) {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
@@ -1364,35 +1534,91 @@ module.exports = class Connection {
           reject,
         }
 
-        // A frame built at its write: the queue's write commit builds it, after the final guard;
-        // a failure there rejects this request alone, unwritten.
-        let built = null
-        const commit = prepareAtWrite
-          ? () => {
-              built = frameAtWrite(prepareAtWrite, request, correlationId, this.clientId)
-              onWrite?.()
-            }
-          : onWrite
         this.requestQueue.push({
           entry,
           expectResponse,
           requestTimeout,
           guard,
-          frameLength: requestPayload ? requestPayload.buffer.length : undefined,
+          frameLength: requestPayload.buffer.length,
           telemetrySink,
           telemetrySlot,
-          onWrite: commit,
+          onWrite,
           sendRequest: () => {
-            if (!built) {
-              this.socket.write(requestPayload.buffer, 'binary')
-              return
-            }
-            this.socket.write(built.buffer, 'binary')
+            this.socket.write(requestPayload.buffer, 'binary')
+          },
+        })
+      } catch (e) {
+        reject(e)
+      }
+    })
+
+    return { answered }
+  }
+
+  /**
+   * Pushes a membership request framed synchronously at dispatch into the request queue. Releases
+   * the built frame immediately at write and invokes `onSent` right after `socket.write` accepts
+   * the bytes.
+   * @private
+   * @param {{ request: object, expectResponse: boolean, correlationId: number }} prepared
+   * @param {number|null} requestTimeout
+   * @param {number} attempt
+   * @param {((frameLength?: number) => Error|null)|null} guard
+   * @param {object|null} telemetrySink
+   * @param {object|null} telemetrySlot
+   * @param {(() => void)|null} onWrite
+   * @param {() => object} prepareAtWrite
+   * @param {(() => void)|null} onSent
+   * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
+   *   payload: Buffer }> }}
+   */
+  [PRIVATE.ENQUEUE_AT_WRITE](
+    { request, expectResponse, correlationId },
+    requestTimeout,
+    attempt,
+    guard,
+    telemetrySink,
+    telemetrySlot,
+    onWrite,
+    prepareAtWrite,
+    onSent
+  ) {
+    const { apiKey, apiName, apiVersion } = request
+    const answered = new Promise((resolve, reject) => {
+      try {
+        this.failIfNotConnected(attempt)
+        const entry = {
+          apiKey,
+          apiName,
+          apiVersion,
+          correlationId,
+          resolve,
+          reject,
+        }
+
+        let built = null
+        this.requestQueue.push({
+          entry,
+          expectResponse,
+          requestTimeout,
+          guard,
+          frameLength: undefined,
+          telemetrySink,
+          telemetrySlot,
+          onWrite: () => {
+            built = frameAtWrite(prepareAtWrite, request, correlationId, this.clientId)
+            onWrite?.()
+          },
+          sendRequest: () => {
+            const buffer = built.buffer
+            built = null
+            this.socket.write(buffer, 'binary')
+            onSent?.()
             try {
               this.logDebug(`Request ${requestInfo(request)}`, {
                 correlationId,
                 expectResponse,
-                size: Buffer.byteLength(built.buffer),
+                size: Buffer.byteLength(buffer),
               })
             } catch {}
           },

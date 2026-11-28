@@ -3,11 +3,14 @@ const { requestHeaderVersion, REQUEST_HEADER_V2 } = require('./headers')
 
 /**
  * Frames one encoded body: a 4-byte size, the request header, then the body.
- * @param {{ correlationId: number, clientId: string, apiKey: number, apiVersion: number,
- *   payload: Encoder }} options
+ * @param {number} correlationId
+ * @param {string} clientId
+ * @param {number} apiKey
+ * @param {number} apiVersion
+ * @param {Encoder} payload
  * @returns {Encoder} the complete, size-prefixed frame
  */
-const frame = ({ correlationId, clientId, apiKey, apiVersion, payload }) => {
+const frame = (correlationId, clientId, apiKey, apiVersion, payload) => {
   const requestPayload = new Encoder()
     .writeInt16(apiKey)
     .writeInt16(apiVersion)
@@ -39,7 +42,7 @@ const frame = ({ correlationId, clientId, apiKey, apiVersion, payload }) => {
  * @returns {Promise<Encoder>} the complete, size-prefixed frame
  */
 module.exports = async ({ correlationId, clientId, request: { apiKey, apiVersion, encode } }) =>
-  frame({ correlationId, clientId, apiKey, apiVersion, payload: await encode() })
+  frame(correlationId, clientId, apiKey, apiVersion, await encode())
 
 /**
  * Frames one request synchronously, for a frame built at the instant of its write. Only a codec
@@ -54,4 +57,4 @@ module.exports.frameSync = ({
   correlationId,
   clientId,
   request: { apiKey, apiVersion, encodeSync },
-}) => frame({ correlationId, clientId, apiKey, apiVersion, payload: encodeSync() })
+}) => frame(correlationId, clientId, apiKey, apiVersion, encodeSync())

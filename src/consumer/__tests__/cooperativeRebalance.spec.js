@@ -126,6 +126,7 @@ const createCoordinator = () => {
   const applies = []
   const consumerGroup = {
     rebalanceProtocol: () => COOPERATIVE,
+    ownership: { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null },
     generationId: 1,
     groupId: 'cooperative-group',
     discardUncommittedOffsets: jest.fn(),
@@ -143,6 +144,7 @@ const createCoordinator = () => {
     clearStaleAssignmentPending: jest.fn(),
     forgetOwnedPartitions: jest.fn(),
     beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: 0,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),

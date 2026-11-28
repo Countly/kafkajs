@@ -25,10 +25,11 @@ trackFixtures()
 /** Rounds the cases below begin, retired after each case. */
 const rounds = []
 
+const { createRoundOwner } = require('./fixtures/roundOwner')
+
 /** @returns {object} a real round over a private idle wait, for a protocol call made directly */
 const realRound = () => {
-  const group = Object.create(ConsumerGroup.prototype)
-  Object.assign(group, {
+  const group = createRoundOwner({
     idleWait: new IdleWait(),
     rebalanceTimeout: 60000,
     cluster: { allowAutoTopicCreation: true },

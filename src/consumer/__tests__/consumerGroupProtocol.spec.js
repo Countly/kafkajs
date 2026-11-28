@@ -130,6 +130,7 @@ const build = ({
     // Every scripted answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
       request.prepareAtWrite?.()
+      request.onSent?.()
       sent.push(request)
       const scripted = queue.length > 1 ? queue.shift() : queue[0]
       const answer = typeof scripted === 'function' ? scripted(request) : scripted
@@ -2035,6 +2036,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
         frames.admitted = request
         await writable
         frames.written = request.prepareAtWrite()
+        request.onSent?.()
         return heartbeatResponse({ memberEpoch: 3 })
       })
       jest.advanceTimersByTime(5000)
@@ -2067,6 +2069,96 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(h.manager.errors).toEqual([lost])
       expect(sentGeneration(lost)).toBeUndefined()
       expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+    })
+
+    it('a heartbeat whose builder ran but framing or socket write failed acknowledges nothing and carries no epoch, and the next write succeeds', async () => {
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 3 }),
+      ])
+      await await startStep(h)
+      install(h, OWNED)
+      expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+
+      // Builder runs, framing/socket write fails before onSent: no epoch stamped, stays ACKNOWLEDGING.
+      const frameFailure = new KafkaJSConnectionError('sync framing failed')
+      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async (request) => {
+        request.prepareAtWrite()
+        throw frameFailure
+      })
+      await h.manager.tick()
+      expect(h.manager.errors).toEqual([frameFailure])
+      expect(sentGeneration(frameFailure)).toBeUndefined()
+      expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+
+      // A transport that resolves without invoking prepareAtWrite/onSent also acknowledges nothing.
+      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async () =>
+        heartbeatResponse({ memberEpoch: 3 })
+      )
+      jest.advanceTimersByTime(5000)
+      await h.manager.tick()
+      expect(h.protocol.state).toEqual(ACKNOWLEDGING)
+
+      // A written broker error stamps the written epoch (control).
+      const fenced = createErrorFromCode(110)
+      h.coordinator.consumerGroupHeartbeat.mockImplementationOnce(async (request) => {
+        request.prepareAtWrite()
+        request.onSent()
+        throw fenced
+      })
+      jest.advanceTimersByTime(5000)
+      await h.manager.tick()
+      expect(sentGeneration(fenced)).toBe(3)
+    })
+
+    it('a superseded KIP-848 result after step return does not end withdrawal or adopt stale partitions under the newer target', async () => {
+      const h = owned([
+        heartbeatResponse({ memberEpoch: 3, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 3 }),
+        heartbeatResponse({ memberEpoch: 5, assignment: TARGET }),
+        heartbeatResponse({ memberEpoch: 6, assignment: assignmentOf([[TOPIC_ID_A, [0]]]) }),
+        heartbeatResponse({ memberEpoch: 6 }),
+      ])
+      await await startStep(h)
+      install(h, OWNED)
+      await h.manager.tick()
+      expect(h.protocol.state).toEqual(STABLE)
+
+      withhold(h)
+      h.protocol.onMembershipError(createErrorFromCode(110))
+      h.protocol.clearOwnedForRejoin()
+
+      // Rejoin step resolves target [0, 1] at epoch 5.
+      const staleResult = await startStep(h)
+      expect(staleResult.assignment).toEqual({ 'topic-a': [0, 1] })
+      expect(staleResult.targetRevision).toBeDefined()
+
+      // Before apply publishes, a heartbeat shrinks the target to [0] at epoch 6.
+      jest.advanceTimersByTime(5000)
+      await h.manager.tick()
+      expect(h.sent[3].topicPartitions).toEqual([])
+      expect(h.protocol.isResultSuperseded(staleResult)).toBe(true)
+      expect(h.ownership.isWithheld).toBe(true)
+
+      // Even a direct setOwned for the stale result cannot acknowledge under the newer target.
+      h.protocol.setOwned(OWNED)
+      expect(h.protocol.state).toEqual(RECONCILING)
+      expect(h.ownership.isWithheld).toBe(true)
+
+      // Reconciling the current shrunk target produces a non-superseded result whose usable install clears isWithheld.
+      const currentResult = await h.protocol.rebalance(context())
+      expect(currentResult.assignment).toEqual({ 'topic-a': [0] })
+      expect(h.protocol.isResultSuperseded(currentResult)).toBe(false)
+      install(h, [{ topic: 'topic-a', partitions: [0] }])
+      expect(h.ownership.isWithheld).toBe(false)
+      await h.manager.tick()
+      expect(partitionsSentOn(h.sent[4])).toEqual([[TOPIC_ID_A, [0]]])
+      expect(h.protocol.state).toEqual(STABLE)
+
+      // Next unchanged tick omits topicPartitions (ordinary diff behavior restored).
+      jest.advanceTimersByTime(5000)
+      await h.manager.tick()
+      expect(h.sent[5].topicPartitions).toBeUndefined()
     })
 
     it('a reconciling member drops the step result it has not applied and acknowledges nothing until a later apply', async () => {

@@ -1,4 +1,5 @@
 const partitionMetadata = require('../assigners/partitionMetadata')
+const describeThrown = require('../../network/describeThrown')
 const sharedPromiseTo = require('../../utils/sharedPromiseTo')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
@@ -458,6 +459,7 @@ module.exports = class ClassicGroupProtocol {
         ? null
         : joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout }))
 
+    let attempt = null
     try {
       // Heartbeats are suspended for exactly this request and no longer. The broker keeps an
       // existing member alive only while a join or sync future is pending, and the Java client
@@ -470,8 +472,8 @@ module.exports = class ClassicGroupProtocol {
         this.heartbeatManager.disable()
       }
 
-      const subscriptions = this.prepareSubscriptions(topicsSubscribed)
-      this.pendingJoin = subscriptions
+      attempt = this.prepareSubscriptions(topicsSubscribed)
+      this.pendingJoin = attempt
       groupData = await this.coordinator.joinGroup(
         {
           groupId,
@@ -480,12 +482,15 @@ module.exports = class ClassicGroupProtocol {
           memberId: this.memberId || this.pendingMemberId || '',
           groupInstanceId,
           protocolType: PROTOCOL_TYPE,
-          groupProtocols: subscriptions.owned,
+          groupProtocols: attempt.owned,
         },
         {
           guard: joinRefusal,
-          onMemberIdRequired: (assigned) => this.keepPendingMemberId(assigned, membershipRevision),
-          selectGroupProtocols: () => this.selectSubscriptions(subscriptions),
+          onMemberIdRequired: (assigned) => {
+            this.keepPendingMemberId(assigned, membershipRevision)
+            attempt = this.prepareResendAttempt(attempt)
+          },
+          selectGroupProtocols: () => this.selectSubscriptions(attempt),
         }
       )
       const stale = round?.guard()
@@ -504,7 +509,9 @@ module.exports = class ClassicGroupProtocol {
       }
       throw error
     } finally {
-      this.pendingJoin = null
+      if (this.pendingJoin === attempt) {
+        this.pendingJoin = null
+      }
       // In the `finally`, so a join that threw, bailed or is about to be retried heartbeats
       // through its own backoff - which is precisely the window that needs them.
       if (this.heartbeatManager) {
@@ -553,39 +560,189 @@ module.exports = class ClassicGroupProtocol {
   }
 
   /**
-   * Prepares, before a JoinGroup is sent, the subscription metadata it carries: one entry per
-   * assigner for the owned set as it is now, bound to the owned-set revision. With no owned
-   * partitions the same entries also serve as the empty-ownership metadata; otherwise that is
-   * prepared only if the owned set is emptied while the request waits (`emptyOwned`).
+   * Captures an immutable plain copy of one assigner's protocol entry so later mutations or
+   * property getters cannot change bytes or execute user code during dispatch encoding.
    * @private
-   * @param {string[]} topicsSubscribed
-   * @returns {{ topicsSubscribed: string[], revision: number, owned: object[],
-   *   empty: object[]|null, preparing: boolean }}
+   * @param {{ name: string, metadata: Buffer }} entry
+   * @returns {{ name: string, metadata: Buffer }}
    */
-  prepareSubscriptions(topicsSubscribed) {
-    const revision = this.ownedRevision
-    const owned = this.assigners.map((assigner) => this.subscriptionFor(assigner, topicsSubscribed))
-    const empty = this.ownedPartitions.length === 0 ? owned : null
-    return { topicsSubscribed, revision, owned, empty, preparing: false }
+  copySubscriptionEntry(entry) {
+    const { name, metadata } = entry
+    return Object.freeze({
+      name,
+      metadata: Buffer.isBuffer(metadata) ? Buffer.from(metadata) : metadata,
+    })
   }
 
   /**
-   * Chooses, at a JoinGroup's write, the prepared metadata that states what the member owns then:
-   * the owned entries while the owned set is the one they were prepared for, the empty ones once
-   * it was emptied. A write with any other owned set, or with no empty entries prepared, is
-   * refused unwritten with a retriable error, so the round joins again with metadata prepared for
-   * it; no round changes the owned set while its own JoinGroup waits, so this is a safety net.
+   * Builds immutable subscription entries for one captured ownership/identity snapshot, validating
+   * that ownership did not change across any third-party `protocol()` call.
+   * @private
+   * @param {string[]} topicsSubscribed
+   * @param {import('./interface').TopicPartitions[]} ownedSnapshot
+   * @param {number} revisionBefore
+   * @param {number|null} generationId
+   * @param {() => boolean} [stillCurrent] optional extra check after each assigner call
+   * @returns {Array<{ name: string, metadata: Buffer }>|null} null when ownership or identity
+   *   changed during preparation
+   */
+  buildSubscriptionSnapshot(
+    topicsSubscribed,
+    ownedSnapshot,
+    revisionBefore,
+    generationId,
+    stillCurrent = () => true
+  ) {
+    const entries = []
+    for (const assigner of this.assigners) {
+      const raw = assigner.protocol({
+        topics: topicsSubscribed,
+        ownedPartitions: ownedSnapshot.map(({ topic, partitions }) => ({
+          topic,
+          partitions: [...partitions],
+        })),
+        generationId: generationId == null ? -1 : generationId,
+        rackId: this.rackId,
+      })
+      const copied = this.copySubscriptionEntry(raw)
+      if (
+        this.ownedRevision !== revisionBefore ||
+        this.generationId !== generationId ||
+        !stillCurrent()
+      ) {
+        return null
+      }
+      entries.push(copied)
+    }
+    return entries
+  }
+
+  /**
+   * Prepares, before a JoinGroup is sent, the immutable subscription metadata it carries: one
+   * copied entry per assigner for the owned set as it is now, bound to the owned-set revision.
+   * With no owned partitions the same entries also serve as the empty-ownership metadata;
+   * otherwise that is prepared only if the owned set is emptied while the request waits
+   * (`emptyOwned`). If an assigner re-enters and changes ownership during preparation, this throws
+   * a retriable error rather than publishing stale bytes.
+   * @private
+   * @param {string[]} topicsSubscribed
+   * @returns {{ topicsSubscribed: string[], revision: number, owned: object[],
+   *   empty: object[]|null, emptyRevision: number|null, preparing: boolean }}
+   * @throws {KafkaJSError} retriable, when ownership changed during assigner preparation
+   */
+  prepareSubscriptions(topicsSubscribed) {
+    const revision = this.ownedRevision
+    const generationId = this.generationId
+    const ownedSnapshot = this.ownedPartitions
+    const owned = this.buildSubscriptionSnapshot(
+      topicsSubscribed,
+      ownedSnapshot,
+      revision,
+      generationId
+    )
+    if (!owned) {
+      throw new KafkaJSError('The owned partitions changed while preparing JoinGroup metadata', {
+        retriable: true,
+      })
+    }
+    const empty = ownedSnapshot.length === 0 ? owned : null
+    const emptyRevision = empty ? revision : null
+    return { topicsSubscribed, revision, owned, empty, emptyRevision, preparing: false }
+  }
+
+  /**
+   * Creates a fresh pending attempt for the `MEMBER_ID_REQUIRED` handshake resend, reusing the
+   * prior attempt's immutable entries when the owned set still matches (or is empty with a valid
+   * empty snapshot). If the owned set was emptied while waiting for the first response, prepares
+   * the empty-ownership variant now, outside the queue.
+   * @private
+   * @param {{ topicsSubscribed: string[], revision: number, owned: object[],
+   *   empty: object[]|null, emptyRevision: number|null }} previous
+   * @returns {{ topicsSubscribed: string[], revision: number, owned: object[],
+   *   empty: object[]|null, emptyRevision: number|null, preparing: boolean }}
+   */
+  prepareResendAttempt(previous) {
+    const next = {
+      topicsSubscribed: previous.topicsSubscribed,
+      revision: previous.revision,
+      owned: previous.owned,
+      empty: previous.empty,
+      emptyRevision: previous.emptyRevision,
+      preparing: false,
+    }
+    this.pendingJoin = next
+    if (this.ownedRevision !== next.revision && this.ownedPartitions.length === 0 && !next.empty) {
+      this.prepareEmptyVariant(next)
+    }
+    return next
+  }
+
+  /**
+   * Chooses, at a JoinGroup's write, the prepared immutable metadata that states what the member
+   * owns then: the owned entries while the owned set is the one they were prepared for, the empty
+   * ones once it was emptied. Clears this attempt's pending slot so a withdrawal while awaiting
+   * the broker's response does not prepare an unnecessary variant. A write with any other owned
+   * set, or with no empty entries prepared, is refused unwritten with a retriable error.
    * @private
    * @param {{ revision: number, owned: object[], empty: object[]|null }} prepared
-   * @returns {object[]} the entries to write
+   * @returns {object[]} the immutable entries to write
    * @throws {KafkaJSError} retriable, when no prepared entry matches the owned set
    */
   selectSubscriptions(prepared) {
+    if (this.pendingJoin === prepared) {
+      this.pendingJoin = null
+    }
     if (this.ownedRevision === prepared.revision) return prepared.owned
     if (this.ownedPartitions.length === 0 && prepared.empty) return prepared.empty
     throw new KafkaJSError('The owned partitions changed before the JoinGroup was written', {
       retriable: true,
     })
+  }
+
+  /**
+   * Prepares and publishes the empty-ownership variant onto `pending` outside the queue,
+   * validating that ownership and attempt identity stay intact across every assigner callback and
+   * containing all thrown values and logger failures.
+   * @private
+   * @param {{ topicsSubscribed: string[], empty: object[]|null, emptyRevision: number|null,
+   *   preparing: boolean }} pending
+   * @returns {void}
+   */
+  prepareEmptyVariant(pending) {
+    if (!pending || pending.empty || pending.preparing) return
+    const revisionBefore = this.ownedRevision
+    const generationId = this.generationId
+    pending.preparing = true
+    try {
+      const entries = this.buildSubscriptionSnapshot(
+        pending.topicsSubscribed,
+        [],
+        revisionBefore,
+        generationId,
+        () => this.ownedPartitions.length === 0 && this.pendingJoin === pending
+      )
+      if (
+        entries &&
+        this.pendingJoin === pending &&
+        this.ownedRevision === revisionBefore &&
+        this.ownedPartitions.length === 0
+      ) {
+        pending.empty = entries
+        pending.emptyRevision = revisionBefore
+      }
+    } catch (error) {
+      try {
+        this.logger.warn(
+          'An assigner failed to state no owned partitions for a waiting JoinGroup',
+          {
+            groupId: this.groupId,
+            error: describeThrown(error, 'message'),
+          }
+        )
+      } catch {}
+    } finally {
+      pending.preparing = false
+    }
   }
 
   /**
@@ -601,19 +758,7 @@ module.exports = class ClassicGroupProtocol {
     this.ownedRevision += 1
     const pending = this.pendingJoin
     if (!pending || pending.empty || pending.preparing) return
-    pending.preparing = true
-    try {
-      pending.empty = this.assigners.map((assigner) =>
-        this.subscriptionFor(assigner, pending.topicsSubscribed, [])
-      )
-    } catch (error) {
-      this.logger.warn('An assigner failed to state no owned partitions for a waiting JoinGroup', {
-        groupId: this.groupId,
-        error: error.message,
-      })
-    } finally {
-      pending.preparing = false
-    }
+    this.prepareEmptyVariant(pending)
   }
 
   /**
@@ -990,6 +1135,7 @@ module.exports = class ClassicGroupProtocol {
    * @returns {void}
    */
   resetGeneration({ clearMemberId = false } = {}) {
+    this.pendingJoin = null
     this.changeIdentity(this.membershipRevision, {
       generationId: null,
       ...(clearMemberId && { memberId: null }),
@@ -998,14 +1144,18 @@ module.exports = class ClassicGroupProtocol {
     this.members = null
     this.groupProtocol = null
     this.protocolType = null
-    this.emptyOwned()
-
     this.clearAssignerState()
+    this.emptyOwned()
   }
 
   /** @returns {import('./interface').TopicPartitions[]} */
   owned() {
     return this.ownedPartitions
+  }
+
+  /** @returns {boolean} false: classic assignments are decided at sync time */
+  isResultSuperseded() {
+    return false
   }
 
   /**
@@ -1044,6 +1194,10 @@ module.exports = class ClassicGroupProtocol {
   setOwned(topicPartitions) {
     this.ownedPartitions = topicPartitions
     this.ownedRevision += 1
+    if (this.pendingJoin) {
+      this.pendingJoin.empty = null
+      this.pendingJoin.emptyRevision = null
+    }
   }
 
   /**

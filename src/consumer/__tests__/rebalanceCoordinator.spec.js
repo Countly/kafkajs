@@ -56,6 +56,7 @@ const build = ({
 } = {}) => {
   const calls = []
 
+  const ownership = new GroupOwnership()
   const consumerGroup = {
     groupId: 'coordinator-group',
     memberId: 'member-1',
@@ -64,6 +65,7 @@ const build = ({
     groupInstanceId: null,
     groupProtocol: 'RoundRobinAssigner',
     kind: 'classic',
+    ownership,
     groupMembership: {},
     isLeader: () => true,
     rebalanceProtocol: () => mode,
@@ -96,6 +98,7 @@ const build = ({
     retireCoordinatorLookup: jest.fn(),
     startIdleWait: jest.fn(() => ({})),
     beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),
@@ -2697,6 +2700,7 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     const { consumerGroup, runner } = built
     let refusing = false
     consumerGroup.beginRebalanceRound.mockImplementation(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => (refusing ? refusal : null),
       wait: (work) => work(),
       retire: jest.fn(),
@@ -2704,7 +2708,7 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     }))
     Object.assign(consumerGroup, {
       rebalanceHooks: {},
-      ownership: { token: () => 'membership' },
+      ownership: { token: () => 'membership', withholdSeq: 0, isWithheld: false, lost: () => null },
       hookIdentity: jest.fn(() => ({})),
       takeListenerFailure: jest.fn(() => null),
       releaseHold: jest.fn(),
@@ -2724,6 +2728,7 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     const { coordinator, consumerGroup, emitted } = build({ assignment: [{ topic: 't' }] })
     let refusing = false
     consumerGroup.beginRebalanceRound.mockImplementation(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => (refusing ? refusal : null),
       wait: (work) => work(),
       retire: jest.fn(),

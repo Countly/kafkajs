@@ -109,6 +109,7 @@ const build = ({
     // Every scripted answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
       request.prepareAtWrite?.()
+      request.onSent?.()
       sent.push(request)
       const scripted = queue.length > 1 ? queue.shift() : queue[0]
       const answer = typeof scripted === 'function' ? scripted(request) : scripted

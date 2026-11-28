@@ -1194,7 +1194,11 @@ describe('request identities held across heartbeat answers', () => {
       const schedule = new Schedule()
       const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
       protocol.coordinator = {
-        consumerGroupHeartbeat: () => schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({})),
+        consumerGroupHeartbeat: (request) => {
+          request.prepareAtWrite?.()
+          request.onSent?.()
+          return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+        },
       }
       const request = protocol.sendHeartbeat({}).then(
         (value) => ({ value }),
@@ -1233,7 +1237,11 @@ describe('request identities held across heartbeat answers', () => {
     const schedule = new Schedule()
     const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
     protocol.coordinator = {
-      consumerGroupHeartbeat: () => schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({})),
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+      },
     }
     const request = protocol.sendHeartbeat({})
     await gate.arrived()
@@ -1281,7 +1289,11 @@ describe('a consumer heartbeat answered after its membership was replaced', () =
     protocol.memberEpoch = 8
     const schedule = new Schedule()
     protocol.coordinator = {
-      consumerGroupHeartbeat: () => schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({})),
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+      },
     }
     group.heartbeat = (options) => protocol.heartbeat(options)
     expect(runner.outages.heartbeat.absorbs(new KafkaJSConnectionError('lost'), 1)).toBe(true)
@@ -1380,7 +1392,11 @@ describe('a consumer heartbeat and the runner that sent it', () => {
     const schedule = new Schedule()
     const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
     protocol.coordinator = {
-      consumerGroupHeartbeat: () => schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({})),
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+      },
     }
     group.heartbeat = (options) => protocol.heartbeat(options)
     expect(runner.outages.heartbeat.absorbs(new KafkaJSConnectionError('lost'), 1)).toBe(true)
@@ -1524,12 +1540,15 @@ describe('a consumer heartbeat flight that outlives its membership', () => {
     const schedule = new Schedule()
     const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
     protocol.coordinator = {
-      consumerGroupHeartbeat: () =>
-        schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({
           memberEpoch: 0,
           heartbeatIntervalMs: 60000,
           assignment: null,
-        })),
+        }))
+      },
     }
     manager = new HeartbeatManager({
       groupMembership: protocol,
@@ -1568,12 +1587,15 @@ describe('a consumer heartbeat flight that outlives its membership', () => {
 
   it('a replacement round joins before its deadline while the stopped timer still holds the old join reply', async () => {
     const { protocol, schedule, gate } = await replaceWhileJoinIsHeld()
-    protocol.coordinator.consumerGroupHeartbeat = () =>
-      schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({
+    protocol.coordinator.consumerGroupHeartbeat = (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
+      return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({
         memberEpoch: 5,
         heartbeatIntervalMs: 60000,
         assignment: null,
       }))
+    }
     const round = protocol.rebalance({}).then(
       (result) => ({ result }),
       (error) => ({ error })
@@ -1878,11 +1900,15 @@ describe('current consumer heartbeat identities', () => {
     protocol.state = 'ACKNOWLEDGING'
     protocol.memberEpoch = 8
     protocol.coordinator = {
-      consumerGroupHeartbeat: async () => ({
-        memberEpoch: 8,
-        heartbeatIntervalMs: 1000,
-        assignment: null,
-      }),
+      consumerGroupHeartbeat: async (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return {
+          memberEpoch: 8,
+          heartbeatIntervalMs: 1000,
+          assignment: null,
+        }
+      },
     }
     await protocol.sendHeartbeat({})
     expect(protocol.state).toBe('STABLE')

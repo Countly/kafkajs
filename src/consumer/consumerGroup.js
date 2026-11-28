@@ -1123,10 +1123,12 @@ module.exports = class ConsumerGroup {
       lost = false,
       round,
       additionHold,
-      withholdSeq = round?.withholdSeq ?? this.ownership?.withholdSeq,
+      withholdSeq = round ? round.withholdSeq : this.ownership.withholdSeq,
     } = {}
   ) {
-    const withdrawn = () => this.ownership?.withholdSeq !== withholdSeq
+    const withdrawn = () => this.ownership.withholdSeq !== withholdSeq
+    const superseded = () =>
+      result?.targetRevision !== undefined && this.groupMembership.isResultSuperseded(result)
     const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
     const check = () => {
       const membershipError =
@@ -1134,7 +1136,7 @@ module.exports = class ConsumerGroup {
         (this.groupMembership.state === 'FATAL'
           ? this.groupMembership.fatalError
           : this.groupMembership.state === 'FENCED' || !lost
-            ? this.ownership?.lost(this.ownership.token())
+            ? this.ownership.lost(this.ownership.token())
             : null)
       const error = round?.guard() || membershipError
       if (error) {
@@ -1143,7 +1145,7 @@ module.exports = class ConsumerGroup {
       }
     }
     check()
-    if (withdrawn()) return aborted()
+    if (withdrawn() || superseded()) return aborted()
     const { groupId, generationId, memberId, coordinator } = this
     const topicsSubscribed = round?.pin ? round.pin.names : this.topicsSubscribed
     const decodedAssignment = result.assignment
@@ -1212,7 +1214,7 @@ module.exports = class ConsumerGroup {
         // this operation once since refresh metadata will update metadata for all topics
         await this.cluster.refreshMetadata({ guard: round?.guard })
         check()
-        if (withdrawn()) return aborted()
+        if (withdrawn() || superseded()) return aborted()
         this.partitionsPerSubscribedTopic = this.generatePartitionsPerSubscribedTopic()
         break
       }
@@ -1229,7 +1231,7 @@ module.exports = class ConsumerGroup {
     }
 
     check()
-    if (withdrawn()) return aborted(revoked)
+    if (withdrawn() || superseded()) return aborted(revoked)
     this.ownership.renew()
     this.coordinatorLookup.detach()
     const installed = this.publishAssignment(currentMemberAssignment, {
@@ -1248,16 +1250,18 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Refuses the current assignment synchronously, without awaiting anything or calling user code,
-   * and keeps the membership: the ownership token is withheld, not renewed, so answers stamped with
-   * it stay current, while every commit, resolution and seek under it is refused as
-   * `assignment-refused`. The fetch authority closes with `cause` in the same step
-   * (`GroupOwnership#withhold`), so a Fetch that crossed it publishes nothing, and every later Fetch
-   * parks until the next usable install opens a new one. The partitions are given up through the
-   * install's own core with an empty assignment: their acquisitions retired, queued seeks popped,
-   * halts, fetch errors, validations and preferred replicas cleared, and an empty offset manager
-   * installed (`uncommittedOffsets()` is `{ topics: [] }`). The membership protocol withdraws what
-   * it advertises (`withdrawOwned`) and acknowledges nothing. Assigners are not notified.
+   * Refuses the current assignment synchronously, without awaiting anything, and keeps the
+   * membership: the ownership token is withheld, not renewed, so answers stamped with it stay
+   * current, while every commit, resolution and seek under it is refused as `assignment-refused`.
+   * The fetch authority closes with `cause` in the same step (`GroupOwnership#withhold`), so a
+   * Fetch that crossed it publishes nothing, and every later Fetch parks until the next usable
+   * install opens a new one. The partitions are given up through the install's own core with an
+   * empty assignment: their acquisitions retired, queued seeks popped, halts, fetch errors,
+   * validations and preferred replicas cleared, and an empty offset manager installed
+   * (`uncommittedOffsets()` is `{ topics: [] }`). The membership protocol withdraws what it
+   * advertises (`withdrawOwned`) and acknowledges nothing; if a classic JoinGroup is waiting for
+   * its write, `withdrawOwned` invokes each configured assigner's `protocol()` once with an empty
+   * owned set (containing any throw) outside the connection queue. `onAssignment` is not called.
    * @param {Error} cause the refusal
    * @returns {void}
    */
@@ -1489,7 +1493,12 @@ module.exports = class ConsumerGroup {
     const result = await this.groupMembership.rebalance()
     refuse()
     await this.applyRebalanceResult(result, {
-      round: { guard, retire: () => {}, fence: run.fence },
+      round: {
+        guard,
+        retire: () => {},
+        fence: run.fence,
+        withholdSeq: this.ownership.withholdSeq,
+      },
     })
     refuse()
   }
@@ -1681,7 +1690,7 @@ module.exports = class ConsumerGroup {
        * The withdrawal count when the round began: a withdrawal after it, in any callback, join or
        * apply of the round, stops everything the round would still claim.
        */
-      withholdSeq: this.ownership?.withholdSeq,
+      withholdSeq: this.ownership.withholdSeq,
       /** Closed with the round, so work started for it stops dialling and retrying. */
       fence,
       /** The desired subscription this round joins and applies; null without a client pattern. */

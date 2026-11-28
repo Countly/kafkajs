@@ -52,6 +52,8 @@ const scriptedCoordinator = (script, log) => {
     isConnected: () => true,
     nodeId: 0,
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       log.push({ kind: 'heartbeat', request })
       return script[Math.min(index++, script.length - 1)]
     }),
@@ -807,6 +809,8 @@ describe('Consumer > the consumer protocol reconciliation', () => {
     jest.spyOn(coordinator, 'yieldBetweenRounds').mockImplementationOnce(() => {
       const waiting = wait()
       group.coordinator.consumerGroupHeartbeat.mockImplementation(async (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
         sent.push(request)
         if (sent.length === 1) throw fenced
         return answer(request)
@@ -1166,6 +1170,7 @@ const buildConsumer = (options = {}) => {
     negotiatedVersion: jest.fn(() => null),
     consumerGroupHeartbeat: jest.fn(async (request) => {
       request.prepareAtWrite?.()
+      request.onSent?.()
       const entry = { kind: 'heartbeat', at: Date.now(), epoch: request.memberEpoch }
       log.push(entry)
       try {

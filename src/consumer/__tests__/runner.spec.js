@@ -104,6 +104,7 @@ describe('Consumer > Runner', () => {
       isLeader: jest.fn(() => true),
       isPaused: jest.fn().mockReturnValue(false),
       kind: 'classic',
+      ownership: { withholdSeq: 0, isWithheld: false, token: () => 0, lost: () => null },
       heartbeatInterval: jest.fn(() => 3000),
       onStopRequested: jest.fn(),
       // The Fetch-session seams of stop and forced retirement; the real group always has both.
@@ -112,6 +113,7 @@ describe('Consumer > Runner', () => {
       retireCoordinatorLookup: jest.fn(),
       startIdleWait: jest.fn(() => ({})),
       beginRebalanceRound: jest.fn(() => ({
+        withholdSeq: 0,
         guard: () => null,
         wait: (work) => work(),
         retire: jest.fn(),
