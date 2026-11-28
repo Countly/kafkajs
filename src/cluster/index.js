@@ -541,10 +541,10 @@ module.exports = class Cluster {
     this.cancelPendingBootstrapResolution()
     try {
       const args = options ? [options] : []
-      const results = await Promise.allSettled([
-        this.brokerPool.disconnect(...args),
-        this.coordinatorRegistry?.disconnect(...args),
-      ])
+      // Revoke coordinator lifecycle and slots synchronously before ordinary drain callbacks can run.
+      const coordinatorDisconnect = this.coordinatorRegistry?.disconnect(...args)
+      const ordinaryDisconnect = this.brokerPool.disconnect(...args)
+      const results = await Promise.allSettled([ordinaryDisconnect, coordinatorDisconnect])
       const failure = results.find(({ status }) => status === 'rejected')
       if (failure) throw failure.reason
     } finally {

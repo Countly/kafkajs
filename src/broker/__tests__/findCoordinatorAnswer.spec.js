@@ -1,9 +1,20 @@
 const { createGroupApiBroker } = require('./fixtures/groupApiHarness')
+const Broker = require('../index')
+const ConnectionPool = require('../../network/connectionPool')
 const { ON_WRITE, OWNER } = require('../privateOptions')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const Encoder = require('../../protocol/encoder')
+const { lookup } = require('../../protocol/requests')
+const { responseHeaderVersion } = require('../../protocol/headers')
 const findCoordinatorV6 = require('../../../testHelpers/wire/findCoordinatorV6')
+const {
+  connectionOpts,
+  createFakeSocketFactory,
+  newLogger,
+  readRequestHeader,
+  respondWithFrame,
+} = require('testHelpers')
 
 const GROUP = 'group-A'
 const NODE = { nodeId: 1, host: 'broker-1', port: 9092 }
@@ -202,5 +213,65 @@ describe('Broker > findGroupCoordinator answer', () => {
     const resolved = await first
     expect(resolved.coordinator).toEqual(NODE)
     expect(harness.requests).toHaveLength(1)
+  })
+
+  test('refuses a queued FindCoordinator at the final queue boundary over a real ConnectionPool without invoking ON_WRITE', async () => {
+    const { factory, state } = createFakeSocketFactory()
+    const pool = new ConnectionPool(
+      connectionOpts({
+        socketFactory: factory,
+        poolSize: 1,
+        maxInFlightRequests: 1,
+      })
+    )
+    harnesses.push({ pool })
+
+    const versions = { [apiKeys.GroupCoordinator]: { minVersion: 0, maxVersion: 6 } }
+    const broker = new Broker({
+      connectionPool: pool,
+      logger: newLogger(),
+      nodeId: 1,
+    })
+    await pool.getConnection(0)
+    broker.versions = versions
+    broker.versionsGeneration = pool.generation
+    broker.lookupRequest = lookup(versions)
+    pool.setVersions(versions)
+
+    const writes = []
+    const first = broker.findGroupCoordinator({
+      groupId: GROUP,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      [ON_WRITE]: () => writes.push('first'),
+    })
+    await new Promise(setImmediate)
+    expect(state.writes).toHaveLength(1)
+    expect(writes).toEqual(['first'])
+
+    // Guard allows entry, setup, and post-encode, then refuses right before final queue dispatch.
+    let lateRefusal = null
+    const second = broker.findGroupCoordinator({
+      groupId: GROUP,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      guard: () => lateRefusal,
+      [ON_WRITE]: () => writes.push('second'),
+    })
+    await new Promise(setImmediate)
+    expect(state.writes).toHaveLength(1)
+
+    lateRefusal = new Error('late final-boundary refusal')
+    const firstHeader = readRequestHeader(state.writes[0])
+    respondWithFrame(
+      state,
+      firstHeader.correlationId,
+      responseHeaderVersion(firstHeader.apiKey, firstHeader.apiVersion),
+      answer(6, {})
+    )
+
+    const resolved = await first
+    expect(resolved.coordinator).toEqual(NODE)
+    await expect(second).rejects.toThrow('late final-boundary refusal')
+    expect(writes).toEqual(['first'])
+    expect(state.writes).toHaveLength(1)
   })
 })

@@ -7,6 +7,7 @@ const {
 } = require('../admin/deadline')
 const Lock = require('../utils/lock')
 const describeThrown = require('../network/describeThrown')
+const { throwIfRefused } = require('../network/evaluateGuard')
 const { Types: Compression } = require('../protocol/message/compression')
 const Encoder = require('../protocol/encoder')
 const { requests, lookup, selectVersion } = require('../protocol/requests')
@@ -3242,10 +3243,7 @@ module.exports = class Broker {
    * @throws {Error} the error the guard returns
    */
   throwIfRefused(guard) {
-    const refusal = guard && guard()
-    if (refusal) {
-      throw refusal
-    }
+    throwIfRefused(guard)
   }
 
   /**

@@ -2,6 +2,7 @@ const { withAdminGuard } = require('../admin/deadline')
 const apiKeys = require('../protocol/requests/apiKeys')
 const Connection = require('./connection')
 const { ConnectionSetupPolicy, NodeSetupStates, SetupAttempt } = require('./connectionSetup')
+const { throwIfRefused } = require('./evaluateGuard')
 
 /** Fetch and share data use the second slot; coordinator requests use the first. @type {number} */
 const POOL_SIZE = 2
@@ -10,18 +11,6 @@ const { KafkaJSConnectionError, KafkaJSSASLAuthenticationError } = require('../e
 // Floor for the post-authentication-failure blackout, applied even when authenticationTimeout
 // is unset or shorter, so a misconfigured broker can't be hammered in a tight reconnect loop.
 const MIN_AUTHENTICATION_BLACKOUT_MS = 1000
-
-/**
- * @param {(() => Error|null)|undefined} guard a producer's private pre-write check
- * @returns {void}
- * @throws {Error} the error the guard returned
- */
-const throwIfRefused = (guard) => {
-  const refusal = guard && guard()
-  if (refusal) {
-    throw refusal
-  }
-}
 
 /**
  * @param {((frameLength?: number) => Error|null)|null|undefined} outer
@@ -35,16 +24,21 @@ const composeGuards = (outer, inner) => {
 }
 
 /**
- * @param {(() => void)|null|undefined} first
- * @param {(() => void)|null|undefined} second
- * @returns {(() => void)|null}
+ * @param {(() => (() => void)|void)|null|undefined} first
+ * @param {(() => (() => void)|void)|null|undefined} second
+ * @returns {(() => (() => void)|void)|null}
  */
 const composeOnWrite = (first, second) => {
   if (!first) return second || null
   if (!second) return first
   return () => {
-    first()
-    second()
+    const afterFirst = first()
+    const afterSecond = second()
+    if (typeof afterFirst !== 'function' && typeof afterSecond !== 'function') return
+    return () => {
+      if (typeof afterFirst === 'function') afterFirst()
+      if (typeof afterSecond === 'function') afterSecond()
+    }
   }
 }
 

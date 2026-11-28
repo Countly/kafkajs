@@ -395,9 +395,10 @@ module.exports = class RequestQueue extends EventEmitter {
         return
       }
 
+      let afterWrite = null
       if (socketRequest.onWrite) {
         try {
-          socketRequest.onWrite()
+          afterWrite = socketRequest.onWrite()
         } catch (error) {
           socketRequest.rejected(error)
           releaseSettling()
@@ -426,7 +427,18 @@ module.exports = class RequestQueue extends EventEmitter {
         throw error
       }
 
-      if (!socketRequest.expectResponse) {
+      if (typeof afterWrite === 'function') {
+        try {
+          afterWrite()
+        } catch (observerError) {
+          this.reportObserverFailure(observerError)
+        }
+      }
+
+      if (
+        !socketRequest.expectResponse &&
+        this.inflight.get(socketRequest.correlationId) === socketRequest
+      ) {
         this.lastActivityAt = socketRequest.sentAt
         this.debugContained(`Request does not expect a response, resolving immediately`, {
           clientId: this.clientId,

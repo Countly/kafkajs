@@ -1,6 +1,7 @@
 const { currentDeadline, sharedSetup } = require('../admin/deadline')
 const { isNativeError } = require('util').types
 const describeThrown = require('./describeThrown')
+const { throwIfRefused } = require('./evaluateGuard')
 const createSocket = require('./socket')
 const { detachSocket } = createSocket
 const createRequest = require('../protocol/request')
@@ -1239,8 +1240,7 @@ module.exports = class Connection {
   async [PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly }) {
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
-      const refusal = guard()
-      if (refusal) throw refusal
+      throwIfRefused(guard)
     }
     if (establishedOnly && this.sasl && (!this.isAuthenticated() || this.authEpisode))
       throw new KafkaJSConnectionError('Telemetry final requires established authentication')
@@ -1251,8 +1251,7 @@ module.exports = class Connection {
 
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
-      const refusal = guard()
-      if (refusal) throw refusal
+      throwIfRefused(guard)
     }
     this.failIfNotConnected()
 
@@ -1269,10 +1268,7 @@ module.exports = class Connection {
       size: Buffer.byteLength(requestPayload.buffer),
     })
 
-    const refusal = guard && guard()
-    if (refusal) {
-      throw refusal
-    }
+    throwIfRefused(guard)
 
     return { request, expectResponse, correlationId, requestPayload }
   }

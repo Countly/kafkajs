@@ -1,7 +1,7 @@
 const { KafkaJSRequestTimeoutError, KafkaJSNonRetriableError } = require('../../errors')
 const events = require('../instrumentationEvents')
-const { isNativeError } = require('util').types
 const describeThrown = require('../describeThrown')
+const { evaluateGuard } = require('../evaluateGuard')
 
 const PRIVATE = {
   STATE: Symbol('private:SocketRequest:state'),
@@ -138,19 +138,7 @@ module.exports = class SocketRequest {
    *   `KafkaJSNonRetriableError` it caused.
    */
   refusal() {
-    if (!this.guard) {
-      return null
-    }
-
-    try {
-      return this.guard(this.frameLength)
-    } catch (error) {
-      return isNativeError(error)
-        ? error
-        : new KafkaJSNonRetriableError('The pre-write guard threw a value that is not an error', {
-            cause: error,
-          })
-    }
+    return evaluateGuard(this.guard, this.frameLength)
   }
 
   send() {

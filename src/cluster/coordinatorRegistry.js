@@ -1,7 +1,8 @@
 const Broker = require('../broker')
 const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOptions')
-const { checked } = require('../admin/deadline')
+const { checked, sharedSetup, waitOf } = require('../admin/deadline')
 const { isConnectionFailure } = require('../network/connectionFailure')
+const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const {
   KafkaJSError,
@@ -49,14 +50,46 @@ const isValidCoordinator = (coordinator) =>
 const composeGuards = (first, second) => {
   if (!first) return second || null
   if (!second) return first
-  return (frameLength) => first(frameLength) || second(frameLength)
+  return (frameLength) => evaluateGuard(first, frameLength) || evaluateGuard(second, frameLength)
 }
 
 /**
- * @param {import('../producer/generation')|undefined} fence
- * @returns {[{ fence: import('../producer/generation') }]|[]}
+ * Adapts a producer `Generation` fence into a pre-write guard function.
+ * @param {import('../producer/generation')|null|undefined} fence
+ * @returns {(() => Error|null)|null}
  */
-const fenceArgs = (fence) => (fence ? [{ fence }] : [])
+const fenceGuardOf = (fence) => {
+  if (!fence) return null
+  if (typeof fence.guard === 'function') {
+    return () => fence.guard()
+  }
+  return () => {
+    if (!fence.closed) return null
+    try {
+      fence.check()
+      return null
+    } catch (error) {
+      return normalizeGuardThrown(error)
+    }
+  }
+}
+
+/**
+ * Cancels all registered waiters on a lease or binding with `error`.
+ * @param {Set<(error: Error) => void>} waiters
+ * @param {Error} error
+ * @returns {void}
+ */
+const cancelWaiters = (waiters, error) => {
+  if (!waiters || waiters.size === 0) return
+  const callbacks = [...waiters]
+  waiters.clear()
+  for (const cancel of callbacks) {
+    try {
+      cancel(error)
+    } catch {}
+  }
+}
 
 /**
  * Builds a stable security-context discriminator for physical coordinator transport keys.
@@ -72,10 +105,13 @@ const securityContextKeyOf = ({ ssl = null, sasl = null } = {}) =>
  * `(coordinatorType, key)`.
  *
  * Slots exist only while at least one lease is active; physical transports exist only while at
- * least one slot binding references them. Forced discovery becomes authoritative at physical
- * `FindCoordinator` write (`onWrite`), revoking any queued superseded discovery probe before it
- * writes. Binding changes revoke only pending requests owned by the superseded binding so
- * independent keys sharing the same physical transport continue undisturbed.
+ * least one slot binding references them. Shared discovery and shared transport setup belong to
+ * the slot and transport respectively, while individual callers are fenced independently by
+ * their own lease, binding, producer generation fence, guard, and deadline. Forced discovery
+ * becomes authoritative after physical `FindCoordinator` transmission commits to the socket and
+ * in-flight table, revoking any queued superseded discovery probe without interleaving queue
+ * observers before `socket.write`. Binding changes revoke only pending requests owned by the
+ * superseded binding so independent keys sharing the same physical transport continue undisturbed.
  */
 module.exports = class CoordinatorRegistry {
   /**
@@ -146,6 +182,7 @@ module.exports = class CoordinatorRegistry {
       coordinatorType,
       key,
       active: true,
+      waiters: new Set(),
       get binding() {
         if (
           !this.active ||
@@ -167,7 +204,8 @@ module.exports = class CoordinatorRegistry {
 
   /**
    * Releases one lease idempotently. When the last lease on a slot is released, deletes the slot
-   * by identity, revokes unwritten discovery probes, and detaches its binding.
+   * by identity, revokes unwritten discovery probes, and detaches its binding. When other leases
+   * remain active on the slot, only waiters on this released lease are cancelled.
    * @param {object} lease
    * @returns {void}
    */
@@ -176,14 +214,13 @@ module.exports = class CoordinatorRegistry {
     lease.active = false
     const { slot } = lease
     slot.leases.delete(lease)
+    const reason = new KafkaJSConnectionError(
+      `Coordinator lease for ${slot.roleSpace} "${slot.key}" was released`
+    )
     if (slot.leases.size === 0) {
-      this.closeSlot(
-        slot,
-        new KafkaJSConnectionError(
-          `Coordinator lease for ${slot.roleSpace} "${slot.key}" was released`
-        )
-      )
+      this.closeSlot(slot, reason)
     }
+    cancelWaiters(lease.waiters, reason)
   }
 
   /**
@@ -197,8 +234,19 @@ module.exports = class CoordinatorRegistry {
    */
   invalidateBinding(lease, binding, error) {
     if (!lease || !lease.active || !binding) return false
-    const { slot } = lease
+    return this.invalidateSlotBinding(lease.slot, binding, error)
+  }
+
+  /**
+   * Slot-scoped binding invalidation used both by `invalidateBinding` and by shared discovery
+   * cleanup after a failed transport setup (independent of whether the initiating lease is still
+   * active).
+   * @private
+   */
+  invalidateSlotBinding(slot, binding, error) {
     if (
+      !slot ||
+      !binding ||
       binding.lifecycle !== this.lifecycle ||
       slot.closed ||
       this.slots.get(slot.slotKey) !== slot ||
@@ -221,8 +269,8 @@ module.exports = class CoordinatorRegistry {
 
   /**
    * Resolves a validated, connected coordinator binding for `lease`. Coalesces same-key lookups
-   * when `force` is false; when `force` is true, starts a fresh discovery attempt that becomes
-   * current at physical `FindCoordinator` write (`onWrite`).
+   * when `force` is false; when `force` is true, starts a fresh shared discovery attempt that
+   * becomes current once its physical `FindCoordinator` frame commits to the socket.
    * @param {object} lease
    * @param {object} [options]
    * @param {boolean} [options.force=false]
@@ -231,7 +279,8 @@ module.exports = class CoordinatorRegistry {
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
   async resolve(lease, { force = false, fence, guard } = {}) {
-    this.assertLeaseActive(lease, { fence, guard })
+    const callerGuard = composeGuards(fenceGuardOf(fence), guard)
+    this.assertLeaseActive(lease, { fence, guard: callerGuard })
     const { slot } = lease
 
     if (!force) {
@@ -240,10 +289,12 @@ module.exports = class CoordinatorRegistry {
         if (existing.transport.broker.isConnected()) {
           return existing
         }
-        await this.ensureTransportConnected(existing.transport, {
-          guard: composeGuards(this.bindingGuard(lease, existing), guard),
+        await this.waitForShared(this.ensureTransportConnected(existing.transport), {
+          lease,
+          binding: existing,
+          fence,
+          guard: callerGuard,
         })
-        this.assertLeaseActive(lease, { fence, guard })
         if (slot.binding === existing && existing.active && !existing.transport.retired) {
           return existing
         }
@@ -251,9 +302,11 @@ module.exports = class CoordinatorRegistry {
 
       const inflight = slot.currentAttempt
       if (inflight && !inflight.settled && !inflight.cancelled) {
-        const result = await inflight.promise
-        this.assertLeaseActive(lease, { fence, guard })
-        return result
+        return await this.waitForShared(inflight.promise, {
+          lease,
+          fence,
+          guard: callerGuard,
+        })
       }
     }
 
@@ -267,24 +320,26 @@ module.exports = class CoordinatorRegistry {
       cancelled: false,
       settled: false,
       supersededBy: null,
-      activeBroker: null,
+      activeProbe: null,
       promise: null,
     }
 
     slot.activeAttempts.add(attempt)
     slot.currentAttempt = attempt
-    attempt.promise = this.runDiscoveryAttempt(attempt, { lease, fence, guard })
+    attempt.promise = sharedSetup(() => this.runDiscoveryAttempt(attempt))
     attempt.promise.catch(() => {})
 
-    const result = await attempt.promise
-    this.assertLeaseActive(lease, { fence, guard })
-    return result
+    return await this.waitForShared(attempt.promise, {
+      lease,
+      fence,
+      guard: callerGuard,
+    })
   }
 
   /**
    * Executes one guarded coordinator RPC on `lease`'s bound width-1 transport, attaching the
-   * binding identity as the queue `owner` and composing the binding guard across connect, auth,
-   * encode, and final wire write.
+   * binding identity as the queue `owner` and composing the binding guard, producer fence, and
+   * caller guard across setup, auth, encode, and final wire write.
    * @template T
    * @param {object} lease
    * @param {(broker: Broker, binding: object) => Promise<T>} work
@@ -301,16 +356,20 @@ module.exports = class CoordinatorRegistry {
     work,
     { binding = null, guard = null, onWrite = null, force = false, fence } = {}
   ) {
-    this.assertLeaseActive(lease, { fence, guard })
+    const callerGuard = composeGuards(fenceGuardOf(fence), guard)
+    this.assertLeaseActive(lease, { fence, guard: callerGuard })
     const activeBinding = binding || (await this.resolve(lease, { force, fence, guard }))
-    const composedGuard = composeGuards(this.bindingGuard(lease, activeBinding), guard)
-    const refusal = composedGuard()
-    if (refusal) throw refusal
+    const composedGuard = composeGuards(this.bindingGuard(lease, activeBinding), callerGuard)
+    throwIfRefused(composedGuard)
 
     const { transport } = activeBinding
-    await this.ensureTransportConnected(transport, { guard: composedGuard })
-    const afterConnect = composedGuard()
-    if (afterConnect) throw afterConnect
+    await this.waitForShared(this.ensureTransportConnected(transport), {
+      lease,
+      binding: activeBinding,
+      fence,
+      guard: composedGuard,
+    })
+    throwIfRefused(composedGuard)
 
     return await withRequestAuthority(
       {
@@ -333,9 +392,10 @@ module.exports = class CoordinatorRegistry {
    * @param {object} [options]
    * @param {(frameLength?: number) => Error|null} [options.guard]
    * @param {() => void} [options.onWrite]
+   * @param {import('../producer/generation')} [options.fence]
    * @returns {Promise<T>}
    */
-  async sendBatch(entries, work, { guard = null, onWrite = null } = {}) {
+  async sendBatch(entries, work, { guard = null, onWrite = null, fence } = {}) {
     if (!Array.isArray(entries) || entries.length === 0) {
       throw new KafkaJSNonRetriableError('Coordinator batch send requires at least one entry')
     }
@@ -352,21 +412,24 @@ module.exports = class CoordinatorRegistry {
       }
     }
 
+    const callerGuard = composeGuards(fenceGuardOf(fence), guard)
     const guards = entries.map(({ lease, binding }) => this.bindingGuard(lease, binding))
     const batchGuard = (frameLength) => {
       for (const check of guards) {
         const refusal = check()
         if (refusal) return refusal
       }
-      return guard ? guard(frameLength) : null
+      return evaluateGuard(callerGuard, frameLength)
     }
 
-    const initialRefusal = batchGuard()
-    if (initialRefusal) throw initialRefusal
+    throwIfRefused(batchGuard)
 
-    await this.ensureTransportConnected(transport, { guard: batchGuard })
-    const afterConnect = batchGuard()
-    if (afterConnect) throw afterConnect
+    await this.waitForShared(this.ensureTransportConnected(transport), {
+      entries,
+      fence,
+      guard: batchGuard,
+    })
+    throwIfRefused(batchGuard)
 
     const owners = entries.map(({ binding }) => binding)
     return await withRequestAuthority(
@@ -393,7 +456,7 @@ module.exports = class CoordinatorRegistry {
     const slots = [...this.slots.values()]
     this.slots.clear()
     for (const slot of slots) {
-      this.closeSlot(slot, reason)
+      this.closeSlot(slot, reason, options)
     }
 
     const transports = [...this.transports.values()]
@@ -405,7 +468,9 @@ module.exports = class CoordinatorRegistry {
 
   /**
    * Disconnects and drains every live and already-draining coordinator transport, waiting for
-   * all drains to settle under `options.drainTimeout`.
+   * all drains to settle under `options.drainTimeout`. Each physical transport is retired at most
+   * once; an explicit `drainTimeout` shortens any already-running background drain without
+   * swallowing prior close failures.
    * @param {object} [options]
    * @param {number} [options.drainTimeout]
    * @returns {Promise<void>}
@@ -413,48 +478,63 @@ module.exports = class CoordinatorRegistry {
   async disconnect(options) {
     this.lifecycle += 1
     const reason = new KafkaJSConnectionError('Cluster disconnected')
+    const alreadyDraining = new Set(this.draining.keys())
+
     const slots = [...this.slots.values()]
     this.slots.clear()
     for (const slot of slots) {
-      this.closeSlot(slot, reason)
+      this.closeSlot(slot, reason, options)
     }
 
-    const transports = new Set([...this.transports.values(), ...this.draining.keys()])
+    const liveTransports = [...this.transports.values()]
     this.transports.clear()
+    for (const transport of liveTransports) {
+      this.retireTransport(transport, options)
+    }
 
-    const args = options ? [options] : []
-    const drains = [...transports].map((transport) => {
-      transport.retired = true
-      const drain = (async () => transport.broker.retire(...args))()
-      this.trackDrain(transport, drain)
-      return drain
-    })
+    const settlements = []
+    if (options?.drainTimeout !== undefined) {
+      for (const transport of alreadyDraining) {
+        const complete = this.reserveDrain(transport)
+        const shorten = complete((async () => transport.broker.disconnect(options))())
+        shorten
+          .catch((error) => {
+            transport.drainFailure ??= { reason: error }
+          })
+          .catch(() => {})
+        settlements.push(shorten)
+      }
+    }
 
-    await Promise.all([...transports].map((transport) => this.draining.get(transport)))
-    const failure = (await Promise.allSettled(drains)).find(({ status }) => status === 'rejected')
+    const allTransports = new Set([...alreadyDraining, ...this.draining.keys()])
+    await Promise.all([...allTransports].map((transport) => this.draining.get(transport)))
+    for (const transport of allTransports) {
+      if (transport.drainPromise) {
+        settlements.push(transport.drainPromise)
+      }
+    }
+    const settled = await Promise.allSettled(settlements)
+    const failure = settled.find(({ status }) => status === 'rejected')
     if (failure) throw failure.reason
+    for (const transport of allTransports) {
+      if (transport.drainFailure) {
+        throw transport.drainFailure.reason
+      }
+    }
   }
 
   /**
-   * Runs outer retry loop for one discovery attempt: raw `FindCoordinator` discovery, answer
-   * validation, physical binding publication, and width-1 coordinator transport setup.
+   * Runs outer retry loop for one shared slot discovery attempt: raw `FindCoordinator`
+   * discovery, answer validation, physical binding publication, and width-1 coordinator
+   * transport setup. Runs outside any individual caller's deadline, fence, or lease authority.
    * @private
    */
-  async runDiscoveryAttempt(attempt, { lease, fence, guard }) {
+  async runDiscoveryAttempt(attempt) {
     const { slot } = attempt
     const isSlotAlive = () =>
       this.lifecycle === attempt.lifecycle && !slot.closed && this.slots.get(slot.slotKey) === slot
 
     const attemptGuard = () => {
-      const callerRefusal = guard?.()
-      if (callerRefusal) return callerRefusal
-      if (fence?.closed) {
-        try {
-          fence.check()
-        } catch (error) {
-          return error
-        }
-      }
       if (attempt.cancelled || !isSlotAlive()) {
         return new KafkaJSConnectionError(
           `Coordinator discovery for ${slot.roleSpace} "${slot.key}" was cancelled`
@@ -468,28 +548,41 @@ module.exports = class CoordinatorRegistry {
       return null
     }
 
-    const onPhysicalWrite = () => {
+    const createOnPhysicalWrite = (probe) => () => {
       const refusal = attemptGuard()
       if (refusal) throw refusal
-      attempt.written = true
-      slot.writtenAttempt = attempt
-      slot.currentAttempt = attempt
-      for (const other of slot.activeAttempts) {
-        if (other === attempt || other.settled) continue
-        other.supersededBy = attempt
-        if (!other.written && other.activeBroker) {
-          other.activeBroker.revokePending(
-            other,
-            new KafkaJSConnectionError(
-              `Coordinator discovery for ${slot.roleSpace} "${slot.key}" was superseded`
-            )
+
+      // Return post-write commit so ownership promotion and pending revocation run synchronously
+      // only AFTER socket.write succeeds and the request is registered in `inflight`.
+      return () => {
+        probe.written = true
+        attempt.written = true
+        slot.writtenAttempt = attempt
+        slot.currentAttempt = attempt
+
+        const toRevoke = []
+        for (const other of slot.activeAttempts) {
+          if (other === attempt || other.settled) continue
+          other.supersededBy = attempt
+          const otherProbe = other.activeProbe
+          if (otherProbe && !otherProbe.written && otherProbe.broker) {
+            toRevoke.push({ broker: otherProbe.broker, owner: otherProbe })
+          }
+        }
+
+        if (toRevoke.length > 0) {
+          const reason = new KafkaJSConnectionError(
+            `Coordinator discovery for ${slot.roleSpace} "${slot.key}" was superseded`
           )
+          for (const { broker, owner } of toRevoke) {
+            broker.revokePending(owner, reason)
+          }
         }
       }
     }
 
     try {
-      return await this.cluster.retryFor(fence)(async (bail, retryCount, retryTime) => {
+      return await this.cluster.retryFor()(async (bail, retryCount, retryTime) => {
         if (attempt.supersededBy) {
           return await this.followWinner(attempt)
         }
@@ -498,27 +591,19 @@ module.exports = class CoordinatorRegistry {
 
         try {
           const { coordinator } = await this.discoverMetadata(attempt, {
-            fence,
             attemptGuard,
-            onPhysicalWrite,
+            createOnPhysicalWrite,
           })
 
           if (attempt.supersededBy) {
             return await this.followWinner(attempt)
           }
 
-          fence?.check()
-          checked(null)
-
           if (!isValidCoordinator(coordinator)) {
             throw new KafkaJSError(
               `FindCoordinator response names an unusable coordinator: node ${coordinator?.nodeId} at ${coordinator?.host}:${coordinator?.port}`,
               { retriable: true }
             )
-          }
-
-          if (!attempt.written) {
-            onPhysicalWrite()
           }
 
           if (!this.canPublish(attempt)) {
@@ -533,15 +618,14 @@ module.exports = class CoordinatorRegistry {
           }
 
           const binding = this.publishBinding(slot, coordinator)
-          const setupGuard = composeGuards(this.bindingGuard(lease, binding), attemptGuard)
           try {
-            await this.ensureTransportConnected(binding.transport, { guard: setupGuard })
+            await this.ensureTransportConnected(binding.transport)
           } catch (setupError) {
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
             }
             if (this.canPublish(attempt)) {
-              this.invalidateBinding(lease, binding, setupError)
+              this.invalidateSlotBinding(slot, binding, setupError)
             }
             throw setupError
           }
@@ -563,24 +647,21 @@ module.exports = class CoordinatorRegistry {
             return await this.followWinner(attempt)
           }
 
-          fence?.check()
-          checked(null)
-
           if (attempt.cancelled || !isSlotAlive()) {
             return bail(error)
           }
 
           if (
-            error.name === 'KafkaJSBrokerNotFound' ||
-            error.type === 'GROUP_COORDINATOR_NOT_AVAILABLE'
+            error?.name === 'KafkaJSBrokerNotFound' ||
+            error?.type === 'GROUP_COORDINATOR_NOT_AVAILABLE'
           ) {
-            this.logger.debug(`${error.message}, refreshing metadata and trying again...`, {
+            this.logger.debug(`${error?.message}, refreshing metadata and trying again...`, {
               groupId: slot.key,
               coordinatorType: slot.coordinatorType,
               retryCount,
               retryTime,
             })
-            await this.cluster.refreshMetadataBestEffort(fence)
+            await this.cluster.refreshMetadataBestEffort()
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
             }
@@ -588,8 +669,8 @@ module.exports = class CoordinatorRegistry {
           }
 
           if (
-            error.name !== 'KafkaJSGroupCoordinatorNotFound' &&
-            (error.code === 'ECONNREFUSED' || error.retriable === true)
+            error?.name !== 'KafkaJSGroupCoordinatorNotFound' &&
+            (error?.code === 'ECONNREFUSED' || error?.retriable === true)
           ) {
             throw error
           }
@@ -599,7 +680,7 @@ module.exports = class CoordinatorRegistry {
       })
     } finally {
       attempt.settled = true
-      attempt.activeBroker = null
+      attempt.activeProbe = null
       slot.activeAttempts.delete(attempt)
       if (slot.currentAttempt === attempt) {
         slot.currentAttempt = null
@@ -609,10 +690,12 @@ module.exports = class CoordinatorRegistry {
 
   /**
    * Raw `FindCoordinator` peer probe preserving peer order, seed-only fallback, refusal/lastError
-   * attribution, and inner `GROUP_COORDINATOR_NOT_AVAILABLE` retry semantics.
+   * attribution, and inner `GROUP_COORDINATOR_NOT_AVAILABLE` retry semantics. Tracks owner and
+   * write state per physical probe so retry probes remain revocable even after an earlier probe
+   * in the same attempt wrote and failed.
    * @private
    */
-  async discoverMetadata(attempt, { fence, attemptGuard, onPhysicalWrite }) {
+  async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite }) {
     const { slot } = attempt
     const { key: groupId, coordinatorType } = slot
     let lastError
@@ -622,35 +705,32 @@ module.exports = class CoordinatorRegistry {
       if (attempt.supersededBy || attempt.cancelled) {
         return ABORTED
       }
-      return await this.cluster.retryFor(fence)(async (bail, retryCount, retryTime) => {
+      return await this.cluster.retryFor()(async (bail, retryCount, retryTime) => {
         try {
           if (attempt.supersededBy || attempt.cancelled) {
             return ABORTED
           }
-          fence?.check()
-          checked(null)
 
-          attempt.activeBroker = broker
+          const probe = { attempt, broker, written: false }
+          attempt.activeProbe = probe
           let brokerMetadata
           try {
             brokerMetadata = await broker.findGroupCoordinator({
               groupId,
               coordinatorType,
               guard: attemptGuard,
-              [ON_WRITE]: onPhysicalWrite,
-              [OWNER]: attempt,
+              [ON_WRITE]: createOnPhysicalWrite(probe),
+              [OWNER]: probe,
             })
           } finally {
-            if (attempt.activeBroker === broker) {
-              attempt.activeBroker = null
+            if (attempt.activeProbe === probe) {
+              attempt.activeProbe = null
             }
           }
 
           if (attempt.supersededBy || attempt.cancelled) {
             return ABORTED
           }
-          fence?.check()
-          checked(null)
           this.logger.debug('Found group coordinator', {
             broker: brokerMetadata.host,
             nodeId: brokerMetadata.coordinator?.nodeId,
@@ -660,8 +740,6 @@ module.exports = class CoordinatorRegistry {
           if (attempt.supersededBy || attempt.cancelled) {
             return ABORTED
           }
-          fence?.check()
-          checked(null)
           this.logger.debug('Tried to find group coordinator', {
             nodeId,
             groupId,
@@ -676,7 +754,7 @@ module.exports = class CoordinatorRegistry {
             refusal = error
           }
 
-          if (error.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
+          if (error?.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
             this.logger.debug('Group coordinator not available, retrying...', {
               nodeId,
               retryCount,
@@ -692,22 +770,18 @@ module.exports = class CoordinatorRegistry {
 
     let brokerMetadata
     if (this.cluster.brokerPool.getNodeIds().length > 0) {
-      brokerMetadata = await this.cluster.brokerPool
-        .withBroker(findCoordinator, ...fenceArgs(fence))
-        .catch((error) => {
-          if (attempt.supersededBy || attempt.cancelled) throw error
-          if (refusal === undefined || !isConnectionFailure(error)) throw error
-          return null
-        })
+      brokerMetadata = await this.cluster.brokerPool.withBroker(findCoordinator).catch((error) => {
+        if (attempt.supersededBy || attempt.cancelled) throw error
+        if (refusal === undefined || !isConnectionFailure(error)) throw error
+        return null
+      })
     } else {
-      const broker = await this.cluster.brokerPool.findConnectedBroker(...fenceArgs(fence))
+      const broker = await this.cluster.brokerPool.findConnectedBroker()
       brokerMetadata = await findCoordinator({
         nodeId: broker.nodeId,
         broker,
       }).catch((error) => {
         if (attempt.supersededBy || attempt.cancelled) throw error
-        fence?.check()
-        checked(null)
         if (
           error instanceof KafkaJSConnectionError ||
           error instanceof KafkaJSRequestTimeoutError
@@ -721,7 +795,7 @@ module.exports = class CoordinatorRegistry {
 
     if (brokerMetadata === ABORTED || attempt.supersededBy || attempt.cancelled) {
       throw (
-        attemptGuard() ||
+        evaluateGuard(attemptGuard) ||
         new KafkaJSConnectionError(
           `Coordinator discovery for ${slot.roleSpace} "${slot.key}" was superseded`
         )
@@ -762,6 +836,7 @@ module.exports = class CoordinatorRegistry {
   canPublish(attempt) {
     return (
       this.lifecycle === attempt.lifecycle &&
+      attempt.written &&
       !attempt.cancelled &&
       !attempt.supersededBy &&
       !attempt.slot.closed &&
@@ -807,6 +882,7 @@ module.exports = class CoordinatorRegistry {
       port,
       transport,
       active: true,
+      waiters: new Set(),
     }
 
     transport.refs.add(binding)
@@ -874,99 +950,219 @@ module.exports = class CoordinatorRegistry {
       broker,
       refs: new Set(),
       retired: false,
+      connectPromise: null,
+      drainPromise: null,
+      drainFailure: null,
     }
     this.transports.set(key, transport)
     return transport
   }
 
   /**
-   * Connects a coordinator transport lazily with coalescing through `Broker#connect`.
+   * Connects a coordinator transport lazily with coalescing at the physical transport level
+   * (outside any individual caller's lease, binding, fence, guard, or deadline).
    * @private
    */
-  async ensureTransportConnected(transport, { guard } = {}) {
-    const refusal = guard?.()
-    if (refusal) throw refusal
+  ensureTransportConnected(transport) {
     if (transport.retired || transport.lifecycle !== this.lifecycle) {
-      throw new KafkaJSConnectionError('Coordinator transport was retired', {
-        broker: `${transport.host}:${transport.port}`,
-      })
+      return Promise.reject(
+        new KafkaJSConnectionError('Coordinator transport was retired', {
+          broker: `${transport.host}:${transport.port}`,
+        })
+      )
     }
 
     if (transport.broker.isConnected()) {
-      return
+      return Promise.resolve()
     }
 
-    await transport.broker.connect(guard ? { guard } : {})
+    if (transport.connectPromise) {
+      return transport.connectPromise
+    }
 
-    const after = guard?.()
-    if (after) throw after
-    if (transport.retired || transport.lifecycle !== this.lifecycle) {
-      throw new KafkaJSConnectionError('Coordinator transport was retired', {
-        broker: `${transport.host}:${transport.port}`,
+    const connectPromise = sharedSetup(async () => {
+      try {
+        await transport.broker.connect({ guard: this.transportGuard(transport) })
+        if (transport.retired || transport.lifecycle !== this.lifecycle) {
+          throw new KafkaJSConnectionError('Coordinator transport was retired', {
+            broker: `${transport.host}:${transport.port}`,
+          })
+        }
+      } finally {
+        if (transport.connectPromise === connectPromise) {
+          transport.connectPromise = null
+        }
+      }
+    })
+    connectPromise.catch(() => {})
+    transport.connectPromise = connectPromise
+    return connectPromise
+  }
+
+  /**
+   * Waits for a shared discovery or transport-setup promise under an individual caller's own
+   * lease, binding, producer fence, guard, and deadline so caller cancellation never aborts or
+   * poisons the shared work for coalesced peers.
+   * @private
+   */
+  async waitForShared(
+    promise,
+    { lease = null, binding = null, entries = null, fence = null, guard = null } = {}
+  ) {
+    const checkCaller = () => {
+      if (lease) {
+        this.assertLeaseActive(lease, { fence, guard })
+      } else {
+        fence?.check()
+        checked(null)
+        throwIfRefused(guard)
+      }
+      if (binding) {
+        throwIfRefused(this.bindingGuard(lease, binding))
+      }
+    }
+
+    checkCaller()
+
+    const waiterSets = []
+    if (lease?.waiters) waiterSets.push(lease.waiters)
+    if (binding?.waiters) waiterSets.push(binding.waiters)
+    if (entries) {
+      for (const entry of entries) {
+        if (entry.lease?.waiters) waiterSets.push(entry.lease.waiters)
+        if (entry.binding?.waiters) waiterSets.push(entry.binding.waiters)
+      }
+    }
+
+    const awaitWithLocalCancel = () => {
+      if (waiterSets.length === 0) {
+        return promise
+      }
+      return new Promise((resolve, reject) => {
+        let done = false
+        const cleanup = () => {
+          for (const set of waiterSets) {
+            set.delete(onCancel)
+          }
+        }
+        const onCancel = (error) => {
+          if (done) return
+          done = true
+          cleanup()
+          reject(error)
+        }
+        for (const set of waiterSets) {
+          set.add(onCancel)
+        }
+        Promise.resolve(promise).then(
+          (value) => {
+            if (done) return
+            done = true
+            cleanup()
+            resolve(value)
+          },
+          (error) => {
+            if (done) return
+            done = true
+            cleanup()
+            reject(error)
+          }
+        )
       })
     }
+
+    const fenced = () => (fence ? fence.wait(awaitWithLocalCancel()) : awaitWithLocalCancel())
+    const value = await waitOf(fenced)
+    checkCaller()
+    return value
   }
 
   /**
    * Closes a slot by identity, revoking all unwritten discovery probes and detaching its binding.
    * @private
    */
-  closeSlot(slot, reason) {
+  closeSlot(slot, reason, retireOptions) {
     if (slot.closed) return
     slot.closed = true
     if (this.slots.get(slot.slotKey) === slot) {
       this.slots.delete(slot.slotKey)
     }
 
+    const toRevoke = []
     for (const attempt of slot.activeAttempts) {
       attempt.cancelled = true
-      if (!attempt.written && attempt.activeBroker) {
-        attempt.activeBroker.revokePending(attempt, reason)
+      const probe = attempt.activeProbe
+      if (probe && !probe.written && probe.broker) {
+        toRevoke.push({ broker: probe.broker, owner: probe })
       }
     }
     slot.currentAttempt = null
 
+    const leases = [...slot.leases]
+    slot.leases.clear()
+    for (const lease of leases) {
+      lease.active = false
+    }
+
     const binding = slot.binding
     slot.binding = null
     if (binding) {
-      this.detachBinding(binding, reason)
+      this.detachBinding(binding, reason, retireOptions)
+    }
+
+    for (const { broker, owner } of toRevoke) {
+      broker.revokePending(owner, reason)
+    }
+
+    for (const lease of leases) {
+      cancelWaiters(lease.waiters, reason)
     }
   }
 
   /**
-   * Detaches one binding: marks it inactive, revokes only its pending requests on its physical
-   * transport, drops its transport reference, and retires the transport when its last reference
-   * is released.
+   * Detaches one binding: marks it inactive, cancels waiters on it, revokes only its pending
+   * requests on its physical transport, drops its transport reference, and retires the transport
+   * when its last reference is released.
    * @private
    */
-  detachBinding(binding, error) {
+  detachBinding(binding, error, retireOptions) {
     if (!binding.active) return
     binding.active = false
+    cancelWaiters(binding.waiters, error)
     const { transport } = binding
     transport.broker.revokePending(binding, error)
     transport.refs.delete(binding)
     if (transport.refs.size === 0) {
-      this.retireTransport(transport)
+      this.retireTransport(transport, retireOptions)
     }
   }
 
   /**
-   * Retires an unreferenced physical transport and drains it in the background while tracking the
-   * drain promise for `disconnect()`.
+   * Retires an unreferenced physical transport once and drains it in the background while
+   * reserving its drain record BEFORE removing it from the live map or starting `broker.retire`,
+   * so any synchronous reentrant `disconnect()` triggered by a drain log sink sees and awaits it.
    * @private
    */
   retireTransport(transport, options) {
+    if (transport.retired) {
+      if (this.transports.get(transport.key) === transport) {
+        this.transports.delete(transport.key)
+      }
+      return
+    }
+    transport.retired = true
+    const complete = this.reserveDrain(transport)
     if (this.transports.get(transport.key) === transport) {
       this.transports.delete(transport.key)
     }
-    if (transport.retired) return
-    transport.retired = true
 
     const drainOptions = options ?? { drainTimeout: this.drainTimeout }
     const drain = (async () => transport.broker.retire(drainOptions))()
-    this.trackDrain(transport, drain)
+    transport.drainPromise = drain
+    complete(drain)
     drain
       .catch((error) => {
+        transport.drainFailure ??= { reason: error }
         try {
           this.logger.warn('Closing a retired coordinator transport failed', {
             broker: `${transport.host}:${transport.port}`,
@@ -975,6 +1171,25 @@ module.exports = class CoordinatorRegistry {
         } catch {}
       })
       .catch(() => {})
+  }
+
+  /**
+   * Records a drain in `this.draining` before teardown starts so synchronous reentrant
+   * `disconnect()` callbacks always observe and await it.
+   * @private
+   */
+  reserveDrain(transport) {
+    let complete
+    this.trackDrain(
+      transport,
+      new Promise((resolve) => {
+        complete = resolve
+      })
+    )
+    return (drain) => {
+      complete(drain)
+      return drain
+    }
   }
 
   /**
@@ -987,6 +1202,20 @@ module.exports = class CoordinatorRegistry {
       }
     })
     this.draining.set(transport, all)
+  }
+
+  /**
+   * @private
+   */
+  transportGuard(transport) {
+    return () => {
+      if (transport.retired || transport.lifecycle !== this.lifecycle) {
+        return new KafkaJSConnectionError('Coordinator transport was retired', {
+          broker: `${transport.host}:${transport.port}`,
+        })
+      }
+      return null
+    }
   }
 
   /**
@@ -1019,8 +1248,7 @@ module.exports = class CoordinatorRegistry {
   assertLeaseActive(lease, { fence, guard } = {}) {
     fence?.check()
     checked(null)
-    const refusal = guard?.()
-    if (refusal) throw refusal
+    throwIfRefused(guard)
     if (
       !lease ||
       !lease.active ||
