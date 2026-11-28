@@ -10543,6 +10543,7 @@
         "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state reports the refused automatic commit of a successful sibling when partition 1 fails retriably in the same round",
         "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state reports a sibling\u2019s terminal automatic-commit denial after a queued recoverable loss rejoin, before redelivery",
         "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state drops a sibling\u2019s stale local commit refusal after a queued recoverable loss rejoin",
+        "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state drops an obsolete GROUP_AUTHORIZATION_FAILED from a replaced membership while keeping a sibling\u2019s current TOPIC_AUTHORIZATION_FAILED across a recoverable loss rejoin",
         "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state reports the join retrier exhaustion unchanged, with no Fetch after the rejoin starts",
         "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state retries a refused metadata refresh between SyncGroup and acceptance, with no Fetch in between",
         "src/consumer/__tests__/terminalCauses.spec.js \u203a Consumer > partition handler retry state shares the foreground recovery retry allowance between an escaped join failure and a refused metadata refresh",

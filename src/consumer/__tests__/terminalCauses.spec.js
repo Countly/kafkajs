@@ -1,5 +1,6 @@
 const ConsumerGroup = require('../consumerGroup')
 const Runner = require('../runner')
+const { stampOwnership } = require('../rebalanceErrorContract')
 const { MemberAssignment } = require('../assignerProtocol')
 const {
   KafkaJSError,
@@ -948,6 +949,65 @@ describe('Consumer > partition handler retry state', () => {
       expect(run.crashes).toEqual([])
       expect(calls[0]).toBe(2)
       await closeClean(run)
+    } finally {
+      gate.resolve()
+    }
+  })
+
+  it('drops an obsolete GROUP_AUTHORIZATION_FAILED from a replaced membership while keeping a sibling’s current TOPIC_AUTHORIZATION_FAILED across a recoverable loss rejoin', async () => {
+    const gate = deferred()
+    const obsolete = stampOwnership(protocolError(30), 0)
+    const denied = protocolError(29)
+    const policy = jest.fn(async () => false)
+    const calls = [0, 0]
+    let obsoleteThrown = false
+    const run = await startRetryRun(
+      'eager',
+      'eachBatch',
+      async (_payload, partition) => {
+        calls[partition]++
+        if (partition === 0) return
+        await gate.promise
+      },
+      {
+        partitions: [0, 1],
+        records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+        prepare: ({ coordinator }) => {
+          coordinator.offsetCommit
+            .mockImplementationOnce(async () => {
+              obsoleteThrown = true
+              throw obsolete
+            })
+            .mockImplementationOnce(async () => {
+              throw denied
+            })
+        },
+        retry: { retries: 3, restartOnFailure: policy },
+        run: { partitionsConsumedConcurrently: 2 },
+      }
+    )
+    const events = []
+    run.consumer.on(run.consumer.events.GROUP_JOIN, () => events.push('GROUP_JOIN'))
+    run.consumer.on(run.consumer.events.CRASH, () => events.push('CRASH'))
+    try {
+      await advanceUntil(() => obsoleteThrown && calls[1] === 1, 5000)
+      expect(run.runner.roundLoopError).toBeNull()
+      run.runner.rebalanceCoordinator.requestRejoin({
+        kind: 'lost',
+        reason: 'lost',
+        error: protocolError(22),
+      })
+      gate.resolve()
+      await advanceUntil(() => run.crashes.length > 0, 5000)
+
+      expect(events).toEqual(['GROUP_JOIN', 'CRASH'])
+      expect(run.crashes).toHaveLength(1)
+      expect(run.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(inCauseChain(run.crashes[0].error, denied)).toBe(true)
+      expect(inCauseChain(run.crashes[0].error, obsolete)).toBe(false)
+      expect(calls).toEqual([1, 1])
+      expect(run.crashes[0].restart).toBe(false)
+      expect(policy).toHaveBeenCalledTimes(1)
     } finally {
       gate.resolve()
     }

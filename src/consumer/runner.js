@@ -551,6 +551,7 @@ module.exports = class Runner extends EventEmitter {
 
       const pending = coordinator.takeVerdict()
       const group = this.consumerGroup
+      const alreadyObsolete = Boolean(failure && obsoleteOwnership(group.ownership, failure.error))
       const fetchVerdict = failure && coordinator.classify(failure.error, REBALANCE_PATHS.FETCH)
       let verdict = fetchVerdict ? coordinator.mergeVerdict(pending, fetchVerdict) : pending
       const independent = []
@@ -575,6 +576,7 @@ module.exports = class Runner extends EventEmitter {
       if (result.error) return bail(markHandlerCrash(result.error))
       const loopError =
         failure &&
+        !alreadyObsolete &&
         !fetchVerdict &&
         (!verdict || handlers.length || !createRetry.isRetriable(failure.error)) &&
         !isObsoleteLoopError(failure.error, group)
@@ -1360,6 +1362,19 @@ module.exports = class Runner extends EventEmitter {
   }
 
   /**
+   * Keeps the first non-obsolete non-handler error of a drained round so an obsolete answer from
+   * a replaced membership cannot hide a current sibling failure.
+   * @private
+   * @param {Error} error
+   * @returns {void}
+   */
+  recordRoundLoopError(error) {
+    if (this.roundHandlerFailures && !obsoleteOwnership(this.consumerGroup.ownership, error)) {
+      this.roundLoopError ??= { error }
+    }
+  }
+
+  /**
    * Decides whether one node's failed Fetch stays on that node's fetcher. It does when the fetch
    * loop would ride the error out (`rideOutage`) and would not first turn it into a rebalance or
    * drop it as an answer for a replaced membership, or find a verdict already waiting. Everything
@@ -1373,7 +1388,7 @@ module.exports = class Runner extends EventEmitter {
    */
   fetchRetryDelay(error, nodeId) {
     const delay = this.fetchOutageDelay(error, nodeId)
-    if (delay === undefined && this.roundHandlerFailures) this.roundLoopError ??= { error }
+    if (delay === undefined) this.recordRoundLoopError(error)
     return delay
   }
 
@@ -2283,9 +2298,9 @@ module.exports = class Runner extends EventEmitter {
       await onBatch(batch)
     } catch (error) {
       // The worker queue and the fetch manager keep only one rejection; the round keeps the first
-      // non-handler one beside the collected handler failures, whatever the batch order.
-      if (captureDelivery && this.roundHandlerFailures && !error?.[HANDLER_DELIVERY]) {
-        this.roundLoopError ??= { error }
+      // non-obsolete non-handler one beside the collected handler failures, whatever the order.
+      if (captureDelivery && !error?.[HANDLER_DELIVERY]) {
+        this.recordRoundLoopError(error)
       }
       throw error
     } finally {
