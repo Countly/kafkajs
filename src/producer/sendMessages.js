@@ -13,9 +13,8 @@ const {
   KafkaJSTransactionAbortableError,
   KafkaJSRecordTooLargeError,
   KafkaJSProducerClosedError,
-  constructedClassificationOf,
-  setDiagnosticMetadata,
 } = require('../errors')
+const { constructedClassificationOf, setDiagnosticMetadata } = require('../errorMetadata')
 const PartitionOrder = require('./partitionOrder')
 const { staleMetadata } = require('../protocol/error')
 const { RETRIABLE_CATEGORIES } = require('../protocol/errorCategories')

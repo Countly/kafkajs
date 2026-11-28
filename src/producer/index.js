@@ -22,8 +22,8 @@ const {
   KafkaJSProducerClosedError,
   KafkaJSTimeout,
   KafkaJSTransactionAbortableError,
-  diagnosticMetadataOf,
 } = require('../errors')
+const { diagnosticMetadataOf } = require('../errorMetadata')
 const {
   IN_TRANSACTION,
   READY,
