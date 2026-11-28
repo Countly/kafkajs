@@ -1093,6 +1093,8 @@ module.exports = class Connection {
    *                         the response guard, the throttle and parse, so a caller refused after
    *                         the broker answered cannot hide what the broker accepted
    * @param {boolean} [protocol.establishedOnly=false] refuse any authentication start or refresh
+   * @param {*|Array<*>|null} [protocol.owner=null] internal attempt or binding identity (or array
+   *                         of identities) for pending queue revocation
    * @returns {Promise<data>} where data is the return of "response#parse"
    */
   async send({
@@ -1105,6 +1107,7 @@ module.exports = class Connection {
     onWrite = null,
     onDecoded = null,
     establishedOnly = false,
+    owner = null,
   }) {
     if (establishedOnly) {
       const authority = guard
@@ -1143,7 +1146,8 @@ module.exports = class Connection {
           writeGuard,
           telemetrySink,
           telemetrySlot,
-          onWrite
+          onWrite,
+          owner
         )
 
       let queued
@@ -1243,6 +1247,10 @@ module.exports = class Connection {
     if (!this.isAuthenticated() && isAuthenticatedRequest(request)) {
       if (this.authenticationOwner) await this[PRIVATE.AUTHENTICATE]({ requestGuard: guard })
       else await this[PRIVATE.AUTHENTICATE]()
+      if (guard) {
+        const refusal = guard()
+        if (refusal) throw refusal
+      }
     }
 
     currentDeadline()?.check()
@@ -1285,6 +1293,7 @@ module.exports = class Connection {
    * @param {object|null} telemetrySink collector captured at send entry
    * @param {object|null} telemetrySlot slot captured before authentication and encoding
    * @param {(() => void)|null} onWrite private transmission commit, after the final guard
+   * @param {*|Array<*>|null} owner internal attempt or binding identity for pending revocation
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }} `answered` settles with the response frame; wrapped so that waiting
    *   for the push does not wait for the response
@@ -1296,7 +1305,8 @@ module.exports = class Connection {
     guard,
     telemetrySink,
     telemetrySlot,
-    onWrite
+    onWrite,
+    owner = null
   ) {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
@@ -1316,6 +1326,7 @@ module.exports = class Connection {
           expectResponse,
           requestTimeout,
           guard,
+          owner,
           frameLength: requestPayload.buffer.length,
           telemetrySink,
           telemetrySlot,
@@ -1330,6 +1341,18 @@ module.exports = class Connection {
     })
 
     return { answered }
+  }
+
+  /**
+   * Detaches and rejects every unwritten pending request owned by `owner` on this connection's
+   * request queue.
+   * @public
+   * @param {*} owner internal attempt or binding identity
+   * @param {Error} error authoritative unwritten rejection reason
+   * @returns {number} number of pending requests detached and rejected
+   */
+  revokePending(owner, error) {
+    return this.requestQueue.revokePending(owner, error)
   }
 
   /**

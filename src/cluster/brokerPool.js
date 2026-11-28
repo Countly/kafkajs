@@ -185,7 +185,9 @@ module.exports = class BrokerPool {
     metadataClusterCheck,
     metadataRecoveryRebootstrapTriggerMs,
     drainTimeout,
+    onRebootstrap = null,
   }) {
+    this.onRebootstrap = onRebootstrap
     this.captureTopics = captureTopics
     this.dropTopic = dropTopic
     this.isNewTarget = isNewTarget
@@ -337,6 +339,7 @@ module.exports = class BrokerPool {
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
         // Routing listeners wake only once nothing of the old cluster is left to route to.
+        this.onRebootstrap?.()
         this.metadataCache.clear()
         this.logger.warn('Rebootstrapping the client from the configured broker list', { reason })
         this.emit(CLUSTER_REBOOTSTRAP, { reason })
@@ -392,6 +395,16 @@ module.exports = class BrokerPool {
    */
   retryFor(fence) {
     return fence ? createRetry({ ...this.retryOptions, fence }) : this.retrier
+  }
+
+  /**
+   * Returns this client's shared `NodeSetupStates`, initializing it from `policy` on first use.
+   * @param {import('../network/connectionSetup').ConnectionSetupPolicy} policy
+   * @returns {NodeSetupStates}
+   */
+  ensureSetupStates(policy) {
+    if (!this.setupStates) this.setupStates = new NodeSetupStates(policy)
+    return this.setupStates
   }
 
   /** Reconciles eligible endpoints while retaining active attempts. @returns {void} */

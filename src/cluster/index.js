@@ -2,6 +2,7 @@ const Broker = require('../broker')
 const { checked, waitOf, shareMetadata, retrierOf, sharedSetup } = require('../admin/deadline')
 const describeThrown = require('../network/describeThrown')
 const BrokerPool = require('./brokerPool')
+const CoordinatorRegistry = require('./coordinatorRegistry')
 const MetadataCache = require('./metadataCache')
 const { joinDeadlineError, isFatalTopicError } = require('../consumer/rebalanceErrorContract')
 const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
@@ -295,6 +296,14 @@ module.exports = class Cluster {
       metadataClusterCheck,
       metadataRecoveryRebootstrapTriggerMs,
       drainTimeout: requestTimeout,
+      onRebootstrap: () => this.coordinatorRegistry.reset(),
+    })
+    this.coordinatorRegistry = new CoordinatorRegistry({
+      cluster: this,
+      logger: this.rootLogger,
+      ssl,
+      sasl,
+      drainTimeout: requestTimeout,
     })
     this.committedOffsetsByGroup = offsets
     this.operationsByGroup = operations
@@ -531,7 +540,13 @@ module.exports = class Cluster {
   async disconnect(options) {
     this.cancelPendingBootstrapResolution()
     try {
-      await this.brokerPool.disconnect(...(options ? [options] : []))
+      const args = options ? [options] : []
+      const results = await Promise.allSettled([
+        this.brokerPool.disconnect(...args),
+        this.coordinatorRegistry.disconnect(...args),
+      ])
+      const failure = results.find(({ status }) => status === 'rejected')
+      if (failure) throw failure.reason
     } finally {
       for (const groupId of this.groupEntries.keys()) this.groupRegistry.release(groupId, this)
       this.groupEntries.clear()
@@ -1762,6 +1777,63 @@ module.exports = class Cluster {
         bail(e)
       }
     })
+  }
+
+  /**
+   * Acquires an internal coordinator lease for `(coordinatorType, key)`.
+   * @param {object} params
+   * @param {import("../protocol/coordinatorTypes").CoordinatorType} [params.coordinatorType=0]
+   * @param {string} params.key
+   * @returns {object}
+   */
+  acquireCoordinatorLease({ coordinatorType = COORDINATOR_TYPES.GROUP, key }) {
+    return this.coordinatorRegistry.acquireLease({ coordinatorType, key })
+  }
+
+  /**
+   * Resolves a validated, connected coordinator binding for `lease`.
+   * @param {object} lease
+   * @param {object} [options]
+   * @returns {Promise<object>}
+   */
+  resolveCoordinator(lease, options) {
+    return this.coordinatorRegistry.resolve(lease, options)
+  }
+
+  /**
+   * Invalidates `binding` when it still matches `lease`'s active slot and lifecycle.
+   * @param {object} lease
+   * @param {object} binding
+   * @param {Error} [error]
+   * @returns {boolean}
+   */
+  invalidateCoordinatorBinding(lease, binding, error) {
+    return this.coordinatorRegistry.invalidateBinding(lease, binding, error)
+  }
+
+  /**
+   * Sends a guarded request on `lease`'s dedicated coordinator transport.
+   * @template T
+   * @param {object} lease
+   * @param {(broker: import('../broker'), binding: object) => Promise<T>} work
+   * @param {object} [options]
+   * @returns {Promise<T>}
+   */
+  sendToCoordinator(lease, work, options) {
+    return this.coordinatorRegistry.send(lease, work, options)
+  }
+
+  /**
+   * Sends a batched guarded request covering multiple `{ lease, binding }` entries on their
+   * shared coordinator transport.
+   * @template T
+   * @param {Array<{ lease: object, binding: object }>} entries
+   * @param {(broker: import('../broker'), entries: Array<{ lease: object, binding: object }>) => Promise<T>} work
+   * @param {object} [options]
+   * @returns {Promise<T>}
+   */
+  sendCoordinatorBatch(entries, work, options) {
+    return this.coordinatorRegistry.sendBatch(entries, work, options)
   }
 
   /**

@@ -1,4 +1,5 @@
 const { createGroupApiBroker } = require('./fixtures/groupApiHarness')
+const { ON_WRITE, OWNER } = require('../privateOptions')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const Encoder = require('../../protocol/encoder')
@@ -145,5 +146,61 @@ describe('Broker > findGroupCoordinator answer', () => {
         code: 15,
       })
     }
+  })
+
+  test('forwards ON_WRITE at physical transmission and skips it on guard refusal or pending revocation', async () => {
+    const events = []
+    let holdFirst = true
+    const harness = createGroupApiBroker({
+      versions: { [apiKeys.GroupCoordinator]: { minVersion: 0, maxVersion: 6 } },
+      maxInFlightRequests: 1,
+      forwardGuards: true,
+      respond: () => {
+        if (holdFirst) {
+          holdFirst = false
+          return null
+        }
+        return answer(6, {})
+      },
+    })
+    harnesses.push(harness)
+
+    const ownerA = { probe: 'A' }
+    const ownerB = { probe: 'B' }
+    const first = harness.broker.findGroupCoordinator({
+      groupId: GROUP,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      [ON_WRITE]: () => events.push('write-A'),
+      [OWNER]: ownerA,
+    })
+    await new Promise(setImmediate)
+    expect(events).toEqual(['write-A'])
+
+    const queued = harness.broker.findGroupCoordinator({
+      groupId: GROUP,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      [ON_WRITE]: () => events.push('write-B'),
+      [OWNER]: ownerB,
+    })
+    await new Promise(setImmediate)
+
+    const revoked = harness.connection.revokePending(ownerB, new Error('superseded before write'))
+    expect(revoked).toBe(1)
+    await expect(queued).rejects.toThrow('superseded before write')
+    expect(events).toEqual(['write-A'])
+
+    const refused = harness.broker.findGroupCoordinator({
+      groupId: GROUP,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      guard: () => new Error('refused by guard'),
+      [ON_WRITE]: () => events.push('write-refused'),
+    })
+    await expect(refused).rejects.toThrow('refused by guard')
+    expect(events).toEqual(['write-A'])
+
+    await harness.release(answer(6, {}))
+    const resolved = await first
+    expect(resolved.coordinator).toEqual(NODE)
+    expect(harness.requests).toHaveLength(1)
   })
 })

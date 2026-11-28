@@ -113,4 +113,58 @@ describe('ConnectionPool structural invariant', () => {
     }
     expect(get.mock.calls.every(([index]) => index >= 0 && index < pool.pool.length)).toBe(true)
   })
+
+  it('keeps width-1 pools on slot 0 for every API and computes generation from instance width', async () => {
+    const single = new ConnectionPool(
+      connectionOpts({
+        socketFactory: createFakeSocketFactory().factory,
+        poolSize: 1,
+        role: 'coordinator',
+        generation: 10,
+      })
+    )
+    try {
+      expect(single.pool).toHaveLength(1)
+      expect(single.role).toBe('coordinator')
+      for (const apiKey of [
+        apiKeys.Fetch,
+        apiKeys.ShareFetch,
+        apiKeys.ShareAcknowledge,
+        apiKeys.Heartbeat,
+        apiKeys.GroupCoordinator,
+      ]) {
+        expect(single.connectionIndexFor(apiKey)).toBe(0)
+      }
+
+      const connection = await single.getConnectionByRequest({
+        request: { apiKey: apiKeys.Fetch },
+      })
+      expect(connection).toBe(single.pool[0])
+      expect(single.generation).toBe(11)
+      expect(single.generationFor(apiKeys.Fetch)).toBe(11)
+      expect(single.generationFor(apiKeys.Heartbeat)).toBe(11)
+
+      single.continueGenerationFrom(25)
+      expect(single.generation).toBe(26)
+      expect(single.generationFor(apiKeys.Fetch)).toBe(26)
+    } finally {
+      await single.destroy({ drainTimeout: 0 })
+    }
+  })
+
+  it('revokes only matching pending owner requests across pool slots', () => {
+    const pool = new ConnectionPool(
+      connectionOpts({
+        socketFactory: createFakeSocketFactory().factory,
+        poolSize: 1,
+      })
+    )
+    const ownerG = { id: 'G' }
+    const reason = new Error('revoked')
+    const spy = jest.spyOn(pool.pool[0], 'revokePending').mockReturnValue(2)
+
+    expect(pool.revokePending(ownerG, reason)).toBe(2)
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(spy).toHaveBeenCalledWith(ownerG, reason)
+  })
 })

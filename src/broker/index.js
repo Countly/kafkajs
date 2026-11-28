@@ -25,7 +25,14 @@ const {
   KafkaJSTransactionAbortableError,
 } = require('../errors')
 const { attachFailureSource } = require('./failureSource')
-const { ADMIN_MUTATION, ON_WRITE, ON_DECODED, UNCHECKED_ROWS } = require('./privateOptions')
+const {
+  ADMIN_MUTATION,
+  ON_WRITE,
+  OWNER,
+  ON_DECODED,
+  UNCHECKED_ROWS,
+  currentRequestAuthority,
+} = require('./privateOptions')
 const {
   readResults: readGroupDescriptionResults,
 } = require('../protocol/requests/describeGroups/responseRows')
@@ -1498,19 +1505,27 @@ module.exports = class Broker {
    * @param {import("../protocol/coordinatorTypes").CoordinatorType} request.coordinatorType The type of coordinator to find
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
+   * @param {() => void} [request[ON_WRITE]] private hook at physical transmission
+   * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
    * @returns {Promise<{ coordinator: { nodeId: number, host: string, port: number } }>} an answer
    *   with an error code is thrown as that error before the node is looked at
    * @throws {import('../errors').KafkaJSError} retriable, when a v4 or later answer is for another
    *   key, or a success names a node id below 0, no host or a port outside 1-65535: a broker names
    *   no node only with an error. The cluster then asks the next broker.
    */
-  async findGroupCoordinator({ groupId, coordinatorType, guard }) {
+  async findGroupCoordinator({
+    groupId,
+    coordinatorType,
+    guard,
+    [ON_WRITE]: onWrite,
+    [OWNER]: owner,
+  }) {
     this.throwIfRefused(guard)
     const findCoordinator = this.lookupRequest(apiKeys.GroupCoordinator, requests.GroupCoordinator)
-    const answer = await this[PRIVATE.SEND_REQUEST](
-      findCoordinator({ groupId, coordinatorType }),
-      guard
-    )
+    const request = findCoordinator({ groupId, coordinatorType })
+    if (onWrite) request.onWrite = onWrite
+    if (owner != null) request.owner = owner
+    const answer = await this[PRIVATE.SEND_REQUEST](request, guard)
 
     const { nodeId, host, port } = answer.coordinator
     if (
@@ -3118,6 +3133,15 @@ module.exports = class Broker {
    * @throws {Error} the error of the failed request, or the one the guard returned
    */
   async [PRIVATE.SEND_REQUEST](protocolRequest, guard) {
+    const authority = currentRequestAuthority()
+    const scopedAuthority = authority && authority.broker === this ? authority : null
+    if (scopedAuthority?.guard) {
+      const outerGuard = scopedAuthority.guard
+      const innerGuard = guard
+      guard = innerGuard
+        ? (frameLength) => outerGuard(frameLength) || innerGuard(frameLength)
+        : outerGuard
+    }
     const setupGuard = guard
     const deadline = currentDeadline()
     guard = withAdminGuard(guard, deadline ?? null)
@@ -3157,7 +3181,15 @@ module.exports = class Broker {
 
       this.throwIfRefused(guard)
       generation = pool.generation
-      return checked(await pool.send(protocolRequest, connection, guard ? { guard } : null, true))
+      const sendOptions =
+        guard || scopedAuthority?.owner != null || scopedAuthority?.onWrite
+          ? {
+              ...(guard ? { guard } : {}),
+              ...(scopedAuthority?.owner != null ? { owner: scopedAuthority.owner } : {}),
+              ...(scopedAuthority?.onWrite ? { onWrite: scopedAuthority.onWrite } : {}),
+            }
+          : null
+      return checked(await pool.send(protocolRequest, connection, sendOptions, true))
     } catch (e) {
       currentDeadline()?.check()
       attachFailureSource(e, { broker: this, generation })
@@ -3166,6 +3198,18 @@ module.exports = class Broker {
 
       throw latch ? latch.failed(e) : e
     }
+  }
+
+  /**
+   * Detaches and rejects every unwritten queued request owned by `owner` on this broker's
+   * connection pool.
+   * @public
+   * @param {*} owner internal attempt or binding identity
+   * @param {Error} error authoritative unwritten rejection reason
+   * @returns {number} total number of pending requests detached and rejected
+   */
+  revokePending(owner, error) {
+    return this.connectionPool.revokePending(owner, error)
   }
 
   /**
@@ -3212,6 +3256,7 @@ module.exports = class Broker {
    */
   retireSibling(error, generation, pool = this.connectionPool) {
     if (
+      pool.pool.length <= 1 ||
       describeThrown(error, 'name') !== 'KafkaJSConnectionClosedError' ||
       this.connectionPool !== pool ||
       pool.generation !== generation

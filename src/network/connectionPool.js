@@ -23,6 +23,45 @@ const throwIfRefused = (guard) => {
   }
 }
 
+/**
+ * @param {((frameLength?: number) => Error|null)|null|undefined} outer
+ * @param {((frameLength?: number) => Error|null)|null|undefined} inner
+ * @returns {((frameLength?: number) => Error|null)|null}
+ */
+const composeGuards = (outer, inner) => {
+  if (!outer) return inner || null
+  if (!inner) return outer
+  return (frameLength) => outer(frameLength) || inner(frameLength)
+}
+
+/**
+ * @param {(() => void)|null|undefined} first
+ * @param {(() => void)|null|undefined} second
+ * @returns {(() => void)|null}
+ */
+const composeOnWrite = (first, second) => {
+  if (!first) return second || null
+  if (!second) return first
+  return () => {
+    first()
+    second()
+  }
+}
+
+/**
+ * @param {*} first
+ * @param {*} second
+ * @returns {*}
+ */
+const mergeOwners = (first, second) => {
+  if (first == null) return second ?? null
+  if (second == null) return first
+  return [
+    ...(Array.isArray(first) ? first : [first]),
+    ...(Array.isArray(second) ? second : [second]),
+  ]
+}
+
 module.exports = class ConnectionPool {
   /**
    * @param {ConstructorParameters<typeof Connection>[0] & {
@@ -30,10 +69,14 @@ module.exports = class ConnectionPool {
    *   setupGuard?: () => Error|null,
    *   authenticationBlackout?: Map<string, { until: number, errorMessage: string }>,
    *   drainTimeout?: number,
-   *   generation?: number
+   *   generation?: number,
+   *   poolSize?: number,
+   *   role?: string
    * }} options `drainTimeout` is how long `destroy()` waits for the requests of each connection
    *   (ms); unbounded when omitted. `generation` is the number the connections of the pool are
-   *   counted on from (0 when omitted), see `continueGenerationFrom`.
+   *   counted on from (0 when omitted), see `continueGenerationFrom`. `poolSize` is the fixed
+   *   connection slot width of this pool instance (2 for ordinary pools, 1 for coordinator,
+   *   bootstrap and private telemetry pools).
    */
   constructor(options) {
     this.logger = options.logger.namespace('ConnectionPool')
@@ -47,6 +90,8 @@ module.exports = class ConnectionPool {
     this.socketFactory = options.socketFactory
     this.authenticationTimeout = options.authenticationTimeout
     this.drainTimeout = options.drainTimeout
+    this.role = options.role || 'ordinary'
+    this.poolSize = options.poolSize ?? POOL_SIZE
     this.retired = false
     this.setupGuard = options.setupGuard || null
     this.generationBase = options.generation ?? 0
@@ -60,7 +105,7 @@ module.exports = class ConnectionPool {
     // (see BrokerPool#buildConnectionPool), so the blackout survives the rebuild.
     this.authenticationBlackout = options.authenticationBlackout || new Map()
 
-    this.pool = new Array(POOL_SIZE).fill().map(
+    this.pool = new Array(this.poolSize).fill().map(
       () =>
         new Connection({
           ...options,
@@ -182,12 +227,13 @@ module.exports = class ConnectionPool {
   }
 
   /**
-   * Selects the slot for routing and generation reads, from constants and without allocating.
+   * Selects the slot for routing and generation reads, using this pool instance's slot width.
    * @param {number} apiKey Request API key.
-   * @returns {0|1} 1 for Fetch, ShareFetch and ShareAcknowledge; 0 for every other key.
+   * @returns {0|1} 1 for Fetch, ShareFetch and ShareAcknowledge when the pool has more than one
+   *   slot; 0 for every other key and for every key on a single-slot pool.
    */
   connectionIndexFor(apiKey) {
-    return POOL_SIZE > 1 &&
+    return this.pool.length > 1 &&
       (apiKey === apiKeys.Fetch ||
         apiKey === apiKeys.ShareFetch ||
         apiKey === apiKeys.ShareAcknowledge)
@@ -254,16 +300,43 @@ module.exports = class ConnectionPool {
     if (established) {
       resolvedConnection.failIfNotConnected()
     }
-    const guard = options?.guard
+    const guard = composeGuards(options?.guard, protocolRequest.guard)
+    const onWrite = composeOnWrite(options?.onWrite, protocolRequest.onWrite)
+    const owner = mergeOwners(options?.owner, protocolRequest.owner)
+    const hasOverrides =
+      guard !== (protocolRequest.guard || null) ||
+      onWrite !== (protocolRequest.onWrite || null) ||
+      owner !== (protocolRequest.owner ?? null) ||
+      Boolean(options?.guard)
     return resolvedConnection.send(
-      guard
+      hasOverrides
         ? {
             ...protocolRequest,
-            guard,
-            responseGuard: withAdminGuard(protocolRequest.responseGuard),
+            ...(guard ? { guard } : {}),
+            ...(onWrite ? { onWrite } : {}),
+            ...(owner != null ? { owner } : {}),
+            ...(options?.guard
+              ? { responseGuard: withAdminGuard(protocolRequest.responseGuard) }
+              : {}),
           }
         : protocolRequest
     )
+  }
+
+  /**
+   * Detaches and rejects every unwritten queued request owned by `owner` across this pool's
+   * connections.
+   * @public
+   * @param {*} owner internal attempt or binding identity
+   * @param {Error} error authoritative unwritten rejection reason
+   * @returns {number} total number of pending requests detached and rejected
+   */
+  revokePending(owner, error) {
+    let revoked = 0
+    for (const connection of this.pool) {
+      revoked += connection.revokePending(owner, error)
+    }
+    return revoked
   }
 
   /**

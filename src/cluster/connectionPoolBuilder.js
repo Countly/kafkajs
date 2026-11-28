@@ -167,6 +167,72 @@ module.exports = ({
     error() {},
   }
 
+  /**
+   * Synchronously constructs a fixed-endpoint `ConnectionPool` without connecting or reading
+   * configured bootstrap seeds. Ordinary pools use width 2; coordinator, bootstrap and private
+   * telemetry pools use width 1 unless overridden.
+   * @param {object} destination
+   * @param {string} destination.host
+   * @param {number} destination.port
+   * @param {string} [destination.rack]
+   * @param {string} [destination.role='ordinary']
+   * @param {number} [destination.poolSize]
+   * @param {import('../network/connectionSetup').NodeSetupStates} [destination.setupStates]
+   * @param {Map<string, { until: number, errorMessage: string }>} [destination.authenticationBlackout]
+   * @param {number} [destination.authenticationTimeout]
+   * @param {() => Error|null} [destination.setupGuard]
+   * @returns {ConnectionPool}
+   */
+  const buildAddressed = ({
+    host,
+    port,
+    rack,
+    role = 'ordinary',
+    poolSize,
+    setupStates,
+    authenticationBlackout,
+    authenticationTimeout: overrideAuthTimeout,
+    setupGuard,
+  }) => {
+    const resolvedPoolSize =
+      poolSize ?? (role === 'coordinator' || role === 'bootstrap' || role === 'telemetry' ? 1 : 2)
+    const pool = new ConnectionPool({
+      host,
+      port,
+      rack,
+      role,
+      poolSize: resolvedPoolSize,
+      sasl,
+      ssl,
+      clientId,
+      socketFactory,
+      connectionTimeout,
+      connectionTimeoutMax,
+      reconnectBackoff,
+      reconnectBackoffMax,
+      setupPolicy,
+      setupStates,
+      authenticationBlackout,
+      authenticationTimeout: overrideAuthTimeout ?? authenticationTimeout,
+      setupGuard,
+      connectionsMaxIdle,
+      requestTimeout,
+      drainTimeout,
+      enforceRequestTimeout,
+      maxInFlightRequests,
+      maxResponseSize,
+      instrumentationEmitter,
+      logger,
+      reauthenticationThreshold,
+    })
+    if (telemetryMetrics) {
+      for (const connection of pool.pool) {
+        connection.setTelemetryObserver(telemetryMetrics, null, pool)
+      }
+    }
+    return pool
+  }
+
   return {
     /** @returns {object|undefined} independent shallow SASL config; provider identity is retained */
     telemetrySasl: () => (sasl ? { ...sasl } : undefined),
@@ -174,7 +240,7 @@ module.exports = ({
      * Builds an unused private pool for an explicit known endpoint, without brokers().
      * @param {object} candidate immutable host/port hint
      * @param {{guard:Function,remaining:Function,sasl?:object,authenticationOwner?:object}} options local authority and copied SASL
-     * @returns {ConnectionPool} two objects, only index zero is ever connected
+     * @returns {ConnectionPool} dedicated single-slot telemetry pool
      * @throws {Error} invalid endpoint or expired local authority
      */
     buildTelemetry: (candidate, { guard, remaining, sasl: privateSasl, authenticationOwner }) => {
@@ -184,6 +250,8 @@ module.exports = ({
       const pool = new ConnectionPool({
         host: candidate.host,
         port: candidate.port,
+        role: 'telemetry',
+        poolSize: 1,
         ssl,
         sasl: privateSasl,
         authenticationOwner,
@@ -209,6 +277,7 @@ module.exports = ({
       })
       return pool
     },
+    buildAddressed,
     /** @returns {Set<string>} copy of the complete latest validated bootstrap endpoints */
     get bootstrapEndpoints() {
       return new Set(bootstrapEndpoints)
@@ -226,7 +295,7 @@ module.exports = ({
       if (read === gatedReads) gatedList = list
       return [...new Set(list.map((text, at) => parseBroker(text, at).host))]
     },
-    build: async ({ host, port, rack } = {}) => {
+    build: async ({ host, port, rack, role, poolSize } = {}) => {
       if (!host) {
         const list = gatedList ?? (await getBrokers())
         gatedList = null
@@ -237,36 +306,7 @@ module.exports = ({
         port = seed.port
       }
 
-      const pool = new ConnectionPool({
-        host,
-        port,
-        rack,
-        sasl,
-        ssl,
-        clientId,
-        socketFactory,
-        connectionTimeout,
-        connectionTimeoutMax,
-        reconnectBackoff,
-        reconnectBackoffMax,
-        setupPolicy,
-        authenticationTimeout,
-        connectionsMaxIdle,
-        requestTimeout,
-        drainTimeout,
-        enforceRequestTimeout,
-        maxInFlightRequests,
-        maxResponseSize,
-        instrumentationEmitter,
-        logger,
-        reauthenticationThreshold,
-      })
-      if (telemetryMetrics) {
-        for (const connection of pool.pool) {
-          connection.setTelemetryObserver(telemetryMetrics, null, pool)
-        }
-      }
-      return pool
+      return buildAddressed({ host, port, rack, role, poolSize })
     },
   }
 }
