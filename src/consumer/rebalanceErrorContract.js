@@ -297,10 +297,43 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 }
 
 /**
+ * Walks an error's `cause` chain up to `MAX_CAUSE_DEPTH`, enforcing provenance across wrappers:
+ * transparent wrappers (no `code`) and compatible status-preserving wrappers (same `code`) may be
+ * traversed, whereas any intervening or outer layer carrying a conflicting `code` breaks
+ * attribution immediately, even if another layer later in the chain agrees with an outer layer.
+ *
+ * A matched target is only accepted when its own `code` agrees with any preceding coded layer, so
+ * an independent coded wrapper cannot attribute a codeless inner refusal or slot error either.
+ *
+ * @template T
+ * @param {unknown} error the thrown error
+ * @param {(cause: object) => T|null|undefined} match inspects one compatible layer in the chain
+ * @returns {T|null} the first match, or null when no compatible layer matches
+ */
+const walkAttributedCauses = (error, match) => {
+  let requiredCode
+  for (
+    let cause = error, depth = 0;
+    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
+    cause = cause.cause, depth++
+  ) {
+    if (cause.code != null) {
+      if (requiredCode != null && cause.code !== requiredCode) return null
+      requiredCode = cause.code
+    }
+    if (requiredCode == null || cause.code === requiredCode) {
+      const result = match(cause)
+      if (result != null) return result
+    }
+  }
+  return null
+}
+
+/**
  * Finds the consumer request error behind a coordinator outage a handler rethrew, including
- * through transparent application wrappers. Both this consumer's request stamp and the outage
- * code must sit on the same error object, and an outer error carrying a different status code
- * keeps its independent status instead of being treated as a coordinator outage.
+ * through transparent or status-preserving wrappers. Both this consumer's request stamp and the
+ * outage code must sit on the same error object, and any outer or intervening layer carrying a
+ * conflicting status code breaks attribution.
  * @param {unknown} error what a handler threw
  * @param {object|undefined} ownership the consumer's membership fence
  * @returns {{ requestClass: 'commit'|'heartbeat', error: Error }|null} the matched request error
@@ -309,23 +342,16 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 const ownCoordinatorOutage = (error, ownership) => {
   const owner = ownership && requestOwners.get(ownership)
   if (!owner) return null
-  let outerCode
-  for (
-    let cause = error, depth = 0;
-    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
-    cause = cause.cause, depth++
-  ) {
+  return walkAttributedCauses(error, (cause) => {
     const commitOutage =
       cause[OFFSET_COMMIT_ORIGIN] === owner &&
       (cause.code === NOT_COORDINATOR || cause.code === COORDINATOR_LOAD_IN_PROGRESS)
     const heartbeatOutage = cause[HEARTBEAT_ORIGIN] === owner && cause.code === NOT_COORDINATOR
     if (commitOutage || heartbeatOutage) {
-      if (outerCode != null && outerCode !== cause.code) return null
       return { requestClass: commitOutage ? 'commit' : 'heartbeat', error: cause }
     }
-    if (outerCode == null && cause.code != null) outerCode = cause.code
-  }
-  return null
+    return null
+  })
 }
 
 /**
@@ -340,33 +366,33 @@ const ownCoordinatorOutage = (error, ownership) => {
  */
 const isObsoleteLoopError = (error, group) => {
   const { ownership, kind } = group
-  for (
-    let cause = error, depth = 0;
-    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
-    cause = cause.cause, depth++
-  ) {
-    if (cause instanceof KafkaJSCommitFailedError) {
-      return obsoleteOwnership(ownership, cause)
-    }
-    if (kind === 'consumer' && cause.code === STALE_MEMBER_EPOCH && isOffsetCommitError(cause)) {
-      const epoch = sentGeneration(cause)
-      const current = group.generationId
-      return (
-        obsoleteOwnership(ownership, cause) ||
-        (epoch != null && current != null && Number(epoch) !== Number(current))
-      )
-    }
-    const { action } = rebalanceAction(cause, REBALANCE_PATHS.FETCH, { kind })
-    if (action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
-      return obsoleteOwnership(ownership, cause)
-    }
-  }
-  return false
+  return (
+    walkAttributedCauses(error, (cause) => {
+      if (cause instanceof KafkaJSCommitFailedError) {
+        return obsoleteOwnership(ownership, cause)
+      }
+      if (kind === 'consumer' && cause.code === STALE_MEMBER_EPOCH && isOffsetCommitError(cause)) {
+        const epoch = sentGeneration(cause)
+        const current = group.generationId
+        return (
+          obsoleteOwnership(ownership, cause) ||
+          (epoch != null && current != null && Number(epoch) !== Number(current))
+        )
+      }
+      const { action } = rebalanceAction(cause, REBALANCE_PATHS.FETCH, { kind })
+      if (action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
+        return obsoleteOwnership(ownership, cause)
+      }
+      return null
+    }) ?? false
+  )
 }
 
 /**
- * Finds the consumer operation behind a handler failure, including through application wrappers.
- * Status and scope both matter: an error for another operation can carry the same status code.
+ * Finds the consumer operation behind a handler failure, including through transparent or
+ * status-preserving wrappers. Status and scope both matter: an error for another operation can
+ * carry the same status code, and any outer or intervening layer carrying a conflicting status
+ * code breaks attribution.
  * @param {unknown} error what the handler threw
  * @param {{ error: Error }|null} verdict the rebalance verdict the failure met, if any
  * @param {object} group the current group and its membership authority
@@ -374,15 +400,11 @@ const isObsoleteLoopError = (error, group) => {
  *   refusal, an obsolete answer, or an independent failure
  */
 const handlerRebalanceDisposition = (error, verdict, group) => {
-  const { ownership } = group
+  const { ownership, kind } = group
   const owner = ownership && requestOwners.get(ownership)
-  for (
-    let cause = error, depth = 0;
-    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
-    cause = cause.cause, depth++
-  ) {
+  return walkAttributedCauses(error, (cause) => {
     if (cause === verdict?.error) return 'fold'
-    if (!owner) continue
+    if (!owner) return null
     const offsetCommit = cause[OFFSET_COMMIT_ORIGIN] === owner
     if (
       cause instanceof KafkaJSCommitFailedError &&
@@ -396,8 +418,7 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
       : cause[HEARTBEAT_ORIGIN] === owner
         ? REBALANCE_PATHS.HEARTBEAT
         : null
-    if (!path) continue
-    const { kind } = group
+    if (!path) return null
     if (kind === 'consumer' && offsetCommit && cause.code === STALE_MEMBER_EPOCH) {
       const epoch = sentGeneration(cause)
       const current = group.generationId
@@ -407,15 +428,15 @@ const handlerRebalanceDisposition = (error, verdict, group) => {
       ) {
         return 'stale'
       }
-      continue
+      return null
     }
     const { action } = rebalanceAction(cause, path, { kind })
     if (action === 'lost' || action === 'revoked') {
       if (obsoleteOwnership(ownership, cause)) return 'stale'
       return { error: cause, path }
     }
-  }
-  return null
+    return null
+  })
 }
 
 /**

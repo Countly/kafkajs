@@ -536,12 +536,12 @@ module.exports = class Runner extends EventEmitter {
 
       this.roundHandlerFailures = []
       this.roundLoopError = null
-      let failure
+      let failure = null
       try {
         this.pollTimer.reset()
         await this.fetchManager.start()
       } catch (error) {
-        failure = this.roundLoopError ?? (error?.[HANDLER_DELIVERY] ? null : { error })
+        failure = this.selectRoundLoopError(error)
       }
       const handlers = this.roundHandlerFailures
       this.roundHandlerFailures = null
@@ -551,7 +551,8 @@ module.exports = class Runner extends EventEmitter {
 
       const pending = coordinator.takeVerdict()
       const group = this.consumerGroup
-      const alreadyObsolete = Boolean(failure && obsoleteOwnership(group.ownership, failure.error))
+      // Freeze the selected failure's pre-recovery disposition before awaiting foreground recovery,
+      // so an independent terminal error remains visible after recovery replaces ownership.
       const fetchVerdict = failure && coordinator.classify(failure.error, REBALANCE_PATHS.FETCH)
       let verdict = fetchVerdict ? coordinator.mergeVerdict(pending, fetchVerdict) : pending
       const independent = []
@@ -576,7 +577,6 @@ module.exports = class Runner extends EventEmitter {
       if (result.error) return bail(markHandlerCrash(result.error))
       const loopError =
         failure &&
-        !alreadyObsolete &&
         !fetchVerdict &&
         (!verdict || handlers.length || !createRetry.isRetriable(failure.error)) &&
         !isObsoleteLoopError(failure.error, group)
@@ -1362,16 +1362,54 @@ module.exports = class Runner extends EventEmitter {
   }
 
   /**
-   * Keeps the first non-obsolete non-handler error of a drained round so an obsolete answer from
-   * a replaced membership cannot hide a current sibling failure.
+   * Whether a non-handler loop error belongs to the current membership and epoch before foreground
+   * recovery runs. A candidate whose ownership was replaced during drain (for example, by a
+   * background cooperative apply) or whose membership answer is already obsolete is not eligible.
+   * @private
+   * @param {Error} error
+   * @returns {boolean}
+   */
+  isEligibleRoundLoopError(error) {
+    const group = this.consumerGroup
+    return !obsoleteOwnership(group.ownership, error) && !isObsoleteLoopError(error, group)
+  }
+
+  /**
+   * Keeps the first eligible non-handler error of a drained round throughout the drain. When an
+   * ownership transition (such as a background cooperative apply) makes a retained candidate
+   * obsolete before selection, it is invalidated so a later eligible sibling failure can take the
+   * slot.
    * @private
    * @param {Error} error
    * @returns {void}
    */
   recordRoundLoopError(error) {
-    if (this.roundHandlerFailures && !obsoleteOwnership(this.consumerGroup.ownership, error)) {
+    if (!this.roundHandlerFailures) return
+    if (this.roundLoopError && !this.isEligibleRoundLoopError(this.roundLoopError.error)) {
+      this.roundLoopError = null
+    }
+    if (this.isEligibleRoundLoopError(error)) {
       this.roundLoopError ??= { error }
     }
+  }
+
+  /**
+   * Selects the first eligible non-handler loop error at the end of a drained round, before any
+   * foreground recovery runs. Invalidates a retained candidate whose authority became obsolete
+   * during drain, and falls back to the caught error only when it is not a handler delivery and is
+   * itself eligible.
+   * @private
+   * @param {unknown} caught the rejection returned by `fetchManager.start()`
+   * @returns {{ error: Error }|null}
+   */
+  selectRoundLoopError(caught) {
+    if (this.roundLoopError && this.isEligibleRoundLoopError(this.roundLoopError.error)) {
+      return this.roundLoopError
+    }
+    if (caught && !caught[HANDLER_DELIVERY] && this.isEligibleRoundLoopError(caught)) {
+      return { error: caught }
+    }
+    return null
   }
 
   /**

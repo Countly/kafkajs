@@ -651,6 +651,8 @@ module.exports = class OffsetManager {
    *   position advanced past a log-compacted batch, an offset outside the batch a handler
    *   resolved, or a seek. It defaults to -1 so an omission is safe rather than stale: keeping a
    *   previous epoch would understate the position and could seek the partition backwards.
+   * @returns {boolean} whether the offset was recorded (`false` when the partition is no longer
+   *   owned)
    */
   resolveOffset({ topic, partition, offset, leaderEpoch = -1 }) {
     // A handler can still be running for a partition this member lost during a cooperative

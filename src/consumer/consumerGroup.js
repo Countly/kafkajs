@@ -1914,6 +1914,8 @@ module.exports = class ConsumerGroup {
 
   /**
    * @param {import("../../types").TopicPartitionOffset & { leaderEpoch?: number }} topicPartitionOffset
+   * @returns {boolean} whether the offset was recorded (`false` when the partition is no longer
+   *   owned)
    */
   resolveOffset({ topic, partition, offset, leaderEpoch }) {
     return this.offsetManager.resolveOffset({ topic, partition, offset, leaderEpoch })

@@ -870,8 +870,9 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
-   * Whether the slot holds a verdict that ends the run: a fatal consumer-protocol error. A
-   * recoverable loss only leads to another recovery. The slot stays untouched.
+   * Whether the slot holds a verdict that ends the run: a fatal consumer-protocol error or classic
+   * static-member fencing (`FENCED_INSTANCE_ID`). A recoverable loss only leads to another
+   * recovery. The slot stays untouched.
    * @returns {boolean}
    */
   hasFatalVerdict() {

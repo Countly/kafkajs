@@ -3,6 +3,7 @@ const {
   rebalanceReason,
   pollIntervalExceededError,
   stampOffsetCommit,
+  stampHeartbeat,
   isDeletedGroupCommit,
   stampGeneration,
   sentGeneration,
@@ -15,6 +16,7 @@ const {
   isOffsetCommitError,
   ownCoordinatorOutage,
   isObsoleteLoopError,
+  handlerRebalanceDisposition,
   REBALANCE_PATHS,
 } = require('../rebalanceErrorContract')
 const Runner = require('../runner')
@@ -658,6 +660,82 @@ describe('Consumer > rebalance error contract', () => {
       expect(isObsoleteLoopError(denial, group)).toBe(false)
       expect(isObsoleteLoopError(refusal, group)).toBe(true)
       expect(isObsoleteLoopError(staleGen, group)).toBe(true)
+    })
+
+    it('breaks outage attribution when an intervening layer carries a conflicting status code even if outer and innermost codes match', () => {
+      const ownership = new GroupOwnership()
+      const own16 = stampOffsetCommit(createErrorFromCode(16), ownership)
+      const middle29 = new KafkaJSError(createErrorFromCode(29), { cause: own16 })
+      const outer16 = new KafkaJSError(createErrorFromCode(16), { cause: middle29 })
+      const ownHeartbeat16 = stampHeartbeat(createErrorFromCode(16), ownership)
+      const wrappedHeartbeat = new Error('heartbeat wrapper', { cause: ownHeartbeat16 })
+
+      expect(ownCoordinatorOutage(outer16, ownership)).toBeNull()
+      expect(ownCoordinatorOutage(wrappedHeartbeat, ownership)).toEqual({
+        requestClass: 'heartbeat',
+        error: ownHeartbeat16,
+      })
+    })
+
+    it('breaks membership and stale-answer attribution across conflicting coded layers while keeping transparent and status-preserving wrappers', () => {
+      const ownership = new GroupOwnership()
+      const group = { ownership, kind: 'consumer', generationId: 2 }
+      const raw113 = stampGeneration(stampOffsetCommit(createErrorFromCode(113), ownership), 1)
+      const saved113 = stampGeneration(
+        stampOffsetCommit(
+          new KafkaJSError(
+            { message: 'stale epoch', type: raw113.type, code: raw113.code },
+            { retriable: false, cause: raw113 }
+          )
+        ),
+        1
+      )
+      const foreign42 = new KafkaJSError(createErrorFromCode(42), {
+        retriable: false,
+        cause: saved113,
+      })
+      const slotError = createErrorFromCode(22)
+      const pollError = pollIntervalExceededError(100, 200)
+
+      expect(handlerRebalanceDisposition(foreign42, null, group)).toBeNull()
+      expect(
+        handlerRebalanceDisposition(new Error('plain wrap', { cause: saved113 }), null, group)
+      ).toBe('stale')
+      expect(
+        handlerRebalanceDisposition(
+          new KafkaJSError(createErrorFromCode(42), { cause: slotError }),
+          { error: slotError },
+          group
+        )
+      ).toBeNull()
+      expect(
+        handlerRebalanceDisposition(
+          new Error('plain wrap', { cause: slotError }),
+          { error: slotError },
+          group
+        )
+      ).toBe('fold')
+      expect(
+        handlerRebalanceDisposition(
+          new KafkaJSNonRetriableError(slotError, { cause: slotError }),
+          { error: slotError },
+          group
+        )
+      ).toBe('fold')
+      expect(
+        handlerRebalanceDisposition(
+          new KafkaJSError(createErrorFromCode(42), { cause: pollError }),
+          { error: pollError },
+          group
+        )
+      ).toBeNull()
+      expect(
+        handlerRebalanceDisposition(
+          new Error('plain wrap', { cause: pollError }),
+          { error: pollError },
+          group
+        )
+      ).toBe('fold')
     })
   })
 })
