@@ -301,6 +301,7 @@ module.exports = class RebalanceCoordinator {
    */
   async runRounds(reason, kind) {
     let ownsLostRecovery = false
+    let ownsWithheldRecovery = false
     do {
       if (this.runner.stopRequested) {
         return
@@ -441,10 +442,16 @@ module.exports = class RebalanceCoordinator {
 
         if (!applied.aborted) {
           ownsLostRecovery = false
+          ownsWithheldRecovery = this.canContinueConsumerWithheldRecovery()
         } else if (applyAsLost && group.kind === 'consumer' && this.canContinueLostRecovery()) {
           ownsLostRecovery = true
+          ownsWithheldRecovery = false
+        } else if (this.canContinueConsumerWithheldRecovery()) {
+          ownsLostRecovery = false
+          ownsWithheldRecovery = true
         } else {
           ownsLostRecovery = false
+          ownsWithheldRecovery = false
         }
 
         if (!group.ownership.isWithheld) {
@@ -453,11 +460,15 @@ module.exports = class RebalanceCoordinator {
 
         const next = await this.followUp(revoked.length > 0 && cooperative, {
           lostContinuation: ownsLostRecovery,
+          withheldContinuation: ownsWithheldRecovery,
         })
         kind = next.kind
         reason = next.reason
         if (!next.lostContinuation) {
           ownsLostRecovery = false
+        }
+        if (!next.withheldContinuation) {
+          ownsWithheldRecovery = false
         }
       } finally {
         if (hooks) this.finishListenerRound(round, additionHold)
@@ -473,19 +484,27 @@ module.exports = class RebalanceCoordinator {
    * @private
    * @param {boolean} revokedCooperatively whether a cooperative apply just revoked something; only
    *   a classic chain follows that up at once
-   * @param {{ lostContinuation?: boolean }} [options] `lostContinuation` is true when an active
-   *   consumer-protocol LOST recovery's apply aborted before renewing membership and still owns
-   *   the unapplied loss obligation for the current accepted membership
-   * @returns {Promise<{ kind: 'lost'|'revoked', reason: string|null, lostContinuation?: boolean }>}
-   *   `reason` null ends the chain
+   * @param {{ lostContinuation?: boolean, withheldContinuation?: boolean }} [options]
+   *   `lostContinuation` is true when an active consumer-protocol LOST recovery's apply aborted
+   *   before renewing membership and still owns the unapplied loss obligation for the current
+   *   accepted membership; `withheldContinuation` is true when a live withheld consumer-protocol
+   *   round still owes a usable install to reopen fetch authority
+   * @returns {Promise<{ kind: 'lost'|'revoked', reason: string|null, lostContinuation?: boolean,
+   *   withheldContinuation?: boolean }>} `reason` null ends the chain
    * @throws {KafkaJSRebalanceNotConvergedError} when consecutive classic withdrawal recoveries
    *   reach `MAX_CLASSIC_ROUNDS`
    */
-  async followUp(revokedCooperatively, { lostContinuation = false } = {}) {
+  async followUp(
+    revokedCooperatively,
+    { lostContinuation = false, withheldContinuation = false } = {}
+  ) {
     // The MEMBERSHIP kind, not the round kind. Defaulted, because a group object without the
     // accessor is a classic one.
     const protocol = this.consumerGroup.kind || 'classic'
-    let next = this.nextRound(revokedCooperatively && protocol === 'classic', { lostContinuation })
+    let next = this.nextRound(revokedCooperatively && protocol === 'classic', {
+      lostContinuation,
+      withheldContinuation,
+    })
     if (next.yieldBefore && ++this.withheldRecoveryRounds >= MAX_CLASSIC_ROUNDS) {
       throw new KafkaJSRebalanceNotConvergedError(
         `withheld assignment did not converge in ${MAX_CLASSIC_ROUNDS} rounds`
@@ -554,13 +573,14 @@ module.exports = class RebalanceCoordinator {
    * every call; the queued requests are events, cleared here.
    * @private
    * @param {boolean} revokedCooperatively whether a classic cooperative apply just revoked something
-   * @param {{ lostContinuation?: boolean }} [options] whether this chain owns an unapplied
-   *   consumer-protocol LOST recovery obligation
+   * @param {{ lostContinuation?: boolean, withheldContinuation?: boolean }} [options] whether this
+   *   chain owns an unapplied consumer-protocol LOST recovery or live withheld-install obligation
    * @returns {{ kind: 'lost'|'revoked', reason: string|null, level: boolean,
-   *   yieldBefore?: boolean, lostContinuation?: boolean }} `reason` is null when no round is owed;
-   *   `level` is true when it came from the target, the subscription, or a withheld/loss obligation
+   *   yieldBefore?: boolean, lostContinuation?: boolean, withheldContinuation?: boolean }} `reason`
+   *   is null when no round is owed; `level` is true when it came from the target, the
+   *   subscription, or a withheld/loss obligation
    */
-  nextRound(revokedCooperatively, { lostContinuation = false } = {}) {
+  nextRound(revokedCooperatively, { lostContinuation = false, withheldContinuation = false } = {}) {
     const kind = this.takePendingKind() || 'revoked'
     let reason
     if (kind === 'lost') {
@@ -571,6 +591,17 @@ module.exports = class RebalanceCoordinator {
         reason: this.takeRejoinRequested() || 'assignment-changed',
         level: true,
         lostContinuation: true,
+      }
+    } else if (withheldContinuation && this.canContinueConsumerWithheldRecovery()) {
+      return {
+        kind: 'revoked',
+        reason:
+          this.takeRejoinRequested() ||
+          (this.consumerGroup.subscriptionPending?.()
+            ? 'subscription-changed'
+            : 'assignment-changed'),
+        level: true,
+        withheldContinuation: true,
       }
     } else if (revokedCooperatively) {
       reason = 'partitions-revoked'
@@ -609,6 +640,22 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
+   * Whether a live withheld consumer-protocol round still owes a usable install to reopen fetch
+   * authority, with no stop and no loss superseding it.
+   * @private
+   * @returns {boolean}
+   */
+  canContinueConsumerWithheldRecovery() {
+    if (this.consumerGroup.kind !== 'consumer' || this.runner.stopRequested) return false
+    if (!this.consumerGroup.ownership?.isWithheld) return false
+    if (this.lossOwed() || this.pendingKind === 'lost' || this.verdict?.kind === 'lost') {
+      return false
+    }
+    const state = this.consumerGroup.groupMembership?.state
+    return state !== 'FENCED' && state !== 'FATAL'
+  }
+
+  /**
    * Whether a live classic member is still withheld and needs a recovery round. Loss always takes
    * precedence so a pending LOST verdict runs its own round first.
    * @private
@@ -632,18 +679,24 @@ module.exports = class RebalanceCoordinator {
    * owed now, and ends the chain when nothing is. An explicit re-entry or LOST chosen before the
    * wait stays.
    * @private
-   * @param {{ kind: string, reason: string, level: boolean, lostContinuation?: boolean }} chosen
-   *   the round picked before the wait
+   * @param {{ kind: string, reason: string, level: boolean, lostContinuation?: boolean,
+   *   withheldContinuation?: boolean }} chosen the round picked before the wait
    * @returns {{ kind: 'lost'|'revoked', reason: string|null, level: boolean,
-   *   lostContinuation?: boolean }} the round to run, if any
+   *   lostContinuation?: boolean, withheldContinuation?: boolean }} the round to run, if any
    */
   nextRoundAfterWait(chosen) {
     if (this.runner.stopRequested) return { kind: chosen.kind, reason: null, level: false }
     const continuesLost = Boolean(chosen.lostContinuation && this.canContinueLostRecovery())
+    const continuesWithheld = Boolean(
+      chosen.withheldContinuation && this.canContinueConsumerWithheldRecovery()
+    )
     const owesLost = chosen.kind === 'lost' || this.pendingKind === 'lost' || continuesLost
     if (!owesLost && this.lossOwed()) return { kind: chosen.kind, reason: null, level: false }
     if (chosen.kind === 'lost' || (!chosen.level && this.pendingKind === null)) return chosen
-    const now = this.nextRound(false, { lostContinuation: continuesLost })
+    const now = this.nextRound(false, {
+      lostContinuation: continuesLost,
+      withheldContinuation: continuesWithheld,
+    })
     if (now.reason || (chosen.level && this.verdict === null)) return now
     return chosen
   }

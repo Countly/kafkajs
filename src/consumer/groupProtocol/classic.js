@@ -464,6 +464,7 @@ module.exports = class ClassicGroupProtocol {
     const joinToken = Symbol('join')
     let attempt = null
     try {
+      this.activeJoin = joinToken
       // Heartbeats are suspended for exactly this request and no longer. The broker keeps an
       // existing member alive only while a join or sync future is pending, and the Java client
       // re-enables its heartbeat thread on the JoinGroup response - before SyncGroup - so
@@ -475,8 +476,7 @@ module.exports = class ClassicGroupProtocol {
         this.heartbeatManager.disable()
       }
 
-      this.activeJoin = joinToken
-      attempt = this.prepareSubscriptions(topicsSubscribed, joinToken)
+      attempt = this.prepareSubscriptions(topicsSubscribed, joinToken, joinRefusal)
       if (this.activeJoin !== joinToken || joinRefusal()) {
         throw joinRefusal() || joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout })
       }
@@ -501,14 +501,25 @@ module.exports = class ClassicGroupProtocol {
           selectGroupProtocols: () => this.selectSubscriptions(attempt, joinToken),
         }
       )
-      const stale = round?.guard()
+      const stale = joinRefusal()
       if (stale) throw stale
+      if (this.activeJoin !== joinToken) {
+        throw joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout })
+      }
       const installed = this.changeIdentity(membershipRevision, {
         memberId: groupData.memberId,
         pendingMemberId: null,
         generationId: groupData.generationId,
       })
       if (!installed) throw joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout })
+      this.joinCount += 1
+      this.leaderId = groupData.leaderId
+      this.members = groupData.members
+      this.groupProtocol = groupData.groupProtocol
+      this.protocolType = groupData.protocolType
+      // JoinGroup v5's response carries no group_instance_id for this member: it only appears
+      // per-entry in `members`, populated for the leader. `this.groupInstanceId` is the value the
+      // caller configured and must not be overwritten with undefined here.
     } catch (error) {
       if (error.type === 'INVALID_SESSION_TIMEOUT' && error.code === 26) {
         const refusal = new KafkaJSNonRetriableError(error, { cause: error })
@@ -520,24 +531,17 @@ module.exports = class ClassicGroupProtocol {
       if (this.pendingJoin === attempt) {
         this.pendingJoin = null
       }
-      if (this.activeJoin === joinToken) {
+      const ownsJoin = this.activeJoin === joinToken
+      if (ownsJoin) {
         this.activeJoin = null
       }
       // In the `finally`, so a join that threw, bailed or is about to be retried heartbeats
-      // through its own backoff - which is precisely the window that needs them.
-      if (this.heartbeatManager) {
+      // through its own backoff - which is precisely the window that needs them. Only the live
+      // invocation owns heartbeat suspension so a retired join cannot drop a younger join's hold.
+      if (ownsJoin && this.heartbeatManager) {
         this.heartbeatManager.enable()
       }
     }
-
-    this.joinCount += 1
-    this.leaderId = groupData.leaderId
-    this.members = groupData.members
-    this.groupProtocol = groupData.groupProtocol
-    this.protocolType = groupData.protocolType
-    // JoinGroup v5's response carries no group_instance_id for this member: it only appears
-    // per-entry in `members`, populated for the leader. `this.groupInstanceId` is the value the
-    // caller configured and must not be overwritten with undefined here.
   }
 
   /**
@@ -644,11 +648,13 @@ module.exports = class ClassicGroupProtocol {
    * @private
    * @param {string[]} topicsSubscribed
    * @param {symbol} joinToken identity of the live join invocation
-   * @returns {{ joinToken: symbol, topicsSubscribed: string[], revision: number, owned: object[],
-   *   empty: object[]|null, emptyRevision: number|null, preparing: boolean }}
+   * @param {() => Error|null} [joinRefusal] round/membership refusal check
+   * @returns {{ joinToken: symbol, guard: () => Error|null, topicsSubscribed: string[],
+   *   revision: number, owned: object[], empty: object[]|null, emptyRevision: number|null,
+   *   preparing: boolean }}
    * @throws {KafkaJSError} retriable, when ownership changed during assigner preparation
    */
-  prepareSubscriptions(topicsSubscribed, joinToken) {
+  prepareSubscriptions(topicsSubscribed, joinToken, joinRefusal = () => null) {
     const revision = this.ownedRevision
     const generationId = this.generationId
     const ownedSnapshot = this.ownedPartitions
@@ -657,7 +663,7 @@ module.exports = class ClassicGroupProtocol {
       ownedSnapshot,
       revision,
       generationId,
-      () => this.activeJoin === joinToken
+      () => this.activeJoin === joinToken && !joinRefusal()
     )
     if (!owned) {
       throw new KafkaJSError('The owned partitions changed while preparing JoinGroup metadata', {
@@ -666,7 +672,16 @@ module.exports = class ClassicGroupProtocol {
     }
     const empty = ownedSnapshot.length === 0 ? owned : null
     const emptyRevision = empty ? revision : null
-    return { joinToken, topicsSubscribed, revision, owned, empty, emptyRevision, preparing: false }
+    return {
+      joinToken,
+      guard: joinRefusal,
+      topicsSubscribed,
+      revision,
+      owned,
+      empty,
+      emptyRevision,
+      preparing: false,
+    }
   }
 
   /**
@@ -676,18 +691,20 @@ module.exports = class ClassicGroupProtocol {
    * the owned set was emptied while waiting for the first response, prepares the empty-ownership
    * variant now, outside the queue.
    * @private
-   * @param {{ joinToken: symbol, topicsSubscribed: string[], revision: number, owned: object[],
-   *   empty: object[]|null, emptyRevision: number|null }} previous
+   * @param {{ joinToken: symbol, guard?: () => Error|null, topicsSubscribed: string[],
+   *   revision: number, owned: object[], empty: object[]|null, emptyRevision: number|null }} previous
    * @param {symbol} joinToken identity of the live join invocation
    * @param {() => Error|null} joinRefusal round/membership refusal check
-   * @returns {{ joinToken: symbol, topicsSubscribed: string[], revision: number, owned: object[],
-   *   empty: object[]|null, emptyRevision: number|null, preparing: boolean }|null}
+   * @returns {{ joinToken: symbol, guard: () => Error|null, topicsSubscribed: string[],
+   *   revision: number, owned: object[], empty: object[]|null, emptyRevision: number|null,
+   *   preparing: boolean }|null}
    */
   prepareResendAttempt(previous, joinToken, joinRefusal) {
     if (!previous || this.activeJoin !== joinToken || joinRefusal()) return null
     const validEmpty = previous.empty && previous.emptyRevision === this.ownedRevision
     const next = {
       joinToken,
+      guard: joinRefusal,
       topicsSubscribed: previous.topicsSubscribed,
       revision: previous.revision,
       owned: previous.owned,
@@ -710,8 +727,8 @@ module.exports = class ClassicGroupProtocol {
    * write for a superseded invocation, any other owned set, or with no matching empty entries
    * prepared, is refused unwritten with a retriable error.
    * @private
-   * @param {{ joinToken: symbol, revision: number, owned: object[], empty: object[]|null,
-   *   emptyRevision: number|null }|null} prepared
+   * @param {{ joinToken: symbol, guard?: () => Error|null, revision: number, owned: object[],
+   *   empty: object[]|null, emptyRevision: number|null }|null} prepared
    * @param {symbol} joinToken identity of the live join invocation
    * @returns {object[]} the immutable entries to write
    * @throws {KafkaJSError} retriable, when the attempt was superseded or no prepared entry matches
@@ -722,6 +739,8 @@ module.exports = class ClassicGroupProtocol {
         retriable: true,
       })
     }
+    const refusal = prepared.guard?.()
+    if (refusal) throw refusal
     if (this.pendingJoin === prepared) {
       this.pendingJoin = null
     }
@@ -740,15 +759,22 @@ module.exports = class ClassicGroupProtocol {
 
   /**
    * Prepares and publishes the empty-ownership variant onto `pending` outside the queue,
-   * validating that ownership and attempt identity stay intact across every assigner callback and
-   * containing all thrown values and logger failures.
+   * validating that ownership, round guard, and attempt identity stay intact across every assigner
+   * callback and containing all thrown values and logger failures.
    * @private
-   * @param {{ joinToken: symbol, topicsSubscribed: string[], empty: object[]|null,
-   *   emptyRevision: number|null, preparing: boolean }} pending
+   * @param {{ joinToken: symbol, guard?: () => Error|null, topicsSubscribed: string[],
+   *   empty: object[]|null, emptyRevision: number|null, preparing: boolean }} pending
    * @returns {void}
    */
   prepareEmptyVariant(pending) {
-    if (!pending || pending.preparing || this.activeJoin !== pending.joinToken) return
+    if (
+      !pending ||
+      pending.preparing ||
+      this.activeJoin !== pending.joinToken ||
+      pending.guard?.()
+    ) {
+      return
+    }
     if (pending.empty && pending.emptyRevision === this.ownedRevision) return
     const revisionBefore = this.ownedRevision
     const generationId = this.generationId
@@ -762,12 +788,14 @@ module.exports = class ClassicGroupProtocol {
         () =>
           this.ownedPartitions.length === 0 &&
           this.activeJoin === pending.joinToken &&
-          this.pendingJoin === pending
+          this.pendingJoin === pending &&
+          !pending.guard?.()
       )
       if (
         entries &&
         this.activeJoin === pending.joinToken &&
         this.pendingJoin === pending &&
+        !pending.guard?.() &&
         this.ownedRevision === revisionBefore &&
         this.ownedPartitions.length === 0
       ) {

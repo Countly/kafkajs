@@ -146,7 +146,7 @@ const createCoordinator = () => {
     clearStaleAssignmentPending: jest.fn(),
     forgetOwnedPartitions: jest.fn(),
     beginRebalanceRound: jest.fn(() => ({
-      withholdSeq: 0,
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),

@@ -1405,6 +1405,7 @@ describe('requests queued before their write across a withhold', () => {
     expect(frameErr.message).toBe('sync framing failure')
     expect(sentGeneration(frameErr)).toBeUndefined()
     expect(membership.state).toBe('ACKNOWLEDGING')
+    expect(membership.sentFields.localAssignment).toBeNull()
     expect(rig.frames('ConsumerGroupHeartbeat')).toHaveLength(framesBefore)
 
     // 2. Synchronous socket.write throws on the real Connection: no epoch, stays ACKNOWLEDGING, 0 frames written.
@@ -1419,6 +1420,7 @@ describe('requests queued before their write across a withhold', () => {
     expect(writeErr.message).toBe('sync socket write failure')
     expect(sentGeneration(writeErr)).toBeUndefined()
     expect(membership.state).toBe('ACKNOWLEDGING')
+    expect(membership.sentFields.localAssignment).toBeNull()
     expect(rig.frames('ConsumerGroupHeartbeat')).toHaveLength(framesBefore)
 
     // 3. The next real write succeeds: transitions to STABLE, remembers ownership, writes 1 frame.
@@ -1426,6 +1428,11 @@ describe('requests queued before their write across a withhold', () => {
     expect(membership.state).toBe('STABLE')
     const afterSuccess = rig.frames('ConsumerGroupHeartbeat')
     expect(afterSuccess).toHaveLength(framesBefore + 1)
+    const recoveryFrame = afterSuccess[afterSuccess.length - 1]
+    expect(recoveryFrame.fields.memberEpoch).toBe(membership.memberEpoch)
+    expect(recoveryFrame.fields.topicPartitions).toEqual([
+      { topicId: group.cluster.topicId(TOPIC), partitions: [0] },
+    ])
     expect(membership.sentFields.localAssignment).toStrictEqual(membership.localAssignment)
 
     // 4. Answered broker error as written-epoch control: stamps the written epoch and writes 1 frame.
@@ -1445,6 +1452,8 @@ describe('requests queued before their write across a withhold', () => {
     const fencedErr = await membership.sendHeartbeat({ guard: () => null }).catch((error) => error)
     expect(fencedErr.code).toBe(110)
     expect(sentGeneration(fencedErr)).toBe(writtenEpoch)
+    expect(membership.state).toBe('FENCED')
+    expect(membership.sentFields.localAssignment).toBeNull()
     expect(rig.frames('ConsumerGroupHeartbeat')).toHaveLength(framesBefore + 2)
   })
 
@@ -1731,14 +1740,18 @@ describe('requests queued before their write across a withhold', () => {
   test('a late MEMBER_ID_REQUIRED answer from a retired join cannot overwrite a younger pending join or run assigners', async () => {
     const { group } = await running({ consumer: { partitionAssigners: [cooperativeSticky] } })
     const membership = group.groupMembership
+    const heartbeatManager = group.rebalanceCoordinator.heartbeatManager
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
     jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
 
-    // Hold JoinGroup #1 and answer it with a late code 79 after round 1 is retired and join #2 is queued.
+    // Hold JoinGroup #1 and #2 so we can verify suspension ownership and slot protection across
+    // both the retired code 79 settlement and the younger join completion.
     let joinHits = 0
     const originalJoin = rig.cluster.answerers.get('JoinGroup')
     const holdJoin1 = gate()
     const join1Arrived = gate()
+    const holdJoin2 = gate()
+    const join2Arrived = gate()
     rig.cluster.answer('JoinGroup', async (fields, record) => {
       joinHits += 1
       if (joinHits === 1) {
@@ -1754,6 +1767,10 @@ describe('requests queued before their write across a withhold', () => {
           members: [],
         }
       }
+      if (joinHits === 2) {
+        join2Arrived.release()
+        await holdJoin2.promise
+      }
       return originalJoin(fields, record)
     })
 
@@ -1763,6 +1780,7 @@ describe('requests queued before their write across a withhold', () => {
     const join1 = membership.join({ topicsSubscribed: [TOPIC], round: round1 }).catch((e) => e)
     try {
       await join1Arrived.promise
+      expect(heartbeatManager.disabled).toBe(true)
 
       // Retire round 1 while JoinGroup #1 occupies the single in-flight slot, and queue a held
       // Heartbeat ahead of join #2 so releasing JoinGroup #1 dispatches the Heartbeat and keeps
@@ -1778,12 +1796,14 @@ describe('requests queued before their write across a withhold', () => {
       const round2 = { guard: () => null }
       const join2 = membership.join({ topicsSubscribed: [TOPIC], round: round2 })
       await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'younger JoinGroup #2 queued')
+      expect(heartbeatManager.disabled).toBe(true)
 
       // Release the late code 79 from join #1: it must not run assigners, store stale pendingMemberId,
-      // or overwrite join #2's pendingJoin slot.
+      // overwrite join #2's pendingJoin slot, or drop join #2's heartbeat suspension.
       const protocolSpy = jest.spyOn(membership.assigners[0], 'protocol')
       holdJoin1.release()
       expect(await join1).toBe(round1Error)
+      expect(heartbeatManager.disabled).toBe(true)
       expect(membership.pendingMemberId).not.toBe('stale-handshake-id')
       expect(protocolSpy).not.toHaveBeenCalled()
 
@@ -1795,8 +1815,13 @@ describe('requests queued before their write across a withhold', () => {
       group.withholdAssignment(refusal())
       expect(protocolSpy).toHaveBeenCalledTimes(1)
       blocker.release()
+      await expect(hbSettled).resolves.toBeUndefined()
+
+      await join2Arrived.promise
+      expect(heartbeatManager.disabled).toBe(true)
+      holdJoin2.release()
       await join2
-      await hbSettled
+      expect(heartbeatManager.disabled).toBe(false)
 
       const written = rig.frames('JoinGroup').slice(beforeJoin2)
       expect(written).toHaveLength(1)
@@ -1806,6 +1831,101 @@ describe('requests queued before their write across a withhold', () => {
       expect(sub.ownedPartitions ?? []).toEqual([])
     } finally {
       holdJoin1.release()
+      holdJoin2.release()
+    }
+  })
+
+  test('a stale successful JoinGroup response cannot overwrite a younger join or drop its heartbeat suspension, and a retired queued slot skips empty-variant assigners', async () => {
+    const { group } = await running({ consumer: { partitionAssigners: [cooperativeSticky] } })
+    const membership = group.groupMembership
+    const heartbeatManager = group.rebalanceCoordinator.heartbeatManager
+    expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+
+    // Part 1: a retired queued slot must not invoke assigners on withdrawal before a newer join
+    // replaces the active invocation token.
+    const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
+    let retired = false
+    const retiredErr = new Error('queued round retired')
+    const retiredJoin = membership
+      .join({ topicsSubscribed: [TOPIC], round: { guard: () => (retired ? retiredErr : null) } })
+      .catch((error) => error)
+    await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'retired JoinGroup queued')
+    retired = true
+    const protocolSpy = jest.spyOn(membership.assigners[0], 'protocol')
+    group.withholdAssignment(refusal())
+    expect(protocolSpy).not.toHaveBeenCalled()
+    blocker.release()
+    expect(await retiredJoin).toBe(retiredErr)
+    await expect(blocker.settled).resolves.toBeUndefined()
+    protocolSpy.mockRestore()
+
+    // Part 2: two overlapping joins with no round guard; a stale successful response from join #1
+    // must not overwrite join #2's pendingMemberId or identity, nor re-enable heartbeatManager.
+    let joinHits = 0
+    const holdJoin1 = gate()
+    const join1Arrived = gate()
+    const holdJoin2 = gate()
+    const join2Arrived = gate()
+    const originalJoin = rig.cluster.answerers.get('JoinGroup')
+    rig.cluster.answer('JoinGroup', async (fields, record) => {
+      joinHits += 1
+      if (joinHits === 1) {
+        join1Arrived.release()
+        await holdJoin1.promise
+        const base = originalJoin(fields, record)
+        return {
+          ...base,
+          generationId: 99,
+          memberId: 'stale-member-id',
+          leader: 'stale-leader-id',
+        }
+      }
+      if (joinHits === 2) {
+        join2Arrived.release()
+        await holdJoin2.promise
+        const base = originalJoin(fields, record)
+        return {
+          ...base,
+          generationId: 2,
+          memberId: 'younger-member-id',
+          leader: 'younger-leader-id',
+        }
+      }
+      return originalJoin(fields, record)
+    })
+
+    const join1 = membership.join({ topicsSubscribed: [TOPIC] }).catch((error) => error)
+    try {
+      await join1Arrived.promise
+      expect(heartbeatManager.disabled).toBe(true)
+
+      const join2 = membership.join({ topicsSubscribed: [TOPIC] })
+      await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'younger JoinGroup queued')
+      membership.pendingMemberId = 'younger-pending-id'
+      expect(heartbeatManager.disabled).toBe(true)
+
+      holdJoin1.release()
+      const staleOutcome = await join1
+      expect(staleOutcome).toBeInstanceOf(Error)
+      expect(heartbeatManager.disabled).toBe(true)
+      expect(membership.memberId).not.toBe('stale-member-id')
+      expect(membership.generationId).not.toBe(99)
+      expect(membership.leaderId).not.toBe('stale-leader-id')
+      expect(membership.pendingMemberId).toBe('younger-pending-id')
+
+      await join2Arrived.promise
+      expect(heartbeatManager.disabled).toBe(true)
+      holdJoin2.release()
+      await join2
+      expect(heartbeatManager.disabled).toBe(false)
+      expect(membership.memberId).toBe('younger-member-id')
+      expect(membership.generationId).toBe(2)
+      expect(membership.leaderId).toBe('younger-leader-id')
+      expect(membership.pendingMemberId).toBeNull()
+    } finally {
+      holdJoin1.release()
+      holdJoin2.release()
     }
   })
 })
@@ -1878,6 +1998,44 @@ describe('a withdrawal during a rebalance round', () => {
     withdrawn = true
     await invocation
     expect(hook).not.toHaveBeenCalled()
+
+    // Also exercise deferred assigned-hook entry through RebalanceCoordinator -> ConsumerGroup#invokeHook.
+    let syncs
+    const context = await firstRound((ctx) => {
+      const origSync = rig.cluster.answerers.get('SyncGroup')
+      let count = 0
+      const healGate = gate()
+      syncs = {
+        hits: 0,
+        releaseHeal: () => healGate.release(),
+      }
+      rig.cluster.answer('SyncGroup', async (fields, record) => {
+        count += 1
+        syncs.hits = count
+        if (count === 2) await healGate.promise
+        return origSync(fields, record)
+      })
+      const origInvoke = RebalanceHooks.prototype.invoke
+      let withdrewDeferred = false
+      jest.spyOn(RebalanceHooks.prototype, 'invoke').mockImplementation(function (name, ...rest) {
+        const result = origInvoke.call(this, name, ...rest)
+        if (name === 'onPartitionsAssigned' && !withdrewDeferred) {
+          withdrewDeferred = true
+          ctx.withhold()
+        }
+        return result
+      })
+    })
+    await waitFor(() => syncs.hits === 2, 'deferred hook heal SyncGroup gated')
+    expect(context.seen.hooks).toBe(0)
+    expect(context.seen.joins).toBe(0)
+    expect(context.groups[0].authority.closed).toBe(true)
+
+    syncs.releaseHeal()
+    await context.started
+    await waitFor(() => context.seen.joins === 1, 'deferred hook heal completed')
+    expect(context.seen.hooks).toBe(1)
+    expect(context.groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
   })
 
   /**
@@ -2097,7 +2255,10 @@ describe('a withdrawal during a rebalance round', () => {
     healGate.release()
     await waitFor(() => seen.joins === 2, 'the healing round')
     expect(seen.revoked.length).toBeGreaterThanOrEqual(1)
+    expect(seen.revoked[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
     expect(seen.assigned).toHaveLength(2)
+    expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(seen.assigned[1].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
     expect(seen.hooks).toBe(2)
     expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
   })
@@ -2144,19 +2305,54 @@ describe('a withdrawal during a rebalance round', () => {
 
   test('a one-shot withdrawal in eager onPartitionsRevoked aborts the round and heals automatically with successful heartbeats', async () => {
     let first = true
-    const context = await firstRound((ctx) => {
-      ctx.listener.onPartitionsRevoked = async () => {
-        if (first) {
-          first = false
-          ctx.withhold()
+    let syncs
+    let heartbeats = 0
+    const context = await firstRound(
+      (ctx) => {
+        ctx.consumer.on(ctx.consumer.events.HEARTBEAT, () => {
+          heartbeats += 1
+        })
+        const origSync = rig.cluster.answerers.get('SyncGroup')
+        let count = 0
+        const healGate = gate()
+        syncs = {
+          hits: 0,
+          releaseHeal: () => healGate.release(),
         }
-      }
-    })
-    await context.started
+        rig.cluster.answer('SyncGroup', async (fields, record) => {
+          count += 1
+          syncs.hits = count
+          if (count === 2) await healGate.promise
+          return origSync(fields, record)
+        })
+        ctx.listener.onPartitionsRevoked = async () => {
+          if (first) {
+            first = false
+            ctx.withhold()
+          }
+        }
+      },
+      { heartbeatInterval: 30 }
+    )
+    await waitFor(() => syncs.hits === 2, 'eager heal SyncGroup gated')
     const group = context.groups[0]
+    expect(group.authority.closed).toBe(true)
+    expect(group.assigned()).toEqual([])
+    expect(context.seen.assigned).toEqual([])
+    expect(context.seen.hooks).toBe(0)
+    expect(context.seen.joins).toBe(0)
+    const heartbeatsAtGate = heartbeats
+    await waitFor(
+      () => heartbeats > heartbeatsAtGate,
+      'decoded successful HEARTBEAT event while withheld'
+    )
+
+    syncs.releaseHeal()
+    await context.started
     await waitFor(() => context.seen.joins === 1, 'the automatic healing round')
     expect(rig.frames('SyncGroup').length).toBeGreaterThanOrEqual(2)
     expect(context.seen.assigned).toHaveLength(1)
+    expect(context.seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
     expect(context.seen.hooks).toBe(1)
     expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
     expect(group.authority.closed).toBe(false)
@@ -2169,9 +2365,12 @@ describe('a withdrawal during a rebalance round', () => {
       partitionAssigners: [cooperativeSticky],
       heartbeatInterval: 30,
     })
-    const seen = { assigned: [], revoked: [], joins: 0, hooks: 0 }
+    const seen = { assigned: [], revoked: [], joins: 0, hooks: 0, heartbeats: 0 }
     consumer.on(consumer.events.PARTITIONS_ASSIGNED, ({ payload }) => seen.assigned.push(payload))
     consumer.on(consumer.events.PARTITIONS_REVOKED, ({ payload }) => seen.revoked.push(payload))
+    consumer.on(consumer.events.HEARTBEAT, () => {
+      seen.heartbeats += 1
+    })
     consumer.on(consumer.events.GROUP_JOIN, () => {
       seen.joins += 1
     })
@@ -2223,7 +2422,7 @@ describe('a withdrawal during a rebalance round', () => {
     await waitFor(() => seen.joins === 1, 'initial cooperative join')
     expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
 
-    const heartbeatsBefore = rig.frames('Heartbeat').length
+    const heartbeatsBefore = seen.heartbeats
     groups[0].rebalanceCoordinator.requestRejoin({
       kind: 'revoked',
       reason: 'rebalance-in-progress',
@@ -2240,11 +2439,13 @@ describe('a withdrawal during a rebalance round', () => {
     expect(groups[0].groupMembership.owned()).toEqual([])
     expect(seen.joins).toBe(1)
     expect(seen.assigned).toHaveLength(1)
+    expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
     expect(seen.hooks).toBe(1)
     expect(seen.revoked).toHaveLength(1)
+    expect(seen.revoked[0].partitions).toEqual([{ topic: TOPIC, partitions: [1] }])
     await waitFor(
-      () => rig.frames('Heartbeat').length > heartbeatsBefore,
-      'successful Heartbeat while withheld'
+      () => seen.heartbeats > heartbeatsBefore,
+      'decoded successful HEARTBEAT event while withheld'
     )
 
     healGate.release()
@@ -2252,6 +2453,7 @@ describe('a withdrawal during a rebalance round', () => {
     expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1, 2] }])
     expect(groups[0].authority.closed).toBe(false)
     expect(seen.assigned).toHaveLength(2)
+    expect(seen.assigned[1].partitions).toEqual([{ topic: TOPIC, partitions: [0, 1, 2] }])
     expect(seen.hooks).toBe(2)
   })
 
@@ -2460,11 +2662,22 @@ describe('KIP-848 lost recovery through target supersession', () => {
         }
       })
 
+      const usableInstalls = []
+      const origApply = group.applyRebalanceResult.bind(group)
+      jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
+        const applied = await origApply(...args)
+        if (!applied.aborted) usableInstalls.push(applied.assignment)
+        return applied
+      })
+
       try {
         await refreshEntered.promise
+        const targetRevAtHold = group.groupMembership.targetRevision
         await waitFor(
-          () => delayedWithheldOwned.length > 0,
-          'delayed heartbeat delivering superseded target'
+          () =>
+            group.groupMembership.memberEpoch === 3 &&
+            group.groupMembership.targetRevision !== targetRevAtHold,
+          'client accepted replacement epoch and target'
         )
       } finally {
         refreshRelease.release()
@@ -2472,8 +2685,16 @@ describe('KIP-848 lost recovery through target supersession', () => {
 
       // The active LOST recovery retries under the same accepted membership and heals without stranding Fetch.
       await waitFor(
-        () => !group.authority.closed && !group.ownership.isWithheld,
-        'LOST recovery retired and Fetch authority reopened'
+        () =>
+          !group.authority.closed &&
+          !group.ownership.isWithheld &&
+          group.groupMembership.state === 'STABLE',
+        'LOST recovery retired, acknowledged, and Fetch authority reopened'
+      )
+      expect(usableInstalls.length).toBeGreaterThanOrEqual(1)
+      expect(usableInstalls[0]).toEqual(expectedAssigned)
+      expect(group.groupMembership.sentFields.localAssignment.localEpoch).toBe(
+        group.groupMembership.target.localEpoch
       )
       expect(epochZeroOwned).toEqual([[]])
       expect(delayedWithheldOwned).toEqual([[]])
@@ -2496,6 +2717,116 @@ describe('KIP-848 lost recovery through target supersession', () => {
       )
     }
   )
+
+  test('an aborted non-LOST KIP-848 withheld apply completes a usable install and reopens Fetch when superseded by an empty target', async () => {
+    const groups = captureGroups()
+    rig = await CloseRig.open({ protocol: 'consumer', partitions: 2 })
+    const consumer = rig.consumer()
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+    await consumer.run({
+      autoCommit: false,
+      eachMessage: async () => {},
+    })
+    const group = groups[0]
+    await waitFor(() => group.groupMembership.state === 'STABLE', 'initial KIP-848 STABLE')
+    const topicId = group.cluster.topicId(TOPIC)
+    expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+
+    // Withhold ownership without fencing: the next positive-epoch heartbeat shrinks target to [0]
+    // and starts a cooperative REVOKED round.
+    group.withholdAssignment(refusal())
+    expect(group.authority.closed).toBe(true)
+    expect(group.ownership.isWithheld).toBe(true)
+
+    const refreshEntered = gate()
+    const refreshRelease = gate()
+    const origRefresh = group.cluster.refreshMetadata.bind(group.cluster)
+    let gatedRefresh = false
+    jest.spyOn(group.cluster, 'refreshMetadata').mockImplementation(async (...args) => {
+      if (!gatedRefresh) {
+        gatedRefresh = true
+        refreshEntered.release()
+        await refreshRelease.promise
+      }
+      return origRefresh(...args)
+    })
+
+    const usableInstalls = []
+    const origApply = group.applyRebalanceResult.bind(group)
+    jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
+      const applied = await origApply(...args)
+      if (!applied.aborted) usableInstalls.push(applied.assignment)
+      return applied
+    })
+
+    let phase = 'narrow'
+    let epochZeroAfterWithhold = 0
+    rig.cluster.answer('ConsumerGroupHeartbeat', (fields) => {
+      if (fields.memberEpoch === 0) {
+        epochZeroAfterWithhold += 1
+      }
+      if (phase === 'narrow' && fields.memberEpoch > 0) {
+        phase = 'empty'
+        // Force applyRebalanceResult into refreshMetadata for target [0].
+        jest.spyOn(group, 'generatePartitionsPerSubscribedTopic').mockReturnValueOnce(new Map())
+        return {
+          memberId: fields.memberId,
+          memberEpoch: 2,
+          heartbeatIntervalMs: 50,
+          assignment: { topicPartitions: [{ topicId, partitions: [0] }] },
+        }
+      }
+      if (phase === 'empty' && gatedRefresh) {
+        phase = 'steady'
+        return {
+          memberId: fields.memberId,
+          memberEpoch: 3,
+          heartbeatIntervalMs: 50,
+          assignment: { topicPartitions: [] },
+        }
+      }
+      return {
+        memberId: fields.memberId,
+        memberEpoch: phase === 'steady' ? 3 : 2,
+        heartbeatIntervalMs: 50,
+        assignment: null,
+      }
+    })
+
+    try {
+      await refreshEntered.promise
+      const targetRevAtHold = group.groupMembership.targetRevision
+      expect(group.groupMembership.state).toBe('RECONCILING')
+      await waitFor(
+        () =>
+          group.groupMembership.memberEpoch === 3 &&
+          group.groupMembership.targetRevision !== targetRevAtHold &&
+          group.groupMembership.target.byTopicId.size === 0,
+        'client accepted empty replacement target'
+      )
+    } finally {
+      refreshRelease.release()
+    }
+
+    // Without any further target change, the round completes an empty usable install, acknowledges,
+    // and reopens Fetch authority.
+    await waitFor(
+      () =>
+        !group.authority.closed &&
+        !group.ownership.isWithheld &&
+        group.groupMembership.state === 'STABLE',
+      'non-LOST withheld apply completed empty install, acknowledged, and reopened Fetch'
+    )
+    expect(usableInstalls).toEqual([[]])
+    expect(group.assigned()).toEqual([])
+    expect(group.groupMembership.pendingResolved).toBeNull()
+    expect(group.groupMembership.sentFields.localAssignment.localEpoch).toBe(
+      group.groupMembership.target.localEpoch
+    )
+    expect(group.ownership.lost(group.ownership.token())).toBeNull()
+    expect(epochZeroAfterWithhold).toBe(0)
+  })
 
   test('an ordinary non-withheld KIP-848 LOST recovery installs normally without supersession abort', async () => {
     const groups = captureGroups()

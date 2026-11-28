@@ -69,8 +69,8 @@ describe('admission holds against running handlers', () => {
       await runner.stop()
     }
   })
-  const round = () => ({
-    withholdSeq: 0,
+  const round = (ownership) => ({
+    withholdSeq: ownership.withholdSeq,
     guard: () => null,
     wait: (work) => work(),
     retire: jest.fn(),
@@ -120,7 +120,7 @@ describe('admission holds against running handlers', () => {
       connect: jest.fn(),
       joinAndSync: jest.fn(async () => ({ assignment: {} })),
       applyRebalanceResult: jest.fn(async () => ({ assignment: [], added: [], revoked: [] })),
-      beginRebalanceRound: jest.fn(round),
+      beginRebalanceRound: jest.fn(() => round(consumerGroup.ownership)),
       assigned: () => [],
       forgetOwnedPartitions: jest.fn(),
       clearStaleAssignmentPending: jest.fn(),

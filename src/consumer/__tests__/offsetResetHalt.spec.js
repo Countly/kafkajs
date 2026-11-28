@@ -573,6 +573,18 @@ test.each([
       'assignment refused'
     )
     expect(broker.offsetForLeaderEpoch).toHaveBeenCalledTimes(1)
+    expect(broker.offsetForLeaderEpoch.mock.calls[0][0]).toEqual({
+      topics: [
+        {
+          topic: TOPIC,
+          partitions: [
+            { partition: 0, currentLeaderEpoch: 3, leaderEpoch: 2 },
+            { partition: 1, currentLeaderEpoch: 3, leaderEpoch: 2 },
+          ],
+        },
+      ],
+      guard: preparation.guard,
+    })
     expect(ctx.halts).toHaveLength(halted)
     if (halted === 1) {
       expect(ctx.halts[0]).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
@@ -608,6 +620,18 @@ test.each([
     )
     await ctx.group.validatePositions(PARTS, nextPrep)
     expect(broker.offsetForLeaderEpoch).toHaveBeenCalledTimes(2)
+    expect(broker.offsetForLeaderEpoch.mock.calls[1][0]).toEqual({
+      topics: [
+        {
+          topic: TOPIC,
+          partitions: [
+            { partition: 0, currentLeaderEpoch: 3, leaderEpoch: 2 },
+            { partition: 1, currentLeaderEpoch: 3, leaderEpoch: 2 },
+          ],
+        },
+      ],
+      guard: nextPrep.guard,
+    })
     expect(ctx.halts).toHaveLength(halted + 2)
     expect(ctx.halts.slice(halted)).toEqual([
       expect.objectContaining({ topic: TOPIC, partition: 0, offset: '7' }),

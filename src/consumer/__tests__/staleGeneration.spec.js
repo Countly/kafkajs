@@ -47,7 +47,7 @@ const createRunner = (consumerGroupOverrides) => {
     onStopRequested: jest.fn(),
     startIdleWait: jest.fn(() => ({})),
     beginRebalanceRound: jest.fn(() => ({
-      withholdSeq: 0,
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),
