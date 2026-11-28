@@ -628,7 +628,8 @@ describe('Network > Connection > a membership frame built at its write', () => {
     await settle()
     respondWithFrame(state, 1, 1, Buffer.from([0]))
     await settle()
-    await connection.disconnect()
+    // The last heartbeat is never answered: close without waiting for it.
+    await connection.disconnect({ drainTimeout: 0 })
     await Promise.all([blocker, built, after])
 
     expect(state.writes.map((frame) => readRequestHeader(frame).correlationId)).toEqual([0, 1, 2])
@@ -656,7 +657,7 @@ describe('Network > Connection > a membership frame built at its write', () => {
 
     expect(await failing).toBe(failure)
     expect(state.writes.map((frame) => readRequestHeader(frame).correlationId)).toEqual([1])
-    await connection.disconnect()
+    await connection.disconnect({ drainTimeout: 0 })
     await next
   })
 

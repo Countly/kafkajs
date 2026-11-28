@@ -1123,10 +1123,10 @@ module.exports = class ConsumerGroup {
       lost = false,
       round,
       additionHold,
-      withholdSeq = round?.withholdSeq ?? this.ownership.withholdSeq,
+      withholdSeq = round?.withholdSeq ?? this.ownership?.withholdSeq,
     } = {}
   ) {
-    const withdrawn = () => this.ownership.withholdSeq !== withholdSeq
+    const withdrawn = () => this.ownership?.withholdSeq !== withholdSeq
     const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
     const check = () => {
       const membershipError =
@@ -1681,7 +1681,7 @@ module.exports = class ConsumerGroup {
        * The withdrawal count when the round began: a withdrawal after it, in any callback, join or
        * apply of the round, stops everything the round would still claim.
        */
-      withholdSeq: this.ownership.withholdSeq,
+      withholdSeq: this.ownership?.withholdSeq,
       /** Closed with the round, so work started for it stops dialling and retrying. */
       fence,
       /** The desired subscription this round joins and applies; null without a client pattern. */

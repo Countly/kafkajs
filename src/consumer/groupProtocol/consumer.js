@@ -1260,7 +1260,8 @@ module.exports = class ConsumerGroupProtocol {
     if (leaveEpoch === -1 || leaveEpoch === -2) this.sentFields.reset()
     // The transport builds the frame it writes again at that instant, from the same live state, so
     // a frame that waited in the queue states what the member owns at its write. It records that
-    // frame; an answer from a transport that wrote at admission stands for the admitted one.
+    // frame; an answer from a transport that wrote at admission stands for the admitted one. A
+    // leave states no ownership, so it is written as admitted.
     let written = null
     let answered = false
     const prepareAtWrite = () => {
@@ -1277,7 +1278,7 @@ module.exports = class ConsumerGroupProtocol {
       try {
         response = await this.coordinator.consumerGroupHeartbeat({
           ...toBrokerPayload(admitted.request),
-          prepareAtWrite,
+          ...(leaveEpoch == null && { prepareAtWrite }),
           ...(refusal && { guard: refusal }),
         })
         answered = true

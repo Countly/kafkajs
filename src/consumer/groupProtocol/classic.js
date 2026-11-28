@@ -142,6 +142,8 @@ module.exports = class ClassicGroupProtocol {
     this.ownedPartitions = []
     /** Moves with every change of `ownedPartitions`, so prepared JoinGroup metadata can be matched. */
     this.ownedRevision = 0
+    /** The prepared metadata of the JoinGroup waiting for its write, while there is one. */
+    this.pendingJoin = null
 
     /** @type {Object|null} set by `attach`, absent until a `Runner` exists */
     this.rebalanceCoordinator = null
@@ -469,6 +471,7 @@ module.exports = class ClassicGroupProtocol {
       }
 
       const subscriptions = this.prepareSubscriptions(topicsSubscribed)
+      this.pendingJoin = subscriptions
       groupData = await this.coordinator.joinGroup(
         {
           groupId,
@@ -501,6 +504,7 @@ module.exports = class ClassicGroupProtocol {
       }
       throw error
     } finally {
+      this.pendingJoin = null
       // In the `finally`, so a join that threw, bailed or is about to be retried heartbeats
       // through its own backoff - which is precisely the window that needs them.
       if (this.heartbeatManager) {
@@ -549,45 +553,67 @@ module.exports = class ClassicGroupProtocol {
   }
 
   /**
-   * Prepares, before a JoinGroup is sent, the subscription metadata it may carry: one entry per
-   * assigner for the owned set as it is now and, when that set is not empty, one for an empty set,
-   * which is what the request carries if the owned partitions are withdrawn before its write. A
-   * member that owns partitions therefore calls each assigner's `protocol()` twice per join. Both
-   * are bound to the owned-set revision they were prepared at; no assigner runs at the write.
+   * Prepares, before a JoinGroup is sent, the subscription metadata it carries: one entry per
+   * assigner for the owned set as it is now, bound to the owned-set revision. With no owned
+   * partitions the same entries also serve as the empty-ownership metadata; otherwise that is
+   * prepared only if the owned set is emptied while the request waits (`emptyOwned`).
    * @private
    * @param {string[]} topicsSubscribed
-   * @returns {{ revision: number, owned: object[], empty: object[] }}
+   * @returns {{ topicsSubscribed: string[], revision: number, owned: object[],
+   *   empty: object[]|null, preparing: boolean }}
    */
   prepareSubscriptions(topicsSubscribed) {
     const revision = this.ownedRevision
-    const owned = this.ownedPartitions
-    const forOwned = this.assigners.map((assigner) =>
-      this.subscriptionFor(assigner, topicsSubscribed, owned)
-    )
-    const empty =
-      owned.length === 0
-        ? forOwned
-        : this.assigners.map((assigner) => this.subscriptionFor(assigner, topicsSubscribed, []))
-    return { revision, owned: forOwned, empty }
+    const owned = this.assigners.map((assigner) => this.subscriptionFor(assigner, topicsSubscribed))
+    const empty = this.ownedPartitions.length === 0 ? owned : null
+    return { topicsSubscribed, revision, owned, empty, preparing: false }
   }
 
   /**
    * Chooses, at a JoinGroup's write, the prepared metadata that states what the member owns then:
    * the owned entries while the owned set is the one they were prepared for, the empty ones once
-   * it was emptied. A write with any other owned set is refused unwritten with a retriable error,
-   * so the round joins again with metadata prepared for it; no round changes the owned set while
-   * its own JoinGroup waits, so this is a safety net.
+   * it was emptied. A write with any other owned set, or with no empty entries prepared, is
+   * refused unwritten with a retriable error, so the round joins again with metadata prepared for
+   * it; no round changes the owned set while its own JoinGroup waits, so this is a safety net.
    * @private
-   * @param {{ revision: number, owned: object[], empty: object[] }} prepared
+   * @param {{ revision: number, owned: object[], empty: object[]|null }} prepared
    * @returns {object[]} the entries to write
    * @throws {KafkaJSError} retriable, when no prepared entry matches the owned set
    */
   selectSubscriptions(prepared) {
     if (this.ownedRevision === prepared.revision) return prepared.owned
-    if (this.ownedPartitions.length === 0) return prepared.empty
+    if (this.ownedPartitions.length === 0 && prepared.empty) return prepared.empty
     throw new KafkaJSError('The owned partitions changed before the JoinGroup was written', {
       retriable: true,
     })
+  }
+
+  /**
+   * Empties the owned set. When a JoinGroup is waiting for its write without empty-ownership
+   * metadata, prepares it now, outside the connection's queue, so that request claims nothing. An
+   * assigner that throws, or that re-enters while it is called, leaves none prepared and the
+   * request is refused at its write (`selectSubscriptions`).
+   * @private
+   * @returns {void}
+   */
+  emptyOwned() {
+    this.ownedPartitions = []
+    this.ownedRevision += 1
+    const pending = this.pendingJoin
+    if (!pending || pending.empty || pending.preparing) return
+    pending.preparing = true
+    try {
+      pending.empty = this.assigners.map((assigner) =>
+        this.subscriptionFor(assigner, pending.topicsSubscribed, [])
+      )
+    } catch (error) {
+      this.logger.warn('An assigner failed to state no owned partitions for a waiting JoinGroup', {
+        groupId: this.groupId,
+        error: error.message,
+      })
+    } finally {
+      pending.preparing = false
+    }
   }
 
   /**
@@ -972,8 +998,7 @@ module.exports = class ClassicGroupProtocol {
     this.members = null
     this.groupProtocol = null
     this.protocolType = null
-    this.ownedPartitions = []
-    this.ownedRevision += 1
+    this.emptyOwned()
 
     this.clearAssignerState()
   }
@@ -1027,19 +1052,18 @@ module.exports = class ClassicGroupProtocol {
    * @returns {void}
    */
   clearOwnedForRejoin() {
-    this.ownedPartitions = []
-    this.ownedRevision += 1
+    this.emptyOwned()
   }
 
   /**
    * Gives up the whole owned set for a withheld assignment: the next JoinGroup advertises no owned
    * partitions, and the next round counts everything it is assigned as added. A JoinGroup waiting
-   * for its write takes the empty-ownership metadata prepared for it (`selectSubscriptions`).
+   * for its write claims none: its empty-ownership metadata is prepared here (`emptyOwned`), so
+   * each assigner's `protocol()` is called once more.
    * @returns {void}
    */
   withdrawOwned() {
-    this.ownedPartitions = []
-    this.ownedRevision += 1
+    this.emptyOwned()
   }
 
   /**
