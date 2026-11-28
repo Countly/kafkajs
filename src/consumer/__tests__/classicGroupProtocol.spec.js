@@ -1836,7 +1836,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             label === 'a null topic list' ||
             label === 'a cut topic list naming a peer-only topic'
           ) {
-            expect(callArg.groupTopics).toEqual([TOPIC])
+            expect(callArg.groupTopics).toEqual(TOPICS)
           }
         }
       )
@@ -3021,6 +3021,11 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             round: realRound(),
           })
           leaderRound1.catch(() => {})
+
+          await pump(
+            () => coordinator.describe().members.some((m) => m.groupInstanceId === 'leader-inst'),
+            'leader joins first'
+          )
 
           const followerJoin = followerConn.broker.joinGroup({
             groupId: GROUP_ID,
