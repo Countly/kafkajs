@@ -1915,6 +1915,7 @@ describe('Producer > send options', () => {
           })),
         })),
         nodeEndpoints: [],
+        throttleTime: 0,
       }))
 
     test.each([
@@ -1992,9 +1993,13 @@ describe('Producer > send options', () => {
         { transactionalId: 'abort-only', linger: 0, maxRequestSize: 4096 },
         { profile: 'tv2' }
       )
-      // No throttle on the frozen clock.
+      // No throttle on the frozen clock; an epoch bump answers one epoch up, as the coordinator does.
       rig.cluster.answer('EndTxn', () => ({ throttleTime: 0 }))
-      rig.cluster.answer('InitProducerId', () => ({ throttleTime: 0 }))
+      rig.cluster.answer('InitProducerId', ({ producerEpoch }) => ({
+        throttleTime: 0,
+        producerId: '1000',
+        producerEpoch: producerEpoch + 1,
+      }))
       const { producer } = rig
       const transaction = await producer.transaction()
       const connected = jest.getTimerCount()
@@ -2060,10 +2065,18 @@ describe('Producer > send options', () => {
           producerId: '4000',
           producerEpoch: producerEpoch + 1,
         }))
+        rig.cluster.answer('AddPartitionsToTxn', ({ topics }) => ({
+          throttleTime: 0,
+          errors: topics.map((entry) => ({
+            topic: entry.topic,
+            partitionErrors: entry.partitions.map((partition) => ({ partition, errorCode: 0 })),
+          })),
+        }))
         let answers = 0
         // REQUEST_TIMED_OUT once: the first attempt is written, then retried.
         answerProduce(() => (answers++ === 0 ? 7 : 0))
         const transaction = await rig.producer.transaction()
+        const inits = apiCount('InitProducerId')
         const delivery = transaction
           .send({ topic: TOPIC, messages: [{ value: VALUE, partition: 0 }], ...compressed })
           .catch((error) => error)
@@ -2091,7 +2104,8 @@ describe('Producer > send options', () => {
           expect(fresh.producerId).toBe(spent.producerId)
           expect(fresh.epoch).toBe(spent.epoch + 1)
           expect(fresh.sequence).toBe(0)
-          expect(apiCount('InitProducerId')).toBe(profile === 'tv2' ? 1 : 2)
+          // Transaction version 2 adopts the epoch its EndTxn hands back; version 1 bumps it.
+          expect(apiCount('InitProducerId') - inits).toBe(profile === 'tv2' ? 0 : 1)
           await expectReleased()
         } finally {
           release()
@@ -2268,6 +2282,7 @@ describe('Producer > send options', () => {
         const { producer } = rig
         const transaction = await producer.transaction()
         const connected = jest.getTimerCount()
+        const inits = apiCount('InitProducerId')
         const sent = transaction.send({ topic: TOPIC, messages: MESSAGES, ...compressed })
         const delivery = sent.catch((error) => error)
         try {
@@ -2303,7 +2318,7 @@ describe('Producer > send options', () => {
               // The revoked batch was never written: its range is given back, and no epoch bump.
               const [written] = rig.produced().flatMap(({ partitions }) => partitions)
               expect(written.sequence).toBe(0)
-              expect(apiCount('InitProducerId')).toBe(1)
+              expect(apiCount('InitProducerId')).toBe(inits)
               await expectReleased()
             }
           } else {

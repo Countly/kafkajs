@@ -870,7 +870,10 @@ describe('Producer > the record errors of a shared batch', () => {
       await flushAll()
       await flushed
 
-      expect(order).toEqual(['batch', 'send', 'flush'])
+      // Both sends settle before flush; the two are independent, so their own order is not fixed.
+      expect(order).toHaveLength(3)
+      expect(order.slice(0, 2).sort()).toEqual(['batch', 'send'])
+      expect(order[2]).toBe('flush')
       expect(recordCounts(cluster)).toEqual([[1, 2]])
       const [a, b] = await Promise.all([batched, single])
       expectProtocolParity(a, first)

@@ -11,7 +11,7 @@ const {
 const { Deadline, ExpiryTimer } = require('../deadline')
 const { Admission } = require('./admission')
 const JoinOrder = require('./joinOrder')
-const { projectionsOf, deliverRecords } = require('./recordErrors')
+const { projectionsOf, deliverRecords, markCustomTimestamp } = require('./recordErrors')
 const {
   chargeOf,
   share,
@@ -292,25 +292,43 @@ const hasProperties = (value) =>
   value !== null && (typeof value === 'object' || typeof value === 'function')
 
 /**
- * Captures an object timestamp as an exact decimal string. This keeps object zero as the
- * literal epoch. A value that converts to no integer becomes `NaN`, which the record's
- * encodability check refuses; what the caller's own getter or conversion method throws
- * propagates unchanged, so the send rejects with that error.
- * @param {*} timestamp
- * @returns {*}
+ * Captures a record's object timestamp as an exact decimal string, so object zero stays the
+ * literal epoch. A `Date` is read through the built-in `getTime`, so one that only claims to be a
+ * `Date` runs no code of the caller's. A value that converts to no integer becomes `NaN`, which
+ * the record's encodability check refuses with the record error; what the caller's own getter or
+ * conversion method throws propagates unchanged, so the send rejects with that error. A timestamp
+ * converted through the caller's own conversion method is marked (`markCustomTimestamp`), so a
+ * record error's copy of the record carries no timestamp for it, as for any such object.
+ * @param {object} record the producer's copy, whose `timestamp` is replaced
+ * @returns {void}
  * @throws {*} whatever the timestamp's getters or conversion methods throw
  */
-const ownedTimestamp = (timestamp) => {
-  if (!isObject(timestamp)) return timestamp
-  if (timestamp instanceof Date) return String(timestamp.getTime())
+const ownTimestamp = (record) => {
+  const { timestamp } = record
+  if (!isObject(timestamp)) return
+  if (timestamp instanceof Date) {
+    try {
+      record.timestamp = String(Reflect.apply(Date.prototype.getTime, timestamp, []))
+    } catch {
+      record.timestamp = NaN
+    }
+    return
+  }
   const { value } = timestamp
-  if (typeof value === 'bigint') return String(value)
+  if (typeof value === 'bigint') {
+    record.timestamp = String(value)
+    return
+  }
+  markCustomTimestamp(record)
   const primitive = toPrimitive(timestamp, 'number')
-  if (primitive === NO_PRIMITIVE) return NaN
+  if (primitive === NO_PRIMITIVE) {
+    record.timestamp = NaN
+    return
+  }
   try {
-    return String(BigInt(primitive))
+    record.timestamp = String(BigInt(primitive))
   } catch {
-    return NaN
+    record.timestamp = NaN
   }
 }
 
@@ -393,7 +411,7 @@ const ownedRecord = (message, copies) => {
     record.headers = ownedHeaders(record.headers, copies)
   }
   if (record.timestamp != null) {
-    record.timestamp = ownedTimestamp(record.timestamp)
+    ownTimestamp(record)
   }
   const { partition } = record
   if (partition != null && (typeof partition === 'object' || typeof partition === 'function')) {
