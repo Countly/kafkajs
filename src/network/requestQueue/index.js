@@ -103,12 +103,14 @@ module.exports = class RequestQueue extends EventEmitter {
 
     /**
      * Tracks whether an idle `requestQueueEmpty` publication was suppressed while `settlingCount`
-     * was nonzero, together with a monotonic publication epoch so exceptional outermost releases
-     * can hand off drain notification without duplicating a synchronous `failGeneration` publish.
+     * was nonzero, together with a monotonic publication epoch and target handoff epoch so
+     * exceptional outermost releases can coalesce microtask handoffs without duplicating a
+     * synchronous publication or discarding a newer exceptional transition.
      */
     this.pendingEmptyPublish = false
     this.emptyPublishEpoch = 0
     this.emptyPublishScheduled = false
+    this.emptyHandoffEpoch = null
 
     this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY] = () => {
       if (this.pending.length === 0 && this.inflight.size === 0) {
@@ -118,6 +120,7 @@ module.exports = class RequestQueue extends EventEmitter {
         }
         this.pendingEmptyPublish = false
         this.emptyPublishEpoch += 1
+        this.emptyHandoffEpoch = null
         if (this.listenerCount(REQUEST_QUEUE_EMPTY) === 0) {
           return
         }
@@ -648,19 +651,27 @@ module.exports = class RequestQueue extends EventEmitter {
    * Hands off a suppressed or interrupted idle transition on the next microtask so an enclosing
    * caller's `catch` handler (such as `Connection#onData` -> `failGeneration`) can close the
    * transport and publish queue state first without stranding drain waiters when no later
-   * publication runs.
+   * publication runs. Tracks the latest eligible epoch in `emptyHandoffEpoch` while coalescing
+   * microtask scheduling via `emptyPublishScheduled`, so an intervening synchronous empty
+   * publication invalidates an older handoff without letting that obsolete callback discard a
+   * newer exceptional transition.
    * @private
    * @returns {void}
    */
   scheduleEmptyHandoff() {
-    if (!this.isIdle() || this.emptyPublishScheduled) {
+    if (!this.isIdle()) {
       return
     }
-    const epoch = this.emptyPublishEpoch
+    this.emptyHandoffEpoch = this.emptyPublishEpoch
+    if (this.emptyPublishScheduled) {
+      return
+    }
     this.emptyPublishScheduled = true
     queueMicrotask(() => {
       this.emptyPublishScheduled = false
-      if (this.emptyPublishEpoch === epoch && this.isIdle()) {
+      const targetEpoch = this.emptyHandoffEpoch
+      this.emptyHandoffEpoch = null
+      if (targetEpoch === this.emptyPublishEpoch && this.isIdle()) {
         this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
       }
     })
@@ -695,14 +706,24 @@ module.exports = class RequestQueue extends EventEmitter {
 
       let inDiagnostic = true
       let emptied = false
+      let fired = false
       const onEmpty = () => {
+        if (fired) {
+          return
+        }
+        fired = true
+        try {
+          this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
+        } catch (cleanupError) {
+          this.reportObserverFailure(cleanupError)
+        }
         if (inDiagnostic) {
           emptied = true
           return
         }
         resolve()
       }
-      this.once(REQUEST_QUEUE_EMPTY, onEmpty)
+      this.on(REQUEST_QUEUE_EMPTY, onEmpty)
 
       try {
         this.logger.debug('Waiting for pending requests', {
@@ -712,7 +733,11 @@ module.exports = class RequestQueue extends EventEmitter {
           currentPendingQueueSize: this.pending.length,
         })
       } catch (error) {
-        this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
+        try {
+          this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
+        } catch (cleanupError) {
+          this.reportObserverFailure(cleanupError)
+        }
         throw error
       } finally {
         inDiagnostic = false
@@ -746,7 +771,10 @@ module.exports = class RequestQueue extends EventEmitter {
 
   /**
    * Sends as many pending requests as throttling and the in-flight limit allow, first in first
-   * out, then schedules the next check.
+   * out, then schedules the next check. Holds `settlingCount` through each queued dispatch's
+   * `'Consumed pending request'` diagnostic and `NETWORK_REQUEST_QUEUE_SIZE` publication so
+   * reentrant immediate completions cannot publish `requestQueueEmpty` ahead of size
+   * instrumentation or before `dispatchFailed` closes a live generation on diagnostic throws.
    * @returns {void}
    * @throws {Error} what sending a pending request, or an observer of that, threw; a failed send
    *   has already rejected its own request
@@ -754,17 +782,32 @@ module.exports = class RequestQueue extends EventEmitter {
   checkPendingRequests() {
     while (this.pending.length > 0 && this.canSendSocketRequestImmediately()) {
       const pendingRequest = this.pending.shift() // first in first out
-      this.sendSocketRequest(pendingRequest, { queued: true })
+      const startEpoch = this.emptyPublishEpoch
+      let threw = false
+      this.settlingCount += 1
+      try {
+        this.sendSocketRequest(pendingRequest, { queued: true })
 
-      this.logger.debug(`Consumed pending request`, {
-        clientId: this.clientId,
-        broker: this.broker,
-        correlationId: pendingRequest.correlationId,
-        pendingDuration: pendingRequest.pendingDuration,
-        currentPendingQueueSize: this.pending.length,
-      })
+        this.logger.debug(`Consumed pending request`, {
+          clientId: this.clientId,
+          broker: this.broker,
+          correlationId: pendingRequest.correlationId,
+          pendingDuration: pendingRequest.pendingDuration,
+          currentPendingQueueSize: this.pending.length,
+        })
 
-      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+        this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+      } catch (error) {
+        threw = true
+        throw error
+      } finally {
+        this.settlingCount -= 1
+        if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+          this.scheduleEmptyHandoff()
+        }
+      }
+
+      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
     }
 
     this.scheduleCheckPendingRequests()

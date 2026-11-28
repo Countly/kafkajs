@@ -1096,7 +1096,7 @@ describe('Network > RequestQueue > pending revocation', () => {
     const ownerG = Symbol('G')
     const ownerH = Symbol('H')
     const revokeError = new Error('owner G revoked before listener throw')
-    const listenerError = new Error('acks=0 listener failed')
+    const listenerError = { code: 'ACKS0_LISTENER_FAILURE' }
     const order = []
 
     let resolveG0
@@ -1152,13 +1152,17 @@ describe('Network > RequestQueue > pending revocation', () => {
     })
 
     try {
-      expect(() =>
+      let caught
+      try {
         queue.fulfillRequest({
           correlationId: g0.entry.correlationId,
           payload: Buffer.from('g0'),
           size: 2,
         })
-      ).toThrow(listenerError)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBe(listenerError)
 
       expect(g0.entry.resolve).toHaveBeenCalledTimes(1)
       expect(h0.entry.resolve).toHaveBeenCalledTimes(1)
@@ -1299,11 +1303,25 @@ describe('Network > RequestQueue > pending revocation', () => {
 
   it('publishes NETWORK_REQUEST_QUEUE_SIZE before requestQueueEmpty on timer-driven last-item acks=0 and guard-refusal dispatch', async () => {
     const emitter = new InstrumentationEventEmitter()
-    queue = createQueue({ maxInFlightRequests: 1, instrumentationEmitter: emitter })
+    const logger = newLogger()
+    const originalDebug = logger.debug.bind(logger)
+    let onConsumedDebug = null
+    logger.debug = jest.fn((message, extra) => {
+      if (message === 'Consumed pending request' && onConsumedDebug) {
+        onConsumedDebug()
+      }
+      return originalDebug(message, extra)
+    })
+
+    queue = createQueue({ maxInFlightRequests: 1, instrumentationEmitter: emitter, logger })
     const order = []
+    let onQueueSize = null
 
     const removeListener = emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, (event) => {
       order.push(`queue-size:${event.payload.queueSize}`)
+      if (onQueueSize) {
+        onQueueSize()
+      }
     })
 
     try {
@@ -1342,13 +1360,66 @@ describe('Network > RequestQueue > pending revocation', () => {
       expect(g0.entry.reject).toHaveBeenCalledWith(refusalError)
       expect(g0.sendRequest).not.toHaveBeenCalled()
       expect(order).toEqual(['queue-size:0', 'empty-event'])
+
+      // Subcase 3: non-throwing nested immediate acks=0 push inside Consumed pending request logger
+      queue.maybeThrottle(50)
+      const h1 = pushRequest(queue, { expectResponse: false })
+      order.length = 0
+      let nestedFromDebug = null
+      onConsumedDebug = () => {
+        onConsumedDebug = null
+        order.push('consumed-debug:nested-push')
+        nestedFromDebug = pushRequest(queue, { expectResponse: false })
+      }
+
+      const recordThirdEmpty = () => {
+        order.push('empty-event')
+      }
+      queue.on('requestQueueEmpty', recordThirdEmpty)
+      const thirdDrain = queue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await thirdDrain
+      queue.removeListener('requestQueueEmpty', recordThirdEmpty)
+      expect(h1.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(nestedFromDebug.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(order).toEqual(['consumed-debug:nested-push', 'queue-size:0', 'empty-event'])
+
+      // Subcase 4: non-throwing nested immediate acks=0 push inside NETWORK_REQUEST_QUEUE_SIZE listener
+      queue.maybeThrottle(50)
+      const h2 = pushRequest(queue, { expectResponse: false })
+      order.length = 0
+      let nestedFromSize = null
+      onQueueSize = () => {
+        onQueueSize = null
+        order.push('queue-size:nested-push')
+        nestedFromSize = pushRequest(queue, { expectResponse: false })
+      }
+
+      const recordFourthEmpty = () => {
+        order.push('empty-event')
+      }
+      queue.on('requestQueueEmpty', recordFourthEmpty)
+      const fourthDrain = queue.waitForPendingRequests()
+
+      jest.advanceTimersByTime(50)
+      await fourthDrain
+      queue.removeListener('requestQueueEmpty', recordFourthEmpty)
+      expect(h2.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(nestedFromSize.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(order).toEqual(['queue-size:0', 'queue-size:nested-push', 'empty-event'])
     } finally {
+      onConsumedDebug = null
+      onQueueSize = null
       removeListener()
     }
   })
 
   it('closes a live connection before requestQueueEmpty when the queue logger throws on Consumed pending request during timer-driven dispatch', async () => {
-    const runTimerDiagnosticFailure = async (requestOverrides) => {
+    const runTimerDiagnosticFailure = async (
+      requestOverrides,
+      { nestedImmediatePush = false } = {}
+    ) => {
       const fake = createFakeSocketFactory()
       const connection = new Connection(
         connectionOpts({
@@ -1364,10 +1435,14 @@ describe('Network > RequestQueue > pending revocation', () => {
       const socket = fake.state.socket
       const queueLogger = connection.requestQueue.logger
       const loggerError = new Error('consumed pending request diagnostic failed')
+      let nestedRequest = null
       connection.requestQueue.logger = {
         ...queueLogger,
         debug: (message, extra) => {
           if (message === 'Consumed pending request') {
+            if (nestedImmediatePush) {
+              nestedRequest = pushRequest(connection.requestQueue, { expectResponse: false })
+            }
             throw loggerError
           }
           return queueLogger.debug(message, extra)
@@ -1380,31 +1455,263 @@ describe('Network > RequestQueue > pending revocation', () => {
       expect(connection.requestQueue.pending).toHaveLength(1)
 
       const seen = []
-      connection.requestQueue.once('requestQueueEmpty', () => {
+      const onEmpty = () => {
         seen.push({ connected: connection.isConnected(), destroyed: socket.destroyed })
-      })
+      }
+      connection.requestQueue.on('requestQueueEmpty', onEmpty)
       const drainPromise = connection.requestQueue.waitForPendingRequests()
 
-      jest.advanceTimersByTime(50)
-      await drainPromise
+      try {
+        jest.advanceTimersByTime(50)
+        await drainPromise
+      } finally {
+        connection.requestQueue.removeListener('requestQueueEmpty', onEmpty)
+      }
 
       expect(seen).toEqual([{ connected: false, destroyed: true }])
       expect(connection.isConnected()).toBe(false)
       expect(socket.destroyed).toBe(true)
       expect(connection.requestQueue.listenerCount('requestQueueEmpty')).toBe(0)
-      return req
+      return { req, nestedRequest }
     }
 
-    const acksZero = await runTimerDiagnosticFailure({ expectResponse: false })
+    const { req: acksZero } = await runTimerDiagnosticFailure({ expectResponse: false })
     expect(acksZero.entry.resolve).toHaveBeenCalledTimes(1)
 
+    const { req: acksZeroWithNested, nestedRequest } = await runTimerDiagnosticFailure(
+      { expectResponse: false },
+      { nestedImmediatePush: true }
+    )
+    expect(acksZeroWithNested.entry.resolve).toHaveBeenCalledTimes(1)
+    expect(nestedRequest.entry.resolve).toHaveBeenCalledTimes(1)
+
     const refusalError = new Error('guard refused before consumed diagnostic')
-    const refused = await runTimerDiagnosticFailure({
+    const { req: refused } = await runTimerDiagnosticFailure({
       expectResponse: true,
       guard: () => refusalError,
     })
     expect(refused.entry.reject).toHaveBeenCalledTimes(1)
     expect(refused.entry.reject).toHaveBeenCalledWith(refusalError)
     expect(refused.sendRequest).not.toHaveBeenCalled()
+  })
+
+  it('does not let an obsolete empty handoff suppress a newer exceptional drain transition after an intervening synchronous empty publication', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      enforceRequestTimeout: false,
+      instrumentationEmitter: emitter,
+    })
+
+    const firstError = { code: 'FIRST_ACKS0_LISTENER_FAILURE' }
+    const thirdError = { code: 'THIRD_ACKS0_LISTENER_FAILURE' }
+    let emptyEvents = 0
+    const onEmpty = () => {
+      emptyEvents += 1
+    }
+    queue.on('requestQueueEmpty', onEmpty)
+
+    let stage = 0
+    let idleDuringThird = null
+    let thirdWaiterResolved = false
+    let thirdWaiter = null
+
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST, () => {
+      stage += 1
+      if (stage === 1) {
+        throw firstError
+      }
+      if (stage === 3) {
+        idleDuringThird = queue.isIdle()
+        thirdWaiter = queue.waitForPendingRequests().then(() => {
+          thirdWaiterResolved = true
+        })
+        throw thirdError
+      }
+    })
+
+    try {
+      let caughtFirst
+      try {
+        pushRequest(queue, { expectResponse: false })
+      } catch (error) {
+        caughtFirst = error
+      }
+      expect(caughtFirst).toBe(firstError)
+      expect(queue.isIdle()).toBe(true)
+      expect(emptyEvents).toBe(0)
+
+      // Intervening synchronous empty publication bumps epoch E -> E+1 while first microtask is still queued
+      const second = pushRequest(queue, { expectResponse: false })
+      expect(second.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(queue.isIdle()).toBe(true)
+      expect(emptyEvents).toBe(1)
+
+      // Third immediate acks=0 registers a drain waiter during active settlement and throws at epoch E+1
+      let caughtThird
+      try {
+        pushRequest(queue, { expectResponse: false })
+      } catch (error) {
+        caughtThird = error
+      }
+      expect(caughtThird).toBe(thirdError)
+      expect(idleDuringThird).toBe(false)
+      expect(queue.isIdle()).toBe(true)
+      expect(thirdWaiterResolved).toBe(false)
+
+      await thirdWaiter
+      expect(thirdWaiterResolved).toBe(true)
+      expect(emptyEvents).toBe(2)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      queue.removeListener('requestQueueEmpty', onEmpty)
+      removeListener()
+    }
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
+
+  it('hands off drain notification when onRequestTimeout throws a non-Error sentinel after the last in-flight request detaches', async () => {
+    const timeoutSentinel = { code: 'TIMEOUT_OWNER_FAILURE' }
+    let idleDuringCallback = null
+    let drainDuringTimeout = null
+    let drainDuringResolved = false
+
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      requestTimeout: 100,
+      enforceRequestTimeout: true,
+      onRequestTimeout: () => {
+        idleDuringCallback = queue.isIdle()
+        drainDuringTimeout = queue.waitForPendingRequests().then(() => {
+          drainDuringResolved = true
+        })
+        throw timeoutSentinel
+      },
+    })
+    queue.scheduleRequestTimeoutCheck()
+
+    const req = pushRequest(queue, { expectResponse: true })
+    let drainBeforeResolved = false
+    const drainBeforeTimeout = queue.waitForPendingRequests().then(() => {
+      drainBeforeResolved = true
+    })
+
+    let caught
+    try {
+      jest.advanceTimersByTime(200)
+    } catch (error) {
+      caught = error
+    }
+    queue.destroy()
+
+    expect(caught).toBe(timeoutSentinel)
+    expect(idleDuringCallback).toBe(false)
+    expect(req.entry.reject).toHaveBeenCalledTimes(1)
+    expect(req.entry.reject).toHaveBeenCalledWith(expect.any(KafkaJSRequestTimeoutError))
+    expect(queue.isIdle()).toBe(true)
+
+    await Promise.all([drainBeforeTimeout, drainDuringTimeout])
+    expect(drainBeforeResolved).toBe(true)
+    expect(drainDuringResolved).toBe(true)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+  })
+
+  it('resolves a drain waiter registered during standalone immediate acks=0 completion', async () => {
+    const emitter = new InstrumentationEventEmitter()
+    queue = createQueue({
+      maxInFlightRequests: 1,
+      enforceRequestTimeout: false,
+      instrumentationEmitter: emitter,
+    })
+
+    const order = []
+    let idleDuringCompletion = null
+    let drainPromise = null
+
+    const removeListener = emitter.addListener(events.NETWORK_REQUEST, () => {
+      order.push('completion:start')
+      idleDuringCompletion = queue.isIdle()
+      queue.once('requestQueueEmpty', () => {
+        order.push('empty-event')
+      })
+      drainPromise = queue.waitForPendingRequests().then(() => {
+        order.push('drain')
+      })
+      order.push('completion:end')
+    })
+
+    try {
+      const req = pushRequest(queue, { expectResponse: false })
+      expect(req.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(idleDuringCompletion).toBe(false)
+      expect(queue.isIdle()).toBe(true)
+      expect(order).toEqual(['completion:start', 'completion:end', 'empty-event'])
+
+      await drainPromise
+      expect(order).toEqual(['completion:start', 'completion:end', 'empty-event', 'drain'])
+      expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    } finally {
+      removeListener()
+    }
+  })
+
+  it('contains a throwing removeListener hook during waitForPendingRequests on both successful drain and failing diagnostic paths', async () => {
+    const ownerG = Symbol('G')
+    const revokeError = new Error('owner G revoked during diagnostic')
+    const diagnosticFailure = { code: 'WAIT_DIAGNOSTIC_FAILURE' }
+    const removeListenerFailure = { code: 'REMOVE_LISTENER_FAILURE' }
+
+    const logger = newLogger()
+    const originalDebug = logger.debug.bind(logger)
+    let diagnosticAction = null
+    logger.debug = jest.fn((message, extra) => {
+      if (message === 'Waiting for pending requests' && diagnosticAction) {
+        diagnosticAction()
+      }
+      return originalDebug(message, extra)
+    })
+
+    queue = createQueue({ maxInFlightRequests: 1, logger })
+    queue.on('removeListener', (eventName) => {
+      if (eventName === 'requestQueueEmpty') {
+        throw removeListenerFailure
+      }
+    })
+
+    // Path 1: successful diagnostic empties queue while removeListener throws
+    queue.maybeThrottle(500)
+    const g1 = pushRequest(queue, { owner: ownerG })
+    diagnosticAction = () => {
+      queue.revokePending(ownerG, revokeError)
+    }
+    const successDrain = queue.waitForPendingRequests()
+    expect(g1.entry.reject).toHaveBeenCalledTimes(1)
+    expect(g1.entry.reject).toHaveBeenCalledWith(revokeError)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    expect(queue.isIdle()).toBe(true)
+    await successDrain
+
+    // Path 2: diagnostic throws before queue empties while removeListener throws
+    queue.maybeThrottle(500)
+    const g2 = pushRequest(queue, { owner: ownerG })
+    diagnosticAction = () => {
+      throw diagnosticFailure
+    }
+    await expect(queue.waitForPendingRequests()).rejects.toBe(diagnosticFailure)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    expect(queue.revokePending(ownerG, revokeError)).toBe(1)
+    expect(g2.entry.reject).toHaveBeenCalledTimes(1)
+
+    // Path 3: diagnostic revokes last pending entry and then throws while removeListener throws
+    queue.maybeThrottle(500)
+    const g3 = pushRequest(queue, { owner: ownerG })
+    diagnosticAction = () => {
+      queue.revokePending(ownerG, revokeError)
+      throw diagnosticFailure
+    }
+    await expect(queue.waitForPendingRequests()).rejects.toBe(diagnosticFailure)
+    expect(g3.entry.reject).toHaveBeenCalledTimes(1)
+    expect(queue.listenerCount('requestQueueEmpty')).toBe(0)
+    expect(queue.isIdle()).toBe(true)
   })
 })
