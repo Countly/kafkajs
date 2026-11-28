@@ -1099,9 +1099,10 @@ module.exports = class ConsumerGroup {
    * loss before it changes anything, so the runner's LOST round reports and discards it first.
    *
    * A withdrawal (`withholdAssignment`) since the round began wins over the round: checked at entry,
-   * after the metadata refresh, after the release of revoked partitions and, inside the install,
-   * after every assigner callback, the apply then widens nothing more and resolves with an aborted
-   * result, never with an empty install. A round that begins after the withdrawal installs normally.
+   * after synchronous log and event callbacks before the metadata refresh, during and after the
+   * metadata refresh, after the release of revoked partitions and, inside the install, after every
+   * assigner callback, the apply then widens nothing more and resolves with an aborted result, never
+   * with an empty install. A round that begins after the withdrawal installs normally.
    *
    * @param {{ assignment: Object, userData?: Buffer|null }} result the decoded sync result
    * @param {{ rebuildOffsets?: boolean, lost?: boolean, round?: object, additionHold?: object,
@@ -1112,8 +1113,11 @@ module.exports = class ConsumerGroup {
    *   callback has returned. `withholdSeq` is the withdrawal count the round began under, the
    *   round's own by default and the current one without a round
    * @returns {Promise<import('./groupProtocol/interface').RebalanceResult & { aborted?: true }>}
-   *   `aborted` when a withdrawal intervened: nothing was installed, and `revoked` names only what
-   *   the apply already released
+   *   `aborted` when a withdrawal intervened: before `onAssignment` nothing was installed; when a
+   *   withdrawal occurs inside an assigner's `onAssignment` callback (which runs after
+   *   `ownership.renew()` and local assignment publication), the nested withdrawal clears local
+   *   state before the outer call returns `{ aborted: true }` (preventing final `setOwned` and
+   *   later round publication). `revoked` names only what the apply already released
    * @throws {Error} the round's refusal, the fatal error, or the loss the ownership carries
    */
   async applyRebalanceResult(
@@ -1130,15 +1134,16 @@ module.exports = class ConsumerGroup {
     const superseded = () =>
       this.ownership.isWithheld && Boolean(this.groupMembership.isResultSuperseded?.(result))
     const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
-    const check = () => {
-      const membershipError =
-        this.kind === 'consumer' &&
-        (this.groupMembership.state === 'FATAL'
+    const membershipError = () =>
+      this.kind === 'consumer'
+        ? this.groupMembership.state === 'FATAL'
           ? this.groupMembership.fatalError
           : this.groupMembership.state === 'FENCED' || !lost
             ? this.ownership.lost(this.ownership.token())
-            : null)
-      const error = round?.guard() || membershipError
+            : null
+        : null
+    const check = () => {
+      const error = round?.guard() || membershipError()
       if (error) {
         round?.retire(error)
         throw error
@@ -1155,6 +1160,8 @@ module.exports = class ConsumerGroup {
       memberId,
       memberAssignment: decodedAssignment,
     })
+    check()
+    if (withdrawn() || superseded()) return aborted()
 
     const assignedTopics = keys(decodedAssignment)
     const topicsNotSubscribed = arrayDiff(assignedTopics, topicsSubscribed)
@@ -1173,6 +1180,8 @@ module.exports = class ConsumerGroup {
         this.logger.debug('Dropping assigned topics outside the round subscription', payload)
       } else {
         this.instrumentationEmitter.emit(RECEIVED_UNSUBSCRIBED_TOPICS, payload)
+        check()
+        if (withdrawn() || superseded()) return aborted()
         this.logger.warn('Consumer group received unsubscribed topics', {
           ...payload,
           helpUrl: websiteUrl(
@@ -1181,6 +1190,8 @@ module.exports = class ConsumerGroup {
           ),
         })
       }
+      check()
+      if (withdrawn() || superseded()) return aborted()
     }
 
     // Remove unsubscribed topics from the list
@@ -1208,11 +1219,26 @@ module.exports = class ConsumerGroup {
           knownPartitions,
           assignedPartitions,
         })
+        check()
+        if (withdrawn() || superseded()) return aborted()
 
         // If the consumer is not aware of all assigned partitions, refresh metadata
         // and update the list of partitions per subscribed topic. It's enough to perform
         // this operation once since refresh metadata will update metadata for all topics
-        await this.cluster.refreshMetadata({ guard: round?.guard })
+        const refreshAborted = new Error('Assignment withdrawn')
+        const refreshGuard = () =>
+          round?.guard() ||
+          membershipError() ||
+          (withdrawn() || superseded()
+            ? this.ownership.refusal(this.ownership.token()) || refreshAborted
+            : null)
+        try {
+          await this.cluster.refreshMetadata({ guard: refreshGuard })
+        } catch (error) {
+          check()
+          if (withdrawn() || superseded()) return aborted()
+          throw error
+        }
         check()
         if (withdrawn() || superseded()) return aborted()
         this.partitionsPerSubscribedTopic = this.generatePartitionsPerSubscribedTopic()

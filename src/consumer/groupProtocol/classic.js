@@ -726,9 +726,15 @@ module.exports = class ClassicGroupProtocol {
    * @param {string[]} topicsSubscribed
    * @param {import('./interface').TopicPartitions[]} [owned=this.ownedPartitions] the owned set
    *   the subscription advertises
+   * @param {number|null} [generationId=this.generationId] the generation the subscription advertises
    * @returns {{ name: string, metadata: Buffer }}
    */
-  subscriptionFor(assigner, topicsSubscribed, owned = this.ownedPartitions) {
+  subscriptionFor(
+    assigner,
+    topicsSubscribed,
+    owned = this.ownedPartitions,
+    generationId = this.generationId
+  ) {
     return assigner.protocol({
       topics: topicsSubscribed,
       // A copy: `ownedPartitions` reaches third-party code here, and an assigner that sorts or
@@ -737,7 +743,7 @@ module.exports = class ClassicGroupProtocol {
         topic,
         partitions: [...partitions],
       })),
-      generationId: this.generationId == null ? -1 : this.generationId,
+      generationId: generationId == null ? -1 : generationId,
       rackId: this.rackId,
     })
   }
@@ -764,16 +770,7 @@ module.exports = class ClassicGroupProtocol {
   ) {
     return AssignerOffers.collect(
       this.assigners,
-      (assigner) =>
-        assigner.protocol({
-          topics: topicsSubscribed,
-          ownedPartitions: ownedSnapshot.map(({ topic, partitions }) => ({
-            topic,
-            partitions: [...partitions],
-          })),
-          generationId: generationId == null ? -1 : generationId,
-          rackId: this.rackId,
-        }),
+      (assigner) => this.subscriptionFor(assigner, topicsSubscribed, ownedSnapshot, generationId),
       () =>
         this.ownedRevision === revisionBefore &&
         this.generationId === generationId &&

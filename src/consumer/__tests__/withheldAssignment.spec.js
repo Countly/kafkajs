@@ -3018,6 +3018,132 @@ describe('a withdrawal during a rebalance round', () => {
       jest.useRealTimers()
     }
   })
+
+  test('a one-shot withdrawal from the unknown-partition warning sink skips metadata refresh and heals automatically', async () => {
+    const groups = captureGroups()
+    rig = await CloseRig.open()
+    const consumer = rig.consumer({ heartbeatInterval: 30 })
+    const seen = { joins: 0, assigned: [] }
+    consumer.on(consumer.events.PARTITIONS_ASSIGNED, ({ payload }) => seen.assigned.push(payload))
+    consumer.on(consumer.events.GROUP_JOIN, () => {
+      seen.joins += 1
+    })
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+
+    const origSync = rig.cluster.answerers.get('SyncGroup')
+    let syncCount = 0
+    let refreshSpy = null
+    let withdrew = false
+    rig.cluster.answer('SyncGroup', async (fields, record) => {
+      syncCount += 1
+      if (syncCount === 1) {
+        const group = groups[0]
+        refreshSpy = jest.spyOn(group.cluster, 'refreshMetadata')
+        jest.spyOn(group.logger, 'warn').mockImplementation((message) => {
+          if (
+            !withdrew &&
+            message.includes(
+              'Consumer is not aware of all assigned partitions, refreshing metadata'
+            )
+          ) {
+            withdrew = true
+            group.withholdAssignment(refusal())
+          }
+        })
+        group.partitionsPerSubscribedTopic = new Map([[TOPIC, []]])
+      }
+      return origSync(fields, record)
+    })
+
+    await consumer.run({
+      autoCommit: false,
+      eachMessage: async () => {},
+    })
+    await waitFor(() => seen.joins === 1, 'the automatic healing round')
+
+    expect(withdrew).toBe(true)
+    expect(refreshSpy).not.toHaveBeenCalled()
+    expect(syncCount).toBeGreaterThanOrEqual(2)
+    expect(seen.assigned).toHaveLength(1)
+    expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(groups[0].authority.closed).toBe(false)
+    expect(groups[0].ownership.isWithheld).toBe(false)
+  })
+
+  test('a withdrawal during a held assignment metadata refresh that rejects aborts the round and heals automatically', async () => {
+    const groups = captureGroups()
+    rig = await CloseRig.open()
+    const consumer = rig.consumer({ heartbeatInterval: 30 })
+    const seen = { joins: 0, assigned: [] }
+    consumer.on(consumer.events.PARTITIONS_ASSIGNED, ({ payload }) => seen.assigned.push(payload))
+    consumer.on(consumer.events.GROUP_JOIN, () => {
+      seen.joins += 1
+    })
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+
+    const origSync = rig.cluster.answerers.get('SyncGroup')
+    let syncCount = 0
+    const refreshEntered = gate()
+    const refreshRelease = gate()
+    let capturedGuard = null
+    let refreshSpy = null
+    const applyResults = []
+    rig.cluster.answer('SyncGroup', async (fields, record) => {
+      syncCount += 1
+      if (syncCount === 1) {
+        const group = groups[0]
+        const origApply = group.applyRebalanceResult.bind(group)
+        jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
+          const applied = await origApply(...args)
+          applyResults.push(applied)
+          return applied
+        })
+        refreshSpy = jest
+          .spyOn(group.cluster, 'refreshMetadata')
+          .mockImplementationOnce(async (opts) => {
+            capturedGuard = opts?.guard ?? null
+            refreshEntered.release()
+            await refreshRelease.promise
+            throw new Error('simulated refresh failure after withdrawal')
+          })
+        group.partitionsPerSubscribedTopic = new Map([[TOPIC, []]])
+      }
+      return origSync(fields, record)
+    })
+
+    const started = consumer.run({
+      autoCommit: false,
+      eachMessage: async () => {},
+    })
+
+    try {
+      await refreshEntered.promise
+      expect(capturedGuard).toEqual(expect.any(Function))
+      expect(capturedGuard()).toBeNull()
+      groups[0].withholdAssignment(refusal())
+      const guardRefusal = capturedGuard()
+      expect(guardRefusal).toBeInstanceOf(KafkaJSCommitFailedError)
+      expect(guardRefusal.reason).toBe('assignment-refused')
+    } finally {
+      refreshRelease.release()
+    }
+
+    await started
+    await waitFor(() => seen.joins === 1, 'the automatic healing round after rejected refresh')
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1)
+    expect(applyResults[0]).toEqual({ aborted: true, assignment: [], added: [], revoked: [] })
+    expect(applyResults.some((result) => !result.aborted)).toBe(true)
+    expect(syncCount).toBeGreaterThanOrEqual(2)
+    expect(seen.assigned).toHaveLength(1)
+    expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(groups[0].assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(groups[0].authority.closed).toBe(false)
+    expect(groups[0].ownership.isWithheld).toBe(false)
+  })
 })
 
 describe('KIP-848 lost recovery through target supersession', () => {
