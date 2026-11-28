@@ -14,7 +14,8 @@ const {
   KafkaJSRecordTooLargeError,
   KafkaJSProducerClosedError,
 } = require('../errors')
-const { constructedClassificationOf, setDiagnosticMetadata } = require('../errorMetadata')
+const { setDiagnosticMetadata } = require('../errorMetadata')
+const { localTransactionStateFor } = require('./state/errorClassifier')
 const PartitionOrder = require('./partitionOrder')
 const { staleMetadata } = require('../protocol/error')
 const { RETRIABLE_CATEGORIES } = require('../protocol/errorCategories')
@@ -227,16 +228,21 @@ const resolveBatch = (batch, metadata) => {
   }
 }
 
+/** Producer-owned settlement outcome for a local codec failure: never written, error kept opaque. */
+const LOCAL_CODEC_SETTLEMENT = Object.freeze({ written: false, opaque: true })
+
 /**
  * Rejects one settler with the batch's error and, for its owner, detached failure data.
  * @param {{ reject: Function }} settler
  * @param {Error} error
  * @param {Map<object, object>|null} [projected]
+ * @param {{ written: boolean, opaque?: boolean }} [settlement]
  * @returns {void}
  */
-const rejectSettler = (settler, error, projected) => {
+const rejectSettler = (settler, error, projected, settlement) => {
   const failure = projected?.get(settler)
-  if (failure === undefined) settler.reject(error)
+  if (settlement !== undefined) settler.reject(error, failure, settlement)
+  else if (failure === undefined) settler.reject(error)
   else settler.reject(error, failure)
 }
 
@@ -248,16 +254,17 @@ const rejectSettler = (settler, error, projected) => {
  * @param {import('./state/partitionSequencer').PartitionBatch} batch
  * @param {Error} error
  * @param {{ error: Error, token: object }|null} [occurrence=null]
+ * @param {{ written: boolean, opaque?: boolean }} [settlement]
  * @returns {void}
  */
-const rejectBatch = (batch, error, occurrence = null) => {
+const rejectBatch = (batch, error, occurrence = null, settlement = undefined) => {
   if (deliveryOf(batch).settled) {
     return
   }
   const projected =
     occurrence === null ? null : Accumulator.projectionsFor(batch, error, occurrence)
   for (const settler of batch.settlers) {
-    rejectSettler(settler, error, projected)
+    rejectSettler(settler, error, projected, settlement)
   }
 }
 
@@ -299,12 +306,8 @@ class ProduceAttemptTooLarge extends ProduceAttemptRefused {
 
 /** The refusal of a request whose partition has an earlier unwritten batch ahead of it. */
 class ProduceAttemptOutOfOrder extends ProduceAttemptRefused {
-  /**
-   * @param {object[]} blockers earlier unwritten `PartitionOrder` entries on the same partitions
-   */
-  constructor(blockers) {
+  constructor() {
     super('An earlier unwritten batch on the same partition must write first')
-    this.blockers = blockers
   }
 }
 
@@ -460,12 +463,9 @@ class ProduceAttempt {
       this.revoke()
       return new ProduceAttemptTooLarge(frameLength, this.maxRequestSize)
     }
-    if (this.partitionOrder) {
-      const blockers = this.partitionOrder.blockersOf(this.deliveries)
-      if (blockers.length > 0) {
-        this.revoke()
-        return new ProduceAttemptOutOfOrder(blockers)
-      }
+    if (this.partitionOrder?.hasBlocker(this.deliveries)) {
+      this.revoke()
+      return new ProduceAttemptOutOfOrder()
     }
     this.written = true
     for (const delivery of this.deliveries) {
@@ -500,14 +500,7 @@ class CodecFailure extends ProduceAttemptRefused {
  * @param {*} error
  * @returns {boolean}
  */
-const isFatalCodecError = (error) => {
-  const classification = constructedClassificationOf(error)
-  return (
-    classification !== undefined &&
-    !classification.retriesExceeded &&
-    classification.category === 'applicationRecoverable'
-  )
-}
+const isFatalCodecError = (error) => localTransactionStateFor(error) === 'FATAL_ERROR'
 
 /**
  * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
@@ -1731,7 +1724,7 @@ class DrainLoop {
   #codecFailed(manager, batch, error) {
     this.#failUnwritten(manager, batch)
     if (!this.#eosManager.isTransactional()) {
-      rejectBatch(batch, error)
+      rejectBatch(batch, error, null, LOCAL_CODEC_SETTLEMENT)
       return
     }
     const surfaced = isFatalCodecError(error)
@@ -2489,9 +2482,10 @@ const createSendMessages = ({
      *   (see `Accumulator.projectionsFor`), made from the answer `error` is before the batch
      *   detaches here; the send's own error is built from it when its append promise settles.
      *   Given only by the result loop's terminal answer
+     * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
      * @returns {void}
      */
-    const settle = (batch, value, error, projected) => {
+    const settle = (batch, value, error, projected, settlement) => {
       if (!unsettled.delete(batch)) return
       const delivery = deliveries.get(batch)
       delivery.settled = true
@@ -2501,7 +2495,9 @@ const createSendMessages = ({
       if (error !== undefined) failure = failure || error
       else if (value !== undefined) metadata.push(value)
       batch.settlers?.forEach((settler) =>
-        error === undefined ? settler.resolve(value) : rejectSettler(settler, error, projected)
+        error === undefined
+          ? settler.resolve(value)
+          : rejectSettler(settler, error, projected, settlement)
       )
       finish()
     }
@@ -2787,7 +2783,9 @@ const createSendMessages = ({
         if (error instanceof ProduceAttemptOutOfOrder) await waitForTurn(sent)
         // Only the batch whose codec failed settles, with the caller's own error; the others go
         // out again in a request of their own.
-        if (error instanceof CodecFailure) settle(error.batch, undefined, error.cause)
+        if (error instanceof CodecFailure) {
+          settle(error.batch, undefined, error.cause, null, LOCAL_CODEC_SETTLEMENT)
+        }
         if (refused) return error
         for (const delivery of carried) delivery.lastError = error
         if (sent.every((batch) => !unsettled.has(batch))) {

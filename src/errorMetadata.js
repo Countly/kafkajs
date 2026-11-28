@@ -1,7 +1,7 @@
 /**
  * Library-owned classification recorded when a KafkaJS error is constructed, so local failure
  * boundaries can inspect it without reading caller-controlled properties on the error object.
- * @type {WeakMap<Error, { category: string, retriesExceeded?: boolean }>}
+ * @type {WeakMap<Error, { category: string, retriesExceeded?: boolean, categoryClass?: boolean }>}
  */
 const constructedClassification = new WeakMap()
 
@@ -9,7 +9,7 @@ const constructedClassification = new WeakMap()
  * Sets an error's public `category` and records its library-owned classification at construction.
  * @param {Error} error
  * @param {string} category
- * @param {{ retriesExceeded?: boolean }} [flags]
+ * @param {{ retriesExceeded?: boolean, categoryClass?: boolean }} [flags]
  * @returns {void}
  */
 const setConstructedCategory = (error, category, flags) => {
@@ -21,7 +21,7 @@ const setConstructedCategory = (error, category, flags) => {
  * Reads the library-owned classification recorded when `error` was constructed by this package,
  * without touching any property on `error`.
  * @param {*} error
- * @returns {{ category: string, retriesExceeded?: boolean }|undefined}
+ * @returns {{ category: string, retriesExceeded?: boolean, categoryClass?: boolean }|undefined}
  */
 const constructedClassificationOf = (error) =>
   error != null && typeof error === 'object' ? constructedClassification.get(error) : undefined

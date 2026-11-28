@@ -503,11 +503,16 @@ const halvesOf = (settler) => {
   let pending = 2
   let value
   let error
+  let settlement
   const end = () => {
     pending -= 1
     if (pending === 0) {
-      if (error !== undefined) settler.reject(error)
-      else settler.resolve(value)
+      if (error !== undefined) {
+        if (settlement === undefined) settler.reject(error)
+        else settler.reject(error, undefined, settlement)
+      } else {
+        settler.resolve(value)
+      }
     }
   }
   const half = (first) => {
@@ -519,10 +524,13 @@ const halvesOf = (settler) => {
         if (first) value = metadata
         end()
       },
-      reject: (failure) => {
+      reject: (failure, _projected, outcome) => {
         if (done) return
         done = true
-        error = error ?? failure
+        if (error === undefined) {
+          error = failure
+          settlement = outcome
+        }
         end()
       },
     }
@@ -548,6 +556,7 @@ class AppendedSend {
   #metadata = null
   #error = null
   #projected = false
+  #opaque = false
   /** whether a share was delivered or failed with an outcome other than `'unsent'` */
   #written = false
   #resolve
@@ -595,14 +604,21 @@ class AppendedSend {
    * One share failed.
    * @param {Error} error the batch's error
    * @param {object} [projected] this send's detached record failure
+   * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
+   *   that tracks write status separately from `error` so opaque caller errors are never inspected
    * @returns {void}
    */
-  failed(error, projected) {
+  failed(error, projected, settlement) {
     if (!this.#error) {
       this.#error = projected ?? error
       this.#projected = projected !== undefined
+      this.#opaque = settlement?.opaque === true
     }
-    if (error?.outcome !== 'unsent') this.#written = true
+    if (settlement !== undefined) {
+      if (settlement.written) this.#written = true
+    } else if (error?.outcome !== 'unsent') {
+      this.#written = true
+    }
     this.#settleOne()
   }
 
@@ -617,7 +633,7 @@ class AppendedSend {
     if (this.#projected) {
       error.mixedOutcome = error.outcome === 'unsent' && this.#written
       this.#resolve(error)
-    } else if (error?.outcome === 'unsent' && this.#written) {
+    } else if (!this.#opaque && error?.outcome === 'unsent' && this.#written) {
       const message = `Some records of this send may have been written: ${error.message}`
       this.#reject(new error.constructor(message, { cause: error, outcome: 'unknown' }))
     } else if (error !== null) {
@@ -722,14 +738,15 @@ class Settler {
   /**
    * @param {Error} error
    * @param {object} [projected] detached failure data for this send
+   * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
    * @returns {void}
    */
-  reject(error, projected) {
+  reject(error, projected, settlement) {
     if (this.#settled) {
       return
     }
     this.#settled = true
-    this.#send.failed(error, projected)
+    this.#send.failed(error, projected, settlement)
   }
 }
 

@@ -1304,12 +1304,20 @@ const createEosManager = ({
      * @property {number} [leaderEpoch] the committed leader epoch; -1 when absent
      * @property {string|null} [metadata]
      */
-    async sendOffsets(request = {}) {
+    async sendOffsets(request) {
       const { refusalOf = NOT_REFUSED, track = (operation) => operation } = offsetGate ?? {}
       offsetGate = null
       const generation = getGeneration()
       if (refusalOf === NOT_REFUSED) stateManager.transaction.guard('sendOffsets')
-      const { groupId, generationId, memberId, groupInstanceId, copied } = captureOffsets(request)
+      if (request == null) {
+        const refused = generation?.guard() ?? refusalOf()
+        if (refused) {
+          throw refused
+        }
+      }
+      const { groupId, generationId, memberId, groupInstanceId, copied } = captureOffsets(
+        request === undefined ? {} : request
+      )
       // The caller's values are all read without throwing: what they did to the producer or the
       // transaction while being read is checked once, before the call changes any state.
       const refused = generation?.guard() ?? refusalOf()

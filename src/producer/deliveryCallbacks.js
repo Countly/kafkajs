@@ -3,9 +3,9 @@ const { types } = require('node:util')
 const { KafkaJSNonRetriableError } = require('../errors')
 const { ownedBuffer } = require('./state/recordSize')
 
-/** Preserves codec errors and gives non-error throws the ordinary encoding-failure path. */
+/** Preserves native Error throws without reflective checks and normalizes non-Error throws. */
 const codecError = (error) =>
-  error instanceof Error
+  types.isNativeError(error)
     ? error
     : new Error('A custom codec threw a non-Error value', { cause: error })
 

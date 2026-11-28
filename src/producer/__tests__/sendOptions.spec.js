@@ -8,6 +8,7 @@ const {
   KafkaJSInvalidConfigurationError,
   KafkaJSNonRetriableError,
   KafkaJSNotImplemented,
+  KafkaJSNumberOfRetriesExceeded,
   KafkaJSProducerClosedError,
   KafkaJSRecordTooLargeError,
   KafkaJSTransactionAbortableError,
@@ -1683,6 +1684,31 @@ describe('Producer > send options', () => {
       await next.commit()
     })
 
+    test.each([
+      ['send', 'omitted', undefined],
+      ['send', 'null', null],
+      ['sendBatch', 'omitted', undefined],
+      ['sendBatch', 'null', null],
+      ['sendOffsets', 'omitted', undefined],
+      ['sendOffsets', 'null', null],
+    ])(
+      '%s with %s request on an ended transaction rejects with the ended-transaction error',
+      async (method, label, request) => {
+        rig = await Rig.start({ transactionalId: 'ended-absent-input' }, { profile: 'tv2' })
+        const transaction = await rig.producer.transaction()
+        await transaction.abort()
+
+        const call = label === 'omitted' ? transaction[method]() : transaction[method](request)
+        const error = await call.catch((failure) => failure)
+        expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+        expect(error.message).toContain('Cannot continue to use transaction once ended')
+        expect(acquire).not.toHaveBeenCalled()
+        expect(debit).not.toHaveBeenCalled()
+        expect(rig.produced()).toEqual([])
+        expect(rig.cluster.requests().filter(({ api }) => api === 'TxnOffsetCommit')).toEqual([])
+      }
+    )
+
     const RECORD_FIELDS = {
       key: 'k',
       value: VALUE,
@@ -2162,6 +2188,7 @@ describe('Producer > send options', () => {
     })
 
     test('on the plain path a blocked partition does not delay a grouped sibling partition or re-encode it', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       let releaseFirst
       let firstEntered = false
       const firstParked = new Promise((resolve) => {
@@ -2181,8 +2208,9 @@ describe('Producer > send options', () => {
           return gzip.compress(encoder, ...rest)
         },
       })
-      // Park the first partition-0 batch on node 1, then move partition 0 to node 0 so the grouped
-      // send targets one broker (node 0) whose connection is free while partition 0 stays blocked.
+      // Park the first partition-0 batch on node 1, then move partition 0 to node 0 through the
+      // idle node 0 broker so the grouped send targets one free broker while partition 0 stays
+      // blocked.
       const nodes = [
         { id: 0, host: 'node0', port: 9092 },
         { id: 1, host: 'node1', port: 9093 },
@@ -2240,16 +2268,22 @@ describe('Producer > send options', () => {
       const [clientCluster] = clusterConnect.mock.contexts
       expect(clientCluster).toBeDefined()
 
-      const p0First = rig.producer.send({
-        topic: TOPIC,
-        messages: [{ value: 'p0-first', partition: 0 }],
-        ...compressed,
-      })
-      await waitFor(() => debit.mock.calls.length === 1)
-      const firstFlush = rig.producer.flush()
       try {
+        const p0First = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'p0-first', partition: 0 }],
+          ...compressed,
+        })
+        p0First.catch(() => {})
+        await waitFor(() => debit.mock.calls.length === 1)
+        const firstFlush = rig.producer.flush()
+        firstFlush.catch(() => {})
         await waitFor(() => firstEntered)
+
         p0Leader = 0
+        jest
+          .spyOn(clientCluster.brokerPool, 'findConnectedBroker')
+          .mockImplementationOnce(() => clientCluster.findBroker({ nodeId: '0' }))
         await clientCluster.refreshMetadata()
         expect(Number(clientCluster.cachedLeader(TOPIC, 0))).toBe(0)
         expect(Number(clientCluster.cachedLeader(TOPIC, 1))).toBe(0)
@@ -2262,8 +2296,10 @@ describe('Producer > send options', () => {
           ],
           ...compressed,
         })
+        grouped.catch(() => {})
         await waitFor(() => debit.mock.calls.length === 3)
         const secondFlush = rig.producer.flush()
+        secondFlush.catch(() => {})
 
         await waitFor(() => rig.produced().length === 1)
         const [written] = rig.produced().flatMap(({ partitions }) => partitions)
@@ -2424,6 +2460,346 @@ describe('Producer > send options', () => {
       }
     })
 
+    test.each(PATHS)(
+      'on %s keeps a nontransactional codec error with a throwing outcome getter opaque and delivers a sibling',
+      async (_, options) => {
+        let getterCalls = 0
+        const thrown = new Error('nontransactional codec failed')
+        for (const prop of ['outcome', 'message', 'constructor']) {
+          Object.defineProperty(thrown, prop, {
+            get() {
+              getterCalls += 1
+              throw new Error(`${prop} getter threw`)
+            },
+          })
+        }
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          async compress(encoder, ...rest) {
+            if (encoder.buffer.includes(Buffer.from('bad-outcome'))) {
+              throw thrown
+            }
+            return gzip.compress(encoder, ...rest)
+          },
+        })
+        rig = await Rig.start({ linger: 60000, ...options })
+
+        const bad = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [
+              { value: 'bad-outcome', partition: 0 },
+              { value: 'good-part', partition: 1 },
+            ],
+            ...compressed,
+          })
+          .catch((failure) => failure)
+        const sibling = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'sibling-send', partition: 1 }],
+          ...compressed,
+        })
+        await waitFor(() => debit.mock.calls.length === 3)
+
+        await expect(rig.producer.flush()).resolves.toBeUndefined()
+        expect(await bad).toBe(thrown)
+        await expect(sibling).resolves.toEqual([expect.objectContaining({ partition: 1 })])
+        expect(getterCalls).toBe(0)
+        await expectReleased()
+
+        const next = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'after-failure', partition: 0 }],
+          ...compressed,
+        })
+        await expect(rig.producer.flush()).resolves.toBeUndefined()
+        await expect(next).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await expectReleased()
+        expect(getterCalls).toBe(0)
+      }
+    )
+
+    test('does not invoke a thrown Proxy prototype trap at the codec boundary', async () => {
+      let protoTraps = 0
+      const proxied = new Proxy(new Error('proxied codec error'), {
+        getPrototypeOf(target) {
+          protoTraps += 1
+          return Reflect.getPrototypeOf(target)
+        },
+      })
+      const callbacks = new DeliveryCallbacks()
+      const guarded = callbacks.codec(
+        () => ({
+          compress: async () => {
+            throw proxied
+          },
+        }),
+        CompressionCodecs
+      )
+
+      const error = await guarded.compress().catch((failure) => failure)
+      expect(protoTraps).toBe(0)
+      expect(error).toBeInstanceOf(Error)
+      expect(error.cause).toBe(proxied)
+    })
+
+    test('PartitionOrder releases heads in order and wakes only the next entry', async () => {
+      const order = new PartitionOrder()
+      const make = (partition) => ({ batch: { topic: TOPIC, partition } })
+      const first = order.enqueue(make(0))
+      const second = order.enqueue(make(0))
+      const third = order.enqueue(make(0))
+      const other = order.enqueue(make(1))
+
+      expect(order.isHead(first)).toBe(true)
+      expect(order.isHead(second)).toBe(false)
+      expect(order.isHead(third)).toBe(false)
+      expect(order.isHead(other)).toBe(true)
+      expect(order.hasBlocker([{ order: first }, { order: other }])).toBe(false)
+      expect(order.hasBlocker([{ order: second }])).toBe(true)
+
+      let secondWoke = false
+      let thirdWoke = false
+      order.waitTurn(second).then(() => {
+        secondWoke = true
+      })
+      order.waitTurn(third).then(() => {
+        thirdWoke = true
+      })
+
+      order.release(first)
+      await tick()
+      expect(order.isHead(second)).toBe(true)
+      expect(order.isHead(third)).toBe(false)
+      expect(secondWoke).toBe(true)
+      expect(thirdWoke).toBe(false)
+
+      order.release(second)
+      await tick()
+      expect(order.isHead(third)).toBe(true)
+      expect(thirdWoke).toBe(true)
+
+      order.release(third)
+      order.release(other)
+      expect(order.isHead(third)).toBe(true)
+    })
+
+    test('PartitionOrder unlinks a middle expired entry without waking the tail', async () => {
+      const order = new PartitionOrder()
+      const make = () => ({ batch: { topic: TOPIC, partition: 0 } })
+      const first = order.enqueue(make())
+      const middle = order.enqueue(make())
+      const tail = order.enqueue(make())
+
+      let middleWoke = false
+      let tailWoke = false
+      order.waitTurn(middle).then(() => {
+        middleWoke = true
+      })
+      order.waitTurn(tail).then(() => {
+        tailWoke = true
+      })
+
+      order.release(middle)
+      await tick()
+      expect(middleWoke).toBe(true)
+      expect(tailWoke).toBe(false)
+      expect(order.isHead(first)).toBe(true)
+      expect(order.isHead(tail)).toBe(false)
+
+      order.release(first)
+      await tick()
+      expect(order.isHead(tail)).toBe(true)
+      expect(tailWoke).toBe(true)
+      order.release(tail)
+    })
+
+    test('PartitionOrder inserts a split head ahead of its tail in constant time', async () => {
+      const order = new PartitionOrder()
+      const make = () => ({ batch: { topic: TOPIC, partition: 0 } })
+      const tail = order.enqueue(make())
+      const waiting = order.enqueue(make())
+      const head = order.insertBefore(make(), tail)
+
+      expect(order.isHead(head)).toBe(true)
+      expect(order.isHead(tail)).toBe(false)
+      expect(order.isHead(waiting)).toBe(false)
+      expect(order.hasBlocker([{ order: head }])).toBe(false)
+      expect(order.hasBlocker([{ order: tail }])).toBe(true)
+
+      let waitingWoke = false
+      order.waitTurn(waiting).then(() => {
+        waitingWoke = true
+      })
+
+      order.release(head)
+      await tick()
+      expect(order.isHead(tail)).toBe(true)
+      expect(order.isHead(waiting)).toBe(false)
+      expect(waitingWoke).toBe(false)
+
+      order.release(tail)
+      await tick()
+      expect(order.isHead(waiting)).toBe(true)
+      expect(waitingWoke).toBe(true)
+      order.release(waiting)
+    })
+
+    test('a split idempotent head delivers both children in contiguous sequence ahead of a waiting downgraded plain send', async () => {
+      let releaseParent
+      let parentEntered = false
+      const parentParked = new Promise((resolve) => {
+        releaseParent = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          const hasFirst = encoder.buffer.includes(Buffer.from('split-child-1'))
+          const hasSecond = encoder.buffer.includes(Buffer.from('split-child-2'))
+          if (hasFirst && hasSecond) {
+            parentEntered = true
+            await parentParked
+            return Buffer.alloc(5000)
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+      rig = await Rig.start({ linger: 0, maxRequestSize: 4096 })
+
+      try {
+        const parentSend = rig.producer.send({
+          topic: TOPIC,
+          messages: [
+            { value: 'split-child-1', partition: 0 },
+            { value: 'split-child-2', partition: 0 },
+          ],
+          ...compressed,
+        })
+        parentSend.catch(() => {})
+        await waitFor(() => parentEntered)
+        expect(rig.producer.isIdempotent()).toBe(true)
+        expect(rig.produced()).toEqual([])
+
+        const downgraded = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'downgraded-after-split', partition: 0 }],
+          acks: 1,
+        })
+        downgraded.catch(() => {})
+        await waitFor(() => orderWaits === 1)
+        expect(rig.producer.isIdempotent()).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        releaseParent()
+        await expect(Promise.all([parentSend, downgraded])).resolves.toHaveLength(2)
+
+        const p0Batches = rig
+          .produced()
+          .flatMap(({ partitions }) => partitions)
+          .filter(({ partition }) => partition === 0)
+        expect(p0Batches).toHaveLength(3)
+        expect(p0Batches[0].producerId >= 0n).toBe(true)
+        expect(p0Batches[1].producerId).toBe(p0Batches[0].producerId)
+        expect(p0Batches[0].sequence).toBe(0)
+        expect(p0Batches[1].sequence).toBe(1)
+        expect(p0Batches[2].producerId).toBe(-1n)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual(['split-child-1', 'split-child-2', 'downgraded-after-split'])
+        await expectReleased()
+      } finally {
+        releaseParent()
+      }
+    })
+
+    test('a terminal failure of a split idempotent child releases a waiting downgraded plain send', async () => {
+      let releaseParent
+      let parentEntered = false
+      const parentParked = new Promise((resolve) => {
+        releaseParent = resolve
+      })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          const hasFirst = encoder.buffer.includes(Buffer.from('split-child-1'))
+          const hasSecond = encoder.buffer.includes(Buffer.from('split-child-2'))
+          if (hasFirst && hasSecond) {
+            parentEntered = true
+            await parentParked
+            return Buffer.alloc(5000)
+          }
+          if (hasSecond) {
+            return Buffer.alloc(5000)
+          }
+          return gzip.compress(encoder, ...rest)
+        },
+      })
+      const originalWaitTurn = PartitionOrder.prototype.waitTurn
+      let orderWaits = 0
+      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
+        orderWaits += 1
+        return originalWaitTurn.call(this, entry)
+      })
+      rig = await Rig.start({ linger: 0, maxRequestSize: 4096 })
+
+      try {
+        const parentSend = rig.producer
+          .send({
+            topic: TOPIC,
+            messages: [
+              { value: 'split-child-1', partition: 0 },
+              { value: 'split-child-2', partition: 0 },
+            ],
+            ...compressed,
+          })
+          .catch((error) => error)
+        await waitFor(() => parentEntered)
+        expect(rig.producer.isIdempotent()).toBe(true)
+        expect(rig.produced()).toEqual([])
+
+        const downgraded = rig.producer.send({
+          topic: TOPIC,
+          messages: [{ value: 'downgraded-after-child-failure', partition: 0 }],
+          acks: 1,
+        })
+        downgraded.catch(() => {})
+        await waitFor(() => orderWaits === 1)
+        expect(rig.producer.isIdempotent()).toBe(false)
+        expect(rig.produced()).toEqual([])
+
+        releaseParent()
+        expect(await parentSend).toBeInstanceOf(KafkaJSRecordTooLargeError)
+        await expect(downgraded).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+
+        const p0Batches = rig
+          .produced()
+          .flatMap(({ partitions }) => partitions)
+          .filter(({ partition }) => partition === 0)
+        expect(p0Batches).toHaveLength(2)
+        expect(p0Batches[0].producerId >= 0n).toBe(true)
+        expect(p0Batches[0].sequence).toBe(0)
+        expect(p0Batches[1].producerId).toBe(-1n)
+        const decoded = []
+        for (const { batch } of p0Batches) {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          decoded.push(...records.map(({ value }) => String(value)))
+        }
+        expect(decoded).toEqual(['split-child-1', 'downgraded-after-child-failure'])
+        await expectReleased()
+      } finally {
+        releaseParent()
+      }
+    })
+
     test.each(['throwing message getter', 're-entrant category getter'])(
       'keeps a transactional codec error with a %s opaque and leaves the producer usable',
       async (kind) => {
@@ -2510,6 +2886,28 @@ describe('Producer > send options', () => {
       [
         'KafkaJSApplicationRecoverableError',
         () => new KafkaJSApplicationRecoverableError('fatal codec error'),
+        true,
+      ],
+      [
+        'KafkaJSNonRetriableError wrapping KafkaJSNumberOfRetriesExceeded',
+        () =>
+          new KafkaJSNonRetriableError('wrapped exhaustion', {
+            cause: new KafkaJSNumberOfRetriesExceeded(new Error('retriable'), {
+              retryCount: 2,
+              retryTime: 10,
+            }),
+          }),
+        false,
+      ],
+      [
+        'KafkaJSApplicationRecoverableError wrapping KafkaJSNumberOfRetriesExceeded',
+        () =>
+          new KafkaJSApplicationRecoverableError('fatal over exhaustion', {
+            cause: new KafkaJSNumberOfRetriesExceeded(new Error('retriable'), {
+              retryCount: 2,
+              retryTime: 10,
+            }),
+          }),
         true,
       ],
     ])(

@@ -2,14 +2,15 @@ const RESOLVED = Promise.resolve()
 
 /**
  * Per-partition unwritten transmission order shared across both the idempotent and plain send
- * paths of a producer. Each batch enters in handoff order and holds its place until its first
- * attempt is written or it settles terminally, so a later plain handoff (including after an
- * implicit idempotent-to-plain downgrade) cannot write ahead of an earlier unwritten batch on the
- * same partition. Unrelated partitions do not wait, and releasing the head wakes only the next
+ * paths of a producer. Each batch enters in handoff order as a doubly-linked entry and holds its
+ * place until its first attempt is written or it settles terminally, so a later plain handoff
+ * (including after an implicit idempotent-to-plain downgrade) cannot write ahead of an earlier
+ * unwritten batch on the same partition. Head release, middle expiry and split insertion are all
+ * constant-time; unrelated partitions do not wait, and releasing the head wakes only the next
  * entry in that partition's queue.
  */
 class PartitionOrder {
-  /** @type {Map<string, Map<number, object[]>>} */
+  /** @type {Map<string, Map<number, { head: ?object, tail: ?object }>>} */
   #queues = new Map()
 
   /**
@@ -19,8 +20,9 @@ class PartitionOrder {
    */
   enqueue(delivery) {
     const partition = Number(delivery.batch.partition)
-    const entry = this.#makeEntry(delivery.batch.topic, partition)
-    this.#queueOf(delivery.batch.topic, partition).push(entry)
+    const queue = this.#queueOf(delivery.batch.topic, partition)
+    const entry = this.#makeEntry(delivery.batch.topic, partition, queue)
+    this.#append(queue, entry)
     return entry
   }
 
@@ -32,11 +34,18 @@ class PartitionOrder {
    */
   insertBefore(head, after) {
     const partition = Number(head.batch.partition)
-    const entry = this.#makeEntry(head.batch.topic, partition)
     const queue = this.#queueOf(head.batch.topic, partition)
-    const index = queue.indexOf(after)
-    if (index >= 0) queue.splice(index, 0, entry)
-    else queue.push(entry)
+    const entry = this.#makeEntry(head.batch.topic, partition, queue)
+    if (after && !after.released && after.queue === queue) {
+      const before = after.prev
+      entry.prev = before
+      entry.next = after
+      after.prev = entry
+      if (before !== null) before.next = entry
+      else queue.head = entry
+    } else {
+      this.#append(queue, entry)
+    }
     return entry
   }
 
@@ -47,8 +56,7 @@ class PartitionOrder {
    */
   isHead(entry) {
     if (!entry || entry.released) return true
-    const queue = this.#queues.get(entry.topic)?.get(entry.partition)
-    return !queue || queue.length === 0 || queue[0] === entry
+    return entry.prev === null
   }
 
   /**
@@ -62,44 +70,44 @@ class PartitionOrder {
   }
 
   /**
-   * The unwritten heads blocking any delivery in `deliveries`, or an empty array when every
-   * delivery is at the head of its partition (or has already released its place).
+   * Whether any delivery in `deliveries` has an earlier unreleased entry ahead of it on its
+   * partition.
    * @param {object[]} deliveries
-   * @returns {object[]}
+   * @returns {boolean}
    */
-  blockersOf(deliveries) {
-    const blockers = []
+  hasBlocker(deliveries) {
     for (const delivery of deliveries) {
-      const entry = delivery.order
-      if (!entry || entry.released) continue
-      const queue = this.#queues.get(entry.topic)?.get(entry.partition)
-      if (queue && queue.length > 0 && queue[0] !== entry && !blockers.includes(queue[0])) {
-        blockers.push(queue[0])
-      }
+      if (!this.isHead(delivery.order)) return true
     }
-    return blockers
+    return false
   }
 
   /**
-   * Releases a delivery's place (on first write or terminal settlement) and wakes the next head
-   * when this entry was at the front of its partition's queue.
+   * Releases a delivery's place (on first write or terminal settlement) in O(1) time and wakes the
+   * next head when this entry was at the front of its partition's queue.
    * @param {object|null|undefined} entry
    * @returns {void}
    */
   release(entry) {
     if (!entry || entry.released) return
     entry.released = true
-    const byPartition = this.#queues.get(entry.topic)
-    const queue = byPartition?.get(entry.partition)
+    const { queue, prev, next } = entry
+    entry.queue = null
+    entry.prev = null
+    entry.next = null
     let nextHead = null
-    if (queue) {
-      const index = queue.indexOf(entry)
-      if (index >= 0) queue.splice(index, 1)
-      if (queue.length === 0) {
-        byPartition.delete(entry.partition)
-        if (byPartition.size === 0) this.#queues.delete(entry.topic)
-      } else if (index === 0) {
-        nextHead = queue[0]
+    if (queue !== null) {
+      if (prev !== null) prev.next = next
+      else {
+        queue.head = next
+        nextHead = next
+      }
+      if (next !== null) next.prev = prev
+      else queue.tail = prev
+      if (queue.head === null) {
+        const byPartition = this.#queues.get(entry.topic)
+        byPartition?.delete(entry.partition)
+        if (byPartition?.size === 0) this.#queues.delete(entry.topic)
       }
     }
     this.#wake(entry)
@@ -107,9 +115,25 @@ class PartitionOrder {
   }
 
   /**
+   * @param {{ head: ?object, tail: ?object }} queue
+   * @param {object} entry
+   * @returns {void}
+   */
+  #append(queue, entry) {
+    if (queue.tail === null) {
+      queue.head = entry
+      queue.tail = entry
+    } else {
+      entry.prev = queue.tail
+      queue.tail.next = entry
+      queue.tail = entry
+    }
+  }
+
+  /**
    * @param {string} topic
    * @param {number} partition
-   * @returns {object[]}
+   * @returns {{ head: ?object, tail: ?object }}
    */
   #queueOf(topic, partition) {
     let byPartition = this.#queues.get(topic)
@@ -119,24 +143,38 @@ class PartitionOrder {
     }
     let queue = byPartition.get(partition)
     if (queue === undefined) {
-      queue = []
+      queue = { head: null, tail: null }
       byPartition.set(partition, queue)
     }
     return queue
   }
 
   /**
+   * Creates one unlinkable queue entry for `(topic, partition)`.
+   *
+   * Its `wait()` method returns a Promise that resolves once the entry either becomes the head of
+   * its partition's queue or is released (whichever comes first). It returns a shared resolved
+   * Promise immediately when already released, allocates at most one pending Promise per wait
+   * cycle, and clears its resolver references when woken.
    * @param {string} topic
    * @param {number} partition
+   * @param {{ head: ?object, tail: ?object }} queue
    * @returns {object}
    */
-  #makeEntry(topic, partition) {
+  #makeEntry(topic, partition, queue) {
     return {
       topic,
       partition,
+      queue,
+      prev: null,
+      next: null,
       released: false,
       done: null,
       wake: null,
+      /**
+       * Waits until this entry becomes head or is released.
+       * @returns {Promise<void>}
+       */
       wait() {
         if (this.released) return RESOLVED
         if (this.done === null) {

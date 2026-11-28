@@ -785,19 +785,6 @@ const createProducer = ({
   const getLogger = () => logger
 
   /**
-   * Settles the transaction's commit before the connections close, as the Java producer's close
-   * lets a transaction that is completing finish. It waits, in order, for the commit `disconnect()`
-   * found under way when it began (one that ended pending is not sent again), else for the commit
-   * under way now (a concurrent `disconnect()`'s resend), else sends a pending commit once more,
-   * through one more retry budget; with none of them it sends nothing. An outcome still unknown, or
-   * an answer that fails the commit, is logged as a warning naming the transactional id and the
-   * error's code; the coordinator decides an unknown outcome, and an answer that makes the producer
-   * unusable leaves it so.
-   * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java
-   * @param {Promise<void>|null} joined the commit under way when `disconnect()` began
-   * @returns {Promise<void>} never rejects
-   */
-  /**
    * Logs a best-effort warning during shutdown without allowing warning construction or logging
    * to interrupt cleanup.
    * @param {() => [string, object]} build
@@ -810,6 +797,19 @@ const createProducer = ({
     } catch {}
   }
 
+  /**
+   * Settles the transaction's commit before the connections close, as the Java producer's close
+   * lets a transaction that is completing finish. It waits, in order, for the commit `disconnect()`
+   * found under way when it began (one that ended pending is not sent again), else for the commit
+   * under way now (a concurrent `disconnect()`'s resend), else sends a pending commit once more,
+   * through one more retry budget; with none of them it sends nothing. An outcome still unknown, or
+   * an answer that fails the commit, is logged as a warning naming the transactional id and the
+   * error's code; the coordinator decides an unknown outcome, and an answer that makes the producer
+   * unusable leaves it so.
+   * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java
+   * @param {Promise<void>|null} joined the commit under way when `disconnect()` began
+   * @returns {Promise<void>} never rejects
+   */
   const settleCommit = async (joined) => {
     const commit =
       joined ??
