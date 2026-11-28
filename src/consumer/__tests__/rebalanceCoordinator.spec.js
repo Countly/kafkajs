@@ -220,7 +220,12 @@ const createRealRunner = ({ started = true, ...options } = {}) => {
 /**
  * A real `ConsumerGroup`, for the cases whose subject is `recoverFromFetch` or the apply itself.
  */
-const createRealGroup = ({ mode = COOPERATIVE, topics = ['test-topic'], partitions = 0 } = {}) => {
+const createRealGroup = ({
+  mode = COOPERATIVE,
+  groupProtocol = 'classic',
+  topics = ['test-topic'],
+  partitions = 0,
+} = {}) => {
   const committedOffsets = {}
   const cluster = {
     refreshMetadata: jest.fn(async () => {}),
@@ -254,6 +259,7 @@ const createRealGroup = ({ mode = COOPERATIVE, topics = ['test-topic'], partitio
     rackId: '',
     checkCrcs: true,
     rebalanceProtocol: mode,
+    groupProtocol,
     metadataMaxAge: 300000,
   })
 
@@ -3182,10 +3188,11 @@ describe('Consumer > RebalanceCoordinator > bounded verdict attribution across r
   it('retains the latched retirement verdict when a second lost verdict arrives while a consumer-protocol round unwinds', async () => {
     const { group } = createRealGroup({
       mode: COOPERATIVE,
+      groupProtocol: 'consumer',
       topics: ['test-topic'],
       partitions: 1,
     })
-    group.kind = 'consumer'
+    expect(group.kind).toBe('consumer')
     group.startIdleWait()
     const ownership = group.ownership
     const oldToken = ownership.token()

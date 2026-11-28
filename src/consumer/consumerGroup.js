@@ -1105,16 +1105,23 @@ module.exports = class ConsumerGroup {
     { rebuildOffsets = true, lost = false, round, additionHold, recover } = {}
   ) {
     const check = () => {
-      const membershipError =
-        this.kind === 'consumer' &&
-        (this.groupMembership.state === 'FATAL'
-          ? this.groupMembership.fatalError
-          : this.groupMembership.state === 'FENCED' || !lost
-            ? this.ownership?.refusal(this.ownership.token())?.cause
-            : null)
-      const error = round?.guard() || membershipError
+      let membershipError = null
+      let membershipVerdict = null
+      if (this.kind === 'consumer') {
+        if (this.groupMembership.state === 'FATAL') {
+          membershipError = this.groupMembership.fatalError
+        } else if (this.groupMembership.state === 'FENCED' || !lost) {
+          const token = this.ownership?.token()
+          membershipError = this.ownership?.refusal(token)?.cause ?? null
+          if (membershipError) {
+            membershipVerdict = this.ownership?.refusalVerdict(token) ?? null
+          }
+        }
+      }
+      const guardError = round?.guard()
+      const error = guardError || membershipError
       if (error) {
-        round?.retire(error)
+        round?.retire(error, guardError ? null : membershipVerdict)
         throw error
       }
     }

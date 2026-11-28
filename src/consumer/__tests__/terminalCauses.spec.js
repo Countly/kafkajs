@@ -2054,6 +2054,11 @@ describe('Consumer > partition handler retry state', () => {
       ['boom', 'KafkaJSNumberOfRetriesExceeded'],
       [Symbol('boom'), 'KafkaJSNumberOfRetriesExceeded'],
       [{ retriable: false, cause: 'inner' }, 'KafkaJSNonRetriableError'],
+      [Object.create(null), 'KafkaJSNumberOfRetriesExceeded'],
+      [
+        Object.assign(Object.create(null), { retriable: false, cause: 'inner' }),
+        'KafkaJSNonRetriableError',
+      ],
     ]
     for (const [rejected, expectedName] of cases) {
       let msgCalls = 0
@@ -4960,6 +4965,273 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     } finally {
       recFetch0Gate.resolve()
       recFetch1Gate.resolve()
+      await teardown()
+    }
+
+    // Part 3: Reverse arrival order — Fetch 1 returns recoverable LOST (22) first while Fetch 2
+    // returns an independent current topic denial (29) second. Recovery must still run and replace
+    // ownership, after which the independent non-retriable denial still crashes with exact code 29.
+    const revFetch0Gate = deferred()
+    const revFetch1Gate = deferred()
+    const lostRev = protocolError(22)
+    const deniedRev = protocolError(29)
+    const revPolicy = jest.fn(async () => false)
+    let revFetch0Started = false
+    let revFetch1Started = false
+    let revLostSent = false
+    const revRun = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: { ...RETRY, restartOnFailure: revPolicy },
+      run: { partitionsConsumedConcurrently: 2 },
+      prepare: ({ cluster }) => {
+        const broker0 = {
+          fetch: jest.fn(async () => {
+            revFetch0Started = true
+            await revFetch0Gate.promise
+            if (!revLostSent) {
+              revLostSent = true
+              throw lostRev
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        const broker1 = {
+          fetch: jest.fn(async () => {
+            revFetch1Started = true
+            await revFetch1Gate.promise
+            throw deniedRev
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? broker1 : broker0
+        )
+      },
+    })
+    try {
+      const joined = jest.fn()
+      revRun.consumer.on(revRun.consumer.events.GROUP_JOIN, joined)
+      await advanceUntil(() => revFetch0Started && revFetch1Started, 5000)
+      const coordinator = revRun.coordinators[0]
+      const tokenBefore = coordinator.consumerGroup.ownership.token()
+
+      revFetch0Gate.resolve()
+      await advanceUntil(() => coordinator.runner.roundFetchVerdict?.error === lostRev, 5000)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(true)
+
+      revFetch1Gate.resolve()
+      await advanceUntil(() => revRun.crashes.length > 0, 5000)
+
+      expect(joined).toHaveBeenCalledTimes(1)
+      expect(coordinator.consumerGroup.ownership.token()).toBeGreaterThan(tokenBefore)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+      expect(revRun.crashes).toHaveLength(1)
+      expect(revRun.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(revRun.crashes[0].error.code).toBe(29)
+      expect(revRun.crashes[0].error.cause).toBe(deniedRev)
+    } finally {
+      revFetch0Gate.resolve()
+      revFetch1Gate.resolve()
+      await teardown()
+    }
+
+    // Part 4: Reverse arrival order for fatal Fetch — Fetch 1 returns fatal INVALID_REQUEST (42)
+    // first while Fetch 2 returns an independent current topic denial (29) second. Fatal 42 must
+    // still win ahead of independent 29.
+    const fatalRevFetch0Gate = deferred()
+    const fatalRevFetch1Gate = deferred()
+    const invalidRequestRev = protocolError(42)
+    const deniedFatalRev = protocolError(29)
+    const fatalRevPolicy = jest.fn(async () => true)
+    let fatalRevFetch0Started = false
+    let fatalRevFetch1Started = false
+    const fatalRevRun = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: { ...RETRY, restartOnFailure: fatalRevPolicy },
+      run: { partitionsConsumedConcurrently: 2 },
+      prepare: ({ cluster }) => {
+        const broker0 = {
+          fetch: jest.fn(async () => {
+            fatalRevFetch0Started = true
+            await fatalRevFetch0Gate.promise
+            throw invalidRequestRev
+          }),
+        }
+        const broker1 = {
+          fetch: jest.fn(async () => {
+            fatalRevFetch1Started = true
+            await fatalRevFetch1Gate.promise
+            throw deniedFatalRev
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? broker1 : broker0
+        )
+      },
+    })
+    try {
+      await advanceUntil(() => fatalRevFetch0Started && fatalRevFetch1Started, 5000)
+      const coordinator = fatalRevRun.coordinators[0]
+      fatalRevFetch0Gate.resolve()
+      await advanceUntil(
+        () => coordinator.runner.roundFetchVerdict?.error === invalidRequestRev,
+        5000
+      )
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(true)
+
+      fatalRevFetch1Gate.resolve()
+      await advanceUntil(() => fatalRevRun.crashes.length > 0, 5000)
+      await jest.advanceTimersByTimeAsync(1000)
+
+      expect(fatalRevRun.crashes).toHaveLength(1)
+      expect(fatalRevRun.crashes[0].error.name).toBe('KafkaJSNonRetriableError')
+      expect(fatalRevRun.crashes[0].error.code).toBe(42)
+      expect(fatalRevRun.crashes[0].error.cause).toBe(invalidRequestRev)
+      expect(fatalRevRun.crashes[0].restart).toBe(false)
+      expect(fatalRevPolicy).toHaveBeenCalledTimes(1)
+      expect(coordinator.consumerGroup.ownership.permanent).toBe(invalidRequestRev)
+    } finally {
+      fatalRevFetch0Gate.resolve()
+      fatalRevFetch1Gate.resolve()
+      await teardown()
+    }
+  }, 60000)
+
+  it('preserves bounded Fetch attribution when a suspended background consumer-protocol apply sees ownership loss while a sibling Fetch is still held', async () => {
+    const wrapTransparent = (inner, count) => {
+      let current = inner
+      for (let i = 0; i < count; i++) {
+        current = new Error(`wrapper ${i + 1}`, { cause: current })
+      }
+      return current
+    }
+
+    const fetch0Gate = deferred()
+    const fetch1Gate = deferred()
+    const applyGate = deferred()
+    let fetch0Started = false
+    let fetch1Started = false
+    let applySuspended = false
+    let lostSent = false
+    let depth7Code22 = null
+    let fetch0Error = null
+
+    const run = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: RETRY,
+      run: { partitionsConsumedConcurrently: 2 },
+      hook: {
+        onPartitionsRevoked: async () => {
+          applySuspended = true
+          await applyGate.promise
+        },
+      },
+      prepare: ({ cluster }) => {
+        const broker0 = {
+          fetch: jest.fn(async () => {
+            fetch0Started = true
+            await fetch0Gate.promise
+            if (!lostSent) {
+              lostSent = true
+              throw fetch0Error
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        const broker1 = {
+          fetch: jest.fn(async () => {
+            fetch1Started = true
+            await fetch1Gate.promise
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? broker1 : broker0
+        )
+      },
+    })
+    try {
+      await advanceUntil(() => fetch0Started && fetch1Started, 5000)
+      const coordinator = run.coordinators[0]
+      const group = coordinator.consumerGroup
+      const ownership = group.ownership
+      const currentToken = ownership.token()
+      expect(group.kind).toBe('consumer')
+      expect(currentToken).toBeGreaterThan(0)
+
+      // Construct a depth-7 current code 22 wrapping a depth-8 obsolete ownership stamp.
+      const depth8Obsolete = stampOwnership(protocolError(22), currentToken - 1)
+      depth7Code22 = new KafkaJSError(protocolError(22), { cause: depth8Obsolete })
+      fetch0Error = wrapTransparent(depth7Code22, 7)
+
+      const joined = jest.fn()
+      run.consumer.on(run.consumer.events.GROUP_JOIN, joined)
+
+      // Start a real background consumer-protocol cooperative apply that suspends in
+      // onPartitionsRevoked while both Fetches remain in flight.
+      jest.spyOn(group, 'joinAndSync').mockImplementationOnce(async () => ({
+        assignment: { 'topic-a': [0] },
+        userData: null,
+      }))
+      coordinator.requestRejoin({
+        kind: 'revoked',
+        reason: 'assignment-changed',
+        error: protocolError(REBALANCE_IN_PROGRESS),
+      })
+      await advanceUntil(() => applySuspended, 5000)
+      const activeRound = group.roundContext
+      expect(activeRound).not.toBeNull()
+
+      // Release Fetch 1 first: fetchRetryDelay classifies it, closes ownership synchronously,
+      // and records the bounded Fetch verdict while Fetch 2 stays held.
+      fetch0Gate.resolve()
+      await advanceUntil(() => ownership.refused(), 5000)
+      expect(ownership.refusal(currentToken)?.cause).toBe(depth7Code22)
+      expect(ownership.refusalVerdict(currentToken)?.error).toBe(depth7Code22)
+      expect(activeRound.guard()).toBeNull()
+
+      // Resume the suspended background apply while sibling Fetch 2 is still held: real
+      // applyRebalanceResult must retire the round with the stored bounded verdict so runChain
+      // unwinds cleanly without crashing in background onCrash.
+      applyGate.resolve()
+      await coordinator.idle()
+
+      expect(activeRound.guard()).toBe(depth7Code22)
+      expect(activeRound.retiredVerdict()?.error).toBe(depth7Code22)
+      expect(run.crashes).toEqual([])
+
+      // Release sibling Fetch 2: Runner drains and recovers cleanly with a renewed ownership token.
+      fetch1Gate.resolve()
+      await advanceUntil(() => joined.mock.calls.length === 1, 5000)
+
+      expect(joined).toHaveBeenCalledTimes(1)
+      expect(ownership.token()).toBeGreaterThan(currentToken)
+      expect(ownership.refused()).toBe(false)
+      expect(run.crashes).toEqual([])
+    } finally {
+      applyGate.resolve()
+      fetch0Gate.resolve()
+      fetch1Gate.resolve()
       await teardown()
     }
   }, 60000)

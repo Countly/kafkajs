@@ -14,7 +14,8 @@ class GroupOwnership {
     this.isStale = isStale
     this.current = 0
     this.permanent = null
-    this.currentState = { cause: null, holders: 0 }
+    this.permanentVerdict = null
+    this.currentState = { cause: null, verdict: null, holders: 0 }
     this.states = new Map([[0, this.currentState]])
   }
 
@@ -59,10 +60,13 @@ class GroupOwnership {
    * @param {object} [verdict] already-bounded verdict attribution, when available
    * @returns {void}
    */
-  lose(cause, token, verdict) {
+  lose(cause, token, verdict = null) {
     if (token !== this.current || this.isStale(cause, verdict)) return
     const state = this.states.get(token)
-    if (!state.cause) state.cause = cause
+    if (!state.cause) {
+      state.cause = cause
+      state.verdict = verdict ?? null
+    }
   }
 
   /**
@@ -73,10 +77,11 @@ class GroupOwnership {
    * @param {object} [verdict] already-bounded verdict attribution, when available
    * @returns {void}
    */
-  abandon(cause, token, verdict) {
+  abandon(cause, token, verdict = null) {
     if (token !== this.current) return
     this.lose(cause, token, verdict)
     this.permanent = cause
+    this.permanentVerdict = verdict ?? null
   }
 
   /**
@@ -88,9 +93,20 @@ class GroupOwnership {
     const previous = this.states.get(this.current)
     if (previous.holders === 0) this.states.delete(this.current)
     this.current += 1
-    this.currentState = { cause: null, holders: 0 }
+    this.currentState = { cause: null, verdict: null, holders: 0 }
     this.states.set(this.current, this.currentState)
     return this.current
+  }
+
+  /**
+   * Returns the bounded verdict latched alongside the loss for `token`, when available.
+   * @param {number} [token=this.current] the operation's immutable identity
+   * @returns {object|null}
+   */
+  refusalVerdict(token = this.current) {
+    const state = this.states.get(token)
+    if (state?.cause) return state.verdict ?? null
+    return this.permanent ? this.permanentVerdict : null
   }
 
   /**

@@ -3,6 +3,20 @@ const pkgJson = require('../package.json')
 const { bugs } = pkgJson
 
 const { categoryOf } = require('./protocol/errorCategories')
+const describeThrown = require('./network/describeThrown')
+
+const diagnosticMessage = (e) => {
+  if (typeof e === 'string') return e
+  if (e == null || typeof e === 'symbol') return String(e)
+  try {
+    if (e.message !== undefined && e.message !== '') {
+      return typeof e.message === 'string' ? e.message : describeThrown(e, 'message')
+    }
+  } catch {
+    return describeThrown(e)
+  }
+  return describeThrown(e)
+}
 
 /**
  * @param {*} source an error, or whatever a constructor was given in its place
@@ -55,9 +69,10 @@ class KafkaJSError extends Error {
    * @param {Error} [options.cause]
    */
   constructor(e, { retriable = true, cause } = {}) {
-    super(typeof e === 'symbol' ? String(e) : e, { cause })
+    const message = diagnosticMessage(e)
+    super(message, { cause })
     Error.captureStackTrace(this, this.constructor)
-    this.message = e?.message || (e == null || typeof e === 'symbol' ? String(e) : e)
+    this.message = message
     this.name = 'KafkaJSError'
     this.retriable = retriable
     this.category = initialCategory(e, cause, retriable)

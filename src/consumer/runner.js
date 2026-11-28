@@ -1494,6 +1494,13 @@ module.exports = class Runner extends EventEmitter {
    * @returns {number|undefined} the fetcher's backoff delay in milliseconds, or undefined
    */
   fetchRetryDelay(error, nodeId) {
+    if (this.requestClassOf(error) === 'fetch') {
+      const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.FETCH)
+      if (verdict) {
+        this.recordRoundFetchVerdict(verdict)
+        return undefined
+      }
+    }
     const delay = this.fetchOutageDelay(error, nodeId)
     if (delay === undefined) this.recordRoundLoopError(error)
     return delay
@@ -1520,11 +1527,6 @@ module.exports = class Runner extends EventEmitter {
    */
   fetchOutageDelay(error, nodeId) {
     if (this.requestClassOf(error) !== 'fetch') {
-      return undefined
-    }
-    const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.FETCH)
-    if (verdict) {
-      this.recordRoundFetchVerdict(verdict)
       return undefined
     }
     if (
