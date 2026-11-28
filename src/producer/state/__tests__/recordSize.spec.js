@@ -942,45 +942,47 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await producer.disconnect()
   })
 
-  test.each([
-    [
-      'a Long whose value cannot be read',
-      () => {
-        const timestamp = Long.fromValue(1700000000000n)
-        const reads = { count: 0 }
-        Object.defineProperty(timestamp, 'value', {
-          get: () => {
-            reads.count += 1
-            throw new Error('the value cannot be read')
-          },
-        })
-        return { timestamp, reads }
+  test('a Long whose value getter throws rejects the send with that error, read once and charged nothing', async () => {
+    const { producer, admission } = await heldProducer()
+    const thrown = new Error('the value cannot be read')
+    const reads = { count: 0 }
+    const timestamp = Long.fromValue(1700000000000n)
+    Object.defineProperty(timestamp, 'value', {
+      get: () => {
+        reads.count += 1
+        throw thrown
       },
-    ],
-    [
-      'a Date whose time cannot be read',
-      () => ({ timestamp: Object.create(Date.prototype), reads: { count: 1 } }),
-    ],
-  ])(
-    '%s is refused with the invalid-input error it always had, read once and charged nothing',
-    async (_, make) => {
-      const { producer, admission } = await heldProducer()
-      const { timestamp, reads } = make()
+    })
 
-      const error = await producer
-        .send({ topic: TOPIC, messages: [{ value: 'v', timestamp }] })
-        .catch((e) => e)
+    const error = await producer
+      .send({ topic: TOPIC, messages: [{ value: 'v', timestamp }] })
+      .catch((e) => e)
 
-      expect(error).toBeInstanceOf(KafkaJSInvalidConfigurationError)
-      expect(error.message).toBe(
-        `Invalid message for topic "${TOPIC}": its timestamp must be an integer from 0 to 2^63 - 1: ` +
-          'a number, a numeric string, a Date, a BigInt or a Long'
-      )
-      expect(reads.count).toBe(1)
-      expect(countersOf(admission)).toEqual(quiescent(admission))
-      await producer.disconnect()
-    }
-  )
+    expect(error).toBe(thrown)
+    expect(reads.count).toBe(1)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test.each([
+    ['a Date whose time cannot be read', () => Object.create(Date.prototype)],
+    ['a timestamp that converts to no primitive', () => Object.create(null)],
+  ])('%s is refused with the invalid-input error and charged nothing', async (_, make) => {
+    const { producer, admission } = await heldProducer()
+
+    const error = await producer
+      .send({ topic: TOPIC, messages: [{ value: 'v', timestamp: make() }] })
+      .catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(error.message).toBe(
+      `Invalid message for topic "${TOPIC}": its timestamp must be an integer from 0 to 2^63 - 1: ` +
+        'a number, a numeric string, a Date, a BigInt or a Long'
+    )
+    expect(error.cause).toBeUndefined()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
 
   test('missing-value validation uses the value read once into the copy', async () => {
     const { producer, admission } = await heldProducer()
