@@ -480,6 +480,43 @@ test.each([
   expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
 })
 
+/**
+ * Wires a `noneGroup` for real `validatePositions` -> `broker.offsetForLeaderEpoch` dispatch and
+ * real `applyRebalanceResult` healing.
+ * @param {object} ctx a `noneGroup`
+ * @returns {{ broker: { negotiatedVersion: jest.Mock, offsetForLeaderEpoch: jest.Mock } }}
+ */
+const withValidationBroker = (ctx) => {
+  const broker = {
+    negotiatedVersion: jest.fn(() => 4),
+    offsetForLeaderEpoch: jest.fn(async ({ topics, guard }) => {
+      const refused = guard?.()
+      if (refused) throw refused
+      return {
+        topics: topics.map(({ topic, partitions }) => ({
+          topic,
+          partitions: partitions.map(({ partition }) => ({
+            errorCode: 0,
+            partition,
+            leaderEpoch: -1,
+            endOffset: '-1',
+          })),
+        })),
+      }
+    }),
+  }
+  ctx.cluster.leaderEpoch = () => 3
+  ctx.cluster.findLeaderForPartitions = (_topic, partitions) => ({ 0: partitions })
+  ctx.cluster.findBroker = jest.fn(async () => broker)
+  ctx.cluster.findTopicPartitionMetadata = () => [
+    { partitionId: 0, leader: 0 },
+    { partitionId: 1, leader: 0 },
+  ]
+  ctx.group.partitionsPerSubscribedTopic = new Map([[TOPIC, [0, 1]]])
+  ctx.group.groupMembership.coordinator = ctx.coordinator
+  return { broker }
+}
+
 test.each([
   [
     'the log sink',
@@ -501,19 +538,20 @@ test.each([
   'a validation reply for none stops at %s withdrawal, skips the stale sibling, and detects again after heal',
   async (_, halted, arm) => {
     const ctx = noneGroup({ committed: '7' })
+    const { broker } = withValidationBroker(ctx)
     ctx.stored[1] = '8'
-    await ctx.manager.resolveOffsets()
-    ctx.manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '6', leaderEpoch: 2 })
-    ctx.manager.resolveOffset({ topic: TOPIC, partition: 1, offset: '7', leaderEpoch: 2 })
-    const p0 = ctx.group.positionValidator.request(TOPIC, 0, {
-      offset: '7',
-      trackedEpoch: 2,
-      currentLeaderEpoch: 3,
+    await ctx.group.offsetManager.resolveOffsets()
+    ctx.group.offsetManager.resolveOffset({
+      topic: TOPIC,
+      partition: 0,
+      offset: '6',
+      leaderEpoch: 2,
     })
-    const p1 = ctx.group.positionValidator.request(TOPIC, 1, {
-      offset: '8',
-      trackedEpoch: 2,
-      currentLeaderEpoch: 3,
+    ctx.group.offsetManager.resolveOffset({
+      topic: TOPIC,
+      partition: 1,
+      offset: '7',
+      leaderEpoch: 2,
     })
     const preparation = new FetchPreparation(
       ctx.group,
@@ -531,40 +569,23 @@ test.each([
       ctx.group.withholdAssignment(new Error('assignment refused'))
     })
 
-    const pending = [
-      {
-        topic: TOPIC,
-        entries: [
-          { partition: 0, currentLeaderEpoch: 3, generation: p0.generation, requestClock: 2 },
-          { partition: 1, currentLeaderEpoch: 3, generation: p1.generation, requestClock: 2 },
-        ],
-      },
-    ]
-    const reply = {
-      topics: [
-        {
-          topic: TOPIC,
-          partitions: [
-            { errorCode: 0, partition: 0, leaderEpoch: -1, endOffset: '-1' },
-            { errorCode: 0, partition: 1, leaderEpoch: -1, endOffset: '-1' },
-          ],
-        },
-      ],
-    }
-
-    await expect(ctx.group.applyValidationResponse(pending, reply, preparation)).rejects.toThrow(
+    await expect(ctx.group.validatePositions(PARTS, preparation)).rejects.toThrow(
       'assignment refused'
     )
+    expect(broker.offsetForLeaderEpoch).toHaveBeenCalledTimes(1)
     expect(ctx.halts).toHaveLength(halted)
+    if (halted === 1) {
+      expect(ctx.halts[0]).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
+    }
     expect(truncations).toEqual([])
     expect(ctx.group.haltedPartitions.has(`${TOPIC}|1`)).toBe(false)
 
-    // After a heal, a fresh validation reply detects and announces unknown divergence normally.
-    ctx.group.ownership.renew()
-    const acquiredAt = ++ctx.group.acquireClock
-    ctx.group.acquired.set(`${TOPIC}|0`, { acquiredAt, changedAt: acquiredAt })
-    ctx.group.positionValidator.clear()
-    ctx.group.offsetManager = ctx.build({ captureResetContext: ctx.captureResetContext })
+    // Heal through a real install (reopening authority, acquiring both partitions, and installing
+    // a fresh OffsetManager), then validate again and confirm both partitions are now processed.
+    await ctx.group.applyRebalanceResult(
+      { assignment: { [TOPIC]: [0, 1] } },
+      { rebuildOffsets: true }
+    )
     await ctx.group.offsetManager.resolveOffsets()
     ctx.group.offsetManager.resolveOffset({
       topic: TOPIC,
@@ -572,10 +593,11 @@ test.each([
       offset: '6',
       leaderEpoch: 2,
     })
-    const healed = ctx.group.positionValidator.request(TOPIC, 0, {
+    ctx.group.offsetManager.resolveOffset({
+      topic: TOPIC,
+      partition: 1,
       offset: '7',
-      trackedEpoch: 2,
-      currentLeaderEpoch: 3,
+      leaderEpoch: 2,
     })
     const nextPrep = new FetchPreparation(
       ctx.group,
@@ -584,33 +606,20 @@ test.each([
       Infinity,
       ctx.group.ownership.token()
     )
-    await ctx.group.applyValidationResponse(
-      [
-        {
-          topic: TOPIC,
-          entries: [
-            {
-              partition: 0,
-              currentLeaderEpoch: 3,
-              generation: healed.generation,
-              requestClock: acquiredAt,
-            },
-          ],
-        },
-      ],
-      {
-        topics: [
-          {
-            topic: TOPIC,
-            partitions: [{ errorCode: 0, partition: 0, leaderEpoch: -1, endOffset: '-1' }],
-          },
-        ],
-      },
-      nextPrep
-    )
-    expect(ctx.halts).toHaveLength(halted + 1)
-    expect(truncations).toHaveLength(1)
-    expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
+    await ctx.group.validatePositions(PARTS, nextPrep)
+    expect(broker.offsetForLeaderEpoch).toHaveBeenCalledTimes(2)
+    expect(ctx.halts).toHaveLength(halted + 2)
+    expect(ctx.halts.slice(halted)).toEqual([
+      expect.objectContaining({ topic: TOPIC, partition: 0, offset: '7' }),
+      expect.objectContaining({ topic: TOPIC, partition: 1, offset: '8' }),
+    ])
+    expect(truncations).toHaveLength(2)
+    expect(
+      truncations.map(({ payload }) => ({ partition: payload.partition, offset: payload.offset }))
+    ).toEqual([
+      { partition: 0, offset: '7' },
+      { partition: 1, offset: '8' },
+    ])
   }
 )
 
@@ -618,6 +627,7 @@ test.each([
   [
     'the partition is already halted',
     0,
+    'resolves',
     (ctx) =>
       ctx.group.haltedPartitions.set(KEY, {
         offset: '7',
@@ -628,6 +638,7 @@ test.each([
   [
     'the log sink seeks the partition',
     0,
+    'resolves',
     (ctx) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
@@ -641,6 +652,7 @@ test.each([
   [
     'the log sink supersedes the preparation',
     0,
+    'superseded',
     (ctx) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
@@ -653,19 +665,21 @@ test.each([
   ],
 ])(
   'a validation reply for none still announces LOG_TRUNCATION when %s, with distinct halt counts',
-  async (_, expectedHalts, arm) => {
+  async (_, expectedHalts, settlement, arm) => {
     const ctx = noneGroup({ committed: '7' })
-    await ctx.manager.resolveOffsets()
-    ctx.manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '6', leaderEpoch: 2 })
-    const p0 = ctx.group.positionValidator.request(TOPIC, 0, {
-      offset: '7',
-      trackedEpoch: 2,
-      currentLeaderEpoch: 3,
+    const { broker } = withValidationBroker(ctx)
+    const single = [{ topic: TOPIC, partitions: [0] }]
+    await ctx.group.offsetManager.resolveOffsets()
+    ctx.group.offsetManager.resolveOffset({
+      topic: TOPIC,
+      partition: 0,
+      offset: '6',
+      leaderEpoch: 2,
     })
     const preparation = new FetchPreparation(
       ctx.group,
       ctx.group.authority,
-      PARTS,
+      single,
       Infinity,
       ctx.group.ownership.token()
     )
@@ -673,32 +687,18 @@ test.each([
     ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
     arm(ctx)
 
-    const outcome = await ctx.group
-      .applyValidationResponse(
-        [
-          {
-            topic: TOPIC,
-            entries: [
-              { partition: 0, currentLeaderEpoch: 3, generation: p0.generation, requestClock: 2 },
-            ],
-          },
-        ],
-        {
-          topics: [
-            {
-              topic: TOPIC,
-              partitions: [{ errorCode: 0, partition: 0, leaderEpoch: -1, endOffset: '-1' }],
-            },
-          ],
-        },
-        preparation
+    if (settlement === 'superseded') {
+      await expect(ctx.group.validatePositions(single, preparation)).rejects.toThrow(
+        'The fetch preparation was replaced by a newer assignment'
       )
-      .catch((error) => error)
+    } else {
+      await expect(ctx.group.validatePositions(single, preparation)).resolves.toBeUndefined()
+    }
 
+    expect(broker.offsetForLeaderEpoch).toHaveBeenCalledTimes(1)
     expect(ctx.halts).toHaveLength(expectedHalts)
     expect(truncations).toHaveLength(1)
     expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
-    expect(outcome).toBeDefined()
   }
 )
 

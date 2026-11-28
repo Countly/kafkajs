@@ -58,6 +58,12 @@ const createCoordinator = ({
     leave: jest.fn(async () => calls.push('leave')),
     resetGenerationLocally: jest.fn(() => calls.push('resetGenerationLocally')),
     clearStaleAssignmentPending: jest.fn(),
+    beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: ownership.withholdSeq,
+      guard: () => null,
+      wait: (work) => work(),
+      retire: () => {},
+    })),
     // The membership seam the runner drives: the real ConsumerGroup answers all three. Under the
     // classic protocol the interval is the configured one, which is what the cases building a
     // real HeartbeatManager rely on.

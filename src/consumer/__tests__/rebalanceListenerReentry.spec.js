@@ -191,6 +191,7 @@ describe('hook quiescence and captured reentry', () => {
           `
 const Runner = require(process.argv[1])
 const ConsumerGroup = require(process.argv[2])
+const GroupOwnership = require(process.argv[4])
 const { performance } = require('node:perf_hooks')
 let now = 0
 Object.defineProperty(performance, 'now', { value: () => now })
@@ -206,7 +207,7 @@ global.clearTimeout = (timer) => { timers.delete(timer); return cancel(timer) }
 const unhandled = []
 process.on('unhandledRejection', error => unhandled.push(error.name))
 const group = Object.assign(Object.create(ConsumerGroup.prototype), {
-  ownership: { withholdSeq: 0 },
+  ownership: new GroupOwnership(),
   idleWait: { disposed: false }, rebalanceTimeout: 20,
   cluster: { brokerPool: { allowAutoTopicCreation: false } },
   isStopping: () => false,
@@ -250,6 +251,7 @@ const observe = runner.waitForPartitions([{ topic: 'orders', partitions: [0] }],
           require.resolve('../runner'),
           require.resolve('../consumerGroup'),
           boundary,
+          require.resolve('../groupOwnership'),
         ],
         { encoding: 'utf8', timeout: 5000, env: process.env }
       )

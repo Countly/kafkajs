@@ -2708,7 +2708,6 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     }))
     Object.assign(consumerGroup, {
       rebalanceHooks: {},
-      ownership: { token: () => 'membership', withholdSeq: 0, isWithheld: false, lost: () => null },
       hookIdentity: jest.fn(() => ({})),
       takeListenerFailure: jest.fn(() => null),
       releaseHold: jest.fn(),

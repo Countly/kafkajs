@@ -631,7 +631,9 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     if (this.target == null) {
-      return { assignment: this.ownedAsObject(), userData: null }
+      const result = { assignment: this.ownedAsObject(), userData: null }
+      this.resultTargetRevisions.set(result, this.targetRevision)
+      return result
     }
 
     let isCurrent, resolved
@@ -664,6 +666,7 @@ module.exports = class ConsumerGroupProtocol {
     // nothing never calls `setOwned` with a difference - so a subset that already equals what is
     // owned is acknowledged here, under the target's bumped local epoch.
     if (this.matchesOwned(resolved, this.eligibleTopics())) {
+      this.pendingResolved = null
       this.adoptLocalAssignment(
         targetLocalEpoch,
         this.appliedSubsetOf(resolved, this.ownedPartitions)
@@ -683,7 +686,7 @@ module.exports = class ConsumerGroupProtocol {
     if (this.state !== RECONCILING && canHandleNewAssignment(this.state)) {
       this.transitionTo(RECONCILING)
     }
-    this.pendingResolved = { ...resolved, targetRevision, targetLocalEpoch }
+    this.pendingResolved = { ...resolved, targetRevision }
     beforeSync()
 
     const result = { assignment: resolved.assignment, userData: null }

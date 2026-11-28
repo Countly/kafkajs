@@ -3,7 +3,13 @@ const Broker = require('../../broker')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const ConsumerGroup = require('../../consumer/consumerGroup')
 const { producerScript } = require('../../../testHelpers/scriptedCluster')
-const { CloseRig, GROUP, TOPIC, gate } = require('../../consumer/__tests__/fixtures/closeRig')
+const {
+  CloseRig,
+  GROUP,
+  TOPIC,
+  gate,
+  until,
+} = require('../../consumer/__tests__/fixtures/closeRig')
 const TransactionOffsets = require('../state/transactionOffsets')
 const { KafkaJSTransactionAbortableError, KafkaJSCommitFailedError } = require('../../errors')
 
@@ -359,7 +365,7 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
 
   it('a withheld assignment while the committing EndTxn waits in the transaction coordinator queue writes zero commit frames and aborts cleanly', async () => {
     const input = await openInput()
-    const { transaction } = await begin(input)
+    const { producer, transaction } = await begin(input)
     await input.handler.run(() =>
       transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) })
     )
@@ -369,26 +375,57 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const endTxn = Broker.prototype.endTxn
     jest.spyOn(Broker.prototype, 'endTxn').mockImplementationOnce(function (...args) {
       txnBroker = this
-      blockerCall = this.metadata([TOPIC]).catch(() => {})
+      blockerCall = this.metadata([TOPIC])
       return endTxn.apply(this, args)
     })
 
     const committed = transaction.commit().catch((e) => e)
-    await blocker.arrived
+    const arrived = await blocker.arrived
+    expect(arrived.topics.map((t) => (typeof t === 'string' ? t : t.name))).toEqual([TOPIC])
     const control = txnBroker.connectionPool.pool[0]
-    while (!control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.EndTxn)) {
-      await turns(1)
-    }
+    await until(
+      () => control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.EndTxn),
+      'EndTxn queued on transaction coordinator'
+    )
     expect(endResults(input.rig)).toEqual([])
 
     withhold()
     blocker.release()
-    await blockerCall
+    await expect(blockerCall).resolves.toBeDefined()
 
     expectFenced(await committed)
     expect(endResults(input.rig)).toEqual([])
     await transaction.abort()
     expect(endResults(input.rig)).toEqual([false])
+    expect(inputs()).toBeNull()
+
+    // Reuse the same producer after abort: enlist a fresh live input and commit cleanly.
+    const nextHandler = new Handler()
+    handlers.push(nextHandler)
+    const nextConsumer = input.rig.consumer({ groupId: `${GROUP}-reuse` })
+    await nextConsumer.connect()
+    await nextConsumer.subscribe({ topic: TOPIC, fromBeginning: true })
+    let firstReuse = true
+    await nextConsumer.run({
+      autoCommit: false,
+      eachBatch: async ({ batch }) => {
+        if (batch.partition !== 0 || !firstReuse) return
+        firstReuse = false
+        await nextHandler.serve()
+      },
+    })
+    await nextHandler.entered.promise
+
+    const next = await producer.transaction()
+    await nextHandler.run(async () => {
+      await next.send({ topic: TOPIC, messages: [{ value: 'after-abort' }] })
+      await next.sendOffsets({
+        consumerGroupId: `${GROUP}-reuse`,
+        topics: offsetsOf([0, '1']),
+      })
+    })
+    await next.commit()
+    expect(endResults(input.rig)).toEqual([false, true])
     expect(inputs()).toBeNull()
   })
 
@@ -401,25 +438,26 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const txnOffsetCommit = Broker.prototype.txnOffsetCommit
     jest.spyOn(Broker.prototype, 'txnOffsetCommit').mockImplementationOnce(function (...args) {
       groupBroker = this
-      blockerCall = this.metadata([TOPIC]).catch(() => {})
+      blockerCall = this.metadata([TOPIC])
       return txnOffsetCommit.apply(this, args)
     })
 
     const sent = input.handler
       .run(() => transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) }))
       .catch((e) => e)
-    await blocker.arrived
+    const arrived = await blocker.arrived
+    expect(arrived.topics.map((t) => (typeof t === 'string' ? t : t.name))).toEqual([TOPIC])
     const control = groupBroker.connectionPool.pool[0]
-    while (
-      !control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.TxnOffsetCommit)
-    ) {
-      await turns(1)
-    }
+    await until(
+      () =>
+        control.requestQueue.pending.some((req) => req.entry.apiKey === apiKeys.TxnOffsetCommit),
+      'TxnOffsetCommit queued on group coordinator'
+    )
     expect(offsetWrites(input.rig)).toEqual([])
 
     withhold()
     blocker.release()
-    await blockerCall
+    await expect(blockerCall).resolves.toBeDefined()
 
     expectFenced(await sent)
     expect(offsetWrites(input.rig)).toEqual([])

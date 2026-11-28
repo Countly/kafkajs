@@ -1229,15 +1229,62 @@ module.exports = class Connection {
       if (this[PRIVATE.QUEUED] === tail) this[PRIVATE.QUEUED] = EMPTY_QUEUE
       if (attempt === this.connectAttempt) this.preparing -= 1
     }
-    return this.awaitResponse(
-      answered,
-      request,
-      response,
-      expectResponse,
-      logResponseError,
-      responseGuard,
-      onDecoded
-    )
+    const { correlationId, size, entry, payload } = await answered
+
+    if (!expectResponse) {
+      return
+    }
+
+    const policy = responseLogPolicy(request.apiKey)
+    try {
+      const payloadDecoded = await response.decode(responseBody(entry, payload))
+      if (onDecoded) onDecoded(payloadDecoded)
+      const decodedRefusal = responseGuard && responseGuard()
+      if (decodedRefusal) throw decodedRefusal
+
+      /**
+       * @see KIP-219
+       * If the response indicates that the client-side needs to throttle, do that.
+       */
+      this.requestQueue.maybeThrottle(payloadDecoded.clientSideThrottleTime)
+
+      const data = await response.parse(payloadDecoded)
+      const parsedRefusal = responseGuard && responseGuard()
+      if (parsedRefusal) throw parsedRefusal
+      try {
+        this.logDebug(`Response ${requestInfo(entry)}`, {
+          correlationId,
+          size,
+          data:
+            policy === 'plain' || (policy === 'content' && this.shouldLogFetchBuffer)
+              ? data
+              : '[filtered]',
+        })
+      } catch {}
+
+      return data
+    } catch (e) {
+      attachResponseSource(e, request.apiKey)
+      try {
+        const failure =
+          policy === 'sensitive'
+            ? 'Sensitive response failed'
+            : this.authenticationOwner
+              ? 'Telemetry response failed'
+              : e.message
+        if (logResponseError) {
+          this.logError(`Response ${requestInfo(entry)}`, { error: failure, correlationId, size })
+        }
+
+        this.logDebug(`Response ${requestInfo(entry)}`, {
+          error: failure,
+          correlationId,
+          payload: loggedPayload(policy, payload, this.shouldLogBuffers, this.shouldLogFetchBuffer),
+        })
+      } catch {}
+
+      throw e
+    }
   }
 
   /**
@@ -1337,9 +1384,15 @@ module.exports = class Connection {
   }
 
   /**
-   * Decodes, parses, throttles and logs the response to an already-enqueued request.
+   * Decodes, parses, throttles and logs the response to an already-enqueued write-time request.
    * @private
-   * @param {object} options
+   * @param {Promise<{ correlationId: number, size: number, entry: object, payload: Buffer }>} answered
+   * @param {object} request
+   * @param {object} response
+   * @param {boolean} expectResponse
+   * @param {boolean} logResponseError
+   * @param {(() => Error|null)|null} responseGuard
+   * @param {((payload: object) => void)|null} onDecoded
    * @returns {Promise<*>}
    */
   async awaitResponse(
