@@ -2499,7 +2499,8 @@ describe('Producer > send options', () => {
           messages: [{ value: 'sibling-send', partition: 1 }],
           ...compressed,
         })
-        await waitFor(() => debit.mock.calls.length === 3)
+        await waitFor(() => acquire.mock.calls.length === 2 && debit.mock.calls.length === 2)
+        await tick()
 
         await expect(rig.producer.flush()).resolves.toBeUndefined()
         expect(await bad).toBe(thrown)
