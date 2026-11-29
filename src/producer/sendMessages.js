@@ -927,13 +927,17 @@ class DrainLoop {
    * is drained.
    * @param {{ acks: number, timeout: number, compression: number, codec?: ?Function,
    *   batches: { topic: string, partition: number, messages: object[], settlers?: object[],
-   *   createdAt?: number }[] }} request `codec` is the send's pinned codec factory, which every
-   *   batch carries and every request built from it uses
+   *   createdAt?: number }[], transfer?: { register: () => boolean } }} request `codec` is the
+   *   send's pinned codec factory, which every batch carries and every request built from it uses;
+   *   `transfer` claims synchronous ownership of the outbox entry at registration
    * @returns {Promise<object[]>}
    */
-  send({ acks, timeout, compression, codec, batches }) {
+  send({ acks, timeout, compression, codec, batches, transfer }) {
     const manager = this.#eosManager.stateManager
     const send = new Send(batches.length, this.#settled)
+    if (transfer && !transfer.register()) {
+      return RESOLVED
+    }
     const now = Date.now()
     const queued = batches.map(
       ({
@@ -987,12 +991,11 @@ class DrainLoop {
       }
     )
 
+    this.#sends.add(send)
+    manager.enqueue(queued)
     if (this.#eosManager.isTransactional()) {
       this.#register(manager, queued)
     }
-
-    this.#sends.add(send)
-    manager.enqueue(queued)
     for (const delivery of send.deliveries) {
       if (delivery.settled) continue
       if (now >= delivery.deadline) this.#expire(delivery)
@@ -2355,10 +2358,10 @@ const createSendMessages = ({
    * @returns {Promise<object[]>} the `RecordMetadata` of every batch
    * @throws {KafkaJSInvariantViolation} an idempotent send whose `acks` is not -1
    */
-  const sendPartitioned = async ({ acks, timeout, compression, codec, batches }) =>
+  const sendPartitioned = async ({ acks, timeout, compression, codec, batches, transfer }) =>
     isIdempotent()
-      ? sendIdempotent({ acks, timeout, compression, codec, batches })
-      : sendPartitionedPlain({ acks, timeout, compression, codec, batches })
+      ? sendIdempotent({ acks, timeout, compression, codec, batches, transfer })
+      : sendPartitionedPlain({ acks, timeout, compression, codec, batches, transfer })
 
   /**
    * The idempotent half of `sendPartitioned`: the batches go through the drain loop, created on
@@ -2367,12 +2370,16 @@ const createSendMessages = ({
    * @returns {Promise<object[]>}
    * @throws {KafkaJSInvariantViolation} an `acks` other than -1
    */
-  const sendIdempotent = async ({ acks, timeout, compression, codec, batches }) => {
+  const sendIdempotent = async ({ acks, timeout, compression, codec, batches, transfer }) => {
     if (batches.length === 0) {
+      transfer?.register()
       return []
     }
 
     if (acks !== -1) {
+      if (transfer && !transfer.register()) {
+        return []
+      }
       batches.forEach((batch) => batch.retire?.())
       throw new KafkaJSInvariantViolation(`An idempotent send must use acks -1, not ${acks}`)
     }
@@ -2394,7 +2401,7 @@ const createSendMessages = ({
         partitionOrder,
       })
     }
-    return loop.send({ acks, timeout, compression, codec, batches })
+    return loop.send({ acks, timeout, compression, codec, batches, transfer })
   }
 
   /** ms from a send's start to its delivery deadline, the producer's */
@@ -2449,7 +2456,7 @@ const createSendMessages = ({
    * @returns {Promise<object[]>} the `RecordMetadata` of every batch, once all have settled;
    *   rejects with the first error a batch failed with
    */
-  const sendPartitionedPlain = ({ acks, timeout, compression, codec, batches }) => {
+  const sendPartitionedPlain = ({ acks, timeout, compression, codec, batches, transfer }) => {
     const generation = getGeneration()
     let pendingCallbacks = 0
     let workEnded = false
@@ -2529,27 +2536,6 @@ const createSendMessages = ({
       }
       return next
     })
-    const now = Date.now()
-    for (const batch of batches) {
-      const delivery = {
-        batch,
-        deadline: new Deadline(batch.createdAt ?? now, deadlineMs).dueAt,
-        settled: false,
-        everWritten: false,
-        expired: false,
-        currentAttempt: null,
-        carried: false,
-        lastError: undefined,
-        order: null,
-      }
-      delivery.order = partitionOrder.enqueue(delivery)
-      deliveries.set(batch, delivery)
-    }
-    for (const delivery of deliveries.values()) {
-      if (now >= delivery.deadline) expire(delivery)
-      else timer.arm(delivery.deadline)
-    }
-
     /**
      * Settles every live leaf, including children cut after hand-off.
      * @param {Error} [surfaced] what they reject with instead of the close error
@@ -2568,9 +2554,32 @@ const createSendMessages = ({
         )
       }
     }
+    if (transfer && !transfer.register()) {
+      return RESOLVED
+    }
+    const now = Date.now()
+    for (const batch of batches) {
+      const delivery = {
+        batch,
+        deadline: new Deadline(batch.createdAt ?? now, deadlineMs).dueAt,
+        settled: false,
+        everWritten: false,
+        expired: false,
+        currentAttempt: null,
+        carried: false,
+        lastError: undefined,
+        order: null,
+      }
+      delivery.order = partitionOrder.enqueue(delivery)
+      deliveries.set(batch, delivery)
+    }
     plainForces.add(force)
     const forgetForce = () => plainForces.delete(force)
     done.then(forgetForce, forgetForce)
+    for (const delivery of deliveries.values()) {
+      if (now >= delivery.deadline) expire(delivery)
+      else timer.arm(delivery.deadline)
+    }
 
     /** Routing side effects also apply to late errors. @param {Error} error @returns {Promise<void>} */
     const sideChannels = async (error) => {
