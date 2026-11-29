@@ -1,6 +1,7 @@
 const { currentDeadline, sharedSetup } = require('../admin/deadline')
 const { isNativeError } = require('util').types
 const describeThrown = require('./describeThrown')
+const { evaluateGuard, throwIfRefused } = require('./evaluateGuard')
 const createSocket = require('./socket')
 const { detachSocket } = createSocket
 const createRequest = require('../protocol/request')
@@ -375,13 +376,28 @@ module.exports = class Connection {
      */
     this[PRIVATE.AUTHENTICATE] = (options) => this.authenticate(options)
 
-    this[PRIVATE.CONNECT] = sharedPromiseTo(async (supplied) => {
+    this[PRIVATE.CONNECT] = sharedPromiseTo(async (supplied, preDialGuard, preDialCancel) => {
       if (!supplied && this.connectionStatus === CONNECTION_STATUS.CONNECTED) return true
       const attempt = supplied || this.beginSetup()
       this.setupAttempt = attempt
       try {
-        if (attempt.waitMs() > 0) await attempt.wait()
-        else attempt.assertCurrent()
+        if (attempt.waitMs() > 0) {
+          const unown = preDialCancel?.((error) => {
+            if (attempt.deadline === Infinity) attempt.cancel(error)
+          })
+          try {
+            await attempt.wait()
+          } finally {
+            unown?.()
+          }
+        } else {
+          attempt.assertCurrent()
+        }
+        const preDialRefusal = evaluateGuard(preDialGuard)
+        if (preDialRefusal) {
+          attempt.cancel(preDialRefusal)
+          throw preDialRefusal
+        }
         attempt.arm((error) => {
           if (this.setupAttempt === attempt) this.failGeneration(error)
         })
@@ -445,10 +461,13 @@ module.exports = class Connection {
    * @returns {Promise<boolean>} socket established within its original budget
    * @throws {KafkaJSConnectionError} on cancellation, expiry or transport failure
    */
-  connect({ attempt } = {}) {
+  connect({ attempt, preDialGuard, preDialCancel } = {}) {
     const operation = currentDeadline()
-    if (operation) return operation.wait(() => sharedSetup(() => this[PRIVATE.CONNECT](attempt)))
-    return this[PRIVATE.CONNECT](attempt)
+    if (operation)
+      return operation.wait(() =>
+        sharedSetup(() => this[PRIVATE.CONNECT](attempt, preDialGuard, preDialCancel))
+      )
+    return this[PRIVATE.CONNECT](attempt, preDialGuard, preDialCancel)
   }
 
   /**
@@ -1113,13 +1132,16 @@ module.exports = class Connection {
    *                         frame length, and its own refusal wins.
    * @param {(() => Error|null)|null} [protocol.responseGuard=null] original setup/authentication
    *                         guard, checked after decode and parse before publishing side effects
-   * @param {(() => void)|null} [protocol.onWrite=null] trusted private once-only commit immediately
-   *                         before socket.write; never called at encode, enqueue or response
+   * @param {(() => (() => void)|void)|null} [protocol.onWrite=null] trusted private once-only commit
+   *                         immediately before socket.write (may return a synchronous post-write
+   *                         commit callback); never called at encode, enqueue or response
    * @param {((decoded: object) => void)|null} [protocol.onDecoded=null] trusted private observer of
    *                         the decoded reply, called once in the continuation of decode, before
    *                         the response guard, the throttle and parse, so a caller refused after
    *                         the broker answered cannot hide what the broker accepted
    * @param {boolean} [protocol.establishedOnly=false] refuse any authentication start or refresh
+   * @param {*|Array<*>|null} [protocol.owner=null] internal attempt or binding identity (or array
+   *                         of identities) for pending queue revocation
    * @param {(() => object)|null} [protocol.prepareAtWrite=null] private, membership frames only
    *                         (ConsumerGroupHeartbeat, JoinGroup): returns the protocol request as it
    *                         is at the instant of the write, with a synchronous `encodeSync`. The
@@ -1144,6 +1166,7 @@ module.exports = class Connection {
     onWrite = null,
     onDecoded = null,
     establishedOnly = false,
+    owner = null,
     prepareAtWrite = null,
     onSent = null,
   }) {
@@ -1161,6 +1184,7 @@ module.exports = class Connection {
         onWrite,
         onDecoded,
         establishedOnly,
+        owner,
         prepareAtWrite,
         onSent,
       })
@@ -1207,7 +1231,8 @@ module.exports = class Connection {
           writeGuard,
           telemetrySink,
           telemetrySlot,
-          onWrite
+          onWrite,
+          owner
         )
 
       let queued
@@ -1305,6 +1330,7 @@ module.exports = class Connection {
     onWrite,
     onDecoded,
     establishedOnly,
+    owner = null,
     prepareAtWrite,
     onSent,
   }) {
@@ -1351,7 +1377,8 @@ module.exports = class Connection {
           telemetrySlot,
           onWrite,
           prepareAtWrite,
-          onSent
+          onSent,
+          owner
         )
 
       let queued
@@ -1474,8 +1501,7 @@ module.exports = class Connection {
   async [PRIVATE.PREPARE]({ request, expectResponse, guard, establishedOnly }) {
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
-      const refusal = guard()
-      if (refusal) throw refusal
+      throwIfRefused(guard)
     }
     if (establishedOnly && this.sasl && (!this.isAuthenticated() || this.authEpisode))
       throw new KafkaJSConnectionError('Telemetry final requires established authentication')
@@ -1486,8 +1512,7 @@ module.exports = class Connection {
 
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
-      const refusal = guard()
-      if (refusal) throw refusal
+      throwIfRefused(guard)
     }
     this.failIfNotConnected()
 
@@ -1505,10 +1530,7 @@ module.exports = class Connection {
       size: Buffer.byteLength(requestPayload.buffer),
     })
 
-    const refusal = guard && guard()
-    if (refusal) {
-      throw refusal
-    }
+    throwIfRefused(guard)
 
     return { request, expectResponse, correlationId, requestPayload }
   }
@@ -1523,8 +1545,7 @@ module.exports = class Connection {
   async [PRIVATE.PREPARE_AT_WRITE]({ request, expectResponse, guard, establishedOnly }) {
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
-      const refusal = guard()
-      if (refusal) throw refusal
+      throwIfRefused(guard)
     }
     if (establishedOnly && this.sasl && (!this.isAuthenticated() || this.authEpisode))
       throw new KafkaJSConnectionError('Telemetry final requires established authentication')
@@ -1535,16 +1556,12 @@ module.exports = class Connection {
 
     currentDeadline()?.check()
     if (this.authenticationOwner && guard) {
-      const refusal = guard()
-      if (refusal) throw refusal
+      throwIfRefused(guard)
     }
     this.failIfNotConnected()
 
     const correlationId = this.nextCorrelationId()
-    const refusal = guard && guard()
-    if (refusal) {
-      throw refusal
-    }
+    throwIfRefused(guard)
 
     return { request, expectResponse, correlationId }
   }
@@ -1560,7 +1577,8 @@ module.exports = class Connection {
    * @param {((frameLength?: number) => Error|null)|null} guard checked again by the queue at transmission
    * @param {object|null} telemetrySink collector captured at send entry
    * @param {object|null} telemetrySlot slot captured before authentication and encoding
-   * @param {(() => void)|null} onWrite private transmission commit, after the final guard
+   * @param {(() => (() => void)|void)|null} onWrite private transmission commit, after the final guard
+   * @param {*|Array<*>|null} owner internal attempt or binding identity for pending revocation
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }} `answered` settles with the response frame; wrapped so that waiting
    *   for the push does not wait for the response
@@ -1572,7 +1590,8 @@ module.exports = class Connection {
     guard,
     telemetrySink,
     telemetrySlot,
-    onWrite
+    onWrite,
+    owner = null
   ) {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
@@ -1592,6 +1611,7 @@ module.exports = class Connection {
           expectResponse,
           requestTimeout,
           guard,
+          owner,
           frameLength: requestPayload.buffer.length,
           telemetrySink,
           telemetrySlot,
@@ -1609,6 +1629,18 @@ module.exports = class Connection {
   }
 
   /**
+   * Detaches and rejects every unwritten pending request owned by `owner` on this connection's
+   * request queue.
+   * @public
+   * @param {*} owner internal attempt or binding identity
+   * @param {Error} error authoritative unwritten rejection reason
+   * @returns {number} number of pending requests detached and rejected
+   */
+  revokePending(owner, error) {
+    return this.requestQueue.revokePending(owner, error)
+  }
+
+  /**
    * Pushes a membership request framed synchronously at dispatch into the request queue. Releases
    * the built frame immediately at write and invokes `onSent` right after `socket.write` accepts
    * the bytes.
@@ -1619,9 +1651,10 @@ module.exports = class Connection {
    * @param {((frameLength?: number) => Error|null)|null} guard
    * @param {object|null} telemetrySink
    * @param {object|null} telemetrySlot
-   * @param {(() => void)|null} onWrite
+   * @param {(() => (() => void)|void)|null} onWrite
    * @param {() => object} prepareAtWrite
    * @param {(() => void)|null} onSent
+   * @param {*|Array<*>|null} owner internal attempt or binding identity for pending revocation
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }}
    */
@@ -1634,7 +1667,8 @@ module.exports = class Connection {
     telemetrySlot,
     onWrite,
     prepareAtWrite,
-    onSent
+    onSent,
+    owner = null
   ) {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
@@ -1655,12 +1689,15 @@ module.exports = class Connection {
           expectResponse,
           requestTimeout,
           guard,
+          owner,
           frameLength: undefined,
           telemetrySink,
           telemetrySlot,
           onWrite: () => {
-            built = frameAtWrite(prepareAtWrite, request, correlationId, this.clientId)
-            onWrite?.()
+            const frame = frameAtWrite(prepareAtWrite, request, correlationId, this.clientId)
+            const afterWrite = onWrite?.()
+            built = frame
+            return afterWrite
           },
           sendRequest: () => {
             const buffer = built.buffer

@@ -4,6 +4,20 @@ const { bugs } = pkgJson
 
 const { categoryOf } = require('./protocol/errorCategories')
 const { setConstructedCategory, constructedClassificationOf } = require('./errorMetadata')
+const describeThrown = require('./network/describeThrown')
+
+const diagnosticMessage = (e) => {
+  if (typeof e === 'string') return e
+  if (e == null || typeof e === 'symbol') return String(e)
+  try {
+    if (e.message !== undefined && e.message !== '') {
+      return typeof e.message === 'string' ? e.message : describeThrown(e, 'message')
+    }
+  } catch {
+    return describeThrown(e)
+  }
+  return describeThrown(e)
+}
 
 /**
  * @param {*} source an error, or whatever a constructor was given in its place
@@ -56,9 +70,10 @@ class KafkaJSError extends Error {
    * @param {Error} [options.cause]
    */
   constructor(e, { retriable = true, cause } = {}) {
-    super(e, { cause })
+    const message = diagnosticMessage(e)
+    super(message, { cause })
     Error.captureStackTrace(this, this.constructor)
-    this.message = e.message || e
+    this.message = message
     this.name = 'KafkaJSError'
     this.retriable = retriable
     const retriesExceeded = constructedClassificationOf(cause)?.retriesExceeded === true
@@ -67,7 +82,7 @@ class KafkaJSError extends Error {
       initialCategory(e, cause, retriable),
       retriesExceeded ? { retriesExceeded: true } : undefined
     )
-    this.helpUrl = e.helpUrl
+    this.helpUrl = e?.helpUrl
     this.cause = cause
 
     // Protocol errors are frequently re-wrapped on the consumer paths (rebalance, unknown
@@ -195,7 +210,7 @@ class KafkaJSNumberOfRetriesExceeded extends KafkaJSNonRetriableError {
     super(e, { cause: e })
     setConstructedCategory(this, this.category, { retriesExceeded: true })
     this.name = 'KafkaJSNumberOfRetriesExceeded'
-    this.stack = `${this.name}\n  Caused by: ${e.stack}`
+    this.stack = `${this.name}\n  Caused by: ${describeThrown(e, 'stack')}`
     this.retryCount = retryCount
     this.retryTime = retryTime
 

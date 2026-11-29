@@ -100,7 +100,7 @@ class MutationHistory {
             wholeCall.add(error)
             throw error
           }
-          protocolRequest.onWrite?.()
+          const afterWrite = protocolRequest.onWrite?.()
           history.first ??= record
           if (keys) {
             for (const key of keys) history.byKey.set(key, record)
@@ -108,6 +108,7 @@ class MutationHistory {
             history.unnamed = record
           }
           written = true
+          return afterWrite
         },
         onDecoded: (response) => {
           record.decoded = true
@@ -392,7 +393,7 @@ class MetadataDiscovery extends AdminDeadline {
     this.settled = false
   }
 
-  /** @returns {Error|null} refusal when no live caller remains; no physical setup is cancelled */
+  /** @returns {Error|null} refusal when no live caller remains; armed physical setup is never cancelled */
   refusal() {
     if (this.reason) return this.reason
     if (this.running && !this.settled && ![...this.callers].some((caller) => !caller?.guard())) {
@@ -624,6 +625,95 @@ class ConsumerDescriptionScope {
   }
 }
 
+/** Adapts a cancellable discovery owner for shared metadata recovery ownership. */
+class DiscoveryOwnerScope {
+  /**
+   * @param {{ guard: () => Error|null, own: (cleanup: (error: Error) => void) => () => void, delay: (ms: number) => Promise<void> }} scope
+   */
+  constructor(scope) {
+    this.scope = scope
+    this.guard = () => scope.guard()
+  }
+
+  /** @returns {void} @throws {Error} original scope refusal */
+  check() {
+    const refusal = this.guard()
+    if (refusal) throw refusal
+  }
+
+  /**
+   * Registers synchronous cleanup when the discovery owner cancels.
+   * @param {(error: Error) => void} cleanup
+   * @returns {() => void} unregister
+   */
+  own(cleanup) {
+    const refusal = this.guard()
+    if (refusal) {
+      cleanup(refusal)
+      return () => {}
+    }
+    return this.scope.own(cleanup)
+  }
+
+  /**
+   * Waits for `work` while the owner remains active; settles immediately on cancellation
+   * without directly cancelling shared work owned by other callers.
+   * @template T
+   * @param {() => T|Promise<T>} work
+   * @returns {Promise<T>}
+   */
+  wait(work) {
+    return new Promise((resolve, reject) => {
+      let unown = () => {}
+      let settled = false
+      const finish = (error, value, failed = true) => {
+        if (settled) return
+        settled = true
+        unown()
+        const refusal = this.guard()
+        if (refusal || failed) reject(refusal || error)
+        else resolve(value)
+      }
+      try {
+        this.check()
+        unown = this.own((error) => finish(error))
+        if (settled) {
+          unown()
+          return
+        }
+        this.check()
+        Promise.resolve(context.run(this, work)).then(
+          (value) => finish(null, value, false),
+          (error) => finish(error)
+        )
+      } catch (error) {
+        finish(error)
+      }
+    })
+  }
+
+  /** @param {number} ms @returns {Promise<void>} */
+  delay(ms) {
+    return this.scope.delay(ms)
+  }
+
+  /** @param {object} retryOptions @returns {Function} */
+  retrier(retryOptions) {
+    const retry = createRetry(retryOptions)
+    return (fn) => retry(fn, this)
+  }
+}
+
+/**
+ * Runs `work` under a cancellable discovery owner so shared metadata refreshes track its liveness.
+ * @template T
+ * @param {{ guard: () => Error|null, own: (cleanup: (error: Error) => void) => () => void, delay: (ms: number) => Promise<void> }|null|undefined} scope
+ * @param {() => T} work
+ * @returns {T}
+ */
+const withDiscoveryScope = (scope, work) =>
+  scope ? context.run(new DiscoveryOwnerScope(scope), work) : work()
+
 /**
  * Preserves the consumer's delivery-timeout/run semantics through the shared group-describe implementation.
  * @param {object|undefined} operation captured consumer operation
@@ -734,6 +824,7 @@ const wrapAdmin = (methods, optionsAt, defaultTimeout, lifecycle, inputs = {}) =
 
 module.exports = {
   AdminDeadline,
+  MetadataDiscovery,
   runWithDeadline,
   retrierOf,
   currentDeadline,
@@ -750,4 +841,5 @@ module.exports = {
   wrapAdmin,
   waitForOf,
   withConsumerOperation,
+  withDiscoveryScope,
 }
