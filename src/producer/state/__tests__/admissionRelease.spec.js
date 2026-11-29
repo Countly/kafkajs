@@ -1614,7 +1614,8 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
   })
 
   test('a Buffer with an own throwing copy property is isolated from the encoder and split accounting while preserving mutable payload bytes', async () => {
-    const payload = Buffer.from('init')
+    const payload = Buffer.from(new ArrayBuffer(4))
+    payload.write('init')
     Object.defineProperty(payload, 'copy', {
       value() {
         throw new Error('caller copy must not run')

@@ -477,7 +477,15 @@ describe('Producer > the buffer > small views of large stores', () => {
     const exposed = routingBuffer(owned)
     expect(exposed).not.toBe(owned)
     expect(Buffer.isBuffer(exposed)).toBe(true)
-    expect(() => exposed.at(Infinity)).toThrow(TypeError)
+    let thrown
+    try {
+      exposed.at(Infinity)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeDefined()
+    expect(thrown.name).toBe('TypeError')
+    expect(thrown.message).toMatch(/detached|out-of-bounds/)
   })
 
   test('non-Uint8Array Buffer spoofs and Buffer proxies are rejected by sizing and skipped by ownedBuffer and SendCopy', () => {
