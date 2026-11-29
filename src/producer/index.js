@@ -428,7 +428,12 @@ const createProducer = ({
     rackAware,
   })
   /**
-   * @type {Promise<void>|null} the commit under way - a transaction's `commit()`, or the one
+   * @typedef {Object} ActiveCommit
+   * @property {Promise<void>|null} promise
+   * @property {Array<{ resolve: (() => void)|null, reject: ((error: unknown) => void)|null }>} waiters
+   */
+  /**
+   * @type {ActiveCommit|null} the commit under way - a transaction's `commit()`, or the one
    *   `disconnect()` sends again - which a further `commit()` and `disconnect()` join; only one
    *   transaction can be committing at a time
    */
@@ -440,16 +445,80 @@ const createProducer = ({
   let endPrevious = () => {}
 
   /**
+   * Claims the active commit slot synchronously before any promise is allocated, so a reentrant
+   * `commit()` or `disconnect()` during promise initialization joins this same commit operation.
+   * @returns {{
+   *   attach: (promise: Promise<void>) => Promise<void>,
+   *   clear: () => void,
+   *   settleWaiters: (error?: unknown, failed?: boolean) => void,
+   * }}
+   */
+  const beginCommit = () => {
+    /** @type {ActiveCommit['waiters']} */
+    const waiters = []
+    /** @type {ActiveCommit} */
+    const active = {
+      promise: null,
+      waiters,
+    }
+    committing = active
+    return {
+      attach(promise) {
+        active.promise = promise
+        return promise
+      },
+      clear() {
+        if (committing === active) committing = null
+      },
+      settleWaiters(error, failed = false) {
+        const joined = waiters.splice(0)
+        for (const waiter of joined) {
+          if (failed) {
+            waiter.reject(error)
+          } else {
+            waiter.resolve()
+          }
+        }
+      },
+    }
+  }
+
+  /**
+   * Returns a promise for the commit currently under way, or `null` when none is active.
+   * If the active commit has not finished allocating its own promise yet, creates a waiter
+   * that settles with the same outcome.
+   * @returns {Promise<void>|null}
+   */
+  const joinCommit = () => {
+    if (committing === null) return null
+    if (committing.promise !== null) return committing.promise
+    const active = committing
+    const waiter = { resolve: null, reject: null }
+    active.waiters.push(waiter)
+    return new Promise((resolve, reject) => {
+      waiter.resolve = resolve
+      waiter.reject = reject
+    })
+  }
+
+  /**
    * Makes `commit` the commit under way until it settles.
    * @param {Promise<void>} commit
    * @returns {Promise<void>} commit
    */
   const joinable = (commit) => {
-    committing = commit
-    const settled = () => {
-      if (committing === commit) committing = null
-    }
-    commit.then(settled, settled)
+    const active = beginCommit()
+    active.attach(commit)
+    commit.then(
+      () => {
+        active.clear()
+        active.settleWaiters()
+      },
+      (error) => {
+        active.clear()
+        active.settleWaiters(error, true)
+      }
+    )
     return commit
   }
 
@@ -611,8 +680,33 @@ const createProducer = ({
     endPrevious = () => {
       transactionDidEnd = true
     }
-    /** @type {Promise<void>|null} the last `commit()` or `abort()` called; the next one waits for it */
+    /** @type {Promise<void>|null} the last `commit()` or `abort()` promise created */
     let ending = null
+    /** @type {boolean} whether any `commit()` or `abort()` has claimed end ownership */
+    let endingClaimed = false
+    /**
+     * Synchronous FIFO queue of end operations so reentrant calls during promise initialization
+     * serialize strictly behind the caller that claimed end ownership first.
+     * @type {Array<{
+     *   end: () => Promise<void>,
+     *   lifecycle: Generation,
+     *   commit: { clear: () => void, settleWaiters: (error?: unknown, failed?: boolean) => void }|null,
+     *   resolve: (() => void)|null,
+     *   reject: ((error: unknown) => void)|null,
+     * }>}
+     */
+    const endQueue = []
+    /**
+     * @type {{
+     *   end: () => Promise<void>,
+     *   lifecycle: Generation,
+     *   commit: { clear: () => void, settleWaiters: (error?: unknown, failed?: boolean) => void }|null,
+     *   resolve: (() => void)|null,
+     *   reject: ((error: unknown) => void)|null,
+     * }|null}
+     */
+    let latestEnd = null
+    let drainingEnds = false
     /** @type {Set<Promise<unknown>>} the sends and `sendOffsets` not settled yet */
     const pending = new Set()
 
@@ -650,12 +744,36 @@ const createProducer = ({
       if (stateManager.transaction.commitPending()) {
         return TransactionState.pendingCommitError(method)
       }
-      return ending !== null || state !== IN_TRANSACTION ? endedTransactionError() : null
+      return endingClaimed || state !== IN_TRANSACTION ? endedTransactionError() : null
+    }
+
+    /**
+     * Transaction-owned abort marker shared by every send accepted by this transaction. Triggered
+     * once when `abort()` owns the transaction's unwritten work; never triggered by `commit()`.
+     */
+    const abortWaiters = new Set()
+    const abortSignal = {
+      error: null,
+      add(cancel) {
+        abortWaiters.add(cancel)
+      },
+      delete(cancel) {
+        abortWaiters.delete(cancel)
+      },
+      abort(error) {
+        if (this.error !== null) return
+        this.error = error
+        for (const cancel of [...abortWaiters]) {
+          abortWaiters.delete(cancel)
+          cancel(error)
+        }
+      },
     }
 
     const { send: sendTxn, sendBatch: sendBatchTxn } = transactionalMessageProducer.sendersWith(
       refusalOf,
-      track
+      track,
+      abortSignal
     )
 
     /** @returns {Error|null} refusal of captured transactional offsets before any fence is taken */
@@ -664,38 +782,87 @@ const createProducer = ({
       connectionStatusError(isClosing() ? CONNECTION_STATUS.DISCONNECTING : connectionStatus)
 
     /**
-     * Ends the transaction once its own operations have settled. A `commit()` or `abort()` called
-     * while another one is under way waits for it, and is refused if it ended the transaction: so a
-     * failed `commit()` can still be followed by `abort()`, and two ends never race.
-     * @param {() => Promise<void>} end
+     * Drains queued transaction end operations one at a time in FIFO order.
      * @returns {Promise<void>}
      */
-    const endWith = (end) => {
-      const lifecycle = getGeneration()
-      const previous = ending === null ? Promise.resolve() : ending.catch(() => {})
-      ending = previous.then(async () => {
-        if (transactionDidEnd) {
-          throw endedTransactionError()
-        }
+    const drainEnds = async () => {
+      try {
+        await Promise.resolve()
+        while (endQueue.length > 0) {
+          const entry = endQueue.shift()
+          try {
+            if (transactionDidEnd) {
+              throw endedTransactionError()
+            }
 
-        lifecycle.check()
-        await Promise.allSettled(pending)
-        lifecycle.check()
-        await end()
-        transactionDidEnd = true
+            entry.lifecycle.check()
+            await Promise.allSettled(pending)
+            entry.lifecycle.check()
+            await entry.end()
+            transactionDidEnd = true
+            entry.commit?.clear()
+            entry.resolve()
+            entry.commit?.settleWaiters()
+          } catch (error) {
+            entry.commit?.clear()
+            entry.reject(error)
+            entry.commit?.settleWaiters(error, true)
+          }
+        }
+      } finally {
+        drainingEnds = false
+        if (endQueue.length > 0) {
+          drainingEnds = true
+          drainEnds()
+        }
+      }
+    }
+
+    /**
+     * Ends the transaction once its own operations have settled. A `commit()` or `abort()` called
+     * while another one is under way waits for it, and is refused if it ended the transaction: so a
+     * failed `commit()` can still be followed by `abort()`, and two ends never race. Ownership and
+     * queue order are published synchronously before any promise is allocated.
+     * @param {() => Promise<void>} end
+     * @param {{ clear: () => void, settleWaiters: (error?: unknown, failed?: boolean) => void }|null} [commit]
+     * @returns {Promise<void>}
+     */
+    const endWith = (end, commit = null) => {
+      const lifecycle = getGeneration()
+      endingClaimed = true
+      const entry = {
+        end,
+        lifecycle,
+        commit,
+        resolve: null,
+        reject: null,
+      }
+      latestEnd = entry
+      endQueue.push(entry)
+      const promise = new Promise((resolve, reject) => {
+        entry.resolve = resolve
+        entry.reject = reject
       })
-      return ending
+      if (latestEnd === entry) {
+        ending = promise
+      }
+      if (!drainingEnds) {
+        drainingEnds = true
+        drainEnds()
+      }
+      return promise
     }
 
     /**
      * Abort the ongoing transaction, open or already abort-only: revokes the requests not yet
      * written and rejects their batches at once (a custom codec still compressing one is never
-     * waited for), rejects the batches still queued - accumulated ones included - then waits for
-     * the rest of the transaction's operations, so a send not yet queued is delivered as before,
-     * then aborts it. It ends the transaction even when the abort fails, unless the producer is
-     * unusable. A rejected batch that was already sent once leaves its sequence spent, so the
-     * abort then moves the producer to a new epoch (see `abort()` on the eosManager). Called while
-     * a `commit()` of the transaction is under way, it rejects no batch and waits for the commit: the commit keeps
+     * waited for), rejects the batches still queued - accumulated ones included, and a send whose
+     * join a record accessor interrupted with this abort - then waits for the rest of the
+     * transaction's operations, then aborts it. It ends the transaction even when the abort fails,
+     * unless the producer is unusable. A rejected batch that was already sent once leaves its
+     * sequence spent, so the abort then moves the producer to a new epoch (see `abort()` on the
+     * eosManager). Called while a `commit()` of the transaction is under way, it rejects no batch
+     * and waits for the commit: the commit keeps
      * every record, and the abort is refused if the commit ended the transaction. `disconnect()`
      * calls it for a transaction left open.
      *
@@ -709,19 +876,26 @@ const createProducer = ({
       const droppedError = new KafkaJSTransactionAbortableError(
         'The transaction was aborted while this batch was waiting to be sent'
       )
-      // This abort owns the transaction's unwritten work, open or already abort-only, unless a
-      // commit or another abort of it is under way.
-      const owns = () => {
-        const state = stateManager.state()
-        return ending === null && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
-      }
-      const revoked = owns() ? transactionalMessageProducer.abortUnwritten(droppedError) : []
-      // The accumulated batches join the queue, so the abort rejects them with the rest.
-      transactionalMessageProducer.flush()
-      const dropped = owns() ? stateManager.sequencer.abortQueued(droppedError) : []
-      const droppedSequences =
-        revoked.length > 0 || dropped.some(({ firstSequence }) => firstSequence !== null)
+      // Claim end ownership synchronously before allocating promises, cancelling, or flushing so a
+      // synchronous hook cannot start a competing commit ahead of this abort.
+      const state = stateManager.state()
+      const owned = !endingClaimed && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
+      let droppedSequences = false
       const ended = endWith(() => transactionalEosManager.abort({ droppedSequences }))
+      if (owned) {
+        // Cancel every accepted send of this transaction still waiting in admission, assignment,
+        // or join preparation before flushing and dropping queued batches.
+        abortSignal.abort(droppedError)
+        const revoked = transactionalMessageProducer.abortUnwritten(droppedError)
+        // The accumulated batches join the queue, so the abort rejects them with the rest.
+        transactionalMessageProducer.flush()
+        // Cancel any join still being prepared and any outbox transfer not yet registered with the
+        // send path, then drop everything already queued in the sequencer.
+        transactionalMessageProducer.abortJoins(droppedError)
+        const dropped = stateManager.sequencer.abortQueued(droppedError)
+        droppedSequences =
+          revoked.length > 0 || dropped.some(({ firstSequence }) => firstSequence !== null)
+      }
       transactionalMessageProducer.flush(ended)
       return ended
     }
@@ -753,12 +927,17 @@ const createProducer = ({
         if (transactionDidEnd) {
           return Promise.reject(endedTransactionError())
         }
-        if (committing === null) {
-          transactionalMessageProducer.flush(
-            joinable(endWith(() => transactionalEosManager.commit()))
-          )
+        const joined = joinCommit()
+        if (joined !== null) {
+          return joined
         }
-        return committing
+        const alreadyEnding = endingClaimed
+        const active = beginCommit()
+        const committed = active.attach(endWith(() => transactionalEosManager.commit(), active))
+        if (!alreadyEnding) {
+          transactionalMessageProducer.flush(committed)
+        }
+        return committed
       }),
       /**
        * Sends a list of specified offsets to the consumer group coordinator, and also marks those
@@ -813,7 +992,7 @@ const createProducer = ({
   const settleCommit = async (joined) => {
     const commit =
       joined ??
-      committing ??
+      joinCommit() ??
       (transactionalEosManager?.stateManager.transaction.commitPending()
         ? joinable(transactionalEosManager.commit())
         : null)
@@ -878,13 +1057,15 @@ const createProducer = ({
    */
   const closeGracefully = async (lifecycle) => {
     try {
-      const joined = committing
+      const joined = joinCommit()
+      joined?.catch(() => {})
       await deliverAccumulated()
       if (lifecycle.closed) return
       await settleCommit(joined)
-      // eslint-disable-next-line no-unmodified-loop-condition -- joinable() clears it while the loop awaits
-      while (committing !== null && !lifecycle.closed) {
-        await committing.catch(() => {})
+      while (!lifecycle.closed) {
+        const pendingCommit = joinCommit()
+        if (pendingCommit === null) break
+        await pendingCommit.catch(() => {})
       }
       if (lifecycle.closed) return
       await abortOpenTransaction()
