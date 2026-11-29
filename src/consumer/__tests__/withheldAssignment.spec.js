@@ -3121,12 +3121,20 @@ describe('a withdrawal during a rebalance round', () => {
     const origSync = rig.cluster.answerers.get('SyncGroup')
     let syncCount = 0
     let refreshSpy = null
-    let refreshesBeforeHeal = null
+    let refreshesAfterFirstApply = null
     let withdrew = false
     rig.cluster.answer('SyncGroup', async (fields, record) => {
       syncCount += 1
       if (syncCount === 1) {
         const group = groups[0]
+        const origApply = group.applyRebalanceResult.bind(group)
+        jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
+          const applied = await origApply(...args)
+          if (refreshesAfterFirstApply === null) {
+            refreshesAfterFirstApply = refreshSpy.mock.calls.length
+          }
+          return applied
+        })
         refreshSpy = jest.spyOn(group.cluster, 'refreshMetadata')
         jest.spyOn(group.logger, 'warn').mockImplementation((message) => {
           if (
@@ -3140,8 +3148,6 @@ describe('a withdrawal during a rebalance round', () => {
           }
         })
         group.partitionsPerSubscribedTopic = new Map([[TOPIC, []]])
-      } else if (syncCount === 2) {
-        refreshesBeforeHeal = refreshSpy.mock.calls.length
       }
       return origSync(fields, record)
     })
@@ -3153,7 +3159,7 @@ describe('a withdrawal during a rebalance round', () => {
     await waitFor(() => seen.joins === 1, 'the automatic healing round')
 
     expect(withdrew).toBe(true)
-    expect(refreshesBeforeHeal).toBe(0)
+    expect(refreshesAfterFirstApply).toBe(0)
     expect(refreshSpy).toHaveBeenCalledTimes(1)
     expect(syncCount).toBeGreaterThanOrEqual(2)
     expect(seen.assigned).toHaveLength(1)
@@ -3181,7 +3187,7 @@ describe('a withdrawal during a rebalance round', () => {
     const refreshRelease = gate()
     let capturedGuard = null
     let refreshSpy = null
-    let refreshesBeforeHeal = null
+    let refreshesAfterFirstApply = null
     const applyResults = []
     rig.cluster.answer('SyncGroup', async (fields, record) => {
       syncCount += 1
@@ -3190,6 +3196,9 @@ describe('a withdrawal during a rebalance round', () => {
         const origApply = group.applyRebalanceResult.bind(group)
         jest.spyOn(group, 'applyRebalanceResult').mockImplementation(async (...args) => {
           const applied = await origApply(...args)
+          if (refreshesAfterFirstApply === null) {
+            refreshesAfterFirstApply = refreshSpy.mock.calls.length
+          }
           applyResults.push(applied)
           return applied
         })
@@ -3202,8 +3211,6 @@ describe('a withdrawal during a rebalance round', () => {
             throw new Error('simulated refresh failure after withdrawal')
           })
         group.partitionsPerSubscribedTopic = new Map([[TOPIC, []]])
-      } else if (syncCount === 2) {
-        refreshesBeforeHeal = refreshSpy.mock.calls.length
       }
       return origSync(fields, record)
     })
@@ -3228,7 +3235,7 @@ describe('a withdrawal during a rebalance round', () => {
     await started
     await waitFor(() => seen.joins === 1, 'the automatic healing round after rejected refresh')
 
-    expect(refreshesBeforeHeal).toBe(1)
+    expect(refreshesAfterFirstApply).toBe(1)
     expect(refreshSpy).toHaveBeenCalledTimes(2)
     expect(applyResults[0]).toEqual({ aborted: true, assignment: [], added: [], revoked: [] })
     expect(applyResults.some((result) => !result.aborted)).toBe(true)
