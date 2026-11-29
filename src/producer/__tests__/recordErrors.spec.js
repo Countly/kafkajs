@@ -870,7 +870,10 @@ describe('Producer > the record errors of a shared batch', () => {
       await flushAll()
       await flushed
 
-      expect(order).toEqual(['batch', 'send', 'flush'])
+      // Both sends settle before flush; the two are independent, so their own order is not fixed.
+      expect(order).toHaveLength(3)
+      expect(order.slice(0, 2).sort()).toEqual(['batch', 'send'])
+      expect(order[2]).toBe('flush')
       expect(recordCounts(cluster)).toEqual([[1, 2]])
       const [a, b] = await Promise.all([batched, single])
       expectProtocolParity(a, first)
@@ -1236,15 +1239,16 @@ describe('Producer > the record errors of a shared batch', () => {
      * A fake cluster whose broker builds each Produce request with the real request builder and
      * encodes it, so the registered codec runs, then acknowledges every partition.
      */
-    const encodingCluster = () =>
+    const encodingCluster = ({ partitions = 1 } = {}) =>
       createFakeCluster({
+        partitions,
         produce: async (request) => {
           const { request: built } = produceProtocol({ version: 7 })(request)
           await built.encode()
           return {
-            topics: request.topicData.map(({ topic, partitions }) => ({
+            topics: request.topicData.map(({ topic, partitions: written }) => ({
               topicName: topic,
-              partitions: partitions.map(({ partition }) => ({
+              partitions: written.map(({ partition }) => ({
                 partition,
                 errorCode: 0,
                 baseOffset: '0',
@@ -1264,7 +1268,7 @@ describe('Producer > the record errors of a shared batch', () => {
       })
 
     test('plain: thrown for a second batch while the first is still outstanding, it reaches both sends unchanged', async () => {
-      const cluster = encodingCluster()
+      const cluster = encodingCluster({ partitions: 2 })
       const producer = createProducer({
         cluster,
         logger: newLogger(),
@@ -1288,25 +1292,29 @@ describe('Producer > the record errors of a shared batch', () => {
       })
 
       const a = watch(
-        producer.send({ topic: TOPIC, compression: Types.Snappy, messages: [message('a')] })
+        producer.send({ topic: TOPIC, compression: Types.Snappy, messages: [message('a', 0)] })
       )
-      await flushAll()
-      const b = watch(
-        producer.send({ topic: TOPIC, compression: Types.Snappy, messages: [message('b')] })
-      )
-      await flushAll()
+      try {
+        await flushAll()
+        const b = watch(
+          producer.send({ topic: TOPIC, compression: Types.Snappy, messages: [message('b', 1)] })
+        )
+        await flushAll()
 
-      expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
-      expect(b.state).toBe('rejected')
-      expect(a.state).toBe('pending')
+        expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+        expect(b.state).toBe('rejected')
+        expect(a.state).toBe('pending')
 
-      gate.resolve()
-      await flushAll()
+        gate.resolve()
+        await flushAll()
 
-      expect(a.value).toBe(thrown)
-      expect(b.value).toBe(thrown)
-      expect(thrown.recordErrors).toBe(entries)
-      expectRaw(thrown)
+        expect(a.value).toBe(thrown)
+        expect(b.value).toBe(thrown)
+        expect(thrown.recordErrors).toBe(entries)
+        expectRaw(thrown)
+      } finally {
+        gate.resolve()
+      }
     })
 
     test('idempotent: the thrown object reaches the send unchanged', async () => {

@@ -1,4 +1,9 @@
-const { classify, transactionStateFor, categoryOf } = require('../errorClassifier')
+const {
+  classify,
+  transactionStateFor,
+  localTransactionStateFor,
+  categoryOf,
+} = require('../errorClassifier')
 const { createErrorFromCode, errorCodes } = require('../../../protocol/error')
 const { decode, parse } = require('../../../protocol/requests/produce/v10/response')
 const retry = require('../../../retry')
@@ -652,6 +657,52 @@ describe('transactionStateFor', () => {
     ['an error that is not ours', () => new Error('not ours')],
   ])('%s arms FATAL_ERROR', (_name, build) => {
     expect(transactionStateFor(build())).toEqual('FATAL_ERROR')
+  })
+
+  test('an explicit category class returns FATAL_ERROR without touching a throwing cause getter', () => {
+    let causeReads = 0
+    const inner = new Error('inner')
+    Object.defineProperty(inner, 'cause', {
+      get() {
+        causeReads += 1
+        throw new Error('cause getter threw')
+      },
+    })
+    const wrapper = new KafkaJSApplicationRecoverableError('fatal wrapper')
+    wrapper.cause = inner
+
+    expect(transactionStateFor(wrapper)).toEqual('FATAL_ERROR')
+    expect(causeReads).toBe(0)
+  })
+
+  test('a generic wrapper over an explicit category class over retry exhaustion arms ABORTABLE_ERROR', () => {
+    const exhausted = new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(6), {
+      retryCount: 5,
+      retryTime: 100,
+    })
+    const explicit = new KafkaJSApplicationRecoverableError('fatal over exhaustion', {
+      cause: exhausted,
+    })
+    const outer = new KafkaJSNonRetriableError('generic over explicit', { cause: explicit })
+
+    expect(transactionStateFor(explicit)).toEqual('FATAL_ERROR')
+    expect(transactionStateFor(outer)).toEqual('ABORTABLE_ERROR')
+  })
+})
+
+describe('localTransactionStateFor', () => {
+  test('preserves retry exhaustion across an explicit category class for an outer generic wrapper while keeping the explicit class fatal', () => {
+    const exhausted = new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(6), {
+      retryCount: 5,
+      retryTime: 100,
+    })
+    const explicit = new KafkaJSApplicationRecoverableError('fatal over exhaustion', {
+      cause: exhausted,
+    })
+    const outer = new KafkaJSNonRetriableError('generic over explicit', { cause: explicit })
+
+    expect(localTransactionStateFor(explicit)).toEqual('FATAL_ERROR')
+    expect(localTransactionStateFor(outer)).toEqual('ABORTABLE_ERROR')
   })
 })
 
