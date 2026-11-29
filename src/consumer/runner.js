@@ -161,6 +161,8 @@ module.exports = class Runner extends EventEmitter {
     this.terminated = false
     /** Whether a refusal-episode expiry forced crash cleanup while a retired handler was still pending. */
     this.refusalForced = false
+    /** Whether a refusal's holdNothing already dispatched onPartitionsLost before clearing assignment. */
+    this.refusalLostDispatched = false
     /** Whether a stop of this run has told the assigners to forget their state. */
     this.assignersCleared = false
     /**
@@ -975,7 +977,11 @@ module.exports = class Runner extends EventEmitter {
       // re-register a member this runner has just left. Bounded by the current round, which is
       // the property waitForConsumer() already has. Nothing in that round re-arms the fetch
       // manager, so stopping it first cannot strand the round.
-      await scope.wait(() => this.rebalanceCoordinator.idle())
+      await scope.wait(() =>
+        this.rebalanceCoordinator.idle().catch((error) => {
+          if (error !== this.refusal.error) throw error
+        })
+      )
       await scope.wait(() => this.waitForConsumer(scope))
       this.disarmFatal()
       if (closing) await scope.wait(() => this.invokeCloseHook(closing, scope))
@@ -1168,7 +1174,9 @@ module.exports = class Runner extends EventEmitter {
    * @returns {{ previous: Array<import('../../types').TopicPartitions>, invoked?: boolean }}
    */
   closeEpisode() {
-    return (this.episode ??= { previous: this.consumerGroup.assigned() })
+    return (this.episode ??= {
+      previous: this.refusalLostDispatched ? [] : this.consumerGroup.assigned(),
+    })
   }
 
   /**

@@ -1268,9 +1268,11 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
   it('refuses a selected name no assigner offered, as the assigner list did before', async () => {
     const { outcome } = await roundSelecting([assigner('known', 'known')], 'unknown')
 
-    await expect(outcome).rejects.toThrow(
-      'Unsupported partition assigner "unknown", the assigner wasn\'t found in the assigners list'
-    )
+    await expect(outcome).rejects.toMatchObject({
+      type: 'MALFORMED_GROUP_ANSWER',
+      retriable: true,
+      message: 'JoinGroup response names protocol unknown, which this member did not offer',
+    })
   })
 
   it('sends and resolves the offers as the assigners made them when one changes its reused offer during the member-id handshake', async () => {
@@ -2073,7 +2075,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             leaderRound({
               assigner: returning('custom', rows),
               name: 'custom',
-              claims: { [WRITTEN]: { owned: [0] }, [B]: {} },
+              claims: { [A]: {}, [WRITTEN]: { owned: [0] }, [B]: {} },
               order,
             }),
             planOf({ [WRITTEN]: [0], [B]: [1] })
@@ -2089,7 +2091,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             leaderRound({
               assigner: returning('custom', rows),
               name: 'custom',
-              claims: { [WRITTEN]: {}, [B]: {} },
+              claims: { [A]: {}, [WRITTEN]: {}, [B]: {} },
               order,
             }),
             planOf({ [WRITTEN]: [0] }).concat(planOf({ [WRITTEN]: [0, 1] }))
@@ -2110,7 +2112,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             leaderRound({
               assigner: returning('custom', validRows),
               name: 'custom',
-              claims: { [FIRST]: { owned: [0] }, [SECOND]: {} },
+              claims: { [A]: {}, [FIRST]: { owned: [0] }, [SECOND]: {} },
               order,
             }),
             validRows
@@ -2121,7 +2123,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             leaderRound({
               assigner: returning('custom', duplicateRows),
               name: 'custom',
-              claims: { [FIRST]: { owned: [0] }, [SECOND]: {} },
+              claims: { [A]: {}, [FIRST]: { owned: [0] }, [SECOND]: {} },
               order,
             }),
             `${TOPIC}-0 to ${SECOND} while ${FIRST} is assigned it too`

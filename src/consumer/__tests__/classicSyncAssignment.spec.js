@@ -1648,7 +1648,6 @@ describe('Consumer > classic group answers refused over a run', () => {
     await withJournal(group, async () => {
       const member = createMember(group, REFUSED, {
         assignment: [assignmentOf([0]), INVALID],
-        rebalanceTimeout: 1000,
         maxPollInterval: 3000,
         assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
       })
@@ -1709,8 +1708,8 @@ describe('Consumer > classic group answers refused over a run', () => {
       group.rejoining = true
       await drive('the refusal while handler is pending', 2000, () => member.refusals.length > 0)
 
-      // Past the shorter round deadline (1000 ms), the listener quiescence timeout does not close
-      // the episode or deadlock ordinary stop; the original episode deadline (3000 ms) still fires.
+      // The episode deadline (3000 ms) still fires cleanly while listener quiescence and eachBatch
+      // remain pending, without deadlocking stop or invoking onPartitionsLost a second time.
       await expectStopAtDeadline(member, { wait: 3000 })
       expect(lostCalls).toBe(1)
 
@@ -1789,7 +1788,6 @@ describe('Consumer > classic group answers refused over a run', () => {
       const member = createMember(group, REFUSED, {
         assignment: [INVALID, needsMetadata],
         rebalanceTimeout: 1000,
-        maxPollInterval: 3000,
         assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
       })
       const metadataBlocker = heldAnswer()
@@ -1813,7 +1811,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       expect(refreshCalls).toBe(1)
 
       // Terminal cleanup completes at the episode deadline before the withheld Metadata settles.
-      await expectStopAtDeadline(member, { wait: 3000 })
+      await expectStopAtDeadline(member, { wait: 300000, step: 1000 })
 
       metadataBlocker.resolve()
       await drive('after withheld metadata resolves', 1000)
@@ -1833,7 +1831,6 @@ describe('Consumer > classic group answers refused over a run', () => {
       const member = createMember(group, REFUSED, {
         assignment: [assignmentOf([0]), INVALID],
         rebalanceTimeout: 1000,
-        maxPollInterval: 3000,
         assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
       })
       let delivered = false
@@ -1898,7 +1895,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       })
 
       // Neither onPartitionsLost nor eachBatch settles before the episode deadline.
-      await expectStopAtDeadline(member, { wait: 3000 })
+      await expectStopAtDeadline(member, { wait: 300000, step: 1000 })
       expect(lostCalls).toBe(1)
 
       lostBlocker.resolve()

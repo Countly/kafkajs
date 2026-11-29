@@ -275,7 +275,10 @@ module.exports = class RebalanceCoordinator {
         // The retained LOST verdict owns recovery or termination after this chain settles.
         return
       }
-      if (error && error.type === CONSUMER_STOPPING && this.runner.stopRequested) {
+      if (
+        (error && error.type === CONSUMER_STOPPING && this.runner.stopRequested) ||
+        (this.runner.refusalForced && error === this.consumerGroup.refusal?.error)
+      ) {
         this.logger.debug('Rebalance chain abandoned because the consumer is stopping', {
           groupId: this.groupId,
           memberId: this.consumerGroup.memberId,
@@ -503,6 +506,7 @@ module.exports = class RebalanceCoordinator {
         group.ownership?.lose(result.refused, group.ownership.token())
         this.emitPartitions(PARTITIONS_LOST, previous)
         if (hooks) {
+          this.runner.refusalLostDispatched = true
           await group.invokeHook(
             round,
             'onPartitionsLost',
@@ -536,6 +540,7 @@ module.exports = class RebalanceCoordinator {
         { round: holdRound, ...(additionHold && { additionHold }) }
       )
     await applyNothing()
+    this.runner.refusalLostDispatched = false
     const refusal = holdGuard()
     if (refusal) throw refusal
 
