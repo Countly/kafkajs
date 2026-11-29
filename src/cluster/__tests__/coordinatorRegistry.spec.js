@@ -263,10 +263,17 @@ describe('Cluster > CoordinatorRegistry', () => {
       match: ({ fields }) => fields.coordinatorKeys[0] === GROUP_G,
     })
     const abaOldPromise = cluster.resolveCoordinator(leaseG, { force: true })
-    await holdAba.arrived()
+    const abaOldSettled = abaOldPromise.catch((e) => e)
+    const abaCall = await holdAba.arrived()
+    const abaOldSlot = cluster.coordinatorRegistry.slots.get(
+      `${COORDINATOR_TYPES.GROUP}:${GROUP_G}`
+    )
+    const [abaOldAttempt] = [...abaOldSlot.activeAttempts]
+    const abaOldAttemptSettled = abaOldAttempt.promise.catch((e) => e)
 
     leaseG.release()
     expect(leaseG.binding).toBeNull()
+    expect(await abaOldSettled).toBeInstanceOf(KafkaJSConnectionError)
 
     gDestination = { nodeId: 2, host: '127.0.0.1', port: 9093 }
     const leaseG2 = cluster.acquireCoordinatorLease({
@@ -279,8 +286,24 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(bindingG2.nodeId).toBe(2)
     expect(bindingG2.port).toBe(9093)
 
+    let unwatchAba
+    const abaDelivered = new Promise((resolve) => {
+      unwatchAba = scripted.watch((event, record) => {
+        if (
+          event === 'answered' &&
+          record.correlationId === abaCall.correlationId &&
+          record.node === 1
+        ) {
+          unwatchAba()
+          resolve()
+        }
+      })
+    })
     holdAba.release(coordinatorEntry({ key: GROUP_G, nodeId: 1, port: 9092 }))
-    await expect(abaOldPromise).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    await abaDelivered
+    expect(await abaOldAttemptSettled).toBeInstanceOf(KafkaJSConnectionError)
+    await flushMicrotasks()
+    expect(abaOldAttempt.settled).toBe(true)
     expect(leaseG2.binding).toBe(bindingG2)
     expect(leaseG2.binding.port).toBe(9093)
 
@@ -3728,7 +3751,16 @@ describe('Cluster > CoordinatorRegistry', () => {
     cluster.brokerPool.metadata = { brokers: [], topicMetadata: [] }
     cluster.brokerPool.metadataExpireAt = Date.now() + 60000
     cluster.brokerPool.setupMetadataEndpoints.set('stale', '127.0.0.1:9099')
-    cluster.metadataCache.applyLeaderHint('stale-topic', 0, { leaderId: 1, leaderEpoch: 7 })
+    cluster.metadataCache.update({
+      brokers: [{ nodeId: 1 }],
+      topicMetadata: [
+        {
+          topic: 'stale-topic',
+          partitionMetadata: [{ partitionId: 0, leader: 1, leaderEpoch: 7 }],
+        },
+      ],
+    })
+    expect(cluster.metadataCache.leaderEpoch('stale-topic', 0)).toBe(7)
 
     let seedDuringMetadata = null
     scripted.down(1)
@@ -3822,7 +3854,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     const failLease = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const failResolve = cluster.resolveCoordinator(failLease).catch((e) => e)
     await jest.advanceTimersByTimeAsync(10)
-    expect(await failResolve).toBeInstanceOf(KafkaJSConnectionError)
+    const failError = await failResolve
+    expect(failError).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(failError.retryCount).toBe(0)
+    expect(failError.cause).toBeInstanceOf(KafkaJSConnectionError)
+    expect(failError.cause.code).toBe('ECONNREFUSED')
     failLease.release()
 
     expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9093 })).toBe(1)
