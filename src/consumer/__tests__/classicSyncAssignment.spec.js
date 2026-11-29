@@ -16,6 +16,7 @@ const {
 } = require('../../protocol/requests/groupProtocolCheck')
 const { createErrorFromCode } = require('../../protocol/error')
 const {
+  KafkaJSConnectionError,
   KafkaJSNonRetriableError,
   KafkaJSPartialMessageError,
   KafkaJSProtocolError,
@@ -704,6 +705,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       join = {},
       retry = {},
       groupInstanceId,
+      rebalanceTimeout,
       maxPollInterval,
       maxWaitTimeInMs,
       assigners,
@@ -895,6 +897,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       heartbeatInterval: 100,
       retry: { initialRetryTime: RESTART_DELAY, retries: 2, factor: 0, ...retry },
       ...(groupInstanceId ? { groupInstanceId } : {}),
+      ...(rebalanceTimeout === undefined ? {} : { rebalanceTimeout }),
       ...(maxPollInterval === undefined ? {} : { maxPollInterval }),
       ...(maxWaitTimeInMs === undefined ? {} : { maxWaitTimeInMs }),
     })
@@ -918,7 +921,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       events.pollExpired.push(payload)
     })
     consumers.push(consumer)
-    return { consumer, coordinator, crashes, refused, refusals, leaves, events }
+    return { consumer, coordinator, broker, crashes, refused, refusals, leaves, events }
   }
 
   /**
@@ -937,10 +940,10 @@ describe('Consumer > classic group answers refused over a run', () => {
       assign,
     })
 
-  /** @param {{ consumer: object }} member @returns {Promise<void>} */
-  const start = async ({ consumer }) => {
+  /** @param {{ consumer: object }} member @param {object} [runOptions] @returns {Promise<void>} */
+  const start = async ({ consumer }, runOptions = { eachMessage: async () => {} }) => {
     await consumer.subscribe({ topic: TOPIC })
-    await consumer.run({ eachMessage: async () => {} })
+    await consumer.run(runOptions)
   }
 
   /**
@@ -1304,6 +1307,191 @@ describe('Consumer > classic group answers refused over a run', () => {
     })
   })
 
+  test('a cooperative member releases its prior assignment before a withheld verification SyncGroup and keeps the refusal episode alive when the original round deadline expires', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: assignmentOf([0, 1]),
+        rebalanceTimeout: 1000,
+        maxPollInterval: 4000,
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      const baseSync = member.coordinator.syncGroup.getMockImplementation()
+      let syncCount = 0
+      const withheld = heldAnswer()
+      member.coordinator.syncGroup.mockImplementation(async (request) => {
+        syncCount += 1
+        if (syncCount === 1) return baseSync(request)
+        if (syncCount === 2) return { memberAssignment: INVALID }
+        return withheld.promise
+      })
+
+      await settle('member run', start(member), 5000)
+      await drive('first member Fetch', 5000, () => fetchesOf(group, REFUSED) > 0)
+
+      group.rejoining = true
+      await drive('the refusal and immediate release', 2000, () => member.events.lost.length > 0)
+      const fetchedAtRelease = fetchesOf(group, REFUSED)
+      // Verification SyncGroup is still withheld and the round deadline (1000 ms) has not fired yet.
+      await drive('while verification is withheld before round deadline', 400)
+      expect({
+        lost: member.events.lost,
+        fetchedDuringVerify: fetchesOf(group, REFUSED) - fetchedAtRelease,
+        syncs: syncsOf(member).length,
+        crashes: member.crashes.length,
+      }).toEqual({
+        lost: [[{ topic: TOPIC, partitions: [0, 1] }]],
+        fetchedDuringVerify: 0,
+        syncs: 3,
+        crashes: 0,
+      })
+
+      // Past the original round deadline (1000 ms), the episode stays alive with no restart.
+      await drive('past the original round deadline', 1200)
+      expect({
+        joins: member.coordinator.joinGroup.mock.calls.length,
+        crashes: member.crashes.length,
+        leaves: member.leaves.length,
+        fetchedAfterRoundDeadline: fetchesOf(group, REFUSED) - fetchedAtRelease,
+      }).toEqual({
+        joins: 2,
+        crashes: 0,
+        leaves: 0,
+        fetchedAfterRoundDeadline: 0,
+      })
+
+      await expectStopAtDeadline(member, { wait: 4000 })
+      expect(member.coordinator.joinGroup).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  test('a cooperative member whose withheld verification SyncGroup answers usably before the round deadline heals in the same generation and resumes fetching', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: assignmentOf([0, 1]),
+        rebalanceTimeout: 2000,
+        maxPollInterval: 4000,
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      const baseSync = member.coordinator.syncGroup.getMockImplementation()
+      let syncCount = 0
+      const withheld = heldAnswer()
+      member.coordinator.syncGroup.mockImplementation(async (request) => {
+        syncCount += 1
+        if (syncCount === 1) return baseSync(request)
+        if (syncCount === 2) return { memberAssignment: INVALID }
+        return withheld.promise
+      })
+
+      await settle('member run', start(member), 5000)
+      await drive('first member Fetch', 5000, () => fetchesOf(group, REFUSED) > 0)
+
+      group.rejoining = true
+      await drive('the refusal and release before verify answers', 2000, () => syncCount === 3)
+      expect(member.events.lost).toEqual([[{ topic: TOPIC, partitions: [0, 1] }]])
+
+      const fetchedBeforeHeal = fetchesOf(group, REFUSED)
+      withheld.resolve({ memberAssignment: assignmentOf([0, 1]) })
+      await drive('fetching resumes after same-generation heal', 2000, () => {
+        return fetchesOf(group, REFUSED) > fetchedBeforeHeal
+      })
+      await drive('past the original refusal wait', 5000)
+
+      expect({
+        joins: member.coordinator.joinGroup.mock.calls.length,
+        generation: group.generation,
+        refusals: refusalsOf(member),
+        crashes: member.crashes.length,
+        leaves: member.leaves.length,
+      }).toEqual({
+        joins: 2,
+        generation: 2,
+        refusals: [[2, SHORTER]],
+        crashes: 0,
+        leaves: 0,
+      })
+    })
+  })
+
+  test('a cooperative member whose refusal wait expires while a pre-refusal eachBatch handler never returns still leaves once and crashes once with restart false before the handler settles', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: [assignmentOf([0]), INVALID],
+        maxPollInterval: 2000,
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      let delivered = false
+      member.broker.fetch.mockImplementation(async ({ topics }) => {
+        for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
+          delivered = true
+          return {
+            errorCode: 0,
+            responses: [
+              {
+                topicName: TOPIC,
+                partitions: [
+                  {
+                    partition: 0,
+                    errorCode: 0,
+                    highWatermark: '6',
+                    messages: [
+                      {
+                        offset: '5',
+                        key: null,
+                        value: Buffer.from('v'),
+                        headers: {},
+                        timestamp: '0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        return { errorCode: 0, responses: [] }
+      })
+
+      let handlerEntered = false
+      const handlerBlocker = heldAnswer()
+      await settle(
+        'member run',
+        start(member, {
+          eachBatch: async () => {
+            handlerEntered = true
+            await handlerBlocker.promise
+          },
+        }),
+        5000
+      )
+      await drive('eachBatch starts', 2000, () => handlerEntered)
+
+      group.rejoining = true
+      await drive('the refusal while handler is pending', 2000, () => member.refusals.length > 0)
+
+      // Advance past the episode deadline without releasing the pending handler promise.
+      await expectStopAtDeadline(member, { wait: 2000 })
+      const heartbeatsAtCrash = member.coordinator.heartbeat.mock.calls.length
+      await drive('no heartbeats after forced refusal expiry', 1000)
+      expect(member.coordinator.heartbeat.mock.calls.length).toBe(heartbeatsAtCrash)
+
+      // Releasing the retired handler afterward causes no second crash or leave.
+      handlerBlocker.resolve()
+      await drive('after retired handler resolves', 1000)
+      expect({
+        crashes: member.crashes.length,
+        leaves: leavesOf(member),
+      }).toEqual({
+        crashes: 1,
+        leaves: [[REFUSED, null]],
+      })
+    })
+  })
+
   test('a stop while a member waits for a usable assignment ends the run without a crash, and its deadline never fires', async () => {
     const group = createGroup()
     await withJournal(group, async () => {
@@ -1367,6 +1555,44 @@ describe('Consumer > classic group answers refused over a run', () => {
     })
   })
 
+  test('a static leader whose own assigner writes a null topic with partitions stops before its SyncGroup with TypeError and leaves once with its instance id', async () => {
+    const group = createGroup(REFUSED)
+    await withJournal(group, async () => {
+      const nullTopicRow = new Encoder()
+        .writeInt16(1)
+        .writeArray([new Encoder().writeString(null).writeArray([0])])
+        .writeBytes(Buffer.alloc(0)).buffer
+      const leader = createMember(group, REFUSED, {
+        groupInstanceId: 'instance-refused',
+        assigners: [
+          assignerNamed(PROTOCOL, async ({ members }) =>
+            members.map(({ memberId }) => ({ memberId, memberAssignment: nullTopicRow }))
+          ),
+        ],
+      })
+      await settle('leader run and crash cleanup', start(leader), 10000)
+
+      const [{ error, groupId, restart }] = leader.crashes
+      expect(error).toBeInstanceOf(TypeError)
+      expect(error.message).toMatch(/null topic/)
+      expect({
+        type: error.type,
+        groupId,
+        restart,
+        crashes: leader.crashes.length,
+        syncs: leader.coordinator.syncGroup.mock.calls.length,
+        leaves: leavesOf(leader),
+      }).toEqual({
+        type: 'INVALID_ASSIGNER_OUTPUT',
+        groupId: GROUP_ID,
+        restart: false,
+        crashes: 1,
+        syncs: 0,
+        leaves: [[REFUSED, 'instance-refused']],
+      })
+    })
+  })
+
   test('two assigners whose names are written as the same bytes are refused when the consumer is created, and one name listed twice is not', () => {
     const group = createGroup()
 
@@ -1409,6 +1635,146 @@ describe('Consumer > classic group answers refused over a run', () => {
 
       await drive('observe stopped member', RESTART_DELAY * 10)
       expect(refused.coordinator.joinGroup).toHaveBeenCalledTimes(3)
+      expect(refused.crashes).toHaveLength(1)
+    })
+  })
+
+  test('a JoinGroup refusal whose backoff crosses the original round deadline crashes once with restart false', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const refused = createMember(group, REFUSED, {
+        assignment: assignmentOf([0]),
+        join: { memberId: '' },
+        rebalanceTimeout: 500,
+        retry: { initialRetryTime: 2000, retries: 5, factor: 0 },
+      })
+      await settle('refused run and crash cleanup', start(refused), 5000)
+
+      expect(refused.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+      expect(refused.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(refused.crashes).toHaveLength(1)
+      const [{ error, groupId, restart }] = refused.crashes
+      expect(error).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect({
+        retriable: error.retriable,
+        groupId,
+        restart,
+        message: error.message,
+      }).toEqual({
+        retriable: false,
+        groupId: GROUP_ID,
+        restart: false,
+        message: `Group ${GROUP_ID} member (no id yet): the join ended on a refused group answer: JoinGroup response has no member id`,
+      })
+
+      await drive('observe stopped member', 5000)
+      expect(refused.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+      expect(refused.crashes).toHaveLength(1)
+    })
+  })
+
+  test('a refused JoinGroup followed by a transient connection loss and original round deadline expiry still crashes once with restart false', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const refused = createMember(group, REFUSED, {
+        assignment: assignmentOf([0]),
+        join: { memberId: '' },
+        rebalanceTimeout: 1000,
+        retry: { initialRetryTime: 300, retries: 5, factor: 0 },
+      })
+      const baseJoin = refused.coordinator.joinGroup.getMockImplementation()
+      let calls = 0
+      refused.coordinator.joinGroup.mockImplementation(async (request, options) => {
+        calls += 1
+        if (calls === 1) return baseJoin(request, options)
+        if (calls === 2) {
+          throw new KafkaJSConnectionError('Connection closed', {
+            broker: 'localhost:9092',
+            code: 'ECONNRESET',
+          })
+        }
+        return new Promise(() => {})
+      })
+
+      await settle('refused run and crash cleanup', start(refused), 5000)
+
+      expect(refused.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(refused.crashes).toHaveLength(1)
+      const [{ error, groupId, restart }] = refused.crashes
+      expect(error).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect({
+        retriable: error.retriable,
+        groupId,
+        restart,
+        message: error.message,
+      }).toEqual({
+        retriable: false,
+        groupId: GROUP_ID,
+        restart: false,
+        message: `Group ${GROUP_ID} member (no id yet): the join ended on a refused group answer: JoinGroup response has no member id`,
+      })
+
+      await drive('observe stopped member', 3000)
+      expect(refused.crashes).toHaveLength(1)
+    })
+  })
+
+  test('an ordinary slow JoinGroup without refusal that hits the round deadline crashes with restart true', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const slow = createMember(group, REFUSED, {
+        assignment: assignmentOf([0]),
+        rebalanceTimeout: 500,
+        retry: { initialRetryTime: 1000, retries: 2, factor: 0 },
+      })
+      slow.coordinator.joinGroup.mockImplementation(() => new Promise(() => {}))
+
+      await settle('slow join crash', start(slow), 5000)
+
+      expect(slow.crashes).toHaveLength(1)
+      const [{ error, groupId, restart }] = slow.crashes
+      expect({
+        type: error.type,
+        retriable: error.retriable,
+        groupId,
+        restart,
+      }).toEqual({
+        type: 'JOIN_DEADLINE_EXCEEDED',
+        retriable: true,
+        groupId: GROUP_ID,
+        restart: true,
+      })
+    })
+  })
+
+  test('repeated refused JoinGroup answers that exhaust retry.maxTotalTime crash once with restart false', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const refused = createMember(group, REFUSED, {
+        assignment: assignmentOf([0]),
+        join: { memberId: '' },
+        rebalanceTimeout: 10000,
+        retry: { initialRetryTime: 200, retries: 10, factor: 0, maxTotalTime: 500 },
+      })
+      await settle('refused run and crash cleanup', start(refused), 5000)
+
+      expect(refused.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(refused.crashes).toHaveLength(1)
+      const [{ error, groupId, restart }] = refused.crashes
+      expect(error).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect({
+        retriable: error.retriable,
+        groupId,
+        restart,
+        message: error.message,
+      }).toEqual({
+        retriable: false,
+        groupId: GROUP_ID,
+        restart: false,
+        message: `Group ${GROUP_ID} member (no id yet): the join ended on a refused group answer: JoinGroup response has no member id`,
+      })
+
+      await drive('observe stopped member', 3000)
       expect(refused.crashes).toHaveLength(1)
     })
   })

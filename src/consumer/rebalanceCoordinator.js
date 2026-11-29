@@ -321,12 +321,12 @@ module.exports = class RebalanceCoordinator {
           })
         }
 
-        const previous = this.consumerGroup.assigned()
+        let previous = this.consumerGroup.assigned()
         const cooperative = this.consumerGroup.rebalanceProtocol() === COOPERATIVE
         // A round that gives everything up rebuilds from scratch: an eager round revoked its whole
         // assignment before joining, and a lost one held its under a membership that is now void,
         // so the incremental apply has nothing valid to keep.
-        const rebuildOffsets = kind === 'lost' || !cooperative
+        let rebuildOffsets = kind === 'lost' || !cooperative
 
         // Java's onPartitionsLost timing: the partitions are gone before the JoinGroup, not after
         // the sync that replaces them.
@@ -350,11 +350,28 @@ module.exports = class RebalanceCoordinator {
         }
 
         const roundStartedAt = Date.now()
-        const result = await this.consumerGroup.joinAndSync(round)
+        let result = await this.consumerGroup.joinAndSync(round)
         if (result?.refused) {
+          const action = this.consumerGroup.refusal?.refuse(result.refused, this.consumerGroup)
           await this.holdNothing({ round, kind, previous, cooperative, additionHold, result })
-          ;({ kind, reason } = await this.followUp(false))
-          continue
+          if (action === 'verify') {
+            const verified = await this.consumerGroup.verifyAssignment(round)
+            if (verified && !verified.refused) {
+              result = { ...verified, unionSnapshot: result.unionSnapshot }
+              previous = []
+              rebuildOffsets = true
+            } else {
+              this.consumerGroup.refusal.refuse(
+                verified ? verified.refused : result.refused,
+                this.consumerGroup
+              )
+              ;({ kind, reason } = await this.followUp(false))
+              continue
+            }
+          } else {
+            ;({ kind, reason } = await this.followUp(false))
+            continue
+          }
         }
         const applyResult = () =>
           this.consumerGroup.applyRebalanceResult(result, {
@@ -486,13 +503,18 @@ module.exports = class RebalanceCoordinator {
     }
     group.forgetOwnedPartitions()
 
+    const holdGuard = () => {
+      const refusal = round.guard()
+      return refusal && !group.isRoundDeadlineOnly?.(round, refusal) ? refusal : null
+    }
+    const holdRound = { ...round, guard: holdGuard }
     const applyNothing = () =>
       group.applyRebalanceResult(
         { assignment: {}, userData: null, unionSnapshot: null },
-        { round, ...(additionHold && { additionHold }) }
+        { round: holdRound, ...(additionHold && { additionHold }) }
       )
-    await (hooks ? applyNothing() : round.wait(applyNothing))
-    const refusal = round.guard()
+    await applyNothing()
+    const refusal = holdGuard()
     if (refusal) throw refusal
 
     this.pollTimer.reset()
@@ -785,6 +807,7 @@ module.exports = class RebalanceCoordinator {
     // and its observers must not inherit the triggering callback's authority.
     this.runInternal(() =>
       this.runRound(verdict.reason, verdict.kind).catch(async (error) => {
+        if (this.runner.refusalForced) return
         try {
           // `onCrash` owns the CRASH event; if it throws there is nothing left to notify with, and
           // this chain is nobody's `await`, so the rejection would be unobserved.

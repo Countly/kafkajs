@@ -159,6 +159,8 @@ module.exports = class Runner extends EventEmitter {
     this.stopRetired = null
     /** Whether `terminate` owns this run's crash, so its stop drains instead of returning. */
     this.terminated = false
+    /** Whether a refusal-episode expiry forced crash cleanup while a retired handler was still pending. */
+    this.refusalForced = false
     /** Whether a stop of this run has told the assigners to forget their state. */
     this.assignersCleared = false
     /**
@@ -243,6 +245,41 @@ module.exports = class Runner extends EventEmitter {
       })
     )
     this.consumerGroup.idleWait.wake()
+    if (this.inFlightHandlers > 0 && this.consuming && !this.refusalForced) {
+      this.claimRefusalExpiry(error)
+    }
+  }
+
+  /**
+   * Forces terminal cleanup when a refusal episode expires while a retired cooperative handler is
+   * still awaiting an unresolved promise: abandons ownership, marks the fetch loop no longer
+   * consuming so stop does not deadlock on the handler, and reports the crash once (`forced: true`).
+   * @private
+   * @param {Error} error the non-retriable error the episode ended with
+   * @returns {void}
+   */
+  claimRefusalExpiry(error) {
+    if (this.refusalForced) return
+    this.refusalForced = true
+    this.consuming = false
+    this.disarmFatal()
+    this.consumerGroup.ownership?.abandon(error, this.consumerGroup.ownership.token())
+    this.rebalanceCoordinator.runInternal(() =>
+      new Promise((resolve) => resolve(this.onCrash(error, { forced: true })))
+        .catch((failure) =>
+          this.logger.error('Crash handler failed', {
+            groupId: this.consumerGroup.groupId,
+            memberId: this.consumerGroup.memberId,
+            error: describeThrown(failure),
+            cause: error.message || error,
+          })
+        )
+        .finally(() => {
+          this.running = false
+          this.heartbeatManager.shutdown()
+          this.pollTimer.stop()
+        })
+    )
   }
 
   /**
@@ -521,6 +558,7 @@ module.exports = class Runner extends EventEmitter {
         this.pollTimer.reset()
         await this.fetchManager.start()
       } catch (e) {
+        if (this.refusalForced) return
         // A retired run's own work refusing to continue is the stop, not a crash: a crash here would
         // disconnect whatever run the consumer started since.
         if (e?.type === 'CONSUMER_STOPPING' && this.stopRequested) return
@@ -589,6 +627,7 @@ module.exports = class Runner extends EventEmitter {
         this.scheduleFetchManager()
       })
       .catch(async (e) => {
+        if (this.refusalForced) return
         // consuming must be false before onCrash runs, or waitForConsumer() inside the
         // onCrash -> disconnect() -> stop() chain would await a CONSUMING_STOP that can only
         // be emitted after onCrash itself returns (deadlock). running, however, must stay
@@ -920,7 +959,9 @@ module.exports = class Runner extends EventEmitter {
       // The fetch layer goes first: with `running` already false every fetch returns [] without
       // awaiting anything, so a fetcher left spinning would resolve in microtasks only and starve
       // the event loop the background round needs to make progress on the wire.
-      await scope.wait(() => this.fetchManager.stop())
+      if (!this.refusalForced) {
+        await scope.wait(() => this.fetchManager.stop())
+      }
       // Fetch sessions close only once no fetcher can still send, and within this close's budget.
       await scope.wait(() =>
         this.consumerGroup.closeFetchSessions({

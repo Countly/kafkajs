@@ -61,6 +61,7 @@ const {
 } = require('./instrumentationEvents')
 const {
   KafkaJSError,
+  KafkaJSProtocolError,
   KafkaJSCommitFailedError,
   KafkaJSNonRetriableError,
   KafkaJSRebalanceListenerError,
@@ -1696,34 +1697,64 @@ module.exports = class ConsumerGroup {
    *   or the outage has lasted the session timeout; `CONSUMER_STOPPING` when a stop came during one
    * @param {object} [round] original pre-callback round identity and deadline
    */
+  /**
+   * Whether `error` is only this round's own join deadline passing, while the run is still live
+   * and has not been stopped, replaced or ended by its refusal episode.
+   * @param {object} round
+   * @param {Error|null} error
+   * @returns {boolean}
+   */
+  isRoundDeadlineOnly(round, error) {
+    return (
+      error?.type === 'JOIN_DEADLINE_EXCEEDED' &&
+      !this.isStopping() &&
+      this.idleWait === round.run &&
+      !round.run.disposed &&
+      this.roundContext === round &&
+      !this.refusal?.error
+    )
+  }
+
   async joinAndSync(round = this.beginRebalanceRound()) {
     if (this.kind === 'consumer') return this.joinAndSyncAttempt(round)
-    const result = await this.joinAndSyncRiding(round)
-    if (!result?.refused || this.refusal?.refuse(result.refused, this) !== 'verify') return result
-
-    const verified = await this.verifyAssignment(round)
-    if (verified && !verified.refused) return { ...verified, unionSnapshot: result.unionSnapshot }
-    this.refusal.refuse(verified ? verified.refused : result.refused, this)
-    return verified ?? result
+    return this.joinAndSyncRiding(round)
   }
 
   /**
    * Asks once more, in the generation this member holds, for the assignment it just refused: a
    * stable group answers with the bytes it stored and does not rebalance, so this heals bytes
-   * damaged on their way. Any failure other than the round's own refusal counts as no answer; a
-   * rebalance it reveals reaches the member through its heartbeat.
-   * @private
+   * damaged on their way. Any failure other than a stop, replacement or episode expiry counts as no
+   * answer (including the original round's own join deadline passing while verification is in
+   * flight); a rebalance it reveals reaches the member through its heartbeat.
    * @param {object} round the round the refused assignment belongs to
    * @returns {Promise<object|null>} the sync result as `joinAndSync` returns it; null when no answer
    *   came
-   * @throws {Error} the round's refusal: a stop, a replacement or its deadline
+   * @throws {Error} a stop, a replacement or the refusal episode's expiry
    */
   async verifyAssignment(round) {
+    const before = round.guard()
+    if (before) {
+      if (this.isRoundDeadlineOnly(round, before)) return null
+      throw before
+    }
     try {
       return await this.groupMembership.syncAgain({ round })
     } catch (error) {
       const refusal = round.guard()
-      if (refusal) throw refusal
+      if (refusal) {
+        if (this.isRoundDeadlineOnly(round, refusal)) {
+          this.logger.debug(
+            'Asking again for a refused assignment timed out at the round deadline',
+            {
+              groupId: this.groupId,
+              memberId: this.memberId,
+              error: describeThrown(error),
+            }
+          )
+          return null
+        }
+        throw refusal
+      }
       this.logger.debug('Asking again for a refused assignment got no answer', {
         groupId: this.groupId,
         memberId: this.memberId,
@@ -1741,10 +1772,11 @@ module.exports = class ConsumerGroup {
    */
   async joinAndSyncRiding(round) {
     const outage = new Outage(this.sessionTimeout)
+    const last = { refused: null }
 
     while (true) {
       try {
-        return await this.joinAndSyncAttempt(round)
+        return await this.joinAndSyncAttempt(round, last, { riding: true })
       } catch (e) {
         if (
           this.isStopping() &&
@@ -1753,7 +1785,7 @@ module.exports = class ConsumerGroup {
         ) {
           throw consumerStoppingError()
         }
-        if (round.guard() || !outage.absorbs(e)) throw e
+        if (round.guard() || !outage.absorbs(e)) throw this.finishJoinFailure(round, last, e)
 
         const delay = this.backoff.initial()
         this.logger.warn('Lost the group coordinator while joining, trying again', {
@@ -1762,10 +1794,49 @@ module.exports = class ConsumerGroup {
           error: describeThrown(e),
           delay,
         })
-        await round.delay(delay)
+        try {
+          await round.delay(delay)
+        } catch (delayError) {
+          throw this.finishJoinFailure(round, last, delayError)
+        }
         if (this.isStopping()) throw consumerStoppingError()
       }
     }
+  }
+
+  /**
+   * Converts a terminal join failure into a non-retriable `KafkaJSPartialMessageError` when the
+   * last JoinGroup answer received in this round was refused and neither a stop nor a replacement
+   * ended the round.
+   * @private
+   * @param {object} round
+   * @param {{ refused: Error|null }} last
+   * @param {Error} error
+   * @returns {Error}
+   */
+  finishJoinFailure(round, last, error) {
+    if (error?.type === INVALID_ASSIGNER_OUTPUT) {
+      this.refusal?.end(error)
+      return error
+    }
+    // Only the round's own deadline, or nothing, may have ended it: a stop and a replacement win.
+    const ended = round.guard()
+    if (
+      last.refused === null ||
+      this.isStopping() ||
+      this.idleWait !== round.run ||
+      round.run.disposed ||
+      this.roundContext !== round ||
+      (ended !== null && ended.type !== 'JOIN_DEADLINE_EXCEEDED')
+    ) {
+      return error
+    }
+    // No cause: the crash policy restarts on a retriable cause, and the refusal is one.
+    const stop = new KafkaJSPartialMessageError(
+      `Group ${this.groupId} member ${this.memberId || '(no id yet)'}: the join ended on a refused group answer: ${last.refused.message}`
+    )
+    this.refusal?.end(stop)
+    return stop
   }
 
   /**
@@ -1784,9 +1855,10 @@ module.exports = class ConsumerGroup {
    *   decoded sync result
    * @throws {Error} what the retrier gave up with
    * @param {object} round original round; retries create attempts without renewing its time
+   * @param {{ refused: Error|null }} [last] refusal tracker shared across outage continuations
+   * @param {{ riding?: boolean }} [options]
    */
-  async joinAndSyncAttempt(round) {
-    const last = { refused: null }
+  async joinAndSyncAttempt(round, last = { refused: null }, { riding = false } = {}) {
     try {
       return await this.joinAndSyncRetried(round, last)
     } catch (error) {
@@ -1794,24 +1866,8 @@ module.exports = class ConsumerGroup {
         this.refusal?.end(error)
         throw error
       }
-      // Only the round's own deadline, or nothing, may have ended it: a stop and a replacement win.
-      const ended = round.guard()
-      if (
-        last.refused === null ||
-        this.isStopping() ||
-        this.idleWait !== round.run ||
-        round.run.disposed ||
-        this.roundContext !== round ||
-        (ended !== null && ended.type !== 'JOIN_DEADLINE_EXCEEDED')
-      ) {
-        throw error
-      }
-      // No cause: the crash policy restarts on a retriable cause, and the refusal is one.
-      const stop = new KafkaJSPartialMessageError(
-        `Group ${this.groupId} member ${this.memberId || '(no id yet)'}: the join ended on a refused group answer: ${last.refused.message}`
-      )
-      this.refusal?.end(stop)
-      throw stop
+      if (riding) throw error
+      throw this.finishJoinFailure(round, last, error)
     }
   }
 
@@ -1825,7 +1881,7 @@ module.exports = class ConsumerGroup {
    */
   joinAndSyncRetried(round, last) {
     return this.retrier(async (bail) => {
-      const { membershipRevision } = this.groupMembership
+      const { membershipRevision, joinCount: joinedBefore } = this.groupMembership
       const attempt = round.attempt()
       const topicsSubscribed = attempt.pin ? [...attempt.pin.names] : this.topicsSubscribed
       try {
@@ -1850,9 +1906,19 @@ module.exports = class ConsumerGroup {
         )
       } catch (e) {
         const refusal = attempt.guard()
-        // The round's own end is no answer: it keeps the last refusal.
-        if (isMalformedGroupAnswer(e)) last.refused = e
-        else if (!refusal) last.refused = null
+        // Only an actual JoinGroup answer updates `last.refused`: a round end or a transport or
+        // coordinator failure that received no JoinGroup answer keeps the previous refusal.
+        if (isMalformedGroupAnswer(e)) {
+          last.refused = e
+        } else if (
+          !refusal &&
+          (this.groupMembership.joinCount !== joinedBefore ||
+            (e instanceof KafkaJSProtocolError &&
+              !isStaleCoordinator(e) &&
+              e.code !== COORDINATOR_LOAD_IN_PROGRESS_CODE))
+        ) {
+          last.refused = null
+        }
         if (refusal || isHeartbeatFatal(e)) return bail(e)
         if (isRebalancing(e)) {
           throw new KafkaJSError(e)

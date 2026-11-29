@@ -98,9 +98,11 @@ const assertNoNullTopicWithPartitions = (memberId, decoded) => {
   for (const { topic, partitions } of (decoded && decoded.topics) || []) {
     if (!partitions || partitions.length === 0) continue
     if (topic === null) {
-      throw new TypeError(
+      const error = new TypeError(
         `Assignment for member "${memberId}" names a null topic with partitions [${partitions.join(', ')}]; every assigned topic row must name a topic`
       )
+      error.type = INVALID_ASSIGNER_OUTPUT
+      throw error
     }
   }
 }
