@@ -179,14 +179,14 @@ describe('Protocol > Requests > the classic group response codecs', () => {
         await expect(syncGroup[version].parse(good)).resolves.toBe(good)
         await expect(
           syncGroup[version].parse(
-            await syncGroup[version].decode(body(version, { errorCode: 27 }))
+            await syncGroup[version].decode(body(version, { errorCode: 27, assignment: null }))
           )
         ).rejects.toMatchObject({ type: 'REBALANCE_IN_PROGRESS' })
       }
     )
 
     test.each([4, 5])(
-      'v%i reads a compact null assignment as null and a zero-length one as an empty buffer',
+      'v%i reads a compact null assignment as null and a compact empty assignment as an empty buffer',
       async (version) => {
         expect(
           (await syncGroup[version].decode(body(version, { assignment: null }))).memberAssignment

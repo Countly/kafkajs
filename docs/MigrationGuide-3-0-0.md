@@ -97,14 +97,33 @@ notice and what, if anything, to do.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
   restores it (and turns idempotence off for a producer — see the producer items).
 
-- **Produce errors carry per-record detail.** The error thrown by a failed `send()`/`sendBatch()`
-  now carries `topic`, `partition`, the broker's own `errorMessage`, and, when the broker rejected
-  individual records rather than the whole partition, `recordErrors`: an array of
-  `{ batchIndex, record, errorMessage }`, where `record` is the message object you passed in, not a
-  copy or an index into a flattened list. `type`, `code` and `retriable` are unchanged. Which
-  failure is reported is also unchanged — the first failing partition in the response, exactly as
-  before — and there is still no automatic re-batching: a batch containing one rejected record
-  fails as a whole, as it always did.
+- **Produce errors carry per-record detail.** When a matched broker answer identifies at least
+  one record of a failed batch, each participating `send()` or `sendBatch()` gets a fresh native
+  `KafkaJSProtocolError`. An idempotent delivery timeout around that answer gives each send a
+  fresh `KafkaJSDeliveryTimeout` with its own protocol error as the cause. The errors preserve
+  `name`, `message`, `type`, `code`, `retriable`, and `category`. The protocol error also
+  preserves `topic`, `partition` and the broker's `errorMessage`, including null versus absent.
+  The timeout preserves its delivery `outcome`. A cause wrap with matching retriability preserves
+  the category. Routing hints stay on the producer's internal error.
+
+  The protocol error has its own `recordErrors` array, created and cached on first read.
+  `batchIndex` identifies a position in the batch sent to Kafka. The array follows broker order,
+  including duplicate and unresolved indices. Only entries for records owned by this send gain
+  `record`, with detached key, value and header bytes as `Buffer`s. The other entries are shared
+  and frozen. `record.timestamp` is the decimal string of a truthy supported snapshot timestamp.
+  The snapshot normalizes a `Date` or an object with a bigint `value` to a string, so epoch zero
+  in either form is `'0'`. Numeric zero, `0n`, a `null` or omitted timestamp and other timestamp
+  objects omit `record.timestamp`. An empty string is not a timestamp: `send` refuses it with a
+  `KafkaJSInvalidConfigurationError` before the record joins a batch, so no record carries one.
+
+  Whole-request failures, exhausted retries, plain-producer delivery timeouts, ambiguous answers
+  and other failures that cannot be attributed keep the existing error or retry/deadline wrapper
+  and raw entries. The transaction's armed error also keeps its identity. Failure selection and
+  the scope of the failed batch stay the same.
+
+  *What to do:* Treat `stack` as lazily formatted diagnostic text with unspecified frames.
+  If you match stack text, switch to the error class, `type`, `code` or `category`. Each fresh
+  error has its own construction stack.
 
 - **The producer follows leader hints.** When a produce request fails with a leadership error, a
   Kafka 4.x broker also names the node that now leads the partition and, where the client may not
@@ -135,7 +154,7 @@ notice and what, if anything, to do.
   `bufferMemory` until sends reject with `KafkaJSBufferExhaustedError`. If one hot partition
   needs more, raise `batchSize` (and `bufferMemory`), pass arrays of messages per `send()`, or
   spread the records over more partitions: see "Running at high throughput" in the producing guide.
-  At `linger: 0`, an awaited single `send()` of an idempotent producer takes about 2 % longer
+  At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes about 2 % longer
   (about 30 µs on a 1.5 ms send) than with `idempotent: false`, which removes that cost and gives
   up the protection against duplicates and reordering on retry.
 
@@ -231,20 +250,20 @@ notice and what, if anything, to do.
   *What to do:* match results by `topicName`/`partition` rather than by array index. A
   single-partition send is unaffected; so is any caller that already reads the fields.
 
-- **Every producer gathers sends into batches, so a `send()` may wait up to 5 ms before its
-  request leaves.** The accumulator is on for every producer, idempotent or not, with the Java
-  client's defaults: `linger` 5 ms (Java's `linger.ms` moved from 0 to 5 in Kafka 4.0) and
+- **Sends made in the same turn of the event loop are merged into one request.** The accumulator
+  is on for every producer, idempotent or not, with `linger` 0 (the Java client's is 5 ms) and
   `batchSize` 16384 bytes of keys and values. In 2.2.4 every `send()` and `sendBatch()` was its own
-  request; now the records of sends made within `linger` of each other to one topic-partition
-  share a batch, a batch goes out once it reaches `batchSize`, and one `send()` or `sendBatch()`
-  usually makes one Produce request per broker: its records that join a batch an earlier send
-  began leave with that batch, so one call can reach a broker in two requests. On an idempotent
-  producer a partition's next batch also keeps gathering sends while the batch before it waits for
-  its answer.
-  *What to do:* nothing for code that sends without awaiting each send. Code that awaits every
-  `send()` before the next one waits up to `linger` each time: pass `linger: 0`, which sends at
-  once, with no timer, and on an idempotent producer still merges the sends that queue behind a
-  partition's batch in flight.
+  request; now a lone `send()` leaves at once, with no timer, but the records of sends made in the
+  same turn to one topic-partition share a batch, a batch goes out once it reaches `batchSize`, and
+  one `send()` or `sendBatch()` usually makes one Produce request per broker: its records that
+  join a batch an earlier send began leave with that batch, so one call can reach a broker in two
+  requests. On an idempotent producer a partition's next batch also keeps gathering sends while
+  the batch before it waits for its answer.
+  *What to do:* nothing for most code; an awaited `send()` takes one round trip, as in 2.2.4. To
+  batch more under many independent callers that send to the same partitions, pass a `linger`
+  above 0 (for example `linger: 5`): a batch then waits up to that long for more records, so a lone
+  send takes up to `linger` ms longer, and an explicit `deliveryTimeout` must be at least
+  `linger + requestTimeout`.
   No setting restores one request per `send()`; the Java client has none either.
 
 - **Sends to one topic-partition can share a batch, and then succeed or fail together.** A batch
@@ -281,14 +300,14 @@ notice and what, if anything, to do.
 - **`deliveryTimeout` counts the wait for `linger` and for the producer id.** A send's deadline
   starts when the send is made, as the Java client's does, so the `linger` wait - and on an
   idempotent producer the `InitProducerId` wait - count against it. An explicit
-  `deliveryTimeout` must be at least `linger + requestTimeout`: 30005 ms with both defaults.
+  `deliveryTimeout` must be at least `linger + requestTimeout`: 30000 ms with both defaults.
   When `deliveryTimeout` is unset, an explicit `retry.maxTotalTime` may be below that sum.
   *What to do:* nothing unless you set `deliveryTimeout`, new in 3.0.0: give it at least
   `linger + requestTimeout`.
 
 - **One opt-in, off by default**: `leaderEpoch` on the partitions given to `sendOffsets`.
   *What to do:* nothing; leaving it unset changes nothing beyond what the other items describe.
-- **A broker's waiting batches leave together.** When one batch's `linger` runs out, the other
+- **A broker's waiting batches leave together (with a `linger` above 0).** When one batch's `linger` runs out, the other
   waiting batches for the same broker (same `acks`, `timeout` and `compression`) leave with it,
   possibly before their own `linger`, so sends made a few milliseconds apart to partitions of one
   broker are one request. Pulling a batch forward adds no batching delay, but `linger` sets when a
@@ -780,11 +799,90 @@ says so, `groupProtocol: 'consumer'`.
   coordinator picking `cooperative-sticky` for everyone because it is the only name they share. That
   is safe by construction: an eager member's JoinGroup advertises no owned partitions — it has
   given everything up before it rejoins — and the cooperative algorithm never hands a partition to a
-  member that still owns it. It also withholds a partition that two members claim in the same
-  generation, which is what happens when one of them is working from a membership it has already
-  lost: neither gets it for a round, and the follow-up round hands it to whichever member is still
-  in the group. Going straight to deploy 2 splits the group with `INCONSISTENT_GROUP_PROTOCOL` until
-  the rollout finishes.
+  new member while another member still owns it; the partition either stays with one member that
+  reports owning it or waits a round until its owner has revoked it. It also withholds a partition
+  that two members claim at the highest generation any member claims it in, which is what happens
+  when one of them is working from a membership it has already lost: neither gets it for a round,
+  and the follow-up round hands it to whichever member is still in the group. A tie at an older
+  generation does not stop a member that claims the partition at a newer one from keeping it. Going straight to deploy 2 splits the group with
+  `INCONSISTENT_GROUP_PROTOCOL` until the rollout finishes.
+
+  The group leader computes every plan, so in a rolling upgrade or a mixed group the client version
+  that leads decides the plan. The `cooperative-sticky` assigner in this release withholds a
+  partition from a member that reports owning it from an older generation while a newer owner still
+  claims it, so that partition can arrive one round later than under a leader that hands it over at
+  once. Every cooperative leader in this release also checks every plan before it sends it: it
+  refuses a plan that puts a partition in two members' assignments or that gives a partition to a
+  member that does not report owning it while another member does (`KafkaJSNonRetriableError`,
+  thrown before `beforeSync` and before any SyncGroup is written). Keeping a partition with any one
+  member that reports owning it is always allowed; which one keeps it is the assigner's choice. A
+  custom cooperative assigner must write the `ownedPartitions` it is given into a subscription of
+  version 1 or higher so the leader can see them. See
+  [Custom partition assigner](Consuming.md#custom-partition-assigner).
+
+- **Custom partition assigner contracts tightened (existing error classes reached earlier or in new
+  places; no new public error class is introduced).**
+  - **Real `Array` return contract and null-topic refusal for `assign()`.** In both eager and
+    cooperative modes, `assign()` must return a real `Array` (`Array.isArray`) with a valid
+    non-negative integer `length` and own indexed `{ memberId, memberAssignment }` rows where
+    `memberId` is a string and `memberAssignment` is a genuine `Buffer` (a genuine `Uint8Array`
+    brand with `Buffer.prototype` in its prototype chain and no `Proxy` link before it), a string,
+    or `null`/`undefined`. A `null` or `undefined` `memberAssignment` is normalized at the outgoing
+    plan boundary to a zero-length `Buffer` (`Buffer.alloc(0)`) so SyncGroup always writes valid
+    non-null bytes matching Kafka's non-nullable `BYTES`/`COMPACT_BYTES` schema. Overrides of a
+    real array's `map`, `forEach` or iterator are ignored. Non-array collections, objects with a
+    custom `map`, a `null`/`undefined` or non-string `memberId`, and other `memberAssignment`
+    values (such as a plain `Uint8Array`, a non-byte `TypedArray` with `Buffer.prototype`, a
+    `Uint8Array` with a `Proxy` in its prototype chain, or an object relying on
+    `toString`/`valueOf`), which kafkajs 2.2.4's SyncGroup encoder happened to accept or coerce,
+    are now refused with a `TypeError` before `beforeSync` runs and before any SyncGroup is
+    written. Sparse holes (including inherited prototype slots), invalid array lengths, and
+    non-object rows, which previously failed later inside the SyncGroup encoder, now also fail
+    early with `TypeError` at the same boundary. In addition, any decoded assignment row that names
+    a null topic with partitions is refused with `TypeError` in both eager and cooperative modes
+    before `beforeSync` and SyncGroup (eager opaque assignments that are not valid
+    `ConsumerProtocolAssignment` frames remain preserved). The leader captures the returned array
+    in one ascending indexed pass into frozen rows and private unpooled `Buffer` storage, so
+    mutating returned rows or buffers afterwards has no effect. In TypeScript,
+    `GroupMemberAssignment` is unchanged, while `Assigner.assign` now returns
+    `Promise<AssignerMemberAssignment[]>` (`memberAssignment: Buffer | string | null | undefined`),
+    so callers that invoke an `Assigner` directly through the public declaration must narrow
+    `memberAssignment` (for example with `Buffer.isBuffer(...)`) before calling `Buffer` methods.
+  - **Unreadable owned partitions in cooperative mode.** A cooperative leader reads every member's
+    `ownedPartitions` before calling `assign`. At that leadership ownership gate, any version-0
+    header and any legacy kafkajs 2.2.4 version-1 subscription ending cleanly right after
+    `userData` are accepted as claiming nothing, and bytes after valid `ownedPartitions` are
+    ignored. Passing the ownership gate is separate from successful assignment: once `assign` runs,
+    the built-in `cooperative-sticky` assigner still decodes `topics` and `userData` and enforces
+    Kafka's non-nullable `Topics` schema, so a version-0 subscription with malformed topics
+    (including an encoded null topic list, which public `MemberMetadata.decode` reads as
+    `topics: []`, or a one-element list with a null topic name, which `MemberMetadata.decode` reads
+    as `topics: [null]`) passes the ownership gate and is then rejected by `cooperative-sticky` with
+    `KafkaJSPartialMessageError`. Any other unreadable shape (absent or shorter than the
+    2-byte version header, a negative version, a version of 2 or more ending after `userData`, a
+    truncated count or row, or a null count or topic name) fails the round before `assign`,
+    `beforeSync` and SyncGroup with a retriable `KafkaJSError` (`retriable: true`,
+    `type: 'UNREADABLE_MEMBER_SUBSCRIPTION'`, `memberId`, `reason`, no `cause`), naming the first
+    offending member in sorted written-id order. The join round retries with backoff; exhausting
+    retries surfaces `KafkaJSNumberOfRetriesExceeded` with `restart: true` under the default policy
+    (`retry.restartOnFailure` stays authoritative). The group does not rebalance until that client
+    is fixed or removed. Eager groups are unaffected: an eager leader does not read
+    `ownedPartitions`, and a peer whose topic list cannot be decoded contributes no topics to
+    `groupTopics` without throwing, so an eager assigner reading opaque metadata continues to
+    receive the raw `members` array.
+  - **Offered protocol name collisions, lookup and snapshots.** Two assigners whose different
+    declared names serialize to the same UTF-8 bytes (lone surrogates are written as U+FFFD) fail
+    consumer creation with `KafkaJSNonRetriableError`; two assigners whose `protocol()` calls offer
+    different names with the same UTF-8 bytes fail JoinGroup with `KafkaJSNonRetriableError` before
+    the JoinGroup request is written (after coordinator discovery). JoinGroup offers are
+    snapshotted once into private storage across the member-id handshake and lookup, and the
+    coordinator's selected protocol is matched by the offered wire name rather than only by the
+    assigner's declared `name`.
+  - **Structured `Group assignment` DEBUG log payload.** The leader's `Group assignment` DEBUG log
+    now emits `{ memberId, memberAssignmentBytes }` summary entries instead of raw assignment rows
+    and buffers, and skips building that summary when DEBUG logging is disabled. Applications
+    parsing that structured DEBUG log entry must read `memberAssignmentBytes` instead of
+    `memberAssignment`.
 
 - **Java-compatible assigners are available.** `PartitionAssigners.range`, `.sticky` and
   `.cooperativeSticky` implement the Java algorithms and advertise the Java names `range`, `sticky`
@@ -1065,9 +1163,11 @@ Groups whose members subscribe to different topics now assign every subscribed p
 
 A member that receives no partitions now gets a valid empty group assignment. No application change is needed. Custom assigners should include every member in their result, using an encoded empty assignment for a member with no partitions.
 
+A custom assigner that gives a member the same partition twice, or writes one topic in two rows of a member's assignment, no longer makes the member fetch the partition twice or lose the earlier row. The member takes each topic once, with the partitions of all its rows and each partition once, and logs one warning per assignment that names the repeats; the repeats themselves cause no rejoin (a cooperative round that independently requires a follow-up after revocation still rejoins). `AssignerProtocol.MemberAssignment.decode` also joins repeated topic rows in row order, intentionally merging any null-name row into the literal `"null"` topic key. In 2.2.4 `GROUP_JOIN`, `onPartitionsAssigned` and the Fetch listed a repeated partition twice, and only the last row of a repeated topic was kept. *What to do:* fix the assigner so it names each partition once; until then the warning shows which partitions it repeated.
+
 - **Classic joins after connection loss.** No application change is required. KafkaJS 2.2.4 could discard the id assigned by `MEMBER_ID_REQUIRED` when the following JoinGroup failed; 3.0.0 reuses it while the same classic membership remains active. A consumer that restarts after its join or sync round expired rejoins under that id too. `UNKNOWN_MEMBER_ID` clears it before a fresh join. `FENCED_INSTANCE_ID` remains fatal and does not trigger automatic restart. Leave, stop, disconnect and membership rebuild discard the local id even when no LeaveGroup is sent or its acknowledgement is lost. Static members keep their configured `groupInstanceId` and existing leave policy; retaining a broker slot does not retain the local member id. A new consumer starts without a member id. This reduces retry-created abandoned members; it does not guarantee progress during an outage. No option restores the old behavior.
 
-- **A classic consumer refuses group answers it cannot use: it waits holding nothing, then leaves the group and stops.** The usual source of an unusable assignment is a group leader's custom assigner, or a leader on another client, that writes broken bytes for a member: for example one byte, a null partition list or a row without a topic name. A correct coordinator relays those bytes unread, and the leader may write them again for the next rebalance. KafkaJS 2.2.4 read such assignments in different ways: one byte or a null topic list as nothing assigned, so that member ran with no partitions for as long as the leader kept writing them; a null partition list as that topic having none, keeping the other rows; a null assignment, or one that ends inside a field, as a failed join. In 3.0.0 the member installs nothing from such an assignment and releases what it held at once (a cooperative member reports it with `PARTITIONS_LOST` and its lost callback, and commits nothing more for it). It stays in the group holding no partitions, keeps heartbeating, logs the error `Refused an assignment this member cannot use; it holds no partitions` (with `groupId`, `memberId`, `generationId`, `error` and `waitMs`), asks once more in the same generation, and then joins only the rebalances the coordinator starts, logging the error again for each refused generation. A usable assignment ends the wait: a damaged answer, or a rolling deploy that replaces the leader within the wait, needs no action. The wait is at most `min(maxPollInterval, 5 minutes)` from the first refused assignment, and nothing resets it; no option changes it. When it passes, the member sends LeaveGroup once - a static member too, with its instance id - so the rest of the group takes its partitions at once, and the consumer stops with a non-retriable `KafkaJSPartialMessageError` naming the group, the member, the wait and the last refusal; the `consumer.crash` event says `restart: false` under the default policy. While it waits, its partitions are consumed by no one. A JoinGroup answer no Kafka coordinator sends is refused with the warning `Refused a group answer this member cannot use` and the member joins again through the join retries; a join that ends on such an answer leaves and stops the same way. A `restartOnFailure` callback receives the error like any other; if it returns true, the consumer restarts and waits again. A group leader on 3.0.0 reads what its own assigner wrote with the same reader before it sends it, and stops with a non-retriable `KafkaJSNonRetriableError` of type `INVALID_ASSIGNER_OUTPUT` naming the assigner, sending no SyncGroup and leaving the group once. *What to do:* fix the assigner that writes the assignment, then start the stopped consumers again; watch for the error log to act before the wait ends, or call `disconnect()` yourself to hand the partitions over sooner. No option restores the old behavior. Give each partition assigner a name that is valid UTF-8: a name with a lone surrogate is sent as U+FFFD, and two names that are sent as the same bytes are refused when the consumer is created. An assignment that repeats a partition or names a topic in two rows is still used, each partition once, with the warning `The assignment from the group leader repeats topics or partitions; each partition is used once`.
+- **A classic consumer refuses group answers it cannot use: it waits holding nothing, then leaves the group and stops.** The usual source of an unusable assignment is a group leader's custom assigner, or a leader on another client, that writes broken bytes for a member: for example one byte, a null partition list or a row without a topic name. A correct coordinator relays those bytes unread, and the leader may write them again for the next rebalance. KafkaJS 2.2.4 read such assignments in different ways: one byte or a null topic list as nothing assigned, so that member ran with no partitions for as long as the leader kept writing them; a null partition list as that topic having none, keeping the other rows; a null assignment, or one that ends inside a field, as a failed join. In 3.0.0 the member installs nothing from such an assignment and releases what it held at once (a cooperative member reports it with `PARTITIONS_LOST` and its lost callback, and commits nothing more for it). It stays in the group holding no partitions, keeps heartbeating, logs the error `Refused an assignment this member cannot use; it holds no partitions` (with `groupId`, `memberId`, `generationId`, `error` and `waitMs`), asks once more in the same generation, and then joins only the rebalances the coordinator starts, logging the error again for each refused generation. A usable assignment ends the wait: a damaged answer, or a rolling deploy that replaces the leader within the wait, needs no action. The wait is at most `min(maxPollInterval, 5 minutes)` from the first refused assignment, and nothing resets it; no option changes it. When it passes, the member sends LeaveGroup once - a static member too, with its instance id - so the rest of the group takes its partitions at once, and the consumer stops with a non-retriable `KafkaJSPartialMessageError` naming the group, the member, the wait and the last refusal; the `consumer.crash` event says `restart: false` under the default policy. While it waits, its partitions are consumed by no one. A JoinGroup answer no Kafka coordinator sends is refused with the warning `Refused a group answer this member cannot use` and the member joins again through the join retries; a join that ends on such an answer leaves and stops the same way. A `restartOnFailure` callback receives the error like any other; if it returns true, the consumer restarts and waits again. A group leader on 3.0.0 reads what its own assigner wrote with the same reader before it sends it, and stops with a non-retriable `KafkaJSNonRetriableError` of type `INVALID_ASSIGNER_OUTPUT` naming the assigner, sending no SyncGroup and leaving the group once. *What to do:* fix the assigner that writes the assignment, then start the stopped consumers again; watch for the error log to act before the wait ends, or call `disconnect()` yourself to hand the partitions over sooner. No option restores the old behavior. Give each partition assigner a name that is valid UTF-8: a name with a lone surrogate is sent as U+FFFD, and two names that are sent as the same bytes are refused when the consumer is created. An assignment that repeats a partition or names a topic in two rows is still used, each partition once, with the warning `Consumer group assignment named a topic or partition more than once, using each once`.
 
 - **The KIP-848 leave builder supplies only member identity; other fixed wire fields carry no-update defaults.** Nothing to do; the coordinator ignored the extra fields
 
@@ -1140,9 +1240,9 @@ Group visibility and the admin client.
   while the other groups come back normally. Every other group-level error that `DescribeGroups`
   itself reports still fails the call and is still retried exactly as before. A coordinator that
   is loading or has moved is retried on the configured budget as before, and a transport or
-  coordinator error that outlives it still fails the call. Rows are not returned in the order the
-  ids were passed, as before. Rows also gain `errorMessage` and `authorizedOperations`, and
-  members gain `groupInstanceId` (static membership). *What to do:* code that tested
+  coordinator error that outlives it still fails the call. Rows now follow the first occurrence
+  of each encoded group id across coordinators and both APIs. Rows also gain `errorMessage`
+  and `authorizedOperations`, and members gain `groupInstanceId` (static membership). *What to do:* code that tested
   `state === 'Dead'` keeps working; code that reads `errorCode: 0` as "the group exists", or
   compares a whole row for deep equality, needs updating.
 - **`createTopics` with `waitForLeaders` no longer fails while a new topic propagates.** On KRaft
@@ -1247,7 +1347,7 @@ Group visibility and the admin client.
   now carries `groupState` and `groupType`. `admin.describeGroups` describes classic and consumer
   groups in one shape; `errorCode` is retained on every row, as it always has been, and a group id
   that does not exist comes back as a `Dead` row carrying `errorCode: 69` instead of failing the
-  call. Rows are not returned in the order the ids were passed. See
+  call. Rows follow the first occurrence of each encoded group id. See
   [List groups](Admin.md#list-groups) and [Describe groups](Admin.md#describe-groups).
 - **A `KafkaJSAggregateError` says whether it can be retried.** `admin.createTopics()` and
   `admin.alterPartitionReassignments()` reject with it when topics fail, one child in `errors`

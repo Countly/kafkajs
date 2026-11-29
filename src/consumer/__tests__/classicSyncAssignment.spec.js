@@ -408,14 +408,15 @@ describe('Consumer > classic group answers no coordinator sends', () => {
 
       expect(result.assignment).toEqual({ [TOPIC]: [0, 1], 'topic-b': [2] })
       expect(apis()).toEqual([JOIN, SYNC])
-      const warnings = lines.filter(({ log }) => /repeats/.test(log.message))
+      const warnings = lines.filter(({ log }) => /more than once/.test(log.message))
       expect(warnings).toHaveLength(1)
       expect(warnings[0].log).toMatchObject({
         groupId: GROUP_ID,
         memberId: MEMBER,
+        generationId: 1,
         groupProtocol: PROTOCOL,
         repeatedTopics: [TOPIC],
-        repeated: [],
+        repeatedPartitions: [],
       })
     }
   )
@@ -432,11 +433,11 @@ describe('Consumer > classic group answers no coordinator sends', () => {
 
     expect(result.assignment).toEqual({ [TOPIC]: [0, 1] })
     expect(apis()).toEqual([JOIN, SYNC])
-    const warnings = lines.filter(({ log }) => /repeats/.test(log.message))
+    const warnings = lines.filter(({ log }) => /more than once/.test(log.message))
     expect(warnings).toHaveLength(1)
     expect(warnings[0].log).toMatchObject({
       repeatedTopics: [],
-      repeated: [{ topic: TOPIC, partition: 0 }],
+      repeatedPartitions: [{ topic: TOPIC, partitions: [0] }],
     })
   })
 
@@ -460,18 +461,19 @@ describe('Consumer > classic group answers no coordinator sends', () => {
 
     expect(result.assignment).toEqual({ [TOPIC]: [1, 0, 2], 'topic-b': [3] })
     expect(apis()).toEqual([JOIN, SYNC])
-    const warnings = lines.filter(({ log }) => /repeats/.test(log.message))
+    const warnings = lines.filter(({ log }) => /more than once/.test(log.message))
     expect(warnings).toHaveLength(1)
     expect(warnings[0]).toMatchObject({
       level: LEVELS.WARN,
       log: {
         groupId: GROUP_ID,
         memberId: MEMBER,
+        generationId: 1,
         groupProtocol: PROTOCOL,
         repeatedTopics: [TOPIC],
-        repeated: [
-          { topic: TOPIC, partition: 0 },
-          { topic: 'topic-b', partition: 3 },
+        repeatedPartitions: [
+          { topic: TOPIC, partitions: [0] },
+          { topic: 'topic-b', partitions: [3] },
         ],
       },
     })
