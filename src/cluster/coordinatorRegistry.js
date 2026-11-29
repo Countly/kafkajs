@@ -656,7 +656,7 @@ module.exports = class CoordinatorRegistry {
         const toRevoke = []
         const delayCancelers = []
         for (const other of slot.activeAttempts) {
-          if (other === attempt || other.settled || other.cancelled || other.supersededBy) continue
+          if (other === attempt || other.settled || other.cancelled) continue
           this.supersedeAttempt(other, attempt)
           if (other.delayCancelers && other.delayCancelers.size > 0) {
             delayCancelers.push(other.delayCancelers)
@@ -994,16 +994,36 @@ module.exports = class CoordinatorRegistry {
    * @private
    */
   async followWinner(attempt) {
-    let winner = attempt.supersededBy
-    while (winner && winner.supersededBy) {
-      winner = winner.supersededBy
+    const resolveTerminalWinner = () => {
+      let current = attempt.supersededBy
+      while (current && current.supersededBy) {
+        current = current.supersededBy
+      }
+      return current
     }
-    if (!winner || !winner.promise) {
-      throw new KafkaJSConnectionError(
-        `Coordinator discovery for ${attempt.slot.roleSpace} "${attempt.slot.key}" was superseded`
-      )
+
+    for (;;) {
+      const winner = resolveTerminalWinner()
+      if (!winner || !winner.promise) {
+        throw new KafkaJSConnectionError(
+          `Coordinator discovery for ${attempt.slot.roleSpace} "${attempt.slot.key}" was superseded`
+        )
+      }
+      try {
+        const result = await winner.promise
+        const nextWinner = resolveTerminalWinner()
+        if (nextWinner && nextWinner !== winner) {
+          continue
+        }
+        return result
+      } catch (error) {
+        const nextWinner = resolveTerminalWinner()
+        if (nextWinner && nextWinner !== winner) {
+          continue
+        }
+        throw error
+      }
     }
-    return await winner.promise
   }
 
   /**
@@ -1225,13 +1245,24 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
-   * Links `other` as superseded by `winner` and forwards `other`'s live waiter count onto the
-   * winning chain immediately so cancelling `winner`'s own direct callers cannot cancel `winner`
-   * while `other` still has live callers.
+   * Links or retargets `other` as superseded by `winner` and moves `other`'s live waiter count
+   * onto the winning chain immediately so cancelling `winner`'s own direct callers cannot cancel
+   * `winner` while `other` still has live callers, including when an intermediate winner already
+   * settled before `winner` wrote.
    * @private
    */
   supersedeAttempt(other, winner) {
-    if (other.supersededBy) return
+    if (!other || !winner || other === winner) return
+    let tail = other
+    while (tail.supersededBy) {
+      tail = tail.supersededBy
+    }
+    if (tail === winner) return
+
+    const previous = other.supersededBy
+    if (previous && other.waiters > 0) {
+      this.updateAttemptWaiters(previous, -other.waiters, { cancelOnZero: false })
+    }
     other.supersededBy = winner
     if (other.waiters > 0) {
       this.updateAttemptWaiters(winner, other.waiters)
@@ -1243,7 +1274,7 @@ module.exports = class CoordinatorRegistry {
    * attempt, cancelling the root if its effective waiter count drops to zero before it settles.
    * @private
    */
-  updateAttemptWaiters(attempt, delta) {
+  updateAttemptWaiters(attempt, delta, { cancelOnZero = true } = {}) {
     if (!attempt || delta === 0) return
     let current = attempt
     while (current) {
@@ -1251,7 +1282,7 @@ module.exports = class CoordinatorRegistry {
       if (current.supersededBy) {
         current = current.supersededBy
       } else {
-        if (current.waiters === 0 && !current.settled) {
+        if (cancelOnZero && current.waiters === 0 && !current.settled) {
           this.cancelAttempt(
             current,
             new KafkaJSConnectionError(

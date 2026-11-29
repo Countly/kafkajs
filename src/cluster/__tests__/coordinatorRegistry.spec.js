@@ -4053,7 +4053,75 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(slot.activeAttempts.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
 
+    // 3) Three-attempt handoff across a settled intermediate winner: A's written reply is held,
+    //    forced B supersedes A and settles with binding B (node 2), then forced C writes and C's
+    //    direct caller aborts. C must inherit A's live waiter, stay alive, and deliver C's active
+    //    binding (node 3) to A rather than B's invalidated binding.
+    mockPeerOrder = () => ['1', '2', '3']
+    const gateA3 = schedule.hold({ api: 'FindCoordinator', node: 1 })
+    const resolveA3 = cluster.resolveCoordinator(lease)
+    await gateA3.arrived()
+    const attemptA3 = slot.writtenAttempt
+    expect(attemptA3).toBeTruthy()
+    expect(attemptA3.waiters).toBe(1)
+
+    mockPeerOrder = () => ['2', '1', '3']
+    const gateB3 = schedule.hold({ api: 'FindCoordinator', node: 2 })
+    const resolveB3 = cluster.resolveCoordinator(lease, { force: true })
+    await gateB3.arrived()
+    const attemptB3 = slot.writtenAttempt
+    expect(attemptB3).toBeTruthy()
+    expect(attemptB3).not.toBe(attemptA3)
+    expect(attemptA3.supersededBy).toBe(attemptB3)
+    expect(attemptB3.waiters).toBe(2)
+
+    gateB3.release(coordinatorEntry({ key: GROUP_G, nodeId: 2, port: 9093 }))
+    const bindingB3 = await resolveB3
+    expect(bindingB3).toMatchObject({ nodeId: 2, host: '127.0.0.1', port: 9093, active: true })
+    expect(attemptB3.settled).toBe(true)
+    expect(slot.activeAttempts.has(attemptB3)).toBe(false)
+    expect(slot.activeAttempts.has(attemptA3)).toBe(true)
+    expect(attemptB3.waiters).toBe(1)
+
+    mockPeerOrder = () => ['3', '1', '2']
+    const gateC3 = schedule.hold({ api: 'FindCoordinator', node: 3 })
+    const fenceC3 = new Generation()
+    const resolveC3 = cluster
+      .resolveCoordinator(lease, { force: true, fence: fenceC3 })
+      .catch((e) => e)
+    await gateC3.arrived()
+    const attemptC3 = slot.writtenAttempt
+    expect(attemptC3).toBeTruthy()
+    expect(attemptC3).not.toBe(attemptB3)
+    expect(attemptA3.supersededBy).toBe(attemptC3)
+    expect(attemptB3.waiters).toBe(0)
+    expect(attemptC3.waiters).toBe(2)
+
+    fenceC3.close(new KafkaJSConnectionError('forced caller C aborted'))
+    await flushMicrotasks()
+    expect(await resolveC3).toBeInstanceOf(KafkaJSConnectionError)
+    expect(attemptC3.cancelled).toBe(false)
+    expect(attemptC3.waiters).toBe(1)
+    expect(slot.writtenAttempt).toBe(attemptC3)
+
+    gateA3.release(coordinatorEntry({ key: GROUP_G, nodeId: 1, port: 9092 }))
+    await flushMicrotasks()
+    gateC3.release(coordinatorEntry({ key: GROUP_G, nodeId: 3, port: 9094 }))
+    const bindingC3 = await resolveA3
+    expect(bindingC3).toMatchObject({ nodeId: 3, host: '127.0.0.1', port: 9094, active: true })
+    expect(bindingC3).not.toBe(bindingB3)
+    expect(bindingB3.active).toBe(false)
+    expect(lease.binding).toBe(bindingC3)
+    expect(attemptA3.waiters).toBe(0)
+    expect(attemptB3.waiters).toBe(0)
+    expect(attemptC3.waiters).toBe(0)
+    expect(attemptA3.delayCancelers.size).toBe(0)
+    expect(attemptB3.delayCancelers.size).toBe(0)
+    expect(attemptC3.delayCancelers.size).toBe(0)
+    expect(slot.activeAttempts.size).toBe(0)
+
     lease.release()
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+    expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
 })
