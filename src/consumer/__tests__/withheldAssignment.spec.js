@@ -2769,6 +2769,93 @@ describe('a withdrawal during a rebalance round', () => {
     expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
   })
 
+  test('an assigner whose onAssignment withholds and throws aborts and heals without crashing, while a live throw still propagates', async () => {
+    const notified = []
+    const crashes = []
+    let withheldOnce = false
+    let liveThrow = null
+    const named = (name, onAssignment) => (config) => ({
+      ...roundRobin(config),
+      name,
+      onAssignment,
+    })
+    let withhold = null
+    let syncs = null
+    const context = await firstRound(
+      (ctx) => {
+        withhold = ctx.withhold
+        ctx.consumer.on(ctx.consumer.events.CRASH, ({ payload }) => crashes.push(payload.error))
+        const origSync = rig.cluster.answerers.get('SyncGroup')
+        let count = 0
+        const healGate = gate()
+        syncs = {
+          hits: 0,
+          releaseHeal: () => healGate.release(),
+        }
+        rig.cluster.answer('SyncGroup', async (fields, record) => {
+          count += 1
+          syncs.hits = count
+          if (count === 2) await healGate.promise
+          return origSync(fields, record)
+        })
+      },
+      {
+        // A null assignment is the state clear of a stop, not an install.
+        partitionAssigners: [
+          named('WithholdingThrowingAssigner', (assignment) => {
+            if (!assignment) return
+            if (liveThrow) throw liveThrow
+            notified.push('withholding')
+            if (!withheldOnce) {
+              withheldOnce = true
+              withhold()
+              throw new Error('assigner failed after withdrawing')
+            }
+          }),
+          named('RecordingAssigner', (assignment) => {
+            if (assignment) notified.push('recording')
+          }),
+        ],
+      }
+    )
+
+    await waitFor(() => syncs.hits === 2, 'the healing SyncGroup gated')
+    const group = context.groups[0]
+    expect(crashes).toEqual([])
+    expect(notified).toEqual(['withholding'])
+    expect(context.seen.assigned).toEqual([])
+    expect(context.seen.hooks).toBe(0)
+    expect(context.seen.joins).toBe(0)
+    expect(group.authority.closed).toBe(true)
+    expect(group.assigned()).toEqual([])
+    expect(group.groupMembership.owned()).toEqual([])
+
+    syncs.releaseHeal()
+    await context.started
+    await waitFor(() => context.seen.joins === 1, 'the automatic healing round')
+
+    expect(crashes).toEqual([])
+    expect(notified).toEqual(['withholding', 'withholding', 'recording'])
+    expect(context.seen.assigned).toHaveLength(1)
+    expect(context.seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(context.seen.hooks).toBe(1)
+    expect(context.seen.joins).toBe(1)
+    expect(group.groupMembership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(group.assigned()).toEqual([{ topic: TOPIC, partitions: [0] }])
+    expect(group.authority.closed).toBe(false)
+    expect(group.ownership.isWithheld).toBe(false)
+
+    // Without a withdrawal or supersession, an assigner callback exception still propagates.
+    liveThrow = new Error('live assigner failure')
+    try {
+      await expect(
+        group.applyRebalanceResult({ assignment: { [TOPIC]: [0] } }, { rebuildOffsets: true })
+      ).rejects.toBe(liveThrow)
+    } finally {
+      liveThrow = null
+    }
+  })
+
   test('a one-shot withdrawal in eager onPartitionsRevoked aborts the round and heals automatically with successful heartbeats', async () => {
     let first = true
     let syncs

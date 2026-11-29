@@ -10775,6 +10775,7 @@
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a withdrawal during a rebalance round a withdrawal in the PARTITIONS_REVOKED listener of a round that revokes and gains publishes no gain before healing",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a withdrawal during a rebalance round a withdrawal inside the assigned callback stops the join event and heals automatically",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a withdrawal during a rebalance round an assigned callback scheduled before a withdrawal does not start after it",
+        "src/consumer/__tests__/withheldAssignment.spec.js \u203a a withdrawal during a rebalance round an assigner whose onAssignment withholds and throws aborts and heals without crashing, while a live throw still propagates",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a withdrawal during a rebalance round an assigner whose onAssignment withholds stops the install before the next assigner and the owned set, then heals",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a a withdrawal during a rebalance round repeated classic withdrawals pace follow-ups and stop at the convergence bound without a hot loop",
         "src/consumer/__tests__/withheldAssignment.spec.js \u203a requests queued before their write across a withhold a classic assigner that withholds during initial JoinGroup preparation publishes no stale bytes and retries cleanly",

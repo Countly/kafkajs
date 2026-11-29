@@ -1260,18 +1260,28 @@ module.exports = class ConsumerGroup {
     if (withdrawn() || superseded()) return aborted(revoked)
     this.ownership.renew()
     this.coordinatorLookup.detach()
-    const installed = this.publishAssignment(currentMemberAssignment, {
-      identity: { groupId, generationId, memberId, coordinator },
-      rebuildOffsets,
-      added,
-      revoked,
-      round,
-      additionHold,
-      userData: result.userData,
-      unionSnapshot: result.unionSnapshot,
-      withholdSeq,
-    })
-    if (!installed) return aborted(revoked)
+    let installed
+    try {
+      installed = this.publishAssignment(currentMemberAssignment, {
+        identity: { groupId, generationId, memberId, coordinator },
+        rebuildOffsets,
+        added,
+        revoked,
+        round,
+        additionHold,
+        userData: result.userData,
+        unionSnapshot: result.unionSnapshot,
+        withholdSeq,
+      })
+    } catch (error) {
+      check()
+      if (withdrawn() || superseded()) return aborted(revoked)
+      throw error
+    }
+    if (!installed) {
+      check()
+      return aborted(revoked)
+    }
     return { assignment: this.assigned(), added, revoked }
   }
 
