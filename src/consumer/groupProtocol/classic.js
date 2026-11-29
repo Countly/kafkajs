@@ -1376,8 +1376,8 @@ module.exports = class ClassicGroupProtocol {
     this.groupProtocol = null
     this.selectedAssigner = null
     this.protocolType = null
-    this.clearAssignerState()
     this.emptyOwned()
+    this.clearAssignerState()
   }
 
   /** @returns {import('./interface').TopicPartitions[]} */
