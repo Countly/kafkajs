@@ -1246,6 +1246,42 @@ describe('Producer > the idempotent drain loop', () => {
       await connection.destroy()
     })
 
+    test('a request waiting in the real request queue when a transaction arms abortable is refused at its write, nothing more is written, and its send rejects with the armed error', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const harness = createHarness({
+        transactional: true,
+        layout: { [TOPIC]: { 0: 1, 1: 2, 2: 2 } },
+        answer: (request, nodeId) => respond(request, nodeId, { 'topic-a/0': INVALID_RECORD }),
+      })
+      const findBroker = harness.cluster.findBroker.getMockImplementation()
+      harness.cluster.findBroker.mockImplementation(async (options) =>
+        Number(options.nodeId) === 2 ? connection.broker : findBroker(options)
+      )
+      await harness.start()
+
+      const written = harness.send([{ topic: TOPIC, messages: records(1) }])
+      await until(() => connection.written() === 1)
+      const waiting = harness.send([{ topic: TOPIC, messages: records(2) }]).catch((e) => e)
+      await until(() => connection.waiting() === 1)
+
+      expect(connection.written()).toBe(1)
+
+      harness.send([{ topic: TOPIC, messages: records(0) }]).catch((e) => e)
+      await until(() => harness.manager.state() === ABORTABLE_ERROR)
+
+      connection.answer()
+
+      await expect(written).resolves.toEqual([expect.objectContaining({ partition: 1 })])
+      expect(await waiting).toBe(harness.manager.transaction.armedError())
+      expect(connection.written()).toBe(1)
+      expect(connection.waiting()).toBe(0)
+      expect(log.written).toEqual(['topic-a/1:0@e0'])
+      expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      expect(harness.manager.nextSequence(TOPIC, 2)).toBe(0)
+      await connection.destroy()
+    })
+
     test('a re-send queued before the same answer armed an error state is rejected at once, not after its backoff', async () => {
       let calls = 0
       const harness = createHarness({

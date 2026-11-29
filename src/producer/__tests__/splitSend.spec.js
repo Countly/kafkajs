@@ -612,7 +612,7 @@ describe('Producer > a send larger than one request', () => {
     ['tv1', 'a retry'],
     ['tv2', 'a retry'],
   ])(
-    'a transaction send whose Buffer was transferred fails alone and leaves the transaction abortable: commit rejects, abort succeeds and the next transaction commits, %s, %s',
+    'a transaction send whose Buffer was transferred revokes unwritten siblings and leaves the transaction abortable: commit rejects, abort succeeds and the next transaction commits, %s, %s',
     async (profile, attempt) => {
       jest.useFakeTimers(FAKE_TIME)
       const { log } = await withTime(
@@ -627,11 +627,11 @@ describe('Producer > a send larger than one request', () => {
       Object.setPrototypeOf(value, Buffer.prototype)
       const transfer = () => structuredClone(store, { transfer: [store] })
       if (attempt === 'a retry') {
-        let answered = false
+        let answered = 0
         log.verdict = ({ partition }) => {
-          if (partition !== 1 || answered) return 0
-          answered = true
-          transfer()
+          if (answered >= 2) return 0
+          answered += 1
+          if (partition === 1) transfer()
           return 7
         }
       }
@@ -675,14 +675,11 @@ describe('Producer > a send larger than one request', () => {
       expect(writes).toEqual(
         attempt === 'a retry'
           ? [
-              [0, 1, 0],
+              [0, 1, 7],
               [1, 1, 7],
               [1, 1, 0],
             ]
-          : [
-              [0, 1, 0],
-              [1, 1, 0],
-            ]
+          : [[1, 1, 0]]
       )
       expect(
         cluster

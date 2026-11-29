@@ -324,13 +324,14 @@ const occurrenceOf = (error, batch, logger) => {
 class ProduceAttemptRefused extends Error {}
 
 /**
- * The refusal of an attempt not yet written because the producer turned fatal. It carries the
- * armed error, which the batches of the attempt fail with: they are neither requeued nor retried.
+ * The refusal of an attempt not yet written because the producer turned fatal or the attempt's
+ * transaction armed an error state. It carries the armed error, which the batches of the attempt
+ * fail with: they are neither requeued nor retried.
  */
-class ProduceAttemptFatal extends ProduceAttemptRefused {
-  /** @param {Error} armed the error the producer was made fatal with */
+class ProduceAttemptArmed extends ProduceAttemptRefused {
+  /** @param {Error} armed the error the producer or transaction was armed with */
   constructor(armed) {
-    super('The producer turned fatal before the Produce attempt was written')
+    super('The producer or transaction armed an error before the Produce attempt was written')
     this.armed = armed
   }
 }
@@ -420,9 +421,9 @@ class ProduceAttempt {
    *   loop's also settles every other due delivery
    * @param {number} [maxRequestSize=Infinity] cap checked at transmission
    * @param {import('./generation')} [generation] captured lifecycle; never recaptured
-   * @param {() => (Error|null)} [getFatalError] the error the producer was made fatal with, or null
-   *   while it is not: nothing not yet written may then be written, whatever identity the attempt
-   *   was drained for
+   * @param {() => (Error|null)} [getArmedError] the error the producer or this attempt's
+   *   transaction was armed with, or null while neither is armed: nothing not yet written may then
+   *   be written
    * @param {PartitionOrder} [partitionOrder] shared per-partition unwritten order gate
    */
   constructor(
@@ -431,7 +432,7 @@ class ProduceAttempt {
     expire,
     maxRequestSize = Infinity,
     generation,
-    getFatalError = () => null,
+    getArmedError = () => null,
     partitionOrder
   ) {
     this.deliveries = deliveries.slice()
@@ -439,7 +440,7 @@ class ProduceAttempt {
     this.expire = expire
     this.maxRequestSize = maxRequestSize
     this.generation = generation
-    this.getFatalError = getFatalError
+    this.getArmedError = getArmedError
     this.partitionOrder = partitionOrder
     this.written = false
     this.revoked = null
@@ -490,17 +491,17 @@ class ProduceAttempt {
 
   /**
    * The one decision whether this attempt may still be written, taken at every step before the
-   * frame leaves: a revoked attempt, or one drained before the producer turned fatal, is refused
-   * unwritten (`ProduceAttemptFatal` for the fatal producer, which says what to fail with). At
-   * transmission a frame above `maxRequestSize` is refused, unwritten; a written attempt ends the
-   * size subdivision (`child`) of the batches it carries.
+   * frame leaves: a revoked attempt, or one drained before the producer turned fatal or its
+   * transaction armed an error, is refused unwritten (`ProduceAttemptArmed`, which says what to
+   * fail with). At transmission a frame above `maxRequestSize` is refused, unwritten; a written
+   * attempt ends the size subdivision (`child`) of the batches it carries.
    * @param {number} [frameLength] supplied only at transmission; includes the prefix and header
    * @returns {Error|null} refusal before any write, or null
    */
   guard = (frameLength) => {
-    const fatal = this.getFatalError()
-    if (fatal !== null) {
-      const refusal = new ProduceAttemptFatal(fatal)
+    const armed = this.getArmedError()
+    if (armed !== null) {
+      const refusal = new ProduceAttemptArmed(armed)
       this.revoke(refusal)
       return refusal
     }
@@ -1402,6 +1403,7 @@ class DrainLoop {
           { cause: error }
         )
       )
+      this.#revokeArmed()
     }
   }
 
@@ -1478,10 +1480,39 @@ class DrainLoop {
   }
 
   /**
+   * The armed error forbidding any unwritten attempt of this loop from writing: either the
+   * producer's fatal error (across every identity) or this loop's own armed state (`FATAL_ERROR`
+   * or a transaction's `ABORTABLE_ERROR`).
+   * @returns {Error|null}
+   */
+  #getArmedError = () => this.#getFatalError() ?? this.#eosManager.stateManager.armedError()
+
+  /**
+   * Revokes every unwritten attempt still tracked by this loop once the producer or its
+   * transaction is armed, so an attempt awaiting a custom codec or queued at a broker wakes and
+   * retires with the armed error without writing.
+   * @returns {void}
+   */
+  #revokeArmed() {
+    const armed = this.#getArmedError()
+    if (armed === null) return
+    const refusal = new ProduceAttemptArmed(armed)
+    for (const partitions of this.#queues.values()) {
+      for (const queue of partitions.values()) {
+        for (const delivery of queue) {
+          delivery.currentAttempt?.revoke(refusal)
+        }
+      }
+    }
+  }
+
+  /**
    * Hands one drained set of batches to its broker - after the requests drained before it, so the
    * broker receives them in drain order - and settles them on the answer. Each batch's records are
    * taken over first; a batch whose records cannot be read any more fails alone, before it is
-   * written (`#refuseUnwritten`), and the request carries the others.
+   * written (`#refuseUnwritten`). If that failure armed the producer or its transaction, every
+   * remaining drained batch is also retired unwritten with the armed error; otherwise the request
+   * carries the remaining batches.
    * @param {string} nodeId
    * @param {import('./state/partitionSequencer').PartitionBatch[]} drained
    * @returns {void}
@@ -1493,13 +1524,20 @@ class DrainLoop {
     )
     const batches = [...owned.keys()]
     if (batches.length === 0) return
+    const armed = this.#getArmedError()
+    if (armed !== null) {
+      for (const batch of batches) {
+        this.#refuseUnwritten(manager, batch, armed)
+      }
+      return
+    }
     const attempt = new ProduceAttempt(
       batches.map(deliveryOf),
       this.#getConnectionStatus,
       () => this.#expireDue(Date.now()),
       this.#budget.maxRequestSize,
       this.#generation,
-      this.#getFatalError,
+      this.#getArmedError,
       this.#partitionOrder
     )
     for (const batch of batches) {
@@ -1688,7 +1726,7 @@ class DrainLoop {
         delivery.retire()
         continue
       }
-      if (error instanceof ProduceAttemptFatal) {
+      if (error instanceof ProduceAttemptArmed) {
         this.#refuseUnwritten(manager, batch, error.armed)
       } else if (error instanceof CodecFailure && error.batch === batch) {
         codecFailed = batch
@@ -1832,6 +1870,7 @@ class DrainLoop {
     setDiagnosticMetadata(surfaced, { code: undefined })
     surfaced.cause = error
     manager.arm(surfaced)
+    this.#revokeArmed()
     rejectBatch(batch, surfaced)
   }
 
@@ -1923,6 +1962,7 @@ class DrainLoop {
           manager,
           this.#exhausted(batch, error, delivery) ?? error
         )
+        this.#revokeArmed()
         rejectBatch(batch, delivered, delivered === error ? occurrence : null)
       }
     }
@@ -1945,6 +1985,7 @@ class DrainLoop {
 
     const surfaced = surfaceInTransaction(error)
     manager.arm(surfaced)
+    this.#revokeArmed()
     return surfaced
   }
 
@@ -2901,7 +2942,7 @@ const createSendMessages = ({
         const refused = error instanceof ProduceAttemptRefused
         ended()
         if (generation?.closed) return null
-        if (error instanceof ProduceAttemptFatal) {
+        if (error instanceof ProduceAttemptArmed) {
           sent.forEach((batch) => settle(batch, undefined, error.armed))
           return null
         }
