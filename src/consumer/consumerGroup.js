@@ -316,8 +316,12 @@ module.exports = class ConsumerGroup {
     this.metadataMaxAge = metadataMaxAge
     this.operations = operations
     this.ownership = new GroupOwnership({
-      isStale: (cause) =>
-        isStaleMembershipVerdict({ kind: 'lost', error: cause }, this.kind, this.generationId),
+      isStale: (cause, verdict) =>
+        isStaleMembershipVerdict(
+          verdict ?? { kind: 'lost', error: cause },
+          this.kind,
+          this.generationId
+        ),
     })
     /** @type {import('./rebalanceHooks')|null} awaited callbacks of this run, null without a listener */
     this.rebalanceHooks = rebalanceListener
@@ -519,11 +523,14 @@ module.exports = class ConsumerGroup {
    * The membership is also given the pre-release commit, because a leave at epoch > 0 has to
    * commit before it gives its partitions up and the membership cannot reach an offset manager.
    * @param {{ rebalanceCoordinator: Object, heartbeatManager: Object,
-   *   onHeartbeatFatal?: (error: Error) => void }} deps `onHeartbeatFatal` is forwarded to a
-   *   membership that hands its fatal heartbeat answers to the run
+   *   onHeartbeatFatal?: (error: Error) => void, clearPartitionRetry?: (key: string) => void }} deps
+   *   `onHeartbeatFatal` is forwarded to a membership that hands its fatal heartbeat answers to the
+   *   run; `clearPartitionRetry` drops the runner's handler retry record of a `topic|partition` key
+   *   whose assignment or position this group just replaced
    * @returns {void}
    */
-  attach({ rebalanceCoordinator, heartbeatManager, onHeartbeatFatal }) {
+  attach({ rebalanceCoordinator, heartbeatManager, onHeartbeatFatal, clearPartitionRetry }) {
+    this.clearPartitionRetry = clearPartitionRetry
     this.rebalanceCoordinator = rebalanceCoordinator
     this.groupMembership.attach({
       rebalanceCoordinator,
@@ -712,10 +719,13 @@ module.exports = class ConsumerGroup {
    * fencing learned somewhere other than a heartbeat still leaves the member where the recovery
    * round expects it. Idempotent; a no-op under classic.
    * @param {Error} error
+   * @param {import('./rebalanceCoordinator').Verdict} [verdict] already-bounded verdict, when available
    * @returns {void}
    */
-  onMembershipError(error) {
-    return this.groupMembership.onMembershipError(error)
+  onMembershipError(error, verdict) {
+    return verdict !== undefined
+      ? this.groupMembership.onMembershipError(error, verdict)
+      : this.groupMembership.onMembershipError(error)
   }
 
   /**
@@ -1106,12 +1116,14 @@ module.exports = class ConsumerGroup {
    *
    * @param {{ assignment: Object, userData?: Buffer|null }} result the decoded sync result
    * @param {{ rebuildOffsets?: boolean, lost?: boolean, round?: object, additionHold?: object,
+   *   recover?: <T>(step: () => Promise<T>, stop?: () => unknown) => Promise<T>,
    *   withholdSeq?: number }} [options] `rebuildOffsets: false` selects the incremental apply; it
    *   still builds the first manager, because there is nothing to keep. `lost` marks the LOST
    *   round's apply. `additionHold` is the round's token for the partitions this apply adds: they
    *   are held before they are published and the caller releases the token once its assigned
-   *   callback has returned. `withholdSeq` is the withdrawal count the round began under, the
-   *   round's own by default and the current one without a round
+   *   callback has returned. `recover` is the round's foreground recovery: it retries the metadata
+   *   refresh made before anything is installed. `withholdSeq` is the withdrawal count the round
+   *   began under, the round's own by default and the current one without a round
    * @returns {Promise<import('./groupProtocol/interface').RebalanceResult & { aborted?: true }>}
    *   `aborted` when a withdrawal intervened: before `onAssignment` nothing was installed; when a
    *   withdrawal occurs inside an assigner's `onAssignment` callback (which runs after
@@ -1127,6 +1139,7 @@ module.exports = class ConsumerGroup {
       lost = false,
       round,
       additionHold,
+      recover,
       withholdSeq = round ? round.withholdSeq : this.ownership.withholdSeq,
     } = {}
   ) {
@@ -1134,18 +1147,29 @@ module.exports = class ConsumerGroup {
     const superseded = () =>
       this.ownership.isWithheld && Boolean(this.groupMembership.isResultSuperseded?.(result))
     const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
-    const membershipError = () =>
-      this.kind === 'consumer'
-        ? this.groupMembership.state === 'FATAL'
-          ? this.groupMembership.fatalError
-          : this.groupMembership.state === 'FENCED' || !lost
-            ? this.ownership.lost(this.ownership.token())
-            : null
-        : null
+    const membershipFailure = () => {
+      if (this.kind !== 'consumer') return { error: null, verdict: null }
+      if (this.groupMembership.state === 'FATAL') {
+        return { error: this.groupMembership.fatalError, verdict: null }
+      }
+      if (this.groupMembership.state === 'FENCED' || !lost) {
+        const token = this.ownership.token()
+        const error = this.ownership.lost(token)
+        return error
+          ? { error, verdict: this.ownership.refusalVerdict(token) }
+          : { error: null, verdict: null }
+      }
+      return { error: null, verdict: null }
+    }
+    const membershipError = () => membershipFailure().error
     const check = () => {
-      const error = round?.guard() || membershipError()
+      const guardError = round?.guard()
+      const { error: memberError, verdict: memberVerdict } = guardError
+        ? { error: null, verdict: null }
+        : membershipFailure()
+      const error = guardError || memberError
       if (error) {
-        round?.retire(error)
+        round?.retire(error, guardError ? null : memberVerdict)
         throw error
       }
     }
@@ -1224,16 +1248,20 @@ module.exports = class ConsumerGroup {
 
         // If the consumer is not aware of all assigned partitions, refresh metadata
         // and update the list of partitions per subscribed topic. It's enough to perform
-        // this operation once since refresh metadata will update metadata for all topics
-        const refreshAborted = new Error('Assignment withdrawn')
+        // this operation once since refresh metadata will update metadata for all topics.
+        // Nothing is installed yet, so foreground recovery may retry the refresh alone.
+        const refreshAborted = Object.assign(new Error('Assignment withdrawn'), {
+          retriable: false,
+        })
         const refreshGuard = () =>
           round?.guard() ||
           membershipError() ||
           (withdrawn() || superseded()
             ? this.ownership.refusal(this.ownership.token()) || refreshAborted
             : null)
+        const refresh = () => this.cluster.refreshMetadata({ guard: refreshGuard })
         try {
-          await this.cluster.refreshMetadata({ guard: refreshGuard })
+          await (recover ? recover(refresh, refreshGuard) : refresh())
         } catch (error) {
           check()
           if (withdrawn() || superseded()) return aborted()
@@ -1442,9 +1470,10 @@ module.exports = class ConsumerGroup {
     // Wholesale in both branches: its members are broker node ids, not partitions.
     this.validationUnusableLogged.clear()
 
+    const previousAcquisitions = rebuildOffsets ? this.acquired : null
     if (rebuildOffsets) {
       this.retireAcquisitions()
-      this.acquired.clear()
+      this.acquired = new Map()
       this.haltedPartitions.clear()
     }
     for (const { topic, partitions } of revoked) {
@@ -1453,6 +1482,7 @@ module.exports = class ConsumerGroup {
         const acquired = this.acquired.get(key)
         if (acquired) acquired.retired = true
         this.acquired.delete(key)
+        if (!rebuildOffsets) this.clearPartitionRetry?.(key)
         this.haltedPartitions.delete(key)
         this.seekOffset.pop(topic, partition)
       }
@@ -1462,8 +1492,11 @@ module.exports = class ConsumerGroup {
         const key = `${topic}|${partition}`
         if (!this.acquired.has(key)) {
           const acquiredAt = (this.lastAcquiredAt = ++this.acquireClock)
+          const previous = previousAcquisitions?.get(key)
           this.acquired.set(key, {
             acquiredAt,
+            assignmentToken: previous?.assignmentToken ?? Symbol('partition retry position'),
+            positionChangedAt: previous?.positionChangedAt ?? 0,
             changedAt: acquiredAt,
             recreatedAt: 0,
             soughtAt: 0,
@@ -1473,6 +1506,11 @@ module.exports = class ConsumerGroup {
             this.markSought(topic, partition)
           }
         }
+      }
+    }
+    if (previousAcquisitions && this.clearPartitionRetry) {
+      for (const key of previousAcquisitions.keys()) {
+        if (!this.acquired.has(key)) this.clearPartitionRetry(key)
       }
     }
     if (additionHold) {
@@ -1716,6 +1754,7 @@ module.exports = class ConsumerGroup {
     // Pinned before the round's first await and kept through its retries and its apply.
     const pin = this.subscription?.pin() ?? null
     let retired = null
+    let retiredVerdict = null
     let issued = false
     let currentAttempt = leaderAttempt
     const round = {
@@ -1767,10 +1806,17 @@ module.exports = class ConsumerGroup {
           : this.roundContext !== round || performance.now() >= roundDeadlineAt
             ? expired
             : null),
-      /** @param {Error} [error] terminal reason; first reason wins @returns {void} */
-      retire: (error = expired) => {
+      /** @returns {import('./rebalanceCoordinator').Verdict|null} the latched retirement verdict */
+      retiredVerdict: () => retiredVerdict,
+      /**
+       * @param {Error} [error] terminal reason; first reason wins
+       * @param {import('./rebalanceCoordinator').Verdict|null} [verdict] bounded verdict latched with the first reason
+       * @returns {void}
+       */
+      retire: (error = expired, verdict = null) => {
         if (retired) return
         retired = error
+        retiredVerdict = verdict
         if (pin) this.subscription.abandon(pin)
         fence.close(error)
         for (const reject of waiters) reject(error)
@@ -2082,9 +2128,11 @@ module.exports = class ConsumerGroup {
 
   /**
    * @param {import("../../types").TopicPartitionOffset & { leaderEpoch?: number }} topicPartitionOffset
+   * @returns {boolean} whether the offset was recorded (`false` when the partition is no longer
+   *   owned)
    */
   resolveOffset({ topic, partition, offset, leaderEpoch }) {
-    this.offsetManager.resolveOffset({ topic, partition, offset, leaderEpoch })
+    return this.offsetManager.resolveOffset({ topic, partition, offset, leaderEpoch })
   }
 
   /**
@@ -2158,8 +2206,24 @@ module.exports = class ConsumerGroup {
    * @returns {void}
    */
   markChanged(topic, partition) {
-    const acquired = this.acquired.get(`${topic}|${partition}`)
-    if (acquired) acquired.changedAt = ++this.acquireClock
+    const key = `${topic}|${partition}`
+    const acquired = this.acquired.get(key)
+    if (!acquired) return
+    acquired.changedAt = ++this.acquireClock
+    this.replaceRetryPosition(key, acquired, acquired.changedAt)
+  }
+
+  /**
+   * Gives the new log position its own retry identity and invalidates the old position at once.
+   * @param {string} key the partition key
+   * @param {import('./handlerContext').Acquisition} acquired the current acquisition
+   * @param {number} clock when the position changed
+   * @returns {void}
+   */
+  replaceRetryPosition(key, acquired, clock) {
+    acquired.positionChangedAt = clock
+    acquired.assignmentToken = Symbol('partition retry position')
+    this.clearPartitionRetry?.(key)
   }
 
   /**
@@ -2179,6 +2243,7 @@ module.exports = class ConsumerGroup {
     const acquired = this.acquired.get(key)
     if (!acquired) return
     acquired.soughtAt = this.lastSoughtAt = ++this.acquireClock
+    this.replaceRetryPosition(key, acquired, acquired.soughtAt)
   }
 
   /**
@@ -2367,6 +2432,7 @@ module.exports = class ConsumerGroup {
     const acquired = this.acquired.get(key)
     if (!acquired) return
     acquired.changedAt = acquired.recreatedAt = ++this.acquireClock
+    this.replaceRetryPosition(key, acquired, acquired.recreatedAt)
   }
 
   pause(topicPartitions) {

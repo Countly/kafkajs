@@ -20,8 +20,9 @@ const {
   stampGeneration,
   stampOwnership,
   obsoleteOwnership,
+  isObsoleteVerdict,
   learnOwnershipLoss,
-  rebalanceAction,
+  resolveRebalanceAction,
   assignmentChangedError,
   consumerStoppingError,
   joinDeadlineError,
@@ -1803,21 +1804,39 @@ module.exports = class ConsumerGroupProtocol {
    * verdict look stale and be dropped, leaving a member that sends nothing and never rejoins. The
    * rejoin zeroes it when it consumes the verdict.
    * @param {Error} error
+   * @param {import('../rebalanceCoordinator').Verdict} [verdict] already-bounded verdict, when available
    * @returns {void}
    */
-  onMembershipError(error) {
+  onMembershipError(error, verdict) {
+    if (verdict) {
+      if (isObsoleteVerdict(this.ownership, verdict)) return
+      learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.MEMBERSHIP, 'consumer', verdict)
+
+      const fatal =
+        typeof verdict.fatal === 'boolean' ? verdict.fatal : isConsumerProtocolFatal(error)
+      if (verdict.kind === 'lost' && !fatal) {
+        this.transitionToFenced(error)
+        return
+      }
+
+      if (fatal) {
+        this.transitionToFatal(error)
+      }
+      return
+    }
+
     if (obsoleteOwnership(this.ownership, error)) return
+    const resolved = resolveRebalanceAction(error, REBALANCE_PATHS.MEMBERSHIP, {
+      kind: 'consumer',
+    })
     learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.MEMBERSHIP, 'consumer')
 
-    if (
-      rebalanceAction(error, REBALANCE_PATHS.MEMBERSHIP, { kind: 'consumer' }).action === 'lost' &&
-      !isConsumerProtocolFatal(error)
-    ) {
+    if (resolved?.action === 'lost' && !resolved.fatal) {
       this.transitionToFenced(error)
       return
     }
 
-    if (isConsumerProtocolFatal(error)) {
+    if (resolved?.fatal ?? isConsumerProtocolFatal(error)) {
       this.transitionToFatal(error)
     }
   }

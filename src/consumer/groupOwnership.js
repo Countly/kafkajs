@@ -3,8 +3,8 @@ const Generation = require('../producer/generation')
 
 const ASSIGNMENT_REFUSED = 'assignment-refused'
 
-/** @returns {{cause: Error|null, withheld: Error|null, holders: number}} a fresh identity's state */
-const freshState = () => ({ cause: null, withheld: null, holders: 0 })
+/** @returns {{cause: Error|null, verdict: object|null, withheld: Error|null, holders: number}} a fresh identity's state */
+const freshState = () => ({ cause: null, verdict: null, withheld: null, holders: 0 })
 
 /**
  * The one owner of a member's ownership authority. Work started under it may change or publish
@@ -32,7 +32,9 @@ class GroupOwnership {
     this.isStale = isStale
     this.current = 0
     this.permanent = null
-    this.states = new Map([[0, freshState()]])
+    this.permanentVerdict = null
+    this.currentState = freshState()
+    this.states = new Map([[0, this.currentState]])
     /** @type {Generation|null} the terminal fence of the run the fetch authority closes with */
     this.runFence = null
     this.releaseAuthority = () => {}
@@ -41,6 +43,15 @@ class GroupOwnership {
     this.withholdSeq = 0
     /** Whether the assignment is withheld and no usable install or new run came since. */
     this.isWithheld = false
+  }
+
+  /**
+   * Whether the current membership is refused: the allocation-free form of
+   * `refusal(token())` for a per-record check.
+   * @returns {boolean}
+   */
+  refused() {
+    return Boolean(this.currentState.cause || this.permanent || this.currentState.withheld)
   }
 
   /**
@@ -104,12 +115,16 @@ class GroupOwnership {
    * an answer about a generation the member no longer holds (Java's `generationUnchanged()`).
    * @param {Error} cause the loss, including a synthetic poll-expiry error
    * @param {number} token the failing operation's identity
+   * @param {object} [verdict] already-bounded verdict attribution, when available
    * @returns {void}
    */
-  lose(cause, token) {
-    if (token !== this.current || this.isStale(cause)) return
+  lose(cause, token, verdict = null) {
+    if (token !== this.current || this.isStale(cause, verdict)) return
     const state = this.states.get(token)
-    if (!state.cause) state.cause = cause
+    if (!state.cause) {
+      state.cause = cause
+      state.verdict = verdict ?? null
+    }
   }
 
   /**
@@ -134,12 +149,14 @@ class GroupOwnership {
    * @private
    * @param {Error} cause the fatal loss
    * @param {number} token the failing operation's identity
+   * @param {object} [verdict] already-bounded verdict attribution, when available
    * @returns {void}
    */
-  abandon(cause, token) {
+  abandon(cause, token, verdict = null) {
     if (token !== this.current) return
-    this.lose(cause, token)
+    this.lose(cause, token, verdict)
     this.permanent = cause
+    this.permanentVerdict = verdict ?? null
   }
 
   /**
@@ -154,8 +171,20 @@ class GroupOwnership {
     const previous = this.states.get(this.current)
     if (previous.holders === 0) this.states.delete(this.current)
     this.current += 1
-    this.states.set(this.current, freshState())
+    this.currentState = freshState()
+    this.states.set(this.current, this.currentState)
     return this.current
+  }
+
+  /**
+   * Returns the bounded verdict latched alongside the loss for `token`, when available.
+   * @param {number} [token=this.current] the operation's immutable identity
+   * @returns {object|null}
+   */
+  refusalVerdict(token = this.current) {
+    const state = this.states.get(token)
+    if (state?.cause) return state.verdict ?? null
+    return this.permanent ? this.permanentVerdict : null
   }
 
   /**
