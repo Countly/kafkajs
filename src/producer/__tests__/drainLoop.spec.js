@@ -1299,10 +1299,9 @@ describe('Producer > the idempotent drain loop', () => {
       const log = createPartitionLog()
       const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
       const cluster = createFakeCluster({ partitions: 3 })
-      let nextEpoch = 0
-      cluster.broker.initProducerId.mockImplementation(async () => ({
+      cluster.broker.initProducerId.mockImplementation(async ({ producerEpoch = -1 } = {}) => ({
         producerId: '1000',
-        producerEpoch: nextEpoch++,
+        producerEpoch: producerEpoch + 1,
       }))
       cluster.findBroker.mockImplementation(async () => connection.broker)
       const { producer } = bufferedProducer({

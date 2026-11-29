@@ -540,7 +540,7 @@ describe('Producer > a send larger than one request', () => {
       const { log } = await withTime(
         start(
           { topics: [{ name: TOPIC, leaders: [0, 0] }] },
-          { ...path, linger: LINGER_UNTIL_FLUSHED }
+          { ...path, linger: LINGER_UNTIL_FLUSHED, deliveryTimeout: 120000 }
         )
       )
       const expected = new Map()
@@ -618,7 +618,11 @@ describe('Producer > a send larger than one request', () => {
       const { log } = await withTime(
         start(
           { topics: [{ name: TOPIC, leaders: [0, 0] }], profile },
-          { transactionalId: 'transferred-buffer', linger: LINGER_UNTIL_FLUSHED }
+          {
+            transactionalId: 'transferred-buffer',
+            linger: LINGER_UNTIL_FLUSHED,
+            deliveryTimeout: 120000,
+          }
         )
       )
       const store = new ArrayBuffer(4)
