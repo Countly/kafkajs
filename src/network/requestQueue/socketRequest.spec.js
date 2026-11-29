@@ -116,6 +116,79 @@ describe('Network > SocketRequest', () => {
     })
   })
 
+  describe('#matchesOwner', () => {
+    it('matches a single owner or batched owner array and ignores unowned requests', () => {
+      const ownerG = Symbol('G')
+      const ownerH = Symbol('H')
+      const unowned = createSocketRequest({ send: sendRequest, timeout: timeoutHandler })
+      const ownedByG = createSocketRequest({
+        send: sendRequest,
+        timeout: timeoutHandler,
+        owner: ownerG,
+      })
+      const batched = createSocketRequest({
+        send: sendRequest,
+        timeout: timeoutHandler,
+        owner: [ownerG, ownerH],
+      })
+
+      expect(unowned.owner).toBeNull()
+      expect(unowned.matchesOwner(ownerG)).toBe(false)
+      expect(unowned.matchesOwner(null)).toBe(false)
+      expect(ownedByG.matchesOwner(ownerG)).toBe(true)
+      expect(ownedByG.matchesOwner(ownerH)).toBe(false)
+      expect(ownedByG.matchesOwner(null)).toBe(false)
+      expect(batched.matchesOwner(ownerG)).toBe(true)
+      expect(batched.matchesOwner(ownerH)).toBe(true)
+      expect(batched.matchesOwner(Symbol('other'))).toBe(false)
+    })
+
+    it('clears owner identity when completed or rejected', () => {
+      const ownerG = Symbol('G')
+      const completedReq = createSocketRequest({
+        send: sendRequest,
+        timeout: timeoutHandler,
+        owner: ownerG,
+      })
+      completedReq.send()
+      completedReq.completed({ size, payload })
+      expect(completedReq.owner).toBeNull()
+      expect(completedReq.matchesOwner(ownerG)).toBe(false)
+
+      const rejectedReq = createSocketRequest({
+        send: sendRequest,
+        timeout: timeoutHandler,
+        owner: ownerG,
+      })
+      rejectedReq.rejected(new Error('revoked'))
+      expect(rejectedReq.owner).toBeNull()
+      expect(rejectedReq.matchesOwner(ownerG)).toBe(false)
+    })
+
+    it('snapshots a batched owner array at construction so caller mutations cannot alter ownership', () => {
+      const ownerG = Symbol('G')
+      const ownerH = Symbol('H')
+      const ownerJ = Symbol('J')
+      const ownerK = Symbol('K')
+      const owners = [ownerG, ownerH]
+
+      const batched = createSocketRequest({
+        send: sendRequest,
+        timeout: timeoutHandler,
+        owner: owners,
+      })
+
+      owners[0] = ownerJ
+      owners.push(ownerK)
+
+      expect(Object.isFrozen(batched.owner)).toBe(true)
+      expect(batched.matchesOwner(ownerG)).toBe(true)
+      expect(batched.matchesOwner(ownerH)).toBe(true)
+      expect(batched.matchesOwner(ownerJ)).toBe(false)
+      expect(batched.matchesOwner(ownerK)).toBe(false)
+    })
+  })
+
   describe('instrumentation events', () => {
     let emitter, removeListener, eventCalled
 

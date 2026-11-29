@@ -2,6 +2,7 @@ const describeThrown = require('../network/describeThrown')
 const { inspect } = require('util')
 const createRetry = require('../retry')
 const Generation = require('./generation')
+const DeliveryCallbacks = require('./deliveryCallbacks')
 const { MAX_DELAY } = require('./deadline')
 const { CONNECTION_STATUS } = require('../network/connectionStatus')
 const { UniformStickyPartitioner } = require('./partitioners/')
@@ -10,6 +11,7 @@ const RackPreference = require('./partitioners/rackPreference')
 const InstrumentationEventEmitter = require('../instrumentation/emitter')
 const createEosManager = require('./eosManager')
 const createMessageProducer = require('./messageProducer')
+const { connectionStatusError } = require('./sendMessages')
 const Idempotence = require('./idempotence')
 const { Admission } = require('./state/admission')
 const { RequestBudget } = require('./state/recordSize')
@@ -21,6 +23,7 @@ const {
   KafkaJSTimeout,
   KafkaJSTransactionAbortableError,
 } = require('../errors')
+const { diagnosticMetadataOf } = require('../errorMetadata')
 const {
   IN_TRANSACTION,
   READY,
@@ -55,12 +58,23 @@ const endedTransactionError = () =>
   new KafkaJSNonRetriableError('Cannot continue to use transaction once ended')
 
 /**
- * The code a warning names for a failed commit: the error's own, or else its cause's, which is the
- * Kafka error code of the answer an armed error wraps.
+ * The code a warning names for a failed commit or abort: trusted diagnostic metadata carried on
+ * library-built internal failures takes precedence (so an untrusted `cause` is never inspected),
+ * falling back safely to the error's own code or its cause's code.
  * @param {Error} error
  * @returns {number|string|undefined}
  */
-const codeOf = (error) => error.code ?? error.cause?.code
+const codeOf = (error) => {
+  const trusted = diagnosticMetadataOf(error)
+  if (trusted !== undefined) {
+    return trusted.code
+  }
+  try {
+    return error?.code ?? error?.cause?.code
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * The `timeout` of a `flush` or `disconnect` call, validated before the call changes anything.
@@ -98,11 +112,14 @@ const timeoutOf = (options, ignoreNonObject) => {
 
 /**
  * The accumulator's, the delivery deadline's and the buffer's defaults: the Java client's 4.x
- * `linger.ms`, `batch.size`, `delivery.timeout.ms`, `buffer.memory` and `max.block.ms`.
+ * `batch.size`, `delivery.timeout.ms`, `buffer.memory` and `max.block.ms`. `linger` is 0, not the
+ * Java client's 5 ms: `send` returns one promise, so a wait on every lone send would add its full
+ * length to an awaited send, as in kafkajs 2.2.4. Sends made in one turn of the event loop still
+ * merge, and an idempotent producer gathers a partition's next batch behind the one in flight.
  * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/ProducerConfig.java
  */
 const DEFAULTS = Object.freeze({
-  linger: 5,
+  linger: 0,
   batchSize: 16384,
   deliveryTimeout: 120000,
   bufferMemory: 33554432,
@@ -149,7 +166,7 @@ const definedKeys = (options) =>
  *   or `acks` an error instead of a reason to turn idempotence off with a warning
  * @param {string} [params.transactionalId]
  * @param {number} [params.transactionTimeout]
- * @param {number} [params.linger=5] ms a batch waits for more records; 0 sends it at once
+ * @param {number} [params.linger=0] ms a batch waits for more records; 0 sends it at once
  * @param {number} [params.batchSize=16384] bytes of keys and values at which a batch is sent
  * @param {{ gzip?: number, zstd?: number }} [params.compressionLevels] per-codec levels
  * @param {number} [params.deliveryTimeout] ms one send may take, retries included; past it the
@@ -250,6 +267,35 @@ const createProducer = ({
     createPartitioner ??
     UniformStickyPartitioner({ stickyBytes: batchSize, adaptive: DEFAULTS.adaptive })
   )()
+  const callbacks = new DeliveryCallbacks()
+
+  /**
+   * Refuses callback reentry while preserving the promise the operation normally returns.
+   * @param {Function} operation
+   * @returns {Function}
+   */
+  const guardCallback =
+    (operation) =>
+    (...args) => {
+      try {
+        callbacks.check()
+      } catch (error) {
+        return Promise.reject(error)
+      }
+      return operation(...args)
+    }
+
+  /**
+   * Refuses callback reentry into a synchronous operation.
+   * @param {Function} operation
+   * @returns {Function}
+   */
+  const guardSync =
+    (operation) =>
+    (...args) => {
+      callbacks.check()
+      return operation(...args)
+    }
   const requestBudget = new RequestBudget({ maxRequestSize, clientId, transactionalId })
   // The retry options the producer was given, and no others: the requests of the transaction
   // protocol retry with these and the retrier's defaults.
@@ -316,6 +362,8 @@ const createProducer = ({
     instrumentationEmitter,
     INITIALIZED,
     getGeneration,
+    fatalRefusal: () => fatalRefusal(),
+    callbacks,
   })
   const { send, sendBatch, ensureInitialized, depthOf } = ownMessageProducer
 
@@ -336,15 +384,22 @@ const createProducer = ({
   /**
    * Refuses work if either identity is fatal, preserving the armed object and its cause.
    * Cleanup and event observations remain usable; reconnect never resets fatal state.
-   * @returns {void} when neither identity is fatal
+   * @returns {Error|null} the armed fatal error, or null
    * @throws {import('../errors').KafkaJSApplicationRecoverableError} the armed fatal error
    */
-  const throwIfFatal = () => {
+  const fatalRefusal = () => {
     for (const manager of [idempotentEosManager, transactionalEosManager]) {
       if (manager?.stateManager.state() === 'FATAL_ERROR') {
-        throw manager.stateManager.transaction.armedError()
+        return manager.stateManager.transaction.armedError()
       }
     }
+    return null
+  }
+
+  /** @returns {void} @throws {Error} the producer's armed fatal error */
+  const throwIfFatal = () => {
+    const error = fatalRefusal()
+    if (error) throw error
   }
 
   /**
@@ -355,16 +410,15 @@ const createProducer = ({
    * @returns {(...args: any[]) => Promise<any>} guarded operation, forwarding arguments and result
    * @throws {Error} through the returned promise; the armed error or the operation's error
    */
-  const guardFatal =
-    (operation) =>
-    (...args) => {
+  const guardFatal = (operation) =>
+    guardCallback((...args) => {
       try {
         throwIfFatal()
       } catch (error) {
         return Promise.reject(error)
       }
       return operation(...args)
-    }
+    })
 
   attachBuiltIn(partitioner, {
     loadOf: (topic, partition) =>
@@ -506,6 +560,7 @@ const createProducer = ({
         instrumentationEmitter,
         INITIALIZED,
         getGeneration,
+        callbacks,
       })
     const { stateManager } = transactionalEosManager
 
@@ -551,8 +606,6 @@ const createProducer = ({
     lifecycle.check()
     throwIfFatal()
 
-    const { send: sendTxn, sendBatch: sendBatchTxn } = transactionalMessageProducer
-
     let transactionDidEnd = false
     endPrevious()
     endPrevious = () => {
@@ -577,32 +630,38 @@ const createProducer = ({
     }
 
     /**
-     * Wraps `send`, `sendBatch` or `sendOffsets`: refused once the transaction has ended, with the
-     * armed error while it can only be aborted or the producer is unusable, while its commit is
-     * pending, and once it is ending.
+     * The one eligibility rule of the transaction's operations: refused once the transaction has
+     * ended, with the armed error while it can only be aborted or the producer is unusable, while
+     * its commit is pending, and once it is ending. Asked when an operation is called and again,
+     * for a send and for `sendOffsets`, once everything the caller gave has been read: a getter or
+     * conversion of the caller's can end the transaction, and no state may change for a call that
+     * is then refused.
      * @param {string} method the name the pending-commit error gives the call
-     * @param {Function} fn
-     * @returns {Function}
+     * @returns {?Error} why the operation is refused now; null when it may go on
      */
-    const transactionGuard =
-      (method, fn) =>
-      (...args) => {
-        if (transactionDidEnd) {
-          return Promise.reject(endedTransactionError())
-        }
-        const state = stateManager.state()
-        if (isArmed(state)) {
-          return Promise.reject(stateManager.transaction.armedError())
-        }
-        if (stateManager.transaction.commitPending()) {
-          return Promise.reject(TransactionState.pendingCommitError(method))
-        }
-        if (ending !== null || state !== IN_TRANSACTION) {
-          return Promise.reject(endedTransactionError())
-        }
-
-        return track(fn(...args))
+    const refusalOf = (method) => {
+      if (transactionDidEnd) {
+        return endedTransactionError()
       }
+      const state = stateManager.state()
+      if (isArmed(state)) {
+        return stateManager.transaction.armedError()
+      }
+      if (stateManager.transaction.commitPending()) {
+        return TransactionState.pendingCommitError(method)
+      }
+      return ending !== null || state !== IN_TRANSACTION ? endedTransactionError() : null
+    }
+
+    const { send: sendTxn, sendBatch: sendBatchTxn } = transactionalMessageProducer.sendersWith(
+      refusalOf,
+      track
+    )
+
+    /** @returns {Error|null} refusal of captured transactional offsets before any fence is taken */
+    const offsetRefusal = () =>
+      refusalOf('sendOffsets') ??
+      connectionStatusError(isClosing() ? CONNECTION_STATUS.DISCONNECTING : connectionStatus)
 
     /**
      * Ends the transaction once its own operations have settled. A `commit()` or `abort()` called
@@ -629,13 +688,15 @@ const createProducer = ({
     }
 
     /**
-     * Abort the ongoing transaction: rejects the batches still queued - accumulated ones
-     * included, and a send whose join a record accessor interrupted with this abort - waits for
-     * the rest of the transaction's operations, then aborts it. It ends the
-     * transaction even when the abort fails, unless the producer is unusable. A rejected batch
-     * that was already sent once leaves its sequence spent, so the abort then moves the producer
-     * to a new epoch (see `abort()` on the eosManager). Called while a `commit()` of the
-     * transaction is under way, it rejects no batch and waits for the commit: the commit keeps
+     * Abort the ongoing transaction, open or already abort-only: revokes the requests not yet
+     * written and rejects their batches at once (a custom codec still compressing one is never
+     * waited for), rejects the batches still queued - accumulated ones included, and a send whose
+     * join a record accessor interrupted with this abort - then waits for the rest of the
+     * transaction's operations, then aborts it. It ends the transaction even when the abort fails,
+     * unless the producer is unusable. A rejected batch that was already sent once leaves its
+     * sequence spent, so the abort then moves the producer to a new epoch (see `abort()` on the
+     * eosManager). Called while a `commit()` of the transaction is under way, it rejects no batch
+     * and waits for the commit: the commit keeps
      * every record, and the abort is refused if the commit ended the transaction. `disconnect()`
      * calls it for a transaction left open.
      *
@@ -645,19 +706,28 @@ const createProducer = ({
      *   unusable
      */
     const abort = () => {
+      if (transactionDidEnd) return Promise.reject(endedTransactionError())
+      const droppedError = new KafkaJSTransactionAbortableError(
+        'The transaction was aborted while this batch was waiting to be sent'
+      )
+      // This abort owns the transaction's unwritten work, open or already abort-only, unless a
+      // commit or another abort of it is under way.
+      const owns = () => {
+        const state = stateManager.state()
+        return ending === null && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
+      }
+      const revoked = owns() ? transactionalMessageProducer.abortUnwritten(droppedError) : []
       // The accumulated batches join the queue, so the abort rejects them with the rest.
       transactionalMessageProducer.flush()
       let dropped = []
-      if (ending === null && stateManager.state() === IN_TRANSACTION) {
-        const error = new KafkaJSTransactionAbortableError(
-          'The transaction was aborted while this batch was waiting to be sent'
-        )
+      if (owns()) {
         // A send this abort interrupted while it joined its batches, from a record accessor, is
         // dropped with them rather than written after them.
-        transactionalMessageProducer.abortJoins(error)
-        dropped = stateManager.sequencer.abortQueued(error)
+        transactionalMessageProducer.abortJoins(droppedError)
+        dropped = stateManager.sequencer.abortQueued(droppedError)
       }
-      const droppedSequences = dropped.some(({ firstSequence }) => firstSequence !== null)
+      const droppedSequences =
+        revoked.length > 0 || dropped.some(({ firstSequence }) => firstSequence !== null)
       const ended = endWith(() => transactionalEosManager.abort({ droppedSequences }))
       transactionalMessageProducer.flush(ended)
       return ended
@@ -667,9 +737,9 @@ const createProducer = ({
     const isActive = () => transactionalEosManager.isInTransaction() && !transactionDidEnd
 
     return {
-      sendBatch: transactionGuard('sendBatch', sendBatchTxn),
-      send: transactionGuard('send', sendTxn),
-      abort,
+      sendBatch: guardCallback(sendBatchTxn),
+      send: guardCallback(sendTxn),
+      abort: guardCallback(abort),
       /**
        * Commit the ongoing transaction, once every send and `sendOffsets` of it has settled. The
        * transaction's accumulated batches are sent at once rather than after their `linger`, and so
@@ -686,7 +756,7 @@ const createProducer = ({
        *   or `PRODUCER_FENCED` (90), depending on the transaction version and on whether the broker
        *   has KAFKA-20785 (fixed in 4.3.2 and 4.5.0); replace the producer
        */
-      commit: () => {
+      commit: guardCallback(() => {
         if (transactionDidEnd) {
           return Promise.reject(endedTransactionError())
         }
@@ -696,7 +766,7 @@ const createProducer = ({
           )
         }
         return committing
-      },
+      }),
       /**
        * Sends a list of specified offsets to the consumer group coordinator, and also marks those
        * offsets as part of the current transaction. Takes the consumer's `consumerGroupMetadata`
@@ -707,17 +777,12 @@ const createProducer = ({
        * @throws {KafkaJSNonRetriableError} If transaction has ended, or when both or neither of
        *   `consumerGroupMetadata` and `consumerGroupId` are given
        */
-      sendOffsets: transactionGuard(
-        'sendOffsets',
-        async ({ consumerGroupMetadata, consumerGroupId, topics }) => {
-          await transactionalEosManager.sendOffsets({
-            consumerGroupMetadata,
-            consumerGroupId,
-            topics,
-          })
-        }
+      sendOffsets: guardCallback((request) =>
+        transactionalEosManager.gateOffsets({ refusalOf: offsetRefusal, track }, () =>
+          transactionalEosManager.sendOffsets(request)
+        )
       ),
-      isActive,
+      isActive: guardSync(isActive),
     }
   }
 
@@ -725,6 +790,19 @@ const createProducer = ({
    * @returns {Object} logger
    */
   const getLogger = () => logger
+
+  /**
+   * Logs a best-effort warning during shutdown without allowing warning construction or logging
+   * to interrupt cleanup.
+   * @param {() => [string, object]} build
+   * @returns {void}
+   */
+  const warnSafely = (build) => {
+    try {
+      const [message, details] = build()
+      logger.warn(message, details)
+    } catch {}
+  }
 
   /**
    * Settles the transaction's commit before the connections close, as the Java producer's close
@@ -753,12 +831,12 @@ const createProducer = ({
     try {
       await commit
     } catch (error) {
-      logger.warn(
-        error.retriable
+      warnSafely(() => [
+        error?.retriable
           ? 'Disconnecting with the commit unconfirmed; the transaction coordinator completes or aborts the transaction'
           : 'The commit failed while the producer was disconnecting',
-        { transactionalId, code: codeOf(error), error: error.message }
-      )
+        { transactionalId, code: codeOf(error), error: describeThrown(error) },
+      ])
     }
   }
 
@@ -792,11 +870,10 @@ const createProducer = ({
         await lastTransaction.ending()
       }
     } catch (error) {
-      logger.warn('Aborting the open transaction failed while the producer was disconnecting', {
-        transactionalId,
-        code: codeOf(error),
-        error: error.message,
-      })
+      warnSafely(() => [
+        'Aborting the open transaction failed while the producer was disconnecting',
+        { transactionalId, code: codeOf(error), error: describeThrown(error) },
+      ])
     }
   }
 
@@ -818,11 +895,15 @@ const createProducer = ({
       }
       if (lifecycle.closed) return
       await abortOpenTransaction()
-      transactionalEosManager?.stateManager.offsets.release()
     } catch (error) {
-      logger.warn('The producer could not finish delivering while it was disconnecting', {
-        error: error.message,
-      })
+      warnSafely(() => [
+        'The producer could not finish delivering while it was disconnecting',
+        { error: describeThrown(error) },
+      ])
+    } finally {
+      if (!lifecycle.closed) {
+        transactionalEosManager?.stateManager.offsets.release()
+      }
     }
   }
 
@@ -902,8 +983,15 @@ const createProducer = ({
     }
   }
 
+  const telemetryMethods = telemetry?.methods()
   return {
-    ...telemetry?.methods(),
+    ...(telemetryMethods && {
+      clientInstanceId: guardCallback(telemetryMethods.clientInstanceId),
+      registerMetricForSubscription: guardSync(telemetryMethods.registerMetricForSubscription),
+      unregisterMetricFromSubscription: guardSync(
+        telemetryMethods.unregisterMetricFromSubscription
+      ),
+    }),
     /**
      * Connects the producer, starting a new lifecycle after a close: it first joins a close still
      * under way, and opens no connection while that close owns the cleanup. A `disconnect()`
@@ -957,7 +1045,7 @@ const createProducer = ({
      * @throws {import('../errors').KafkaJSApplicationRecoverableError} as a rejection, once the
      *   producer is unusable, for valid options and whatever is unsettled
      */
-    flush: (options) => {
+    flush: guardCallback((options) => {
       let timeout
       try {
         timeout = timeoutOf(options, false)
@@ -982,7 +1070,7 @@ const createProducer = ({
         timer = setTimeout(() => reject(new KafkaJSTimeout('Producer flush timed out')), timeout)
         until.then(() => resolve())
       }).finally(() => clearTimeout(timer))
-    },
+    }),
     /**
      * Disconnects the producer. It first delivers every batch still lingering, its own and its
      * transaction's, and the sends begun before it, refusing new sends meanwhile; nothing
@@ -1005,7 +1093,7 @@ const createProducer = ({
      * @throws {KafkaJSInvalidConfigurationError} as a rejection, before anything changes, for an
      *   options object whose `timeout` is not valid
      */
-    disconnect: (options) => {
+    disconnect: guardCallback((options) => {
       const startedAt = Date.now()
       let timeout
       try {
@@ -1015,36 +1103,42 @@ const createProducer = ({
       }
 
       closeRequests++
-      if (closing !== null) return closing
       if (closed) return Promise.resolve()
-      closing = close(startedAt, timeout)
-      return closing
-    },
+      if (closing !== null) return closing
+      let resolve, reject
+      const promise = new Promise((done, failed) => {
+        resolve = done
+        reject = failed
+      })
+      closing = promise
+      close(startedAt, timeout).then(resolve, reject)
+      return promise
+    }),
     /**
      * @returns {boolean} whether the producer sends idempotently; false once a configuration
      *   that does not allow it has turned idempotence off
      */
-    isIdempotent: () => idempotence.isEnabled(),
+    isIdempotent: guardSync(() => idempotence.isEnabled()),
     events,
-    on,
+    on: guardSync(on),
     /**
      * @param {object} request send options
      * @returns {Promise<*>} metadata
      * @throws {Error} a delivery error or the producer's armed fatal error
      */
-    send: guardFatal(send),
+    send: guardCallback(send),
     /**
      * @param {object} request batch options
      * @returns {Promise<*>} metadata
      * @throws {Error} a delivery error or the producer's armed fatal error
      */
-    sendBatch: guardFatal(sendBatch),
+    sendBatch: guardCallback(sendBatch),
     /**
      * @returns {Promise<object>} new transaction
      * @throws {Error} a transaction error or the producer's armed fatal error
      */
     transaction: guardFatal(transaction),
-    logger: getLogger,
+    logger: guardSync(getLogger),
   }
 }
 

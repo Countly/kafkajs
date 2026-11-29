@@ -1,5 +1,6 @@
 const Long = require('../../utils/long')
 const Fifo = require('../../utils/fifo')
+const { toPrimitive, isObject, NO_PRIMITIVE } = require('../../utils/toPrimitive')
 const {
   KafkaJSApplicationRecoverableError,
   KafkaJSDeliveryTimeout,
@@ -10,6 +11,7 @@ const {
 const { Deadline, ExpiryTimer, MAX_DELAY } = require('../deadline')
 const { Admission } = require('./admission')
 const JoinOrder = require('./joinOrder')
+const { projectionsOf, deliverRecords, markCustomTimestamp } = require('./recordErrors')
 const {
   chargeOf,
   share,
@@ -96,9 +98,7 @@ const assertEncodable = (topic, messages) => {
   for (const message of messages) {
     const field = unencodableField(message)
     if (field !== null) {
-      throw new KafkaJSInvalidConfigurationError(
-        `Invalid message for topic "${topic}": its ${field} must be ${ENCODABLE[field]}`
-      )
+      throw Accumulator.recordError(topic, field)
     }
   }
 }
@@ -270,29 +270,48 @@ class BatchTracker {
 /** The fields of a record the producer reads, beside its own enumerable ones. */
 const RECORD_FIELDS = ['key', 'value', 'headers', 'timestamp', 'partition']
 
+/** @returns {boolean} whether the value can supply record or batch entry properties */
+const hasProperties = (value) =>
+  value !== null && (typeof value === 'object' || typeof value === 'function')
+
 /**
- * A timestamp the producer keeps: a `Date` or a `Long` is mutable and the encoder reads it again
- * when it builds the batch, so it is read once now and kept as its exact decimal string, which the
- * encoder and the range check read as the same instant (`Date(0)` and a `Long` of 0 stay the
- * literal epoch). A reading that throws (a `Date` whose time cannot be read, a `value` getter that
- * throws) gives `NaN`, which the encodability check refuses with the typed error it always gave,
- * without reading the caller's object again. Every other form is immutable, or is left to the
- * encodability check, and is kept.
- * @param {*} timestamp
- * @returns {*}
+ * Captures a record's object timestamp as an exact decimal string, so object zero stays the
+ * literal epoch. A `Date` is read through the built-in `getTime`, so one that only claims to be a
+ * `Date` runs no code of the caller's. A value that converts to no integer becomes `NaN`, which
+ * the record's encodability check refuses with the record error; what the caller's own getter or
+ * conversion method throws propagates unchanged, so the send rejects with that error. A timestamp
+ * converted through the caller's own conversion method is marked (`markCustomTimestamp`), so a
+ * record error's copy of the record carries no timestamp for it, as for any such object.
+ * @param {object} record the producer's copy, whose `timestamp` is replaced
+ * @returns {void}
+ * @throws {*} whatever the timestamp's getters or conversion methods throw
  */
-const ownedTimestamp = (timestamp) => {
-  if (timestamp === null || typeof timestamp !== 'object') {
-    return timestamp
+const ownTimestamp = (record) => {
+  const { timestamp } = record
+  if (!isObject(timestamp)) return
+  if (timestamp instanceof Date) {
+    try {
+      record.timestamp = String(Reflect.apply(Date.prototype.getTime, timestamp, []))
+    } catch {
+      record.timestamp = NaN
+    }
+    return
+  }
+  const { value } = timestamp
+  if (typeof value === 'bigint') {
+    record.timestamp = String(value)
+    return
+  }
+  markCustomTimestamp(record)
+  const primitive = toPrimitive(timestamp, 'number')
+  if (primitive === NO_PRIMITIVE) {
+    record.timestamp = NaN
+    return
   }
   try {
-    if (timestamp instanceof Date) {
-      return String(timestamp.getTime())
-    }
-    const { value } = timestamp
-    return typeof value === 'bigint' ? String(value) : timestamp
+    record.timestamp = String(BigInt(primitive))
   } catch {
-    return NaN
+    record.timestamp = NaN
   }
 }
 
@@ -349,14 +368,14 @@ const ownedList = (list, own) => {
  * custom partitioner still sees them, and the fields the producer reads, also when they come from
  * a prototype. A header container, a header-value array, a `Date` and a `Long` are copied, so
  * changing them after the call changes nothing; each Buffer is put in the copy as it is and noted
- * in `copies`, which copies those that pin a large store. Anything that is not an object is kept,
- * so validation fails it as before.
+ * in `copies`, which copies those that pin a large store. Primitive values keep their existing
+ * validation behavior.
  * @param {*} message
  * @param {SendCopy} copies
  * @returns {*}
  */
 const ownedRecord = (message, copies) => {
-  if (message === null || typeof message !== 'object') {
+  if (!hasProperties(message)) {
     return message
   }
 
@@ -375,7 +394,11 @@ const ownedRecord = (message, copies) => {
     record.headers = ownedHeaders(record.headers, copies)
   }
   if (record.timestamp != null) {
-    record.timestamp = ownedTimestamp(record.timestamp)
+    ownTimestamp(record)
+  }
+  const { partition } = record
+  if (partition != null && (typeof partition === 'object' || typeof partition === 'function')) {
+    record.partition = String(partition)
   }
   return record
 }
@@ -404,6 +427,25 @@ const offsetBy = (metadata, index) =>
   index === 0 || !(Number(metadata.baseOffset) >= 0)
     ? metadata
     : { ...metadata, baseOffset: String(BigInt(metadata.baseOffset) + BigInt(index)) }
+
+/** @type {WeakMap<Function, number>} an id per codec factory a batch key has named */
+const CODEC_IDS = new WeakMap()
+let nextCodecId = 1
+
+/**
+ * Tells codec factories apart in a batch key by identity, without keeping a factory alive.
+ * @param {?Function} [codec] a send's pinned codec factory
+ * @returns {number} 0 for none; otherwise the same id for the same factory
+ */
+const codecId = (codec) => {
+  if (codec == null) return 0
+  let id = CODEC_IDS.get(codec)
+  if (id === undefined) {
+    id = nextCodecId++
+    CODEC_IDS.set(codec, id)
+  }
+  return id
+}
 
 /** Sorts `RecordMetadata` by topic name, then partition. */
 const byTopicThenPartition = (a, b) =>
@@ -556,11 +598,16 @@ const halvesOf = (settler) => {
   let value
   let failed = false
   let error
+  let settlement
   const end = () => {
     pending -= 1
     if (pending === 0) {
-      if (failed) settler.reject(error)
-      else settler.resolve(value)
+      if (failed) {
+        if (settlement === undefined) settler.reject(error)
+        else settler.reject(error, undefined, settlement)
+      } else {
+        settler.resolve(value)
+      }
     }
   }
   const half = (first) => {
@@ -572,12 +619,13 @@ const halvesOf = (settler) => {
         if (first) value = metadata
         end()
       },
-      reject: (failure) => {
+      reject: (failure, _projected, outcome) => {
         if (done) return
         done = true
         if (!failed) {
           failed = true
           error = failure
+          settlement = outcome
         }
         end()
       },
@@ -622,6 +670,8 @@ class AppendedSend {
   #error
   /** whether the first failure said `outcome: 'unsent'` */
   #unsent = false
+  #projected = false
+  #opaque = false
   /** whether a share was delivered or failed with an outcome other than `'unsent'` */
   #written = false
   #resolve
@@ -630,7 +680,7 @@ class AppendedSend {
 
   /**
    * @param {PendingSend} holder the send whose flush tracking ends when this settles
-   * @param {(metadata: object[]) => void} resolve settles the append's promise
+   * @param {(result: object[]|object) => void} resolve settles the append's promise
    * @param {(error: Error) => void} reject
    */
   constructor(holder, resolve, reject) {
@@ -668,16 +718,27 @@ class AppendedSend {
   /**
    * One share failed.
    * @param {*} error what the share failed with; any value, as a send path may throw anything
+   * @param {object} [projected] this send's detached record failure
+   * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
+   *   that tracks write status separately from `error` so opaque caller errors are never inspected
    * @returns {void}
    */
-  failed(error) {
-    const unsent = outcomeOf(error) === 'unsent'
+  failed(error, projected, settlement) {
+    const opaque = settlement?.opaque === true
+    const unsent =
+      settlement !== undefined ? !settlement.written : !opaque && outcomeOf(error) === 'unsent'
     if (!this.#failed) {
       this.#failed = true
-      this.#error = error
-      this.#unsent = unsent
+      this.#error = projected ?? error
+      this.#projected = projected !== undefined
+      this.#opaque = opaque
+      this.#unsent = !opaque && unsent
     }
-    if (!unsent) this.#written = true
+    if (settlement !== undefined) {
+      if (settlement.written) this.#written = true
+    } else if (!unsent) {
+      this.#written = true
+    }
     this.#settleOne()
   }
 
@@ -689,7 +750,12 @@ class AppendedSend {
     }
 
     if (this.#failed) {
-      this.#reject(this.#unsent && this.#written ? this.#widened() : this.#error)
+      if (this.#projected) {
+        this.#error.mixedOutcome = this.#unsent && this.#written
+        this.#resolve(this.#error)
+      } else {
+        this.#reject(!this.#opaque && this.#unsent && this.#written ? this.#widened() : this.#error)
+      }
     } else {
       this.#resolve((this.#metadata ?? []).sort(byTopicThenPartition))
     }
@@ -814,14 +880,16 @@ class Settler {
 
   /**
    * @param {Error} error
+   * @param {object} [projected] detached failure data for this send
+   * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
    * @returns {void}
    */
-  reject(error) {
+  reject(error, projected, settlement) {
     if (this.#settled) {
       return
     }
     this.#settled = true
-    this.#send.failed(error)
+    this.#send.failed(error, projected, settlement)
   }
 }
 
@@ -911,7 +979,7 @@ class PendingSend {
     this.deadline = deadline
     this.settled = false
     this.pins = 0
-    /** @type {?(error: Error) => void} rejects the send; set while it is held */
+    /** @type {?((error: Error) => void)} rejects the send; set while held */
     this.reject = null
     /** @type {?import('./admission').Reservation} the send's bytes in the buffer, once admitted */
     this.reservation = null
@@ -928,9 +996,12 @@ class PendingSend {
     this.lanes = null
     /** @type {?object[]} its records assigned to partitions, while it waits to join */
     this.entries = null
-    /** @type {?(outcome: Promise<object[]>) => void} resolves the send; set while it is held */
+    /** @type {?((outcome: object[]|object) => void)} resolves the send; set while held */
     this.resolve = null
-    /** @type {?{ acks: number, timeout?: number, compression?: number }} its request options */
+    /**
+     * @type {?{ acks: number, timeout?: number, compression?: number, codec?: ?Function }} its
+     *   request options
+     */
     this.options = null
     /**
      * whether the partitioner call of its current partitioning attempt failed, which queued
@@ -1061,12 +1132,13 @@ class PendingSend {
 /**
  * @typedef {object} PendingBatch
  * @property {string} key the batch's topic and partition
- * @property {string} options its `acks`, `timeout` and `compression`, as one key
+ * @property {string} options its `acks`, `timeout`, `compression` and codec identity, as one key
  * @property {string} topic
  * @property {number} partition
  * @property {number} acks
  * @property {number} [timeout]
  * @property {number} [compression]
+ * @property {?Function} [codec] the codec factory pinned by its sends
  * @property {object[]|null} messages null once the batch has detached
  * @property {Settler[]} settlers one per append whose records it carries, in arrival order
  * @property {number} bytes its keys' and values' bytes
@@ -1084,6 +1156,8 @@ class PendingSend {
  * @property {(PendingSend|number)[]|null} owners each send whose records it carries, followed by
  *   the bytes of their shares still charged; null once it has retired
  * @property {BatchOwnership} ownership transfers the payload and debit when a guard subdivides it
+ * @property {object|null} [token] set by the first answer that reports an error for it; a cut
+ *   clears it, so an answer to the uncut batch names no record of a half
  * @property {() => void} retire releases its shares and repays its debt, once; the send path calls
  *   it when nothing holds the batch any more
  * @property {() => void} detach drops its records and gives back the bytes of their shares, once;
@@ -1185,7 +1259,8 @@ class Accumulator {
    *   assigns every record its partition once; it reads the records from `send.records` after each
    *   await and stops when that is `null`
    * @param {(request: { acks: number, timeout?: number, compression?: number,
-   *   batches: PendingBatch[] }) => Promise<object[]>} options.sendPartitioned sends the batches
+   *   codec?: ?Function, batches: PendingBatch[] }) => Promise<object[]>} options.sendPartitioned
+   *   sends the batches
    *   and settles each one's `settlers` as it settles; it must enqueue them before it returns, so
    *   that a flush is complete when `flush()` returns. Once it returns it owns them and retires
    *   each; when it throws instead it took none, and the accumulator retires them
@@ -1255,27 +1330,51 @@ class Accumulator {
    * changes nothing. A record's own enumerable fields are kept beside the fields the producer
    * reads; the bytes of its Buffers are shared, as in 2.2.4, except a small view of a large backing
    * store: all of those in the send are copied into one store of their own (`SendCopy`). Entries
-   * and records that are not objects are kept as they are, and so is a `messages` that is not an
+   * and records that are primitives are kept as they are, and so is a `messages` that is not an
    * array, so validation refuses them as before.
    * @param {{ topic: string, messages: object[] }[]} topicMessages
+   * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
+   *   invoked for each unencodable record field encountered during capture
    * @returns {{ topic: string, messages: object[] }[]}
    */
-  static snapshot(topicMessages) {
+  static snapshot(topicMessages, captureError) {
     const copies = new SendCopy()
     const snapshot = ownedList(topicMessages, (entry) => {
-      if (entry === null || typeof entry !== 'object') {
+      if (!hasProperties(entry)) {
         return entry
       }
       const { topic, messages } = entry
+      const name = topic && typeof topic !== 'string' ? String(topic) : topic
       return {
-        topic,
+        topic: name,
         messages: Array.isArray(messages)
-          ? ownedList(messages, (message) => ownedRecord(message, copies))
-          : messages,
+          ? ownedList(messages, (message) => {
+              const record = ownedRecord(message, copies)
+              if (captureError && record != null) {
+                const field = unencodableField(record)
+                if (field !== null) captureError(name, field)
+              }
+              return record
+            })
+          : captureError && messages
+            ? true
+            : messages,
       }
     })
     copies.copy()
     return snapshot
+  }
+
+  /**
+   * Builds the refusal for a record the encoder cannot write.
+   * @param {string} topic
+   * @param {keyof ENCODABLE} field
+   * @returns {KafkaJSInvalidConfigurationError}
+   */
+  static recordError(topic, field) {
+    return new KafkaJSInvalidConfigurationError(
+      `Invalid message for topic "${topic}": its ${field} must be ${ENCODABLE[field]}`
+    )
   }
 
   /**
@@ -1303,6 +1402,7 @@ class Accumulator {
         recordCount: child.messages.length,
         wire: recordsBytes(child.messages),
         settlers: index === 0 ? first : second,
+        token: null,
       }))
     }
     const retires = bothOf(retire)
@@ -1314,6 +1414,7 @@ class Accumulator {
       recordCount: payload.length,
       wire: recordsBytes(payload),
       settlers: index === 0 ? first : second,
+      token: null,
       retire: () => {
         payload.length = 0
         retires[index]?.()
@@ -1323,6 +1424,22 @@ class Accumulator {
         detaches[index]?.()
       },
     }))
+  }
+
+  /**
+   * Each accumulator send's own error for a batch that fails with `delivered`, from the answer
+   * occurrence its settlement received (see `recordErrors.projectionsOf`). A send's records are
+   * the range from its settler's index to the next settler's; a send that owns none of the
+   * reported indices still gets its own result, with the shared raw entries. Called before the
+   * batch detaches. Other settlers are not in the map and get `delivered` itself.
+   * @param {{ settlers: object[], messages: object[], token?: object|null }} batch
+   * @param {Error} delivered
+   * @param {{ error: Error, token: object }} occurrence
+   * @returns {Map<Settler, object>|null} null when every settler gets `delivered`
+   */
+  static projectionsFor(batch, delivered, occurrence) {
+    const owners = batch.settlers.filter((settler) => settler instanceof Settler)
+    return projectionsOf(batch, delivered, occurrence, owners)
   }
 
   /**
@@ -1347,10 +1464,15 @@ class Accumulator {
    * @param {object} request
    * @param {number} request.acks
    * @param {number} [request.timeout]
-   * @param {number} [request.compression]
+   * @param {number} [request.compression] the batch attribute bits of its codec
+   * @param {?Function} [request.codec] the codec factory pinned at the call; every batch, size
+   *   plan and request of the send uses it, never the registry
    * @param {{ topic: string, messages: object[] }[]} request.topicMessages the producer's own
    *   copy, which nothing changes afterwards
    * @param {number} [request.startedAt] when the public call began, in epoch ms; now when absent
+   * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
+   * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
+   * @param {() => void} [request.onAdmitted] commits a send option once a reservation is granted
    * @returns {Promise<object[]>}
    * @throws {KafkaJSInvalidConfigurationError} for a record the encoder cannot write; nothing is
    *   queued
@@ -1360,15 +1482,27 @@ class Accumulator {
    * @throws {import('../../errors').KafkaJSBufferExhaustedError} no room within `maxBlockMs`, or
    *   too many bytes already waiting
    */
-  async append({ acks, timeout, compression, topicMessages, startedAt = Date.now() }) {
-    for (const { topic, messages } of topicMessages) {
-      assertEncodable(topic, messages)
+  async append({
+    acks,
+    timeout,
+    compression,
+    codec,
+    topicMessages,
+    startedAt = Date.now(),
+    generation = this.#getGeneration(),
+    prepared = false,
+    onAdmitted,
+  }) {
+    if (!prepared) {
+      for (const { topic, messages } of topicMessages) {
+        assertEncodable(topic, messages)
+      }
     }
     if (!hasRecords(topicMessages)) {
       return []
     }
 
-    this.#getGeneration()?.check()
+    if (!prepared) generation?.check()
     const send = new PendingSend(
       topicMessages,
       new Deadline(startedAt, this.#deadline),
@@ -1383,21 +1517,28 @@ class Accumulator {
     send.lanes = send.topics
     this.#order.enter(send)
     this.track(send)
+    let reservation
     try {
-      this.#assertFits(topicMessages, compression)
+      this.#assertFits(topicMessages, compression, codec)
       const charge = chargeOf(topicMessages, this.#admission.capacity)
       const granted = this.#admission.acquire(charge.total, send.deadline)
-      send.admit(granted instanceof Promise ? this.#granted(await granted) : granted, charge)
+      reservation = granted instanceof Promise ? this.#granted(await granted, generation) : granted
+      send.admit(reservation, charge)
+      if (onAdmitted) {
+        onAdmitted()
+        generation?.check()
+      }
     } catch (error) {
       send.records = null
       send.settled = true
+      reservation?.releaseAll()
       send.releaseTopics()
       send.untrack()
       this.#end()
       this.#order.passed(send)
       throw this.#expired(error)
     }
-    return this.#hold(send, { acks, timeout, compression })
+    return this.#hold(send, { acks, timeout, compression, codec })
   }
 
   /**
@@ -1409,8 +1550,7 @@ class Accumulator {
    * @throws {KafkaJSApplicationRecoverableError} the exact armed error when initial fencing
    *   revoked the lifecycle before the admission continuation resumed
    */
-  #granted(reservation) {
-    const lifecycle = this.#getGeneration()
+  #granted(reservation, lifecycle) {
     if (lifecycle?.closed) {
       reservation.releaseAll()
       throw this.#closedError(lifecycle, 'The producer was closed before admission completed')
@@ -1531,12 +1671,13 @@ class Accumulator {
    * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/producer/KafkaProducer.java
    * @param {{ topic: string, messages: object[] }[]} topicMessages
    * @param {number} [compression]
+   * @param {?Function} [codec] the send's pinned codec factory
    * @returns {void}
    * @throws {KafkaJSRecordTooLargeError} `reason: 'maxRequestSize'`, `scope: 'record'`
    */
-  #assertFits(topicMessages, compression) {
+  #assertFits(topicMessages, compression, codec) {
     for (const { topic, messages } of topicMessages) {
-      const limit = this.#budget.chunkCapacity(topic, compression)
+      const limit = this.#budget.chunkCapacity(topic, compression, codec)
       if (limit === Infinity) {
         continue
       }
@@ -1561,11 +1702,11 @@ class Accumulator {
    * deadline even while the assignment never returns or it waits for an earlier send: its records
    * are dropped, and what the assignment does afterwards is ignored.
    * @param {PendingSend} send
-   * @param {{ acks: number, timeout?: number, compression?: number }} options
+   * @param {{ acks: number, timeout?: number, compression?: number, codec?: ?Function }} options
    * @returns {Promise<object[]>} the send's outcome, as `append()` describes it
    */
   #hold(send, options) {
-    return new Promise((resolve, reject) => {
+    const pending = new Promise((resolve, reject) => {
       send.reject = reject
       send.resolve = resolve
       send.options = options
@@ -1598,6 +1739,8 @@ class Accumulator {
         }
       )
     })
+    // Delivery takes the hop previously used to adopt the separate batch promise.
+    return pending.then(deliverRecords)
   }
 
   /**
@@ -1609,7 +1752,7 @@ class Accumulator {
     const { entries, resolve, reject, options } = send
     this.#leave(send)
     try {
-      resolve(this.#join(entries, { ...options, createdAt: send.deadline.startedAt }, send))
+      this.#join(entries, { ...options, createdAt: send.deadline.startedAt }, send, resolve, reject)
     } catch (error) {
       reject(error)
       send.untrack()
@@ -1752,32 +1895,33 @@ class Accumulator {
    * hand-off calls finds the join wholly published, and nothing it closes or flushes is handed on
    * or timed afterwards.
    * @param {{ topic: string, partition: number, messages: object[] }[]} entries
-   * @param {{ acks: number, timeout?: number, compression?: number, createdAt: number }} options
+   * @param {{ acks: number, timeout?: number, compression?: number, codec?: ?Function,
+   *   createdAt: number }} options
    * @param {PendingSend} holder the send whose records these are
-   * @returns {Promise<object[]>} the append's outcome, as `append()` describes it
+   * @param {Function} resolve settles the held send with metadata or detached failure data
+   * @param {Function} reject settles the held send with an ordinary failure
+   * @returns {void}
    * @throws {KafkaJSProducerClosedError} `outcome: 'unsent'`, when the lifecycle closed while the
    *   join was prepared; the lifecycle's own error when initial fencing closed it
    * @throws {*} the error `abortJoins` was given, when it was called while the join was prepared;
    *   whatever reading a record, `chunkCapacity`, `lingers` or `holds` throws
    */
-  #join(entries, { acks, timeout, compression, createdAt }, holder) {
+  #join(entries, { acks, timeout, compression, codec, createdAt }, holder, resolve, reject) {
     const lifecycle = this.#getGeneration()
     const sweep = this.#sweep
     const flushes = this.#flushes
     // One due time for every batch this append creates, so they fall due together.
     const shape = {
-      options: `${acks}/${timeout}/${compression}`,
+      options: `${acks}/${timeout}/${compression}/${codecId(codec)}`,
       acks,
       timeout,
       compression,
+      codec,
       createdAt,
       dueAt: Date.now() + this.#linger,
     }
-    const steps = this.#measure(entries, compression)
-    let send
-    const appended = new Promise((resolve, reject) => {
-      send = new AppendedSend(holder, resolve, reject)
-    })
+    const steps = this.#measure(entries, compression, codec)
+    const send = new AppendedSend(holder, resolve, reject)
     /** @type {PendingBatch[]} the batches this append fills, then the due ones going with them */
     const full = []
     /** @type {JoinStep[]} each partition's last run whose batch stays pending after the join */
@@ -1815,7 +1959,6 @@ class Accumulator {
       this.#queueHandOff()
     }
     send.joined()
-    return appended
   }
 
   /**
@@ -1842,13 +1985,14 @@ class Accumulator {
    * record.
    * @param {{ topic: string, partition: number, messages: object[] }[]} entries
    * @param {number} [compression]
+   * @param {?Function} [codec]
    * @returns {JoinStep[]} in the order of `entries`, each entry's runs in order
    * @throws {*} whatever `chunkCapacity` or reading a record throws
    */
-  #measure(entries, compression) {
+  #measure(entries, compression, codec) {
     const steps = []
     for (const { topic, partition, messages } of entries) {
-      const capacity = this.#budget.chunkCapacity(topic, compression)
+      const capacity = this.#budget.chunkCapacity(topic, compression, codec)
       const bytes = recordsBytes(messages)
       const first = steps.length
       if (bytes <= capacity) {
@@ -1874,7 +2018,7 @@ class Accumulator {
    * run's `found`, for `#moved`.
    * @param {JoinStep[]} steps
    * @param {{ options: string, acks: number, timeout?: number, compression?: number,
-   *   createdAt: number, dueAt: number }} shape
+   *   codec?: ?Function, createdAt: number, dueAt: number }} shape
    * @param {AppendedSend} send
    * @param {PendingBatch[]} full takes the batches that leave in the join's hand-off
    * @param {JoinStep[]} joined takes, per partition, the last run whose batch stays pending
@@ -1982,10 +2126,13 @@ class Accumulator {
    * A new batch for a run, not linked yet: publication links it and debits its charge.
    * @param {JoinStep} step
    * @param {{ options: string, acks: number, timeout?: number, compression?: number,
-   *   createdAt: number, dueAt: number }} shape
+   *   codec?: ?Function, createdAt: number, dueAt: number }} shape
    * @returns {PendingBatch}
    */
-  #shell({ key, topic, partition }, { options, acks, timeout, compression, createdAt, dueAt }) {
+  #shell(
+    { key, topic, partition },
+    { options, acks, timeout, compression, codec, createdAt, dueAt }
+  ) {
     const batch = {
       key,
       options,
@@ -1994,6 +2141,7 @@ class Accumulator {
       acks,
       timeout,
       compression,
+      codec,
       messages: [],
       settlers: [],
       bytes: 0,
@@ -2439,10 +2587,10 @@ class Accumulator {
    * @returns {Promise<void>} never rejects
    */
   #send(batches) {
-    const [{ acks, timeout, compression }] = batches
+    const [{ acks, timeout, compression, codec }] = batches
     let sent
     try {
-      sent = this.#sendPartitioned({ acks, timeout, compression, batches })
+      sent = this.#sendPartitioned({ acks, timeout, compression, codec, batches })
     } catch (error) {
       batches.forEach((batch) => batch.retire())
       sent = Promise.reject(error)

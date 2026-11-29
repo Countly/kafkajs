@@ -3,7 +3,8 @@ const Decoder = require('../../src/protocol/decoder')
 const apiKeys = require('../../src/protocol/requests/apiKeys')
 const vector = require('../../src/protocol/requests/syncGroup/fixtures/java/syncGroupResponse-v5-ok.json')
 
-const asBuffer = (bytes) => (Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, 'hex'))
+const asBuffer = (bytes) =>
+  bytes == null ? null : Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, 'hex')
 
 /**
  * SyncGroup v5 (flexible). The leader's request carries every member's assignment; the response

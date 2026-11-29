@@ -268,9 +268,10 @@ export interface ProducerConfig extends ClientTelemetryConfig {
   maxInFlightRequests?: number | null
   /**
    * ms a partition's batch waits for records of further sends before it goes out. An integer
-   * from 0 to 2147483647; defaults to 5 (Java parity). A lone send waits up to this long; 0 sends
-   * at once - on an idempotent producer still merging the sends that queue behind a partition's
-   * batch in flight.
+   * from 0 to 2147483647; defaults to 0, which sends at once. Sends made in the same turn of the
+   * event loop still merge into one request, and an idempotent producer still merges the sends
+   * that queue behind a partition's batch in flight. Above 0, a lone send waits up to this long
+   * for more records; use it to batch more under many independent callers.
    */
   linger?: number
   /**
@@ -282,8 +283,8 @@ export interface ProducerConfig extends ClientTelemetryConfig {
    * Bound, in ms, on the waiting and the retries of one send (KIP-91); past it the send rejects
    * with `KafkaJSDeliveryTimeout`. Defaults to `retry.maxTotalTime` when that is set, else to
    * 120000 (Java parity), raised to `linger + requestTimeout` when that is larger. An explicit
-   * value is an integer of at least `linger + requestTimeout` (5 ms more than `requestTimeout` at
-   * the default `linger`) and at most 2147483647. The bound runs from the send and includes the
+   * value is an integer of at least `linger + requestTimeout` (`requestTimeout` at the default
+   * `linger`) and at most 2147483647. The bound runs from the send and includes the
    * wait for `linger` and, on an idempotent producer, for the producer id. A queued or on-wire
    * request settles at the deadline; a late answer cannot settle the send again.
    */
@@ -569,11 +570,44 @@ export type GroupMember = {
 
 export type GroupMemberAssignment = { memberId: string; memberAssignment: Buffer }
 
-export type GroupState = { name: string; metadata: Buffer }
+export type AssignerMemberAssignment = {
+  memberId: string
+  memberAssignment: Buffer | string | null | undefined
+}
+
+export type GroupState = {
+  /**
+   * The protocol name JoinGroup offers. The coordinator answers with the one it selects, and the
+   * leader runs the assigner that offered it. Two assigners must not offer different names that
+   * are written as the same bytes (a lone surrogate is written as U+FFFD).
+   */
+  name: string
+  metadata: Buffer
+}
 
 export type Assigner = {
   name: string
   version: number
+  /**
+   * Under the cooperative protocol the leader checks the returned plan against the partitions the
+   * members report owning, and refuses one that puts a partition in two assignments, or gives a
+   * partition to a member that does not report owning it while another member does. To move a
+   * partition, leave it out of every assignment this round: its owner sees it missing, revokes it
+   * and rejoins, and the next round can assign it. Withholding, and keeping a partition with any
+   * one member that reports owning it, are always allowed. When several members report owning it,
+   * the assigner chooses which one keeps it; to favour the live owner, rank them by a member's
+   * `generationId` when it is 0 or more (-1 means the subscription carries none) and otherwise by
+   * the assigner's own userData, as the built-in `cooperative-sticky` assigner does.
+   *
+   * In both eager and cooperative modes the leader captures the returned value in one ascending
+   * indexed pass: `assign()` must return a real `Array` of
+   * `{ memberId: string, memberAssignment: Buffer | string | null | undefined }` rows (non-arrays,
+   * invalid array lengths, holes or inherited slots, non-object rows, non-string `memberId`s,
+   * other `memberAssignment` values, and decoded rows naming a null topic with partitions throw
+   * `TypeError` before `beforeSync` and before any SyncGroup is sent). The leader checks and sends
+   * its own frozen copy of the returned array and bytes. Changing them after the leader captures
+   * the result has no effect.
+   */
   assign(group: {
     members: GroupMember[]
     topics: string[]
@@ -581,7 +615,11 @@ export type Assigner = {
     groupTopics?: string[]
     /** Authoritative when present; an absent name has no partitions. */
     groupTopicMetadata?: ReadonlyMap<string, PartitionMetadata[]>
-  }): Promise<GroupMemberAssignment[]>
+  }): Promise<AssignerMemberAssignment[]>
+  /**
+   * A cooperative assigner must write the `ownedPartitions` it is given into a subscription of
+   * version 1 or higher; otherwise the leader cannot see what its members own.
+   */
   protocol(subscription: {
     topics: string[]
     ownedPartitions?: Array<{ topic: string; partitions: number[] }>
@@ -1745,11 +1783,32 @@ interface RecordBatchEntry {
 
 export type KafkaMessage = MessageSetEntry | RecordBatchEntry
 
+/**
+ * A send's options are read once, when `send()` is called, and converted before anything is
+ * queued: `acks` and `timeout` once, `compression` twice (the number hint gives the batch header
+ * bits, the string hint the registry key). A value that does not convert to a valid one rejects
+ * the call with `KafkaJSInvalidConfigurationError`. A refused send admits no records and makes no
+ * producer state changes of its own, preserving any state change made by a caller getter or
+ * conversion (such as closing the producer or ending the transaction).
+ */
 export interface ProducerRecord {
   topic: string
   messages: Message[]
+  /**
+   * -1 (all in-sync replicas, the default), 1 (the leader) or 0 (none: resolves once written).
+   * Only an exact zero means none; any other number must truncate toward zero to -1 or 1. A value
+   * that converts to -1 keeps idempotence on.
+   */
   acks?: number
+  /** Broker wait in ms, -2147483648 to 2147483647; omitted, the broker default of 30000. */
   timeout?: number
+  /**
+   * The codec, looked up in `CompressionCodecs` at the call and kept for this send: at the key the
+   * value converts to and, only when that key is not the text of its batch header bits, again at
+   * the bits. None when omitted or 0, or when the header bits are 0 and the key is `'0'` with no
+   * callable codec registered under it; otherwise the codec of the key must be the codec of the
+   * header bits (1 to 4), an alias registered as that same function included.
+   */
   compression?: CompressionTypes
 }
 
@@ -1769,9 +1828,13 @@ export interface TopicMessages {
   messages: Message[]
 }
 
+/** The options of `sendBatch()`, read and converted once as `ProducerRecord`'s are. */
 export interface ProducerBatch {
+  /** As `ProducerRecord.acks`. */
   acks?: number
+  /** As `ProducerRecord.timeout`. */
   timeout?: number
+  /** As `ProducerRecord.compression`. */
   compression?: CompressionTypes
   topicMessages?: TopicMessages[]
 }
@@ -1795,7 +1858,8 @@ type Sender = {
    * Sends a produce request for one topic's messages. Rejects with a `KafkaJSProtocolError`
    * (`topic`, `partition`, `errorMessage` set) when the broker fails the whole batch; when it
    * rejected individual records (KIP-467), the error also carries
-   * `recordErrors: ProduceRecordError[]`.
+   * `recordErrors: readonly ProduceRecordError[]`. Sends that shared a batch each get an error of
+   * their own, unless the broker's answer is delivered as it is (see `ProduceRecordError`).
    */
   send(record: ProducerRecord): Promise<RecordMetadata[]>
   sendBatch(batch: ProducerBatch): Promise<RecordMetadata[]>
@@ -2941,7 +3005,7 @@ export class KafkaJSProtocolError extends KafkaJSError {
   /** The broker's own message for this error, when it sent one */
   readonly errorMessage?: string | null
   /** The records the broker rejected individually out of a failed produce batch (KIP-467) */
-  readonly recordErrors?: ProduceRecordError[]
+  readonly recordErrors?: readonly ProduceRecordError[]
   /**
    * Set on what `admin.deleteTopics` and `admin.createPartitions` throw: every topic the broker
    * failed, where the error itself names the first one's code.
@@ -2956,15 +3020,32 @@ export class KafkaJSProtocolError extends KafkaJSError {
 }
 
 /**
- * A single record the broker rejected out of an otherwise-failed produce batch (KIP-467).
- * `batchIndex` is the record's position as sent to that partition; `record` is the corresponding
- * entry from the `messages` array passed to `Producer#send`/`sendBatch`, when the client could
- * resolve it.
+ * A single record the broker rejected out of a failed Produce batch (KIP-467).
+ * For an eligible matched answer, each send gets a fresh native protocol error with the original
+ * public fields and category. An eligible idempotent delivery timeout has a fresh protocol
+ * cause for that send. Stacks are lazily formatted diagnostic text with unspecified frames.
+ * The protocol error's own array is created on first read in broker order. Only entries the
+ * send owns carry detached record bytes. Other entries are frozen and shared. Ineligible
+ * failures keep their original error or existing retry or delivery-timeout wrapper, with raw
+ * entries. See the migration guide for eligibility and failure handling.
  */
 export type ProduceRecordError = {
-  batchIndex: number
-  record?: Message
-  errorMessage: string | null
+  /** Position of the record inside the rejected batch, not an index into your `messages`. */
+  readonly batchIndex: number
+  /**
+   * A copy of the record as the producer wrote it, in a store of its own: `key`, `value` and the
+   * header values as `Buffer`s (strings UTF-8 encoded). A truthy supported snapshot timestamp is
+   * reported as a decimal string. Dates and objects with a bigint `value` are normalized to
+   * strings in the snapshot, including `'0'`. Numeric zero, `0n`, `null`, omission and other
+   * timestamp objects omit `timestamp`. An empty string is refused when the record is sent.
+   */
+  readonly record?: {
+    readonly key: Buffer | null
+    readonly value: Buffer | null
+    readonly headers: { readonly [key: string]: Buffer | readonly Buffer[] }
+    readonly timestamp?: string
+  }
+  readonly errorMessage: string | null
 }
 
 export class KafkaJSAggregateError extends Error {

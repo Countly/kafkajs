@@ -26,6 +26,9 @@ const {
 } = require('../errors')
 const { attachFailureSource } = require('./failureSource')
 const { ADMIN_MUTATION, ON_WRITE, ON_DECODED, UNCHECKED_ROWS } = require('./privateOptions')
+const {
+  readResults: readGroupDescriptionResults,
+} = require('../protocol/requests/describeGroups/responseRows')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { GROUP_STATES, GROUP_TYPES, toDisplayName } = require('../protocol/groupTypes')
 const shuffle = require('../utils/shuffle')
@@ -956,6 +959,9 @@ module.exports = class Broker {
    * @param {number} [request.producerEpoch=0] Broker assigned producerEpoch
    * @param {import("../../types").CompressionTypes} [request.compression=CompressionTypes.None] Compression codec
    * @param {number} [request.compressionLevel] optional level for the selected codec
+   * @param {?Function} [request.compressionCodec] the codec factory a producer send pinned at its
+   *   call, used instead of the registry; absent, the registry's factory for `compression` at
+   *   encode. Internal: serves the producer's send path; not typed.
    * @param {Map<string, string>} [request.topicIds] topic name to topic id. When every topic in
    *   this request has one, the request can be negotiated at v13, which keys topics by id
    *   (KIP-516); the inverse map is derived here and bound onto the response codec so the decoded
@@ -992,6 +998,7 @@ module.exports = class Broker {
     timeout = 30000,
     compression = Compression.None,
     compressionLevel,
+    compressionCodec,
     maxVersion,
     transactionVersion = 1,
     perPartitionResults = false,
@@ -1048,6 +1055,7 @@ module.exports = class Broker {
       timeout,
       compression,
       compressionLevel,
+      compressionCodec,
       topicData,
       topicIds,
       topicNames,
@@ -2040,17 +2048,27 @@ module.exports = class Broker {
    * @param {boolean} [request.includeAuthorizedOperations=false] requires v3+; ignored below it
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   caller's operation; it never reaches the request
+   * @param {object} [options]
+   * @param {boolean} [options[UNCHECKED_ROWS]] internal (`./privateOptions`): the caller reads every
+   *   row itself, so no row's code fails the request. Each row is checked alone by this version's
+   *   own rule instead, and a row that rule refuses comes back with the error it would have thrown
+   *   as `error` (a copy of the row; the others are returned as decoded)
    * @returns {Promise<object>} the decoded response
-   * @throws {KafkaJSProtocolError} on any group-level error code other than `GROUP_ID_NOT_FOUND`
+   * @throws {KafkaJSProtocolError} without `UNCHECKED_ROWS`, on any group-level error code other
+   *   than `GROUP_ID_NOT_FOUND` from v6, or any group-level error code below v6
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-1043%3A+Administration+of+groups
    */
-  async describeGroups({ groupIds, includeAuthorizedOperations = false, guard }) {
+  async describeGroups({ groupIds, includeAuthorizedOperations = false, guard }, options = null) {
     this.throwIfRefused(guard)
     const describeGroups = this.lookupRequest(apiKeys.DescribeGroups, requests.DescribeGroups)
-    return await this[PRIVATE.SEND_REQUEST](
-      describeGroups({ groupIds, includeAuthorizedOperations }),
-      guard
-    )
+    const protocolRequest = describeGroups({ groupIds, includeAuthorizedOperations })
+    if (options?.[UNCHECKED_ROWS]) {
+      protocolRequest.response = {
+        ...protocolRequest.response,
+        parse: readGroupDescriptionResults(protocolRequest.request.apiVersion, groupIds),
+      }
+    }
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**

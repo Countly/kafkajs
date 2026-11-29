@@ -9,6 +9,7 @@ const {
   KafkaJSInvariantViolation,
 } = require('../../errors')
 const { categoryOf, RETRIABLE_CATEGORIES } = require('../../protocol/errorCategories')
+const { constructedClassificationOf } = require('../../errorMetadata')
 
 /** @typedef {import('../../protocol/errorCategories').Category} Category */
 /** @typedef {import('../../protocol/errorCategories').Surface} Surface */
@@ -131,6 +132,17 @@ const spentRetries = (error) =>
   causeChain(error).some((link) => link instanceof KafkaJSNumberOfRetriesExceeded)
 
 /**
+ * Shared transaction-state rule for the default (`applicationRecoverable`) disposition:
+ * retry exhaustion stays abortable unless an explicit category class overrode it. The exhaustion
+ * check is lazy so an explicit category class short-circuits before any cause-chain traversal.
+ * @param {boolean} isExplicitCategoryClass
+ * @param {() => boolean} hasSpentRetries
+ * @returns {'ABORTABLE_ERROR'|'FATAL_ERROR'}
+ */
+const dispositionForApplicationRecoverable = (isExplicitCategoryClass, hasSpentRetries) =>
+  !isExplicitCategoryClass && hasSpentRetries() ? 'ABORTABLE_ERROR' : 'FATAL_ERROR'
+
+/**
  * The state a transaction moves to when a send or a transactional request fails with `error`,
  * decided by its category, as the Java producer decides it: an abortable error, and a retriable
  * one whose budget is spent, leave a transaction that can only be aborted; an
@@ -165,8 +177,26 @@ const transactionStateFor = (error) => {
         : 'ABORTABLE_ERROR'
     }
     default:
-      return !isCategoryClass(error) && spentRetries(error) ? 'ABORTABLE_ERROR' : 'FATAL_ERROR'
+      return dispositionForApplicationRecoverable(isCategoryClass(error), () => spentRetries(error))
   }
 }
 
-module.exports = { classify, transactionStateFor, categoryOf }
+/**
+ * The transaction state for a local (non-broker) failure such as a custom codec error, decided
+ * solely from trusted construction-time classification without reading properties, causes or
+ * broker codes on `error`.
+ * @param {*} error
+ * @returns {'ABORTABLE_ERROR'|'FATAL_ERROR'}
+ */
+const localTransactionStateFor = (error) => {
+  const classification = constructedClassificationOf(error)
+  if (classification === undefined || classification.category !== 'applicationRecoverable') {
+    return 'ABORTABLE_ERROR'
+  }
+  return dispositionForApplicationRecoverable(
+    classification.categoryClass === true,
+    () => classification.retriesExceeded === true
+  )
+}
+
+module.exports = { classify, transactionStateFor, localTransactionStateFor, categoryOf }
