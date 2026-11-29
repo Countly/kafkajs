@@ -1,5 +1,6 @@
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const { MemberMetadata } = require('../assignerProtocol')
 
 beforeEach(() => {
@@ -84,6 +85,7 @@ const { connectionOpts, newLogger } = require('testHelpers')
 /** @returns {object} actual round methods with private, non-network dependencies */
 const roundGroup = () => {
   const group = Object.create(ConsumerGroup.prototype)
+  group.ownership = new GroupOwnership()
   group.idleWait = new IdleWait()
   group.rebalanceTimeout = 1000
   group.cluster = { allowAutoTopicCreation: true }

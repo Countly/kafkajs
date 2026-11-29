@@ -2,6 +2,7 @@ const PollTimer = require('../pollTimer')
 const resolveGroupTimeouts = require('../groupTimeouts')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const Runner = require('../runner')
+const GroupOwnership = require('../groupOwnership')
 const Batch = require('../batch')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
@@ -67,12 +68,14 @@ describe('Consumer > PollTimer', () => {
 
 describe('Consumer > PollTimer call sites', () => {
   const buildRunner = (options = {}) => {
+    const ownership = new GroupOwnership()
     const consumerGroup = {
       groupId: 'poll-group',
       memberId: 'm',
       generationId: 1,
       leaderId: 'm',
       groupInstanceId: null,
+      ownership,
       groupMembership: {},
       assignmentEpoch: 1,
       isLeader: () => true,
@@ -101,6 +104,7 @@ describe('Consumer > PollTimer call sites', () => {
       onStopRequested: jest.fn(),
       startIdleWait: jest.fn(() => ({})),
       beginRebalanceRound: jest.fn(() => ({
+        withholdSeq: ownership.withholdSeq,
         guard: () => null,
         wait: (work) => work(),
         retire: jest.fn(),

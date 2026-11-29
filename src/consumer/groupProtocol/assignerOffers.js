@@ -41,23 +41,39 @@ class AssignerOffers {
   }
 
   /**
+   * Takes one-shot ownership of a single assigner offer: reads `name` and `metadata` once, isolates
+   * the metadata bytes via `privateBytes`, and freezes the captured row.
+   * @param {{ name: string, metadata?: Buffer }} offer
+   * @returns {Readonly<{ name: string, metadata?: Buffer }>}
+   */
+  static capture(offer) {
+    const { name, metadata } = offer
+    return Object.freeze({
+      name,
+      metadata: privateBytes(metadata),
+    })
+  }
+
+  /**
    * Asks each assigner for its offer and takes ownership of what it returns: the name is read and
    * the metadata copied the moment the assigner returns, before anything else runs, so an assigner
    * that reuses its offer object or its metadata buffer cannot change an offer already taken.
+   * When `stillCurrent` is provided and returns false after an assigner call, collection stops and
+   * returns null so a re-entrant state change never publishes a stale snapshot.
    * @param {import('../../../types').Assigner[]} assigners
    * @param {(assigner: import('../../../types').Assigner) => { name: string, metadata?: Buffer }} offerOf
    *   one assigner's offer for this join
-   * @returns {AssignerOffers}
+   * @param {() => boolean} [stillCurrent] optional liveness check evaluated after each assigner call
+   * @returns {AssignerOffers|null}
    * @throws {KafkaJSNonRetriableError} when two different names are written as the same bytes
    */
-  static collect(assigners, offerOf) {
-    const rows = assigners.map((assigner) => {
-      const { name, metadata } = offerOf(assigner)
-      return Object.freeze({
-        name,
-        metadata: privateBytes(metadata),
-      })
-    })
+  static collect(assigners, offerOf, stillCurrent) {
+    const rows = []
+    for (const assigner of assigners) {
+      const captured = AssignerOffers.capture(offerOf(assigner))
+      if (stillCurrent && !stillCurrent()) return null
+      rows.push(captured)
+    }
     return new AssignerOffers(assigners, rows)
   }
 

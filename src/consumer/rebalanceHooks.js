@@ -139,10 +139,12 @@ module.exports = class RebalanceHooks {
    * @param {object} options invocation boundary
    * @param {number} options.deadlineAt absolute monotonic round deadline
    * @param {object} options.identity run, round, membership and acquisitions
+   * @param {() => boolean} [options.skip] checked when the callback would start, inside the
+   *   scheduled task: true resolves without calling it
    * @returns {Promise<void>} completion or failure, without callback retry
    * @throws {KafkaJSRebalanceListenerError|Error} callback failure, timeout or retirement
    */
-  async invoke(name, payload, { deadlineAt, identity }) {
+  async invoke(name, payload, { deadlineAt, identity, skip }) {
     const hook =
       this.listener[name] ??
       (name === 'onPartitionsLost' ? this.listener.onPartitionsRevoked : undefined)
@@ -183,6 +185,7 @@ module.exports = class RebalanceHooks {
       storage.run(record, async () => {
         const before = this.refusal(record)
         if (before) throw before
+        if (skip?.()) return
         try {
           await hook(payload)
         } catch (thrownValue) {

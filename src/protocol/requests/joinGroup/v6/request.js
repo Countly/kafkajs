@@ -28,14 +28,19 @@ const { JoinGroup: apiKey } = require('../../apiKeys')
  * @param {string|null} [options.groupInstanceId=null] static membership id (KIP-345)
  * @param {string} options.protocolType
  * @param {{name: string, metadata?: Buffer}[]} options.groupProtocols
- * @returns {object} the protocol request
+ * @returns {object} the protocol request; `encodeSync` encodes the same body synchronously, for a
+ *   frame built at its write
  */
-module.exports = (options) => ({
-  apiKey,
-  apiVersion: 6,
-  apiName: 'JoinGroup',
-  encode: async () => body(options).writeTaggedFields(),
-})
+module.exports = (options) => {
+  const encodeSync = () => body(options).writeTaggedFields()
+  return {
+    apiKey,
+    apiVersion: 6,
+    apiName: 'JoinGroup',
+    encode: async () => encodeSync(),
+    encodeSync,
+  }
+}
 
 /**
  * Everything but the final tag buffer, which v8 writes after its `Reason`.

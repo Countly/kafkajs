@@ -142,6 +142,8 @@ const rig = ({
       await leaveGate
     }),
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       if (request.memberEpoch === 0) order.push('join')
       if (request.memberEpoch < 0) {
         order.push('leave')
