@@ -3121,6 +3121,7 @@ describe('a withdrawal during a rebalance round', () => {
     const origSync = rig.cluster.answerers.get('SyncGroup')
     let syncCount = 0
     let refreshSpy = null
+    let refreshesBeforeHeal = null
     let withdrew = false
     rig.cluster.answer('SyncGroup', async (fields, record) => {
       syncCount += 1
@@ -3139,6 +3140,8 @@ describe('a withdrawal during a rebalance round', () => {
           }
         })
         group.partitionsPerSubscribedTopic = new Map([[TOPIC, []]])
+      } else if (syncCount === 2) {
+        refreshesBeforeHeal = refreshSpy.mock.calls.length
       }
       return origSync(fields, record)
     })
@@ -3150,7 +3153,8 @@ describe('a withdrawal during a rebalance round', () => {
     await waitFor(() => seen.joins === 1, 'the automatic healing round')
 
     expect(withdrew).toBe(true)
-    expect(refreshSpy).not.toHaveBeenCalled()
+    expect(refreshesBeforeHeal).toBe(0)
+    expect(refreshSpy).toHaveBeenCalledTimes(1)
     expect(syncCount).toBeGreaterThanOrEqual(2)
     expect(seen.assigned).toHaveLength(1)
     expect(seen.assigned[0].partitions).toEqual([{ topic: TOPIC, partitions: [0] }])
@@ -3177,6 +3181,7 @@ describe('a withdrawal during a rebalance round', () => {
     const refreshRelease = gate()
     let capturedGuard = null
     let refreshSpy = null
+    let refreshesBeforeHeal = null
     const applyResults = []
     rig.cluster.answer('SyncGroup', async (fields, record) => {
       syncCount += 1
@@ -3197,6 +3202,8 @@ describe('a withdrawal during a rebalance round', () => {
             throw new Error('simulated refresh failure after withdrawal')
           })
         group.partitionsPerSubscribedTopic = new Map([[TOPIC, []]])
+      } else if (syncCount === 2) {
+        refreshesBeforeHeal = refreshSpy.mock.calls.length
       }
       return origSync(fields, record)
     })
@@ -3221,7 +3228,8 @@ describe('a withdrawal during a rebalance round', () => {
     await started
     await waitFor(() => seen.joins === 1, 'the automatic healing round after rejected refresh')
 
-    expect(refreshSpy).toHaveBeenCalledTimes(1)
+    expect(refreshesBeforeHeal).toBe(1)
+    expect(refreshSpy).toHaveBeenCalledTimes(2)
     expect(applyResults[0]).toEqual({ aborted: true, assignment: [], added: [], revoked: [] })
     expect(applyResults.some((result) => !result.aborted)).toBe(true)
     expect(syncCount).toBeGreaterThanOrEqual(2)
