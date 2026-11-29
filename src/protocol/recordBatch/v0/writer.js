@@ -5,6 +5,7 @@ const { KafkaJSNonRetriableError } = require('../../../errors')
 const {
   Types: Compression,
   lookupCodec,
+  createCodec,
   COMPRESSION_CODEC_MASK,
 } = require('../../message/compression')
 const { uvarintSize, writeUVarint, bigUvarintSize, writeBigUVarint } = require('../varint')
@@ -85,16 +86,17 @@ class RecordsSection {
 }
 
 /**
- * Hands the records to the registered codec: an `Encoder` over a fresh, unpooled records section
+ * Hands the records to the selected codec: an `Encoder` over a fresh, unpooled records section
  * written in full.
  * @param {number} compression
  * @param {number} [level]
+ * @param {?Function} [factory] pinned codec factory; absent, looks up `compression` in the registry
  * @param {RecordsSection} records
  * @returns {Promise<*>} what the codec answers, unread
  * @throws {TypeError} for a compression with no codec, as the record batch encoder did
  */
-const compress = (compression, level, records) => {
-  const codec = lookupCodec(compression)
+const compress = (compression, level, factory, records) => {
+  const codec = factory ? createCodec(factory) : lookupCodec(compression)
   const section = Buffer.allocUnsafeSlow(records.size())
   assertWritten(section, records.write(section, 0))
   return codec.compress(Encoder.wrap(section), { level })
@@ -130,6 +132,7 @@ const outputLength = (output) => {
  * @param {import('../entries').RecordEntries} options.entries
  * @param {number} [options.compression=Compression.None] codec id
  * @param {number} [options.compressionLevel] passed to the codec as `level`
+ * @param {?Function} [options.compressionCodec] pinned codec factory; absent, looks up `compression`
  * @param {Long|number|string} [options.producerId=-1]
  * @param {number} [options.producerEpoch=0]
  * @param {number} [options.firstSequence=0]
@@ -141,6 +144,7 @@ const writeRecordBatch = async ({
   entries,
   compression = Compression.None,
   compressionLevel,
+  compressionCodec,
   producerId = -1,
   producerEpoch = 0,
   firstSequence = 0,
@@ -157,7 +161,7 @@ const writeRecordBatch = async ({
     batch = Buffer.allocUnsafeSlow(BATCH_OVERHEAD + records.size())
     assertWritten(batch, records.write(batch, BATCH_OVERHEAD))
   } else {
-    const output = await compress(compression, compressionLevel, records)
+    const output = await compress(compression, compressionLevel, compressionCodec, records)
     batch = Buffer.allocUnsafeSlow(BATCH_OVERHEAD + outputLength(output))
     batch.set(output, BATCH_OVERHEAD)
   }

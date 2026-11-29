@@ -1,19 +1,19 @@
 const describeThrown = require('../network/describeThrown')
 const handlerContext = require('./handlerContext')
 const RebalanceHooks = require('./rebalanceHooks')
-const { KafkaJSRebalanceNotConvergedError } = require('../errors')
+const { KafkaJSRebalanceNotConvergedError, isFencedInstance } = require('../errors')
+const { isRetriable } = require('../retry')
 const {
   REBALANCE_PATHS,
+  resolveRebalanceAction,
   rebalanceAction,
-  rebalanceReason,
   pollIntervalExceededError,
   isStaleMembershipVerdict,
-  isHeartbeatFatal,
   isConsumerProtocolFatal,
-  sentOwnership,
   stampOwnership,
   obsoleteOwnership,
-  learnOwnershipLoss,
+  verdictOwnership,
+  isObsoleteVerdict,
 } = require('./rebalanceErrorContract')
 const { COOPERATIVE, ConsumerOperation } = require('./groupProtocol/interface')
 const {
@@ -77,6 +77,11 @@ const POLL_TIMEOUT_WARNING =
  * @property {RebalanceAction} kind whether the generation is gone (`lost`) or still good
  * @property {string} reason the `REBALANCING` reason this verdict reports
  * @property {Error} error always error-shaped, because every consumer of a verdict is
+ * @property {boolean} [fatal] whether the classified verdict ends the run
+ * @property {boolean} [heartbeatFatal] whether a heartbeat-fatal marker was seen within the bounded cause walk
+ * @property {number|null} [sentOwnership] membership token resolved within the bounded cause walk
+ * @property {number|null} [sentGeneration] generation id resolved within the bounded cause walk
+ * @property {number|null} [sentMembership] classic membership revision resolved within the bounded cause walk
  */
 
 /**
@@ -108,6 +113,8 @@ module.exports = class RebalanceCoordinator {
    * @param {() => void} [options.onJoinComplete] called once per completed round, immediately
    *   before `GROUP_JOIN` is delivered, so state it records is visible to every observer of that
    *   event whatever the order public instrumentation reaches them in
+   * @param {(attempt: (bail: (error: Error) => void, retryCount: number, retryTime: number) => Promise<any>, round: object, step: { retryCount: number, retryTime: number }) => Promise<any>} [options.retryJoin]
+   *   runs `attempt` under the fetch loop's retry policy, scoped to `round` and starting at `step`
    */
   constructor({
     runner,
@@ -119,6 +126,7 @@ module.exports = class RebalanceCoordinator {
     logger,
     groupId,
     onJoinComplete = () => {},
+    retryJoin,
   }) {
     this.runner = runner
     this.consumerGroup = consumerGroup
@@ -129,6 +137,7 @@ module.exports = class RebalanceCoordinator {
     this.logger = logger.namespace('RebalanceCoordinator')
     this.groupId = groupId
     this.onJoinComplete = onJoinComplete
+    this.retryJoin = retryJoin
 
     /** @type {Promise<void>|null} the running chain; also the single-flight marker */
     this.inFlight = null
@@ -142,6 +151,8 @@ module.exports = class RebalanceCoordinator {
     this.verdict = null
     /** Consecutive rounds in the current chain. */
     this.rounds = 0
+    /** Consecutive classic withdrawal-recovery follow-ups in the current chain. */
+    this.withheldRecoveryRounds = 0
     /**
      * Callbacks that end a wait a stop has made pointless, armed by `yieldBetweenRounds` and
      * fired by `notifyStopRequested`.
@@ -216,10 +227,12 @@ module.exports = class RebalanceCoordinator {
    * @param {string|null} reason null only for the first round of a run, which emits no
    *   `REBALANCING`
    * @param {'lost'|'revoked'|'initial'} kind
+   * @param {object} [retryStep] the foreground retry count and delay at entry
    * @returns {Promise<void>} the chain; the same promise for a re-entrant call
    */
-  runRound(reason, kind) {
+  runRound(reason, kind, retryStep) {
     if (this.inFlight) {
+      if (retryStep) this.recovery.step = retryStep
       if (kind === 'lost') {
         this.pendingKind = 'lost'
         this.pendingJoinCount = this.consumerGroup.joinCount
@@ -231,9 +244,12 @@ module.exports = class RebalanceCoordinator {
       return this.inFlight
     }
 
-    this.inFlight = this.runChain(reason, kind).finally(() => {
+    const recovery = (this.recovery = { step: retryStep })
+    this.inFlight = this.runChain(reason, kind, recovery).finally(() => {
       this.inFlight = null
+      this.recovery = null
       this.rounds = 0
+      this.withheldRecoveryRounds = 0
       this.pendingKind = null
       this.pendingJoinCount = null
       // A chain that threw must not hand its pending reason to the next one: the trigger belonged
@@ -257,20 +273,26 @@ module.exports = class RebalanceCoordinator {
    * @private
    * @param {string|null} reason
    * @param {'lost'|'revoked'|'initial'} kind
+   * @param {object} recovery foreground recovery policy, which can be acquired mid-chain
    * @returns {Promise<void>}
    * @throws {KafkaJSRebalanceNotConvergedError} when a classic cooperative chain does not converge
    */
-  async runChain(reason, kind) {
+  async runChain(reason, kind, recovery) {
     try {
-      await this.runRounds(reason, kind)
+      await this.runRounds(reason, kind, recovery)
     } catch (error) {
+      const round = this.consumerGroup.roundContext
+      const latched = round?.retiredVerdict?.() ?? null
+      const retired = latched?.error === error ? latched : null
       if (
         this.consumerGroup.kind === 'consumer' &&
-        this.consumerGroup.roundContext?.guard() === error &&
-        !obsoleteOwnership(this.consumerGroup.ownership, error) &&
-        rebalanceAction(error, REBALANCE_PATHS.MEMBERSHIP, {
-          kind: this.consumerGroup.kind,
-        }).action === 'lost'
+        round?.guard() === error &&
+        (retired
+          ? retired.kind === 'lost' && !isObsoleteVerdict(this.consumerGroup.ownership, retired)
+          : !obsoleteOwnership(this.consumerGroup.ownership, error) &&
+            rebalanceAction(error, REBALANCE_PATHS.MEMBERSHIP, {
+              kind: this.consumerGroup.kind,
+            }).action === 'lost')
       ) {
         // The retained LOST verdict owns recovery or termination after this chain settles.
         return
@@ -293,10 +315,14 @@ module.exports = class RebalanceCoordinator {
    * @private
    * @param {string|null} reason
    * @param {'lost'|'revoked'|'initial'} kind
+   * @param {{ step?: { retryCount: number, retryTime: number } }} recovery foreground recovery
+   *   policy for transient failures of the join and the pre-install metadata
    * @returns {Promise<void>}
    * @throws {KafkaJSRebalanceNotConvergedError} when a classic cooperative chain does not converge
    */
-  async runRounds(reason, kind) {
+  async runRounds(reason, kind, recovery) {
+    let ownsLostRecovery = false
+    let ownsWithheldRecovery = false
     do {
       if (this.runner.stopRequested) {
         return
@@ -308,6 +334,12 @@ module.exports = class RebalanceCoordinator {
       const group = this.consumerGroup
       const hooks = group.rebalanceHooks
       const additionHold = hooks ? Object.freeze({}) : null
+      const isLostRound = kind === 'lost'
+      const isLostContinuation = !isLostRound && ownsLostRecovery
+      const applyAsLost = isLostRound || isLostContinuation
+      if (isLostRound && group.kind === 'consumer') {
+        ownsLostRecovery = true
+      }
       try {
         if (reason) {
           this.instrumentationEmitter.emit(REBALANCING, {
@@ -347,17 +379,21 @@ module.exports = class RebalanceCoordinator {
         }
 
         const roundStartedAt = Date.now()
-        const result = await this.consumerGroup.joinAndSync(round)
+        const result = await this.withRecovery(round, recovery, () =>
+          this.consumerGroup.joinAndSync(round)
+        )
         const applyResult = () =>
           this.consumerGroup.applyRebalanceResult(result, {
-            rebuildOffsets,
-            lost: kind === 'lost',
+            rebuildOffsets: rebuildOffsets || isLostContinuation,
+            lost: applyAsLost,
             round,
             ...(additionHold && { additionHold }),
+            recover: (step, stop) => this.withRecovery(round, recovery, step, stop),
           })
         // A listener's apply awaits user callbacks that carry their own deadline and retirement,
         // so their typed outcome is not raced against the round's wait.
-        const { revoked, added } = await (hooks ? applyResult() : round.wait(applyResult))
+        const applied = await (hooks ? applyResult() : round.wait(applyResult))
+        const { revoked, added } = applied
 
         // Java's onJoinComplete: the round decides what the two events carry, not the apply. A
         // cooperative round reports the apply's delta; an eager one reports both whole sets; a lost
@@ -365,7 +401,13 @@ module.exports = class RebalanceCoordinator {
         // partitions.
         const refusal = round.guard()
         if (refusal) throw refusal
-        const assignment = this.consumerGroup.assigned()
+        // A withdrawal since the round began, in user code included, stops every later claim of
+        // the round's assignment; what was revoked or lost is still reported, and the round's
+        // cleanup below runs either way.
+        const withdrawn = () => group.ownership.withholdSeq !== round.withholdSeq
+        // Without a withdrawal since the round began, the member's assignment is this round's
+        // captured install result. After one, nothing of it is claimed.
+        const assignment = applied.aborted || withdrawn() ? [] : applied.assignment
         const reportsDelta = cooperative && kind !== 'lost'
         const gaveUp = kind === 'lost' ? [] : reportsDelta ? revoked : previous
         const tookOn = reportsDelta ? added : assignment
@@ -374,38 +416,40 @@ module.exports = class RebalanceCoordinator {
           this.emitPartitions(PARTITIONS_REVOKED, gaveUp)
         }
 
-        if (tookOn.length) {
+        if (tookOn.length && !withdrawn()) {
           this.emitPartitions(PARTITIONS_ASSIGNED, tookOn)
         }
 
-        if (hooks) {
+        if (hooks && !applied.aborted && !withdrawn()) {
           await group.invokeHook(
             round,
             'onPartitionsAssigned',
             tookOn,
-            group.hookIdentity(round, tookOn)
+            group.hookIdentity(round, tookOn),
+            withdrawn
           )
           const stale = round.guard()
           if (stale) throw stale
         }
 
-        const payload = {
-          groupId: this.groupId,
-          memberId: this.consumerGroup.memberId,
-          leaderId: this.consumerGroup.leaderId,
-          isLeader: this.consumerGroup.isLeader(),
-          memberAssignment: Object.fromEntries(
-            assignment.map(({ topic, partitions }) => [topic, partitions])
-          ),
-          groupProtocol: this.consumerGroup.groupProtocol,
-          membershipProtocol: this.consumerGroup.kind || 'classic',
-          duration: Date.now() - roundStartedAt,
-          rebalanceProtocol: this.consumerGroup.rebalanceProtocol(),
-        }
-
         this.onJoinComplete()
-        this.instrumentationEmitter.emit(GROUP_JOIN, payload)
-        this.logger.info('Consumer has joined the group', payload)
+        if (!applied.aborted && !withdrawn()) {
+          const payload = {
+            groupId: this.groupId,
+            memberId: this.consumerGroup.memberId,
+            leaderId: this.consumerGroup.leaderId,
+            isLeader: this.consumerGroup.isLeader(),
+            memberAssignment: Object.fromEntries(
+              assignment.map(({ topic, partitions }) => [topic, partitions])
+            ),
+            groupProtocol: this.consumerGroup.groupProtocol,
+            membershipProtocol: this.consumerGroup.kind || 'classic',
+            duration: Date.now() - roundStartedAt,
+            rebalanceProtocol: this.consumerGroup.rebalanceProtocol(),
+          }
+          this.instrumentationEmitter.emit(GROUP_JOIN, payload)
+          if (!withdrawn()) this.logger.info('Consumer has joined the group', payload)
+        }
 
         this.pollTimer.reset()
 
@@ -420,7 +464,36 @@ module.exports = class RebalanceCoordinator {
         const listenerFailure = hooks && group.takeListenerFailure(round)
         if (listenerFailure) throw listenerFailure
 
-        ;({ kind, reason } = await this.followUp(revoked.length > 0 && cooperative))
+        if (!applied.aborted) {
+          ownsLostRecovery = false
+          ownsWithheldRecovery = this.canContinueConsumerWithheldRecovery()
+        } else if (applyAsLost && group.kind === 'consumer' && this.canContinueLostRecovery()) {
+          ownsLostRecovery = true
+          ownsWithheldRecovery = false
+        } else if (this.canContinueConsumerWithheldRecovery()) {
+          ownsLostRecovery = false
+          ownsWithheldRecovery = true
+        } else {
+          ownsLostRecovery = false
+          ownsWithheldRecovery = false
+        }
+
+        if (!group.ownership.isWithheld) {
+          this.withheldRecoveryRounds = 0
+        }
+
+        const next = await this.followUp(revoked.length > 0 && cooperative, {
+          lostContinuation: ownsLostRecovery,
+          withheldContinuation: ownsWithheldRecovery,
+        })
+        kind = next.kind
+        reason = next.reason
+        if (!next.lostContinuation) {
+          ownsLostRecovery = false
+        }
+        if (!next.withheldContinuation) {
+          ownsWithheldRecovery = false
+        }
       } finally {
         if (hooks) this.finishListenerRound(round, additionHold)
         round.retire()
@@ -429,18 +502,92 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
-   * Picks the round after this one; a consumer-protocol chain waits before it and picks again.
+   * Runs one fallible step of a round that installs nothing (the join, or the metadata the apply
+   * needs before it installs the assignment) and, under foreground recovery, retries a retriable
+   * error that escaped it with the fetch loop's retry step. The round keeps its deadline,
+   * assignment pin and listener state throughout the backoff. A non-retriable error, such as the
+   * join's own `KafkaJSNumberOfRetriesExceeded`, ends the step unchanged.
+   *
+   * The recovery is read when the step fails, so a foreground loss that takes over a round whose
+   * step is already running still gets the retry. The steps of one recovery share its allowance:
+   * each retried attempt advances the carried step, so a later step continues the count.
+   * @template T
+   * @param {object} round the active round and its cancellation scope
+   * @param {{ step?: { retryCount: number, retryTime: number } }} recovery foreground recovery
+   *   policy, which can be acquired mid-round
+   * @param {() => Promise<T>} step the step to run again on a retriable failure
+   * @param {() => unknown} [stop] returns truthy when the step must stop retrying immediately
+   * @returns {Promise<T>} what the step returned
+   */
+  async withRecovery(round, recovery, step, stop) {
+    const terminal = (error) =>
+      round.guard() ||
+      stop?.() ||
+      !isRetriable(error) ||
+      (this.consumerGroup.kind === 'consumer' && isConsumerProtocolFatal(error))
+    try {
+      return await step()
+    } catch (firstError) {
+      if (!recovery.step || terminal(firstError)) throw firstError
+      let first = true
+      return this.retryJoin(
+        async (bail, retryCount, retryTime) => {
+          recovery.step = { retryCount, retryTime }
+          try {
+            if (first) {
+              first = false
+              throw firstError
+            }
+            return await step()
+          } catch (error) {
+            if (terminal(error)) return bail(error)
+            throw error
+          }
+        },
+        round,
+        recovery.step
+      )
+    }
+  }
+
+  /**
+   * Picks the round after this one; a consumer-protocol chain, and a classic withdrawal-recovery
+   * follow-up, wait before it and pick again. Consecutive classic withdrawal-recovery follow-ups
+   * are bounded by `MAX_CLASSIC_ROUNDS` so repeated refusals cannot spin indefinitely.
    * @private
    * @param {boolean} revokedCooperatively whether a cooperative apply just revoked something; only
    *   a classic chain follows that up at once
-   * @returns {Promise<{ kind: 'lost'|'revoked', reason: string|null }>} `reason` null ends the chain
+   * @param {{ lostContinuation?: boolean, withheldContinuation?: boolean }} [options]
+   *   `lostContinuation` is true when an active consumer-protocol LOST recovery's apply aborted
+   *   before renewing membership and still owns the unapplied loss obligation for the current
+   *   accepted membership; `withheldContinuation` is true when a live withheld consumer-protocol
+   *   round still owes a usable install to reopen fetch authority
+   * @returns {Promise<{ kind: 'lost'|'revoked', reason: string|null, lostContinuation?: boolean,
+   *   withheldContinuation?: boolean }>} `reason` null ends the chain
+   * @throws {KafkaJSRebalanceNotConvergedError} when consecutive classic withdrawal recoveries
+   *   reach `MAX_CLASSIC_ROUNDS`
    */
-  async followUp(revokedCooperatively) {
+  async followUp(
+    revokedCooperatively,
+    { lostContinuation = false, withheldContinuation = false } = {}
+  ) {
     // The MEMBERSHIP kind, not the round kind. Defaulted, because a group object without the
     // accessor is a classic one.
     const protocol = this.consumerGroup.kind || 'classic'
-    let next = this.nextRound(revokedCooperatively && protocol === 'classic')
-    if (next.reason && protocol === 'consumer' && !this.runner.stopRequested) {
+    let next = this.nextRound(revokedCooperatively && protocol === 'classic', {
+      lostContinuation,
+      withheldContinuation,
+    })
+    if (next.yieldBefore && ++this.withheldRecoveryRounds >= MAX_CLASSIC_ROUNDS) {
+      throw new KafkaJSRebalanceNotConvergedError(
+        `withheld assignment did not converge in ${MAX_CLASSIC_ROUNDS} rounds`
+      )
+    }
+    if (
+      next.reason &&
+      (protocol === 'consumer' || next.yieldBefore) &&
+      !this.runner.stopRequested
+    ) {
       await this.yieldBetweenRounds()
       next = this.nextRoundAfterWait(next)
     }
@@ -493,19 +640,42 @@ module.exports = class RebalanceCoordinator {
 
   /**
    * Picks the round that follows a completed one, taking what it consumes: a queued LOST first,
-   * then a classic cooperative revocation, a target this member does not own yet, a queued
-   * re-entry, and last a desired subscription revision not applied yet. The target and the
-   * subscription are levels, re-read on every call; the queued requests are events, cleared here.
+   * then an active consumer-protocol LOST recovery's unapplied obligation, a classic cooperative
+   * revocation, a target this member does not own yet, a queued re-entry, and last a desired
+   * subscription revision not applied yet. The target and the subscription are levels, re-read on
+   * every call; the queued requests are events, cleared here.
    * @private
    * @param {boolean} revokedCooperatively whether a classic cooperative apply just revoked something
-   * @returns {{ kind: 'lost'|'revoked', reason: string|null, level: boolean }} `reason` is null when
-   *   no round is owed; `level` is true when it came from the target or the subscription
+   * @param {{ lostContinuation?: boolean, withheldContinuation?: boolean }} [options] whether this
+   *   chain owns an unapplied consumer-protocol LOST recovery or live withheld-install obligation
+   * @returns {{ kind: 'lost'|'revoked', reason: string|null, level: boolean,
+   *   yieldBefore?: boolean, lostContinuation?: boolean, withheldContinuation?: boolean }} `reason`
+   *   is null when no round is owed; `level` is true when it came from the target, the
+   *   subscription, or a withheld/loss obligation
    */
-  nextRound(revokedCooperatively) {
+  nextRound(revokedCooperatively, { lostContinuation = false, withheldContinuation = false } = {}) {
     const kind = this.takePendingKind() || 'revoked'
     let reason
     if (kind === 'lost') {
       reason = this.takeRejoinRequested()
+    } else if (lostContinuation && this.canContinueLostRecovery()) {
+      return {
+        kind: 'revoked',
+        reason: this.takeRejoinRequested() || 'assignment-changed',
+        level: true,
+        lostContinuation: true,
+      }
+    } else if (withheldContinuation && this.canContinueConsumerWithheldRecovery()) {
+      return {
+        kind: 'revoked',
+        reason:
+          this.takeRejoinRequested() ||
+          (this.consumerGroup.subscriptionPending?.()
+            ? 'subscription-changed'
+            : 'assignment-changed'),
+        level: true,
+        withheldContinuation: true,
+      }
     } else if (revokedCooperatively) {
       reason = 'partitions-revoked'
     } else if (this.consumerGroup.kind === 'consumer' && this.consumerGroup.needsReconciliation()) {
@@ -519,7 +689,57 @@ module.exports = class RebalanceCoordinator {
     if (!reason && this.consumerGroup.subscriptionPending?.()) {
       return { kind, reason: 'subscription-changed', level: true }
     }
+    // A classic member whose assignment was withheld during this round still has an unapplied
+    // assignment obligation; schedule a paced, bounded recovery round unless a loss takes
+    // precedence.
+    if (!reason && this.classicWithheldRecoveryOwed()) {
+      return { kind, reason: 'assignment-changed', level: true, yieldBefore: true }
+    }
     return { kind, reason, level: false }
+  }
+
+  /**
+   * Whether an active consumer-protocol LOST recovery still owns an unapplied loss obligation for
+   * the current accepted membership, with no stop and no newer loss superseding it.
+   * @private
+   * @returns {boolean}
+   */
+  canContinueLostRecovery() {
+    if (this.consumerGroup.kind !== 'consumer' || this.runner.stopRequested) return false
+    if (!this.lossOwed()) return false
+    if (this.pendingKind === 'lost' || this.verdict?.kind === 'lost') return false
+    const state = this.consumerGroup.groupMembership?.state
+    return state !== 'FENCED' && state !== 'FATAL'
+  }
+
+  /**
+   * Whether a live withheld consumer-protocol round still owes a usable install to reopen fetch
+   * authority, with no stop and no loss superseding it.
+   * @private
+   * @returns {boolean}
+   */
+  canContinueConsumerWithheldRecovery() {
+    if (this.consumerGroup.kind !== 'consumer' || this.runner.stopRequested) return false
+    if (!this.consumerGroup.ownership?.isWithheld) return false
+    if (this.lossOwed() || this.pendingKind === 'lost' || this.verdict?.kind === 'lost') {
+      return false
+    }
+    const state = this.consumerGroup.groupMembership?.state
+    return state !== 'FENCED' && state !== 'FATAL'
+  }
+
+  /**
+   * Whether a live classic member is still withheld and needs a recovery round. Loss always takes
+   * precedence so a pending LOST verdict runs its own round first.
+   * @private
+   * @returns {boolean}
+   */
+  classicWithheldRecoveryOwed() {
+    return (
+      (this.consumerGroup.kind || 'classic') === 'classic' &&
+      Boolean(this.consumerGroup.ownership?.isWithheld) &&
+      !this.lossOwed()
+    )
   }
 
   /**
@@ -529,17 +749,25 @@ module.exports = class RebalanceCoordinator {
    * uncommitted offsets) runs first, and no other apply may renew that membership anyway. A LOST
    * queued during the wait runs next, ahead of anything chosen before; a LOST queued for a
    * membership a later join replaced is dropped. A choice taken from a level is replaced by what is
-   * owed now, and ends the chain when nothing is. An explicit re-entry or LOST chosen before the
-   * wait stays.
+   * owed now (including a consumer-protocol withdrawal that arrived during the wait), and ends the
+   * chain when nothing is. An explicit re-entry or LOST chosen before the wait stays.
    * @private
-   * @param {{ kind: string, reason: string, level: boolean }} chosen the round picked before the wait
-   * @returns {{ kind: 'lost'|'revoked', reason: string|null, level: boolean }} the round to run, if any
+   * @param {{ kind: string, reason: string, level: boolean, lostContinuation?: boolean,
+   *   withheldContinuation?: boolean }} chosen the round picked before the wait
+   * @returns {{ kind: 'lost'|'revoked', reason: string|null, level: boolean,
+   *   lostContinuation?: boolean, withheldContinuation?: boolean }} the round to run, if any
    */
   nextRoundAfterWait(chosen) {
-    const owesLost = chosen.kind === 'lost' || this.pendingKind === 'lost'
+    if (this.runner.stopRequested) return { kind: chosen.kind, reason: null, level: false }
+    const continuesLost = Boolean(chosen.lostContinuation && this.canContinueLostRecovery())
+    const continuesWithheld = this.canContinueConsumerWithheldRecovery()
+    const owesLost = chosen.kind === 'lost' || this.pendingKind === 'lost' || continuesLost
     if (!owesLost && this.lossOwed()) return { kind: chosen.kind, reason: null, level: false }
     if (chosen.kind === 'lost' || (!chosen.level && this.pendingKind === null)) return chosen
-    const now = this.nextRound(false)
+    const now = this.nextRound(false, {
+      lostContinuation: continuesLost,
+      withheldContinuation: continuesWithheld,
+    })
     if (now.reason || (chosen.level && this.verdict === null)) return now
     return chosen
   }
@@ -551,7 +779,7 @@ module.exports = class RebalanceCoordinator {
    */
   lossOwed() {
     const ownership = this.consumerGroup.ownership
-    return !!ownership?.refusal(ownership.token())
+    return !!ownership?.lost(ownership.token())
   }
 
   /**
@@ -634,6 +862,16 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
+   * Retires an active consumer-protocol round for a lost verdict while preserving its resolved
+   * bounded attribution so `runChain` never re-walks `verdict.error` past the original depth limit.
+   * @param {Verdict} verdict
+   * @returns {void}
+   */
+  retireRound(verdict) {
+    this.consumerGroup.roundContext?.retire(verdict.error, verdict)
+  }
+
+  /**
    * The single entry for every rebalance trigger: the heartbeat timer, the user's `heartbeat()`
    * callback, the fetch path and `recoverFromFetch`.
    *
@@ -650,10 +888,10 @@ module.exports = class RebalanceCoordinator {
   requestRejoin(verdict) {
     // A manual run has no membership to rejoin: its offset refusals are returned to their caller.
     if (this.consumerGroup.kind === 'manual') return
-    if (obsoleteOwnership(this.consumerGroup.ownership, verdict.error)) return
+    if (isObsoleteVerdict(this.consumerGroup.ownership, verdict)) return
     if (verdict.kind === 'lost') {
       const ownership = this.consumerGroup.ownership
-      ownership?.lose(verdict.error, sentOwnership(verdict.error) ?? ownership.token())
+      ownership?.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token(), verdict)
     }
     if (this.runner.stopRequested) {
       return
@@ -680,7 +918,7 @@ module.exports = class RebalanceCoordinator {
     if (aborting) {
       this.verdict = this.mergeVerdict(this.verdict, verdict)
       if (verdict.kind === 'lost' && this.consumerGroup.kind === 'consumer') {
-        this.consumerGroup.roundContext?.retire(verdict.error)
+        this.retireRound(verdict)
       }
       // Not awaited: `stop()` resolves only once every in-flight handler has returned, and on a
       // poll expiry that handler is by definition overrunning. The sink is required - an
@@ -695,7 +933,7 @@ module.exports = class RebalanceCoordinator {
 
     if (
       this.verdict &&
-      (obsoleteOwnership(this.consumerGroup.ownership, this.verdict.error) ||
+      (isObsoleteVerdict(this.consumerGroup.ownership, this.verdict) ||
         this.isStaleGenerationVerdict(this.verdict))
     )
       this.verdict = null
@@ -784,16 +1022,34 @@ module.exports = class RebalanceCoordinator {
    * @returns {Verdict|null}
    */
   classify(error, path) {
-    if (obsoleteOwnership(this.consumerGroup.ownership, error)) return null
-    learnOwnershipLoss(this.consumerGroup.ownership, error, path, this.consumerGroup.kind)
+    const ownership = this.consumerGroup.ownership
     const kind = this.consumerGroup.kind
-    const { action } = rebalanceAction(error, path, { kind })
+    const resolved = resolveRebalanceAction(error, path, { kind })
 
-    if (action !== 'lost' && action !== 'revoked') {
+    if (
+      !resolved ||
+      (resolved.action !== 'lost' && resolved.action !== 'revoked') ||
+      (ownership && resolved.sentOwnership != null && resolved.sentOwnership !== ownership.token())
+    ) {
       return null
     }
 
-    return { kind: action, reason: rebalanceReason(error, { kind }), error }
+    const verdict = {
+      kind: resolved.action,
+      reason: resolved.reason,
+      error: resolved.error,
+      fatal: resolved.fatal,
+      heartbeatFatal: resolved.heartbeatFatal,
+      sentOwnership: resolved.sentOwnership ?? null,
+      sentGeneration: resolved.sentGeneration ?? null,
+      sentMembership: resolved.sentMembership ?? null,
+    }
+
+    if (verdict.kind === 'lost' && ownership) {
+      ownership.lose(verdict.error, verdict.sentOwnership ?? ownership.token(), verdict)
+    }
+
+    return verdict
   }
 
   /** @returns {Verdict|null} the slot, cleared */
@@ -809,12 +1065,27 @@ module.exports = class RebalanceCoordinator {
   }
 
   /**
-   * Whether the slot holds a verdict that ends the run: a fatal consumer-protocol error. A
-   * recoverable loss only leads to another recovery. The slot stays untouched.
+   * Whether the slot holds a verdict that ends the run: a fatal consumer-protocol error or classic
+   * static-member fencing (`FENCED_INSTANCE_ID`). A recoverable loss only leads to another
+   * recovery. The slot stays untouched.
    * @returns {boolean}
    */
   hasFatalVerdict() {
-    return this.verdict !== null && isConsumerProtocolFatal(this.verdict.error)
+    return this.verdict !== null && this.isFatalVerdict(this.verdict)
+  }
+
+  /**
+   * Checks whether this membership protocol can recover from a verdict.
+   * @param {Verdict} verdict the classified membership failure
+   * @returns {boolean} whether the verdict ends the run
+   */
+  isFatalVerdict(verdict) {
+    if (typeof verdict?.fatal === 'boolean') return verdict.fatal
+    const error = verdict?.error
+    return (
+      isFencedInstance(error) ||
+      (this.consumerGroup.kind === 'consumer' && isConsumerProtocolFatal(error))
+    )
   }
 
   /** Drops whatever is in the slot, without acting on it. @returns {void} */
@@ -981,10 +1252,9 @@ module.exports = class RebalanceCoordinator {
       return incoming.kind === 'revoked' ? { ...incoming, kind: 'lost' } : incoming
     }
 
-    if (pending.kind === 'lost') {
-      const fatal = isHeartbeatFatal(incoming.error) && !isConsumerProtocolFatal(pending.error)
-      return fatal ? incoming : pending
-    }
+    if (this.isFatalVerdict(pending)) return pending
+    if (this.isFatalVerdict(incoming)) return incoming
+    if (pending.kind === 'lost') return pending
 
     return incoming.kind === 'lost' ? incoming : pending
   }

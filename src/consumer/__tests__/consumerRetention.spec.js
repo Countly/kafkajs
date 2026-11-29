@@ -6,7 +6,9 @@ const Subscription = require('../subscription')
 const { FetchSessions } = require('../fetchSession')
 const dictionary = require('../../utils/dictionary')
 const ResetObligations = require('../offsetManager/resetObligations')
-const { createFetchGroup, TOPIC } = require('./fixtures/fetchHarness')
+const { createFetchGroup, trackFixtures, TOPIC } = require('./fixtures/fetchHarness')
+
+trackFixtures()
 
 describe.each(['classic', 'consumer'])('%s retention core', (kind) => {
   it('bounds pause, configuration, replica, grown-name and queued-seek state over churn', () => {
@@ -157,7 +159,7 @@ const adminRegistry = (
   cluster.fetchTopicsOffset = async ([{ topic, partitions }]) => [
     { topic, partitions: partitions.map(({ partition }) => ({ partition, offset: '5' })) },
   ]
-  cluster.findGroupCoordinator = async () => ({
+  const coordinator = {
     offsetFetch: async () => ({
       responses: [{ topic: 'orders', partitions: [{ partition: 0, offset: '-1' }] }],
     }),
@@ -175,7 +177,9 @@ const adminRegistry = (
       options[ON_DECODED](reply)
       return reply
     },
-  })
+  }
+  cluster.findGroupCoordinator = async () => coordinator
+  cluster.brokerPool.withCoordinatorBroker = (_nodeId, work) => work(coordinator)
   const logger = {
     namespace() {
       return this
@@ -376,18 +380,11 @@ describe('recreation debt', () => {
 })
 
 describe('retention on the real apply paths', () => {
-  let h
-  afterEach(async () => {
-    if (h) await h.broker.disconnect()
-    h = null
-  })
-
   describe.each([true, false])(
     'both assignment branches drop orphan seeks and replicas',
     (rebuild) => {
       it(`rebuildOffsets ${rebuild}`, async () => {
-        h = await createFetchGroup({ partitions: [0, 1] })
-        const { group } = h
+        const { group } = await createFetchGroup({ partitions: [0, 1] })
         group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
         await group.applyRebalanceResult({ assignment: { [TOPIC]: [0, 1] } })
         group.pause([{ topic: TOPIC, partitions: [0] }])

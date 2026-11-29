@@ -77,6 +77,8 @@ const build = (protocol, groupInstanceId, { restartOnFailure } = {}) => {
     heartbeat: jest.fn(async () => {}),
     leaveGroup: jest.fn(async (request) => leaves.push(request)),
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       if (request.memberEpoch < 0) leaves.push(request)
       return heartbeatAnswer
     }),

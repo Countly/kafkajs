@@ -1,3 +1,5 @@
+const { AsyncLocalStorage } = require('node:async_hooks')
+
 /**
  * Option keys of `Broker` requests meant only for this package's own modules. The symbols are not
  * exported from the package entry point, so a caller cannot name them and no string-keyed option
@@ -41,11 +43,50 @@ const acceptedIndex = (decoded) => {
   return index
 }
 
+const requestAuthority = new AsyncLocalStorage()
+
+/**
+ * Runs `fn` with a private request authority (guard, owner identity, onWrite hook, and/or
+ * transport-owned readiness hook) scoped to a specific `Broker` instance so internal coordinator
+ * sends compose authority automatically across any Broker RPC method without leaking to unrelated
+ * brokers.
+ * @template T
+ * @param {{
+ *   broker: object,
+ *   guard?: ((frameLength?: number) => Error|null)|null,
+ *   revalidate?: (() => Error|null)|null,
+ *   owner?: *|Array<*>|null,
+ *   onWrite?: (() => (() => void)|void)|null,
+ *   ensureReady?: (() => Promise<void>)|null
+ * }} authority
+ * @param {() => T} fn
+ * @returns {T}
+ */
+const withRequestAuthority = (authority, fn) => requestAuthority.run(authority, fn)
+
+/**
+ * @returns {{
+ *   broker: object,
+ *   guard?: ((frameLength?: number) => Error|null)|null,
+ *   revalidate?: (() => Error|null)|null,
+ *   owner?: *|Array<*>|null,
+ *   onWrite?: (() => (() => void)|void)|null,
+ *   ensureReady?: (() => Promise<void>)|null
+ * }|null}
+ */
+const currentRequestAuthority = () => requestAuthority.getStore() ?? null
+
 module.exports = {
   /** Admin ownership of InitProducerId and LeaveGroup. */
   ADMIN_MUTATION: Symbol('adminMutation'),
-  /** `offsetCommit` and `endTxn`: called once, immediately before the request is written to the socket. */
+  /**
+   * `offsetCommit`, `endTxn`, and `findGroupCoordinator`: called once immediately before the
+   * request is written to the socket; an optional returned commit callback runs after a successful
+   * synchronous write and in-flight registration.
+   */
   ON_WRITE: Symbol('onWrite'),
+  /** Internal request owner identity (or array of identities) for pending queue revocation. */
+  OWNER: Symbol('owner'),
   /**
    * `offsetCommit`: called once with the decoded reply, before a caller refusal, the throttle or
    * parse can end the request, so what the broker accepted is seen even when the caller is not
@@ -55,7 +96,11 @@ module.exports = {
   /**
    * `offsetCommit`: the caller reads every row of the answer itself, so the broker does not refuse
    * an answer whose rows do not match the request (a partition left out, repeated or added).
+   * `describeGroups`: returns outcomes for the ids the request asked. A row the version's own
+   * rule refuses carries that failure as `error` for the caller to handle.
    */
   UNCHECKED_ROWS: Symbol('uncheckedRows'),
   acceptedIndex,
+  withRequestAuthority,
+  currentRequestAuthority,
 }

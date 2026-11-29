@@ -36,6 +36,7 @@ const createRunner = (consumerGroupOverrides) => {
     generationId: 1,
     leaderId: null,
     groupInstanceId: null,
+    ownership: new GroupOwnership(),
     groupMembership: {},
     forgetMemberId() {
       this.memberId = null
@@ -46,6 +47,7 @@ const createRunner = (consumerGroupOverrides) => {
     onStopRequested: jest.fn(),
     startIdleWait: jest.fn(() => ({})),
     beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),

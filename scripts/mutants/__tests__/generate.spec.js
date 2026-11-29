@@ -775,7 +775,7 @@ describe('scripts/mutants/generate.js', () => {
         'offset manager: a commit is manual unless a caller says otherwise',
         'src/consumer/offsetManager/index.js',
         'async commitWithOwnership(',
-        '  async commitWithOwnership(offsets, { partitions = null, auto = false, guard, fence } = {}) {',
+        '    { partitions = null, auto = false, guard, callerGuard, fence, token } = {}',
         'constant',
         [`src/consumer/__tests__/lostMeansNoCommit.spec.js`, `${OFFSETS}/commitOffsets.spec.js`],
       ],
@@ -1049,10 +1049,10 @@ describe('scripts/mutants/generate.js', () => {
         ],
       ],
       [
-        'producer send: record errors pick the failing records',
+        'producer send: a request keyed by topic id only when every id is known',
         'src/producer/sendMessages.js',
-        'const resolveFailingRecords',
-        '  if (!Array.isArray(e.recordErrors) || e.recordErrors.length === 0) {',
+        'const topicIdsOf',
+        '    if (topicId === undefined) {',
         'negated-condition',
         [
           `${PRODUCER}/sendMessages.spec.js`,

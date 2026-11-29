@@ -4,8 +4,10 @@ const {
   prepareRecordBatches,
   fetchResponse,
   createFetchGroup,
+  trackFixtures,
 } = require('./fixtures/fetchHarness')
 
+trackFixtures()
 beforeAll(prepareRecordBatches)
 
 describe('Consumer > fetch partition error contract', () => {
@@ -33,7 +35,7 @@ describe('Consumer > fetch partition error contract', () => {
 
       expect(setDefaultOffset).toHaveBeenCalledWith(
         { topic: TOPIC, partition: 0 },
-        { guard: expect.any(Function), fence: group.idleWait.fence }
+        { guard: expect.any(Function), fence: group.authority }
       )
       expect(refusals).toEqual([null])
       expect(batches.map(({ partition }) => partition)).toEqual([1])

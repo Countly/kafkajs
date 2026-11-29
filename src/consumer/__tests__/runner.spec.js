@@ -1,5 +1,6 @@
 const Runner = require('../runner')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const Batch = require('../batch')
 const createWorker = require('../worker')
 const createWorkerQueue = require('../workerQueue')
@@ -104,6 +105,7 @@ describe('Consumer > Runner', () => {
       isLeader: jest.fn(() => true),
       isPaused: jest.fn().mockReturnValue(false),
       kind: 'classic',
+      ownership: new GroupOwnership(),
       heartbeatInterval: jest.fn(() => 3000),
       onStopRequested: jest.fn(),
       // The Fetch-session seams of stop and forced retirement; the real group always has both.
@@ -112,6 +114,7 @@ describe('Consumer > Runner', () => {
       retireCoordinatorLookup: jest.fn(),
       startIdleWait: jest.fn(() => ({})),
       beginRebalanceRound: jest.fn(() => ({
+        withholdSeq: consumerGroup.ownership.withholdSeq,
         guard: () => null,
         wait: (work) => work(),
         retire: jest.fn(),
@@ -120,6 +123,8 @@ describe('Consumer > Runner', () => {
       leaveForPollExpiry: jest.fn(async () => {}),
       needsReconciliation: jest.fn(() => false),
       resolvedOffsetAt: jest.fn(() => undefined),
+      // The real group's acquisitions by partition key; these batches carry none of their own.
+      acquired: new Map(),
     }
     instrumentationEmitter = new InstrumentationEventEmitter()
 

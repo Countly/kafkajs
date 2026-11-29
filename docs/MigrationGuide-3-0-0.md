@@ -84,6 +84,17 @@ To use GSSAPI, install `kerberos@7.0.0` yourself. The client loads this optional
 - **A producer forgets the metadata of topics it has not produced to, and has no work for, for `metadataMaxIdle` (300 000 ms).** Nothing to change; the first send to a forgotten topic loads its metadata again.
 - **Sends no longer wait at the `metadataMaxAge` mark.** When the cached metadata names every topic the producer targets (each topic it has sent to and not yet forgotten after `metadataMaxIdle`), metadata older than `metadataMaxAge` is refreshed in the background while the send uses the known leaders. New partitions of a known topic are picked up after that background refresh, not by the send that noticed the age. Nothing to change; a send to an unknown topic still waits for its metadata.
 - **The error for a record without a `value` names the topic and the record's zero-based index.** It reads `Invalid message without value for topic "t" at index 1` and no longer prints the record. It is still a `KafkaJSNonRetriableError`. If you match the full error message, update your match to this format.
+- **`acks`, `timeout` and `compression` are read once when `send()` or `sendBatch()` is called, and converted before anything is queued.** A getter on an option runs once. A `valueOf`, `toString` or `Symbol.toPrimitive` of an `acks` or `timeout` runs once; one of a `compression` object runs twice, as the language does for the two things it names (the number hint for the batch header bits, the string hint for the registry key), and the registry is looked up at that key and, only when the key is not the text of the header bits, once more at the text of the bits. Retries and splits use the captured values. KafkaJS 2.2.4 converted the options at every encode and could report a disconnected producer before an invalid encoding option. A send that 2.2.4 completed with a valid wire value keeps that value, except for the alias registered as a different function (below). *What to do:* nothing, unless you pass one of the values below.
+- **Producer input and callbacks.** Sends and transactional offset commits read each input field once, at the call. Later edits to the input have no effect. A throwing read rejects the operation before admission, preserving the producer and earlier work. During capture, each `Buffer` gets a private library-owned view over its shared bytes (and small views that pin a large backing store are copied into one store per send); leave Buffer bytes alone until the send settles. Built-in partitioners use the captured record directly without a per-record copy.
+- Custom partitioners receive a frozen shallow copy of each record and its headers and should only return a partition. Calls into the same producer or its transactions from custom partitioners and codecs reject with a non-retriable error. This includes `send()`, `sendBatch()`, `sendOffsets()`, `commit()`, `abort()`, `flush()` and `disconnect()`.
+- Built-in codec objects are frozen. Register custom codecs with `CompressionCodecs[type] = factory`. Patching other library objects and using Proxy traps to change the order of input reads are unsupported. Delivery expiry releases resources for an unwritten attempt even if a custom codec's promise remains pending. A custom codec that throws or rejects fails only the batch it was compressing: a native `Error` retains its exact identity when a nontransactional send selects that codec error as its rejection, while any non-Error value (including a Proxy) is normalized into a new `Error` with the original value as `cause` (an earlier sibling error can remain the send's rejection, and inside a transaction the send surfaces a producer-owned wrapper — `KafkaJSTransactionAbortableError` when abort-only, or a fatal typed error such as `KafkaJSApplicationRecoverableError` — whose `cause` carries the codec failure, while arming the transaction rejects the remaining queued batches of that transaction); outside a transaction, the batches that shared its request are sent again in partition order, and the error is never read as a broker answer, whatever its `code`.
+- **Send options that never completed a send in 2.2.4 are refused at the call** with `KafkaJSInvalidConfigurationError`; nothing is queued, charged or written, and idempotence stays as it was. A getter or conversion method of your own that throws (on an option or a record's timestamp) rejects the send with that very error, before anything is queued; an object no conversion turns into a primitive is refused with `KafkaJSInvalidConfigurationError`, no `cause`.
+  - `acks`: `null`, `false`, an empty or blank string, a bigint, a symbol, `NaN`, a number that is neither an exact zero nor -1 or 1 after truncation toward zero, a non-zero number written as text that rounds to zero (`'1e-9999'`, `'1e-400'`), text that is not a number (`'abc'`, `'0_0'`, `'-0x0'`), and an object whose one conversion gives any of these (`[]`, `[1, 2]`, `{}`, `new Boolean(false)`, `new String('')`, a function, `new Date()`). Only an exact zero means no acknowledgement, so `0.5` and `-0.5`, which truncate to zero, are refused. 2.2.4 wrote the non-numeric and fractional values among these as 0 (or threw at encode) while still waiting for an answer, so the request timed out and was retried with its records written again, then the send rejected. For `2`, `3` and `-2` it wrote the number and the broker refused it with `INVALID_REQUIRED_ACKS` (Kafka 4.0 and 4.4); one above 32767 failed at encode.
+  - `timeout`: a bigint, a symbol, and a value outside -2147483648 to 2147483647 before truncation (`2147483647.5`, `Infinity`, `'1e10'`). 2.2.4 threw a `RangeError` or `TypeError` at encode.
+  - `compression`: `null`, `true`, `false`, a bigint, a symbol, a value with no codec registered under its key (`9`, `-7`, `1.5`, `' 1'`, `'01'`, `'1.0'`, `''`), 5 to 7 or another value whose batch header bits are 0 or 5 to 7 while a codec is registered under its key (`8` with `CompressionCodecs[8]` set), and an object whose number and text conversions name different codecs (`{ valueOf: () => 2, toString: () => '1' }`, or a number conversion of 1 with a text conversion of `'0'`). A symbol that an object converts to for the registry key is looked up like any key: it works when registered as the same function as the codec of the object's bits. 2.2.4 threw at encode, or wrote a batch whose header named a different codec from the one that compressed it.
+- **Zero acknowledgements only from a zero.** `acks` is 0 for the number `0` or `-0`, for text that is a zero literal (`'0'`, `' 0 '`, `'-0'`, `'0.0'`, `'.0'`, `'0e5'`, `'0x0'`, `'0b0'`, `'0o0'`), and for an object whose one conversion gives one of these (`new Number(0)`, `new String('0')`, `[0]`, `{ valueOf: () => 0 }`). Such a send now resolves once its request is written, with no broker answer awaited; in 2.2.4 only a primitive numeric zero did, and the others timed out and were retried. **A `Date` follows its time value**: `new Date(1)` and `new Date(-1)` send 1 and -1 as in 2.2.4, and `new Date(0)` now asks for no acknowledgement and resolves at the write.
+- **The selected codec factory is pinned at the call.** Replacing `CompressionCodecs[n]` affects later sends, never batches already formed or their retries, and `send()` never calls a codec factory. A batch of one send never joins a batch or a request of a send that pinned a different codec. A built-in LZ4 or ZSTD codec this platform cannot run is refused at the call with the `KafkaJSNotImplemented` it raised at encode before. **One exception for aliases:** a codec registered under another key is accepted when it is the same function as the codec of the header bits the key converts to (`CompressionCodecs[9] = CompressionCodecs[1]` with `compression: 9` writes gzip, as in 2.2.4), and refused when it is a different function, even one that writes the same format, because the client can tell codecs apart only by the function. Register the alias as the same function, or pass the canonical `CompressionTypes` value. `compression: '0'`, or an object that gives header bits 0 with the number hint (`8` included) and `'0'` with the string hint, with no callable codec registered under `'0'`, sends no compression (2.2.4 threw at encode). A registered codec factory is called with `CompressionCodecs` as `this` when a batch is encoded, as 2.2.4 did. **An `acks` that converts to -1 counts as -1 for idempotence** (`'-1'`, `new Number(-1)`, `-1.5`): it no longer switches off the default idempotence, and no longer fails the check of a producer created with `idempotent: true`, which 2.2.4 made with `!== -1`.
+- **Trap, unchanged from 2.2.4:** `timeout: null`, `false`, `''` or `[]` is sent as 0, and `NaN` or a value that does not convert to a number (`'abc'`, `{}`) is also sent as 0; on a replicated topic with `acks: -1` that asks the broker not to wait. Omit `timeout` for the broker default of 30000 ms.
 - **A send to a deleted topic may end with a missing-metadata error.** After a producer reconnect or a metadata rebootstrap, a fresh send to an earlier target that the broker has deleted can reject with `KafkaJSNumberOfRetriesExceeded` caused by `KafkaJSMetadataNotLoaded`, where kafkajs 2.2.4 reported `UNKNOWN_TOPIC_OR_PARTITION`. Sends to other topics proceed. Once no send owns the refused target it is dropped, and a later send adds it again and receives its own metadata refusal. Do not rely on every failed send to a deleted topic carrying the broker's topic error.
 
 
@@ -97,14 +108,33 @@ notice and what, if anything, to do.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
   restores it (and turns idempotence off for a producer — see the producer items).
 
-- **Produce errors carry per-record detail.** The error thrown by a failed `send()`/`sendBatch()`
-  now carries `topic`, `partition`, the broker's own `errorMessage`, and, when the broker rejected
-  individual records rather than the whole partition, `recordErrors`: an array of
-  `{ batchIndex, record, errorMessage }`, where `record` is the message object you passed in, not a
-  copy or an index into a flattened list. `type`, `code` and `retriable` are unchanged. Which
-  failure is reported is also unchanged — the first failing partition in the response, exactly as
-  before — and there is still no automatic re-batching: a batch containing one rejected record
-  fails as a whole, as it always did.
+- **Produce errors carry per-record detail.** When a matched broker answer identifies at least
+  one record of a failed batch, each participating `send()` or `sendBatch()` gets a fresh native
+  `KafkaJSProtocolError`. An idempotent delivery timeout around that answer gives each send a
+  fresh `KafkaJSDeliveryTimeout` with its own protocol error as the cause. The errors preserve
+  `name`, `message`, `type`, `code`, `retriable`, and `category`. The protocol error also
+  preserves `topic`, `partition` and the broker's `errorMessage`, including null versus absent.
+  The timeout preserves its delivery `outcome`. A cause wrap with matching retriability preserves
+  the category. Routing hints stay on the producer's internal error.
+
+  The protocol error has its own `recordErrors` array, created and cached on first read.
+  `batchIndex` identifies a position in the batch sent to Kafka. The array follows broker order,
+  including duplicate and unresolved indices. Only entries for records owned by this send gain
+  `record`, with detached key, value and header bytes as `Buffer`s. The other entries are shared
+  and frozen. `record.timestamp` is the decimal string of a truthy supported snapshot timestamp.
+  The snapshot normalizes a `Date` or an object with a bigint `value` to a string, so epoch zero
+  in either form is `'0'`. Numeric zero, `0n`, a `null` or omitted timestamp and other timestamp
+  objects omit `record.timestamp`. An empty string is not a timestamp: `send` refuses it with a
+  `KafkaJSInvalidConfigurationError` before the record joins a batch, so no record carries one.
+
+  Whole-request failures, exhausted retries, plain-producer delivery timeouts, ambiguous answers
+  and other failures that cannot be attributed keep the existing error or retry/deadline wrapper
+  and raw entries. The transaction's armed error also keeps its identity. Failure selection and
+  the scope of the failed batch stay the same.
+
+  *What to do:* Treat `stack` as lazily formatted diagnostic text with unspecified frames.
+  If you match stack text, switch to the error class, `type`, `code` or `category`. Each fresh
+  error has its own construction stack.
 
 - **The producer follows leader hints.** When a produce request fails with a leadership error, a
   Kafka 4.x broker also names the node that now leads the partition and, where the client may not
@@ -135,7 +165,7 @@ notice and what, if anything, to do.
   `bufferMemory` until sends reject with `KafkaJSBufferExhaustedError`. If one hot partition
   needs more, raise `batchSize` (and `bufferMemory`), pass arrays of messages per `send()`, or
   spread the records over more partitions: see "Running at high throughput" in the producing guide.
-  At `linger: 0`, an awaited single `send()` of an idempotent producer takes about 2 % longer
+  At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes about 2 % longer
   (about 30 µs on a 1.5 ms send) than with `idempotent: false`, which removes that cost and gives
   up the protection against duplicates and reordering on retry.
 
@@ -231,20 +261,20 @@ notice and what, if anything, to do.
   *What to do:* match results by `topicName`/`partition` rather than by array index. A
   single-partition send is unaffected; so is any caller that already reads the fields.
 
-- **Every producer gathers sends into batches, so a `send()` may wait up to 5 ms before its
-  request leaves.** The accumulator is on for every producer, idempotent or not, with the Java
-  client's defaults: `linger` 5 ms (Java's `linger.ms` moved from 0 to 5 in Kafka 4.0) and
+- **Sends made in the same turn of the event loop are merged into one request.** The accumulator
+  is on for every producer, idempotent or not, with `linger` 0 (the Java client's is 5 ms) and
   `batchSize` 16384 bytes of keys and values. In 2.2.4 every `send()` and `sendBatch()` was its own
-  request; now the records of sends made within `linger` of each other to one topic-partition
-  share a batch, a batch goes out once it reaches `batchSize`, and one `send()` or `sendBatch()`
-  usually makes one Produce request per broker: its records that join a batch an earlier send
-  began leave with that batch, so one call can reach a broker in two requests. On an idempotent
-  producer a partition's next batch also keeps gathering sends while the batch before it waits for
-  its answer.
-  *What to do:* nothing for code that sends without awaiting each send. Code that awaits every
-  `send()` before the next one waits up to `linger` each time: pass `linger: 0`, which sends at
-  once, with no timer, and on an idempotent producer still merges the sends that queue behind a
-  partition's batch in flight.
+  request; now a lone `send()` leaves at once, with no timer, but the records of sends made in the
+  same turn to one topic-partition share a batch, a batch goes out once it reaches `batchSize`, and
+  one `send()` or `sendBatch()` usually makes one Produce request per broker: its records that
+  join a batch an earlier send began leave with that batch, so one call can reach a broker in two
+  requests. On an idempotent producer a partition's next batch also keeps gathering sends while
+  the batch before it waits for its answer.
+  *What to do:* nothing for most code; an awaited `send()` takes one round trip, as in 2.2.4. To
+  batch more under many independent callers that send to the same partitions, pass a `linger`
+  above 0 (for example `linger: 5`): a batch then waits up to that long for more records, so a lone
+  send takes up to `linger` ms longer, and an explicit `deliveryTimeout` must be at least
+  `linger + requestTimeout`.
   No setting restores one request per `send()`; the Java client has none either.
 
 - **Sends to one topic-partition can share a batch, and then succeed or fail together.** A batch
@@ -288,14 +318,14 @@ notice and what, if anything, to do.
 - **`deliveryTimeout` counts the wait for `linger` and for the producer id.** A send's deadline
   starts when the send is made, as the Java client's does, so the `linger` wait - and on an
   idempotent producer the `InitProducerId` wait - count against it. An explicit
-  `deliveryTimeout` must be at least `linger + requestTimeout`: 30005 ms with both defaults.
+  `deliveryTimeout` must be at least `linger + requestTimeout`: 30000 ms with both defaults.
   When `deliveryTimeout` is unset, an explicit `retry.maxTotalTime` may be below that sum.
   *What to do:* nothing unless you set `deliveryTimeout`, new in 3.0.0: give it at least
   `linger + requestTimeout`.
 
 - **One opt-in, off by default**: `leaderEpoch` on the partitions given to `sendOffsets`.
   *What to do:* nothing; leaving it unset changes nothing beyond what the other items describe.
-- **A broker's waiting batches leave together.** When one batch's `linger` runs out, the other
+- **A broker's waiting batches leave together (with a `linger` above 0).** When one batch's `linger` runs out, the other
   waiting batches for the same broker (same `acks`, `timeout` and `compression`) leave with it,
   possibly before their own `linger`, so sends made a few milliseconds apart to partitions of one
   broker are one request. Pulling a batch forward adds no batching delay, but `linger` sets when a
@@ -735,9 +765,14 @@ says so, `groupProtocol: 'consumer'`.
   overrunning handler. A single stuck handler does not trip it while another broker's fetcher keeps
   polling or another partition keeps flowing — in practice that means a single-broker assignment
   with `partitionsConsumedConcurrently: 1`. The batch the overrunning handler finally returns is
-  dropped, so that work is redelivered after the rejoin.
+  dropped, so that work can be redelivered after the rejoin.
   In kafkajs 2.2.4 a long handler was never evicted as long as it called `heartbeat()`. If you have
   handlers that legitimately run for a long time, set `maxPollInterval` to cover them.
+- Handler retries are counted per partition. A rebalance no longer refills them for a partition you keep. Handle the error or send the failed record to a dead-letter topic inside your handler, or raise `retry.retries`.
+- A handler failure on one partition no longer spends another partition's retries.
+- A `NOT_COORDINATOR` (16) error that a handler rethrows is ridden out as a coordinator outage only when it answered the consumer's own commit or `heartbeat()`, and `COORDINATOR_LOAD_IN_PROGRESS` (14) only when it answered the consumer's own commit. The request stamp and outage code must sit on the same error object: transparent wrappers keep the treatment, while an independent outer status, an `AggregateError` without a direct `cause`, or the same code from another Kafka client (even with an unrelated own commit error as `cause`) spends the partition's retries like any handler failure, as in kafkajs 2.2.4.
+- A handler failure independent of a queued recoverable rebalance is reported once the rejoin succeeds, and the selected current sibling's terminal automatic-commit error (such as `TOPIC_AUTHORIZATION_FAILED`) also survives the rejoin. A failure that belongs to the rebalance, such as its cause or a refused commit of the replaced membership, is part of the rejoin and is not reported; an outer or intervening error with a conflicting status code breaks attribution and stays an independent handler failure. A concurrent non-retriable handler failure is no longer hidden. See [Consuming](Consuming.md#membership-errors) for mixed-error backoff timing and error-identity rules.
+
 - An error thrown by your `POLL_INTERVAL_EXCEEDED` listener is logged and no longer stops cleanup or the rejoin. There is no option to restore a listener’s ability to strand the consumer.
 - Late accepted consumer-protocol joins are counted and obsolete stored loss notifications are compared with the ownership that sent them, including when the broker reuses a numeric generation. A consumer-protocol rejoin waits for the leave of its current membership to settle. No application change is required; current rejoin obligations remain honored.
 
@@ -791,11 +826,90 @@ says so, `groupProtocol: 'consumer'`.
   coordinator picking `cooperative-sticky` for everyone because it is the only name they share. That
   is safe by construction: an eager member's JoinGroup advertises no owned partitions — it has
   given everything up before it rejoins — and the cooperative algorithm never hands a partition to a
-  member that still owns it. It also withholds a partition that two members claim in the same
-  generation, which is what happens when one of them is working from a membership it has already
-  lost: neither gets it for a round, and the follow-up round hands it to whichever member is still
-  in the group. Going straight to deploy 2 splits the group with `INCONSISTENT_GROUP_PROTOCOL` until
-  the rollout finishes.
+  new member while another member still owns it; the partition either stays with one member that
+  reports owning it or waits a round until its owner has revoked it. It also withholds a partition
+  that two members claim at the highest generation any member claims it in, which is what happens
+  when one of them is working from a membership it has already lost: neither gets it for a round,
+  and the follow-up round hands it to whichever member is still in the group. A tie at an older
+  generation does not stop a member that claims the partition at a newer one from keeping it. Going straight to deploy 2 splits the group with
+  `INCONSISTENT_GROUP_PROTOCOL` until the rollout finishes.
+
+  The group leader computes every plan, so in a rolling upgrade or a mixed group the client version
+  that leads decides the plan. The `cooperative-sticky` assigner in this release withholds a
+  partition from a member that reports owning it from an older generation while a newer owner still
+  claims it, so that partition can arrive one round later than under a leader that hands it over at
+  once. Every cooperative leader in this release also checks every plan before it sends it: it
+  refuses a plan that puts a partition in two members' assignments or that gives a partition to a
+  member that does not report owning it while another member does (`KafkaJSNonRetriableError`,
+  thrown before `beforeSync` and before any SyncGroup is written). Keeping a partition with any one
+  member that reports owning it is always allowed; which one keeps it is the assigner's choice. A
+  custom cooperative assigner must write the `ownedPartitions` it is given into a subscription of
+  version 1 or higher so the leader can see them. See
+  [Custom partition assigner](Consuming.md#custom-partition-assigner).
+
+- **Custom partition assigner contracts tightened (existing error classes reached earlier or in new
+  places; no new public error class is introduced).**
+  - **Real `Array` return contract and null-topic refusal for `assign()`.** In both eager and
+    cooperative modes, `assign()` must return a real `Array` (`Array.isArray`) with a valid
+    non-negative integer `length` and own indexed `{ memberId, memberAssignment }` rows where
+    `memberId` is a string and `memberAssignment` is a genuine `Buffer` (a genuine `Uint8Array`
+    brand with `Buffer.prototype` in its prototype chain and no `Proxy` link before it), a string,
+    or `null`/`undefined`. A `null` or `undefined` `memberAssignment` is normalized at the outgoing
+    plan boundary to a zero-length `Buffer` (`Buffer.alloc(0)`) so SyncGroup always writes valid
+    non-null bytes matching Kafka's non-nullable `BYTES`/`COMPACT_BYTES` schema. Overrides of a
+    real array's `map`, `forEach` or iterator are ignored. Non-array collections, objects with a
+    custom `map`, a `null`/`undefined` or non-string `memberId`, and other `memberAssignment`
+    values (such as a plain `Uint8Array`, a non-byte `TypedArray` with `Buffer.prototype`, a
+    `Uint8Array` with a `Proxy` in its prototype chain, or an object relying on
+    `toString`/`valueOf`), which kafkajs 2.2.4's SyncGroup encoder happened to accept or coerce,
+    are now refused with a `TypeError` before `beforeSync` runs and before any SyncGroup is
+    written. Sparse holes (including inherited prototype slots), invalid array lengths, and
+    non-object rows, which previously failed later inside the SyncGroup encoder, now also fail
+    early with `TypeError` at the same boundary. In addition, any decoded assignment row that names
+    a null topic with partitions is refused with `TypeError` in both eager and cooperative modes
+    before `beforeSync` and SyncGroup (eager opaque assignments that are not valid
+    `ConsumerProtocolAssignment` frames remain preserved). The leader captures the returned array
+    in one ascending indexed pass into frozen rows and private unpooled `Buffer` storage, so
+    mutating returned rows or buffers afterwards has no effect. In TypeScript,
+    `GroupMemberAssignment` is unchanged, while `Assigner.assign` now returns
+    `Promise<AssignerMemberAssignment[]>` (`memberAssignment: Buffer | string | null | undefined`),
+    so callers that invoke an `Assigner` directly through the public declaration must narrow
+    `memberAssignment` (for example with `Buffer.isBuffer(...)`) before calling `Buffer` methods.
+  - **Unreadable owned partitions in cooperative mode.** A cooperative leader reads every member's
+    `ownedPartitions` before calling `assign`. At that leadership ownership gate, any version-0
+    header and any legacy kafkajs 2.2.4 version-1 subscription ending cleanly right after
+    `userData` are accepted as claiming nothing, and bytes after valid `ownedPartitions` are
+    ignored. Passing the ownership gate is separate from successful assignment: once `assign` runs,
+    the built-in `cooperative-sticky` assigner still decodes `topics` and `userData` and enforces
+    Kafka's non-nullable `Topics` schema, so a version-0 subscription with malformed topics
+    (including an encoded null topic list, which public `MemberMetadata.decode` reads as
+    `topics: []`, or a one-element list with a null topic name, which `MemberMetadata.decode` reads
+    as `topics: [null]`) passes the ownership gate and is then rejected by `cooperative-sticky` with
+    `KafkaJSPartialMessageError`. Any other unreadable shape (absent or shorter than the
+    2-byte version header, a negative version, a version of 2 or more ending after `userData`, a
+    truncated count or row, or a null count or topic name) fails the round before `assign`,
+    `beforeSync` and SyncGroup with a retriable `KafkaJSError` (`retriable: true`,
+    `type: 'UNREADABLE_MEMBER_SUBSCRIPTION'`, `memberId`, `reason`, no `cause`), naming the first
+    offending member in sorted written-id order. The join round retries with backoff; exhausting
+    retries surfaces `KafkaJSNumberOfRetriesExceeded` with `restart: true` under the default policy
+    (`retry.restartOnFailure` stays authoritative). The group does not rebalance until that client
+    is fixed or removed. Eager groups are unaffected: an eager leader does not read
+    `ownedPartitions`, and a peer whose topic list cannot be decoded contributes no topics to
+    `groupTopics` without throwing, so an eager assigner reading opaque metadata continues to
+    receive the raw `members` array.
+  - **Offered protocol name collisions, lookup and snapshots.** Two assigners whose different
+    declared names serialize to the same UTF-8 bytes (lone surrogates are written as U+FFFD) fail
+    consumer creation with `KafkaJSNonRetriableError`; two assigners whose `protocol()` calls offer
+    different names with the same UTF-8 bytes fail JoinGroup with `KafkaJSNonRetriableError` before
+    the JoinGroup request is written (after coordinator discovery). JoinGroup offers are
+    snapshotted once into private storage across the member-id handshake and lookup, and the
+    coordinator's selected protocol is matched by the offered wire name rather than only by the
+    assigner's declared `name`.
+  - **Structured `Group assignment` DEBUG log payload.** The leader's `Group assignment` DEBUG log
+    now emits `{ memberId, memberAssignmentBytes }` summary entries instead of raw assignment rows
+    and buffers, and skips building that summary when DEBUG logging is disabled. Applications
+    parsing that structured DEBUG log entry must read `memberAssignmentBytes` instead of
+    `memberAssignment`.
 
 - **Java-compatible assigners are available.** `PartitionAssigners.range`, `.sticky` and
   `.cooperativeSticky` implement the Java algorithms and advertise the Java names `range`, `sticky`
@@ -829,7 +943,14 @@ says so, `groupProtocol: 'consumer'`.
   client does. An assigner declaring `version: 0` is byte-identical to before, including the
   built-in round-robin assigner and therefore the default configuration. An assigner declaring
   `version: 1` now emits four more bytes, an empty `OwnedPartitions` list, and higher versions
-  likewise write the fields they define, each omitted value taking its Kafka default. This is what
+  likewise write the fields they define, each omitted value taking its Kafka default. On an
+  ordinary join each configured assigner's `protocol()` is still called once and its returned name
+  and metadata bytes are copied into an immutable snapshot before the request is queued (mutating
+  the returned buffer later has no effect). If the member withdraws its owned partitions while that
+  JoinGroup is waiting for its write, `protocol()` is called once more with an empty
+  `ownedPartitions` list outside the connection queue so the queued frame claims none; if that
+  preparation throws or re-enters, the waiting write is refused with a retriable error and the
+  round joins again. This is what
   makes a custom assigner's subscription readable by a Java group leader, and it is what a mixed
   Java/JavaScript group needs. If you declared a version whose fields you never send, either drop to
   `version: 0` or start sending them; see the custom-assigner example in
@@ -1076,6 +1197,8 @@ Groups whose members subscribe to different topics now assign every subscribed p
 
 A member that receives no partitions now gets a valid empty group assignment. No application change is needed. Custom assigners should include every member in their result, using an encoded empty assignment for a member with no partitions.
 
+A custom assigner that gives a member the same partition twice, or writes one topic in two rows of a member's assignment, no longer makes the member fetch the partition twice or lose the earlier row. The member takes each topic once, with the partitions of all its rows and each partition once, and logs one warning per assignment that names the repeats; the repeats themselves cause no rejoin (a cooperative round that independently requires a follow-up after revocation still rejoins). `AssignerProtocol.MemberAssignment.decode` also joins repeated topic rows in row order, intentionally merging any null-name row into the literal `"null"` topic key. In 2.2.4 `GROUP_JOIN`, `onPartitionsAssigned` and the Fetch listed a repeated partition twice, and only the last row of a repeated topic was kept. *What to do:* fix the assigner so it names each partition once; until then the warning shows which partitions it repeated.
+
 - **Classic joins after connection loss.** No application change is required. KafkaJS 2.2.4 could discard the id assigned by `MEMBER_ID_REQUIRED` when the following JoinGroup failed; 3.0.0 reuses it while the same classic membership remains active. A consumer that restarts after its join or sync round expired rejoins under that id too. `UNKNOWN_MEMBER_ID` clears it before a fresh join. `FENCED_INSTANCE_ID` remains fatal and does not trigger automatic restart. Leave, stop, disconnect and membership rebuild discard the local id even when no LeaveGroup is sent or its acknowledgement is lost. Static members keep their configured `groupInstanceId` and existing leave policy; retaining a broker slot does not retain the local member id. A new consumer starts without a member id. This reduces retry-created abandoned members; it does not guarantee progress during an outage. No option restores the old behavior.
 
 - **The KIP-848 leave builder supplies only member identity; other fixed wire fields carry no-update defaults.** Nothing to do; the coordinator ignored the extra fields
@@ -1149,9 +1272,9 @@ Group visibility and the admin client.
   while the other groups come back normally. Every other group-level error that `DescribeGroups`
   itself reports still fails the call and is still retried exactly as before. A coordinator that
   is loading or has moved is retried on the configured budget as before, and a transport or
-  coordinator error that outlives it still fails the call. Rows are not returned in the order the
-  ids were passed, as before. Rows also gain `errorMessage` and `authorizedOperations`, and
-  members gain `groupInstanceId` (static membership). *What to do:* code that tested
+  coordinator error that outlives it still fails the call. Rows now follow the first occurrence
+  of each encoded group id across coordinators and both APIs. Rows also gain `errorMessage`
+  and `authorizedOperations`, and members gain `groupInstanceId` (static membership). *What to do:* code that tested
   `state === 'Dead'` keeps working; code that reads `errorCode: 0` as "the group exists", or
   compares a whole row for deep equality, needs updating.
 - **`createTopics` with `waitForLeaders` no longer fails while a new topic propagates.** On KRaft
@@ -1256,7 +1379,7 @@ Group visibility and the admin client.
   now carries `groupState` and `groupType`. `admin.describeGroups` describes classic and consumer
   groups in one shape; `errorCode` is retained on every row, as it always has been, and a group id
   that does not exist comes back as a `Dead` row carrying `errorCode: 69` instead of failing the
-  call. Rows are not returned in the order the ids were passed. See
+  call. Rows follow the first occurrence of each encoded group id. See
   [List groups](Admin.md#list-groups) and [Describe groups](Admin.md#describe-groups).
 - **A `KafkaJSAggregateError` says whether it can be retried.** `admin.createTopics()` and
   `admin.alterPartitionReassignments()` reject with it when topics fail, one child in `errors`

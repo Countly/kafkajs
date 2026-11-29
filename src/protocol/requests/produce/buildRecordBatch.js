@@ -18,6 +18,7 @@ const { writeRecordBatch } = require('../../recordBatch/v0/writer')
  * @param {object} options
  * @param {import('../../message/compression').CompressionTypes} options.compression
  * @param {number} [options.compressionLevel] codec-specific compression level
+ * @param {?Function} [options.compressionCodec] the codec factory a producer send pinned
  * @param {object[]|RecordEntries} options.messages
  * @param {string} [options.transactionalId]
  * @param {number} [options.firstSequence]
@@ -31,6 +32,7 @@ const { writeRecordBatch } = require('../../recordBatch/v0/writer')
 module.exports = async ({
   compression,
   compressionLevel,
+  compressionCodec,
   messages,
   transactionalId,
   firstSequence,
@@ -44,6 +46,7 @@ module.exports = async ({
     entries,
     compression,
     compressionLevel,
+    compressionCodec,
     producerId,
     producerEpoch,
     firstSequence,

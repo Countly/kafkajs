@@ -3,6 +3,21 @@ const pkgJson = require('../package.json')
 const { bugs } = pkgJson
 
 const { categoryOf } = require('./protocol/errorCategories')
+const { setConstructedCategory, constructedClassificationOf } = require('./errorMetadata')
+const describeThrown = require('./network/describeThrown')
+
+const diagnosticMessage = (e) => {
+  if (typeof e === 'string') return e
+  if (e == null || typeof e === 'symbol') return String(e)
+  try {
+    if (e.message !== undefined && e.message !== '') {
+      return typeof e.message === 'string' ? e.message : describeThrown(e, 'message')
+    }
+  } catch {
+    return describeThrown(e)
+  }
+  return describeThrown(e)
+}
 
 /**
  * @param {*} source an error, or whatever a constructor was given in its place
@@ -55,13 +70,19 @@ class KafkaJSError extends Error {
    * @param {Error} [options.cause]
    */
   constructor(e, { retriable = true, cause } = {}) {
-    super(e, { cause })
+    const message = diagnosticMessage(e)
+    super(message, { cause })
     Error.captureStackTrace(this, this.constructor)
-    this.message = e.message || e
+    this.message = message
     this.name = 'KafkaJSError'
     this.retriable = retriable
-    this.category = initialCategory(e, cause, retriable)
-    this.helpUrl = e.helpUrl
+    const retriesExceeded = constructedClassificationOf(cause)?.retriesExceeded === true
+    setConstructedCategory(
+      this,
+      initialCategory(e, cause, retriable),
+      retriesExceeded ? { retriesExceeded: true } : undefined
+    )
+    this.helpUrl = e?.helpUrl
     this.cause = cause
 
     // Protocol errors are frequently re-wrapped on the consumer paths (rebalance, unknown
@@ -162,7 +183,7 @@ class KafkaJSProtocolError extends KafkaJSError {
     this.name = 'KafkaJSProtocolError'
 
     if (typeof e.code === 'number' && e.category === undefined) {
-      this.category = categoryOf(e.code, { retriable: this.retriable })
+      setConstructedCategory(this, categoryOf(e.code, { retriable: this.retriable }))
     }
   }
 }
@@ -187,8 +208,9 @@ class KafkaJSMemberIdRequired extends KafkaJSProtocolError {
 class KafkaJSNumberOfRetriesExceeded extends KafkaJSNonRetriableError {
   constructor(e, { retryCount, retryTime }) {
     super(e, { cause: e })
+    setConstructedCategory(this, this.category, { retriesExceeded: true })
     this.name = 'KafkaJSNumberOfRetriesExceeded'
-    this.stack = `${this.name}\n  Caused by: ${e.stack}`
+    this.stack = `${this.name}\n  Caused by: ${describeThrown(e, 'stack')}`
     this.retryCount = retryCount
     this.retryTime = retryTime
 
@@ -545,7 +567,7 @@ class KafkaJSAggregateError extends Error {
     this.errors = errors
     this.name = 'KafkaJSAggregateError'
     this.retriable = Array.isArray(errors) && errors.length > 0 && everyChildRetriable(errors)
-    this.category = aggregateCategory(errors, this.retriable)
+    setConstructedCategory(this, aggregateCategory(errors, this.retriable))
   }
 }
 
@@ -556,7 +578,7 @@ class KafkaJSAggregateError extends Error {
 class KafkaJSFetcherRebalanceError extends Error {
   constructor() {
     super(...arguments)
-    this.category = 'applicationRecoverable'
+    setConstructedCategory(this, 'applicationRecoverable')
   }
 }
 
@@ -600,7 +622,7 @@ class KafkaJSRefreshRetriableError extends KafkaJSError {
   constructor(e, { cause } = {}) {
     super(e, { retriable: true, cause })
     this.name = 'KafkaJSRefreshRetriableError'
-    this.category = 'refreshRetriable'
+    setConstructedCategory(this, 'refreshRetriable', { categoryClass: true })
   }
 }
 
@@ -617,7 +639,7 @@ class KafkaJSTransactionAbortableError extends KafkaJSNonRetriableError {
   constructor(e, { cause } = {}) {
     super(e, { cause })
     this.name = 'KafkaJSTransactionAbortableError'
-    this.category = 'abortable'
+    setConstructedCategory(this, 'abortable', { categoryClass: true })
   }
 }
 
@@ -634,7 +656,7 @@ class KafkaJSApplicationRecoverableError extends KafkaJSNonRetriableError {
   constructor(e, { cause } = {}) {
     super(e, { cause })
     this.name = 'KafkaJSApplicationRecoverableError'
-    this.category = 'applicationRecoverable'
+    setConstructedCategory(this, 'applicationRecoverable', { categoryClass: true })
   }
 }
 
@@ -651,7 +673,7 @@ class KafkaJSInvalidConfigurationError extends KafkaJSNonRetriableError {
   constructor(e, { cause } = {}) {
     super(e, { cause })
     this.name = 'KafkaJSInvalidConfigurationError'
-    this.category = 'invalidConfiguration'
+    setConstructedCategory(this, 'invalidConfiguration', { categoryClass: true })
   }
 }
 
@@ -669,7 +691,7 @@ class KafkaJSDeliveryTimeout extends KafkaJSNonRetriableError {
   constructor(e, { cause, outcome } = {}) {
     super(e, { cause })
     this.name = 'KafkaJSDeliveryTimeout'
-    this.category = 'abortable'
+    setConstructedCategory(this, 'abortable', { categoryClass: true })
     if (outcome !== undefined) this.outcome = outcome
     for (const key of ['type', 'code']) {
       try {
@@ -786,14 +808,14 @@ class KafkaJSCommitFailedError extends KafkaJSNonRetriableError {
   /**
    * @param {Error|string} e
    * @param {object} options
-   * @param {'membership-lost'|'poll-interval-exceeded'|'stale-assignment'} options.reason
-   * @param {Error} [options.cause] the loss; absent for a stale handler or a seek
+   * @param {'membership-lost'|'poll-interval-exceeded'|'stale-assignment'|'assignment-refused'} options.reason
+   * @param {Error} [options.cause] the loss or the refusal; absent for a stale handler or a seek
    */
   constructor(e, { reason, cause } = {}) {
     super(e, { cause })
     this.name = 'KafkaJSCommitFailedError'
     this.reason = reason
-    this.category = 'applicationRecoverable'
+    setConstructedCategory(this, 'applicationRecoverable')
 
     if (reason === 'stale-assignment') {
       this.type = 'STALE_ASSIGNMENT'
@@ -868,7 +890,7 @@ class KafkaJSRecordTooLargeError extends KafkaJSNonRetriableError {
     this.name = 'KafkaJSRecordTooLargeError'
     this.type = 'MESSAGE_TOO_LARGE'
     this.code = 10
-    this.category = 'invalidConfiguration'
+    setConstructedCategory(this, 'invalidConfiguration')
     this.reason = reason
     this.scope = scope
     this.size = size
@@ -983,7 +1005,7 @@ class KafkaJSTelemetryError extends KafkaJSNonRetriableError {
   constructor(e, { reason, apiKey, cause }) {
     super(e, { cause })
     this.name = 'KafkaJSTelemetryError'
-    this.category = 'applicationRecoverable'
+    setConstructedCategory(this, 'applicationRecoverable')
     Object.defineProperty(this, 'reason', { value: reason, enumerable: true })
     if (apiKey !== undefined) {
       Object.defineProperty(this, 'apiKey', { value: apiKey, enumerable: true })
@@ -1004,7 +1026,7 @@ class KafkaJSProducerClosedError extends KafkaJSNonRetriableError {
       throw new TypeError('A producer close outcome is required')
     this.name = 'KafkaJSProducerClosedError'
     this.outcome = outcome
-    this.category = 'abortable'
+    setConstructedCategory(this, 'abortable', { categoryClass: true })
   }
 }
 
