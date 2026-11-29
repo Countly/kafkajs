@@ -4,7 +4,11 @@ const sharedPromiseTo = require('../../utils/sharedPromiseTo')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const Encoder = require('../../protocol/encoder')
-const { readAssignmentRows, decodeApplied } = require('../assignmentRows')
+const { readAssignmentRows, readSyncAssignment, decodeApplied } = require('../assignmentRows')
+const {
+  isMalformedGroupAnswer,
+  INVALID_ASSIGNER_OUTPUT,
+} = require('../../protocol/requests/groupProtocolCheck')
 const {
   KafkaJSError,
   KafkaJSNonRetriableError,
@@ -95,9 +99,11 @@ const assertNoNullTopicWithPartitions = (memberId, decoded) => {
   for (const { topic, partitions } of (decoded && decoded.topics) || []) {
     if (!partitions || partitions.length === 0) continue
     if (topic === null) {
-      throw new TypeError(
+      const error = new TypeError(
         `Assignment for member "${memberId}" names a null topic with partitions [${partitions.join(', ')}]; every assigned topic row must name a topic`
       )
+      error.type = INVALID_ASSIGNER_OUTPUT
+      throw error
     }
   }
 }
@@ -289,6 +295,8 @@ module.exports = class ClassicGroupProtocol {
     this.protocolType = null
     this.lastRequest = Date.now()
     this.staticMembershipInactiveWarned = false
+    /** @type {object|null} token of the join attempt currently suspending heartbeats */
+    this.heartbeatSuspension = null
 
     /** @type {import('./interface').TopicPartitions[]} */
     this.ownedPartitions = []
@@ -622,12 +630,14 @@ module.exports = class ClassicGroupProtocol {
 
   /**
    * One JoinGroup followed by one SyncGroup.
-   * @param {{ topics: string[], topicsSubscribed: string[], beforeSync: () => void, round: object }} context
-   * @returns {Promise<{ assignment: Object, userData: Buffer|null }>} the decoded member
-   *   assignment, `{}` when the coordinator assigned nothing
+   * @param {{ topics: string[], topicsSubscribed: string[], beforeSync: () => void, round: object,
+   *   onJoinAnswer?: (refusal: Error|null) => void }} context
+   * @returns {Promise<{ assignment: Object, userData: Buffer|null }|{ refused: Error }>} the
+   *   decoded member assignment, `{}` when the coordinator assigned nothing, or the refusal of an
+   *   assignment this member cannot use (see `sync`)
    */
-  async rebalance({ topics, topicsSubscribed, beforeSync, round }) {
-    await round.wait(() => this.join({ topicsSubscribed, round }))
+  async rebalance({ topics, topicsSubscribed, beforeSync, round, onJoinAnswer }) {
+    await round.wait(() => this.join({ topicsSubscribed, round, onJoinAnswer }))
     return this.sync({ topics, topicsSubscribed, beforeSync, round })
   }
 
@@ -653,14 +663,15 @@ module.exports = class ClassicGroupProtocol {
    * JoinGroup request and re-enabled in a `finally`, so a join that throws or is retried keeps
    * heartbeating.
    *
-   * @param {{ topicsSubscribed: string[], round?: object }} context
+   * @param {{ topicsSubscribed: string[], round?: object,
+   *   onJoinAnswer?: (refusal: Error|null) => void }} context
    * @returns {Promise<void>}
    * @throws {KafkaJSNonRetriableError} for a session timeout refused by the broker, naming
    *   the client option and broker settings, and, before anything is written, for two assigners
    *   whose different offered names are written as the same bytes; other failures retain their
    *   original identity.
    */
-  async join({ topicsSubscribed, round }) {
+  async join({ topicsSubscribed, round, onJoinAnswer }) {
     const { groupId, sessionTimeout, rebalanceTimeout, groupInstanceId, membershipRevision } = this
 
     await this.connect(round)
@@ -681,6 +692,17 @@ module.exports = class ClassicGroupProtocol {
     const joinToken = Symbol('join')
     let attempt = null
     let usedBinding = null
+    const suspension = {}
+    let heartbeatsReleased = false
+    const releaseHeartbeats = () => {
+      if (heartbeatsReleased) return
+      heartbeatsReleased = true
+      if (this.heartbeatSuspension === suspension) {
+        this.heartbeatSuspension = null
+        this.heartbeatManager?.enable()
+      }
+    }
+    let unregisterFence = null
     try {
       this.activeJoin = joinToken
       // Heartbeats are suspended for exactly this request and no longer. The broker keeps an
@@ -691,7 +713,9 @@ module.exports = class ClassicGroupProtocol {
       // @see https://github.com/apache/kafka/blob/4.3/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/classic/ClassicGroupMember.java
       // @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
       if (this.heartbeatManager) {
+        this.heartbeatSuspension = suspension
         this.heartbeatManager.disable()
+        unregisterFence = round?.fence?.register?.(() => releaseHeartbeats()) ?? null
       }
 
       attempt = this.prepareSubscriptions(topicsSubscribed, joinToken, joinRefusal)
@@ -711,23 +735,33 @@ module.exports = class ClassicGroupProtocol {
       const joinOptions = {
         guard: joinRefusal,
         onMemberIdRequired: (assigned) => {
+          onJoinAnswer?.(null)
           if (this.activeJoin !== joinToken || joinRefusal()) return
           if (!this.keepPendingMemberId(assigned, membershipRevision)) return
           attempt = this.prepareResendAttempt(attempt, joinToken, joinRefusal)
         },
+        onResponse: onJoinAnswer,
         selectGroupProtocols: () => this.selectSubscriptions(attempt, joinToken),
       }
-      groupData = this.coordinatorLookup?.hasLeaseApi
-        ? await this.coordinatorLookup.send(
-            async (broker, binding) => {
-              usedBinding = binding
-              this.coordinator = broker
-              this.coordinatorUnknown = false
-              return await broker.joinGroup(joinRequest, joinOptions)
-            },
-            { fence: round?.fence, guard: joinRefusal }
-          )
-        : await this.coordinator.joinGroup(joinRequest, joinOptions)
+      try {
+        groupData = this.coordinatorLookup?.hasLeaseApi
+          ? await this.coordinatorLookup.send(
+              async (broker, binding) => {
+                usedBinding = binding
+                this.coordinator = broker
+                this.coordinatorUnknown = false
+                return await broker.joinGroup(joinRequest, joinOptions)
+              },
+              { fence: round?.fence, guard: joinRefusal }
+            )
+          : await this.coordinator.joinGroup(joinRequest, joinOptions)
+        onJoinAnswer?.(null)
+      } catch (joinError) {
+        if (isMalformedGroupAnswer(joinError)) {
+          onJoinAnswer?.(joinError)
+        }
+        throw joinError
+      }
       const stale = joinRefusal()
       if (stale) throw stale
       if (this.activeJoin !== joinToken) {
@@ -758,16 +792,14 @@ module.exports = class ClassicGroupProtocol {
       if (this.pendingJoin === attempt) {
         this.pendingJoin = null
       }
-      const ownsJoin = this.activeJoin === joinToken
-      if (ownsJoin) {
+      if (this.activeJoin === joinToken) {
         this.activeJoin = null
       }
-      // In the `finally`, so a join that threw, bailed or is about to be retried heartbeats
-      // through its own backoff - which is precisely the window that needs them. Only the live
-      // invocation owns heartbeat suspension so a retired join cannot drop a younger join's hold.
-      if (ownsJoin && this.heartbeatManager) {
-        this.heartbeatManager.enable()
-      }
+      // In the `finally` (and on round retirement via `fence`), so a join that threw, bailed,
+      // timed out or is about to be retried heartbeats through its own backoff - while a late
+      // settlement of a retired attempt never disturbs a newer suspension.
+      unregisterFence?.()
+      releaseHeartbeats()
     }
   }
 
@@ -1134,12 +1166,16 @@ module.exports = class ClassicGroupProtocol {
    * the caller refreshes the partitions it knows about for its subscribed topics.
    * @param {{ topics: string[], topicsSubscribed: string[], beforeSync: () => void, round: object }} context
    * @returns {Promise<{ assignment: Object, userData: Buffer|null,
+   *   unionSnapshot: Map<string, number[]>|null }|{ refused: Error,
    *   unionSnapshot: Map<string, number[]>|null }>} `unionSnapshot` is the leader's partition sets
    *   of the topics only other members subscribe to, for `LeaderUnionWatch`; null for a follower
-   *   or when every member shares the leader's subscription
+   *   or when every member shares the leader's subscription. `refused` replaces the assignment
+   *   when this member cannot use the bytes it was sent (see `readAssignment`)
    * @throws {KafkaJSNonRetriableError} when the coordinator picked an assignor this member does
-   *   not have, and, under the cooperative protocol, when the plan breaks the
-   *   {@link OwnedPartitionClaims} check; no SyncGroup is written then
+   *   not have, with the type `INVALID_ASSIGNER_OUTPUT` when this leader's own assigner wrote an
+   *   assignment no member could use (see `readAssignerOutput`), and, under the cooperative
+   *   protocol, when the plan breaks the {@link OwnedPartitionClaims} check; no SyncGroup is
+   *   written then
    */
   async sync({ topics, topicsSubscribed, beforeSync, round }) {
     let assignment = []
@@ -1197,8 +1233,9 @@ module.exports = class ClassicGroupProtocol {
           groupTopicMetadata,
         })
       )
-      const captured = ownPlan(returned, { requireDecodable: Boolean(ownership) })
+      const captured = ownPlan(returned)
       assignment = captured.plan
+      this.readAssignerOutput(assigner, assignment)
       if (ownership) ownership.assertPlan(assignment, captured.decodedRows)
 
       if (this.logger.debugEnabled?.() !== false) {
@@ -1253,21 +1290,119 @@ module.exports = class ClassicGroupProtocol {
       throw error
     }
 
-    const { assignment: decodedAssignment, userData } = decodeApplied(
-      memberAssignment,
-      this.logger,
-      {
+    return this.readAssignment(memberAssignment, unionSnapshot)
+  }
+
+  /**
+   * Asks the coordinator once more for this member's assignment in the generation it holds: a
+   * SyncGroup that uploads no assignments. A stable group answers with the bytes it stored for this
+   * member and does not rebalance; a group already rebalancing answers with an error.
+   * @see https://github.com/apache/kafka/blob/4.4.0/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
+   * @param {{ round: object }} context the round the refused assignment belongs to
+   * @returns {Promise<{ assignment: Object, userData: Buffer|null, unionSnapshot: null }|
+   *   { refused: Error, unionSnapshot: null }>} as `sync`
+   * @throws {Error} the coordinator's error or the round's refusal
+   */
+  async syncAgain({ round }) {
+    const {
+      groupId,
+      generationId,
+      memberId,
+      groupProtocol,
+      protocolType,
+      coordinator,
+      sessionTimeout,
+      rebalanceTimeout,
+      groupInstanceId,
+    } = this
+    const syncPayload = {
+      groupId,
+      generationId,
+      memberId,
+      groupInstanceId,
+      protocolType,
+      protocolName: groupProtocol,
+      groupAssignment: [],
+      sessionTimeout,
+      rebalanceTimeout,
+    }
+    let usedBinding = null
+    let memberAssignment
+    try {
+      ;({ memberAssignment } = await round.wait(() =>
+        this.coordinatorLookup?.hasLeaseApi
+          ? this.coordinatorLookup.send(
+              async (broker, binding) => {
+                usedBinding = binding
+                this.coordinator = broker
+                this.coordinatorUnknown = false
+                return await broker.syncGroup(syncPayload, { guard: round.guard })
+              },
+              { fence: round.fence, guard: round.guard }
+            )
+          : coordinator.syncGroup(syncPayload, { guard: round.guard })
+      ))
+    } catch (error) {
+      if (this.coordinatorLookup?.hasLeaseApi && !round.guard() && losesCoordinator(error)) {
+        this.invalidateCoordinatorBinding(usedBinding, error)
+      }
+      throw error
+    }
+    return this.readAssignment(memberAssignment, null)
+  }
+
+  /**
+   * Decides whether this member can use the assignment bytes a SyncGroup answer handed it
+   * (`decodeApplied` / `readSyncAssignment`). Repeated topics or partitions are kept once, with a
+   * warning.
+   * @private
+   * @param {Buffer|null} memberAssignment the answer's assignment
+   * @param {Map<string, number[]>|null} unionSnapshot passed through, see `sync`
+   * @returns {{ assignment: Object, userData: Buffer|null, unionSnapshot: Map|null }|
+   *   { refused: Error, unionSnapshot: Map|null }} `refused` is the retriable
+   *   `MALFORMED_GROUP_ANSWER` error naming what is wrong; nothing of the bytes is returned
+   */
+  readAssignment(memberAssignment, unionSnapshot) {
+    const { groupId, memberId, generationId, groupProtocol } = this
+    try {
+      const { assignment, userData } = decodeApplied(memberAssignment, this.logger, {
         groupId,
         memberId,
         generationId,
         groupProtocol,
-      }
-    )
-    return {
-      assignment: decodedAssignment,
-      userData,
-      unionSnapshot,
+      })
+      return { assignment, userData, unionSnapshot }
+    } catch (error) {
+      if (!isMalformedGroupAnswer(error)) throw error
+      return { refused: error, unionSnapshot }
     }
+  }
+
+  /**
+   * Reads every assignment this leader's assigner wrote with the reader each member applies to
+   * what it is sent (`readSyncAssignment`), before any of it is sent: a defect in the assigner is
+   * reported by the member that runs it, and no member is sent bytes it would refuse.
+   * @param {{ name: string }} assigner the assigner the coordinator chose
+   * @param {Array<{memberId: string, memberAssignment: Buffer}>} assignment what it wrote
+   * @returns {Array<{ memberId: string, assignment: Object<string, number[]> }>} each member's
+   *   assignment as that member reads it
+   * @throws {KafkaJSNonRetriableError} type `INVALID_ASSIGNER_OUTPUT`, naming the assigner, the
+   *   member and what is wrong
+   */
+  readAssignerOutput(assigner, assignment) {
+    return assignment.map(({ memberId, memberAssignment }) => {
+      try {
+        const subject = `its output for member ${memberId}`
+        return { memberId, assignment: readSyncAssignment(memberAssignment, subject).assignment }
+      } catch (error) {
+        if (!isMalformedGroupAnswer(error)) throw error
+        const failure = new KafkaJSNonRetriableError(
+          `Partition assigner "${assigner.name}" produced an unusable assignment: ${error.message}`
+        )
+        failure.type = INVALID_ASSIGNER_OUTPUT
+        throw failure
+      }
+    })
   }
 
   /**

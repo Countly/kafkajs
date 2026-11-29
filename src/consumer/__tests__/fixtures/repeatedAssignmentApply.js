@@ -50,6 +50,8 @@ const rowsAssigner = (rows) => () => ({
  * @param {number} [options.partitions=3] how many partitions the topic has
  * @param {Buffer|string|null} [options.syncAssignment] optional SyncGroup response assignment bytes
  *   returned instead of echoing the leader's upload
+ * @param {number} [options.maxPollInterval] optional poll interval override (also bounds the wait
+ *   on a refused assignment)
  * @returns {Promise<{ joins: object[], crashes: object[], assigned: object[][], warnings: object[],
  *   fetches: number[][], fetchSessionEpochs: number[], offsetFetches: number[][] }>} the
  *   observations; `fetches` and `offsetFetches` list the partitions each request carried, in the
@@ -57,7 +59,13 @@ const rowsAssigner = (rows) => () => ({
  *   The consumer is disconnected and the scripted cluster checked clean before it returns
  * @throws {Error} when neither a fetch nor a crash follows the join in time
  */
-const applyRows = async ({ rows, fetchSessions, partitions = 3, syncAssignment }) => {
+const applyRows = async ({
+  rows,
+  fetchSessions,
+  partitions = 3,
+  syncAssignment,
+  maxPollInterval,
+}) => {
   const cluster = groupScript(
     createScriptedCluster({ nodes: [{ id: 0, host: 'node', port: 9092 }] }),
     { partitions, batches: 0 }
@@ -77,6 +85,7 @@ const applyRows = async ({ rows, fetchSessions, partitions = 3, syncAssignment }
   ).consumer({
     groupId: GROUP_ID,
     heartbeatInterval: 50,
+    ...(maxPollInterval !== undefined && { maxPollInterval }),
     maxWaitTimeInMs: 20,
     retry: { retries: 0, restartOnFailure: async () => false },
     fetchSessions,

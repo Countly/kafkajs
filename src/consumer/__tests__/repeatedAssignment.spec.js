@@ -1,3 +1,4 @@
+const { KafkaJSPartialMessageError } = require('../../errors')
 const encodeRows = require('./fixtures/encodeRows')
 const { applyRows, ASSIGNER_NAME, GROUP_ID, TOPIC } = require('./fixtures/repeatedAssignmentApply')
 
@@ -125,12 +126,13 @@ describe('Consumer > repeated assignment', () => {
     ['a null topic list', Buffer.from('0001ffffffff00000000', 'hex')],
     ['a negative partition', encodeRows([{ topic: TOPIC, partitions: [-1] }])],
   ])(
-    'a malformed SyncGroup answer (%s) is refused as retriable MALFORMED_GROUP_ANSWER before installing assignment state',
+    'a malformed SyncGroup answer (%s) is refused before installing assignment state and stops the consumer after the wait',
     async (_label, syncAssignment) => {
       const seen = await applyRows({
         rows: [{ topic: TOPIC, partitions: [0] }],
         fetchSessions: false,
         syncAssignment,
+        maxPollInterval: 500,
       })
 
       expect(seen.joins).toEqual([])
@@ -139,10 +141,8 @@ describe('Consumer > repeated assignment', () => {
       expect(seen.offsetFetches).toEqual([])
       expect(seen.warnings).toEqual([])
       expect(seen.crashes.length).toBeGreaterThan(0)
-      expect(seen.crashes[0].error).toMatchObject({
-        type: 'MALFORMED_GROUP_ANSWER',
-        retriable: true,
-      })
+      expect(seen.crashes[0].error).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect(seen.crashes[0].error.retriable).toBe(false)
     }
   )
 })
