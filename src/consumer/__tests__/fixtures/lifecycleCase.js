@@ -2,8 +2,8 @@ const { Kafka } = require('../../../../index')
 const Runner = require('../../runner')
 const RequestQueue = require('../../../network/requestQueue')
 const Cluster = require('../../../cluster')
+const CoordinatorRegistry = require('../../../cluster/coordinatorRegistry')
 const Connection = require('../../../network/connection')
-const ConnectionPool = require('../../../network/connectionPool')
 const { Schedule } = require('../../../../testHelpers/schedule')
 const {
   createScriptedCluster,
@@ -102,9 +102,9 @@ const runLifecycleCell = async (cell) => {
     const original = target[method]
     spies.push(
       jest.spyOn(target, method).mockImplementation(async function (...args) {
-        if (before && select(...args)) await at()
+        if (before && select.call(this, ...args)) await at()
         const result = await original.apply(this, args)
-        if (!before && select(...args)) await at()
+        if (!before && select.call(this, ...args)) await at()
         return result
       })
     )
@@ -318,11 +318,11 @@ const runLifecycleCell = async (cell) => {
         )
       }
       if (cell.boundary === 'commit:coordinator-lookup') {
-        group.offsetManager.coordinator = { isConnected: () => false }
-        wrap(Cluster.prototype, 'findGroupCoordinator', true)
+        group.coordinatorLookup.invalidate(group.coordinatorLookup.currentBinding)
+        wrap(CoordinatorRegistry.prototype, 'runDiscoveryAttempt', true)
       }
       if (cell.boundary === 'commit:pool-connect')
-        wrap(ConnectionPool.prototype, 'getConnection', true)
+        wrap(CoordinatorRegistry.prototype, 'ensureTransportConnected', true)
       if (cell.boundary === 'commit:auth-encode') {
         const original = Connection.prototype.send
         spies.push(
@@ -410,7 +410,12 @@ const runLifecycleCell = async (cell) => {
         operation = settled(consumer.commitOffsets([{ topic: TOPIC, partition: 0, offset: '1' }]))
         await pump(
           () =>
-            Object.values(group.cluster.brokerPool.brokers).some((broker) =>
+            [
+              ...Object.values(group.cluster.brokerPool.brokers),
+              ...(group.coordinatorLookup?.currentBinding
+                ? [group.coordinatorLookup.currentBinding.transport.broker]
+                : []),
+            ].some((broker) =>
               broker.connectionPool.pool.some(
                 (connection) => connection.requestQueue.pending.length > 0
               )
@@ -448,9 +453,22 @@ const runLifecycleCell = async (cell) => {
     const lastCommit = manager?.lastCommit
     const token = group.ownership.token()
     const writeCount = writes.length
+    const published = []
+    if (group.operations) {
+      const publish = group.operations.publish
+      spies.push(
+        jest
+          .spyOn(group.operations, 'publish')
+          .mockImplementation(function (ticket, topic, partition, offset) {
+            published.push({ topic, partition, offset: String(offset) })
+            return publish.call(this, ticket, topic, partition, offset)
+          })
+      )
+    }
     const framesBefore = scripted
       .requests()
       .filter((record) => record.api === 'OffsetCommit').length
+    const answeredBefore = scripted.tally('OffsetCommit', 'answered')
     const terminal = ['stop', 'disconnect', 'force'].includes(cell.event)
     const learnedLoss = cell.event === 'poll-expiry'
     let event
@@ -515,24 +533,22 @@ const runLifecycleCell = async (cell) => {
         scripted.requests().filter((record) => record.api === 'OffsetCommit')
       const runStopped =
         ['stop', 'disconnect', 'crash'].includes(cell.event) && cell.boundary.startsWith('commit:')
-      // A static classic member forgets its generation locally when the run stops, so the held
-      // lookup's answer is installed for no one and the admitted commit fails before any frame.
-      const lookupRetired =
-        runStopped &&
-        cell.boundary === 'commit:coordinator-lookup' &&
-        cell.membership === 'static' &&
-        cell.protocol !== 'consumer'
-      if (lookupRetired) {
-        expect(operation.error).toMatchObject({
-          type: 'CONSUMER_STOPPING',
-          cause: { type: 'JOIN_DEADLINE_EXCEEDED' },
-        })
-        expect(manager.lastCommit).toBe(lastCommit)
-        expect(offsetCommits()).toHaveLength(framesBefore)
-      } else if (runStopped) {
-        // Any other admitted commit still completes, and only after its frame was answered.
+      if (runStopped) {
+        // Any admitted commit still completes gracefully, including static classic lookups held
+        // across stop/disconnect/crash, and only after its frame is answered and published.
         expect(operation.error).toBeNull()
-        expect(offsetCommits().length).toBeGreaterThan(0)
+        const commits = offsetCommits()
+        const expectedNewFrames = cell.boundary === 'commit:answer-held' ? 0 : 1
+        expect(commits.length - framesBefore).toBe(expectedNewFrames)
+        const admittedCommit =
+          expectedNewFrames === 1 ? commits[framesBefore] : commits[commits.length - 1]
+        expect(admittedCommit.fields.topics[0].partitions).toContainEqual(
+          expect.objectContaining({ partition: 0, offset: '1' })
+        )
+        expect(scripted.tally('OffsetCommit', 'answered')).toBe(answeredBefore + 1)
+        expect(published).toContainEqual(
+          expect.objectContaining({ topic: TOPIC, partition: 0, offset: '1' })
+        )
       } else if (cell.event === 'force' && cell.boundary.startsWith('commit:')) {
         expect(operation.error).toMatchObject({ type: 'CONSUMER_STOPPING' })
         expect(manager.lastCommit).toBe(lastCommit)

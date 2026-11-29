@@ -4776,6 +4776,7 @@
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry discovery retries, peer fallback, recovery metadata, refusal attribution, malformed answers and Broker spy",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry discovery stops acquiring subsequent cold peers once the last lease releases or a newer attempt supersedes during a held dial",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry final guard blocks writes across authentication and coordinator failure never retires ordinary siblings",
+        "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry keeps a superseding discovery winner alive while older superseded callers remain and cancels once all callers across the chain leave",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry normal resolve coalesces onto eligible physical winner instead of a queued or unwritten failed forced challenger",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry normalizes non-Error, null, and undefined guard throws consistently at early entry, post-encode, and final queue admission",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry per-probe revocation detaches queued retry probes after an earlier write and blocks publication without physical write",
@@ -7028,6 +7029,16 @@
         "src/consumer/__tests__/coordinatorLookupLoad.spec.js \u203a Consumer > an outside commit written after a graceful stop, consumer protocol rejects with the membership loss once the coordinator has expired the member and refuses it with UNKNOWN_MEMBER_ID",
         "src/consumer/__tests__/coordinatorLookupLoad.spec.js \u203a Consumer > one coordinator lookup per membership, classic a commit that enters after a graceful stop began rejects with CONSUMER_STOPPING and writes nothing",
         "src/consumer/__tests__/coordinatorLookupLoad.spec.js \u203a Consumer > one coordinator lookup per membership, consumer a commit that enters after a graceful stop began rejects with CONSUMER_STOPPING and writes nothing",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Cancelling a lookup waiter preserves the membership lease and final Leave/commit",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Stale failure after rebind cannot invalidate the next heartbeat",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Classic empty-ID rejoin and assigned-ID retry after SyncGroup timeout and UNKNOWN_MEMBER_ID across coordinator movement",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Two same-membership moved heartbeats succeed on classic protocol after coordinator port move",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Two same-membership moved heartbeats succeed on consumer protocol after coordinator port move",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Consumer stop and restart release the previous membership lease after authorized final work",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Manual assignment acquires its group lease lazily, reuses it across offset calls, and releases on stop; standalone committedOffsets releases in finally on success and error",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Rediscovers a moved coordinator after a failed reconnect without a prior NOT_COORDINATOR",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Stopped consumer with an outstanding committed read opens no new membership lease on retry",
+        "src/consumer/__tests__/coordinatorMembershipLease.spec.js \u203a Consumer > coordinator membership lease Classic heartbeat coalesces with an in-flight offset FindCoordinator after a real heartbeat failure",
         "src/consumer/__tests__/corruptEnvelopeFetch.spec.js \u203a Consumer > a corrupt Fetch batch halts only its partition (decompression) a corrupt first batch halts at once, with nothing delivered and nothing committed",
         "src/consumer/__tests__/corruptEnvelopeFetch.spec.js \u203a Consumer > a corrupt Fetch batch halts only its partition (decompression) a manual resolution stays where the handler left it",
         "src/consumer/__tests__/corruptEnvelopeFetch.spec.js \u203a Consumer > a corrupt Fetch batch halts only its partition (decompression) a recreation clears a halt of the old incarnation, and the new one is fetched",
@@ -28669,7 +28680,9 @@
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 792900..982956",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 990875..1180931",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
-        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache"
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after"
       ],
       "capMinutes": 68,
       "allowedSkips": [
@@ -32445,7 +32458,9 @@
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 792900..982956",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 990875..1180931",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
-        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache"
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after"
       ],
       "capMinutes": 93,
       "allowedSkips": [

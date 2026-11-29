@@ -80,12 +80,14 @@ const holdNextCommitLookup = () => {
   const released = new Promise((resolve) => {
     release = resolve
   })
-  const getCoordinator = OffsetManager.prototype.getCoordinator
-  jest.spyOn(OffsetManager.prototype, 'getCoordinator').mockImplementationOnce(async function () {
-    arrive()
-    await released
-    return getCoordinator.call(this)
-  })
+  const sendWithCoordinatorLease = OffsetManager.prototype.sendWithCoordinatorLease
+  jest
+    .spyOn(OffsetManager.prototype, 'sendWithCoordinatorLease')
+    .mockImplementationOnce(async function (...args) {
+      arrive()
+      await released
+      return sendWithCoordinatorLease.apply(this, args)
+    })
   return { arrived: () => arrival, release: () => release() }
 }
 
@@ -2050,7 +2052,8 @@ class TransportMember {
     this.runner = spy.mock.instances[0]
     this.group = this.runner.consumerGroup
     this.manager = this.group.offsetManager
-    this.broker = this.manager.coordinator
+    this.broker =
+      this.group.coordinatorLookup?.currentBinding?.transport.broker ?? this.manager.coordinator
     // The wait between two rounds of one chain lasts the broker's heartbeat interval: advanced at
     // once instead of slept, so a chain that owes another round never meets a 5 s guard.
     this.wrap(this.runner.rebalanceCoordinator, 'yieldBetweenRounds', (wait) => () => {
@@ -2135,7 +2138,15 @@ class TransportMember {
   async lose() {
     const protocol = this.group.groupMembership
     const coordinator = protocol.coordinator
-    protocol.coordinator = await this.group.cluster.findBroker({ nodeId: 0 })
+    const otherBroker = await this.group.cluster.findBroker({ nodeId: 0 })
+    const originalLookup = protocol.coordinatorLookup
+    protocol.coordinatorLookup = {
+      hasLeaseApi: true,
+      currentBinding: { transport: { broker: otherBroker } },
+      send: async (work) => work(otherBroker, null),
+      invalidate: () => false,
+    }
+    protocol.coordinator = otherBroker
     protocol.lastRequest = 0
     protocol.lastRequestAt = 0
     this.cluster.schedule.once(
@@ -2150,6 +2161,7 @@ class TransportMember {
       this.runner.onHeartbeatError(error)
       cause = error
     } finally {
+      protocol.coordinatorLookup = originalLookup
       protocol.coordinator = coordinator
     }
     expect(cause).toBeInstanceOf(KafkaJSProtocolError)
@@ -2241,12 +2253,13 @@ describe.each([
       const before = member.frames('OffsetCommit').length
       let gate
       let blocker
-      if (boundary === 'connect' || boundary === 'lookup') {
+      if (boundary === 'connect') {
         await broker.disconnect({ drainTimeout: 0 })
-        if (boundary === 'connect') {
-          gate = member.completion('connect')
-          member.connectGate = gate.wait
-        } else gate = member.hold({ api: 'FindCoordinator' })
+        gate = member.completion('connect')
+        member.connectGate = gate.wait
+      } else if (boundary === 'lookup') {
+        group.coordinatorLookup.invalidate(group.coordinatorLookup.currentBinding)
+        gate = member.hold({ api: 'FindCoordinator' })
       } else if (boundary === 'authentication') {
         gate = member.hold({ api: 'SaslAuthenticate', node: 1 })
         broker.connectionPool.pool[0].authenticatedAt = null
@@ -2411,7 +2424,7 @@ describe.each([
   it('enters context once per handler batch and runs the approved transport guard sites', async () => {
     const { broker, runner } = member
     let checks = 0
-    const lookup = jest.spyOn(member.manager, 'getCoordinator')
+    const lookup = jest.spyOn(member.manager, 'sendWithCoordinatorLease')
     member.restores.push(() => lookup.mockRestore())
     member.wrap(
       broker,
@@ -2426,9 +2439,10 @@ describe.each([
     )
     const before = member.frames('OffsetCommit').length
     await member.commit()
-    expect(checks).toBe(4)
+    // Broker entry, SEND_REQUEST, PREPARE, owned PREPARE-to-push enqueue, and RequestQueue write.
+    expect(checks).toBe(5)
     expect(lookup).toHaveBeenCalledTimes(1)
-    expect(checks + lookup.mock.calls.length).toBe(5)
+    expect(checks + lookup.mock.calls.length).toBe(6)
     expect(member.frames('OffsetCommit')).toHaveLength(before + 1)
     expect(runner.inFlightHandlers).toBeGreaterThan(0)
     member.finish()
@@ -2662,6 +2676,7 @@ describe('real ownership transport on consumer for a heartbeat coordinator looku
     const { group, runner } = member
     const protocol = group.groupMembership
     const gate = member.hold({ api: 'FindCoordinator' })
+    protocol.coordinatorLookup.invalidate(protocol.coordinatorLookup.currentBinding)
     protocol.coordinator = null
     const token = group.ownership.token()
     const late = member.observe(protocol.sendHeartbeat({}))

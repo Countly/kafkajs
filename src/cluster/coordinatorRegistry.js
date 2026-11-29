@@ -317,7 +317,7 @@ module.exports = class CoordinatorRegistry {
         if (existing.transport.broker.isConnected()) {
           return existing
         }
-        await this.waitForShared(this.ensureTransportConnected(existing.transport), {
+        await this.waitForShared(this.ensureBindingConnected(slot, existing), {
           lease,
           binding: existing,
           fence,
@@ -334,7 +334,7 @@ module.exports = class CoordinatorRegistry {
           ? slot.pendingAttempt
           : null
       if (inflight) {
-        return await this.waitForShared(inflight.promise, {
+        return await this.waitForAttempt(inflight, {
           lease,
           fence,
           guard: callerGuard,
@@ -351,6 +351,7 @@ module.exports = class CoordinatorRegistry {
       written: false,
       cancelled: false,
       settled: false,
+      waiters: 0,
       supersededBy: null,
       activeProbe: null,
       delayCancelers: new Set(),
@@ -364,7 +365,7 @@ module.exports = class CoordinatorRegistry {
     attempt.promise = sharedSetup(() => this.runDiscoveryAttempt(attempt))
     attempt.promise.catch(() => {})
 
-    return await this.waitForShared(attempt.promise, {
+    return await this.waitForAttempt(attempt, {
       lease,
       fence,
       guard: callerGuard,
@@ -405,8 +406,11 @@ module.exports = class CoordinatorRegistry {
     throwIfRefused(composedGuard)
 
     const { transport } = activeBinding
+    const connectBinding = binding
+      ? () => this.ensureTransportConnected(transport)
+      : () => this.ensureBindingConnected(lease.slot, activeBinding)
     const ensureReady = () =>
-      this.waitForShared(this.ensureTransportConnected(transport), {
+      this.waitForShared(connectBinding(), {
         lease,
         binding: activeBinding,
         fence,
@@ -652,8 +656,8 @@ module.exports = class CoordinatorRegistry {
         const toRevoke = []
         const delayCancelers = []
         for (const other of slot.activeAttempts) {
-          if (other === attempt || other.settled) continue
-          other.supersededBy = attempt
+          if (other === attempt || other.settled || other.cancelled) continue
+          this.supersedeAttempt(other, attempt)
           if (other.delayCancelers && other.delayCancelers.size > 0) {
             delayCancelers.push(other.delayCancelers)
           }
@@ -755,11 +759,9 @@ module.exports = class CoordinatorRegistry {
           try {
             await this.ensureTransportConnected(binding.transport)
           } catch (setupError) {
+            this.invalidateSlotBinding(slot, binding, setupError)
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
-            }
-            if (this.canPublish(attempt, probe)) {
-              this.invalidateSlotBinding(slot, binding, setupError)
             }
             throw setupError
           }
@@ -992,16 +994,36 @@ module.exports = class CoordinatorRegistry {
    * @private
    */
   async followWinner(attempt) {
-    let winner = attempt.supersededBy
-    while (winner && winner.supersededBy) {
-      winner = winner.supersededBy
+    const resolveTerminalWinner = () => {
+      let current = attempt.supersededBy
+      while (current && current.supersededBy) {
+        current = current.supersededBy
+      }
+      return current
     }
-    if (!winner || !winner.promise) {
-      throw new KafkaJSConnectionError(
-        `Coordinator discovery for ${attempt.slot.roleSpace} "${attempt.slot.key}" was superseded`
-      )
+
+    for (;;) {
+      const winner = resolveTerminalWinner()
+      if (!winner || !winner.promise) {
+        throw new KafkaJSConnectionError(
+          `Coordinator discovery for ${attempt.slot.roleSpace} "${attempt.slot.key}" was superseded`
+        )
+      }
+      try {
+        const result = await winner.promise
+        const nextWinner = resolveTerminalWinner()
+        if (nextWinner && nextWinner !== winner) {
+          continue
+        }
+        return result
+      } catch (error) {
+        const nextWinner = resolveTerminalWinner()
+        if (nextWinner && nextWinner !== winner) {
+          continue
+        }
+        throw error
+      }
     }
-    return await winner.promise
   }
 
   /**
@@ -1152,6 +1174,21 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
+   * Ensures `binding`'s physical transport is connected and invalidates that exact binding at the
+   * slot boundary if shared transport setup itself fails (never disturbing a newer binding
+   * installed concurrently and never invalidating on caller-side cancellation).
+   * @private
+   */
+  ensureBindingConnected(slot, binding) {
+    const connectPromise = this.ensureTransportConnected(binding.transport).catch((error) => {
+      this.invalidateSlotBinding(slot, binding, error)
+      throw error
+    })
+    connectPromise.catch(() => {})
+    return connectPromise
+  }
+
+  /**
    * Connects a coordinator transport lazily with coalescing at the physical transport level
    * (outside any individual caller's lease, binding, fence, guard, or deadline).
    * @private
@@ -1190,6 +1227,92 @@ module.exports = class CoordinatorRegistry {
     connectPromise.catch(() => {})
     transport.connectPromise = connectPromise
     return connectPromise
+  }
+
+  /**
+   * Waits for a shared discovery attempt while tracking its active waiters across supersession
+   * chains so that a winning attempt stays alive while any direct or inherited caller remains, and
+   * is cancelled promptly once every caller across the chain has left.
+   * @private
+   */
+  async waitForAttempt(attempt, options) {
+    this.updateAttemptWaiters(attempt, 1)
+    try {
+      return await this.waitForShared(attempt.promise, options)
+    } finally {
+      this.updateAttemptWaiters(attempt, -1)
+    }
+  }
+
+  /**
+   * Links or retargets `other` as superseded by `winner` and moves `other`'s live waiter count
+   * onto the winning chain immediately so cancelling `winner`'s own direct callers cannot cancel
+   * `winner` while `other` still has live callers, including when an intermediate winner already
+   * settled before `winner` wrote.
+   * @private
+   */
+  supersedeAttempt(other, winner) {
+    if (!other || !winner || other === winner) return
+    let tail = other
+    while (tail.supersededBy) {
+      tail = tail.supersededBy
+    }
+    if (tail === winner) return
+
+    const previous = other.supersededBy
+    if (previous && other.waiters > 0) {
+      this.updateAttemptWaiters(previous, -other.waiters, { cancelOnZero: false })
+    }
+    other.supersededBy = winner
+    if (other.waiters > 0) {
+      this.updateAttemptWaiters(winner, other.waiters)
+    }
+  }
+
+  /**
+   * Applies a waiter count delta along `attempt`'s supersession chain up to the current root
+   * attempt, cancelling the root if its effective waiter count drops to zero before it settles.
+   * @private
+   */
+  updateAttemptWaiters(attempt, delta, { cancelOnZero = true } = {}) {
+    if (!attempt || delta === 0) return
+    let current = attempt
+    while (current) {
+      current.waiters += delta
+      if (current.supersededBy) {
+        current = current.supersededBy
+      } else {
+        if (cancelOnZero && current.waiters === 0 && !current.settled) {
+          this.cancelAttempt(
+            current,
+            new KafkaJSConnectionError(
+              `Coordinator discovery for ${current.slot.roleSpace} "${current.slot.key}" was abandoned`
+            )
+          )
+        }
+        break
+      }
+    }
+  }
+
+  /**
+   * Cancels an abandoned discovery attempt: marks it cancelled, clears its slot pointers, cancels
+   * any pending retry backoff or setup timers, and revokes any unwritten probe.
+   * @private
+   */
+  cancelAttempt(attempt, reason) {
+    if (attempt.cancelled || attempt.settled) return
+    attempt.cancelled = true
+    const { slot } = attempt
+    if (slot.pendingAttempt === attempt) slot.pendingAttempt = null
+    if (slot.writtenAttempt === attempt) slot.writtenAttempt = null
+    if (attempt.delayCancelers && attempt.delayCancelers.size > 0) {
+      cancelWaiters(attempt.delayCancelers, reason)
+    }
+    const probe = attempt.activeProbe
+    if (probe && !probe.written && probe.broker) {
+      probe.broker.revokePending(probe, reason)
+    }
   }
 
   /**

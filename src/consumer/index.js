@@ -787,6 +787,10 @@ module.exports = (params) => {
       } else {
         await stopShared(stopOptions)
         if (closing) return closing
+        if (drainingLookups.size > 0) {
+          await Promise.all([...drainingLookups].map((lookup) => lookup.drain()))
+          if (closing) return closing
+        }
         // Published before its diagnostic and transport run, so a close they start joins it.
         const teardown = Promise.resolve().then(async () => {
           logger.debug('consumer has stopped, disconnecting', { groupId })
@@ -843,6 +847,7 @@ module.exports = (params) => {
     const unregister = operation.register(() => {
       forced = true
       captured?.retire(consumerStoppingError())
+      for (const lookup of [...drainingLookups]) lookup.retire(consumerStoppingError())
       owned.retire(consumerStoppingError())
       if (restart?.crashed === owned) cancelRestart()
       if (transport.length === 0 || lastDrain !== 0) disconnectCluster(0)
@@ -852,6 +857,13 @@ module.exports = (params) => {
       await stopShared(stopOptions, operation).catch((error) => {
         if (!forced) throw error
       })
+      if (!forced && drainingLookups.size > 0) {
+        await operation
+          .wait(() => Promise.all([...drainingLookups].map((lookup) => lookup.drain())))
+          .catch((error) => {
+            if (!forced) throw error
+          })
+      }
       logger.debug('consumer has stopped, disconnecting', { groupId })
       const { deadlineAt } = operation
       if (transport.length === 0)
@@ -970,6 +982,25 @@ module.exports = (params) => {
   let stopping = null
 
   /**
+   * Membership coordinator lookups whose graceful stop deferred physical lease release while
+   * already-admitted calls remain in flight; awaited before cluster disconnect and retired on
+   * forced close.
+   * @type {Set<import('./coordinatorLookup')>}
+   */
+  const drainingLookups = new Set()
+
+  /**
+   * Tracks a stopped run's coordinator lookup until its deferred in-flight lease work drains.
+   * @param {import('./coordinatorLookup')|null|undefined} lookup
+   * @returns {void}
+   */
+  const trackDrainingLookup = (lookup) => {
+    if (!lookup?.hasInFlight) return
+    drainingLookups.add(lookup)
+    lookup.drain().finally(() => drainingLookups.delete(lookup))
+  }
+
+  /**
    * Whether a stopped classic run ended without telling the assigners to forget their state,
    * because its close deadline cut its stop or had passed before the stop began; the next classic
    * run tells them before its first join, and a manual-assignment run in between leaves it owed.
@@ -1011,7 +1042,11 @@ module.exports = (params) => {
     runSlot = null
     try {
       if (target) {
-        await target.stop(options, operation)
+        try {
+          await target.stop(options, operation)
+        } finally {
+          trackDrainingLookup(target.consumerGroup?.coordinatorLookup)
+        }
         if (target.assignersOwed) assignersOwed = true
         if (runner === target) {
           runner = null
@@ -2191,7 +2226,12 @@ module.exports = (params) => {
     })
     if (entries.length === 0) return []
     return withinCall((operation) =>
-      new CommittedOffsetReader({ cluster, groupId, retry }).read(entries, { operation })
+      new CommittedOffsetReader({
+        cluster,
+        groupId,
+        retry,
+        coordinatorLookup: consumerGroup?.coordinatorLookup ?? null,
+      }).read(entries, { operation })
     )
   }
 

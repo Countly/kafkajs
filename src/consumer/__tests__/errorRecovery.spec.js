@@ -1,3 +1,4 @@
+const Broker = require('../../broker')
 const createProducer = require('../../producer')
 const createConsumer = require('../index')
 const { MemberMetadata, MemberAssignment } = require('../../consumer/assignerProtocol')
@@ -20,7 +21,24 @@ const {
 } = require('testHelpers')
 
 describe('Consumer', () => {
-  let topicName, groupId, cluster, producer, consumer, consumer2
+  let topicName, groupId, cluster, producer, consumer, consumer2, joinGroupSpy
+
+  const failNextJoinGroup = (targetGroupId, error) => {
+    let failed = false
+    const original = Broker.prototype.joinGroup
+    joinGroupSpy = jest
+      .spyOn(Broker.prototype, 'joinGroup')
+      .mockImplementation(async function (payload, options) {
+        if (!failed && payload.groupId === targetGroupId) {
+          failed = true
+          joinGroupSpy.mockRestore()
+          joinGroupSpy = null
+          throw error
+        }
+
+        return original.call(this, payload, options)
+      })
+  }
 
   beforeEach(async () => {
     topicName = `test-topic-${secureRandom()}`
@@ -45,6 +63,8 @@ describe('Consumer', () => {
   })
 
   afterEach(async () => {
+    joinGroupSpy && joinGroupSpy.mockRestore()
+    joinGroupSpy = null
     consumer && (await consumer.disconnect())
     consumer2 && (await consumer2.disconnect())
     producer && (await producer.disconnect())
@@ -142,12 +162,7 @@ describe('Consumer', () => {
     await consumer2.connect()
     await consumer2.subscribe({ topic: topicName, fromBeginning: true })
 
-    const coordinator = await cluster.findGroupCoordinator({ groupId })
-    const original = coordinator.joinGroup
-    coordinator.joinGroup = async () => {
-      coordinator.joinGroup = original
-      throw error
-    }
+    failNextJoinGroup(groupId, error)
 
     const eachMessage = jest.fn()
     await consumer2.run({ eachMessage })
@@ -188,12 +203,7 @@ describe('Consumer', () => {
     await consumer2.connect()
     await consumer2.subscribe({ topic: topicName, fromBeginning: true })
 
-    const coordinator = await cluster.findGroupCoordinator({ groupId })
-    const original = coordinator.joinGroup
-    coordinator.joinGroup = async () => {
-      coordinator.joinGroup = original
-      throw error
-    }
+    failNextJoinGroup(groupId, error)
 
     const eachMessage = jest.fn()
     await consumer2.run({ eachMessage })
@@ -238,12 +248,7 @@ describe('Consumer', () => {
     await consumer2.connect()
     await consumer2.subscribe({ topic: topicName, fromBeginning: true })
 
-    const coordinator = await cluster.findGroupCoordinator({ groupId })
-    const original = coordinator.joinGroup
-    coordinator.joinGroup = async () => {
-      coordinator.joinGroup = original
-      throw error
-    }
+    failNextJoinGroup(groupId, error)
 
     const eachMessage = jest.fn()
     await consumer2.run({ eachMessage })
@@ -350,12 +355,7 @@ describe('Consumer', () => {
     await consumer.connect()
     await consumer.subscribe({ topic: topicName, fromBeginning: true })
 
-    const coordinator = await cluster.findGroupCoordinator({ groupId })
-    const original = coordinator.joinGroup
-    coordinator.joinGroup = async () => {
-      coordinator.joinGroup = original
-      throw error
-    }
+    failNextJoinGroup(groupId, error)
 
     const eachMessage = jest.fn()
     await consumer.run({ eachMessage })

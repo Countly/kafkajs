@@ -481,6 +481,41 @@ module.exports = class ConsumerGroupProtocol {
   }
 
   /**
+   * Invalidates `binding` only when it still matches the active coordinator binding on this
+   * membership's lease. A stale failure from an earlier binding cannot invalidate a newer rebound
+   * binding.
+   * @private
+   * @param {object|null} binding
+   * @param {Error} error
+   * @returns {boolean} whether the current coordinator binding was invalidated
+   */
+  invalidateCoordinatorBinding(binding, error) {
+    if (!this.coordinatorLookup.hasLeaseApi) {
+      this.coordinator = null
+      return true
+    }
+
+    if (binding) {
+      if (this.coordinatorLookup.invalidate(binding, error)) {
+        if (this.coordinator === binding.transport.broker) this.coordinator = null
+        return true
+      }
+      if (!this.coordinatorLookup.currentBinding) {
+        this.coordinator = null
+        return true
+      }
+      return false
+    }
+
+    if (!this.coordinatorLookup.currentBinding) {
+      this.coordinator = null
+      return true
+    }
+
+    return false
+  }
+
+  /**
    * Resolves the group coordinator, through the membership's one pending lookup. A lookup that
    * finishes after its membership was replaced publishes nothing: the answer may be older than
    * what the replacement already learned. Offset-manager discovery uses the same path so a
@@ -497,7 +532,9 @@ module.exports = class ConsumerGroupProtocol {
    *   membership
    */
   async connect(ownershipToken = this.ownership?.token(), fence, guard) {
-    const coordinator = await this.coordinatorLookup.find(fence)
+    const coordinator = this.coordinatorLookup.hasLeaseApi
+      ? (await this.coordinatorLookup.resolve({ fence, guard })).transport.broker
+      : await this.coordinatorLookup.find(fence)
     fence?.check()
     const refusal = guard?.()
     if (refusal) throw refusal
@@ -1250,7 +1287,16 @@ module.exports = class ConsumerGroupProtocol {
               ? (guard?.() ?? null)
               : assignmentChangedError()
         : guard
-    if (!this.coordinator) {
+    const useLease = this.coordinatorLookup.hasLeaseApi
+    const leaveBinding =
+      useLease && leaveEpoch != null ? this.coordinatorLookup.currentBinding : null
+    const hasCoordinator = useLease
+      ? leaveEpoch != null
+        ? Boolean(leaveBinding)
+        : Boolean(this.coordinatorLookup.currentBinding)
+      : Boolean(this.coordinator)
+
+    if (!hasCoordinator) {
       // A leave never LOOKS for a coordinator. `connect()` goes through the cluster's retrier, so
       // waiting for it here would hold `stop()` open for tens of seconds whenever the coordinator
       // has moved - and the member is going away either way, so an unsent leave costs only the
@@ -1314,12 +1360,28 @@ module.exports = class ConsumerGroupProtocol {
 
     try {
       let response
+      let usedBinding = leaveBinding
       try {
-        response = await this.coordinator.consumerGroupHeartbeat({
+        const heartbeatRequest = {
           ...toBrokerPayload(admitted.request),
           ...(leaveEpoch == null && { prepareAtWrite, onSent }),
           ...(refusal && { guard: refusal }),
-        })
+        }
+        response = useLease
+          ? await this.coordinatorLookup.send(
+              async (broker, binding) => {
+                usedBinding = binding
+                if (leaveEpoch == null && !this.ownershipReplaced(ownershipToken)) {
+                  this.coordinator = broker
+                }
+                return await broker.consumerGroupHeartbeat(heartbeatRequest)
+              },
+              {
+                ...(leaveEpoch != null && { binding: leaveBinding }),
+                guard: refusal,
+              }
+            )
+          : await this.coordinator.consumerGroupHeartbeat(heartbeatRequest)
         answered = true
       } catch (error) {
         const owned =
@@ -1343,14 +1405,17 @@ module.exports = class ConsumerGroupProtocol {
         }
 
         // A frame never written carries no epoch the coordinator could have answered about.
-        if (!written) throw this.classifyHeartbeatError(error)
+        if (!written) throw this.classifyHeartbeatError(error, usedBinding)
         const fencing = error.code === UNKNOWN_MEMBER_ID || error.code === FENCED_MEMBER_EPOCH
         // A fenced join is retried by the next LOST round at once; the backoff paces those joins.
         if (fencing && written.request.MemberEpoch === 0) {
           this.backoff.onFailedAttempt(Date.now(), MIN_FENCED_JOIN_BACKOFF_MS)
         }
 
-        throw this.classifyHeartbeatError(stampGeneration(error, written.request.MemberEpoch))
+        throw this.classifyHeartbeatError(
+          stampGeneration(error, written.request.MemberEpoch),
+          usedBinding
+        )
       }
 
       if (!current()) return false
@@ -1698,7 +1763,7 @@ module.exports = class ConsumerGroupProtocol {
    * @param {Error} error
    * @returns {Error} the error to raise
    */
-  classifyHeartbeatError(error) {
+  classifyHeartbeatError(error, usedBinding = null) {
     if (obsoleteOwnership(this.ownership, error)) return error
     learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.HEARTBEAT, 'consumer')
     const { code } = error
@@ -1708,9 +1773,10 @@ module.exports = class ConsumerGroupProtocol {
       // is honoured only in the three states that owe a heartbeat now, and a coordinator move is
       // likeliest to land in STABLE or RECONCILING - where the tick armed below would send nothing
       // and the re-find would wait out a whole interval.
-      this.coordinator = null
-      this.backoff.retryNow()
-      this.requestTick()
+      if (this.invalidateCoordinatorBinding(usedBinding, error)) {
+        this.backoff.retryNow()
+        this.requestTick()
+      }
       return error
     }
 
@@ -1771,10 +1837,11 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     if (typeof code !== 'number') {
-      // A transport failure, not an answer: drop the cached coordinator so the next attempt
-      // rediscovers it, and back off.
-      this.coordinator = null
-      this.backoff.onFailedAttempt(Date.now())
+      // A transport failure, not an answer: invalidate only the failed binding so a stale failure
+      // cannot drop a newer rebound coordinator, and back off when the binding was current.
+      if (this.invalidateCoordinatorBinding(usedBinding, error)) {
+        this.backoff.onFailedAttempt(Date.now())
+      }
       return error
     }
 

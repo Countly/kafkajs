@@ -1092,6 +1092,7 @@ module.exports = class Runner extends EventEmitter {
     if (this.terminated) return this.drainTerminated(operation)
     if (!this.running) {
       this.latchStop()
+      this.consumerGroup.releaseCoordinatorLease?.()
       return
     }
 
@@ -1185,6 +1186,7 @@ module.exports = class Runner extends EventEmitter {
     } finally {
       this.disarmFatal()
       this.consumerGroup.retireAcquisitions?.()
+      this.consumerGroup.releaseCoordinatorLease?.()
       unlink?.()
       scope.finish()
     }
@@ -1224,6 +1226,7 @@ module.exports = class Runner extends EventEmitter {
       failed(error)
     } finally {
       this.terminated = false
+      this.consumerGroup.releaseCoordinatorLease?.()
       if (!operation) scope.finish()
     }
   }
