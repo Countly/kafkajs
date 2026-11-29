@@ -80,6 +80,8 @@ class Admission {
   #lastCancel = null
   /** @type {Fifo<Waiter>} */
   #waiters = new Fifo()
+  /** @type {?Map<Waiter, () => void>} lazily allocated only when a waiter carries an abort signal */
+  #waiterAborts = null
   #give = (bytes) => {
     this.#used -= bytes
     this.#grant()
@@ -175,45 +177,49 @@ class Admission {
         reject(this.#lastCancel)
         return
       }
-      const waiter = {
-        bytes,
-        since: Date.now(),
-        timer: null,
-        resolve,
-        reject,
-        detach: null,
-        active: true,
-      }
+      const waiter = { bytes, since: Date.now(), timer: null, resolve, reject }
       this.#waiters.push(waiter)
       this.#waitingBytes += bytes
       if (abortSignal != null) {
         const onAbort = (error) => {
           if (!this.#waiters.remove(waiter)) return
-          waiter.active = false
+          waiter.resolve = null
           clearTimeout(waiter.timer)
-          waiter.detach = null
+          this.#waiterAborts?.delete(waiter)
           this.#waitingBytes -= bytes
           reject(error)
           this.#grant()
         }
-        waiter.detach = () => abortSignal.delete(onAbort)
+        ;(this.#waiterAborts ??= new Map()).set(waiter, () => abortSignal.delete(onAbort))
         abortSignal.add(onAbort)
       }
       const timer = setTimeout(() => {
         if (!this.#waiters.remove(waiter)) return
-        waiter.active = false
-        waiter.detach?.()
-        waiter.detach = null
+        waiter.resolve = null
+        this.#detachAbort(waiter)
         this.#waitingBytes -= bytes
         reject(this.#refusal(byDeadline, bytes, deadline, Date.now() - waiter.since))
         this.#grant()
       }, wait)
-      if (!waiter.active) {
+      if (waiter.resolve === null) {
         clearTimeout(timer)
         return
       }
       waiter.timer = timer
     })
+  }
+
+  /**
+   * Detaches a waiter's abort listener, if any.
+   * @param {Waiter} waiter
+   * @returns {void}
+   */
+  #detachAbort(waiter) {
+    const detach = this.#waiterAborts?.get(waiter)
+    if (detach !== undefined) {
+      this.#waiterAborts.delete(waiter)
+      detach()
+    }
   }
 
   /**
@@ -226,10 +232,9 @@ class Admission {
     this.#lastCancel = error
     while (this.#waiters.size > 0) {
       const waiter = this.#waiters.shift()
-      waiter.active = false
+      waiter.resolve = null
       clearTimeout(waiter.timer)
-      waiter.detach?.()
-      waiter.detach = null
+      this.#detachAbort(waiter)
       this.#waitingBytes -= waiter.bytes
       waiter.reject(error)
     }
@@ -267,13 +272,13 @@ class Admission {
       waiter = this.#waiters.peek()
     ) {
       this.#waiters.shift()
-      waiter.active = false
+      const resolve = waiter.resolve
+      waiter.resolve = null
       clearTimeout(waiter.timer)
-      waiter.detach?.()
-      waiter.detach = null
+      this.#detachAbort(waiter)
       this.#waitingBytes -= waiter.bytes
       this.#used += waiter.bytes
-      waiter.resolve(new Reservation(waiter.bytes, this.#give))
+      resolve(new Reservation(waiter.bytes, this.#give))
     }
   }
 

@@ -1819,10 +1819,10 @@ describe('Producer > send options', () => {
     const dropsUnwritten = (action) => action === 'abort' || action === 'force-close'
 
     /**
-     * @returns {boolean} whether the end also drops a send still being admitted or routed: an
-     *   abort delivers it, as it always has, before it ends the transaction
+     * @returns {boolean} whether the end also drops a send still being admitted or routed: both
+     *   abort and force-close cancel accepted sends before they reach a batch
      */
-    const dropsUnqueued = (action) => action === 'force-close'
+    const dropsUnqueued = (action) => action === 'abort' || action === 'force-close'
 
     /** @returns {boolean} whether the end closes the producer and its connections with it */
     const closes = (action) => action.endsWith('close')

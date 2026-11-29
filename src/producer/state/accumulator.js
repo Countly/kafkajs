@@ -239,12 +239,14 @@ class BatchTracker {
   #done = false
 
   /**
-   * @param {() => void} added increments this partition's handed-on batch count
-   * @param {() => void} settled decrements that count
+   * @param {(key: string) => void} added increments this partition's handed-on batch count
+   * @param {(key: string) => void} settled decrements that count
+   * @param {string} key the partition key
    */
-  constructor(added, settled) {
+  constructor(added, settled, key) {
     this.added = added
     this.settled = settled
+    this.key = key
   }
 
   /**
@@ -253,19 +255,24 @@ class BatchTracker {
    */
   cut() {
     this.#done = true
-    this.added()
-    return [new BatchTracker(this.added, this.settled), new BatchTracker(this.added, this.settled)]
+    this.added(this.key)
+    return [
+      new BatchTracker(this.added, this.settled, this.key),
+      new BatchTracker(this.added, this.settled, this.key),
+    ]
   }
 
   /** Ends the live count once, whatever its outcome. @returns {void} */
-  resolve = () => {
+  resolve() {
     if (this.#done) return
     this.#done = true
-    this.settled()
+    this.settled(this.key)
   }
 
   /** Ends the live count after failure. @returns {void} */
-  reject = () => this.resolve()
+  reject() {
+    this.resolve()
+  }
 }
 
 /** The fields of a record the producer reads, beside its own enumerable ones. */
@@ -675,19 +682,20 @@ const causeOf = (error) => {
  * same class, `outcome: 'unknown'`, the first error as `cause`; that error is never changed, as
  * other sends may share it.
  */
+/** Sentinel for an `AppendedSend` that has not recorded a failure yet. */
+const NO_ERROR = Symbol('no-error')
+const FLAG_PROJECTED = 1
+const FLAG_OPAQUE = 2
+const FLAG_WRITTEN = 4
+const FLAG_UNSENT = 8
+
 class AppendedSend {
   #pending = 1
   /** @type {?object[]} created by the first metadata, so a held send keeps no array */
   #metadata = null
-  /** whether a share failed: `#error` holds the first failure, whatever its value */
-  #failed = false
-  #error
-  /** whether the first failure said `outcome: 'unsent'` */
-  #unsent = false
-  #projected = false
-  #opaque = false
-  /** whether a share was delivered or failed with an outcome other than `'unsent'` */
-  #written = false
+  /** the first failure, whatever its value, or `NO_ERROR` when none failed */
+  #error = NO_ERROR
+  #flags = 0
   #resolve
   #reject
   #holder
@@ -725,7 +733,7 @@ class AppendedSend {
       this.#metadata ??= []
       this.#metadata.push(metadata)
     }
-    this.#written = true
+    this.#flags |= FLAG_WRITTEN
     this.#settleOne()
   }
 
@@ -741,17 +749,16 @@ class AppendedSend {
     const opaque = settlement?.opaque === true
     const unsent =
       settlement !== undefined ? !settlement.written : !opaque && outcomeOf(error) === 'unsent'
-    if (!this.#failed) {
-      this.#failed = true
+    if (this.#error === NO_ERROR) {
       this.#error = projected ?? error
-      this.#projected = projected !== undefined
-      this.#opaque = opaque
-      this.#unsent = !opaque && unsent
+      if (projected !== undefined) this.#flags |= FLAG_PROJECTED
+      if (opaque) this.#flags |= FLAG_OPAQUE
+      if (!opaque && unsent) this.#flags |= FLAG_UNSENT
     }
     if (settlement !== undefined) {
-      if (settlement.written) this.#written = true
+      if (settlement.written) this.#flags |= FLAG_WRITTEN
     } else if (!unsent) {
-      this.#written = true
+      this.#flags |= FLAG_WRITTEN
     }
     this.#settleOne()
   }
@@ -763,12 +770,13 @@ class AppendedSend {
       return
     }
 
-    if (this.#failed) {
-      if (this.#projected) {
-        this.#error.mixedOutcome = this.#unsent && this.#written
+    if (this.#error !== NO_ERROR) {
+      const mixed = (this.#flags & (FLAG_UNSENT | FLAG_WRITTEN)) === (FLAG_UNSENT | FLAG_WRITTEN)
+      if ((this.#flags & FLAG_PROJECTED) !== 0) {
+        this.#error.mixedOutcome = mixed
         this.#resolve(this.#error)
       } else {
-        this.#reject(!this.#opaque && this.#unsent && this.#written ? this.#widened() : this.#error)
+        this.#reject((this.#flags & FLAG_OPAQUE) === 0 && mixed ? this.#widened() : this.#error)
       }
     } else {
       this.#resolve((this.#metadata ?? []).sort(byTopicThenPartition))
@@ -1005,10 +1013,8 @@ class PendingSend {
    * @param {Deadline} deadline the send's delivery deadline, counted from the public call
    * @param {{ holdTopic(topic: string): void, releaseTopic(topic: string): void }} pinner the
    *   producer cluster's topic pins, which keep its topics' metadata while the shell is charged
-   * @param {?{ error: ?Error, add: Function, delete: Function }} [abortSignal=null] optional
-   *   transaction-owned abort signal captured at send entry
    */
-  constructor(records, deadline, pinner, abortSignal = null) {
+  constructor(records, deadline, pinner) {
     /** @type {?{ topic: string, messages: object[] }[]} `null` once the send has settled or joined */
     this.records = records
     this.deadline = deadline
@@ -1043,10 +1049,6 @@ class PendingSend {
      * nothing; set at that call, cleared when an attempt starts
      */
     this.refused = false
-    /** @type {?{ error: ?Error, add: Function, delete: Function }} */
-    this.abort = abortSignal
-    /** @type {?(() => void)} detaches this send from `abort` when it leaves `#holders` */
-    this.unwatchAbort = null
   }
 
   /**
@@ -1280,6 +1282,19 @@ class Accumulator {
   #sweep = { error: null }
   /** @type {Map<string, number>} by key, the batches handed on and not settled yet */
   #unsettled = new Map()
+  /** @type {?Map<PendingSend, { error: ?Error, add: Function, delete: Function }>} */
+  #aborts = null
+  /** @type {?Map<PendingSend, (error: Error) => void>} */
+  #abortWatchers = null
+
+  #addUnsettled = (key) => {
+    this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1)
+  }
+
+  #settleKey = (key) => {
+    this.#settled(key)
+  }
+
   /** Whether a hand-off of the due batches is queued */
   #handOffQueued = false
   /** How many appends are being assigned their partitions, not yet in a batch */
@@ -1551,14 +1566,16 @@ class Accumulator {
     const send = new PendingSend(
       topicMessages,
       new Deadline(startedAt, this.#deadline),
-      this.#pinner,
-      abortSignal
+      this.#pinner
     )
     if (send.deadline.remaining() === 0) {
       throw this.#expired(this.#timedOut(send))
     }
 
     this.#appending += 1
+    if (abortSignal !== null) {
+      ;(this.#aborts ??= new Map()).set(send, abortSignal)
+    }
     send.holdTopics()
     send.lanes = send.topics
     this.#order.enter(send)
@@ -1579,6 +1596,7 @@ class Accumulator {
         }
       }
     } catch (error) {
+      this.#aborts?.delete(send)
       send.records = null
       send.settled = true
       reservation?.releaseAll()
@@ -1797,9 +1815,10 @@ class Accumulator {
       send.resolve = resolve
       send.options = options
       this.#register(send)
-      if (send.abort !== null) {
-        if (send.abort.error !== null) {
-          this.#settleHolder(send, send.abort.error, true)
+      const abort = this.#aborts?.get(send) ?? null
+      if (abort !== null) {
+        if (abort.error !== null) {
+          this.#settleHolder(send, abort.error, true)
           return
         }
         const onAbort = (error) => {
@@ -1807,8 +1826,8 @@ class Accumulator {
             this.#settleHolder(send, error, true)
           }
         }
-        send.unwatchAbort = () => send.abort.delete(onAbort)
-        send.abort.add(onAbort)
+        ;(this.#abortWatchers ??= new Map()).set(send, onAbort)
+        abort.add(onAbort)
       }
 
       send.pin()
@@ -1829,6 +1848,7 @@ class Accumulator {
         (error) => {
           send.unpin()
           if (this.#leave(send)) {
+            this.#aborts?.delete(send)
             send.release()
             reject(error)
             send.untrack()
@@ -1856,6 +1876,7 @@ class Accumulator {
       reject(error)
       send.untrack()
     } finally {
+      this.#aborts?.delete(send)
       send.release()
       this.#end()
     }
@@ -1890,8 +1911,11 @@ class Accumulator {
     }
 
     send.settled = true
-    send.unwatchAbort?.()
-    send.unwatchAbort = null
+    const onAbort = this.#abortWatchers?.get(send)
+    if (onAbort !== undefined) {
+      this.#abortWatchers.delete(send)
+      this.#aborts?.get(send)?.delete(onAbort)
+    }
     send.records = null
     send.entries = null
     send.reject = null
@@ -1948,6 +1972,7 @@ class Accumulator {
   #settleHolder(send, error, refused = false) {
     const { reject } = send
     this.#leave(send)
+    this.#aborts?.delete(send)
     send.release()
     reject(refused ? error : this.#expired(error))
     send.untrack()
@@ -2008,8 +2033,9 @@ class Accumulator {
    *   whatever reading a record, `chunkCapacity`, `lingers` or `holds` throws
    */
   #join(entries, { acks, timeout, compression, codec, createdAt }, holder, resolve, reject) {
-    if (holder.abort?.error != null) {
-      throw holder.abort.error
+    const abort = this.#aborts?.get(holder) ?? null
+    if (abort?.error != null) {
+      throw abort.error
     }
     const lifecycle = this.#getGeneration()
     const sweep = this.#sweep
@@ -2039,8 +2065,8 @@ class Accumulator {
       if (lifecycle?.closed) {
         throw this.#closedError(lifecycle, 'The producer was closed before the send joined a batch')
       }
-      if (holder.abort?.error != null) {
-        throw holder.abort.error
+      if (abort?.error != null) {
+        throw abort.error
       }
       if (sweep.error !== null) {
         throw sweep.error
@@ -2646,12 +2672,7 @@ class Accumulator {
     for (const batch of batches) {
       const { key } = batch
       this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1)
-      batch.settlers.push(
-        new BatchTracker(
-          () => this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1),
-          () => this.#settled(key)
-        )
-      )
+      batch.settlers.push(new BatchTracker(this.#addUnsettled, this.#settleKey, key))
     }
     let shared = true
     for (let i = 1; i < batches.length && shared; i++) {
@@ -2696,6 +2717,7 @@ class Accumulator {
         if (entry.state === 'transferring') {
           entry.state = 'registered'
         }
+        this.#checkIdle()
       }
     }
   }
@@ -2722,6 +2744,7 @@ class Accumulator {
         entry.state = 'registered'
         if (this.#outbox.peek() === entry) {
           this.#outbox.shift()
+          this.#checkIdle()
         }
         return true
       },
@@ -2739,6 +2762,7 @@ class Accumulator {
           this.#outbox.shift()
         }
         batches.forEach((batch) => batch.retire())
+        this.#checkIdle()
       }
       sent = Promise.reject(error)
     }
@@ -2750,6 +2774,7 @@ class Accumulator {
       if (entry.state === 'transferring') {
         entry.state = 'registered'
       }
+      this.#checkIdle()
     }
     return sent.then(
       () => {},

@@ -5842,19 +5842,17 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
 
     const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
     await flushAll()
-    const waiting = watch(
-      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
-    )
-    await flushAll()
 
+    let armed = false
     let fired = false
     let competingCommit = null
     let timersBefore = null
     let timersAfter = null
     // eslint-disable-next-line n/no-unsupported-features/node-builtins
     const hook = asyncHooks.createHook({
+      init() {},
       promiseResolve() {
-        if (fired) return
+        if (!armed || fired) return
         if (!new Error().stack.includes('onAbort')) return
         fired = true
         hook.disable()
@@ -5863,9 +5861,13 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
         timersAfter = jest.getTimerCount()
       },
     })
-    hook.enable()
+    let waiting
     let aborted
+    hook.enable()
     try {
+      waiting = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] }))
+      await flushAll()
+      armed = true
       aborted = transaction.abort()
       await aborted
       await flushAll()
