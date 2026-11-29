@@ -1,4 +1,5 @@
 const {
+  MetadataDiscovery,
   currentDeadline,
   checked,
   shareMetadata,
@@ -21,6 +22,7 @@ const {
   KafkaJSNonRetriableError,
 } = require('../errors')
 const { isConnectionFailure } = require('../network/connectionFailure')
+const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const { checkPartitions } = require('../protocol/requests/metadata')
 
@@ -185,7 +187,11 @@ module.exports = class BrokerPool {
     metadataClusterCheck,
     metadataRecoveryRebootstrapTriggerMs,
     drainTimeout,
+    onRebootstrap = null,
+    extraSetupEndpoints = null,
   }) {
+    this.onRebootstrap = onRebootstrap
+    this.extraSetupEndpoints = extraSetupEndpoints
     this.captureTopics = captureTopics
     this.dropTopic = dropTopic
     this.isNewTarget = isNewTarget
@@ -218,7 +224,7 @@ module.exports = class BrokerPool {
     this.metadataMaxAge = metadataMaxAge || 0
     this.logger = logger.namespace('BrokerPool')
     this.retryOptions = assign({}, retry)
-    this.retrier = (action) => retrierOf(this.retryOptions)(action)
+    this.retrier = (action, scope) => retrierOf(this.retryOptions)(action, scope)
     this.authenticationTimeout = authenticationTimeout ?? 10000
     this.metadataCache = metadataCache ?? new MetadataCache({ logger })
     this.instrumentationEmitter = instrumentationEmitter ?? null
@@ -312,15 +318,20 @@ module.exports = class BrokerPool {
         const seed = this.seedBroker
         const table = this.brokers
         const publication = this.metadataPublications
+        const disconnects = this.disconnects
         const brokers = new Set([seed, ...values(table)])
         const ownsRouting = () =>
-          this.brokers === table && this.metadataPublications === publication
+          this.brokers === table &&
+          this.metadataPublications === publication &&
+          this.disconnects === disconnects
         const installed = await this.createSeedBroker({
           fence,
           isCurrent: () => ownsRouting() && this.seedBroker === seed,
+          onBeforeRetire: () => {
+            this.onRebootstrap?.()
+          },
         })
         fence?.check()
-        checked(null)
         if (!ownsRouting() || this.seedBroker !== installed) {
           throw new KafkaJSConnectionError('Recovery routing was superseded')
         }
@@ -336,7 +347,6 @@ module.exports = class BrokerPool {
         this.lastRebootstrapAt = Date.now()
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
-        // Routing listeners wake only once nothing of the old cluster is left to route to.
         this.metadataCache.clear()
         this.logger.warn('Rebootstrapping the client from the configured broker list', { reason })
         this.emit(CLUSTER_REBOOTSTRAP, { reason })
@@ -394,11 +404,22 @@ module.exports = class BrokerPool {
     return fence ? createRetry({ ...this.retryOptions, fence }) : this.retrier
   }
 
+  /**
+   * Returns this client's shared `NodeSetupStates`, initializing it from `policy` on first use.
+   * @param {import('../network/connectionSetup').ConnectionSetupPolicy} policy
+   * @returns {NodeSetupStates}
+   */
+  ensureSetupStates(policy) {
+    if (!this.setupStates) this.setupStates = new NodeSetupStates(policy)
+    return this.setupStates
+  }
+
   /** Reconciles eligible endpoints while retaining active attempts. @returns {void} */
   retainSetupEndpoints() {
     this.setupStates?.retain([
       ...(this.connectionPoolBuilder.bootstrapEndpoints || []),
       ...this.setupMetadataEndpoints.values(),
+      ...(this.extraSetupEndpoints ? this.extraSetupEndpoints() : []),
     ])
   }
 
@@ -476,14 +497,22 @@ module.exports = class BrokerPool {
    *   state, or null after closing a stale routing build without publishing its setup inventory
    * @throws {Error} original lifecycle or discovery refusal; closes only the unused pool
    */
-  async buildConnectionPool(destination, { fence, isCurrent = () => true } = {}) {
+  async buildConnectionPool(destination, { fence, guard, isCurrent = () => true } = {}) {
     const owner = currentDeadline()
+    const buildGuard =
+      fence || owner || guard
+        ? () => evaluateGuard(fence?.guard) || evaluateGuard(owner?.guard) || evaluateGuard(guard)
+        : null
     fence?.check()
     owner?.check()
-    const connectionPool = await this.connectionPoolBuilder.build(destination)
+    throwIfRefused(guard)
+    const connectionPool = await (buildGuard
+      ? this.connectionPoolBuilder.build(destination, { guard: buildGuard })
+      : this.connectionPoolBuilder.build(destination))
     try {
       fence?.check()
       owner?.check()
+      throwIfRefused(guard)
     } catch (error) {
       this.closePool(connectionPool)
       throw error
@@ -834,25 +863,34 @@ module.exports = class BrokerPool {
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, a pool built meanwhile is retired unused instead of installed
    * @param {() => boolean} [options.isCurrent] captured recovery routing identity
+   * @param {(() => void)|null} [options.onBeforeRetire] synchronous hook invoked at seed commit
+   *   before retiring the replaced seed broker
    * @returns {Promise<Broker>} installed seed
    * @throws {Error} original caller refusal or superseded recovery identity
    */
-  async createSeedBroker({ fence, isCurrent = () => true } = {}) {
+  async createSeedBroker({ fence, guard, isCurrent = () => true, onBeforeRetire = null } = {}) {
     fence?.check()
     checked(null)
+    throwIfRefused(guard)
     const previousSeedBroker = this.seedBroker
     const ownsSeed = () => isCurrent() && this.seedBroker === previousSeedBroker
-    const connectionPool = await this.buildConnectionPool(undefined, { fence, isCurrent: ownsSeed })
+    const connectionPool = await this.buildConnectionPool(undefined, {
+      fence,
+      guard,
+      isCurrent: ownsSeed,
+    })
     if (
       !connectionPool ||
       fence?.closed ||
       currentDeadline()?.guard() ||
+      evaluateGuard(guard) ||
       !isCurrent() ||
       this.seedBroker !== previousSeedBroker
     ) {
       if (connectionPool) this.closePool(connectionPool)
       fence?.check()
       checked(null)
+      throwIfRefused(guard)
       if (!previousSeedBroker && this.seedBroker && isCurrent()) return this.seedBroker
       throw new KafkaJSConnectionError('Seed broker build was superseded')
     }
@@ -860,7 +898,21 @@ module.exports = class BrokerPool {
       connectionPool,
       logger: this.rootLogger,
     })
-    this.closeObsolete(previousSeedBroker)
+    const completePreviousSeedDrain =
+      previousSeedBroker && !this.retiredBrokers.has(previousSeedBroker)
+        ? this.reserveDrain(previousSeedBroker)
+        : null
+    try {
+      onBeforeRetire?.()
+    } finally {
+      try {
+        if (!previousSeedBroker?.retired) {
+          this.closeObsolete(previousSeedBroker)
+        }
+      } finally {
+        completePreviousSeedDrain?.(Promise.resolve())
+      }
+    }
     return this.seedBroker
   }
 
@@ -883,19 +935,22 @@ module.exports = class BrokerPool {
    * @returns {Promise<void>}
    * @throws {Error} the lifecycle's close error
    */
-  async connect({ fence } = {}) {
+  async connect({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
     checked(null)
+    throwIfRefused(guard)
     if (this.bootstrapResolution) {
       try {
         await this.bootstrapResolution.wait()
       } catch (error) {
         fence?.check()
         checked(null)
+        throwIfRefused(guard)
         throw error
       }
       fence?.check()
       checked(null)
+      throwIfRefused(guard)
     }
     if (this.hasConnectedBrokers()) {
       return
@@ -903,13 +958,32 @@ module.exports = class BrokerPool {
 
     fence?.check()
     checked(null)
+    throwIfRefused(guard)
     if (!this.seedBroker) {
-      await this.createSeedBroker({ fence })
+      await this.createSeedBroker({ fence, guard })
     }
+
+    const effectivePreDialGuard =
+      guard && preDialGuard
+        ? (frameLength) =>
+            evaluateGuard(guard, frameLength) || evaluateGuard(preDialGuard, frameLength)
+        : guard || preDialGuard
+    const effectivePreDialCancel =
+      preDialCancel || (guard && retryScope?.own ? (fn) => retryScope.own(fn) : null)
+    const connectOptions =
+      fence || effectivePreDialGuard || effectivePreDialCancel
+        ? {
+            ...(fence ? { guard: fence.guard } : null),
+            ...(effectivePreDialGuard ? { preDialGuard: effectivePreDialGuard } : null),
+            ...(effectivePreDialCancel ? { preDialCancel: effectivePreDialCancel } : null),
+          }
+        : null
 
     return this.retryFor(fence)(async (bail, retryCount, retryTime) => {
       fence?.check()
       checked(null)
+      const entryRefusal = evaluateGuard(guard)
+      if (entryRefusal) return bail(entryRefusal)
       const seedBroker = this.seedBroker
       const disconnects = this.disconnects
       const recoveries = this.recoveries
@@ -923,18 +997,32 @@ module.exports = class BrokerPool {
       }
 
       try {
-        await seedBroker.connect(...guardArgs(fence))
+        await seedBroker.connect(...(connectOptions ? [connectOptions] : []))
         fence?.check()
         checked(null)
+        const afterRefusal = evaluateGuard(guard)
+        if (afterRefusal) return bail(afterRefusal)
       } catch (caught) {
         fence?.check()
         checked(null)
+        const catchRefusal = evaluateGuard(guard)
+        if (catchRefusal) return bail(catchRefusal)
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
         if (isConnectionFailure(e) || describeThrown(e, 'type') === 'ILLEGAL_SASL_STATE') {
           // Connection builder rotates the seed broker, unless another seed was installed meanwhile
-          if (ownsSeed()) await this.createSeedBroker({ fence, isCurrent: ownsSeed })
+          if (ownsSeed()) {
+            try {
+              await this.createSeedBroker({ fence, guard, isCurrent: ownsSeed })
+            } catch (rotateError) {
+              const rotateRefusal = evaluateGuard(guard)
+              if (rotateRefusal) return bail(rotateRefusal)
+              throw rotateError
+            }
+          }
+          const rotateRefusal = evaluateGuard(guard)
+          if (rotateRefusal) return bail(rotateRefusal)
           try {
             this.logger.error(
               `Failed to connect to seed broker, trying another broker from the list: ${describeThrown(e)}`,
@@ -952,11 +1040,21 @@ module.exports = class BrokerPool {
       }
       // The seed was replaced or removed while it connected: the next attempt uses today's seed.
       if (this.seedBroker !== seedBroker) {
-        if (ownsSeed()) await this.createSeedBroker({ fence, isCurrent: ownsSeed })
+        if (ownsSeed()) {
+          try {
+            await this.createSeedBroker({ fence, guard, isCurrent: ownsSeed })
+          } catch (replaceError) {
+            const replaceRefusal = evaluateGuard(guard)
+            if (replaceRefusal) return bail(replaceRefusal)
+            throw replaceError
+          }
+        }
+        const replaceRefusal = evaluateGuard(guard)
+        if (replaceRefusal) return bail(replaceRefusal)
         throw new KafkaJSConnectionError('Seed broker was replaced')
       }
       this.versions = seedBroker.versions
-    })
+    }, retryScope)
   }
 
   /**
@@ -1167,6 +1265,21 @@ module.exports = class BrokerPool {
       ...((accept || establishment) && { retainTopicErrors: true }),
     }
     const requestArgs = Object.keys(requestOptions).length ? [requestOptions] : []
+    const metadataEpisode = currentDeadline()
+    const episodePreDial =
+      metadataEpisode instanceof MetadataDiscovery
+        ? {
+            preDialGuard: metadataEpisode.guard,
+            preDialCancel: (fn) => metadataEpisode.own(fn),
+          }
+        : null
+    const findBrokerOptions =
+      fence || episodePreDial
+        ? {
+            ...(fence ? { fence } : null),
+            ...episodePreDial,
+          }
+        : null
     let dispatched = false
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
@@ -1174,7 +1287,7 @@ module.exports = class BrokerPool {
         let broker
         try {
           check()
-          broker = await this.findConnectedBroker(...(fence ? [{ fence }] : []))
+          broker = await this.findConnectedBroker(...(findBrokerOptions ? [findBrokerOptions] : []))
           check()
         } catch (err) {
           return bail(err)
@@ -1692,7 +1805,7 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence }) {
+  async findBroker({ nodeId, fence, preDialGuard, preDialCancel }) {
     fence?.check()
     checked(null)
     const broker = this.brokers[nodeId]
@@ -1701,7 +1814,15 @@ module.exports = class BrokerPool {
       throw new KafkaJSBrokerNotFound(`Broker ${nodeId} not found in the cached metadata`)
     }
 
-    await this.connectBroker(broker, ...(fence ? [{ fence }] : []))
+    const connectOptions =
+      fence || preDialGuard || preDialCancel
+        ? {
+            ...(fence ? { fence } : null),
+            ...(preDialGuard ? { preDialGuard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
+    await this.connectBroker(broker, ...(connectOptions ? [connectOptions] : []))
     fence?.check()
     checked(null)
     return broker
@@ -1746,33 +1867,52 @@ module.exports = class BrokerPool {
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, no further broker is tried
+   * @param {(() => Error|null)|null} [options.guard] optional authority check evaluated before
+   *   each peer acquisition, before arming a peer dial, and before invoking `callback`; throws its
+   *   refusal without starting further peer connections
+   * @param {((fn: (error: Error) => void) => () => void)|null} [options.preDialCancel] optional
+   *   unarmed pre-dial cancellation registrar forwarded to peer acquisition
    * @returns {Promise<T|null>}
-   * @throws {Error} a lookup failure, the last connection failure or the lifecycle's close error
+   * @throws {Error} a lookup failure, the last connection failure, a guard refusal, or the
+   *   lifecycle's close error
    * @template T
    */
-  async withBroker(callback, { fence } = {}) {
+  async withBroker(callback, { fence, guard, preDialCancel } = {}) {
+    throwIfRefused(guard)
     const brokers = shuffle(keys(this.brokers))
     if (brokers.length === 0) {
       throw new KafkaJSBrokerNotFound('No brokers in the broker pool')
     }
 
+    const brokerPreDial =
+      guard || preDialCancel
+        ? {
+            ...(guard ? { preDialGuard: guard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
+
     let connectionError = null
     for (const nodeId of brokers) {
+      throwIfRefused(guard)
       let broker
       try {
-        broker = await this.findBroker({ nodeId, fence })
+        broker = await this.findBroker({ nodeId, fence, ...brokerPreDial })
       } catch (e) {
         fence?.check()
         checked(null)
+        throwIfRefused(guard)
         if (!isConnectionFailure(e)) throw e
         connectionError = e
         continue
       }
+      throwIfRefused(guard)
       try {
         return await callback({ nodeId, broker })
       } catch (e) {
         fence?.check()
         checked(null)
+        throwIfRefused(guard)
       }
     }
 
@@ -1788,14 +1928,22 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findConnectedBroker({ fence } = {}) {
+  async findConnectedBroker({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
     checked(null)
+    throwIfRefused(guard)
+    const brokerPreDial =
+      preDialGuard || preDialCancel
+        ? {
+            ...(preDialGuard ? { preDialGuard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
     const nodeIds = shuffle(keys(this.brokers))
     const connectedBrokerId = nodeIds.find((nodeId) => this.brokers[nodeId].isConnected())
 
     if (connectedBrokerId) {
-      return await this.findBroker({ nodeId: connectedBrokerId, fence })
+      return await this.findBroker({ nodeId: connectedBrokerId, fence, ...brokerPreDial })
     }
 
     // Cycle through the nodes until one connects. Tracked alongside: whether every failure seen
@@ -1807,11 +1955,13 @@ module.exports = class BrokerPool {
     for (const nodeId of nodeIds) {
       fence?.check()
       checked(null)
+      throwIfRefused(guard)
       try {
-        return await this.findBroker({ nodeId, fence })
+        return await this.findBroker({ nodeId, fence, ...brokerPreDial })
       } catch (e) {
         fence?.check()
         checked(null)
+        throwIfRefused(guard)
         // A 129 its own recovery already handled reaches the caller as it is.
         if (this.recoveredFailures.has(e)) throw e
         if (!isAuthenticationFailure(e)) {
@@ -1829,6 +1979,7 @@ module.exports = class BrokerPool {
     // retrier iteration), and at least one failure that was not purely an authentication failure.
     fence?.check()
     checked(null)
+    throwIfRefused(guard)
     if (
       this.recoveries === recoveries &&
       this.shouldRebootstrapOnAllBrokersUnavailable(nodeIds, allFailuresWereAuthentication)
@@ -1836,12 +1987,23 @@ module.exports = class BrokerPool {
       await this.rebootstrap('all-brokers-unavailable', { fence })
       fence?.check()
       checked(null)
+      throwIfRefused(guard)
     }
 
     // Failed to connect to all known brokers, metadata might be old
-    await this.connect(...(fence ? [{ fence }] : []))
+    const connectOptions =
+      fence || guard || retryScope || brokerPreDial
+        ? {
+            ...(fence ? { fence } : null),
+            ...(guard ? { guard } : null),
+            ...(retryScope ? { retryScope } : null),
+            ...brokerPreDial,
+          }
+        : null
+    await this.connect(...(connectOptions ? [connectOptions] : []))
     fence?.check()
     checked(null)
+    throwIfRefused(guard)
     return this.seedBroker
   }
 
@@ -1853,21 +2015,34 @@ module.exports = class BrokerPool {
    * @param {boolean} [options.retry=true] whether the pool owns retries for this connection
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, retry = true } = {}) {
+  async connectBroker(broker, { fence, retry = true, preDialGuard, preDialCancel } = {}) {
     if (broker.isConnected()) {
       return
     }
+
+    const connectOptions =
+      fence || preDialGuard || preDialCancel
+        ? {
+            ...(fence ? { guard: fence.guard } : null),
+            ...(preDialGuard ? { preDialGuard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
 
     const connect = async (bail, retryCount, retryTime) => {
       try {
         fence?.check()
         checked(null)
-        await broker.connect(...guardArgs(fence))
+        const preDialRefusal = evaluateGuard(preDialGuard)
+        if (preDialRefusal) return bail(preDialRefusal)
+        await broker.connect(...(connectOptions ? [connectOptions] : []))
         fence?.check()
         checked(null)
       } catch (caught) {
         fence?.check()
         checked(null)
+        const preDialRefusal = evaluateGuard(preDialGuard)
+        if (preDialRefusal) return bail(preDialRefusal)
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })

@@ -1,5 +1,11 @@
 const apiKeys = require('../protocol/requests/apiKeys')
-const { connectionOpts, createFakeSocketFactory } = require('testHelpers')
+const Encoder = require('../protocol/encoder')
+const {
+  connectionOpts,
+  createFakeSocketFactory,
+  readRequestHeader,
+  respondWithFrame,
+} = require('testHelpers')
 const ConnectionPool = require('./connectionPool')
 
 describe('ConnectionPool', () => {
@@ -112,5 +118,139 @@ describe('ConnectionPool structural invariant', () => {
       )
     }
     expect(get.mock.calls.every(([index]) => index >= 0 && index < pool.pool.length)).toBe(true)
+  })
+
+  it('keeps width-1 pools on slot 0 for every API and computes generation from instance width', async () => {
+    const single = new ConnectionPool(
+      connectionOpts({
+        socketFactory: createFakeSocketFactory().factory,
+        poolSize: 1,
+        role: 'coordinator',
+        generation: 10,
+      })
+    )
+    try {
+      expect(single.pool).toHaveLength(1)
+      expect(single.role).toBe('coordinator')
+      for (const apiKey of [
+        apiKeys.Fetch,
+        apiKeys.ShareFetch,
+        apiKeys.ShareAcknowledge,
+        apiKeys.Heartbeat,
+        apiKeys.GroupCoordinator,
+      ]) {
+        expect(single.connectionIndexFor(apiKey)).toBe(0)
+      }
+
+      const connection = await single.getConnectionByRequest({
+        request: { apiKey: apiKeys.Fetch },
+      })
+      expect(connection).toBe(single.pool[0])
+      expect(single.generation).toBe(11)
+      expect(single.generationFor(apiKeys.Fetch)).toBe(11)
+      expect(single.generationFor(apiKeys.Heartbeat)).toBe(11)
+
+      single.continueGenerationFrom(25)
+      expect(single.generation).toBe(26)
+      expect(single.generationFor(apiKeys.Fetch)).toBe(26)
+    } finally {
+      await single.destroy({ drainTimeout: 0 })
+    }
+  })
+
+  it('revokes only matching pending owner requests across pool slots', async () => {
+    const sockets = []
+    const factory = (opts) => {
+      const created = createFakeSocketFactory()
+      sockets.push(created.state)
+      return created.factory(opts)
+    }
+    const widthTwo = new ConnectionPool(
+      connectionOpts({
+        socketFactory: factory,
+        poolSize: 2,
+        maxInFlightRequests: 1,
+      })
+    )
+    const makeProtocol = (apiKey, apiName) => ({
+      request: {
+        apiKey,
+        apiVersion: 0,
+        apiName,
+        encode: async () => new Encoder().writeInt32(1),
+      },
+      response: {
+        decode: async () => ({ ok: true }),
+        parse: async (data) => data,
+      },
+    })
+    const ownerG = { id: 'G' }
+    const ownerH = { id: 'H' }
+    const reason = new Error('revoked')
+
+    try {
+      const controlConn = await widthTwo.getConnectionByRequest({
+        request: { apiKey: apiKeys.Heartbeat },
+      })
+      const fetchConn = await widthTwo.getConnectionByRequest({
+        request: { apiKey: apiKeys.Fetch },
+      })
+      expect(controlConn).toBe(widthTwo.pool[0])
+      expect(fetchConn).toBe(widthTwo.pool[1])
+      expect(sockets).toHaveLength(2)
+
+      // Slot 0 (control): written in-flight G0, queued G1, queued H0.
+      const g0 = widthTwo.send(makeProtocol(apiKeys.Heartbeat, 'Heartbeat'), controlConn, {
+        owner: ownerG,
+      })
+      await new Promise(setImmediate)
+      const g1 = widthTwo.send(makeProtocol(apiKeys.Heartbeat, 'Heartbeat'), controlConn, {
+        owner: ownerG,
+      })
+      const h0 = widthTwo.send(makeProtocol(apiKeys.Heartbeat, 'Heartbeat'), controlConn, {
+        owner: ownerH,
+      })
+
+      // Slot 1 (Fetch): written in-flight G2, queued G3, queued H1.
+      const g2 = widthTwo.send(makeProtocol(apiKeys.Fetch, 'Fetch'), fetchConn, {
+        owner: ownerG,
+      })
+      await new Promise(setImmediate)
+      const g3 = widthTwo.send(makeProtocol(apiKeys.Fetch, 'Fetch'), fetchConn, {
+        owner: ownerG,
+      })
+      const h1 = widthTwo.send(makeProtocol(apiKeys.Fetch, 'Fetch'), fetchConn, {
+        owner: ownerH,
+      })
+      await new Promise(setImmediate)
+
+      expect(sockets[0].writes).toHaveLength(1)
+      expect(sockets[1].writes).toHaveLength(1)
+
+      // Revoking ownerG across the pool detaches only pending G1 (slot 0) and G3 (slot 1),
+      // leaving written G0/G2 and queued H0/H1 intact.
+      expect(widthTwo.revokePending(ownerG, reason)).toBe(2)
+      await expect(g1).rejects.toBe(reason)
+      await expect(g3).rejects.toBe(reason)
+
+      // Complete written G0 and G2 -> H0 and H1 write next on their respective slots.
+      const header0 = readRequestHeader(sockets[0].writes[0])
+      respondWithFrame(sockets[0], header0.correlationId, 0, Buffer.alloc(0))
+      const header1 = readRequestHeader(sockets[1].writes[0])
+      respondWithFrame(sockets[1], header1.correlationId, 0, Buffer.alloc(0))
+      await Promise.all([g0, g2])
+
+      await new Promise(setImmediate)
+      expect(sockets[0].writes).toHaveLength(2)
+      expect(sockets[1].writes).toHaveLength(2)
+
+      const headerH0 = readRequestHeader(sockets[0].writes[1])
+      respondWithFrame(sockets[0], headerH0.correlationId, 0, Buffer.alloc(0))
+      const headerH1 = readRequestHeader(sockets[1].writes[1])
+      respondWithFrame(sockets[1], headerH1.correlationId, 0, Buffer.alloc(0))
+      await Promise.all([h0, h1])
+    } finally {
+      await widthTwo.destroy({ drainTimeout: 0 })
+    }
   })
 })

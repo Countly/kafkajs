@@ -1,4 +1,5 @@
 const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../errors')
+const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const ConnectionPool = require('../network/connectionPool')
 
 /** `[host]:port` or `host:port`, the host holding no colon and no bracket in the second form. */
@@ -124,13 +125,15 @@ module.exports = ({
     }
   }
 
-  const getBrokers = async () => {
+  const getBrokers = async (guard) => {
     let list
 
     if (typeof brokers === 'function') {
       try {
         list = await brokers()
       } catch (e) {
+        const refusal = evaluateGuard(guard)
+        if (refusal) throw refusal
         const wrappedError = new KafkaJSConnectionError(
           `Failed to connect: "config.brokers" threw: ${e.message}`
         )
@@ -141,7 +144,9 @@ module.exports = ({
       list = brokers
     }
 
+    throwIfRefused(guard)
     validateBrokers(list)
+    throwIfRefused(guard)
 
     bootstrapEndpoints = new Set(
       list.map((text, at) => {
@@ -165,6 +170,72 @@ module.exports = ({
     warn() {},
     /** @returns {void} machine owns fixed bounded diagnostics */
     error() {},
+  }
+
+  /**
+   * Synchronously constructs a fixed-endpoint `ConnectionPool` without connecting or reading
+   * configured bootstrap seeds. Ordinary pools use width 2; coordinator, bootstrap and private
+   * telemetry pools use width 1 unless overridden.
+   * @param {object} destination
+   * @param {string} destination.host
+   * @param {number} destination.port
+   * @param {string} [destination.rack]
+   * @param {string} [destination.role='ordinary']
+   * @param {number} [destination.poolSize]
+   * @param {import('../network/connectionSetup').NodeSetupStates} [destination.setupStates]
+   * @param {Map<string, { until: number, errorMessage: string }>} [destination.authenticationBlackout]
+   * @param {number} [destination.authenticationTimeout]
+   * @param {() => Error|null} [destination.setupGuard]
+   * @returns {ConnectionPool}
+   */
+  const buildAddressed = ({
+    host,
+    port,
+    rack,
+    role = 'ordinary',
+    poolSize,
+    setupStates,
+    authenticationBlackout,
+    authenticationTimeout: overrideAuthTimeout,
+    setupGuard,
+  }) => {
+    const resolvedPoolSize =
+      poolSize ?? (role === 'coordinator' || role === 'bootstrap' || role === 'telemetry' ? 1 : 2)
+    const pool = new ConnectionPool({
+      host,
+      port,
+      rack,
+      role,
+      poolSize: resolvedPoolSize,
+      sasl,
+      ssl,
+      clientId,
+      socketFactory,
+      connectionTimeout,
+      connectionTimeoutMax,
+      reconnectBackoff,
+      reconnectBackoffMax,
+      setupPolicy,
+      setupStates,
+      authenticationBlackout,
+      authenticationTimeout: overrideAuthTimeout ?? authenticationTimeout,
+      setupGuard,
+      connectionsMaxIdle,
+      requestTimeout,
+      drainTimeout,
+      enforceRequestTimeout,
+      maxInFlightRequests,
+      maxResponseSize,
+      instrumentationEmitter,
+      logger,
+      reauthenticationThreshold,
+    })
+    if (telemetryMetrics) {
+      for (const connection of pool.pool) {
+        connection.setTelemetryObserver(telemetryMetrics, null, pool)
+      }
+    }
+    return pool
   }
 
   return {
@@ -209,6 +280,7 @@ module.exports = ({
       })
       return pool
     },
+    buildAddressed,
     /** @returns {Set<string>} copy of the complete latest validated bootstrap endpoints */
     get bootstrapEndpoints() {
       return new Set(bootstrapEndpoints)
@@ -226,9 +298,11 @@ module.exports = ({
       if (read === gatedReads) gatedList = list
       return [...new Set(list.map((text, at) => parseBroker(text, at).host))]
     },
-    build: async ({ host, port, rack } = {}) => {
+    build: async ({ host, port, rack, role, poolSize } = {}, { guard } = {}) => {
+      throwIfRefused(guard)
       if (!host) {
-        const list = gatedList ?? (await getBrokers())
+        const list = gatedList ?? (await getBrokers(guard))
+        throwIfRefused(guard)
         gatedList = null
 
         const at = index++ % list.length
@@ -237,36 +311,7 @@ module.exports = ({
         port = seed.port
       }
 
-      const pool = new ConnectionPool({
-        host,
-        port,
-        rack,
-        sasl,
-        ssl,
-        clientId,
-        socketFactory,
-        connectionTimeout,
-        connectionTimeoutMax,
-        reconnectBackoff,
-        reconnectBackoffMax,
-        setupPolicy,
-        authenticationTimeout,
-        connectionsMaxIdle,
-        requestTimeout,
-        drainTimeout,
-        enforceRequestTimeout,
-        maxInFlightRequests,
-        maxResponseSize,
-        instrumentationEmitter,
-        logger,
-        reauthenticationThreshold,
-      })
-      if (telemetryMetrics) {
-        for (const connection of pool.pool) {
-          connection.setTelemetryObserver(telemetryMetrics, null, pool)
-        }
-      }
-      return pool
+      return buildAddressed({ host, port, rack, role, poolSize })
     },
   }
 }
