@@ -405,8 +405,11 @@ module.exports = class CoordinatorRegistry {
     throwIfRefused(composedGuard)
 
     const { transport } = activeBinding
+    const connectBinding = binding
+      ? () => this.ensureTransportConnected(transport)
+      : () => this.ensureBindingConnected(lease.slot, activeBinding)
     const ensureReady = () =>
-      this.waitForShared(this.ensureBindingConnected(lease.slot, activeBinding), {
+      this.waitForShared(connectBinding(), {
         lease,
         binding: activeBinding,
         fence,
@@ -483,20 +486,12 @@ module.exports = class CoordinatorRegistry {
 
     throwIfRefused(batchGuard)
 
-    const ensureReady = () => {
-      const connectPromise = this.ensureTransportConnected(transport).catch((error) => {
-        for (const entry of snapshot) {
-          this.invalidateSlotBinding(entry.lease.slot, entry.binding, error)
-        }
-        throw error
-      })
-      connectPromise.catch(() => {})
-      return this.waitForShared(connectPromise, {
+    const ensureReady = () =>
+      this.waitForShared(this.ensureTransportConnected(transport), {
         entries: snapshot,
         fence,
         guard: batchGuard,
       })
-    }
 
     await ensureReady()
     throwIfRefused(batchGuard)

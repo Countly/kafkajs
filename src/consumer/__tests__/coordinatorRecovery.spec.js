@@ -1,6 +1,8 @@
 const Broker = require('../../broker')
+const { ON_WRITE, OWNER } = require('../../broker/privateOptions')
 const { KafkaJSConnectionError } = require('../../errors')
 const createConsumer = require('../index')
+const OffsetManager = require('../offsetManager')
 const createProducer = require('../../producer')
 const {
   secureRandom,
@@ -129,8 +131,80 @@ describe('Consumer > coordinator recovery', () => {
     const cachedBinding = slot?.binding
     expect(cachedBinding).toBeDefined()
     const cachedCoordinator = cachedBinding.transport.broker
-    const findCoordinatorSpy = jest.spyOn(Broker.prototype, 'findGroupCoordinator')
-    const resolveSpy = jest.spyOn(cluster.coordinatorRegistry, 'resolve')
+
+    const physicalFindWrites = []
+    const commitAdaptedFences = new Set()
+    const attemptToResolve = new Map()
+    let currentCommitFence = null
+    let activeResolve = null
+
+    const originalSendWithLease = OffsetManager.prototype.sendWithCoordinatorLease
+    jest
+      .spyOn(OffsetManager.prototype, 'sendWithCoordinatorLease')
+      .mockImplementation(function (work, options) {
+        const previousCommitFence = currentCommitFence
+        currentCommitFence = options?.fence ?? null
+        try {
+          return originalSendWithLease.call(this, work, options)
+        } finally {
+          currentCommitFence = previousCommitFence
+        }
+      })
+
+    const originalRegistrySend = cluster.coordinatorRegistry.send
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'send')
+      .mockImplementation(function (lease, work, options) {
+        if (currentCommitFence && options?.fence) {
+          commitAdaptedFences.add(options.fence)
+        }
+        return originalRegistrySend.call(this, lease, work, options)
+      })
+
+    const originalResolve = cluster.coordinatorRegistry.resolve
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'resolve')
+      .mockImplementation(function (lease, options) {
+        const previousResolve = activeResolve
+        activeResolve = {
+          lease,
+          fence: options?.fence,
+          guard: options?.guard,
+          commitFence: currentCommitFence,
+        }
+        try {
+          return originalResolve.call(this, lease, options)
+        } finally {
+          activeResolve = previousResolve
+        }
+      })
+
+    const originalRunDiscoveryAttempt = cluster.coordinatorRegistry.runDiscoveryAttempt
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'runDiscoveryAttempt')
+      .mockImplementation(function (attempt) {
+        if (activeResolve) {
+          attemptToResolve.set(attempt, activeResolve)
+        }
+        return originalRunDiscoveryAttempt.call(this, attempt)
+      })
+
+    const originalFindCoordinator = Broker.prototype.findGroupCoordinator
+    jest.spyOn(Broker.prototype, 'findGroupCoordinator').mockImplementation(function (args) {
+      const originalOnWrite = args?.[ON_WRITE]
+      return originalFindCoordinator.call(this, {
+        ...args,
+        [ON_WRITE]: () => {
+          physicalFindWrites.push({
+            groupId: args.groupId,
+            coordinatorType: args.coordinatorType,
+            attempt: args[OWNER]?.attempt ?? null,
+          })
+          return originalOnWrite?.()
+        },
+      })
+    })
+
     const findBrokerSpy = jest.spyOn(cluster, 'findBroker')
     // A topic created moments ago can still be propagating when the consumer joins, and the
     // resync that causes is not what this spec measures: only a rebalance from here on counts.
@@ -148,23 +222,24 @@ describe('Consumer > coordinator recovery', () => {
     expect(slot.binding).not.toBe(cachedBinding)
     expect(slot.binding?.transport.broker.isConnected()).toBe(true)
 
-    // ...and it must have recovered by re-running a physical FindCoordinator under the initiating
-    // commit's fence, not by a rejoin (no rebalance happened) and not by silently reconnecting the
-    // same cached broker reference via findBroker(staleCoordinator).
+    // ...and it must have recovered by writing a physical FindCoordinator frame started by a
+    // resolve under the initiating commit's fence, not by a rejoin (no rebalance happened) and
+    // not by silently reconnecting the same cached broker reference via findBroker(staleCoordinator).
     expect(rebalances).toHaveLength(0)
-    expect(findCoordinatorSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        groupId,
-        coordinatorType: 0,
-      })
+    const recoveryWrite = physicalFindWrites.find(
+      ({ groupId: writeGroupId, coordinatorType }) =>
+        writeGroupId === groupId && coordinatorType === 0
     )
-    expect(resolveSpy).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        fence: expect.objectContaining({ guard: expect.any(Function) }),
-        guard: expect.any(Function),
-      })
+    expect(recoveryWrite).toBeDefined()
+    expect(recoveryWrite.attempt).toBeDefined()
+    const initiatingResolve = attemptToResolve.get(recoveryWrite.attempt)
+    expect(initiatingResolve).toBeDefined()
+    expect(initiatingResolve.commitFence).toBeDefined()
+    expect(initiatingResolve.fence).toEqual(
+      expect.objectContaining({ guard: expect.any(Function) })
     )
+    expect(initiatingResolve.guard).toEqual(expect.any(Function))
+    expect(commitAdaptedFences.has(initiatingResolve.fence)).toBe(true)
     expect(findBrokerSpy).not.toHaveBeenCalledWith(cachedCoordinator)
   }, 60000)
 })

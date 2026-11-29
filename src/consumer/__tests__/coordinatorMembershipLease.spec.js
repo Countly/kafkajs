@@ -3,6 +3,8 @@ const Cluster = require('../../cluster')
 const CoordinatorRegistry = require('../../cluster/coordinatorRegistry')
 const Generation = require('../../producer/generation')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+const RequestQueue = require('../../network/requestQueue')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const { KafkaJSDeliveryTimeout } = require('../../errors')
 const ConsumerGroup = require('../consumerGroup')
 const CoordinatorLookup = require('../coordinatorLookup')
@@ -18,7 +20,7 @@ const {
   groupScript,
   consumerProtocolScript,
 } = require('../../../testHelpers/scriptedCluster')
-const { TOPIC, TOPIC_ID } = require('./fixtures/fetchHarness')
+const { TOPIC, TOPIC_ID, prepareRecordBatches } = require('./fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
 
 const GROUP = 'lease-group'
@@ -94,14 +96,15 @@ const answerOrdinaryMetadata = (scripted) =>
         name: TOPIC,
         topicId: TOPIC_ID,
         isInternal: false,
+        topicAuthorizedOperations: -2147483648,
         partitions: [
           {
             errorCode: 0,
             partitionIndex: 0,
             leaderId: 1,
             leaderEpoch: 1,
-            replicaNodes: [1],
-            isrNodes: [1],
+            replicas: [1],
+            isr: [1],
             offlineReplicas: [],
           },
         ],
@@ -134,6 +137,15 @@ describe('Consumer > coordinator membership lease', () => {
   const clusters = []
   const consumers = []
   const scriptedClusters = []
+  const brokerAnswerTimers = new Set()
+  let fakeTimersActive = false
+
+  const enableFakeTimers = () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    fakeTimersActive = true
+  }
+
+  beforeAll(() => prepareRecordBatches())
 
   afterEach(async () => {
     const failures = []
@@ -152,18 +164,30 @@ describe('Consumer > coordinator membership lease', () => {
           failures.push(error)
         }
       }
-      await jest.advanceTimersByTimeAsync(0)
+      for (const timer of brokerAnswerTimers) {
+        clearTimeout(timer)
+      }
+      brokerAnswerTimers.clear()
+      if (fakeTimersActive) {
+        await jest.advanceTimersByTimeAsync(0)
+      }
       for (const scripted of scriptedClusters.splice(0)) {
         try {
           scripted.assertClean()
+          expect(scripted.sockets().every((socket) => socket.destroyed)).toBe(true)
         } catch (error) {
           failures.push(error)
         }
       }
-      if (jest.isMockFunction(setTimeout)) {
-        expect(jest.getTimerCount()).toBe(0)
+      if (fakeTimersActive) {
+        try {
+          expect(jest.getTimerCount()).toBe(0)
+        } catch (error) {
+          failures.push(error)
+        }
       }
     } finally {
+      fakeTimersActive = false
       jest.restoreAllMocks()
       jest.useRealTimers()
     }
@@ -173,10 +197,11 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Cancelling a lookup waiter preserves the membership lease and final Leave/commit', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 1,
+      brokerAnswerTimers,
     })
     scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
@@ -257,15 +282,27 @@ describe('Consumer > coordinator membership lease', () => {
     expect(registry.slots.size).toBe(1)
 
     // Release the held discovery and stop the consumer: stop's own authorized final OffsetCommit
-    // and LeaveGroup run in order on the surviving membership lease, then release it.
+    // and LeaveGroup run in order on the surviving membership lease before release.
     heldFind.release()
+    const requestsBeforeStop = scripted.requests().length
+    let stopRequestsAtRelease = null
+    const originalRelease = CoordinatorRegistry.prototype.releaseLease
+    jest.spyOn(CoordinatorRegistry.prototype, 'releaseLease').mockImplementation(function (lease) {
+      if (lease === membershipLease && lease.active) {
+        stopRequestsAtRelease = scripted
+          .requests()
+          .slice(requestsBeforeStop)
+          .map(({ api }) => api)
+      }
+      return originalRelease.call(this, lease)
+    })
     await drive(consumer.stop(), 'consumer stop with authorized final work')
 
-    const apis = scripted.requests().map(({ api }) => api)
-    const lastCommitIdx = apis.lastIndexOf('OffsetCommit')
-    const lastLeaveIdx = apis.lastIndexOf('LeaveGroup')
-    expect(lastCommitIdx).toBeGreaterThan(-1)
-    expect(lastLeaveIdx).toBeGreaterThan(lastCommitIdx)
+    expect(stopRequestsAtRelease).not.toBeNull()
+    const stopCommitIdx = stopRequestsAtRelease.lastIndexOf('OffsetCommit')
+    const stopLeaveIdx = stopRequestsAtRelease.lastIndexOf('LeaveGroup')
+    expect(stopCommitIdx).toBeGreaterThan(-1)
+    expect(stopLeaveIdx).toBeGreaterThan(stopCommitIdx)
     expect(registry.slots.size).toBe(0)
     expect(registry.transports.size).toBe(0)
     expect(membershipLease.active).toBe(false)
@@ -275,7 +312,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Stale failure after rebind cannot invalidate the next heartbeat', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 0,
@@ -360,7 +397,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Classic empty-ID rejoin and assigned-ID retry after SyncGroup timeout and UNKNOWN_MEMBER_ID across coordinator movement', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 0,
@@ -412,10 +449,25 @@ describe('Consumer > coordinator membership lease', () => {
       }
     )
 
-    const cluster = createTestCluster({ scripted, requestTimeout: 1000 })
+    const cluster = createTestCluster({ scripted, requestTimeout: 500 })
     clusters.push(cluster)
     await drive(cluster.connect(), 'cluster connect')
     await drive(cluster.refreshMetadata(), 'initial metadata')
+
+    const originalCreateSocketRequest = RequestQueue.prototype.createSocketRequest
+    let shortenedSyncTimeout = false
+    jest
+      .spyOn(RequestQueue.prototype, 'createSocketRequest')
+      .mockImplementation(function (pushedRequest) {
+        if (!shortenedSyncTimeout && pushedRequest.entry?.apiKey === apiKeys.SyncGroup) {
+          shortenedSyncTimeout = true
+          return originalCreateSocketRequest.call(this, {
+            ...pushedRequest,
+            requestTimeout: 500,
+          })
+        }
+        return originalCreateSocketRequest.call(this, pushedRequest)
+      })
 
     const consumerGroup = new ConsumerGroup({
       cluster,
@@ -425,7 +477,7 @@ describe('Consumer > coordinator membership lease', () => {
       sessionTimeout: 5000,
       rebalanceTimeout: 5000,
       heartbeatInterval: 100,
-      partitionAssigners: [roundRobin],
+      assigners: [roundRobin({ cluster })],
       retry: { retries: 5, initialRetryTime: 10, maxRetryTime: 20 },
       instrumentationEmitter: new InstrumentationEventEmitter(),
       logger: newLogger(),
@@ -436,9 +488,10 @@ describe('Consumer > coordinator membership lease', () => {
       isolationLevel: 0,
     })
 
-    // Hold SyncGroup on port 9092 until its request timeout fires while coordinator moves to 19092.
-    // ConsumerGroup#joinAndSync automatically rides out the timeout, rediscovers 19092, forgets
-    // the unknown memberId, retries empty-ID -> MEMBER_ID_REQUIRED -> assigned-ID, and syncs.
+    // Hold SyncGroup on port 9092 until its shortened request timeout fires (with round budget
+    // remaining) while coordinator moves to 19092. ConsumerGroup#joinAndSync automatically rides
+    // out the timeout, rediscovers 19092, forgets the unknown memberId, retries empty-ID ->
+    // MEMBER_ID_REQUIRED -> assigned-ID, and syncs.
     const heldSync = scripted.schedule.hold({ api: 'SyncGroup', node: 1 })
     const joined = consumerGroup.joinAndSync()
 
@@ -447,6 +500,8 @@ describe('Consumer > coordinator membership lease', () => {
 
     const applied = await drive(joined, 'automatic ConsumerGroup joinAndSync recovery', 15000)
     heldSync.release()
+
+    expect(shortenedSyncTimeout).toBe(true)
 
     expect(applied.assignment).toEqual({ [TOPIC]: [0] })
     expect(consumerGroup.memberId).toBe('member-new')
@@ -473,7 +528,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Two same-membership moved heartbeats succeed on classic protocol after coordinator port move', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 0,
@@ -551,7 +606,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Two same-membership moved heartbeats succeed on consumer protocol after coordinator port move', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = consumerProtocolScript(
       createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
       { coordinator: 1, batches: 0, heartbeatIntervalMs: 50 }
@@ -630,10 +685,11 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Consumer stop and restart release the previous membership lease after authorized final work', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 1,
+      brokerAnswerTimers,
     })
     scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
@@ -643,13 +699,16 @@ describe('Consumer > coordinator membership lease', () => {
 
     const timeline = []
     const leases = []
+    const registries = []
     let classicRegistry = null
+    let stopBoundary = 0
     const originalAcquire = CoordinatorRegistry.prototype.acquireLease
     const originalRelease = CoordinatorRegistry.prototype.releaseLease
     jest.spyOn(CoordinatorRegistry.prototype, 'acquireLease').mockImplementation(function (args) {
       const lease = originalAcquire.call(this, args)
       classicRegistry ??= this
       leases.push(lease)
+      registries.push(this)
       timeline.push(`acquire:${leases.length}`)
       return lease
     })
@@ -658,9 +717,12 @@ describe('Consumer > coordinator membership lease', () => {
       const wasActive = lease?.active === true
       const result = originalRelease.call(this, lease)
       if (wasActive) {
-        const apis = scripted.requests().map(({ api }) => api)
+        const apisSinceBoundary = scripted
+          .requests()
+          .slice(stopBoundary)
+          .map(({ api }) => api)
         timeline.push(
-          `release:${index}:commits=${apis.filter((a) => a === 'OffsetCommit').length}:leaves=${apis.filter((a) => a === 'LeaveGroup').length}`
+          `release:${index}:commits=${apisSinceBoundary.filter((a) => a === 'OffsetCommit').length}:leaves=${apisSinceBoundary.filter((a) => a === 'LeaveGroup').length}`
         )
       }
       return result
@@ -698,11 +760,15 @@ describe('Consumer > coordinator membership lease', () => {
     expect(leases[0].active).toBe(true)
 
     // 1. Stop: final OffsetCommit before LeaveGroup, lease released AFTER both.
+    stopBoundary = scripted.requests().length
     await drive(consumer.stop(), 'first consumer stop')
-    const apisAfterStop = scripted.requests().map(({ api }) => api)
-    expect(apisAfterStop.lastIndexOf('OffsetCommit')).toBeGreaterThan(-1)
-    expect(apisAfterStop.lastIndexOf('LeaveGroup')).toBeGreaterThan(
-      apisAfterStop.lastIndexOf('OffsetCommit')
+    const apisDuringStop = scripted
+      .requests()
+      .slice(stopBoundary)
+      .map(({ api }) => api)
+    expect(apisDuringStop.lastIndexOf('OffsetCommit')).toBeGreaterThan(-1)
+    expect(apisDuringStop.lastIndexOf('LeaveGroup')).toBeGreaterThan(
+      apisDuringStop.lastIndexOf('OffsetCommit')
     )
     expect(timeline).toContain('release:1:commits=1:leaves=1')
     expect(leases[0].active).toBe(false)
@@ -720,11 +786,16 @@ describe('Consumer > coordinator membership lease', () => {
     expect(leases).toHaveLength(2)
     expect(leases[1]).not.toBe(leases[0])
     expect(leases[1].active).toBe(true)
+    const leavesBeforeDisconnect = scripted
+      .requests()
+      .filter(({ api }) => api === 'LeaveGroup').length
     await drive(consumer.disconnect(), 'consumer disconnect')
     expect(leases[1].active).toBe(false)
     expect(classicRegistry.slots.size).toBe(0)
     expect(classicRegistry.transports.size).toBe(0)
-    expect(scripted.requests().filter(({ api }) => api === 'LeaveGroup')).toHaveLength(2)
+    expect(
+      scripted.requests().filter(({ api }) => api === 'LeaveGroup').length - leavesBeforeDisconnect
+    ).toBe(1)
     consumers.pop()
 
     // 3. Forced teardown releases the lease immediately with zero retained slots/transports.
@@ -744,14 +815,19 @@ describe('Consumer > coordinator membership lease', () => {
       'forced consumer run'
     )
     expect(leases).toHaveLength(3)
+    const forcedRegistry = registries[2]
+    expect(forcedRegistry).toBeDefined()
+    expect(forcedRegistry).not.toBe(classicRegistry)
     await drive(forcedConsumer.disconnect({ timeout: 0 }), 'forced teardown')
     expect(leases[2].active).toBe(false)
+    expect(forcedRegistry.slots.size).toBe(0)
+    expect(forcedRegistry.transports.size).toBe(0)
     consumers.pop()
 
     // 4. Consumer-protocol stop sends leave epoch -1 before releasing its lease.
     const consumerScripted = consumerProtocolScript(
       createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
-      { coordinator: 1, batches: 0, heartbeatIntervalMs: 200 }
+      { coordinator: 1, batches: 0, heartbeatIntervalMs: 200, brokerAnswerTimers }
     )
     scriptedClusters.push(consumerScripted)
     answerOrdinaryMetadata(consumerScripted)
@@ -802,7 +878,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Manual assignment acquires its group lease lazily, reuses it across offset calls, and releases on stop; standalone committedOffsets releases in finally on success and error', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 0,
@@ -928,7 +1004,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Rediscovers a moved coordinator after a failed reconnect without a prior NOT_COORDINATOR', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 0,
@@ -1002,11 +1078,12 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Stopped consumer with an outstanding committed read opens no new membership lease on retry', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 1,
-      committed: { 0: '42' },
+      committed: { 0: '0' },
+      brokerAnswerTimers,
     })
     scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
@@ -1016,14 +1093,32 @@ describe('Consumer > coordinator membership lease', () => {
 
     let registry = null
     let membershipLookup = null
+    let trackingRetry = false
+    let membershipEnsureCallsDuringRetry = 0
+    const standaloneLeasesDuringRetry = []
+    const releasedStandaloneLeases = []
     const originalAcquire = CoordinatorRegistry.prototype.acquireLease
     jest.spyOn(CoordinatorRegistry.prototype, 'acquireLease').mockImplementation(function (args) {
       registry = this
-      return originalAcquire.call(this, args)
+      const lease = originalAcquire.call(this, args)
+      if (trackingRetry) {
+        standaloneLeasesDuringRetry.push(lease)
+      }
+      return lease
+    })
+    const originalRelease = CoordinatorRegistry.prototype.releaseLease
+    jest.spyOn(CoordinatorRegistry.prototype, 'releaseLease').mockImplementation(function (lease) {
+      if (trackingRetry && standaloneLeasesDuringRetry.includes(lease) && lease?.active) {
+        releasedStandaloneLeases.push(lease)
+      }
+      return originalRelease.call(this, lease)
     })
     const originalEnsure = CoordinatorLookup.prototype.ensureLease
     jest.spyOn(CoordinatorLookup.prototype, 'ensureLease').mockImplementation(function () {
       membershipLookup ??= this
+      if (trackingRetry && this === membershipLookup) {
+        membershipEnsureCallsDuringRetry += 1
+      }
       return originalEnsure.call(this)
     })
 
@@ -1069,7 +1164,8 @@ describe('Consumer > coordinator membership lease', () => {
 
     // Release the held response with a retriable error so the read retries after stop:
     // the retired membership owner must open ZERO new membership leases, and the standalone
-    // fallback lease must be released cleanly when the read settles.
+    // fallback lease must be acquired and released cleanly in finally when the read settles.
+    trackingRetry = true
     heldFetch.release({
       groupId: GROUP,
       errorCode: COORDINATOR_LOAD_IN_PROGRESS,
@@ -1083,7 +1179,11 @@ describe('Consumer > coordinator membership lease', () => {
       ],
     })
     const rows = await drive(reading, 'committed read retry after stop')
-    expect(rows).toEqual([{ topic: TOPIC, partition: 0, offset: '42', metadata: null }])
+    expect(rows).toEqual([{ topic: TOPIC, partition: 0, offset: '0', metadata: null }])
+    expect(membershipEnsureCallsDuringRetry).toBe(0)
+    expect(standaloneLeasesDuringRetry).toHaveLength(1)
+    expect(standaloneLeasesDuringRetry[0].active).toBe(false)
+    expect(releasedStandaloneLeases).toEqual(standaloneLeasesDuringRetry)
     expect(membershipLookup.lease).toBeNull()
     expect(registry.slots.size).toBe(0)
     expect(registry.transports.size).toBe(0)
@@ -1093,7 +1193,7 @@ describe('Consumer > coordinator membership lease', () => {
   })
 
   test('Classic heartbeat coalesces with an in-flight offset FindCoordinator after a real heartbeat failure', async () => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
       batches: 0,
