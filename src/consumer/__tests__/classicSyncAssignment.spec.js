@@ -21,6 +21,7 @@ const {
   KafkaJSNonRetriableError,
   KafkaJSPartialMessageError,
   KafkaJSProtocolError,
+  KafkaJSRebalanceListenerError,
 } = require('../../errors')
 const { LEVELS } = require('../../loggers')
 const { newLogger } = require('testHelpers')
@@ -1901,6 +1902,234 @@ describe('Consumer > classic group answers refused over a run', () => {
       lostBlocker.resolve()
       handlerBlocker.resolve()
       await drive('after both pending promises resolve', 1000)
+      expect({
+        crashes: member.crashes.length,
+        leaves: leavesOf(member),
+        lostCalls,
+      }).toEqual({
+        crashes: 1,
+        leaves: [[REFUSED, null]],
+        lostCalls: 1,
+      })
+    })
+  })
+
+  test('a cooperative member with a blocked pre-refusal eachBatch whose open refusal episode ends on exhausted malformed JoinGroup retries leaves once and crashes once with restart false before the handler settles', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: [assignmentOf([0]), INVALID],
+        maxPollInterval: 30000,
+        rebalanceTimeout: 5000,
+        retry: { initialRetryTime: 100, retries: 2, factor: 0 },
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      let delivered = false
+      member.broker.fetch.mockImplementation(async ({ topics }) => {
+        for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
+          delivered = true
+          return {
+            errorCode: 0,
+            responses: [
+              {
+                topicName: TOPIC,
+                partitions: [
+                  {
+                    partition: 0,
+                    errorCode: 0,
+                    highWatermark: '6',
+                    messages: [
+                      {
+                        offset: '5',
+                        key: null,
+                        value: Buffer.from('v'),
+                        headers: {},
+                        timestamp: '0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        return { errorCode: 0, responses: [] }
+      })
+
+      const baseJoin = member.coordinator.joinGroup.getMockImplementation()
+      let joinCalls = 0
+      member.coordinator.joinGroup.mockImplementation(async (request, options) => {
+        joinCalls += 1
+        if (joinCalls <= 2) return baseJoin(request, options)
+        group.rejoining = false
+        const malformed = {
+          generationId: group.generation + 1,
+          leaderId: 'someone-else',
+          memberId: '',
+          members: [],
+          groupProtocol: PROTOCOL,
+          protocolType: 'consumer',
+        }
+        assertJoinAnswer(malformed, request.groupProtocols)
+        return malformed
+      })
+
+      let handlerEntered = false
+      const handlerBlocker = heldAnswer()
+      await settle(
+        'member run',
+        start(member, {
+          eachBatch: async () => {
+            handlerEntered = true
+            await handlerBlocker.promise
+          },
+        }),
+        5000
+      )
+      await drive('eachBatch starts', 2000, () => handlerEntered)
+
+      group.rejoining = true
+      await drive(
+        'first refusal round settles into waiting while handler stays blocked',
+        3000,
+        () => member.refusals.length > 0 && member.coordinator.syncGroup.mock.calls.length === 3
+      )
+
+      group.rejoining = true
+      await drive(
+        'malformed JoinGroup exhausts retries before the refusal deadline',
+        5000,
+        () => member.crashes.length > 0
+      )
+
+      expect(Date.now() - member.refusals[0].at).toBeLessThan(30000)
+      expect(member.crashes).toHaveLength(1)
+      const [{ error, groupId, restart }] = member.crashes
+      expect(error).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect({
+        leaves: leavesOf(member),
+        retriable: error.retriable,
+        message: error.message,
+        groupId,
+        restart,
+      }).toEqual({
+        leaves: [[REFUSED, null]],
+        retriable: false,
+        message: `Group ${GROUP_ID} member ${REFUSED}: the join ended on a refused group answer: JoinGroup response has no member id`,
+        groupId: GROUP_ID,
+        restart: false,
+      })
+
+      handlerBlocker.resolve()
+      await drive('after retired handler resolves', 1000)
+      expect({
+        crashes: member.crashes.length,
+        leaves: leavesOf(member),
+      }).toEqual({
+        crashes: 1,
+        leaves: [[REFUSED, null]],
+      })
+    })
+  })
+
+  test('a cooperative member with a rebalance listener whose onPartitionsLost throws promptly during refusal release while a pre-refusal eachBatch never returns still leaves once and crashes once with the listener error and restart false before the handler settles', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: [assignmentOf([0]), INVALID],
+        rebalanceTimeout: 1000,
+        maxPollInterval: 30000,
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      let delivered = false
+      member.broker.fetch.mockImplementation(async ({ topics }) => {
+        for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
+          delivered = true
+          return {
+            errorCode: 0,
+            responses: [
+              {
+                topicName: TOPIC,
+                partitions: [
+                  {
+                    partition: 0,
+                    errorCode: 0,
+                    highWatermark: '6',
+                    messages: [
+                      {
+                        offset: '5',
+                        key: null,
+                        value: Buffer.from('v'),
+                        headers: {},
+                        timestamp: '0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        return { errorCode: 0, responses: [] }
+      })
+
+      const listenerError = new Error('lost listener boom')
+      let handlerEntered = false
+      let lostCalls = 0
+      const handlerBlocker = heldAnswer()
+      await settle(
+        'member run',
+        start(member, {
+          eachBatch: async () => {
+            handlerEntered = true
+            await handlerBlocker.promise
+          },
+          rebalanceListener: {
+            onPartitionsLost: () => {
+              lostCalls += 1
+              throw listenerError
+            },
+          },
+        }),
+        5000
+      )
+      await drive('eachBatch starts', 2000, () => handlerEntered)
+
+      group.rejoining = true
+      await drive(
+        'throwing onPartitionsLost unwinds before the refusal deadline while handler stays blocked',
+        5000,
+        () => member.crashes.length > 0
+      )
+
+      expect(Date.now() - member.refusals[0].at).toBeLessThan(30000)
+      expect(member.crashes).toHaveLength(1)
+      const [{ error, groupId, restart }] = member.crashes
+      expect(error).toBeInstanceOf(KafkaJSRebalanceListenerError)
+      expect({
+        hook: error.hook,
+        reason: error.reason,
+        cause: error.cause,
+        groupId,
+        restart,
+        leaves: leavesOf(member),
+        lostCalls,
+      }).toEqual({
+        hook: 'onPartitionsLost',
+        reason: 'threw',
+        cause: listenerError,
+        groupId: GROUP_ID,
+        restart: false,
+        leaves: [[REFUSED, null]],
+        lostCalls: 1,
+      })
+
+      handlerBlocker.resolve()
+      await drive('after retired handler resolves', 1000)
       expect({
         crashes: member.crashes.length,
         leaves: leavesOf(member),

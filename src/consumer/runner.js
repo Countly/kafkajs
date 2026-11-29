@@ -250,24 +250,54 @@ module.exports = class Runner extends EventEmitter {
     )
     this.consumerGroup.idleWait.wake()
     if (this.inFlightHandlers > 0 && this.consuming && !this.refusalForced) {
-      this.claimRefusalExpiry(error)
+      this.claimRefusalStop(error)
     }
   }
 
   /**
-   * Forces terminal cleanup when a refusal episode expires while a retired cooperative handler is
-   * still awaiting an unresolved promise: abandons ownership, marks the fetch loop no longer
+   * Whether a terminal rebalance-chain failure should unwind through the forced refusal path
+   * rather than waiting on `fetchManager.stop()` for a pre-refusal cooperative handler whose
+   * ownership was already lost.
+   * @param {Error} error
+   * @returns {boolean}
+   */
+  shouldForceRefusalStop(error) {
+    if (
+      !this.running ||
+      this.stopRequested ||
+      this.refusalForced ||
+      !this.consuming ||
+      this.inFlightHandlers === 0
+    ) {
+      return false
+    }
+    return (
+      this.refusal.last !== null &&
+      (this.refusal.open || (this.refusal.error !== null && this.refusal.error === error))
+    )
+  }
+
+  /**
+   * Forces terminal cleanup when a refusal episode ends while a retired cooperative handler is
+   * still awaiting an unresolved promise: closes the episode with `error`, stops the fetch manager
+   * without awaiting the blocked handler, abandons ownership, marks the fetch loop no longer
    * consuming so stop does not deadlock on the handler, and reports the crash once (`forced: true`).
-   * @private
-   * @param {Error} error the non-retriable error the episode ended with
+   * @param {Error} error the terminal error the run ended with
    * @returns {void}
    */
-  claimRefusalExpiry(error) {
+  claimRefusalStop(error) {
     if (this.refusalForced) return
     this.refusalForced = true
+    this.refusal.end(error)
     this.consuming = false
     this.disarmFatal()
     this.consumerGroup.ownership?.abandon(error, this.consumerGroup.ownership.token())
+    this.fetchManager.stop().catch((failure) =>
+      this.logger.debug('Error while stopping the fetch manager after a refused assignment', {
+        error: describeThrown(failure),
+      })
+    )
+    this.consumerGroup.idleWait.wake()
     this.rebalanceCoordinator.runInternal(() =>
       new Promise((resolve) => resolve(this.onCrash(error, { forced: true })))
         .catch((failure) =>

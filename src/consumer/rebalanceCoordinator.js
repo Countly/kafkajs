@@ -835,6 +835,10 @@ module.exports = class RebalanceCoordinator {
     this.runInternal(() =>
       this.runRound(verdict.reason, verdict.kind).catch(async (error) => {
         if (this.runner.refusalForced) return
+        if (this.runner.shouldForceRefusalStop?.(error)) {
+          this.runner.claimRefusalStop(error)
+          return
+        }
         try {
           // `onCrash` owns the CRASH event; if it throws there is nothing left to notify with, and
           // this chain is nobody's `await`, so the rejection would be unobserved.
