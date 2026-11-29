@@ -194,7 +194,7 @@ const createAccumulator = ({
 const append = (
   accumulator,
   messages,
-  { acks = -1, timeout = 30000, compression = 0, startedAt } = {}
+  { acks = -1, timeout = 30000, compression = 0, startedAt, abortSignal } = {}
 ) =>
   accumulator.append({
     acks,
@@ -202,6 +202,7 @@ const append = (
     compression,
     topicMessages: [{ topic: TOPIC, messages }],
     startedAt,
+    abortSignal,
   })
 
 /**
@@ -3109,15 +3110,20 @@ describe('Producer > the accumulator', () => {
         expect(jest.getTimerCount()).toBe(0)
       })
 
-      test('abort() right after a send it did not await waits for no linger', async () => {
-        const { producer } = transactionalProducer()
+      test('abort() right after a send it did not await cancels the send before join and produces nothing', async () => {
+        const { cluster, producer } = transactionalProducer()
         await producer.connect()
         const transaction = await producer.transaction()
 
-        const sent = transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] })
+        const sent = transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e)
         await settledWithin(transaction.abort())
 
-        await expect(sent).resolves.toHaveLength(1)
+        expect(await sent).toEqual(
+          new KafkaJSTransactionAbortableError(
+            'The transaction was aborted while this batch was waiting to be sent'
+          )
+        )
+        expect(cluster.broker.produce).not.toHaveBeenCalled()
         expect(jest.getTimerCount()).toBe(0)
       })
 
@@ -4175,6 +4181,7 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     leaderOf,
     budget,
     deadline,
+    pinner,
     getGeneration,
     handOff = () => {},
   } = {}) => {
@@ -4210,6 +4217,7 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
       admission,
       budget,
       deadline,
+      pinner,
       getGeneration: getGeneration ?? (() => generation),
     })
     return { accumulator, admission, generation, requests, sendPartitioned }
@@ -5253,156 +5261,116 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
   })
 
   /**
-   * A producer without idempotence over two partitions, with `batchSize: 1` and a custom
-   * partitioner that sends `a` to partition 0 and `b` to partition 1, after `change(message)` ran
-   * on `b`; its cluster counts the topic pins it holds.
+   * An accumulator over two partitions with `batchSize: 1` and topic pin accounting whose
+   * partition step sends `a` to partition 0 and `b` to partition 1, after `change(message,
+   * fixture)` runs on `b` at the join seam.
    */
-  const changingProducer = (change) => {
-    const cluster = createFakeCluster({ partitions: 2 })
+  const changingJoin = (change) => {
     const pins = new Map()
-    cluster.holdTopic = (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1)
-    cluster.releaseTopic = (topic) =>
-      pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1)
-    const fixture = bufferedProducer({
-      cluster,
-      idempotent: false,
+    const pinner = {
+      holdTopic: (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1),
+      releaseTopic: (topic) =>
+        pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1),
+    }
+    const fixture = joining({
       batchSize: 1,
-      createPartitioner:
-        () =>
-        ({ message }) => {
-          if (message.value !== 'b') return 0
-          change(message)
-          return 1
-        },
+      pinner,
+      partition: async ({ records: topicMessages }) => {
+        const entries = []
+        for (const { topic, messages } of topicMessages) {
+          for (const message of messages) {
+            const copy = { ...message }
+            const partition = copy.value === 'b' ? 1 : 0
+            if (partition === 1) change(copy, fixture)
+            entries.push({ topic, partition, messages: [copy] })
+          }
+        }
+        return entries
+      },
     })
     return { ...fixture, pins }
   }
 
-  test('through a producer, a timestamp getter a custom partitioner puts on the second of two partitions that throws rejects the send with its error, writes nothing and leaves nothing charged or pinned', async () => {
+  test('at the join seam, a timestamp getter on the second of two partitions that throws rejects the send with its error, writes nothing and leaves nothing charged or pinned', async () => {
+    clock()
     const failure = new RangeError('timestamp read failed')
-    const { producer, cluster, admission, pins } = changingProducer((message) =>
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message) =>
       Object.defineProperty(message, 'timestamp', {
         get() {
           throw failure
         },
       })
     )
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'a' }, { value: 'b' }] }))
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }]))
     await flushAll()
 
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBe(failure)
+    expect(sendPartitioned).not.toHaveBeenCalled()
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
-    await producer.disconnect()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(countersOf(admission)).toEqual(quiescent(admission))
   })
 
-  test('through a producer, a timestamp getter a custom partitioner puts on a record that disconnects the producer at once refuses the send unsent, writes nothing and leaves nothing charged or pinned', async () => {
-    let disconnected = null
-    const fixture = changingProducer((message) =>
+  test('at the join seam, a timestamp getter on a record that forces close refuses the send unsent, writes nothing and leaves nothing charged or pinned', async () => {
+    clock()
+    let closed = false
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message, fixture) =>
       Object.defineProperty(message, 'timestamp', {
         get() {
-          disconnected ??= fixture.producer.disconnect({ timeout: 0 })
+          if (!closed) {
+            closed = true
+            forceClosed(fixture)
+          }
           return 1
         },
       })
     )
-    const { producer, cluster, admission, pins } = fixture
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'a' }, { value: 'b' }] }))
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }]))
     await flushAll()
 
-    expect(disconnected).toBeInstanceOf(Promise)
+    expect(closed).toBe(true)
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBeInstanceOf(KafkaJSProducerClosedError)
     expect(sent.value).toMatchObject({
       message: 'The producer was closed before the send joined a batch',
       outcome: 'unsent',
     })
-    await disconnected
-    await flushAll()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(sendPartitioned).not.toHaveBeenCalled()
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
   })
 
-  /**
-   * A transactional producer inside a transaction whose custom partitioner gives its one record a
-   * timestamp accessor that calls `end(transaction)` once, on the accessor's first read; its
-   * cluster counts the topic pins it holds.
-   */
-  const endingTransaction = async (end) => {
-    const cluster = createFakeCluster({ partitions: 1 })
-    const pins = new Map()
-    cluster.holdTopic = (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1)
-    cluster.releaseTopic = (topic) =>
-      pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1)
-    let ended = null
-    const fixture = await transactionalProducer({
-      cluster,
-      createPartitioner:
-        () =>
-        ({ message }) => {
-          Object.defineProperty(message, 'timestamp', {
-            get() {
-              ended ??= end(fixture.transaction)
-              return 1
-            },
-          })
-          return 0
-        },
-    })
-    return { ...fixture, pins, ended: () => ended }
-  }
-
-  test("a timestamp accessor that aborts the send's own transaction while the send joins drops the send with the transaction's queued batches: nothing is written and nothing stays charged or pinned", async () => {
+  test('at the join seam, a timestamp accessor that aborts the send refuses it with the abort error, writes nothing and leaves nothing charged or pinned', async () => {
     clock()
-    const { producer, cluster, admission, transaction, pins, ended } = await endingTransaction(
-      (transaction) => transaction.abort()
-    )
-
-    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
-    await flushAll()
-
-    expect(ended()).toBeInstanceOf(Promise)
-    expect(sent.state).toBe('rejected')
-    expect(sent.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
-    expect(sent.value.message).toBe(
+    const abortError = new KafkaJSTransactionAbortableError(
       'The transaction was aborted while this batch was waiting to be sent'
     )
-    await ended()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(transaction.isActive()).toBe(false)
-    expect(countersOf(admission)).toEqual(quiescent(admission))
-    expect([...pins]).toEqual([])
-    await producer.disconnect()
-  })
+    const abortSignal = { error: null, add() {}, delete() {} }
+    let aborted = false
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message, fixture) =>
+      Object.defineProperty(message, 'timestamp', {
+        get() {
+          if (!aborted) {
+            aborted = true
+            abortSignal.error = abortError
+            fixture.accumulator.abortJoins(abortError)
+          }
+          return 1
+        },
+      })
+    )
 
-  test("a timestamp accessor that commits the send's own transaction while the send joins: the commit waits for the send, which is written and committed", async () => {
-    clock()
-    const { producer, cluster, admission, transaction, release, pins, ended } =
-      await endingTransaction((transaction) => transaction.commit())
-
-    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }], { abortSignal }))
     await flushAll()
 
-    expect(ended()).toBeInstanceOf(Promise)
-    expect(sent.state).toBe('pending')
-    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
-    await release()
-    await ended()
-    expect(sent.state).toBe('fulfilled')
-    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
-    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
-    expect(cluster.broker.endTxn.mock.calls[0][0]).toMatchObject({ transactionResult: true })
+    expect(aborted).toBe(true)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBe(abortError)
+    expect(sendPartitioned).not.toHaveBeenCalled()
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
-    await producer.disconnect()
   })
 
   /**
@@ -5542,8 +5510,7 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(second.state).toBe('rejected')
     expect(second.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
     expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
-    expect(cluster.broker.endTxn.mock.calls[0][0]).toMatchObject({ transactionResult: false })
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
     expect(transaction.isActive()).toBe(false)
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
@@ -5626,65 +5593,113 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     await producer.disconnect()
   })
 
-  test("a custom partitioner that directly aborts the send's own transaction drops the send with nothing written, charged or pinned", async () => {
+  test('a transaction abort during a pre-join metadata wait cancels the accepted send with nothing written, charged or pinned', async () => {
     clock()
     const { cluster, pins } = pinnedCluster(1)
-    let ended = null
-    const fixture = await transactionalProducer({
-      cluster,
-      createPartitioner: () => () => {
-        ended ??= fixture.transaction.abort()
-        return 0
-      },
-    })
-    const { producer, admission, transaction } = fixture
+    const { producer, admission, transaction } = await transactionalProducer({ cluster })
+    const metadataEntered = deferred()
+    const metadataGate = deferred()
+    const originalRefresh = cluster.refreshMetadataIfNecessary.bind(cluster)
+    cluster.refreshMetadataIfNecessary = async (...args) => {
+      metadataEntered.resolve()
+      await metadataGate.promise
+      return originalRefresh(...args)
+    }
 
     const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await metadataEntered.promise
+
+    const aborted = transaction.abort()
+    metadataGate.resolve()
+    await aborted
     await flushAll()
 
-    expect(ended).toBeInstanceOf(Promise)
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
     expect(sent.value.message).toBe(
       'The transaction was aborted while this batch was waiting to be sent'
     )
-    await ended
     expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
     expect(transaction.isActive()).toBe(false)
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
     await producer.disconnect()
   })
 
-  test("a custom partitioner that directly commits the send's own transaction waits for the send to write and commits it", async () => {
+  test('a transaction commit during a pre-join metadata wait waits for the accepted send to write and commits it', async () => {
     clock()
     const { cluster, pins } = pinnedCluster(1)
-    let ended = null
-    const fixture = await transactionalProducer({
-      cluster,
-      createPartitioner: () => () => {
-        ended ??= fixture.transaction.commit()
-        return 0
-      },
-    })
-    const { producer, admission, transaction, release } = fixture
+    const { producer, admission, transaction, release } = await transactionalProducer({ cluster })
+    const metadataEntered = deferred()
+    const metadataGate = deferred()
+    const originalRefresh = cluster.refreshMetadataIfNecessary.bind(cluster)
+    let gated = true
+    cluster.refreshMetadataIfNecessary = async (...args) => {
+      if (gated) {
+        gated = false
+        metadataEntered.resolve()
+        await metadataGate.promise
+      }
+      return originalRefresh(...args)
+    }
 
     const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
-    await flushAll()
+    await metadataEntered.promise
 
-    expect(ended).toBeInstanceOf(Promise)
+    const committed = transaction.commit()
+    await flushAll()
     expect(sent.state).toBe('pending')
     expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+
+    metadataGate.resolve()
     await release()
-    await ended
+    await committed
+    await flushAll()
+
     expect(sent.state).toBe('fulfilled')
     expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
     expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
     expect(cluster.broker.endTxn.mock.calls[0][0]).toMatchObject({ transactionResult: true })
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
     await producer.disconnect()
   })
+
+  test.each([['abort'], ['commit']])(
+    'a custom partitioner that directly calls transaction %s is refused by the reentry guard',
+    async (method) => {
+      clock()
+      const { cluster, pins } = pinnedCluster(1)
+      let reentry = null
+      const fixture = await transactionalProducer({
+        cluster,
+        createPartitioner: () => () => {
+          reentry ??= watch(fixture.transaction[method]())
+          return 0
+        },
+      })
+      const { producer, admission, transaction, release } = fixture
+
+      const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+      await flushAll()
+
+      expect(reentry).not.toBeNull()
+      expect(reentry.state).toBe('rejected')
+      expect(reentry.value).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(reentry.value.message).toBe(
+        'A custom partitioner or compression codec cannot call its own producer or transaction'
+      )
+      await release()
+      expect(sent.state).toBe('fulfilled')
+      await transaction.commit()
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+      expect([...pins]).toEqual([])
+      await producer.disconnect()
+    }
+  )
 
   test('a transaction abort cancels an accepted send waiting for buffer space before it acquires memory or writes', async () => {
     clock()
@@ -5719,7 +5734,157 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     await producer.disconnect()
   })
 
-  test('a forced close from the first request of a wide mixed-option flush refuses a large second group without call-argument spreading', async () => {
+  test('a transaction abort during admission promise initialization cancels the send without leaking waiter bytes or timers', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+
+    let fired = false
+    let aborted = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('Admission.acquire')) return
+        fired = true
+        hook.disable()
+        aborted = transaction.abort()
+      },
+    })
+    hook.enable()
+    let waiting
+    try {
+      waiting = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] }))
+      await flushAll()
+    } finally {
+      hook.disable()
+    }
+    await aborted
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction abort during admission timer initialization cancels the send without leaking waiter bytes or timers', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+
+    let fired = false
+    let aborted = null
+    let waiting = null
+    await onTimerSet(
+      () => {
+        if (fired) return
+        fired = true
+        aborted = transaction.abort()
+      },
+      async () => {
+        waiting = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] }))
+        await flushAll()
+      }
+    )
+    await aborted
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction abort keeps end ownership when a synchronous promiseResolve hook on a cancelled send calls commit', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
+
+    let fired = false
+    let competingCommit = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      promiseResolve() {
+        if (fired) return
+        if (!new Error().stack.includes('onAbort')) return
+        fired = true
+        hook.disable()
+        competingCommit = watch(transaction.commit())
+      },
+    })
+    hook.enable()
+    let aborted
+    try {
+      aborted = transaction.abort()
+      await aborted
+      await flushAll()
+    } finally {
+      hook.disable()
+    }
+
+    expect(fired).toBe(true)
+    expect(competingCommit).not.toBeNull()
+    expect(competingCommit.state).toBe('rejected')
+    expect(competingCommit.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a forced close from the first request of a wide mixed-option due sweep refuses a large second group without call-argument spreading', async () => {
     clock()
     const WIDE_COUNT = 150000
     let closing = true
@@ -5782,6 +5947,45 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(sent.value.cause).toBe(failure)
     expect(countersOf(admission)).toEqual(quiescent(admission))
   })
+
+  test.each([
+    ['a Symbol message', () => ({ outcome: 'unsent', message: Symbol('unsent') })],
+    [
+      'an object message whose toString throws',
+      () => ({
+        outcome: 'unsent',
+        message: {
+          toString() {
+            throw new Error('toString failed')
+          },
+        },
+      }),
+    ],
+  ])(
+    'a partial write whose unsent failure has %s rejects with a producer-owned unknown-outcome error keeping it as cause',
+    async (_, makeFailure) => {
+      clock()
+      const failure = makeFailure()
+      const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+      sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+        transfer?.register()
+        batches[0].settlers.forEach((settler) => settler.reject(failure))
+        batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+        batches.forEach((batch) => batch.retire())
+      })
+
+      const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+      const flushed = watch(accumulator.flush())
+      await flushAll()
+
+      expect(sent.state).toBe('rejected')
+      expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(sent.value.outcome).toBe('unknown')
+      expect(sent.value.cause).toBe(failure)
+      expect(flushed.state).toBe('fulfilled')
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
 
   test('a partial write whose unsent failure constructor ignores options rejects with a producer-owned unknown-outcome error keeping it as cause', async () => {
     clock()

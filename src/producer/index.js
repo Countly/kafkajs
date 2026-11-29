@@ -734,30 +734,26 @@ const createProducer = ({
       const droppedError = new KafkaJSTransactionAbortableError(
         'The transaction was aborted while this batch was waiting to be sent'
       )
-      // This abort owns the transaction's unwritten work, open or already abort-only, unless a
-      // commit or another abort of it is under way.
-      const owns = () => {
-        const state = stateManager.state()
-        return ending === null && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
-      }
-      if (owns()) {
+      // Claim end ownership synchronously before cancelling or flushing so a synchronous hook on
+      // a cancelled send cannot start a competing commit ahead of this abort.
+      const state = stateManager.state()
+      const owned = ending === null && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
+      let droppedSequences = false
+      const ended = endWith(() => transactionalEosManager.abort({ droppedSequences }))
+      if (owned) {
         // Cancel every accepted send of this transaction still waiting in admission, assignment,
         // or join preparation before flushing and dropping queued batches.
         abortSignal.abort(droppedError)
-      }
-      const revoked = owns() ? transactionalMessageProducer.abortUnwritten(droppedError) : []
-      // The accumulated batches join the queue, so the abort rejects them with the rest.
-      transactionalMessageProducer.flush()
-      let dropped = []
-      if (owns()) {
+        const revoked = transactionalMessageProducer.abortUnwritten(droppedError)
+        // The accumulated batches join the queue, so the abort rejects them with the rest.
+        transactionalMessageProducer.flush()
         // Cancel any join still being prepared and any outbox transfer not yet registered with the
         // send path, then drop everything already queued in the sequencer.
         transactionalMessageProducer.abortJoins(droppedError)
-        dropped = stateManager.sequencer.abortQueued(droppedError)
+        const dropped = stateManager.sequencer.abortQueued(droppedError)
+        droppedSequences =
+          revoked.length > 0 || dropped.some(({ firstSequence }) => firstSequence !== null)
       }
-      const droppedSequences =
-        revoked.length > 0 || dropped.some(({ firstSequence }) => firstSequence !== null)
-      const ended = endWith(() => transactionalEosManager.abort({ droppedSequences }))
       transactionalMessageProducer.flush(ended)
       return ended
     }
@@ -790,9 +786,11 @@ const createProducer = ({
           return Promise.reject(endedTransactionError())
         }
         if (committing === null) {
-          transactionalMessageProducer.flush(
-            joinable(endWith(() => transactionalEosManager.commit()))
-          )
+          const alreadyEnding = ending !== null
+          const committed = joinable(endWith(() => transactionalEosManager.commit()))
+          if (!alreadyEnding) {
+            transactionalMessageProducer.flush(committed)
+          }
         }
         return committing
       }),

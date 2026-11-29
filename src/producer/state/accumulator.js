@@ -788,7 +788,10 @@ class AppendedSend {
     const error = this.#error
     let detail = ''
     try {
-      detail = error.message
+      const raw = error.message
+      if (typeof raw === 'string') {
+        detail = raw
+      }
     } catch {
       detail = ''
     }

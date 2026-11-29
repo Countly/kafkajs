@@ -75,6 +75,9 @@ class Admission {
   #used = 0
   #debts = 0
   #waitingBytes = 0
+  #cancels = 0
+  /** @type {?Error} */
+  #lastCancel = null
   /** @type {Fifo<Waiter>} */
   #waiters = new Fifo()
   #give = (bytes) => {
@@ -162,11 +165,31 @@ class Admission {
       )
     }
 
+    const cancels = this.#cancels
     return new Promise((resolve, reject) => {
-      const waiter = { bytes, since: Date.now(), timer: null, resolve, reject, detach: null }
+      if (abortSignal?.error != null) {
+        reject(abortSignal.error)
+        return
+      }
+      if (this.#cancels !== cancels) {
+        reject(this.#lastCancel)
+        return
+      }
+      const waiter = {
+        bytes,
+        since: Date.now(),
+        timer: null,
+        resolve,
+        reject,
+        detach: null,
+        active: true,
+      }
+      this.#waiters.push(waiter)
+      this.#waitingBytes += bytes
       if (abortSignal != null) {
         const onAbort = (error) => {
           if (!this.#waiters.remove(waiter)) return
+          waiter.active = false
           clearTimeout(waiter.timer)
           waiter.detach = null
           this.#waitingBytes -= bytes
@@ -176,16 +199,20 @@ class Admission {
         waiter.detach = () => abortSignal.delete(onAbort)
         abortSignal.add(onAbort)
       }
-      waiter.timer = setTimeout(() => {
-        this.#waiters.remove(waiter)
+      const timer = setTimeout(() => {
+        if (!this.#waiters.remove(waiter)) return
+        waiter.active = false
         waiter.detach?.()
         waiter.detach = null
         this.#waitingBytes -= bytes
         reject(this.#refusal(byDeadline, bytes, deadline, Date.now() - waiter.since))
         this.#grant()
       }, wait)
-      this.#waiters.push(waiter)
-      this.#waitingBytes += bytes
+      if (!waiter.active) {
+        clearTimeout(timer)
+        return
+      }
+      waiter.timer = timer
     })
   }
 
@@ -195,8 +222,11 @@ class Admission {
    * @returns {void}
    */
   cancel(error) {
+    this.#cancels += 1
+    this.#lastCancel = error
     while (this.#waiters.size > 0) {
       const waiter = this.#waiters.shift()
+      waiter.active = false
       clearTimeout(waiter.timer)
       waiter.detach?.()
       waiter.detach = null
@@ -237,6 +267,7 @@ class Admission {
       waiter = this.#waiters.peek()
     ) {
       this.#waiters.shift()
+      waiter.active = false
       clearTimeout(waiter.timer)
       waiter.detach?.()
       waiter.detach = null
