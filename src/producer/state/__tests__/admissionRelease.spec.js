@@ -1786,10 +1786,11 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
 
   test('an initially out-of-bounds length-tracking or fixed Buffer that regrows before linger expires is still refused as changed-size without copying uncharged bytes', async () => {
     const { producer, cluster, admission } = bufferedProducer({
-      bufferMemory: 8192,
+      capacity: 8192,
       linger: LINGER,
       batchSize: 16384,
     })
+    expect(admission.capacity).toBe(8192)
     const calls = holdProduce(cluster)
     await producer.connect()
 
@@ -1832,6 +1833,54 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     expect(calls).toHaveLength(0)
     expect(countersOf(admission)).toEqual(quiescent(admission))
     await producer.disconnect()
+  })
+
+  test('a Proxy of a Buffer is rejected before admission or adoption and leaves a healthy coalesced send deliverable', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const healthy = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'healthy' }] })
+    )
+    await flushAll()
+
+    const proxied = watch(
+      producer.send({
+        topic: TOPIC,
+        messages: [{ partition: 0, value: new Proxy(Buffer.from('a'), {}) }],
+      })
+    )
+    await flushAll()
+
+    expect(proxied.state).toBe('rejected')
+    expect(proxied.value).toBeInstanceOf(TypeError)
+    expect(healthy.state).toBe('pending')
+    expect(calls).toHaveLength(0)
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(healthy.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['healthy'])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+
+    const fixture = await shareBatch((message) => {
+      message.value = new Proxy(Buffer.from('a'), {})
+    })
+    expect(fixture.changed.state).toBe('rejected')
+    expect(fixture.changed.value).toBeInstanceOf(TypeError)
+    await expectEarlierWrittenAlone(fixture)
   })
 
   test('splitting a batch with a wrapped Buffer view or a revoked Buffer retires head and tail independently and releases all reservations and topic pins', async () => {

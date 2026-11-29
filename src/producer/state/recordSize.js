@@ -97,15 +97,20 @@ const REVOKED_BUFFER = detachedBuffer()
 OWNED_BUFFERS.add(REVOKED_BUFFER)
 
 /**
- * Captures the extent of a Buffer in a library-owned fixed view without reading own properties of
- * the view or its backing store. An already owned view is returned as-is so its captured extent
- * survives a transient shrink; an unowned view whose store is already detached or out of bounds is
- * replaced with a permanently detached sentinel so a later regrow cannot expose uncharged bytes.
+ * Captures the extent of a genuine Buffer in a library-owned fixed view without reading own
+ * properties of the view or its backing store. An already owned view is returned as-is so its
+ * captured extent survives a transient shrink; an object without typed-array internal slots is
+ * returned untouched so intrinsic sizing rejects it before admission; an unowned genuine view
+ * whose store is already detached or out of bounds is replaced with a permanently detached
+ * sentinel so a later regrow cannot expose uncharged bytes.
  * @param {Buffer} view
  * @returns {Buffer}
  */
 const ownedBuffer = (view) => {
   if (OWNED_BUFFERS.has(view)) {
+    return view
+  }
+  if (!types.isUint8Array(view)) {
     return view
   }
   if (!isReadableView(view)) {
