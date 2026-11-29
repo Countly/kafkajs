@@ -118,7 +118,8 @@ const decodeApplied = (buffer, logger, context) => {
  * may be another client or a custom assigner, and Kafka relays them as written. Zero bytes mean
  * nothing assigned. A topic named in several rows gets the partitions of all of them, and a
  * repeated partition is kept once, in its first place, as the Java client's sets do; the repeats
- * are returned so the caller can warn about them.
+ * are returned so the caller can warn about them. A leader reads what its own assigner wrote for
+ * each member through this same function before it sends it.
  * @param {Buffer|null} bytes the answer's assignment
  * @param {string} [subject] what the refusal names as the source of the bytes
  * @returns {{ assignment: Object<string, number[]>, userData: Buffer|null,

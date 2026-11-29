@@ -15,13 +15,14 @@ const { partitionResults } = require('../protocol/requests/produce/partitionResu
 const { requireCoverage } = require('../protocol/requests/responseCoverage')
 const { validateTopics } = require('../protocol/requests/offsetFetch/responseIdentity')
 const { NO_TOPIC_ID, usableTopicIds } = require('../protocol/requests/topicIds')
-const { assertSameProtocol } = require('../protocol/requests/groupProtocolCheck')
+const { assertSameProtocol, assertJoinAnswer } = require('../protocol/requests/groupProtocolCheck')
 const {
   KafkaJSCommitFailedError,
   KafkaJSConnectionClosedError,
   KafkaJSError,
   KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
+  KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSTransactionAbortableError,
 } = require('../errors')
@@ -1595,11 +1596,17 @@ module.exports = class Broker {
    * @returns {Promise}
    * @throws {KafkaJSProtocolError} INCONSISTENT_GROUP_PROTOCOL when the coordinator reports a
    *   protocol type (JoinGroup v7 and later) other than `protocolType`; a null report is accepted
+   * @throws {KafkaJSError} retriable, type `MALFORMED_GROUP_ANSWER`, for a success no coordinator
+   *   sends: no member id, a negative generation, a protocol not in `groupProtocols`, or a leader's
+   *   member list with an id missing, repeated or without the leader (`assertJoinAnswer`)
    * @param {object} [options] private request scope
    * @param {() => Error|null} [options.guard] checked through both member-ID handshake sends
    * @param {(memberId: string) => void} [options.onMemberIdRequired] called synchronously with the
    *   id a MEMBER_ID_REQUIRED answer assigns, before the second send, so the caller keeps it
    *   whether or not that send succeeds
+   * @param {(refusal: Error|null) => void} [options.onResponse] called only when an actual
+   *   JoinGroup response frame is decoded or validated: with the refusal error for a malformed
+   *   JoinGroup answer, or null for a valid response or JoinGroup protocol error
    * @param {() => Array} [options.selectGroupProtocols] private: returns, synchronously at each
    *   send's write, the protocols that send carries instead of `groupProtocols`; it must run no
    *   user code. The guard must then not depend on the frame length
@@ -1614,7 +1621,7 @@ module.exports = class Broker {
       protocolType = 'consumer',
       groupProtocols,
     },
-    { guard, onMemberIdRequired, selectGroupProtocols } = {}
+    { guard, onMemberIdRequired, onResponse, selectGroupProtocols } = {}
   ) {
     this.throwIfRefused(guard)
     const joinGroup = this.lookupRequest(apiKeys.JoinGroup, requests.JoinGroup)
@@ -1627,18 +1634,46 @@ module.exports = class Broker {
       protocolType,
       groupProtocols: protocols,
     })
+    let offeredProtocols = groupProtocols
     const makeRequest = (assignedMemberId = memberId) => {
+      offeredProtocols = groupProtocols
       const protocolRequest = joinGroup(fields(assignedMemberId, groupProtocols))
-      return this[PRIVATE.SEND_REQUEST](
-        selectGroupProtocols
-          ? {
-              ...protocolRequest,
-              prepareAtWrite: () =>
-                joinGroup(fields(assignedMemberId, selectGroupProtocols())).request,
-            }
-          : protocolRequest,
-        guard
-      )
+      const request = selectGroupProtocols
+        ? {
+            ...protocolRequest,
+            prepareAtWrite: () => {
+              const selected = selectGroupProtocols()
+              const prepared = joinGroup(fields(assignedMemberId, selected)).request
+              offeredProtocols = selected
+              return prepared
+            },
+          }
+        : protocolRequest
+      const observed = onResponse
+        ? {
+            ...request,
+            response: {
+              ...request.response,
+              decode: async (rawData) => {
+                try {
+                  return await request.response.decode(rawData)
+                } catch (error) {
+                  if (error instanceof KafkaJSProtocolError) onResponse(null)
+                  throw error
+                }
+              },
+              parse: async (data) => {
+                try {
+                  return await request.response.parse(data)
+                } catch (error) {
+                  if (error instanceof KafkaJSProtocolError) onResponse(null)
+                  throw error
+                }
+              },
+            },
+          }
+        : request
+      return this[PRIVATE.SEND_REQUEST](observed, guard)
     }
 
     let response
@@ -1653,7 +1688,14 @@ module.exports = class Broker {
       response = await makeRequest(error.memberId)
     }
 
-    assertSameProtocol(response.protocolType, protocolType)
+    try {
+      assertSameProtocol(response.protocolType, protocolType)
+      assertJoinAnswer(response, offeredProtocols)
+    } catch (error) {
+      onResponse?.(error)
+      throw error
+    }
+    onResponse?.(null)
     return response
   }
 

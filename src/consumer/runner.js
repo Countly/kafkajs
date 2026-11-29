@@ -21,6 +21,7 @@ const {
 const createFetchManager = require('./fetchManager')
 const RebalanceCoordinator = require('./rebalanceCoordinator')
 const PollTimer = require('./pollTimer')
+const RefusalEpisode = require('./refusalEpisode')
 const Outage = require('./outage')
 const { FetchOutage } = Outage
 const HeartbeatManager = require('./heartbeatManager')
@@ -193,6 +194,10 @@ module.exports = class Runner extends EventEmitter {
     this.stopRetired = null
     /** Whether `terminate` owns this run's crash, so its stop drains instead of returning. */
     this.terminated = false
+    /** Whether a refusal-episode expiry forced crash cleanup while a retired handler was still pending. */
+    this.refusalForced = false
+    /** Whether a refusal's holdNothing already dispatched onPartitionsLost before clearing assignment. */
+    this.refusalLostDispatched = false
     /** Whether a stop of this run has told the assigners to forget their state. */
     this.assignersCleared = false
     /**
@@ -222,6 +227,13 @@ module.exports = class Runner extends EventEmitter {
     /** Set while an eager rebalance is stopping the world; see `handleRebalanceError`. */
     this.quiescing = false
     this.pollTimer = new PollTimer({ pollDeadline: maxPollInterval })
+    /** The run's episode of assignments this classic member cannot use. */
+    this.refusal = new RefusalEpisode({
+      maxPollInterval,
+      groupId: consumerGroup.groupId,
+      logger: this.logger,
+      onExpired: (error) => this.expireRefusal(error),
+    })
     this.heartbeatManager = new HeartbeatManager({
       groupMembership: consumerGroup,
       pollTimer: this.pollTimer,
@@ -235,7 +247,8 @@ module.exports = class Runner extends EventEmitter {
           elapsedMs,
           isStatic: Boolean(this.consumerGroup.groupInstanceId),
         }),
-      isRebalancing: () => this.rebalanceCoordinator.isRebalancing(),
+      isRebalancing: () =>
+        this.rebalanceCoordinator.isRebalancing() || this.refusal.suspendsPollDeadline,
       guard: () => this.retirement ?? null,
       onAccepted: () => this.heartbeatAccepted(),
       detachOnStop: consumerGroup.kind === 'consumer',
@@ -261,7 +274,97 @@ module.exports = class Runner extends EventEmitter {
       rebalanceCoordinator: this.rebalanceCoordinator,
       heartbeatManager: this.heartbeatManager,
       onHeartbeatFatal: (error) => this.reserveFatal(error),
+      refusal: this.refusal,
     })
+  }
+
+  /**
+   * Ends a run whose wait for a usable assignment passed its deadline: a round in flight is
+   * retired with `error`, so it installs nothing, and the fetch loop is stopped and its idle fetch
+   * rounds and handler retry waits woken, so it ends with `error`. The crash report that follows
+   * stops the run, and its stop leaves the group once.
+   * @private
+   * @param {Error} error the non-retriable error the episode ended with
+   * @returns {void}
+   */
+  expireRefusal(error) {
+    if (!this.running || this.stopRequested) return
+    const round = this.consumerGroup.roundContext
+    round?.retire(error)
+    if (round) this.consumerGroup.rebalanceHooks?.retire({ run: round.run, round }, error)
+    this.fetchManager.stop().catch((failure) =>
+      this.logger.debug('Error while stopping the fetch manager after a refused assignment', {
+        error: describeThrown(failure),
+      })
+    )
+    this.consumerGroup.idleWait.wake()
+    this.clearHandlerRetries()
+    if (this.inFlightHandlers > 0 && this.consuming && !this.refusalForced) {
+      this.claimRefusalStop(error)
+    }
+  }
+
+  /**
+   * Whether a terminal rebalance-chain failure should unwind through the forced refusal path
+   * rather than waiting on `fetchManager.stop()` for a pre-refusal cooperative handler whose
+   * ownership was already lost.
+   * @param {Error} error
+   * @returns {boolean}
+   */
+  shouldForceRefusalStop(error) {
+    if (
+      !this.running ||
+      this.stopRequested ||
+      this.refusalForced ||
+      !this.consuming ||
+      this.inFlightHandlers === 0
+    ) {
+      return false
+    }
+    return (
+      this.refusal.last !== null &&
+      (this.refusal.open || (this.refusal.error !== null && this.refusal.error === error))
+    )
+  }
+
+  /**
+   * Forces terminal cleanup when a refusal episode ends while a retired cooperative handler is
+   * still awaiting an unresolved promise: closes the episode with `error`, stops the fetch manager
+   * without awaiting the blocked handler, abandons ownership, marks the fetch loop no longer
+   * consuming so stop does not deadlock on the handler, and reports the crash once (`forced: true`).
+   * @param {Error} error the terminal error the run ended with
+   * @returns {void}
+   */
+  claimRefusalStop(error) {
+    if (this.refusalForced) return
+    this.refusalForced = true
+    this.refusal.end(error)
+    this.consuming = false
+    this.disarmFatal()
+    this.clearHandlerRetries()
+    this.consumerGroup.ownership?.abandon(error, this.consumerGroup.ownership.token())
+    this.fetchManager.stop().catch((failure) =>
+      this.logger.debug('Error while stopping the fetch manager after a refused assignment', {
+        error: describeThrown(failure),
+      })
+    )
+    this.consumerGroup.idleWait.wake()
+    this.rebalanceCoordinator.runInternal(() =>
+      new Promise((resolve) => resolve(this.onCrash(error, { forced: true })))
+        .catch((failure) =>
+          this.logger.error('Crash handler failed', {
+            groupId: this.consumerGroup.groupId,
+            memberId: this.consumerGroup.memberId,
+            error: describeThrown(failure),
+            cause: error.message || error,
+          })
+        )
+        .finally(() => {
+          this.running = false
+          this.heartbeatManager.shutdown()
+          this.pollTimer.stop()
+        })
+    )
   }
 
   /**
@@ -504,13 +607,15 @@ module.exports = class Runner extends EventEmitter {
       if (!this.running) {
         return
       }
+      // A run its refused assignments ended reports that error, unwrapped.
+      if (this.refusal.error) return bail(this.refusal.error)
 
       /**
        * Runs one foreground rebalance, and a fatal verdict that replaced it, before any more Fetch
        * requests are admitted. A verdict the rebalance leaves behind stays queued: the caller decides
        * first, and the next attempt recovers it before it fetches. Every error that escapes ends the
-       * run through `bail`: the typed rebalance outcomes unchanged, anything else wrapped as the fetch
-       * retrier wraps a non-retriable error.
+       * run through `bail`: the typed rebalance outcomes and the end of the run's refusal episode
+       * unchanged, anything else wrapped as the fetch retrier wraps a non-retriable error.
        * @param {import('./rebalanceCoordinator').Verdict} verdict the verdict to recover
        * @returns {Promise<boolean>} true when recovery bailed or the run stopped
        */
@@ -519,9 +624,20 @@ module.exports = class Runner extends EventEmitter {
           const terminal = { verdict: null }
           try {
             await this.handleRebalanceError(verdict, { retryCount, retryTime }, terminal)
-            return !this.running || this.stopRequested
+            if (this.refusalForced || this.stopRequested || this.retirement) return true
+            if (this.refusal.error) {
+              bail(this.refusal.error)
+              return true
+            }
+            return !this.running
           } catch (error) {
+            if (this.refusalForced) return true
             if (error?.type === 'CONSUMER_STOPPING' && this.stopRequested) return true
+            if (this.refusal.error) {
+              if (this.stopRequested || this.retirement) return true
+              bail(this.refusal.error)
+              return true
+            }
             const resolvedVerdict = terminal.verdict ?? verdict
             const sameVerdictError = error === resolvedVerdict?.error
             const heartbeatFatal =
@@ -558,20 +674,31 @@ module.exports = class Runner extends EventEmitter {
       this.roundHandlerFailures = []
       this.roundLoopErrors = []
       this.roundFetchVerdict = null
+      let handlers
+      let drainedFetchVerdict
       let failure = null
       try {
-        this.pollTimer.reset()
-        await this.fetchManager.start()
-      } catch (error) {
-        failure = this.selectRoundLoopError(error)
+        let failed = false
+        let caught = null
+        try {
+          this.pollTimer.reset()
+          await this.fetchManager.start()
+        } catch (error) {
+          failed = true
+          caught = error
+        }
+        handlers = this.roundHandlerFailures
+        drainedFetchVerdict = this.roundFetchVerdict
+        if (!handlers?.length) this.handlerRetryDelay = 0
+        if (this.refusalForced || this.stopRequested || this.retirement) return
+        if (this.refusal.error) return bail(this.refusal.error)
+        if (!handlers) return
+        if (failed) failure = this.selectRoundLoopError(caught)
+      } finally {
+        this.roundHandlerFailures = null
+        this.roundLoopErrors = null
+        this.roundFetchVerdict = null
       }
-      const handlers = this.roundHandlerFailures
-      const drainedFetchVerdict = this.roundFetchVerdict
-      this.roundHandlerFailures = null
-      this.roundLoopErrors = null
-      this.roundFetchVerdict = null
-      if (!handlers?.length) this.handlerRetryDelay = 0
-      if (!handlers || this.stopRequested || this.retirement) return
 
       const pending = coordinator.takeVerdict()
       const group = this.consumerGroup
@@ -602,7 +729,8 @@ module.exports = class Runner extends EventEmitter {
       }
 
       if (verdict && (await recover(verdict))) return
-      if (this.stopRequested || this.retirement) return
+      if (this.refusalForced || this.stopRequested || this.retirement) return
+      if (this.refusal.error) return bail(this.refusal.error)
       if (coordinator.hasFatalVerdict()) {
         await recover(coordinator.takeVerdict())
         return
@@ -627,7 +755,8 @@ module.exports = class Runner extends EventEmitter {
       if (result.delay !== undefined)
         await this.waitForHandlerRetry(Math.max(result.delay, ride ?? 0))
       else if (ride !== undefined) await sleep(ride)
-      if (this.stopRequested || this.retirement) return
+      if (this.refusalForced || this.stopRequested || this.retirement) return
+      if (this.refusal.error) return bail(this.refusal.error)
       // A fatal membership answer that arrived during the wait outranks every loop error.
       if (coordinator.hasFatalVerdict()) {
         await recover(coordinator.takeVerdict())
@@ -666,6 +795,7 @@ module.exports = class Runner extends EventEmitter {
         this.scheduleFetchManager()
       })
       .catch(async (e) => {
+        if (this.refusalForced) return
         // consuming must be false before onCrash runs, or waitForConsumer() inside the
         // onCrash -> disconnect() -> stop() chain would await a CONSUMING_STOP that can only
         // be emitted after onCrash itself returns (deadlock). running, however, must stay
@@ -935,6 +1065,11 @@ module.exports = class Runner extends EventEmitter {
    * the static leave epoch (-2), so the coordinator can hand its partitions to a returning
    * instance without waiting.
    *
+   * The stop of a run that refused assignments ended (`RefusalEpisode`: its wait passed, a join
+   * ended on a refused JoinGroup answer, or the leader's own assigner wrote an unusable assignment)
+   * leaves by default under the classic protocol, a static member included, so the rest of the
+   * group takes its partitions at once; the leave is sent once and sends nothing without a member id.
+   *
    * `options.leaveGroup` overrides the default (KIP-1092): `true` removes the member from the
    * group at once, `false` keeps it there until its session expires, `undefined` is the default.
    * Every value but `undefined` goes to the group's own `leave`, which knows what it means for its
@@ -993,7 +1128,9 @@ module.exports = class Runner extends EventEmitter {
       // The fetch layer goes first: with `running` already false every fetch returns [] without
       // awaiting anything, so a fetcher left spinning would resolve in microtasks only and starve
       // the event loop the background round needs to make progress on the wire.
-      await scope.wait(() => this.fetchManager.stop())
+      if (!this.refusalForced) {
+        await scope.wait(() => this.fetchManager.stop())
+      }
       // Fetch sessions close only once no fetcher can still send, and within this close's budget.
       await scope.wait(() =>
         this.consumerGroup.closeFetchSessions({
@@ -1005,7 +1142,11 @@ module.exports = class Runner extends EventEmitter {
       // re-register a member this runner has just left. Bounded by the current round, which is
       // the property waitForConsumer() already has. Nothing in that round re-arms the fetch
       // manager, so stopping it first cannot strand the round.
-      await scope.wait(() => this.rebalanceCoordinator.idle())
+      await scope.wait(() =>
+        this.rebalanceCoordinator.idle().catch((error) => {
+          if (error !== this.refusal.error) throw error
+        })
+      )
       await scope.wait(() => this.waitForConsumer(scope))
       this.disarmFatal()
       if (closing) await scope.wait(() => this.invokeCloseHook(closing, scope))
@@ -1023,10 +1164,12 @@ module.exports = class Runner extends EventEmitter {
 
       // KIP-345's "a static member sends no LeaveGroup" is a CLASSIC rule. A KIP-848 member tells
       // the coordinator it is gone by default; the protocol picks epoch -1 or -2 from
-      // `groupInstanceId`.
+      // `groupInstanceId`. A run its refused assignments ended leaves by default, static or not,
+      // so the rest of the group takes its partitions at once.
       // @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol
+      const leaveGroup = options?.leaveGroup ?? (this.refusal.error ? true : undefined)
       if (
-        options?.leaveGroup === undefined &&
+        leaveGroup === undefined &&
         this.consumerGroup.kind === 'classic' &&
         this.consumerGroup.groupInstanceId
       ) {
@@ -1034,9 +1177,7 @@ module.exports = class Runner extends EventEmitter {
         scope.check()
         this.consumerGroup.forgetMemberId()
       } else {
-        await scope.wait(() =>
-          this.consumerGroup.leave({ leaveGroup: options?.leaveGroup, operation: scope })
-        )
+        await scope.wait(() => this.consumerGroup.leave({ leaveGroup, operation: scope }))
       }
     } catch (e) {
       // The shutdown continues either way: the runner is already stopped by this point.
@@ -1145,6 +1286,7 @@ module.exports = class Runner extends EventEmitter {
     this.clearHandlerRetries()
     // Ends the inter-round yield at once, so a chain waiting one out does not hold this stop open.
     this.rebalanceCoordinator.notifyStopRequested()
+    this.refusal.close()
     // Before the manager is stopped, deliberately: a join waiting on its first heartbeat response
     // is only retried by the chain this next line cancels, so the rejection has to be in flight
     // first or `idle()` never resolves.
@@ -1198,7 +1340,9 @@ module.exports = class Runner extends EventEmitter {
    * @returns {{ previous: Array<import('../../types').TopicPartitions>, invoked?: boolean }}
    */
   closeEpisode() {
-    return (this.episode ??= { previous: this.consumerGroup.assigned() })
+    return (this.episode ??= {
+      previous: this.refusalLostDispatched ? [] : this.consumerGroup.assigned(),
+    })
   }
 
   /**
@@ -1680,8 +1824,8 @@ module.exports = class Runner extends EventEmitter {
   }
 
   /**
-   * Delays the next Fetch for a failed handler round. Stop or retirement ends the wait; a verdict
-   * queued meanwhile is recovered once it ends.
+   * Delays the next Fetch for a failed handler round. Stop, retirement, or refusal expiry ends the
+   * wait; a verdict queued meanwhile is recovered once it ends.
    * @param {number} delay milliseconds to wait
    * @returns {Promise<void>}
    */
@@ -2529,10 +2673,13 @@ module.exports = class Runner extends EventEmitter {
    * @param {object} options captured invocation boundary, as for `waitForPartitions`
    * @param {number} options.deadlineAt original absolute monotonic deadline
    * @param {object} options.identity original run and round
+   * @param {boolean} [options.allowTimeout=false] when true, a round-deadline expiry resolves
+   *   instead of failing the round with `KafkaJSRebalanceListenerError`, so an open SyncGroup
+   *   refusal episode can finish releasing its assignment and keep its own expiry deadline armed
    * @returns {Promise<void>} quiescent success
    * @throws {KafkaJSRebalanceListenerError|Error} typed expiry or owner retirement
    */
-  quiesceRun({ deadlineAt, identity }) {
+  quiesceRun({ deadlineAt, identity, allowTimeout = false }) {
     let stopped = false
     this.fetchManager.stop().then(() => {
       stopped = true
@@ -2541,6 +2688,7 @@ module.exports = class Runner extends EventEmitter {
     return this.awaitQuiescence(() => !stopped || this.inFlightHandlers > 0, {
       deadlineAt,
       identity,
+      allowTimeout,
     })
   }
 
@@ -2587,7 +2735,7 @@ module.exports = class Runner extends EventEmitter {
    * @returns {Promise<void>} quiescent success
    * @throws {KafkaJSRebalanceListenerError|Error} typed expiry or owner retirement
    */
-  async awaitQuiescence(busy, { deadlineAt, identity }) {
+  async awaitQuiescence(busy, { deadlineAt, identity, allowTimeout = false }) {
     const { round } = identity
     let timer, check, expired
     const timeout = () => {
@@ -2604,20 +2752,25 @@ module.exports = class Runner extends EventEmitter {
       this.consumerGroup.ownership?.lose(expired, identity.membership)
       round.retire(expired)
     }
+    const timedOut = () => performance.now() >= deadlineAt
     const guard = () => {
-      if (!expired && performance.now() >= deadlineAt) expire()
-      return expired || round.guard()
+      if (!allowTimeout && !expired && timedOut()) expire()
+      const refusal = expired || round.guard()
+      if (allowTimeout && refusal && this.consumerGroup.isRoundDeadlineOnly?.(round, refusal)) {
+        return null
+      }
+      return refusal
     }
     const before = guard()
     if (before) throw before
-    if (!busy()) return
+    if (!busy() || (allowTimeout && timedOut())) return
     this.hookWaiters ||= new Set()
     const pending = () =>
       new Promise((resolve, reject) => {
         check = () => {
           const refusal = guard()
           if (refusal) return reject(refusal)
-          if (!busy()) resolve()
+          if (!busy() || (allowTimeout && timedOut())) resolve()
         }
         this.hookWaiters.add(check)
         timer = setTimeout(
@@ -2635,6 +2788,9 @@ module.exports = class Runner extends EventEmitter {
       const after = guard()
       if (after) throw after
     } catch (error) {
+      if (allowTimeout && this.consumerGroup.isRoundDeadlineOnly?.(round, error)) {
+        return
+      }
       // The round's own timer can win the race by a rounding step: its expiry is this deadline.
       if (error?.type === 'JOIN_DEADLINE_EXCEEDED') expire()
       throw guard() || error
