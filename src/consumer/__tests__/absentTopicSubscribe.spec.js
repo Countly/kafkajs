@@ -187,6 +187,8 @@ const build = ({ unregisteredTopics, clock }) => {
     isConnected: () => true,
     nodeId: 0,
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       log.push({ kind: 'heartbeat', request })
       return { throttleTime: 0, errorCode: 0, memberId: 'member-1', ...script[index++ % 3] }
     }),
