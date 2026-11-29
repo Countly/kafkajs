@@ -11,6 +11,7 @@ const Cluster = require('../../cluster')
 const RequestQueue = require('../../network/requestQueue')
 const ConsumerGroup = require('../consumerGroup')
 const OffsetManager = require('../offsetManager')
+const OffsetOperations = require('../offsetManager/offsetOperations')
 const SeekOffsets = require('../seekOffsets')
 const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../../errors')
 const { TOPIC, CloseRig, batchAt, gate } = require('./fixtures/closeRig')
@@ -374,9 +375,45 @@ class ScheduleRun {
       }),
       around(OffsetManager.prototype, 'sendAndRecordCommit', function (original, args) {
         // Each attempt, a retry included, records under a ticket begun here.
-        const commit = ops.getStore()?.commit
-        if (commit) commit.began = run.tick()
+        const store = ops.getStore()
+        const began = run.tick()
+        if (store?.commit) store.commit.began = began
+        return ops.run({ ...store, commitBegan: began }, () => original.apply(this, args))
+      }),
+      around(OffsetManager.prototype, 'recordCommitted', function (original, args) {
+        return ops.run({ ...ops.getStore(), recordingCommit: true }, () =>
+          original.apply(this, args)
+        )
+      }),
+      around(OffsetOperations.prototype, 'publish', function (original, args) {
+        const [, topic, partition, offset] = args
+        const store = ops.getStore()
+        if (topic === TOPIC && store?.recordingCommit && store?.commit) {
+          run.record({
+            type: 'commitPublish',
+            partition: Number(partition),
+            offset: String(offset),
+            began: store.commitBegan ?? store.commit.began,
+            commit: store.commit,
+          })
+        }
         return original.apply(this, args)
+      }),
+      around(OffsetManager.prototype, 'publishSeek', function (original, args) {
+        const [, topic, partition, offset] = args
+        const attempt = ops.getStore()?.seek
+        const event =
+          topic === TOPIC && attempt
+            ? run.record({
+                type: 'seekAccept',
+                partition: Number(partition),
+                offset: String(offset),
+                attempt,
+              })
+            : null
+        const applied = original.apply(this, args)
+        if (event) event.applied = applied
+        return applied
       }),
       around(OffsetManager.prototype, 'selectUncommitted', function (original, args) {
         const selected = original.apply(this, args)
@@ -839,6 +876,7 @@ class Model {
       broker: '2',
       reset: false,
       truncation: null,
+      durable: null,
     }
     for (const e of this.events) {
       if (e.t >= until) break
@@ -852,6 +890,7 @@ class Model {
         state.resolved = null
         state.owed = false
         state.reset = false
+        state.durable = null
       } else if (e.type === 'retire' && e.partition === partition) {
         // A rebuild keeps a seek still queued for the next acquisition; a revoke drops it, and
         // neither keeps one being applied. Either reads the position again from the broker, after
@@ -860,6 +899,11 @@ class Model {
         if (state.applying || e.kind === 'revoke') state.owed = false
       } else if (e.type === 'attempt' && e.admission === state.admission) {
         state.applying = true
+      } else if (e.type === 'commitPublish' && e.partition === partition) {
+        // An ordinary commit updates the ledger's durable winner without moving resolved position.
+        if (state.durable === null || e.began >= state.durable.began) {
+          state.durable = { began: e.began, offset: e.offset }
+        }
       } else if (e.type === 'offsetFetch') {
         // With no progress the position is read when the broker answers an offset fetch: the
         // committed offset (or the reset). A later commit does not move it.
@@ -900,6 +944,19 @@ class Model {
           state.reset = false
         }
       } else if (
+        e.type === 'seekAccept' &&
+        e.partition === partition &&
+        e.attempt.admission === state.admission &&
+        state.owed
+      ) {
+        // At the seek's acceptance boundary, derive the winner from commits actually published
+        // before acceptance, independently of production's `applied` result.
+        state.applying = false
+        state.owed = false
+        state.reset = false
+        const outranked = state.durable !== null && state.durable.began > e.attempt.t
+        state.resolved = outranked ? state.durable.offset : String(e.attempt.admission.target)
+      } else if (
         e.type === 'attemptEnd' &&
         e.attempt.partition === partition &&
         e.attempt.admission === state.admission &&
@@ -907,30 +964,11 @@ class Model {
       ) {
         state.applying = false
         state.owed = false
-        if (e.applied || (e.accepted && e.error !== undefined)) {
-          // Applied, or accepted with its caller refused afterwards: the target is the position,
-          // published when the answer arrived, and nothing is read back.
+        if (!e.accepted && e.applied) {
+          // Local concrete seek (autoCommit disabled) or sentinel seek: no commit acceptance
+          // callback runs, so the target becomes the position when the attempt applies.
           state.reset = false
           state.resolved = String(e.attempt.admission.target)
-        } else if (e.accepted) {
-          // Accepted but outranked by a later deliberate commit: that commit's value stands,
-          // even when the seek arrived at the broker last.
-          const outranking = this.events
-            .filter(
-              (a) =>
-                a.type === 'arrival' &&
-                a.commit &&
-                (a.outcome === 'ok' || (a.outcome === 'held' && a.answeredAt < e.t)) &&
-                !a.candidate?.failed &&
-                a.t < e.t &&
-                (a.began ?? a.t) > e.attempt.t &&
-                a.cells.some((c) => c.partition === partition)
-            )
-            .sort((a, b) => (b.began ?? b.t) - (a.began ?? a.t))[0]
-          state.reset = false
-          state.resolved = outranking
-            ? outranking.cells.find((c) => c.partition === partition).offset
-            : null
         }
       }
     }
@@ -943,15 +981,70 @@ class Model {
     return state.resolved ?? state.truncation ?? (state.reset ? '0' : asPosition(state.broker))
   }
 
+  /**
+   * Computes the expected winner at a seek's acceptance boundary from the model's own publication
+   * ledger, independently of production's `accept.applied`.
+   * @param {object} accept a `seekAccept` event
+   * @returns {{ applied: boolean, offset: string, durable: { began: number, offset: string } | null }}
+   */
+  seekWinner(accept) {
+    const state = this.stateAt(accept.partition, accept.t)
+    const hardBarred = this.events.some(
+      (e) => e.type === 'recreate' && e.t > accept.attempt.t && e.t < accept.t
+    )
+    const outranked = state.durable !== null && state.durable.began > accept.attempt.t
+    return {
+      applied: !hardBarred && !outranked,
+      offset: outranked ? state.durable.offset : String(accept.attempt.admission.target),
+      durable: state.durable,
+    }
+  }
+
   check() {
     const run = this.run
     const arrivals = this.events.filter((e) => e.type === 'arrival')
     this.checkFrames(arrivals)
     this.checkReplays(arrivals)
     this.checkDeliveries()
+    this.checkSeekAcceptances()
     this.checkGates()
     this.checkCallers(arrivals)
     return run
+  }
+
+  /** I5: each accepted seek's applied verdict must match the model's publication-order winner. */
+  checkSeekAcceptances() {
+    for (const accept of this.events.filter((e) => e.type === 'seekAccept')) {
+      const winner = this.seekWinner(accept)
+      if (accept.applied !== winner.applied) {
+        this.run.violate(
+          'I5',
+          winner.applied
+            ? 'an unoutranked accepted seek did not apply'
+            : 'an accepted seek applied despite a higher-intent published commit',
+          {
+            partition: accept.partition,
+            target: accept.offset,
+            applied: accept.applied,
+            expectedApplied: winner.applied,
+            durable: winner.durable,
+          }
+        )
+      }
+      const end = this.events.find((e) => e.type === 'attemptEnd' && e.attempt === accept.attempt)
+      if (end && end.error === undefined && end.applied !== winner.applied) {
+        this.run.violate(
+          'I5',
+          'a seek attempt reported a different applied result than acceptance',
+          {
+            partition: accept.partition,
+            target: accept.offset,
+            applied: end.applied,
+            expectedApplied: winner.applied,
+          }
+        )
+      }
+    }
   }
 
   /** I1 and I3: what each OffsetCommit frame may carry. */
@@ -1024,11 +1117,16 @@ class Model {
 
   /**
    * @returns {boolean} whether a default commit after `admission` may carry `offset`: the seek's
-   *   own local position, progress resolved since by a batch fetched after it, or, once the seek
-   *   failed without the broker accepting it, the position the partition kept
+   *   own local position, the higher-intent commit that outranked it at acceptance, progress
+   *   resolved since by a batch fetched after it, or, once the seek failed without the broker
+   *   accepting it, the position the partition kept
    */
   mayCommit(partition, offset, admission, at) {
     if (String(admission.target) === offset) return true
+    const accepted = this.events.find(
+      (e) => e.type === 'seekAccept' && e.attempt.admission === admission && e.t < at
+    )
+    if (accepted && this.seekWinner(accepted).offset === offset) return true
     const failed = this.events.some(
       (e) =>
         e.type === 'attemptEnd' &&
@@ -1419,6 +1517,74 @@ describe.each(['classic', 'consumer'])('a named seek schedule, %s protocol', (pr
     ]
     const violations = await runSchedule(protocol, { seed: 1, autoCommit: false, steps })
     expect(violations.map(({ check, detail }) => [check, detail])).toEqual([])
+  }, 60000)
+
+  test('an accepted seek picks the highest-intent commit published before acceptance, not one published after', async () => {
+    const withEarlierWinner = await runSchedule(protocol, {
+      seed: 1,
+      autoCommit: true,
+      steps: [
+        ['reply', 'held'],
+        ['seek', 0, 3],
+        ['position', 0],
+        ['outsideCommit', 0, 5],
+        ['reply', 'held'],
+        ['outsideCommit', 0, 6],
+        ['releaseReplies'],
+      ],
+    })
+    expect(withEarlierWinner.map(({ check, detail }) => [check, detail])).toEqual([])
+    const seekWithWinner = withEarlierWinner.events.find(
+      (e) => e.type === 'seekAccept' && e.partition === 0 && e.offset === '3'
+    )
+    const c1Publish = withEarlierWinner.events.find(
+      (e) => e.type === 'commitPublish' && e.partition === 0 && e.offset === '5'
+    )
+    const c2Arrival = withEarlierWinner.events.find(
+      (e) =>
+        e.type === 'arrival' &&
+        e.commit &&
+        e.cells.some((c) => c.partition === 0 && c.offset === '6')
+    )
+    const c2Publish = withEarlierWinner.events.find(
+      (e) => e.type === 'commitPublish' && e.partition === 0 && e.offset === '6'
+    )
+    expect(seekWithWinner).toMatchObject({ applied: false })
+    expect(c1Publish.began).toBeGreaterThan(seekWithWinner.attempt.t)
+    expect(c1Publish.t).toBeLessThan(seekWithWinner.t)
+    expect(c2Arrival.t).toBeLessThan(seekWithWinner.t)
+    expect(c2Publish.began).toBeGreaterThan(c1Publish.began)
+    expect(c2Publish.t).toBeGreaterThan(seekWithWinner.t)
+
+    const withoutEarlierWinner = await runSchedule(protocol, {
+      seed: 1,
+      autoCommit: true,
+      steps: [
+        ['reply', 'held'],
+        ['seek', 0, 3],
+        ['position', 0],
+        ['reply', 'held'],
+        ['outsideCommit', 0, 6],
+        ['releaseReplies'],
+      ],
+    })
+    expect(withoutEarlierWinner.map(({ check, detail }) => [check, detail])).toEqual([])
+    const seekWithoutWinner = withoutEarlierWinner.events.find(
+      (e) => e.type === 'seekAccept' && e.partition === 0 && e.offset === '3'
+    )
+    const lateArrival = withoutEarlierWinner.events.find(
+      (e) =>
+        e.type === 'arrival' &&
+        e.commit &&
+        e.cells.some((c) => c.partition === 0 && c.offset === '6')
+    )
+    const latePublish = withoutEarlierWinner.events.find(
+      (e) => e.type === 'commitPublish' && e.partition === 0 && e.offset === '6'
+    )
+    expect(seekWithoutWinner).toMatchObject({ applied: true })
+    expect(lateArrival.t).toBeLessThan(seekWithoutWinner.t)
+    expect(latePublish.began).toBeGreaterThan(seekWithoutWinner.attempt.t)
+    expect(latePublish.t).toBeGreaterThan(seekWithoutWinner.t)
   }, 60000)
 })
 

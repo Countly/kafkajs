@@ -28408,7 +28408,9 @@
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 792900..982956",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 990875..1180931",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
-        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache"
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after"
       ],
       "capMinutes": 68,
       "allowedSkips": [
@@ -32184,7 +32186,9 @@
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 792900..982956",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a seeded seek schedules, consumer protocol keep every seek invariant for seeds 990875..1180931",
         "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
-        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache"
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol a commit the broker accepts while a seek without a commit applies stays in the committed cache",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, classic protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after",
+        "src/consumer/__tests__/seekSchedules.spec.js \u203a a named seek schedule, consumer protocol an accepted seek picks the highest-intent commit published before acceptance, not one published after"
       ],
       "capMinutes": 93,
       "allowedSkips": [
