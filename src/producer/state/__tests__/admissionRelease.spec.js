@@ -1254,7 +1254,8 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
           batch.retire()
         }
       }
-      const entry = { request, encoded, decoded, answer: null }
+      const sentMessages = batches.map(({ messages }) => [...messages])
+      const entry = { request, encoded, decoded, sentMessages, answer: null }
       calls.push(entry)
       if (hold) {
         const heldAnswer = deferred()
@@ -1641,7 +1642,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     expect(earlier.state).toBe('fulfilled')
     expect(changed.state).toBe('fulfilled')
     expect(fixture.sendPartitioned).toHaveBeenCalledTimes(1)
-    const sentValue = fixture.calls[0].request.batches[0].messages[1].value
+    const sentValue = fixture.calls[0].sentMessages[0][1].value
     expect(Object.hasOwn(sentValue, 'copy')).toBe(false)
     expect(Object.hasOwn(sentValue, 'length')).toBe(false)
     expect(sentValue.length).toBe(4)
