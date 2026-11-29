@@ -31,10 +31,12 @@ const {
   KafkaJSConnectionClosedError,
   KafkaJSDeliveryTimeout,
   KafkaJSError,
+  KafkaJSInvalidConfigurationError,
   KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
+  KafkaJSTransactionAbortableError,
 } = require('../../errors')
 const {
   READY,
@@ -290,7 +292,17 @@ const createDroppingBroker = (log, { maxInFlightRequests } = {}) => {
       return connection
     },
     getConnectionByRequest: async () => pool.getConnection(),
-    send: async (protocolRequest) => (await pool.getConnection()).send(protocolRequest),
+    send: async (protocolRequest, _connection, options) =>
+      (await pool.getConnection()).send(
+        options?.guard || options?.owner != null
+          ? {
+              ...protocolRequest,
+              ...(options.guard ? { guard: options.guard } : {}),
+              ...(options.owner != null ? { owner: options.owner } : {}),
+            }
+          : protocolRequest
+      ),
+    revokePending: (owner, error) => connection.revokePending(owner, error),
     setVersions: () => {},
     destroy: async () => connection.disconnect(),
     retire: () => {},
@@ -1280,6 +1292,103 @@ describe('Producer > the idempotent drain loop', () => {
       expect(harness.manager.sequencer.hasInFlight()).toBe(false)
       expect(harness.manager.nextSequence(TOPIC, 2)).toBe(0)
       await connection.destroy()
+    })
+
+    test('a request waiting in the real request queue is immediately detached and rejected when a detached-Buffer capture failure arms the transaction', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const cluster = createFakeCluster({ partitions: 3 })
+      let nextEpoch = 0
+      cluster.broker.initProducerId.mockImplementation(async () => ({
+        producerId: '1000',
+        producerEpoch: nextEpoch++,
+      }))
+      cluster.findBroker.mockImplementation(async () => connection.broker)
+      const { producer } = bufferedProducer({
+        cluster,
+        transactionalId: 'tx-queue-detached-buffer',
+        idempotent: true,
+        deliveryTimeout: 60000,
+        linger: 0,
+      })
+
+      try {
+        await producer.connect()
+        const transaction = await producer.transaction()
+
+        const written = transaction.send({
+          topic: TOPIC,
+          messages: [{ partition: 1, value: 'in-flight' }],
+        })
+        await until(() => connection.written() === 1)
+
+        const waiting = transaction
+          .send({
+            topic: TOPIC,
+            messages: [{ partition: 2, value: 'queued-sibling' }],
+          })
+          .catch((error) => error)
+        const waitingSettled = settledFlag(waiting)
+        await until(() => connection.waiting() === 1)
+        expect(connection.written()).toBe(1)
+
+        const store = new ArrayBuffer(4)
+        const value = new Uint8Array(store)
+        value.set([1, 2, 3, 4])
+        Object.setPrototypeOf(value, Buffer.prototype)
+        const failed = transaction
+          .send({
+            topic: TOPIC,
+            messages: [{ partition: 0, value }],
+          })
+          .catch((error) => error)
+        structuredClone(store, { transfer: [store] })
+
+        const captureError = await failed
+        expect(captureError).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+        expect(captureError).toMatchObject({
+          category: 'invalidConfiguration',
+          message: 'A Buffer changed size while its send was being read',
+        })
+
+        // Before releasing the blocked in-flight slot, the pending sibling must be detached
+        // from the real RequestQueue and rejected immediately with the armed error.
+        await until(() => waitingSettled())
+        expect(connection.waiting()).toBe(0)
+        expect(connection.written()).toBe(1)
+        expect(await waiting).toBe(captureError)
+
+        // Release the already-written in-flight request: it settles normally, commit rejects
+        // with the abortable error, abort succeeds, and a subsequent transaction commits cleanly.
+        connection.answer()
+        await expect(written).resolves.toEqual([expect.objectContaining({ partition: 1 })])
+        expect(connection.written()).toBe(1)
+        expect(log.written).toEqual(['topic-a/1:0@e0'])
+
+        const commitError = await transaction.commit().catch((error) => error)
+        expect(commitError).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(commitError.cause).toBe(captureError)
+        await transaction.abort()
+
+        const next = await producer.transaction()
+        const nextSend = next.send({
+          topic: TOPIC,
+          messages: [{ partition: 2, value: 'after-abort' }],
+        })
+        await until(() => connection.written() === 2)
+        connection.answer()
+        await expect(nextSend).resolves.toEqual([expect.objectContaining({ partition: 2 })])
+        await next.commit()
+
+        expect(log.written).toEqual(['topic-a/1:0@e0', 'topic-a/2:0@e0'])
+        expect(cluster.broker.endTxn.mock.calls.map(([arg]) => arg.transactionResult)).toEqual([
+          false,
+          true,
+        ])
+      } finally {
+        await producer.disconnect()
+        await connection.destroy()
+      }
     })
 
     test('a re-send queued before the same answer armed an error state is rejected at once, not after its backoff', async () => {

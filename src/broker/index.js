@@ -1047,6 +1047,7 @@ module.exports = class Broker {
    *   v13. Ignored without a `transactionalId`.
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check;
    *   the complete encoded frame length is supplied only at transmission
+   * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
    * @param {boolean} [request.perPartitionResults=false] resolve every partition's outcome, a
    *   failing one included, instead of throwing the first failing partition's error. With
    *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way. An
@@ -1077,6 +1078,7 @@ module.exports = class Broker {
     transactionVersion = 1,
     perPartitionResults = false,
     guard,
+    [OWNER]: owner,
   }) {
     this.throwIfRefused(guard)
     // The ceiling is permanent, not scaffolding: `Broker` is a public type and
@@ -1139,6 +1141,7 @@ module.exports = class Broker {
       producerId,
       producerEpoch,
     })
+    if (owner != null) protocolRequest.owner = owner
     // The request lives until its answer arrives; its records are not needed after the encoding.
     const { encode } = protocolRequest.request
     protocolRequest.request.encode = async () => {
