@@ -12,9 +12,13 @@ const { ResetResolver } = require('../offsetReset')
 const {
   KafkaJSError,
   KafkaJSCommitFailedError,
+  KafkaJSConnectionError,
   KafkaJSNonRetriableError,
+  KafkaJSRequestTimeoutError,
   isStaleCoordinator,
 } = require('../../errors')
+const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const CoordinatorLookup = require('../coordinatorLookup')
 const { isCallDeadline } = require('../groupProtocol/interface')
 const { ON_WRITE, ON_DECODED, acceptedIndex } = require('../../broker/privateOptions')
 const {
@@ -62,6 +66,11 @@ const SEEK_REFUSAL = Symbol('private:OffsetManager:seekRefusal')
  *   release?: () => void}} CommitAttempt
  */
 const UNSTABLE_RETRY_MAX_INTERVAL = 1000
+
+const losesCoordinator = (error) =>
+  error instanceof KafkaJSConnectionError ||
+  error instanceof KafkaJSRequestTimeoutError ||
+  isStaleCoordinator(error)
 
 /**
  * Refuses a consumer-protocol commit built under a member epoch of 0 or below. Such a member is not
@@ -277,11 +286,13 @@ module.exports = class OffsetManager {
     markPolled = null,
     captureResetContext = null,
     seeks = null,
+    coordinatorLookup = null,
     findCoordinator = (fence) =>
       cluster.findGroupCoordinator(fence ? { groupId, fence } : { groupId }),
     logger = SILENT_LOGGER,
   }) {
     this.cluster = cluster
+    this.coordinatorLookup = coordinatorLookup
     this.findCoordinator = findCoordinator
     this.coordinator = coordinator
 
@@ -498,26 +509,52 @@ module.exports = class OffsetManager {
     try {
       let refusal = check() || memberEpochRefusal(this.membershipProtocol, payload)
       if (refusal) throw refusal
-      const coordinator = await this.getCoordinator({ guard: check, fence })
-      refusal = check()
-      if (refusal) throw refusal
-      const request = { ...payload, topics: this.withTopicIds(payload.topics) }
-      const observed = attempt || onWrite || this.ownership || guard || since !== undefined
-      // One literal: a closure added to `options` after creation kept this call's scope, and so
-      // the caller's guard, reachable for young-generation collections after the commit settled.
-      const options = {
-        guard: check,
-        [ON_WRITE]: onWrite,
-        [ON_DECODED]:
-          onAccepted && observed
-            ? (reply) => {
-                decoded = reply
-              }
-            : undefined,
+      let result
+      if (this.usesCoordinatorLease()) {
+        result = await this.sendWithCoordinatorLease(
+          async (coordinator) => {
+            refusal = check()
+            if (refusal) throw refusal
+            const request = { ...payload, topics: this.withTopicIds(payload.topics) }
+            const observed = attempt || onWrite || this.ownership || guard || since !== undefined
+            const options = {
+              guard: check,
+              [ON_WRITE]: onWrite,
+              [ON_DECODED]:
+                onAccepted && observed
+                  ? (reply) => {
+                      decoded = reply
+                    }
+                  : undefined,
+            }
+            return observed
+              ? await coordinator.offsetCommit(request, options)
+              : await coordinator.offsetCommit(request)
+          },
+          { fence, guard: check }
+        )
+      } else {
+        const coordinator = await this.getCoordinator({ guard: check, fence })
+        refusal = check()
+        if (refusal) throw refusal
+        const request = { ...payload, topics: this.withTopicIds(payload.topics) }
+        const observed = attempt || onWrite || this.ownership || guard || since !== undefined
+        // One literal: a closure added to `options` after creation kept this call's scope, and so
+        // the caller's guard, reachable for young-generation collections after the commit settled.
+        const options = {
+          guard: check,
+          [ON_WRITE]: onWrite,
+          [ON_DECODED]:
+            onAccepted && observed
+              ? (reply) => {
+                  decoded = reply
+                }
+              : undefined,
+        }
+        result = observed
+          ? await coordinator.offsetCommit(request, options)
+          : await coordinator.offsetCommit(request)
       }
-      const result = observed
-        ? await coordinator.offsetCommit(request, options)
-        : await coordinator.offsetCommit(request)
       onWrite?.()
       beforeWrite = false
       settle(true)
@@ -611,6 +648,80 @@ module.exports = class OffsetManager {
   }
 
   /**
+   * Whether this manager dispatches offset RPCs over the lease-backed coordinator registry
+   * (sharing the membership lease when provided, or a single-operation lease when standalone).
+   * @private
+   * @returns {boolean}
+   */
+  usesCoordinatorLease() {
+    return (
+      this.groupId !== undefined &&
+      this.getCoordinator === OffsetManager.prototype.getCoordinator &&
+      (Boolean(this.coordinatorLookup?.hasLeaseApi) || CoordinatorLookup.hasLeaseApi(this.cluster))
+    )
+  }
+
+  /**
+   * Executes one guarded offset RPC against the shared membership coordinator lease when present,
+   * or a single-operation lease released in `finally` when standalone. Invalidates only the exact
+   * binding that failed on coordinator-losing errors so a stale failure cannot disturb a newer
+   * rebound binding.
+   * @private
+   * @template T
+   * @param {(coordinator: import("../../../types").Broker, binding: object) => Promise<T>} work
+   * @param {{ fence?: object, guard?: () => Error|null }} [options]
+   * @returns {Promise<T>}
+   */
+  async sendWithCoordinatorLease(work, { fence, guard } = {}) {
+    if (this.coordinatorLookup?.hasLeaseApi) {
+      let usedBinding = null
+      try {
+        return await this.coordinatorLookup.send(
+          async (broker, binding) => {
+            usedBinding = binding
+            this.coordinator = broker
+            return await work(broker, binding)
+          },
+          { fence, guard }
+        )
+      } catch (error) {
+        if (!guard?.() && losesCoordinator(error)) {
+          this.coordinatorLookup.invalidate(usedBinding, error)
+        }
+        throw error
+      }
+    }
+
+    const adapted = CoordinatorLookup.adaptWaiterFence(fence)
+    const composedGuard =
+      adapted.guard && guard ? () => adapted.guard() || guard() : adapted.guard || guard || null
+    const lease = this.cluster.acquireCoordinatorLease({
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      key: this.groupId,
+    })
+    let usedBinding = null
+    try {
+      return await this.cluster.sendToCoordinator(
+        lease,
+        async (broker, binding) => {
+          usedBinding = binding
+          this.coordinator = broker
+          return await work(broker, binding)
+        },
+        { fence: adapted.fence, guard: composedGuard }
+      )
+    } catch (error) {
+      if (!composedGuard?.() && losesCoordinator(error) && usedBinding) {
+        this.cluster.invalidateCoordinatorBinding(lease, usedBinding, error)
+      }
+      throw error
+    } finally {
+      adapted.cleanup()
+      lease.release()
+    }
+  }
+
+  /**
    * @param {{guard: () => Error|null, fence?: import('../../producer/generation')}} [preparation]
    *   a caller's identity: its optional fence binds discovery's connections, retries and refreshes, and
    *   its guard is checked before the answer is published, so a retired caller installs nothing
@@ -618,6 +729,18 @@ module.exports = class OffsetManager {
    * @throws {Error} the lookup's failure or the caller's guard or fence refusal
    */
   async getCoordinator(preparation) {
+    if (this.coordinatorLookup?.hasLeaseApi) {
+      this.refuse(preparation)
+      const binding = await this.coordinatorLookup.resolve({
+        fence: preparation?.fence,
+        guard: preparation?.guard,
+      })
+      this.refuse(preparation)
+      preparation?.fence?.check()
+      this.coordinator = binding.transport.broker
+      return this.coordinator
+    }
+
     if (!this.coordinator?.isConnected()) {
       // findBroker() would resolve the same (stale) node after a failover; ask the cluster
       // which broker currently owns the group instead. Upstream PR #1779.
@@ -1601,10 +1724,17 @@ module.exports = class OffsetManager {
           await this.cluster.refreshMetadata(...(fence ? [{ fence }] : []))
           this.refuse(guard && { guard })
           fence?.check()
-          const coordinator = await this.findCoordinator(fence, guard)
-          this.refuse(guard && { guard })
-          fence?.check()
-          this.coordinator = coordinator
+          if (this.coordinatorLookup?.hasLeaseApi) {
+            const binding = await this.coordinatorLookup.resolve({ fence, guard })
+            this.refuse(guard && { guard })
+            fence?.check()
+            this.coordinator = binding.transport.broker
+          } else if (!this.usesCoordinatorLease()) {
+            const coordinator = await this.findCoordinator(fence, guard)
+            this.refuse(guard && { guard })
+            fence?.check()
+            this.coordinator = coordinator
+          }
         } catch (_) {
           // best-effort recovery, see above -- fall through to rethrow the original `e`
         }
@@ -2405,14 +2535,29 @@ module.exports = class OffsetManager {
         this.refreshMembership()
       }
 
-      const coordinator = await this.getCoordinator(preparation)
-      this.refuse(preparation)
       const memberFields =
         this.membershipProtocol === 'consumer'
           ? { memberId: this.memberId, memberEpoch: this.generationId }
           : undefined
 
       try {
+        if (this.usesCoordinatorLease()) {
+          return await this.sendWithCoordinatorLease(
+            async (coordinator) => {
+              this.refuse(preparation)
+              return await coordinator.offsetFetch({
+                groupId: this.groupId,
+                topics: this.withTopicIds(topics),
+                ...memberFields,
+                requireStable: true,
+                ...(preparation && { guard: preparation.guard }),
+              })
+            },
+            { fence: preparation?.fence, guard: preparation?.guard }
+          )
+        }
+        const coordinator = await this.getCoordinator(preparation)
+        this.refuse(preparation)
         return await coordinator.offsetFetch({
           groupId: this.groupId,
           topics: this.withTopicIds(topics),

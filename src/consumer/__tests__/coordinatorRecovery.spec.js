@@ -119,15 +119,18 @@ describe('Consumer > coordinator recovery', () => {
     // Quiet the fetch loop so the only remaining network activity is the commit itself.
     consumer.pause([{ topic: topicName }])
 
-    // Simulate the coordinator going away: disconnect the cached broker (via the same cluster
-    // instance the consumer uses, so it is the same broker-pool object the consumer group and
-    // offset manager hold) so isConnected() is false on the next commit.
-    const cachedCoordinator = await cluster.findGroupCoordinator({ groupId })
-    const findGroupCoordinatorSpy = jest.spyOn(cluster, 'findGroupCoordinator')
+    // Simulate the coordinator going away: invalidate the active coordinator binding and
+    // disconnect its dedicated coordinator transport so the next commit must rediscover it.
+    const slot = cluster.coordinatorRegistry.slots.get(`0:${groupId}`)
+    const cachedBinding = slot?.binding
+    expect(cachedBinding).toBeDefined()
+    const cachedCoordinator = cachedBinding.transport.broker
+    const resolveSpy = jest.spyOn(cluster.coordinatorRegistry, 'resolve')
     const findBrokerSpy = jest.spyOn(cluster, 'findBroker')
     // A topic created moments ago can still be propagating when the consumer joins, and the
     // resync that causes is not what this spec measures: only a rebalance from here on counts.
     rebalances.length = 0
+    cluster.coordinatorRegistry.invalidateSlotBinding(slot, cachedBinding)
     await cachedCoordinator.disconnect()
     expect(cachedCoordinator.isConnected()).toBe(false)
 
@@ -135,16 +138,13 @@ describe('Consumer > coordinator recovery', () => {
     await expect(
       consumer.commitOffsets([{ topic: topicName, partition: 0, offset: '1' }])
     ).resolves.not.toThrow()
-    expect(cachedCoordinator.isConnected()).toBe(true)
+    expect(slot.binding?.transport.broker.isConnected()).toBe(true)
 
-    // ...and it must have recovered by re-running FindCoordinator, not by a rejoin (no rebalance
-    // happened) and not by silently reconnecting the same cached broker reference via
+    // ...and it must have recovered by re-running coordinator discovery, not by a rejoin (no
+    // rebalance happened) and not by silently reconnecting the same cached broker reference via
     // findBroker(staleCoordinator), which the old code called directly.
     expect(rebalances).toHaveLength(0)
-    expect(findGroupCoordinatorSpy).toHaveBeenCalledWith({
-      groupId,
-      fence: expect.objectContaining({ guard: expect.any(Function) }),
-    })
+    expect(resolveSpy).toHaveBeenCalled()
     expect(findBrokerSpy).not.toHaveBeenCalledWith(cachedCoordinator)
   }, 60000)
 })

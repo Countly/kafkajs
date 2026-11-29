@@ -386,6 +386,7 @@ module.exports = class ConsumerGroup {
       ? new ManualGroupProtocol({
           cluster,
           groupId,
+          coordinatorLookup: groupId !== undefined ? this.coordinatorLookup : null,
           topicPartitions: manual,
           runIdentity: runIdentity || { isCurrent: () => true },
         })
@@ -916,6 +917,15 @@ module.exports = class ConsumerGroup {
   }
 
   /**
+   * Releases this membership's group coordinator lease after authorized final work, restart,
+   * replacement, or teardown. Idempotent.
+   * @returns {void}
+   */
+  releaseCoordinatorLease() {
+    this.coordinatorLookup.release()
+  }
+
+  /**
    * Ends the current run for good and reports `error` once as its crash (see `Runner#terminate`).
    * Does nothing without a run, or when the run already ended with an earlier cause.
    * @param {Error} error the reason the run ends
@@ -1425,6 +1435,7 @@ module.exports = class ConsumerGroup {
           coordinator: this.coordinator,
           revision: this.groupMembership.membershipRevision,
         }),
+        coordinatorLookup: groupId !== undefined ? this.coordinatorLookup : null,
         findCoordinator: (fence, guard) => {
           if (this.kind === 'classic') return this.groupMembership.connect({ fence, guard })
           if (this.kind === 'consumer') return this.groupMembership.connect(undefined, fence, guard)

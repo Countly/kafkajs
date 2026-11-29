@@ -2191,7 +2191,12 @@ module.exports = (params) => {
     })
     if (entries.length === 0) return []
     return withinCall((operation) =>
-      new CommittedOffsetReader({ cluster, groupId, retry }).read(entries, { operation })
+      new CommittedOffsetReader({
+        cluster,
+        groupId,
+        retry,
+        coordinatorLookup: consumerGroup?.coordinatorLookup ?? null,
+      }).read(entries, { operation })
     )
   }
 

@@ -1,5 +1,6 @@
 const { Kafka, logLevel } = require('../../../../index')
 const Cluster = require('../../../cluster')
+const CoordinatorRegistry = require('../../../cluster/coordinatorRegistry')
 const {
   createScriptedCluster,
   groupScript,
@@ -107,9 +108,23 @@ class LookupSwitch {
     this.cluster = null
     this.stale = false
     this.steps = []
-    this.original = Cluster.prototype.findGroupCoordinator
+    this.original = CoordinatorRegistry.prototype.runDiscoveryAttempt
+    this.originalLegacy = Cluster.prototype.findGroupCoordinator
     const self = this
     this.spy = jest
+      .spyOn(CoordinatorRegistry.prototype, 'runDiscoveryAttempt')
+      .mockImplementation(async function (attempt) {
+        self.calls.push({ groupId: attempt.key, coordinatorType: attempt.coordinatorType })
+        self.cluster ??= this.cluster
+        const step = self.steps.shift()
+        return step
+          ? await step(
+              () => self.original.call(this, attempt),
+              () => self.original.call(this, attempt)
+            )
+          : await self.original.call(this, attempt)
+      })
+    this.legacySpy = jest
       .spyOn(Cluster.prototype, 'findGroupCoordinator')
       .mockImplementation(async function (args) {
         self.calls.push(args)
@@ -117,10 +132,10 @@ class LookupSwitch {
         const step = self.steps.shift()
         const broker = step
           ? await step(
-              () => self.original.call(this, args),
-              () => self.original.call(this, { groupId: args.groupId })
+              () => self.originalLegacy.call(this, args),
+              () => self.originalLegacy.call(this, { groupId: args.groupId })
             )
-          : await self.original.call(this, args)
+          : await self.originalLegacy.call(this, args)
         return step ? broker : self.wrap(broker)
       })
   }
@@ -139,6 +154,14 @@ class LookupSwitch {
   /** Makes every coordinator this switch handed out, and will hand out, read as disconnected. */
   makeStale() {
     this.stale = true
+    const registry = this.cluster?.coordinatorRegistry
+    if (registry) {
+      for (const slot of registry.slots.values()) {
+        if (slot.binding) {
+          registry.invalidateSlotBinding(slot, slot.binding)
+        }
+      }
+    }
   }
 
   /**
@@ -187,6 +210,7 @@ class LookupSwitch {
   /** @returns {void} restores the cluster's own lookup */
   restore() {
     this.spy.mockRestore()
+    this.legacySpy.mockRestore()
   }
 }
 

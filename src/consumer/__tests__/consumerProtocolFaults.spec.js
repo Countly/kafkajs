@@ -1124,26 +1124,25 @@ describe('Consumer > seam fault episodes', () => {
         const lookupGate = new Promise((resolve) => {
           releaseLookup = resolve
         })
-        const find = episode.group.cluster.findGroupCoordinator.bind(episode.group.cluster)
+        const registry = episode.group.cluster.coordinatorRegistry
+        const resolve = registry.resolve.bind(registry)
         episode.spies.push(
-          jest
-            .spyOn(episode.group.cluster, 'findGroupCoordinator')
-            .mockImplementation(async (...args) => {
-              await lookupGate
-              return find(...args)
-            })
+          jest.spyOn(registry, 'resolve').mockImplementation(async (...args) => {
+            await lookupGate
+            return resolve(...args)
+          })
         )
         let readWithNoCoordinator = false
-        const get = OffsetManager.prototype.getCoordinator
+        const send = OffsetManager.prototype.sendWithCoordinatorLease
         episode.spies.push(
-          jest.spyOn(OffsetManager.prototype, 'getCoordinator').mockImplementation(function (
-            ...args
-          ) {
-            if (this.ownership === episode.group.ownership && this.coordinator == null) {
-              readWithNoCoordinator = true
-            }
-            return get.apply(this, args)
-          })
+          jest
+            .spyOn(OffsetManager.prototype, 'sendWithCoordinatorLease')
+            .mockImplementation(function (...args) {
+              if (this.ownership === episode.group.ownership && this.coordinator == null) {
+                readWithNoCoordinator = true
+              }
+              return send.apply(this, args)
+            })
         )
         try {
           await episode.answerFault()

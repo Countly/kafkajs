@@ -1,5 +1,17 @@
 const createRetry = require('../retry')
-const { KafkaJSInvariantViolation, isStaleCoordinator } = require('../errors')
+const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
+const CoordinatorLookup = require('./coordinatorLookup')
+const {
+  KafkaJSConnectionError,
+  KafkaJSInvariantViolation,
+  KafkaJSRequestTimeoutError,
+  isStaleCoordinator,
+} = require('../errors')
+
+const losesCoordinator = (error) =>
+  error instanceof KafkaJSConnectionError ||
+  error instanceof KafkaJSRequestTimeoutError ||
+  isStaleCoordinator(error)
 
 /**
  * Reads a group's committed offsets from its coordinator as an observation: stable reads
@@ -13,10 +25,13 @@ class CommittedOffsetReader {
    * @param {import('../../types').Cluster} options.cluster coordinator discovery
    * @param {string} options.groupId the group whose commits are read
    * @param {import('../../types').RetryOptions} [options.retry] the consumer's retry options
+   * @param {CoordinatorLookup|null} [options.coordinatorLookup=null] active membership lease owner
+   *   when invoked on a running consumer; omitted for standalone reads which own one operation lease
    */
-  constructor({ cluster, groupId, retry }) {
+  constructor({ cluster, groupId, retry, coordinatorLookup = null }) {
     this.cluster = cluster
     this.groupId = groupId
+    this.coordinatorLookup = coordinatorLookup
     this.retryOptions = Object.assign({}, retry)
     this.retrier = createRetry(this.retryOptions)
   }
@@ -54,30 +69,94 @@ class CommittedOffsetReader {
       partitions.push({ partition })
     }
 
-    const attempt = async (bail) => {
-      try {
-        const coordinator = await this.cluster.findGroupCoordinator({
-          groupId: this.groupId,
-          ...(operation && { fence: operation }),
+    const useSharedLease = Boolean(this.coordinatorLookup?.hasLeaseApi)
+    const useStandaloneLease = !useSharedLease && CoordinatorLookup.hasLeaseApi(this.cluster)
+    const standaloneLease = useStandaloneLease
+      ? this.cluster.acquireCoordinatorLease({
+          coordinatorType: COORDINATOR_TYPES.GROUP,
+          key: this.groupId,
         })
-        operation?.check()
-        return await coordinator.offsetFetch({
-          groupId: this.groupId,
-          topics,
-          memberId: null,
-          memberEpoch: -1,
-          requireStable: true,
-          ...(operation && { guard: operation.guard }),
-        })
-      } catch (error) {
-        if (operation?.guard()) throw operation.guard()
-        if (isStaleCoordinator(error) || error.retriable !== false) throw error
-        return bail(error)
+      : null
+
+    let responses
+    try {
+      const attempt = async (bail) => {
+        let usedBinding = null
+        try {
+          if (useSharedLease) {
+            return await this.coordinatorLookup.send(
+              async (coordinator, binding) => {
+                usedBinding = binding
+                operation?.check()
+                return await coordinator.offsetFetch({
+                  groupId: this.groupId,
+                  topics,
+                  memberId: null,
+                  memberEpoch: -1,
+                  requireStable: true,
+                  ...(operation && { guard: operation.guard }),
+                })
+              },
+              { fence: operation, guard: operation?.guard }
+            )
+          }
+
+          if (standaloneLease) {
+            const adapted = CoordinatorLookup.adaptWaiterFence(operation)
+            try {
+              return await this.cluster.sendToCoordinator(
+                standaloneLease,
+                async (coordinator, binding) => {
+                  usedBinding = binding
+                  operation?.check()
+                  return await coordinator.offsetFetch({
+                    groupId: this.groupId,
+                    topics,
+                    memberId: null,
+                    memberEpoch: -1,
+                    requireStable: true,
+                    ...(operation && { guard: operation.guard }),
+                  })
+                },
+                { fence: adapted.fence, guard: operation?.guard }
+              )
+            } finally {
+              adapted.cleanup()
+            }
+          }
+
+          const coordinator = await this.cluster.findGroupCoordinator({
+            groupId: this.groupId,
+            ...(operation && { fence: operation }),
+          })
+          operation?.check()
+          return await coordinator.offsetFetch({
+            groupId: this.groupId,
+            topics,
+            memberId: null,
+            memberEpoch: -1,
+            requireStable: true,
+            ...(operation && { guard: operation.guard }),
+          })
+        } catch (error) {
+          if (!operation?.guard() && losesCoordinator(error) && usedBinding) {
+            if (useSharedLease) {
+              this.coordinatorLookup.invalidate(usedBinding, error)
+            } else if (standaloneLease) {
+              this.cluster.invalidateCoordinatorBinding(standaloneLease, usedBinding, error)
+            }
+          }
+          if (operation?.guard()) throw operation.guard()
+          if (isStaleCoordinator(error) || error.retriable !== false) throw error
+          return bail(error)
+        }
       }
+      ;({ responses } = await (operation
+        ? operation.retry(attempt, this.retryOptions)
+        : this.retrier(attempt)))
+    } finally {
+      standaloneLease?.release()
     }
-    const { responses } = await (operation
-      ? operation.retry(attempt, this.retryOptions)
-      : this.retrier(attempt))
 
     const cells = new Map()
     for (const { topic, partitions } of responses) {

@@ -476,7 +476,7 @@ class HeldLookup {
     schedule.once({ api: HEARTBEAT[protocol] }, () => new Error('The scripted connection was cut'))
     lookups.makeStale()
     await lookup.arrived()
-    const joins = jest.spyOn(CoordinatorLookup.prototype, 'find')
+    const joins = jest.spyOn(CoordinatorLookup.prototype, 'send')
     return new HeldLookup(rig, consumer, lookup, lookups, joins)
   }
 
@@ -505,7 +505,7 @@ class HeldLookup {
 
   /** @returns {number} the fenced callers, commits and leaves, that asked for the coordinator since the hold */
   joined() {
-    return this.joins.mock.calls.filter(([fence]) => fence).length
+    return this.joins.mock.calls.filter(([, options]) => options?.fence).length
   }
 
   /** @returns {number} the FindCoordinator frames written since the held one, itself included */
