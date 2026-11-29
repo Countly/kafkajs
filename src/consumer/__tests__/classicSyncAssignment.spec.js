@@ -18,6 +18,7 @@ const {
 const { createErrorFromCode } = require('../../protocol/error')
 const {
   KafkaJSConnectionError,
+  KafkaJSNoBrokerAvailableError,
   KafkaJSNonRetriableError,
   KafkaJSPartialMessageError,
   KafkaJSProtocolError,
@@ -1633,6 +1634,114 @@ describe('Consumer > classic group answers refused over a run', () => {
       // Releasing the retired handler afterward causes no second crash or leave.
       handlerBlocker.resolve()
       await drive('after retired handler resolves', 1000)
+      expect({
+        crashes: member.crashes.length,
+        leaves: leavesOf(member),
+      }).toEqual({
+        crashes: 1,
+        leaves: [[REFUSED, null]],
+      })
+    })
+  })
+
+  test('a cooperative member whose pre-refusal eachBatch rejects retriably into handler backoff alongside an independent loop error still wakes at refusal expiry and crashes once with the latched refusal error and restart false', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: [assignmentOf([0, 1]), INVALID],
+        maxPollInterval: 2000,
+        retry: { initialRetryTime: 10000, retries: 2, factor: 0 },
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      member.cluster.getNodeIds = () => [0, 1]
+      member.cluster.findTopicPartitionMetadata = () => [
+        { partitionId: 0, leader: 0 },
+        { partitionId: 1, leader: 1 },
+      ]
+
+      const broker1Trigger = heldAnswer()
+      let broker1Failed = false
+      const failingBroker = {
+        isConnected: () => true,
+        nodeId: 1,
+        fetch: jest.fn(async () => {
+          await broker1Trigger.promise
+          broker1Failed = true
+          throw new KafkaJSNoBrokerAvailableError('no broker available')
+        }),
+      }
+      member.cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+        nodeId === 1 ? failingBroker : member.broker
+      )
+
+      let delivered = false
+      member.broker.fetch.mockImplementation(async ({ topics }) => {
+        for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
+          delivered = true
+          return {
+            errorCode: 0,
+            responses: [
+              {
+                topicName: TOPIC,
+                partitions: [
+                  {
+                    partition: 0,
+                    errorCode: 0,
+                    highWatermark: '6',
+                    messages: [
+                      {
+                        offset: '5',
+                        key: null,
+                        value: Buffer.from('v'),
+                        headers: {},
+                        timestamp: '0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        return { errorCode: 0, responses: [] }
+      })
+
+      let handlerEntered = false
+      let rejectHandler
+      const handlerPromise = new Promise((_, reject) => {
+        rejectHandler = reject
+      })
+      await settle(
+        'member run',
+        start(member, {
+          eachBatch: async () => {
+            handlerEntered = true
+            await handlerPromise
+          },
+        }),
+        5000
+      )
+      await drive('eachBatch starts', 2000, () => handlerEntered)
+
+      // Trigger an independent terminal loop error on broker 1 while broker 0's handler is pending.
+      broker1Trigger.resolve()
+      await drive('independent loop error recorded during drain', 2000, () => broker1Failed)
+
+      // Open a cooperative refusal episode while the pre-refusal handler is still pending.
+      group.rejoining = true
+      await drive('the refusal while handler is pending', 2000, () => member.refusals.length > 0)
+
+      // Reject the pre-refusal handler retriably before the refusal deadline so the drained attempt
+      // enters handler retry backoff (10000 ms) with the independent loop error queued behind it.
+      rejectHandler(new Error('transient handler failure'))
+      await drive('handler enters retry backoff before refusal deadline', 200)
+
+      // Refusal expiry at 2000 ms must wake handler backoff immediately and report the latched
+      // refusal error (not the independent loop error) with restart: false and one LeaveGroup.
+      await expectStopAtDeadline(member, { wait: 2000 })
+      await drive('no second crash after refusal expiry', 1000)
       expect({
         crashes: member.crashes.length,
         leaves: leavesOf(member),

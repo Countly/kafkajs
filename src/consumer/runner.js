@@ -281,8 +281,8 @@ module.exports = class Runner extends EventEmitter {
   /**
    * Ends a run whose wait for a usable assignment passed its deadline: a round in flight is
    * retired with `error`, so it installs nothing, and the fetch loop is stopped and its idle fetch
-   * rounds woken, so it ends with `error`. The crash report that follows stops the run, and its
-   * stop leaves the group once.
+   * rounds and handler retry waits woken, so it ends with `error`. The crash report that follows
+   * stops the run, and its stop leaves the group once.
    * @private
    * @param {Error} error the non-retriable error the episode ended with
    * @returns {void}
@@ -298,6 +298,7 @@ module.exports = class Runner extends EventEmitter {
       })
     )
     this.consumerGroup.idleWait.wake()
+    this.clearHandlerRetries()
     if (this.inFlightHandlers > 0 && this.consuming && !this.refusalForced) {
       this.claimRefusalStop(error)
     }
@@ -678,7 +679,9 @@ module.exports = class Runner extends EventEmitter {
       this.roundLoopErrors = null
       this.roundFetchVerdict = null
       if (!handlers?.length) this.handlerRetryDelay = 0
-      if (this.refusalForced || !handlers || this.stopRequested || this.retirement) return
+      if (this.refusalForced || this.stopRequested || this.retirement) return
+      if (this.refusal.error) return bail(this.refusal.error)
+      if (!handlers) return
 
       const pending = coordinator.takeVerdict()
       const group = this.consumerGroup
@@ -710,6 +713,7 @@ module.exports = class Runner extends EventEmitter {
 
       if (verdict && (await recover(verdict))) return
       if (this.refusalForced || this.stopRequested || this.retirement) return
+      if (this.refusal.error) return bail(this.refusal.error)
       if (coordinator.hasFatalVerdict()) {
         await recover(coordinator.takeVerdict())
         return
@@ -735,6 +739,7 @@ module.exports = class Runner extends EventEmitter {
         await this.waitForHandlerRetry(Math.max(result.delay, ride ?? 0))
       else if (ride !== undefined) await sleep(ride)
       if (this.refusalForced || this.stopRequested || this.retirement) return
+      if (this.refusal.error) return bail(this.refusal.error)
       // A fatal membership answer that arrived during the wait outranks every loop error.
       if (coordinator.hasFatalVerdict()) {
         await recover(coordinator.takeVerdict())
@@ -1802,8 +1807,8 @@ module.exports = class Runner extends EventEmitter {
   }
 
   /**
-   * Delays the next Fetch for a failed handler round. Stop or retirement ends the wait; a verdict
-   * queued meanwhile is recovered once it ends.
+   * Delays the next Fetch for a failed handler round. Stop, retirement, or refusal expiry ends the
+   * wait; a verdict queued meanwhile is recovered once it ends.
    * @param {number} delay milliseconds to wait
    * @returns {Promise<void>}
    */
