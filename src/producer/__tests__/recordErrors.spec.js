@@ -1052,8 +1052,11 @@ describe('Producer > the record errors of a shared batch', () => {
     const indices = Array.from({ length: count }, (_, i) => i)
     const reported = [...indices, 0, 0, count]
     const answer = answerError(INVALID_RECORD, reported)
-    cluster.broker.produce.mockImplementation(async (request) => resultsOf(request, { 0: answer }))
     const allocate = jest.spyOn(Buffer, 'allocUnsafeSlow')
+    cluster.broker.produce.mockImplementation(async (request) => {
+      allocate.mockClear()
+      return resultsOf(request, { 0: answer })
+    })
     const raw = answer.recordErrors
     const originalMap = Array.prototype.map
     let arrays = 0

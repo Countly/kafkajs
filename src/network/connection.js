@@ -1223,8 +1223,9 @@ module.exports = class Connection {
               return guard && guard(frameLength)
             }
           : guard
-      const enqueue = (encoded) =>
-        this[PRIVATE.ENQUEUE](
+      const enqueue = (encoded) => {
+        if (owner != null) throwIfRefused(guard)
+        return this[PRIVATE.ENQUEUE](
           encoded,
           requestTimeout,
           attempt,
@@ -1234,6 +1235,7 @@ module.exports = class Connection {
           onWrite,
           owner
         )
+      }
 
       let queued
       if (isAuthenticatedRequest(request)) {
