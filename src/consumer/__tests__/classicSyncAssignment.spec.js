@@ -717,8 +717,8 @@ describe('Consumer > classic group answers refused over a run', () => {
         await withJournal(group, () => settle('disconnect', Promise.all(stopping), 2000))
       }
     } finally {
-      jest.useRealTimers()
       jest.restoreAllMocks()
+      jest.useRealTimers()
     }
   })
 
@@ -1648,128 +1648,132 @@ describe('Consumer > classic group answers refused over a run', () => {
     const group = createGroup()
     await withJournal(group, async () => {
       const timers = jest.spyOn(global, 'setTimeout')
-      const member = createMember(group, REFUSED, {
-        assignment: [assignmentOf([0, 1]), INVALID],
-        maxPollInterval: 2000,
-        retry: { initialRetryTime: 10000, retries: 2, factor: 0 },
-        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
-      })
-      let failNodeIds = false
-      let loopErrorTriggered = false
-      member.cluster.getNodeIds = () => {
-        if (failNodeIds) {
-          failNodeIds = false
-          loopErrorTriggered = true
-          throw new KafkaJSNoBrokerAvailableError('no broker available')
-        }
-        return [0, 1]
-      }
-      member.cluster.findTopicPartitionMetadata = () => [
-        { partitionId: 0, leader: 0 },
-        { partitionId: 1, leader: 1 },
-      ]
-
-      const broker1Trigger = heldAnswer()
-      const broker1 = {
-        isConnected: () => true,
-        nodeId: 1,
-        fetch: jest.fn(async () => {
-          await broker1Trigger.promise
-          return { errorCode: 0, responses: [] }
-        }),
-      }
-      member.cluster.findBroker.mockImplementation(async ({ nodeId }) =>
-        nodeId === 1 ? broker1 : member.broker
-      )
-
-      let delivered = false
-      member.broker.fetch.mockImplementation(async ({ topics }) => {
-        for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
-        await new Promise((resolve) => setTimeout(resolve, 50))
-        if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
-          delivered = true
-          return {
-            errorCode: 0,
-            responses: [
-              {
-                topicName: TOPIC,
-                partitions: [
-                  {
-                    partition: 0,
-                    errorCode: 0,
-                    highWatermark: '6',
-                    messages: [
-                      {
-                        offset: '5',
-                        key: null,
-                        value: Buffer.from('v'),
-                        headers: {},
-                        timestamp: '0',
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
+      try {
+        const member = createMember(group, REFUSED, {
+          assignment: [assignmentOf([0, 1]), INVALID],
+          maxPollInterval: 2000,
+          retry: { initialRetryTime: 10000, retries: 2, factor: 0 },
+          assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+        })
+        let failNodeIds = false
+        let loopErrorTriggered = false
+        member.cluster.getNodeIds = () => {
+          if (failNodeIds) {
+            failNodeIds = false
+            loopErrorTriggered = true
+            throw new KafkaJSNoBrokerAvailableError('no broker available')
           }
+          return [0, 1]
         }
-        return { errorCode: 0, responses: [] }
-      })
+        member.cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
 
-      let handlerEntered = false
-      let rejectHandler
-      const handlerPromise = new Promise((_, reject) => {
-        rejectHandler = reject
-      })
-      await settle(
-        'member run',
-        start(member, {
-          eachBatch: async () => {
-            handlerEntered = true
-            await handlerPromise
-          },
-        }),
-        5000
-      )
-      await drive(
-        'eachBatch starts and broker 1 fetch is held',
-        2000,
-        () => handlerEntered && broker1.fetch.mock.calls.length > 0
-      )
+        const broker1Trigger = heldAnswer()
+        const broker1 = {
+          isConnected: () => true,
+          nodeId: 1,
+          fetch: jest.fn(async () => {
+            await broker1Trigger.promise
+            return { errorCode: 0, responses: [] }
+          }),
+        }
+        member.cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? broker1 : member.broker
+        )
 
-      // Open a cooperative refusal episode while the pre-refusal handler is still pending.
-      // Refusal applies an empty assignment and renews ownership.
-      group.rejoining = true
-      await drive('the refusal while handler is pending', 2000, () => member.refusals.length > 0)
+        let delivered = false
+        member.broker.fetch.mockImplementation(async ({ topics }) => {
+          for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
+            delivered = true
+            return {
+              errorCode: 0,
+              responses: [
+                {
+                  topicName: TOPIC,
+                  partitions: [
+                    {
+                      partition: 0,
+                      errorCode: 0,
+                      highWatermark: '6',
+                      messages: [
+                        {
+                          offset: '5',
+                          key: null,
+                          value: Buffer.from('v'),
+                          headers: {},
+                          timestamp: '0',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }
+          }
+          return { errorCode: 0, responses: [] }
+        })
 
-      // Trigger an independent, unstamped terminal loop error after ownership renewal so it
-      // remains eligible through drain when broker 0's handler finishes.
-      failNodeIds = true
-      broker1Trigger.resolve()
-      await drive('independent loop error recorded during drain', 2000, () => loopErrorTriggered)
+        let handlerEntered = false
+        let rejectHandler
+        const handlerPromise = new Promise((_, reject) => {
+          rejectHandler = reject
+        })
+        await settle(
+          'member run',
+          start(member, {
+            eachBatch: async () => {
+              handlerEntered = true
+              await handlerPromise
+            },
+          }),
+          5000
+        )
+        await drive(
+          'eachBatch starts and broker 1 fetch is held',
+          2000,
+          () => handlerEntered && broker1.fetch.mock.calls.length > 0
+        )
 
-      // Reject the pre-refusal handler retriably before the refusal deadline so the drained attempt
-      // enters handler retry backoff (10000 ms) with the independent loop error queued behind it.
-      timers.mockClear()
-      rejectHandler(new Error('transient handler failure'))
-      await drive('handler enters 10000 ms retry backoff before refusal deadline', 200, () =>
-        timers.mock.calls.some(([, delay]) => delay === 10000)
-      )
-      expect(timers.mock.calls.some(([, delay]) => delay === 10000)).toBe(true)
-      expect(member.crashes).toHaveLength(0)
+        // Open a cooperative refusal episode while the pre-refusal handler is still pending.
+        // Refusal applies an empty assignment and renews ownership.
+        group.rejoining = true
+        await drive('the refusal while handler is pending', 2000, () => member.refusals.length > 0)
 
-      // Refusal expiry at 2000 ms must wake handler backoff immediately and report the latched
-      // refusal error (not the independent loop error) with restart: false and one LeaveGroup.
-      await expectStopAtDeadline(member, { wait: 2000 })
-      await drive('no second crash after refusal expiry', 1000)
-      expect({
-        crashes: member.crashes.length,
-        leaves: leavesOf(member),
-      }).toEqual({
-        crashes: 1,
-        leaves: [[REFUSED, null]],
-      })
-      expect(jest.getTimerCount()).toBe(0)
+        // Trigger an independent, unstamped terminal loop error after ownership renewal so it
+        // remains eligible through drain when broker 0's handler finishes.
+        failNodeIds = true
+        broker1Trigger.resolve()
+        await drive('independent loop error recorded during drain', 2000, () => loopErrorTriggered)
+
+        // Reject the pre-refusal handler retriably before the refusal deadline so the drained attempt
+        // enters handler retry backoff (10000 ms) with the independent loop error queued behind it.
+        timers.mockClear()
+        rejectHandler(new Error('transient handler failure'))
+        await drive('handler enters 10000 ms retry backoff before refusal deadline', 200, () =>
+          timers.mock.calls.some(([, delay]) => delay === 10000)
+        )
+        expect(timers.mock.calls.some(([, delay]) => delay === 10000)).toBe(true)
+        expect(member.crashes).toHaveLength(0)
+
+        // Refusal expiry at 2000 ms must wake handler backoff immediately and report the latched
+        // refusal error (not the independent loop error) with restart: false and one LeaveGroup.
+        await expectStopAtDeadline(member, { wait: 2000 })
+        await drive('no second crash after refusal expiry', 1000)
+        expect({
+          crashes: member.crashes.length,
+          leaves: leavesOf(member),
+        }).toEqual({
+          crashes: 1,
+          leaves: [[REFUSED, null]],
+        })
+        expect(jest.getTimerCount()).toBe(0)
+      } finally {
+        timers.mockRestore()
+      }
     })
   })
 
