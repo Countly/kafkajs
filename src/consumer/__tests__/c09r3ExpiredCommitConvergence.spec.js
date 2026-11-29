@@ -254,7 +254,7 @@ describe('a consumer-protocol commit answered after its public call expired', ()
       expect(call.fields.memberEpoch).toBeLessThan(0)
       await m.consumer.disconnect({ timeout: 0 })
       expect(m.runner.retirement).not.toBeNull()
-      expect(m.group.offsetManager.coordinator.isConnected()).toBe(false)
+      expect(m.manager.coordinator.isConnected()).toBe(false)
       leave.release()
       await stopping
     }

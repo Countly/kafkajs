@@ -1,6 +1,7 @@
 const {
   KafkaJSError,
   KafkaJSNonRetriableError,
+  KafkaJSCommitFailedError,
   isLostMember,
   isRevoked,
   isFencedInstance,
@@ -26,29 +27,62 @@ const REBALANCE_PATHS = {
 const PATH_VALUES = new Set(Object.values(REBALANCE_PATHS))
 
 const COORDINATOR_LOAD_IN_PROGRESS = 14
+const NOT_COORDINATOR = 16
 const GROUP_AUTHORIZATION_FAILED = 30
 const INVALID_REQUEST = 42
 const UNKNOWN_MEMBER_ID = 25
 const FENCED_MEMBER_EPOCH = 110
+const STALE_MEMBER_EPOCH = 113
 const GROUP_ID_NOT_FOUND = 69
 const MAX_CAUSE_DEPTH = 8
 
 /**
- * Reads a private stamp off an error or, failing that, off the errors it wraps.
+ * Walks an error's `cause` chain up to `MAX_CAUSE_DEPTH`, enforcing provenance across wrappers:
+ * transparent wrappers (no `code`) and compatible status-preserving wrappers (same `code`) may be
+ * traversed, whereas any intervening or outer layer carrying a conflicting `code` breaks
+ * attribution immediately, even if another layer later in the chain agrees with an outer layer.
+ *
+ * A matched target is only accepted when its own `code` agrees with any preceding coded layer, so
+ * an independent coded wrapper cannot attribute a codeless inner refusal or slot error either.
+ *
+ * @template T
+ * @param {unknown} error the thrown error
+ * @param {(cause: object) => T|null|undefined} match inspects one compatible layer in the chain
+ * @returns {T|null} the first match, or null when no compatible layer matches
+ */
+const walkAttributedCauses = (error, match) => {
+  let requiredCode
+  for (
+    let cause = error, depth = 0;
+    cause && typeof cause === 'object' && depth < MAX_CAUSE_DEPTH;
+    cause = cause.cause, depth++
+  ) {
+    if (cause.code != null) {
+      if (requiredCode != null && cause.code !== requiredCode) return null
+      requiredCode = cause.code
+    }
+    if (requiredCode == null || cause.code === requiredCode) {
+      const result = match(cause)
+      if (result != null) return result
+    }
+  }
+  return null
+}
+
+/**
+ * Reads a private stamp off an error or a compatible attributed layer in its cause chain.
  *
  * A retrier re-wraps an error it will not retry (`KafkaJSNonRetriableError`, `KafkaJSNumberOfRetriesExceeded`)
  * and the wrapper keeps `type` and `code` but none of the symbol stamps, so without this walk the answer of a
  * request sent under an old generation or membership would read as one about the current one.
+ * Conflicting status codes break attribution so an unrelated outer status cannot inherit stamps from a deeper cause.
  * @param {unknown} error
  * @param {symbol} stamp
- * @returns {*} the stamp's value, undefined when neither the error nor its first causes carry it
+ * @returns {*} the stamp's value, undefined when no compatible layer carries it
  */
 const carried = (error, stamp) => {
-  for (let depth = 0; error && typeof error === 'object' && depth < MAX_CAUSE_DEPTH; depth++) {
-    if (error[stamp] != null) return error[stamp]
-    error = error.cause
-  }
-  return undefined
+  const value = walkAttributedCauses(error, (cause) => cause[stamp])
+  return value === null ? undefined : value
 }
 
 /**
@@ -60,19 +94,105 @@ const carried = (error, stamp) => {
  * so the request that drew it has to be recorded on the error itself.
  */
 const OFFSET_COMMIT_ORIGIN = Symbol('rebalance:offsetCommit')
+const HEARTBEAT_ORIGIN = Symbol('rebalance:heartbeat')
+const COMMIT_REFUSAL_ORIGIN = Symbol('rebalance:commitRefusal')
+const requestOwners = new WeakMap()
+const handlerCrashes = new WeakSet()
+const membershipFatalDispositions = new WeakMap()
+
+/**
+ * Records the result of handling an independent application failure. The retry error can copy
+ * a protocol code from its cause, so crash policy needs the disposition as well as the code.
+ * @param {Error} error the final retry outcome
+ * @returns {Error} the same error
+ */
+const markHandlerCrash = (error) => {
+  handlerCrashes.add(error)
+  return error
+}
+
+/** @param {Error} error the crash outcome @returns {boolean} whether a handler failure caused it */
+const isHandlerCrash = (error) => handlerCrashes.has(error)
+
+/**
+ * Records the bounded consumer-protocol fatal disposition for a crash error so crash supervision
+ * does not re-walk an inner matched error past the original classification depth limit.
+ * @param {Error} error the crash outcome
+ * @param {boolean} fatal whether the bounded classification was fatal
+ * @returns {Error} the same error
+ */
+const markMembershipCrashFatal = (error, fatal) => {
+  if (error && typeof error === 'object') {
+    membershipFatalDispositions.set(error, Boolean(fatal))
+  }
+  return error
+}
+
+/**
+ * Reads a carried bounded fatal disposition for a crash outcome, or undefined when none was
+ * recorded.
+ * @param {unknown} error the crash outcome
+ * @returns {boolean|undefined}
+ */
+const membershipCrashFatal = (error) =>
+  error && typeof error === 'object' ? membershipFatalDispositions.get(error) : undefined
+
+/**
+ * Names this consumer run without keeping its ownership object alive on a public error.
+ * @param {object|undefined} ownership the request's own membership fence
+ * @returns {symbol|true} the run identity or an unscoped request stamp
+ */
+const requestOwner = (ownership) => {
+  if (!ownership) return true
+  if (!requestOwners.has(ownership)) requestOwners.set(ownership, Symbol('consumer request owner'))
+  return requestOwners.get(ownership)
+}
+
+/**
+ * @param {Error} error a heartbeat failure exposed to a handler
+ * @param {object} ownership the membership fence of the consumer that sent it
+ * @returns {Error} the same error
+ */
+const stampHeartbeat = (error, ownership) => {
+  if (error && typeof error === 'object') error[HEARTBEAT_ORIGIN] = requestOwner(ownership)
+  return error
+}
+
+/**
+ * @param {KafkaJSCommitFailedError} error a refusal made by the consumer before transmission
+ * @param {object} ownership the membership fence that refused
+ * @param {number} token the membership the caller captured
+ * @returns {KafkaJSCommitFailedError} the same refusal
+ */
+const stampCommitRefusal = (error, ownership, token) => {
+  error[COMMIT_REFUSAL_ORIGIN] = requestOwner(ownership)
+  stampOwnership(error, token)
+  return error
+}
 
 /**
  * Records that this error answered an OffsetCommit.
  * @param {Error} error
+ * @param {object} [ownership] the membership fence of the consumer that sent it
  * @returns {Error} the same error
  */
-const stampOffsetCommit = (error) => {
+const stampOffsetCommit = (error, ownership) => {
   if (error) {
-    error[OFFSET_COMMIT_ORIGIN] = true
+    error[OFFSET_COMMIT_ORIGIN] = ownership
+      ? requestOwner(ownership)
+      : (error[OFFSET_COMMIT_ORIGIN] ?? true)
   }
 
   return error
 }
+
+/**
+ * Direct per-layer check for a vanished group answering an OffsetCommit.
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isDirectDeletedGroupCommit = (cause) =>
+  cause.code === GROUP_ID_NOT_FOUND && Boolean(cause[OFFSET_COMMIT_ORIGIN])
 
 /**
  * Whether a vanished group answered this member's OffsetCommit.
@@ -90,7 +210,15 @@ const stampOffsetCommit = (error) => {
  * @returns {boolean}
  */
 const isDeletedGroupCommit = (error) =>
-  error.code === GROUP_ID_NOT_FOUND && Boolean(carried(error, OFFSET_COMMIT_ORIGIN))
+  Boolean(walkAttributedCauses(error, (cause) => (isDirectDeletedGroupCommit(cause) ? true : null)))
+
+/**
+ * Finds the compatible attributed layer that carries an OffsetCommit origin stamp.
+ * @param {unknown} error
+ * @returns {Error|null}
+ */
+const attributedOffsetCommit = (error) =>
+  walkAttributedCauses(error, (cause) => (cause[OFFSET_COMMIT_ORIGIN] != null ? cause : null))
 
 /**
  * Whether an error came from an OffsetCommit this client sent: its coordinator lookup, the request
@@ -99,7 +227,7 @@ const isDeletedGroupCommit = (error) =>
  * @returns {boolean}
  */
 const isOffsetCommitError = (error) =>
-  error !== null && typeof error === 'object' && Boolean(carried(error, OFFSET_COMMIT_ORIGIN))
+  error !== null && typeof error === 'object' && Boolean(attributedOffsetCommit(error))
 
 /**
  * Marks an error a current consumer-group heartbeat answered with a code that ends the membership
@@ -120,6 +248,13 @@ const stampHeartbeatFatal = (error) => {
 }
 
 /**
+ * Direct per-layer check for a heartbeat answer marked fatal.
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isDirectHeartbeatFatal = (cause) => Boolean(cause[HEARTBEAT_FATAL])
+
+/**
  * @param {unknown} error
  * @returns {boolean} whether a current heartbeat answer marked this error or one it wraps fatal
  */
@@ -128,6 +263,18 @@ const isHeartbeatFatal = (error) => Boolean(carried(error, HEARTBEAT_FATAL))
 /** The message the Java client gives when the cluster cannot speak the new group protocol. */
 const CONSUMER_PROTOCOL_UNSUPPORTED_MESSAGE =
   "The cluster does not support the new CONSUMER group protocol. Set groupProtocol: 'classic' on the consumer until the cluster is upgraded."
+
+/**
+ * Direct per-layer check for an error that ends a consumer-protocol membership for good.
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isDirectConsumerProtocolFatal = (cause) =>
+  isDirectHeartbeatFatal(cause) ||
+  isFatalMembership(cause) ||
+  isFencedInstance(cause) ||
+  cause.code === GROUP_AUTHORIZATION_FAILED ||
+  cause.code === INVALID_REQUEST
 
 /**
  * Every error that ends a consumer-protocol membership for good.
@@ -141,11 +288,9 @@ const CONSUMER_PROTOCOL_UNSUPPORTED_MESSAGE =
  * @returns {boolean}
  */
 const isConsumerProtocolFatal = (error) =>
-  isHeartbeatFatal(error) ||
-  isFatalMembership(error) ||
-  isFencedInstance(error) ||
-  error.code === GROUP_AUTHORIZATION_FAILED ||
-  error.code === INVALID_REQUEST
+  Boolean(
+    walkAttributedCauses(error, (cause) => (isDirectConsumerProtocolFatal(cause) ? true : null))
+  )
 
 /**
  * Classifies one rebalance-class error.
@@ -166,11 +311,7 @@ const isConsumerProtocolFatal = (error) =>
  *   clearsMemberId: boolean }}
  * @throws {Error} when `path` is not one of the four known paths
  */
-const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
-  if (!PATH_VALUES.has(path)) {
-    throw new Error(`Unknown rebalance path "${path}"`)
-  }
-
+const rebalanceActionOnLayer = (error, path, { kind }) => {
   if (kind === 'manual') {
     return { action: null, fatal: false, clearsMemberId: false }
   }
@@ -180,9 +321,15 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
   }
 
   // Before every other row, and for both protocols: the member id is still valid (only the group
-  // is gone), so this is the ILLEGAL_GENERATION verdict, not the UNKNOWN_MEMBER_ID one.
-  if (isDeletedGroupCommit(error)) {
-    return { action: 'lost', fatal: false, clearsMemberId: false }
+  // is gone), so this is the ILLEGAL_GENERATION verdict, not the UNKNOWN_MEMBER_ID one. A single
+  // consumer-protocol layer bearing both commit-origin and heartbeat-fatal stamps keeps its fatal
+  // heartbeat disposition.
+  if (isDirectDeletedGroupCommit(error)) {
+    return {
+      action: 'lost',
+      fatal: kind === 'consumer' && isDirectHeartbeatFatal(error),
+      clearsMemberId: false,
+    }
   }
 
   if (kind === 'consumer') {
@@ -197,7 +344,7 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
       return { action: 'retry-coordinator', fatal: false, clearsMemberId: false }
     }
 
-    if (isConsumerProtocolFatal(error)) {
+    if (isDirectConsumerProtocolFatal(error)) {
       return { action: 'lost', fatal: true, clearsMemberId: false }
     }
 
@@ -240,6 +387,252 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
 }
 
 /**
+ * Resolves the compatible attributed layer, rebalance action, reason, and ownership stamp in one
+ * bounded traversal across transparent and status-preserving wrappers, stopping at the first
+ * conflicting status code.
+ * @param {Error} error
+ * @param {string} path one of `REBALANCE_PATHS`
+ * @param {{ kind?: 'classic' | 'consumer' | 'manual' }} [membership]
+ * @returns {{ error: Error, action: 'lost'|'revoked'|'retry-coordinator'|null, fatal: boolean,
+ *   heartbeatFatal: boolean, clearsMemberId: boolean,
+ *   reason: 'lost'|'fenced'|'poll-interval-exceeded'|'rebalance-in-progress'|'coordinator-changed'|null,
+ *   sentOwnership: number|undefined, sentGeneration: number|undefined,
+ *   sentMembership: number|undefined }|null}
+ */
+const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
+  if (!PATH_VALUES.has(path)) {
+    throw new Error(`Unknown rebalance path "${path}"`)
+  }
+
+  if (kind === 'manual') {
+    return null
+  }
+
+  let matched = null
+  let ownershipToken
+  let generation
+  let membershipRevision
+  let heartbeatFatal = false
+  walkAttributedCauses(error, (cause) => {
+    if (ownershipToken === undefined && cause[SENT_OWNERSHIP] != null) {
+      ownershipToken = cause[SENT_OWNERSHIP]
+    }
+    if (generation === undefined && cause[SENT_GENERATION] != null) {
+      generation = cause[SENT_GENERATION]
+    }
+    if (membershipRevision === undefined && cause[SENT_MEMBERSHIP] != null) {
+      membershipRevision = cause[SENT_MEMBERSHIP]
+    }
+    if (isDirectHeartbeatFatal(cause)) {
+      heartbeatFatal = true
+    }
+    if (!matched) {
+      const decision = rebalanceActionOnLayer(cause, path, { kind })
+      if (decision.action !== null || cause.code === COORDINATOR_LOAD_IN_PROGRESS) {
+        matched = {
+          error: cause,
+          ...decision,
+          reason: rebalanceReasonOnLayer(cause, { kind }),
+        }
+      }
+    }
+    if (matched && kind === 'consumer' && !matched.fatal && heartbeatFatal) {
+      matched.fatal = true
+      if (matched.action !== 'lost') {
+        matched.action = 'lost'
+        matched.clearsMemberId = false
+        matched.reason = 'lost'
+      }
+    }
+    return null
+  })
+
+  return matched
+    ? {
+        ...matched,
+        heartbeatFatal,
+        sentOwnership: ownershipToken,
+        sentGeneration: generation,
+        sentMembership: membershipRevision,
+      }
+    : null
+}
+
+const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
+  const resolved = resolveRebalanceAction(error, path, { kind })
+  return resolved
+    ? { action: resolved.action, fatal: resolved.fatal, clearsMemberId: resolved.clearsMemberId }
+    : { action: null, fatal: false, clearsMemberId: false }
+}
+
+/**
+ * Finds the consumer request error behind a coordinator outage a handler rethrew, including
+ * through transparent or status-preserving wrappers. Both this consumer's request stamp and the
+ * outage code must sit on the same error object, and any outer or intervening layer carrying a
+ * conflicting status code breaks attribution.
+ * @param {unknown} error what a handler threw
+ * @param {object|undefined} ownership the consumer's membership fence
+ * @returns {{ requestClass: 'commit'|'heartbeat', error: Error }|null} the matched request error
+ *   and outage class, or null when the error is not this consumer's coordinator outage
+ */
+const ownCoordinatorOutage = (error, ownership) => {
+  const owner = ownership && requestOwners.get(ownership)
+  if (!owner) return null
+  return walkAttributedCauses(error, (cause) => {
+    const commitOutage =
+      cause[OFFSET_COMMIT_ORIGIN] === owner &&
+      (cause.code === NOT_COORDINATOR || cause.code === COORDINATOR_LOAD_IN_PROGRESS)
+    const heartbeatOutage = cause[HEARTBEAT_ORIGIN] === owner && cause.code === NOT_COORDINATOR
+    if (commitOutage || heartbeatOutage) {
+      return { requestClass: commitOutage ? 'commit' : 'heartbeat', error: cause }
+    }
+    return null
+  })
+}
+
+/**
+ * Whether a single error layer carries an ownership token that has already been replaced.
+ * @param {object|null|undefined} ownership the run's GroupOwnership
+ * @param {object} cause one error layer in a cause chain
+ * @returns {boolean}
+ */
+const isLayerObsoleteOwnership = (ownership, cause) => {
+  const token = cause[SENT_OWNERSHIP]
+  return Boolean(ownership && token != null && token !== ownership.token())
+}
+
+/**
+ * Whether an error or a compatible attributed layer in its cause chain carries an ownership token
+ * that has already been replaced. Any outer or intervening layer carrying a conflicting status
+ * code breaks attribution, so an independent outer status cannot inherit an old ownership token
+ * from an unrelated inner cause.
+ * @param {unknown} error the error to inspect
+ * @param {object|null|undefined} ownership the run's GroupOwnership
+ * @returns {boolean}
+ */
+const hasObsoleteAttributedOwnership = (error, ownership) => {
+  if (!ownership) return false
+  return (
+    walkAttributedCauses(error, (cause) => {
+      const token = cause[SENT_OWNERSHIP]
+      if (token == null) return null
+      return token !== ownership.token()
+    }) ?? false
+  )
+}
+
+/**
+ * Whether a single error layer itself represents a rebalance-class answer or loading coordinator,
+ * inspecting stamps directly on `cause` rather than walking causes unrestrictedly.
+ * @param {object} cause one error layer in a cause chain
+ * @param {'classic'|'consumer'|'manual'} kind the membership protocol
+ * @returns {boolean}
+ */
+const isDirectRebalanceOrLoading = (cause, kind) => {
+  if (kind === 'manual') return false
+  if (cause.code === COORDINATOR_LOAD_IN_PROGRESS) return true
+  if (isPollIntervalExceeded(cause)) return true
+  if (isDirectDeletedGroupCommit(cause)) return true
+  if (kind === 'consumer' && isDirectConsumerProtocolFatal(cause)) {
+    return true
+  }
+  return isLostMember(cause) || isStaleCoordinator(cause) || isRevoked(cause)
+}
+
+/**
+ * Whether a non-handler loop error is a membership-dependent answer or local authority refusal
+ * whose membership or epoch has been replaced, so a rejoin has already made it moot. Independent
+ * errors (such as `TOPIC_AUTHORIZATION_FAILED` on an automatic commit) are never obsolete merely
+ * because the request carried an earlier ownership token. Ownership, epoch and request-origin
+ * stamps are read directly on each attributed layer so a conflicting status code breaks
+ * attribution end to end.
+ * @param {unknown} error the loop error to inspect
+ * @param {object} group the current consumer group and its membership authority
+ * @returns {boolean} true only for a membership-dependent answer or authority refusal whose
+ *   membership or epoch has been replaced
+ */
+const isObsoleteLoopError = (error, group) => {
+  const { ownership, kind } = group
+  return (
+    walkAttributedCauses(error, (cause) => {
+      const hasOwnershipStamp = cause[SENT_OWNERSHIP] != null
+      const obsoleteOwner = isLayerObsoleteOwnership(ownership, cause)
+      if (cause instanceof KafkaJSCommitFailedError) {
+        return hasOwnershipStamp ? obsoleteOwner : null
+      }
+      if (
+        kind === 'consumer' &&
+        cause.code === STALE_MEMBER_EPOCH &&
+        Boolean(cause[OFFSET_COMMIT_ORIGIN])
+      ) {
+        if (obsoleteOwner) return true
+        const epoch = cause[SENT_GENERATION]
+        const current = group.generationId
+        if (epoch != null && current != null) {
+          return Number(epoch) !== Number(current)
+        }
+        return hasOwnershipStamp ? false : null
+      }
+      if (hasOwnershipStamp && isDirectRebalanceOrLoading(cause, kind)) {
+        return obsoleteOwner
+      }
+      return null
+    }) ?? false
+  )
+}
+
+/**
+ * Finds the consumer operation behind a handler failure, including through transparent or
+ * status-preserving wrappers. Status and scope both matter: an error for another operation can
+ * carry the same status code, and any outer or intervening layer carrying a conflicting status
+ * code breaks attribution.
+ * @param {unknown} error what the handler threw
+ * @param {{ error: Error }|null} verdict the rebalance verdict the failure met, if any
+ * @param {object} group the current group and its membership authority
+ * @returns {{ error: Error, path: string }|'fold'|'stale'|null} a membership result, a consumed
+ *   refusal, an obsolete answer, or an independent failure
+ */
+const handlerRebalanceDisposition = (error, verdict, group) => {
+  const { ownership, kind } = group
+  const owner = ownership && requestOwners.get(ownership)
+  return walkAttributedCauses(error, (cause) => {
+    if (cause === verdict?.error) return 'fold'
+    if (!owner) return null
+    const offsetCommit = cause[OFFSET_COMMIT_ORIGIN] === owner
+    if (
+      cause instanceof KafkaJSCommitFailedError &&
+      (offsetCommit || cause[COMMIT_REFUSAL_ORIGIN] === owner)
+    ) {
+      if (isLayerObsoleteOwnership(ownership, cause)) return 'stale'
+      if (verdict) return 'fold'
+    }
+    const path = offsetCommit
+      ? REBALANCE_PATHS.OFFSET_COMMIT
+      : cause[HEARTBEAT_ORIGIN] === owner
+        ? REBALANCE_PATHS.HEARTBEAT
+        : null
+    if (!path) return null
+    if (kind === 'consumer' && offsetCommit && cause.code === STALE_MEMBER_EPOCH) {
+      const epoch = cause[SENT_GENERATION]
+      const current = group.generationId
+      if (
+        isLayerObsoleteOwnership(ownership, cause) ||
+        (epoch != null && current != null && Number(epoch) !== Number(current))
+      ) {
+        return 'stale'
+      }
+      return null
+    }
+    const { action } = rebalanceActionOnLayer(cause, path, { kind })
+    if (action === 'lost' || action === 'revoked') {
+      if (isLayerObsoleteOwnership(ownership, cause)) return 'stale'
+      return { error: cause, path }
+    }
+    return null
+  })
+}
+
+/**
  * The reason string a rebalance round reports for one error.
  *
  * The consumer-protocol rows follow the coordinator's own vocabulary: an unknown member id and a
@@ -254,14 +647,12 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
  *   null for an error that is not a rebalance at all. `assignment-changed` is never returned: it is
  *   supplied by whoever raises the verdict, because no error describes it
  */
-const rebalanceReason = (error, { kind = 'classic' } = {}) => {
-  if (kind === 'manual') return null
-
+const rebalanceReasonOnLayer = (error, { kind }) => {
   if (isPollIntervalExceeded(error)) {
     return 'poll-interval-exceeded'
   }
 
-  if (isDeletedGroupCommit(error)) {
+  if (isDirectDeletedGroupCommit(error)) {
     return 'lost'
   }
 
@@ -270,7 +661,7 @@ const rebalanceReason = (error, { kind = 'classic' } = {}) => {
       return 'fenced'
     }
 
-    if (isConsumerProtocolFatal(error)) {
+    if (isDirectConsumerProtocolFatal(error)) {
       return 'lost'
     }
   }
@@ -288,6 +679,11 @@ const rebalanceReason = (error, { kind = 'classic' } = {}) => {
   }
 
   return null
+}
+
+const rebalanceReason = (error, { kind = 'classic' } = {}) => {
+  if (kind === 'manual') return null
+  return walkAttributedCauses(error, (cause) => rebalanceReasonOnLayer(cause, { kind }))
 }
 
 /**
@@ -353,7 +749,7 @@ const joinDeadlineError = ({ rebalanceTimeoutMs }) => {
  * @param {Error} error
  * @returns {boolean} whether the error is a round's join deadline (see `joinDeadlineError`)
  */
-const isJoinDeadline = (error) => error.type === 'JOIN_DEADLINE_EXCEEDED'
+const isJoinDeadline = (error) => error?.type === 'JOIN_DEADLINE_EXCEEDED'
 
 /**
  * The cluster cannot speak the new group protocol: it answered UNSUPPORTED_VERSION to a heartbeat,
@@ -444,20 +840,73 @@ const obsoleteOwnership = (ownership, error) => {
 }
 
 /**
+ * Reads the membership ownership token for a verdict without re-walking past its resolved cause
+ * boundary. Classified verdicts carry `sentOwnership` (`number` or `null`); synthetic verdicts
+ * that omit it fall back to reading the stamp from `verdict.error`.
+ * @param {{ error?: Error, sentOwnership?: number|null }|null|undefined} verdict
+ * @returns {number|null|undefined}
+ */
+const verdictOwnership = (verdict) =>
+  verdict && verdict.sentOwnership !== undefined
+    ? verdict.sentOwnership
+    : sentOwnership(verdict?.error)
+
+/**
+ * Whether a verdict belongs to a membership already replaced. Classified verdicts use their
+ * carried bounded attribution (`sentOwnership`); synthetic verdicts fall back to `verdict.error`.
+ * @param {object|null|undefined} ownership the run's GroupOwnership
+ * @param {{ error?: Error, sentOwnership?: number|null }|null|undefined} verdict
+ * @returns {boolean} true only for a stamped obsolete verdict
+ */
+const isObsoleteVerdict = (ownership, verdict) => {
+  const token = verdictOwnership(verdict)
+  return Boolean(ownership && token != null && token !== ownership.token())
+}
+
+/**
+ * Reads the classic membership revision for a verdict without re-walking past its resolved cause
+ * boundary. Classified verdicts carry `sentMembership` (`number` or `null`); synthetic verdicts
+ * that omit it fall back to reading the stamp from `verdict.error`.
+ * @param {{ error?: Error, sentMembership?: number|null }|null|undefined} verdict
+ * @returns {number|null|undefined}
+ */
+const verdictMembership = (verdict) =>
+  verdict && verdict.sentMembership !== undefined
+    ? verdict.sentMembership
+    : sentMembership(verdict?.error)
+
+/**
  * Learns a path-aware loss before cleanup or a retry can await anything.
  * @param {object|null} ownership the consumer's membership fence
  * @param {Error} error the original, stamped operation error
  * @param {string} path one of REBALANCE_PATHS
  * @param {'classic'|'consumer'|'manual'} kind the assignment protocol
+ * @param {{ kind?: string, error?: Error, sentOwnership?: number|null, sentGeneration?: number|null }} [verdict]
+ *   already-bounded verdict, when available, so ownership loss does not re-walk past the original bound
  * @returns {boolean} whether this current operation learned a path-aware loss
  */
-const learnOwnershipLoss = (ownership, error, path, kind) => {
-  if (!ownership || obsoleteOwnership(ownership, error)) return false
-  if (rebalanceAction(error, path, { kind }).action === 'lost') {
-    ownership.lose(error, sentOwnership(error) ?? ownership.token())
+const learnOwnershipLoss = (ownership, error, path, kind, verdict) => {
+  if (!ownership) return false
+  if (verdict) {
+    if (verdict.kind !== 'lost' || isObsoleteVerdict(ownership, verdict)) {
+      return false
+    }
+    ownership.lose(verdict.error, verdictOwnership(verdict) ?? ownership.token(), verdict)
     return true
   }
-  return false
+  const resolved = resolveRebalanceAction(error, path, { kind })
+  if (
+    resolved?.action !== 'lost' ||
+    (resolved.sentOwnership != null && resolved.sentOwnership !== ownership.token())
+  ) {
+    return false
+  }
+  ownership.lose(resolved.error, resolved.sentOwnership ?? ownership.token(), {
+    kind: 'lost',
+    error: resolved.error,
+    sentGeneration: resolved.sentGeneration ?? null,
+  })
+  return true
 }
 
 /**
@@ -472,7 +921,8 @@ const learnOwnershipLoss = (ownership, error, path, kind) => {
 const isStaleMembershipVerdict = (verdict, kind, generationId) => {
   if (verdict.kind !== 'lost' || isFencedInstance(verdict.error)) return false
   if (kind === 'consumer' || kind === 'manual') return false
-  const sentUnder = sentGeneration(verdict.error)
+  const sentUnder =
+    verdict.sentGeneration !== undefined ? verdict.sentGeneration : sentGeneration(verdict.error)
   return generationId != null && sentUnder != null && sentUnder !== generationId
 }
 
@@ -490,8 +940,21 @@ module.exports = {
   isStaleMembershipVerdict,
   isFatalTopicError,
   REBALANCE_PATHS,
+  walkAttributedCauses,
+  resolveRebalanceAction,
   rebalanceAction,
   rebalanceReason,
+  handlerRebalanceDisposition,
+  ownCoordinatorOutage,
+  attributedOffsetCommit,
+  hasObsoleteAttributedOwnership,
+  isObsoleteLoopError,
+  markHandlerCrash,
+  isHandlerCrash,
+  markMembershipCrashFatal,
+  membershipCrashFatal,
+  stampCommitRefusal,
+  stampHeartbeat,
   isConsumerProtocolFatal,
   stampHeartbeatFatal,
   isHeartbeatFatal,
@@ -511,5 +974,8 @@ module.exports = {
   stampMembership,
   sentMembership,
   obsoleteOwnership,
+  verdictOwnership,
+  verdictMembership,
+  isObsoleteVerdict,
   learnOwnershipLoss,
 }
