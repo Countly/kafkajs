@@ -54,10 +54,53 @@ const storeLength = (buffer) =>
     : arrayBufferLength.call(buffer)
 
 /**
+ * Whether `view` can currently be read without throwing: false when its backing store is detached
+ * or shrunk so the view lies out of bounds.
+ * @param {Buffer} view
+ * @returns {boolean}
+ */
+const isReadableView = (view) => {
+  try {
+    atOf.call(view, Infinity)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Wraps a readable Buffer in a fresh fixed-length Buffer view over the same bytes, without reading
+ * own properties of the view or its backing store.
+ * @param {Buffer} view
+ * @returns {Buffer}
+ */
+const fixedView = (view) => {
+  const copy = new Uint8Array(bufferOf.call(view), byteOffsetOf.call(view), lengthOf.call(view))
+  Object.setPrototypeOf(copy, Buffer.prototype)
+  return copy
+}
+
+/**
+ * Creates a permanently detached Buffer view whose backing store can never become readable again.
+ * @returns {Buffer}
+ */
+const detachedBuffer = () => {
+  const store = new ArrayBuffer(1)
+  const view = new Uint8Array(store, 0, 1)
+  Object.setPrototypeOf(view, Buffer.prototype)
+  structuredClone(store, { transfer: [store] })
+  return view
+}
+
+/** Permanently detached sentinel replacing unowned views already unreadable at capture or join. */
+const REVOKED_BUFFER = detachedBuffer()
+OWNED_BUFFERS.add(REVOKED_BUFFER)
+
+/**
  * Captures the extent of a Buffer in a library-owned fixed view without reading own properties of
- * the view or its backing store. An already owned view is returned as-is, and a view whose store
- * is already detached or out of bounds is returned untouched so its revoked state is preserved
- * rather than rewrapped into an empty view.
+ * the view or its backing store. An already owned view is returned as-is so its captured extent
+ * survives a transient shrink; an unowned view whose store is already detached or out of bounds is
+ * replaced with a permanently detached sentinel so a later regrow cannot expose uncharged bytes.
  * @param {Buffer} view
  * @returns {Buffer}
  */
@@ -65,16 +108,22 @@ const ownedBuffer = (view) => {
   if (OWNED_BUFFERS.has(view)) {
     return view
   }
-  try {
-    atOf.call(view, Infinity)
-  } catch {
-    return view
+  if (!isReadableView(view)) {
+    return REVOKED_BUFFER
   }
-  const copy = new Uint8Array(bufferOf.call(view), byteOffsetOf.call(view), lengthOf.call(view))
-  Object.setPrototypeOf(copy, Buffer.prototype)
+  const copy = fixedView(view)
   OWNED_BUFFERS.add(copy)
   return copy
 }
+
+/**
+ * Creates a fresh, unbranded Buffer view over the same bytes for user-facing callbacks such as a
+ * custom partitioner, so no view in `OWNED_BUFFERS` ever escapes the producer. Returns a fresh
+ * detached Buffer when `view` is currently detached or out of bounds.
+ * @param {Buffer} view
+ * @returns {Buffer}
+ */
+const routingBuffer = (view) => (isReadableView(view) ? fixedView(view) : detachedBuffer())
 
 /**
  * Java's `ByteUtils.sizeOfVarint` of a length: the bytes of its zigzag varint.
@@ -360,11 +409,11 @@ class SendCopy {
       return
     }
     const owned = ownedBuffer(view)
-    if (!OWNED_BUFFERS.has(owned) || !pinsStore(owned)) {
+    if (!isReadableView(owned) || !pinsStore(owned)) {
       container[key] = owned
       return
     }
-    const { length } = owned
+    const length = lengthOf.call(owned)
     this.#slots ??= []
     this.#slots.push(container, key, owned, length)
     this.#bytes += length
@@ -578,6 +627,7 @@ module.exports = {
   SendCharge,
   SendCopy,
   ownedBuffer,
+  routingBuffer,
   varintSize,
   framing,
   topicFraming,

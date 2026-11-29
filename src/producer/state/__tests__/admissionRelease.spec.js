@@ -1784,6 +1784,56 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await producer.disconnect()
   })
 
+  test('an initially out-of-bounds length-tracking or fixed Buffer that regrows before linger expires is still refused as changed-size without copying uncharged bytes', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      bufferMemory: 8192,
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const trackingStore = new ArrayBuffer(32768, { maxByteLength: 32768 })
+    const trackingView = new Uint8Array(trackingStore, 4)
+    Object.setPrototypeOf(trackingView, Buffer.prototype)
+    trackingStore.resize(2)
+
+    const trackingSend = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: trackingView }] })
+    )
+    await flushAll()
+    trackingStore.resize(32768)
+    trackingView.fill(0x61)
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(trackingSend.state).toBe('rejected')
+    expect(trackingSend.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(trackingSend.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(calls).toHaveLength(0)
+
+    const fixedStore = new ArrayBuffer(32768, { maxByteLength: 32768 })
+    const fixedView = new Uint8Array(fixedStore, 4, 32760)
+    Object.setPrototypeOf(fixedView, Buffer.prototype)
+    fixedStore.resize(2)
+
+    const fixedSend = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: fixedView }] })
+    )
+    await flushAll()
+    fixedStore.resize(32768)
+    fixedView.fill(0x62)
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(fixedSend.state).toBe('rejected')
+    expect(fixedSend.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(fixedSend.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(calls).toHaveLength(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
   test('splitting a batch with a wrapped Buffer view or a revoked Buffer retires head and tail independently and releases all reservations and topic pins', async () => {
     const wrapped = Buffer.allocUnsafeSlow(100).fill(0x77)
     Object.defineProperty(wrapped, 'copy', {

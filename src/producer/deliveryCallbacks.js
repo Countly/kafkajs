@@ -1,7 +1,7 @@
 const { AsyncLocalStorage } = require('node:async_hooks')
 const { types } = require('node:util')
 const { KafkaJSNonRetriableError } = require('../errors')
-const { ownedBuffer } = require('./state/recordSize')
+const { routingBuffer } = require('./state/recordSize')
 
 /** Preserves native Error throws without reflective checks and normalizes non-Error throws. */
 const codecError = (error) =>
@@ -10,14 +10,14 @@ const codecError = (error) =>
     : new Error('A custom codec threw a non-Error value', { cause: error })
 
 /** Copies the Buffer view while keeping its shared bytes. */
-const routingValue = (value) => (Buffer.isBuffer(value) ? ownedBuffer(value) : value)
+const routingValue = (value) => (Buffer.isBuffer(value) ? routingBuffer(value) : value)
 
 /** Isolates a custom partitioner's record, including repeated header values. */
 const routingRecord = (message) => {
   const { headers } = message
   const copy = { ...message }
-  if (Buffer.isBuffer(copy.key)) copy.key = ownedBuffer(copy.key)
-  if (Buffer.isBuffer(copy.value)) copy.value = ownedBuffer(copy.value)
+  if (Buffer.isBuffer(copy.key)) copy.key = routingBuffer(copy.key)
+  if (Buffer.isBuffer(copy.value)) copy.value = routingBuffer(copy.value)
   if (headers != null) {
     const headerCopy = { ...headers }
     for (const name of Object.keys(headerCopy)) {
