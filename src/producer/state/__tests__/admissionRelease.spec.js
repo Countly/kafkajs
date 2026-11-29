@@ -1857,7 +1857,10 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await flushAll()
 
     expect(proxied.state).toBe('rejected')
-    expect(proxied.value).toBeInstanceOf(TypeError)
+    expect(proxied.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(proxied.value.message).toContain(
+      `Invalid message for topic "${TOPIC}": its value must be`
+    )
     expect(healthy.state).toBe('pending')
     expect(calls).toHaveLength(0)
 
@@ -1879,8 +1882,82 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       message.value = new Proxy(Buffer.from('a'), {})
     })
     expect(fixture.changed.state).toBe('rejected')
-    expect(fixture.changed.value).toBeInstanceOf(TypeError)
+    expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(fixture.changed.value.message).toContain(
+      `Invalid message for topic "${TOPIC}": its value must be`
+    )
     await expectEarlierWrittenAlone(fixture)
+  })
+
+  test('a Uint16Array with Buffer.prototype is rejected before copying, admission or adoption and leaves a healthy coalesced send deliverable', async () => {
+    const smallU16 = new Uint16Array(new ArrayBuffer(8), 0, 2)
+    smallU16.set([0x6162, 0x6364])
+    Object.setPrototypeOf(smallU16, Buffer.prototype)
+    const largeU16 = new Uint16Array(new ArrayBuffer(32768), 0, 2)
+    largeU16.set([0x6566, 0x6768])
+    Object.setPrototypeOf(largeU16, Buffer.prototype)
+
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const healthy = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'healthy' }] })
+    )
+    await flushAll()
+
+    const smallSend = watch(
+      producer.send({
+        topic: TOPIC,
+        messages: [{ partition: 0, value: smallU16 }],
+      })
+    )
+    const largeSend = watch(
+      producer.send({
+        topic: TOPIC,
+        messages: [{ partition: 0, value: largeU16 }],
+      })
+    )
+    await flushAll()
+
+    for (const rejected of [smallSend, largeSend]) {
+      expect(rejected.state).toBe('rejected')
+      expect(rejected.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(rejected.value.message).toContain(
+        `Invalid message for topic "${TOPIC}": its value must be`
+      )
+    }
+    expect(healthy.state).toBe('pending')
+    expect(calls).toHaveLength(0)
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(healthy.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['healthy'])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+
+    for (const view of [smallU16, largeU16]) {
+      const fixture = await shareBatch((message) => {
+        message.value = view
+      })
+      expect(fixture.changed.state).toBe('rejected')
+      expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(fixture.changed.value.message).toContain(
+        `Invalid message for topic "${TOPIC}": its value must be`
+      )
+      await expectEarlierWrittenAlone(fixture)
+    }
   })
 
   test('splitting a batch with a wrapped Buffer view or a revoked Buffer retires head and tail independently and releases all reservations and topic pins', async () => {

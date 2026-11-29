@@ -10,7 +10,9 @@ const {
   share,
   chargeOf,
   varintSize,
+  SendCharge,
   SendCopy,
+  isGenuineBuffer,
   ownedBuffer,
   routingBuffer,
 } = require('../recordSize')
@@ -476,6 +478,40 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(exposed).not.toBe(owned)
     expect(Buffer.isBuffer(exposed)).toBe(true)
     expect(() => exposed.at(Infinity)).toThrow(TypeError)
+  })
+
+  test('non-Uint8Array Buffer spoofs and Buffer proxies are rejected by sizing and skipped by ownedBuffer and SendCopy', () => {
+    const proxy = new Proxy(Buffer.from('a'), {})
+    const smallU16 = new Uint16Array(new ArrayBuffer(8), 0, 2)
+    Object.setPrototypeOf(smallU16, Buffer.prototype)
+    const largeU16 = new Uint16Array(new ArrayBuffer(32768), 0, 2)
+    Object.setPrototypeOf(largeU16, Buffer.prototype)
+
+    expect(isGenuineBuffer(Buffer.from('a'))).toBe(true)
+    expect(isGenuineBuffer(proxy)).toBe(false)
+    expect(isGenuineBuffer(smallU16)).toBe(false)
+    expect(isGenuineBuffer(largeU16)).toBe(false)
+    expect(isGenuineBuffer(new Uint8Array(4))).toBe(false)
+    expect(isGenuineBuffer('text')).toBe(false)
+    expect(isGenuineBuffer(null)).toBe(false)
+
+    expect(ownedBuffer(proxy)).toBe(proxy)
+    expect(ownedBuffer(smallU16)).toBe(smallU16)
+    expect(ownedBuffer(largeU16)).toBe(largeU16)
+
+    for (const bad of [proxy, smallU16, largeU16]) {
+      const record = { value: bad }
+      const copies = new SendCopy()
+      copies.note(record, 'value')
+      expect(() => copies.copy()).not.toThrow()
+      expect(record.value).toBe(bad)
+
+      expect(() => wire(record)).toThrow(TypeError)
+      expect(() => held(record)).toThrow(TypeError)
+      expect(() => share(record)).toThrow(TypeError)
+      expect(() => chargeOf([{ topic: TOPIC, messages: [record] }], Infinity)).toThrow(TypeError)
+      expect(() => new SendCharge().add(record)).toThrow(TypeError)
+    }
   })
 
   test("the keys, values and header values of one send, array elements included, land in one copy store; the caller's array keeps its views", () => {

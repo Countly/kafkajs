@@ -24,6 +24,7 @@ const {
   share,
   SendCharge,
   SendCopy,
+  isGenuineBuffer,
   ownedBuffer,
   wire,
   recordsBytes,
@@ -44,7 +45,7 @@ const ENCODABLE = {
  * @param {*} value
  * @returns {boolean} whether the record encoder writes `value` as bytes
  */
-const isBytes = (value) => typeof value === 'string' || Buffer.isBuffer(value)
+const isBytes = (value) => typeof value === 'string' || isGenuineBuffer(value)
 
 /**
  * @param {*} headers
@@ -442,11 +443,11 @@ const ownedRecord = (message, copies) => {
   return record
 }
 
-/** Replaces each Buffer in a batch record with a fixed-length producer-owned view. */
+/** Replaces each genuine Buffer in a batch record with a fixed-length producer-owned view. */
 const OWN_BUFFERS = {
   note(container, key) {
     const view = container[key]
-    if (Buffer.isBuffer(view)) {
+    if (isGenuineBuffer(view)) {
       container[key] = ownedBuffer(view)
     }
   },

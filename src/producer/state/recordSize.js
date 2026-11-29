@@ -45,6 +45,14 @@ const sharedBufferLength = Object.getOwnPropertyDescriptor(
 const OWNED_BUFFERS = new WeakSet()
 
 /**
+ * Whether `value` is a genuine `Buffer` backed by `Uint8Array` internal slots, rather than a
+ * `Proxy` or another typed-array view whose prototype was set to `Buffer.prototype`.
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isGenuineBuffer = (value) => Buffer.isBuffer(value) && types.isUint8Array(value)
+
+/**
  * @param {ArrayBuffer|SharedArrayBuffer} buffer
  * @returns {number} the backing store's length, without reading its properties
  */
@@ -110,7 +118,7 @@ const ownedBuffer = (view) => {
   if (OWNED_BUFFERS.has(view)) {
     return view
   }
-  if (!types.isUint8Array(view)) {
+  if (!isGenuineBuffer(view)) {
     return view
   }
   if (!isReadableView(view)) {
@@ -143,6 +151,7 @@ const varintSize = (length) =>
  * @param {string|Buffer|null|undefined} field one the encoder accepts
  * @param {{ buffer(view: Buffer): void }} tally told about the field when it is a Buffer
  * @returns {number} its bytes, UTF-8 for a string; -1 for null or absent
+ * @throws {TypeError} when `field` is not null, absent, a string or a genuine Buffer
  */
 const bytesOf = (field, tally) => {
   if (field == null) {
@@ -150,6 +159,9 @@ const bytesOf = (field, tally) => {
   }
   if (typeof field === 'string') {
     return Buffer.byteLength(field)
+  }
+  if (!isGenuineBuffer(field)) {
+    throw new TypeError('Record binary field must be a Buffer')
   }
   tally.buffer(field)
   return lengthOf.call(field)
@@ -410,7 +422,7 @@ class SendCopy {
    */
   note(container, key) {
     const view = container[key]
-    if (!Buffer.isBuffer(view)) {
+    if (!isGenuineBuffer(view)) {
       return
     }
     const owned = ownedBuffer(view)
@@ -631,6 +643,7 @@ module.exports = {
   chargeOf,
   SendCharge,
   SendCopy,
+  isGenuineBuffer,
   ownedBuffer,
   routingBuffer,
   varintSize,
