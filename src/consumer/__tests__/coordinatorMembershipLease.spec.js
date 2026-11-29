@@ -1093,6 +1093,8 @@ describe('Consumer > coordinator membership lease', () => {
 
     let registry = null
     let membershipLookup = null
+    let oldMembershipLease = null
+    let oldMembershipLeaseReleased = false
     let trackingRetry = false
     let membershipEnsureCallsDuringRetry = 0
     const standaloneLeasesDuringRetry = []
@@ -1108,6 +1110,9 @@ describe('Consumer > coordinator membership lease', () => {
     })
     const originalRelease = CoordinatorRegistry.prototype.releaseLease
     jest.spyOn(CoordinatorRegistry.prototype, 'releaseLease').mockImplementation(function (lease) {
+      if (oldMembershipLease && lease === oldMembershipLease && lease.active) {
+        oldMembershipLeaseReleased = true
+      }
       if (trackingRetry && standaloneLeasesDuringRetry.includes(lease) && lease?.active) {
         releasedStandaloneLeases.push(lease)
       }
@@ -1149,7 +1154,8 @@ describe('Consumer > coordinator membership lease', () => {
       'consumer run'
     )
     await settle(() => handled > 0, 'message handled')
-    expect(membershipLookup?.lease?.active).toBe(true)
+    oldMembershipLease = membershipLookup?.lease
+    expect(oldMembershipLease?.active).toBe(true)
 
     // Hold a public committed() OffsetFetch response, then stop the consumer completely.
     const heldFetch = scripted.schedule.hold({ api: 'OffsetFetch' })
@@ -1157,14 +1163,18 @@ describe('Consumer > coordinator membership lease', () => {
     await settle(() => heldFetch.call != null, 'held OffsetFetch')
 
     await drive(consumer.stop(), 'stop consumer while committed read is in flight')
+    // Graceful stop logically releases the membership owner immediately while deferring physical
+    // lease release until the already-admitted OffsetFetch settles.
     expect(membershipLookup.released).toBe(true)
     expect(membershipLookup.lease).toBeNull()
-    expect(registry.slots.size).toBe(0)
-    expect(registry.transports.size).toBe(0)
+    expect(membershipLookup.currentBinding).toBeNull()
+    expect(oldMembershipLease.active).toBe(true)
+    expect(oldMembershipLeaseReleased).toBe(false)
 
     // Release the held response with a retriable error so the read retries after stop:
-    // the retired membership owner must open ZERO new membership leases, and the standalone
-    // fallback lease must be acquired and released cleanly in finally when the read settles.
+    // the old membership lease is physically released when the held attempt settles, the retired
+    // membership owner opens ZERO new membership leases, and the standalone fallback lease is
+    // acquired and released cleanly in finally when the read settles.
     trackingRetry = true
     heldFetch.release({
       groupId: GROUP,
@@ -1180,11 +1190,15 @@ describe('Consumer > coordinator membership lease', () => {
     })
     const rows = await drive(reading, 'committed read retry after stop')
     expect(rows).toEqual([{ topic: TOPIC, partition: 0, offset: '0', metadata: null }])
+    expect(oldMembershipLease.active).toBe(false)
+    expect(oldMembershipLeaseReleased).toBe(true)
     expect(membershipEnsureCallsDuringRetry).toBe(0)
     expect(standaloneLeasesDuringRetry).toHaveLength(1)
+    expect(standaloneLeasesDuringRetry[0]).not.toBe(oldMembershipLease)
     expect(standaloneLeasesDuringRetry[0].active).toBe(false)
     expect(releasedStandaloneLeases).toEqual(standaloneLeasesDuringRetry)
     expect(membershipLookup.lease).toBeNull()
+    expect(membershipLookup.currentBinding).toBeNull()
     expect(registry.slots.size).toBe(0)
     expect(registry.transports.size).toBe(0)
 

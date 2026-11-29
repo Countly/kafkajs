@@ -656,8 +656,8 @@ module.exports = class CoordinatorRegistry {
         const toRevoke = []
         const delayCancelers = []
         for (const other of slot.activeAttempts) {
-          if (other === attempt || other.settled) continue
-          other.supersededBy = attempt
+          if (other === attempt || other.settled || other.cancelled || other.supersededBy) continue
+          this.supersedeAttempt(other, attempt)
           if (other.delayCancelers && other.delayCancelers.size > 0) {
             delayCancelers.push(other.delayCancelers)
           }
@@ -759,11 +759,9 @@ module.exports = class CoordinatorRegistry {
           try {
             await this.ensureTransportConnected(binding.transport)
           } catch (setupError) {
+            this.invalidateSlotBinding(slot, binding, setupError)
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
-            }
-            if (this.canPublish(attempt, probe)) {
-              this.invalidateSlotBinding(slot, binding, setupError)
             }
             throw setupError
           }
@@ -1212,23 +1210,56 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
-   * Waits for a shared discovery attempt while tracking its active waiters so that when every
-   * caller leaves before the attempt settles, the abandoned discovery stops retrying and dialing.
+   * Waits for a shared discovery attempt while tracking its active waiters across supersession
+   * chains so that a winning attempt stays alive while any direct or inherited caller remains, and
+   * is cancelled promptly once every caller across the chain has left.
    * @private
    */
   async waitForAttempt(attempt, options) {
-    attempt.waiters += 1
+    this.updateAttemptWaiters(attempt, 1)
     try {
       return await this.waitForShared(attempt.promise, options)
     } finally {
-      attempt.waiters -= 1
-      if (attempt.waiters === 0 && !attempt.settled && !attempt.supersededBy) {
-        this.cancelAttempt(
-          attempt,
-          new KafkaJSConnectionError(
-            `Coordinator discovery for ${attempt.slot.roleSpace} "${attempt.slot.key}" was abandoned`
+      this.updateAttemptWaiters(attempt, -1)
+    }
+  }
+
+  /**
+   * Links `other` as superseded by `winner` and forwards `other`'s live waiter count onto the
+   * winning chain immediately so cancelling `winner`'s own direct callers cannot cancel `winner`
+   * while `other` still has live callers.
+   * @private
+   */
+  supersedeAttempt(other, winner) {
+    if (other.supersededBy) return
+    other.supersededBy = winner
+    if (other.waiters > 0) {
+      this.updateAttemptWaiters(winner, other.waiters)
+    }
+  }
+
+  /**
+   * Applies a waiter count delta along `attempt`'s supersession chain up to the current root
+   * attempt, cancelling the root if its effective waiter count drops to zero before it settles.
+   * @private
+   */
+  updateAttemptWaiters(attempt, delta) {
+    if (!attempt || delta === 0) return
+    let current = attempt
+    while (current) {
+      current.waiters += delta
+      if (current.supersededBy) {
+        current = current.supersededBy
+      } else {
+        if (current.waiters === 0 && !current.settled) {
+          this.cancelAttempt(
+            current,
+            new KafkaJSConnectionError(
+              `Coordinator discovery for ${current.slot.roleSpace} "${current.slot.key}" was abandoned`
+            )
           )
-        )
+        }
+        break
       }
     }
   }

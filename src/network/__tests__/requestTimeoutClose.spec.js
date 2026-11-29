@@ -696,6 +696,7 @@ describe('Failure removal across delayed reactions', () => {
       })
       const findRequests = () =>
         h.seam.requests().filter((request) => request.api === 'FindCoordinator')
+      const rpcRequests = () => h.seam.requests().filter((request) => request.api === api)
       try {
         await protocol.connect()
         Object.assign(protocol, { memberId: 'member-1', generationId: 3 })
@@ -703,29 +704,52 @@ describe('Failure removal across delayed reactions', () => {
         const firstBinding = protocol.coordinatorLookup.currentBinding
         const firstCoordinator = protocol.coordinator
         expect(firstBinding).not.toBeNull()
+        expect(firstBinding).toMatchObject({ nodeId: 1, host: 'old', port: 9093 })
         expect(firstCoordinator).toBe(firstBinding.transport.broker)
+        expect(firstCoordinator).not.toBe(h.old)
         expect(firstCoordinator.isConnected()).toBe(true)
         expect(findRequests()).toHaveLength(1)
+        const [firstRpc] = rpcRequests()
+        expect(firstRpc).toBeDefined()
+        expect(firstRpc.node).toBe(1)
         // A leave forgets the member id; the second send needs it again.
         protocol.memberId = 'member-1'
 
+        // Removing the ordinary broker node leaves the dedicated coordinator route intact.
         h.cluster.removeBroker({
           host: 'old',
           port: 9093,
           source: { broker: h.old, generation: h.old.connectionPool.generation },
         })
         expect(h.old.retired).toBe(true)
+        expect(protocol.coordinatorLookup.currentBinding).toBe(firstBinding)
+        expect(firstBinding.active).toBe(true)
+        expect(firstBinding.transport.retired).toBe(false)
+        expect(firstCoordinator.retired).toBe(false)
+        expect(firstCoordinator.isConnected()).toBe(true)
+
+        // Retiring the dedicated coordinator transport triggers rediscovery and a fresh socket.
         h.cluster.coordinatorRegistry.retireTransport(firstBinding.transport, { drainTimeout: 0 })
+        expect(firstBinding.transport.retired).toBe(true)
         expect(firstCoordinator.retired).toBe(true)
 
         await expect(send(protocol)).resolves.toBeUndefined()
         expect(findRequests()).toHaveLength(2)
-        expect(protocol.coordinator).toBe(
-          protocol.coordinatorLookup.currentBinding.transport.broker
-        )
+        const secondBinding = protocol.coordinatorLookup.currentBinding
+        expect(secondBinding).not.toBeNull()
+        expect(secondBinding).not.toBe(firstBinding)
+        expect(secondBinding).toMatchObject({ nodeId: 1, host: 'old', port: 9093 })
+        expect(secondBinding.transport).not.toBe(firstBinding.transport)
+        expect(protocol.coordinator).toBe(secondBinding.transport.broker)
         expect(protocol.coordinator).not.toBe(firstCoordinator)
+        expect(protocol.coordinator).not.toBe(h.old)
         expect(protocol.coordinator.isConnected()).toBe(true)
-        expect(h.seam.requests().filter((request) => request.api === api)).toHaveLength(2)
+
+        const rpcs = rpcRequests()
+        expect(rpcs).toHaveLength(2)
+        expect(rpcs[0].node).toBe(1)
+        expect(rpcs[1].node).toBe(1)
+        expect(rpcs[1].generation).toBeGreaterThan(rpcs[0].generation)
       } finally {
         protocol.coordinatorLookup.release()
         jest.restoreAllMocks()

@@ -456,9 +456,22 @@ const runLifecycleCell = async (cell) => {
     const lastCommit = manager?.lastCommit
     const token = group.ownership.token()
     const writeCount = writes.length
+    const published = []
+    if (group.operations) {
+      const publish = group.operations.publish
+      spies.push(
+        jest
+          .spyOn(group.operations, 'publish')
+          .mockImplementation(function (ticket, topic, partition, offset) {
+            published.push({ topic, partition, offset })
+            return publish.call(this, ticket, topic, partition, offset)
+          })
+      )
+    }
     const framesBefore = scripted
       .requests()
       .filter((record) => record.api === 'OffsetCommit').length
+    const answeredBefore = scripted.tally('OffsetCommit', 'answered')
     const terminal = ['stop', 'disconnect', 'force'].includes(cell.event)
     const learnedLoss = cell.event === 'poll-expiry'
     let event
@@ -524,9 +537,21 @@ const runLifecycleCell = async (cell) => {
       const runStopped =
         ['stop', 'disconnect', 'crash'].includes(cell.event) && cell.boundary.startsWith('commit:')
       if (runStopped) {
-        // Any admitted commit still completes, and only after its frame was answered.
+        // Any admitted commit still completes gracefully, including static classic lookups held
+        // across stop/disconnect/crash, and only after its frame is answered and published.
         expect(operation.error).toBeNull()
-        expect(offsetCommits().length).toBeGreaterThan(0)
+        const commits = offsetCommits()
+        const expectedNewFrames = cell.boundary === 'commit:answer-held' ? 0 : 1
+        expect(commits.length - framesBefore).toBe(expectedNewFrames)
+        const admittedCommit =
+          expectedNewFrames === 1 ? commits[framesBefore] : commits[commits.length - 1]
+        expect(admittedCommit.fields.topics[0].partitions).toContainEqual(
+          expect.objectContaining({ partition: 0, offset: '1' })
+        )
+        expect(scripted.tally('OffsetCommit', 'answered')).toBe(answeredBefore + 1)
+        expect(published).toContainEqual(
+          expect.objectContaining({ topic: TOPIC, partition: 0, offset: '1' })
+        )
       } else if (cell.event === 'force' && cell.boundary.startsWith('commit:')) {
         expect(operation.error).toMatchObject({ type: 'CONSUMER_STOPPING' })
         expect(manager.lastCommit).toBe(lastCommit)

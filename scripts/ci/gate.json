@@ -4776,6 +4776,7 @@
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry discovery retries, peer fallback, recovery metadata, refusal attribution, malformed answers and Broker spy",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry discovery stops acquiring subsequent cold peers once the last lease releases or a newer attempt supersedes during a held dial",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry final guard blocks writes across authentication and coordinator failure never retires ordinary siblings",
+        "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry keeps a superseding discovery winner alive while older superseded callers remain and cancels once all callers across the chain leave",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry normal resolve coalesces onto eligible physical winner instead of a queued or unwritten failed forced challenger",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry normalizes non-Error, null, and undefined guard throws consistently at early entry, post-encode, and final queue admission",
         "src/cluster/__tests__/coordinatorRegistry.spec.js \u203a Cluster > CoordinatorRegistry per-probe revocation detaches queued retry probes after an earlier write and blocks publication without physical write",
