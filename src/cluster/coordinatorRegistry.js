@@ -1,6 +1,6 @@
 const Broker = require('../broker')
 const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOptions')
-const { checked, sharedSetup, waitOf } = require('../admin/deadline')
+const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/deadline')
 const { isConnectionFailure } = require('../network/connectionFailure')
 const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
@@ -679,6 +679,15 @@ module.exports = class CoordinatorRegistry {
 
     const attemptScope = {
       guard: attemptGuard,
+      own: (cleanup) => {
+        const refusal = attemptGuard()
+        if (refusal) {
+          cleanup(refusal)
+          return () => {}
+        }
+        attempt.delayCancelers.add(cleanup)
+        return () => attempt.delayCancelers.delete(cleanup)
+      },
       wait: (run) => run(),
       delay: (ms) =>
         new Promise((resolve, reject) => {
@@ -786,9 +795,13 @@ module.exports = class CoordinatorRegistry {
               retryCount,
               retryTime,
             })
-            await this.cluster.refreshMetadataBestEffort()
+            await withDiscoveryScope(attemptScope, () => this.cluster.refreshMetadataBestEffort())
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
+            }
+            const recoveryRefusal = attemptGuard()
+            if (recoveryRefusal) {
+              return bail(recoveryRefusal)
             }
             throw error
           }

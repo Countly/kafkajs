@@ -1,4 +1,5 @@
 const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../errors')
+const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const ConnectionPool = require('../network/connectionPool')
 
 /** `[host]:port` or `host:port`, the host holding no colon and no bracket in the second form. */
@@ -124,13 +125,15 @@ module.exports = ({
     }
   }
 
-  const getBrokers = async () => {
+  const getBrokers = async (guard) => {
     let list
 
     if (typeof brokers === 'function') {
       try {
         list = await brokers()
       } catch (e) {
+        const refusal = evaluateGuard(guard)
+        if (refusal) throw refusal
         const wrappedError = new KafkaJSConnectionError(
           `Failed to connect: "config.brokers" threw: ${e.message}`
         )
@@ -141,7 +144,9 @@ module.exports = ({
       list = brokers
     }
 
+    throwIfRefused(guard)
     validateBrokers(list)
+    throwIfRefused(guard)
 
     bootstrapEndpoints = new Set(
       list.map((text, at) => {
@@ -293,9 +298,11 @@ module.exports = ({
       if (read === gatedReads) gatedList = list
       return [...new Set(list.map((text, at) => parseBroker(text, at).host))]
     },
-    build: async ({ host, port, rack, role, poolSize } = {}) => {
+    build: async ({ host, port, rack, role, poolSize } = {}, { guard } = {}) => {
+      throwIfRefused(guard)
       if (!host) {
-        const list = gatedList ?? (await getBrokers())
+        const list = gatedList ?? (await getBrokers(guard))
+        throwIfRefused(guard)
         gatedList = null
 
         const at = index++ % list.length

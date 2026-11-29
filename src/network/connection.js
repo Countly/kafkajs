@@ -1,7 +1,7 @@
 const { currentDeadline, sharedSetup } = require('../admin/deadline')
 const { isNativeError } = require('util').types
 const describeThrown = require('./describeThrown')
-const { throwIfRefused } = require('./evaluateGuard')
+const { evaluateGuard, throwIfRefused } = require('./evaluateGuard')
 const createSocket = require('./socket')
 const { detachSocket } = createSocket
 const createRequest = require('../protocol/request')
@@ -349,13 +349,28 @@ module.exports = class Connection {
      */
     this[PRIVATE.AUTHENTICATE] = (options) => this.authenticate(options)
 
-    this[PRIVATE.CONNECT] = sharedPromiseTo(async (supplied) => {
+    this[PRIVATE.CONNECT] = sharedPromiseTo(async (supplied, preDialGuard, preDialCancel) => {
       if (!supplied && this.connectionStatus === CONNECTION_STATUS.CONNECTED) return true
       const attempt = supplied || this.beginSetup()
       this.setupAttempt = attempt
       try {
-        if (attempt.waitMs() > 0) await attempt.wait()
-        else attempt.assertCurrent()
+        if (attempt.waitMs() > 0) {
+          const unown = preDialCancel?.((error) => {
+            if (attempt.deadline === Infinity) attempt.cancel(error)
+          })
+          try {
+            await attempt.wait()
+          } finally {
+            unown?.()
+          }
+        } else {
+          attempt.assertCurrent()
+        }
+        const preDialRefusal = evaluateGuard(preDialGuard)
+        if (preDialRefusal) {
+          attempt.cancel(preDialRefusal)
+          throw preDialRefusal
+        }
         attempt.arm((error) => {
           if (this.setupAttempt === attempt) this.failGeneration(error)
         })
@@ -419,10 +434,13 @@ module.exports = class Connection {
    * @returns {Promise<boolean>} socket established within its original budget
    * @throws {KafkaJSConnectionError} on cancellation, expiry or transport failure
    */
-  connect({ attempt } = {}) {
+  connect({ attempt, preDialGuard, preDialCancel } = {}) {
     const operation = currentDeadline()
-    if (operation) return operation.wait(() => sharedSetup(() => this[PRIVATE.CONNECT](attempt)))
-    return this[PRIVATE.CONNECT](attempt)
+    if (operation)
+      return operation.wait(() =>
+        sharedSetup(() => this[PRIVATE.CONNECT](attempt, preDialGuard, preDialCancel))
+      )
+    return this[PRIVATE.CONNECT](attempt, preDialGuard, preDialCancel)
   }
 
   /**

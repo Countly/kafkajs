@@ -449,15 +449,20 @@ module.exports = class Broker {
    * @throws {KafkaJSConnectionClosedError} when its pool was replaced while connecting
    * @throws {Error} the error the guard returned
    */
-  async connect({ guard } = {}) {
+  async connect({ guard, preDialGuard, preDialCancel } = {}) {
     const operation = currentDeadline()
-    if (operation) return operation.wait(() => sharedSetup(() => this.connect({ guard })))
+    if (operation)
+      return operation.wait(() =>
+        sharedSetup(() => this.connect({ guard, preDialGuard, preDialCancel }))
+      )
     this.throwIfRetired()
     this.throwIfRefused(guard)
+    this.throwIfRefused(preDialGuard)
     await this.lock.acquire()
     try {
       this.throwIfRetired()
       this.throwIfRefused(guard)
+      this.throwIfRefused(preDialGuard)
       if (this.isConnected()) {
         return
       }
@@ -488,8 +493,8 @@ module.exports = class Broker {
         }
         return
       }
-      const attempt =
-        connection.setupAttempt?.status === 'active' ? connection.setupAttempt : pool.beginSetup()
+      const existingAttempt = connection.setupAttempt?.status === 'active'
+      const attempt = existingAttempt ? connection.setupAttempt : pool.beginSetup()
       attempt.brokerManaged = true
       let setupGeneration = pool.generation
       const originalPool = () => {
@@ -499,7 +504,10 @@ module.exports = class Broker {
         this.throwIfReplaced(pool)
       }
       try {
-        await connection.connect({ attempt })
+        await connection.connect({
+          attempt,
+          ...(existingAttempt ? null : { preDialGuard, preDialCancel }),
+        })
         originalPool()
 
         // Read once: this is the generation the negotiated table below is learned at, not

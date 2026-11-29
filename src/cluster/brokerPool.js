@@ -496,10 +496,16 @@ module.exports = class BrokerPool {
    */
   async buildConnectionPool(destination, { fence, guard, isCurrent = () => true } = {}) {
     const owner = currentDeadline()
+    const buildGuard =
+      fence || owner || guard
+        ? () => evaluateGuard(fence?.guard) || evaluateGuard(owner?.guard) || evaluateGuard(guard)
+        : null
     fence?.check()
     owner?.check()
     throwIfRefused(guard)
-    const connectionPool = await this.connectionPoolBuilder.build(destination)
+    const connectionPool = await (buildGuard
+      ? this.connectionPoolBuilder.build(destination, { guard: buildGuard })
+      : this.connectionPoolBuilder.build(destination))
     try {
       fence?.check()
       owner?.check()
@@ -954,12 +960,14 @@ module.exports = class BrokerPool {
       await this.createSeedBroker({ fence, guard })
     }
 
-    const seedGuard =
-      fence && guard
-        ? () => evaluateGuard(fence.guard) || evaluateGuard(guard)
-        : fence
-          ? fence.guard
-          : guard || null
+    const connectOptions =
+      fence || guard
+        ? {
+            ...(fence ? { guard: fence.guard } : null),
+            ...(guard ? { preDialGuard: guard } : null),
+            ...(guard && retryScope?.own ? { preDialCancel: (fn) => retryScope.own(fn) } : null),
+          }
+        : null
 
     return this.retryFor(fence)(async (bail, retryCount, retryTime) => {
       fence?.check()
@@ -979,7 +987,7 @@ module.exports = class BrokerPool {
       }
 
       try {
-        await seedBroker.connect(...(seedGuard ? [{ guard: seedGuard }] : []))
+        await seedBroker.connect(...(connectOptions ? [connectOptions] : []))
         fence?.check()
         checked(null)
         const afterRefusal = evaluateGuard(guard)
