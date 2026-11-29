@@ -205,6 +205,8 @@ class ScheduleRun {
     this.heldReplies = []
     this.heldWrites = []
     this.holdWrites = false
+    this.holdCommitPublish = new Set()
+    this.heldCommitPublishes = []
     this.heldFetches = []
     this.outOfRange = new Set()
     this.epochs = { 0: 0, 1: 0 }
@@ -380,6 +382,42 @@ class ScheduleRun {
         if (store?.commit) store.commit.began = began
         return ops.run({ ...store, commitBegan: began }, () => original.apply(this, args))
       }),
+      around(OffsetManager.prototype, 'sendOffsetCommit', function (original, args) {
+        const result = original.apply(this, args)
+        const store = ops.getStore()
+        if (!store?.commit || run.holdCommitPublish.size === 0) return result
+        const [payload] = args
+        const held = payload.topics.flatMap(({ topic, partitions }) =>
+          topic === TOPIC
+            ? partitions
+                .map(({ partition, offset }) => ({
+                  partition: Number(partition),
+                  offset: String(offset),
+                }))
+                .filter(({ partition, offset }) =>
+                  run.holdCommitPublish.has(`${partition}:${offset}`)
+                )
+            : []
+        )
+        if (held.length === 0) return result
+        return result.then(async (decoded) => {
+          for (const { partition, offset } of held) {
+            run.record({
+              type: 'commitDecoded',
+              partition,
+              offset,
+              began: store.commitBegan ?? store.commit.began,
+              commit: store.commit,
+            })
+            if (run.holdCommitPublish.delete(`${partition}:${offset}`)) {
+              const opened = gate()
+              run.heldCommitPublishes.push(opened)
+              await opened.promise
+            }
+          }
+          return decoded
+        })
+      }),
       around(OffsetManager.prototype, 'recordCommitted', function (original, args) {
         return ops.run({ ...ops.getStore(), recordingCommit: true }, () =>
           original.apply(this, args)
@@ -412,7 +450,10 @@ class ScheduleRun {
               })
             : null
         const applied = original.apply(this, args)
-        if (event) event.applied = applied
+        if (event) {
+          event.applied = applied
+          event.resolved = this.resolvedOffsets[topic]?.[Number(partition)] ?? null
+        }
         return applied
       }),
       around(OffsetManager.prototype, 'selectUncommitted', function (original, args) {
@@ -726,6 +767,42 @@ class ScheduleRun {
       case 'releaseWrite':
         for (const held of this.heldWrites.splice(0)) held.resolve()
         break
+      case 'holdCommitPublish':
+        this.holdCommitPublish.add(`${a}:${String(b)}`)
+        break
+      case 'releaseCommitPublish':
+        for (const held of this.heldCommitPublishes.splice(0)) held.resolve()
+        break
+      case 'waitHeldReply':
+        await this.waitUntil(() => this.heldReplies.length >= (a ?? 1), 'held broker reply')
+        break
+      case 'waitCommitPublish':
+        await this.waitUntil(
+          () =>
+            this.events.some(
+              (e) => e.type === 'commitPublish' && e.partition === a && e.offset === String(b)
+            ),
+          `commitPublish ${a}:${b}`
+        )
+        break
+      case 'waitCommitDecoded':
+        await this.waitUntil(
+          () =>
+            this.events.some(
+              (e) => e.type === 'commitDecoded' && e.partition === a && e.offset === String(b)
+            ),
+          `commitDecoded ${a}:${b}`
+        )
+        break
+      case 'waitSeekAccept':
+        await this.waitUntil(
+          () =>
+            this.events.some(
+              (e) => e.type === 'seekAccept' && e.partition === a && e.offset === String(b)
+            ),
+          `seekAccept ${a}:${b}`
+        )
+        break
       case 'outOfRange':
         this.outOfRange.add(a)
         break
@@ -748,10 +825,26 @@ class ScheduleRun {
     }
   }
 
+  /**
+   * Advances fake time in bounded ticks until `predicate` holds, so a named schedule can wait for
+   * an observed milestone rather than relying on fixed delays.
+   * @param {() => boolean} predicate
+   * @param {string} label
+   * @param {number} [budget=OPEN_MS]
+   * @returns {Promise<void>}
+   */
+  async waitUntil(predicate, label, budget = OPEN_MS) {
+    for (let spent = 0; !predicate(); spent += TICK_MS) {
+      if (spent >= budget) throw new Error(`timed out waiting for ${label} after ${budget} fake ms`)
+      await advance(TICK_MS)
+    }
+  }
+
   /** Releases every hold and every handler, and waits until nothing is in flight. */
   async drain() {
     this.draining = true
     this.holdWrites = false
+    this.holdCommitPublish.clear()
     this.replies.length = 0
     this.listenerSeeks.length = 0
     this.outOfRange.clear()
@@ -761,6 +854,7 @@ class ScheduleRun {
         ...this.heldWrites.splice(0),
         ...this.heldReplies.splice(0),
         ...this.heldFetches.splice(0),
+        ...this.heldCommitPublishes.splice(0),
       ])
         held.resolve()
       for (const entry of this.heldValidations.splice(0)) {
@@ -804,7 +898,13 @@ class ScheduleRun {
   /** @returns {Promise<void>} */
   async dispose() {
     this.draining = true
-    for (const held of [...this.heldWrites, ...this.heldReplies, ...this.heldFetches])
+    this.holdCommitPublish.clear()
+    for (const held of [
+      ...this.heldWrites,
+      ...this.heldReplies,
+      ...this.heldFetches,
+      ...this.heldCommitPublishes,
+    ])
       held.resolve()
     for (const entry of this.heldValidations) entry.opened.resolve()
     for (const p of PARTITIONS) this.take(p)?.done.resolve()
@@ -985,7 +1085,7 @@ class Model {
    * Computes the expected winner at a seek's acceptance boundary from the model's own publication
    * ledger, independently of production's `accept.applied`.
    * @param {object} accept a `seekAccept` event
-   * @returns {{ applied: boolean, offset: string, durable: { began: number, offset: string } | null }}
+   * @returns {{ applied: boolean, hardBarred: boolean, offset: string, durable: { began: number, offset: string } | null }}
    */
   seekWinner(accept) {
     const state = this.stateAt(accept.partition, accept.t)
@@ -995,6 +1095,7 @@ class Model {
     const outranked = state.durable !== null && state.durable.began > accept.attempt.t
     return {
       applied: !hardBarred && !outranked,
+      hardBarred,
       offset: outranked ? state.durable.offset : String(accept.attempt.admission.target),
       durable: state.durable,
     }
@@ -1012,7 +1113,7 @@ class Model {
     return run
   }
 
-  /** I5: each accepted seek's applied verdict must match the model's publication-order winner. */
+  /** I5: each accepted seek's verdict and installed position must match the publication-order winner. */
   checkSeekAcceptances() {
     for (const accept of this.events.filter((e) => e.type === 'seekAccept')) {
       const winner = this.seekWinner(accept)
@@ -1030,6 +1131,16 @@ class Model {
             durable: winner.durable,
           }
         )
+      }
+      if (!winner.hardBarred && accept.resolved !== winner.offset) {
+        this.run.violate('I5', 'an accepted seek did not install the expected position', {
+          partition: accept.partition,
+          target: accept.offset,
+          resolved: accept.resolved,
+          expected: winner.offset,
+          applied: accept.applied,
+          durable: winner.durable,
+        })
       }
       const end = this.events.find((e) => e.type === 'attemptEnd' && e.attempt === accept.attempt)
       if (end && end.error === undefined && end.applied !== winner.applied) {
@@ -1527,10 +1638,16 @@ describe.each(['classic', 'consumer'])('a named seek schedule, %s protocol', (pr
         ['reply', 'held'],
         ['seek', 0, 3],
         ['position', 0],
+        ['waitHeldReply', 1],
         ['outsideCommit', 0, 5],
-        ['reply', 'held'],
+        ['waitCommitPublish', 0, 5],
+        ['holdCommitPublish', 0, 6],
         ['outsideCommit', 0, 6],
+        ['waitCommitDecoded', 0, 6],
         ['releaseReplies'],
+        ['waitSeekAccept', 0, 3],
+        ['releaseCommitPublish'],
+        ['waitCommitPublish', 0, 6],
       ],
     })
     expect(withEarlierWinner.map(({ check, detail }) => [check, detail])).toEqual([])
@@ -1540,20 +1657,17 @@ describe.each(['classic', 'consumer'])('a named seek schedule, %s protocol', (pr
     const c1Publish = withEarlierWinner.events.find(
       (e) => e.type === 'commitPublish' && e.partition === 0 && e.offset === '5'
     )
-    const c2Arrival = withEarlierWinner.events.find(
-      (e) =>
-        e.type === 'arrival' &&
-        e.commit &&
-        e.cells.some((c) => c.partition === 0 && c.offset === '6')
+    const c2Decoded = withEarlierWinner.events.find(
+      (e) => e.type === 'commitDecoded' && e.partition === 0 && e.offset === '6'
     )
     const c2Publish = withEarlierWinner.events.find(
       (e) => e.type === 'commitPublish' && e.partition === 0 && e.offset === '6'
     )
-    expect(seekWithWinner).toMatchObject({ applied: false })
+    expect(seekWithWinner).toMatchObject({ applied: false, resolved: '5' })
     expect(c1Publish.began).toBeGreaterThan(seekWithWinner.attempt.t)
-    expect(c1Publish.t).toBeLessThan(seekWithWinner.t)
-    expect(c2Arrival.t).toBeLessThan(seekWithWinner.t)
     expect(c2Publish.began).toBeGreaterThan(c1Publish.began)
+    expect(c1Publish.t).toBeLessThan(seekWithWinner.t)
+    expect(c2Decoded.t).toBeLessThan(seekWithWinner.t)
     expect(c2Publish.t).toBeGreaterThan(seekWithWinner.t)
 
     const withoutEarlierWinner = await runSchedule(protocol, {
@@ -1563,27 +1677,29 @@ describe.each(['classic', 'consumer'])('a named seek schedule, %s protocol', (pr
         ['reply', 'held'],
         ['seek', 0, 3],
         ['position', 0],
-        ['reply', 'held'],
+        ['waitHeldReply', 1],
+        ['holdCommitPublish', 0, 6],
         ['outsideCommit', 0, 6],
+        ['waitCommitDecoded', 0, 6],
         ['releaseReplies'],
+        ['waitSeekAccept', 0, 3],
+        ['releaseCommitPublish'],
+        ['waitCommitPublish', 0, 6],
       ],
     })
     expect(withoutEarlierWinner.map(({ check, detail }) => [check, detail])).toEqual([])
     const seekWithoutWinner = withoutEarlierWinner.events.find(
       (e) => e.type === 'seekAccept' && e.partition === 0 && e.offset === '3'
     )
-    const lateArrival = withoutEarlierWinner.events.find(
-      (e) =>
-        e.type === 'arrival' &&
-        e.commit &&
-        e.cells.some((c) => c.partition === 0 && c.offset === '6')
+    const lateDecoded = withoutEarlierWinner.events.find(
+      (e) => e.type === 'commitDecoded' && e.partition === 0 && e.offset === '6'
     )
     const latePublish = withoutEarlierWinner.events.find(
       (e) => e.type === 'commitPublish' && e.partition === 0 && e.offset === '6'
     )
-    expect(seekWithoutWinner).toMatchObject({ applied: true })
-    expect(lateArrival.t).toBeLessThan(seekWithoutWinner.t)
+    expect(seekWithoutWinner).toMatchObject({ applied: true, resolved: '3' })
     expect(latePublish.began).toBeGreaterThan(seekWithoutWinner.attempt.t)
+    expect(lateDecoded.t).toBeLessThan(seekWithoutWinner.t)
     expect(latePublish.t).toBeGreaterThan(seekWithoutWinner.t)
   }, 60000)
 })
