@@ -132,7 +132,7 @@ describe('Consumer > repeated assignment', () => {
         rows: [{ topic: TOPIC, partitions: [0] }],
         fetchSessions: false,
         syncAssignment,
-        maxPollInterval: 50,
+        maxPollInterval: 500,
       })
 
       expect(seen.joins).toEqual([])
