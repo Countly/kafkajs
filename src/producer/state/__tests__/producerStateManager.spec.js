@@ -1803,3 +1803,23 @@ describe('old identity gaps after a producer-wide epoch bump', () => {
     }
   })
 })
+
+describe('Producer > state > ProducerStateManager > armedError', () => {
+  test('returns null while unarmed and the armed error in ABORTABLE_ERROR and FATAL_ERROR', async () => {
+    const manager = await transactionalManager()
+    expect(manager.armedError()).toBeNull()
+    expect(manager.fatalError()).toBeNull()
+
+    const abortable = new KafkaJSTransactionAbortableError('abortable')
+    manager.arm(abortable)
+    expect(manager.state()).toEqual(ABORTABLE_ERROR)
+    expect(manager.armedError()).toBe(abortable)
+    expect(manager.fatalError()).toBeNull()
+
+    const fatal = failure(PRODUCER_FENCED)
+    manager.arm(fatal)
+    expect(manager.state()).toEqual(FATAL_ERROR)
+    expect(manager.armedError()).toBe(manager.transaction.armedError())
+    expect(manager.fatalError()).toBe(manager.transaction.armedError())
+  })
+})

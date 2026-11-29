@@ -1,6 +1,8 @@
 const { createLogger } = require('../../../loggers')
 const createConsumer = require('../../index')
+const Runner = require('../../runner')
 const RebalanceCoordinator = require('../../rebalanceCoordinator')
+const { MemberAssignment } = require('../../assignerProtocol')
 const OffsetOperations = require('../../offsetManager/offsetOperations')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { KafkaJSProtocolError } = require('../../../errors')
@@ -53,7 +55,10 @@ const buildConsumer = (options = {}) => {
     isConnected: () => true,
     nodeId: 0,
     negotiatedVersion: jest.fn(() => null),
+    // Every answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       const entry = { kind: 'heartbeat', at: Date.now(), epoch: request.memberEpoch }
       log.push(entry)
       try {
@@ -114,8 +119,12 @@ const buildConsumer = (options = {}) => {
         partitions: partitions.map(({ partition, fetchOffset }) => {
           const messages = (state.queue[`${topic}|${partition}`] || [])
             .filter((offset) => offset >= Number(fetchOffset))
-            .slice(0, 1)
-            .map(record)
+            .slice(0, state.batchSize ?? 1)
+            .map((offset) => {
+              const message = record(offset)
+              if (state.controlOffset === offset) message.isControlRecord = true
+              return message
+            })
           served = served || messages.length > 0
           return {
             partition,
@@ -220,6 +229,8 @@ const settled = (p) => {
   )
   return s
 }
+const originalRunRound = RebalanceCoordinator.prototype.runRound
+
 /** The disconnect owed by the run `start` built last, cleared by `teardown` or `forget`. */
 let cleanup = null
 
@@ -252,19 +263,24 @@ async function start({
   initial,
   onZero,
   autoCommitThreshold,
+  partitions = [0],
+  records,
+  run,
+  prepare,
 } = {}) {
   const coordinators = []
-  const runRound = RebalanceCoordinator.prototype.runRound
   jest.spyOn(RebalanceCoordinator.prototype, 'runRound').mockImplementation(function (...args) {
     if (!coordinators.includes(this)) coordinators.push(this)
-    return runRound.apply(this, args)
+    return originalRunRound.apply(this, args)
   })
-  const { consumer, state, log, crashes, cluster, coordinator } = buildConsumer({
+  const built = buildConsumer({
     maxPollInterval: 4000,
     rebalanceTimeout: 3000,
     ...(retry && { retry }),
     ...(logger && { logger }),
   })
+  if (prepare) await prepare(built)
+  const { consumer, state, log, crashes, cluster, coordinator } = built
   const held = deferred()
   let first = true
   let armed = false
@@ -273,17 +289,18 @@ async function start({
     if (req.memberEpoch === 0 && first) {
       first = false
       if (initial) throw initial()
-      return target(1, { 'topic-a': [0] })
+      return target(1, { 'topic-a': partitions })
     }
     if (req.memberEpoch > 0 && armed) {
       armed = false
       faultAt = Date.now()
       throw fault()
     }
-    if (req.memberEpoch === 0) return onZero?.(req) ?? target(2, { 'topic-a': [0] })
+    if (req.memberEpoch === 0) return onZero?.(req) ?? target(2, { 'topic-a': partitions })
     return target(req.memberEpoch, null)
   }
-  if (eachMessage || eachBatch) state.queue['topic-a|0'] = [40]
+  if (records) Object.assign(state.queue, records)
+  else if (eachMessage || eachBatch) state.queue['topic-a|0'] = [40]
   await consumer.subscribe({ topic: 'topic-a' })
   const started = settled(
     consumer.run({
@@ -291,6 +308,7 @@ async function start({
       eachBatch: eachBatch && ((payload) => eachBatch(payload, held)),
       ...(hook && { rebalanceListener: hook }),
       ...(autoCommitThreshold && { autoCommitThreshold }),
+      ...run,
     })
   )
   await advanceUntil(() => started.done)
@@ -310,11 +328,152 @@ async function start({
     held,
     coordinators,
     coordinator,
+    runner: coordinators[0]?.runner,
+    group: coordinators[0]?.consumerGroup,
     arm: () => {
       armed = true
     },
     faultAt: () => faultAt,
   }
+}
+
+/** An eager classic assigner, named as the coordinator double's JoinGroup answer names it. */
+const eager = () => ({
+  name: 'eager',
+  version: 0,
+  protocol: () => ({ name: 'eager', metadata: Buffer.alloc(0) }),
+  assign: async () => [],
+})
+
+/**
+ * Starts a run of topic-a over the scripted cluster under the classic protocol, as a follower
+ * that joins with JoinGroup and SyncGroup, or under manual assignment. Waits until `run()` settled,
+ * or, when `joined` holds the first JoinGroup answer, until that JoinGroup was sent. A handler
+ * receives the payload and `held`, which the run's teardown resolves. With `prepare` or a parked
+ * `run()` the caller owns the wait: `until` names the point to wait for.
+ * @param {'classic'|'manual'} kind
+ * @param {object} [options]
+ * @param {(payload: object, held: object) => Promise<void>} [options.eachMessage] the `eachMessage`
+ *   handler; `held` resolves in the run's teardown
+ * @param {(payload: object, held: object) => Promise<void>} [options.eachBatch] the `eachBatch`
+ *   handler, with the same `held`
+ * @param {object} [options.hook] the `rebalanceListener` of the run
+ * @param {{ promise: Promise<void> }} [options.joined] holds the first JoinGroup answer: the
+ *   start waits until that JoinGroup was sent, and `run()` is still pending then
+ * @param {object} [options.config] consumer options replacing the fixture's defaults
+ * @param {number} [options.autoCommitThreshold] the run's `autoCommitThreshold`
+ * @param {Record<string, number[]>} [options.records] the offsets served by `topic|partition`;
+ *   `topic-a|0` serves 40 when a handler is given and this is omitted
+ * @param {number[]} [options.partitions=[0]] the partitions of topic-a SyncGroup assigns
+ * @param {object} [options.run] further `run()` options
+ * @param {boolean} [options.trace] records DISCONNECT, CRASH (with `restart` and the fake-clock
+ *   `at`) and the settlement of `run()` in `log`, so one trace orders them with STOP and the
+ *   transport disconnect; every listener is attached before `run()` starts
+ * @param {(built: object) => void} [options.prepare] runs on the built consumer before `run()`,
+ *   to park a step of the start (for instance `built.state.disconnecting`)
+ * @param {(built: object) => boolean} [options.until] waits, instead of for `run()` to settle,
+ *   until this holds; `run()` may then still be pending
+ * @returns {Promise<object>} the run, its runner and its group
+ */
+const startClassic = async (
+  kind,
+  {
+    eachMessage,
+    eachBatch,
+    hook,
+    joined,
+    config,
+    autoCommitThreshold,
+    records,
+    partitions = [0],
+    run: runOptions,
+    trace,
+    prepare,
+    until,
+  } = {}
+) => {
+  const runs = jest.spyOn(Runner.prototype, 'start')
+  const built = buildConsumer({ groupProtocol: 'classic', partitionAssigners: [eager], ...config })
+  const { consumer, coordinator, cluster, state, log } = built
+  if (trace) {
+    consumer.on(consumer.events.DISCONNECT, () => log.push({ kind: 'DISCONNECT' }))
+    consumer.on(consumer.events.CRASH, ({ payload }) =>
+      log.push({ kind: 'CRASH', restart: payload.restart, at: Date.now() })
+    )
+  }
+  const allPartitions = Array.from(new Set([0, 1, ...partitions]))
+  cluster.findTopicPartitionMetadata = (topic) =>
+    (state.partial.has(topic) ? [0] : allPartitions).map((partitionId) => ({
+      partitionId,
+      leader: 0,
+    }))
+  if (prepare) await prepare(built)
+  Object.assign(coordinator, {
+    joinGroup: jest.fn(async () => {
+      await joined?.promise
+      return {
+        generationId: 1,
+        leaderId: 'another-member',
+        memberId: 'member-1',
+        members: [],
+        groupProtocol: 'eager',
+      }
+    }),
+    syncGroup: jest.fn(async () => ({
+      memberAssignment: MemberAssignment.encode({
+        version: 0,
+        assignment: { 'topic-a': partitions },
+      }),
+    })),
+    heartbeat: jest.fn(async () => {}),
+    leaveGroup: jest.fn(async () => {}),
+  })
+  cluster.stageMetadata = jest.fn(async ({ topics }) => ({
+    topicMetadata: topics.map((topic) => ({
+      topic,
+      partitionMetadata: allPartitions.map((partitionId) => ({ partitionId })),
+    })),
+  }))
+  if (records) Object.assign(state.queue, records)
+  else if (eachMessage || eachBatch) state.queue['topic-a|0'] = [40]
+  if (kind === 'manual') {
+    const assigned = settled(consumer.assign([{ topic: 'topic-a', partitions: [0] }]))
+    await advanceUntil(() => assigned.done, 1000)
+    expect(assigned).toMatchObject({ done: true, value: undefined })
+  } else {
+    await consumer.subscribe({ topic: 'topic-a' })
+  }
+  const held = deferred()
+  const running = consumer.run({
+    eachMessage: eachMessage && ((payload) => eachMessage(payload, held)),
+    eachBatch: eachBatch && ((payload) => eachBatch(payload, held)),
+    ...(hook && { rebalanceListener: hook }),
+    ...(autoCommitThreshold && { autoCommitThreshold }),
+    ...runOptions,
+  })
+  const runSettled = () => log.push({ kind: 'RUN' })
+  if (trace) running.then(runSettled, runSettled)
+  const started = settled(running)
+  cleanup = async () => {
+    held.resolve()
+    const end = settled(consumer.disconnect({ timeout: 0 }))
+    await jest.advanceTimersByTimeAsync(10)
+    expect(end.done).toBe(true)
+  }
+  if (until) {
+    await advanceUntil(() => until(built))
+    expect(until(built)).toBe(true)
+  } else if (joined) {
+    await advanceUntil(() => coordinator.joinGroup.mock.calls.length > 0)
+    expect(started.done).toBe(false)
+  } else {
+    await advanceUntil(() => started.done)
+    expect(started).toMatchObject({ done: true, value: undefined })
+  }
+  expect(runs).toHaveBeenCalledTimes(1)
+  const runner = runs.mock.contexts[0]
+  runs.mockRestore()
+  return { ...built, held, started, runner, group: runner.consumerGroup }
 }
 
 const protocolError = (code) => new KafkaJSProtocolError(createErrorFromCode(code))
@@ -354,6 +513,8 @@ module.exports = {
   deferred,
   settled,
   start,
+  eager,
+  startClassic,
   teardown,
   forget,
   beats,

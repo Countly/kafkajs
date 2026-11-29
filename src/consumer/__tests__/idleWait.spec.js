@@ -6,7 +6,15 @@ const Cluster = require('../../cluster')
 const createFetcher = require('../fetcher')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
-const { createFetchGroup, fetchResponse, NODE_ID, TOPIC } = require('./fixtures/fetchHarness')
+const {
+  createFetchGroup,
+  fetchResponse,
+  trackFixtures,
+  NODE_ID,
+  TOPIC,
+} = require('./fixtures/fetchHarness')
+
+trackFixtures()
 
 /** @returns {object} an idle group with no transport or offset work */
 const idleGroup = () => {
@@ -249,10 +257,9 @@ const trackRegistrations = (fence) => {
 
 describe('idle wait on a real fetch round', () => {
   let h
-  afterEach(async () => {
+  afterEach(() => {
     jest.clearAllTimers()
     jest.useRealTimers()
-    if (h) await h.broker.disconnect()
   })
 
   /** @returns {Promise<object>} a group whose every partition is paused, ready for idle rounds */
@@ -416,11 +423,11 @@ describe('idle wait on a real fetch round', () => {
       const events = instrument(h, {
         before: { seek: (n) => (n === 1 ? held.promise : undefined) },
       })
-      h.group.prepareFetch = async (nodeId, run, token) => {
-        const first = h.group.captureFetchPreparation(nodeId, run, token)
+      h.group.prepareFetch = async (nodeId, fence, token) => {
+        const first = h.group.captureFetchPreparation(nodeId, fence, token)
         await h.group.seekOffsets(first.parts, first)
         await h.group.validatePositions(first.parts, first)
-        return h.group.captureFetchPreparation(nodeId, run, token)
+        return h.group.captureFetchPreparation(nodeId, fence, token)
       }
       const pending = h.group.fetch(1)
       await drain()
@@ -665,7 +672,6 @@ describe('idle wait on a real fetch round', () => {
         timers.mockRestore()
         h.group.onStopRequested()
         await h.broker.disconnect()
-        h = null
         expect(name).toEqual(expect.any(String))
       }
     } finally {
@@ -772,10 +778,9 @@ describe('idle wait on a real fetch round', () => {
 
 describe('bounded fetch preparation', () => {
   let h
-  afterEach(async () => {
+  afterEach(() => {
     jest.clearAllTimers()
     jest.useRealTimers()
-    if (h) await h.broker.disconnect()
   })
 
   /** Stops a runaway preparation so a regression fails an assertion instead of hanging. */
@@ -989,11 +994,10 @@ describe('stop during an unresolved preparation', () => {
     unhandled.length = 0
     process.on('unhandledRejection', onUnhandled)
   })
-  afterEach(async () => {
+  afterEach(() => {
     process.off('unhandledRejection', onUnhandled)
     jest.clearAllTimers()
     jest.useRealTimers()
-    if (h) await h.broker.disconnect()
   })
 
   const kinds = {
@@ -1171,10 +1175,9 @@ describe('stop during an unresolved preparation', () => {
 
 describe('idle registration boundary', () => {
   let h
-  afterEach(async () => {
+  afterEach(() => {
     jest.clearAllTimers()
     jest.useRealTimers()
-    if (h) await h.broker.disconnect()
   })
 
   const pausedRound = async () => {
@@ -1291,11 +1294,11 @@ describe('idle registration boundary', () => {
       partitionLeaders: { 0: 0, 1: 0 },
     })
     fakeTimers()
-    const tracker = trackRegistrations(h.group.idleWait.fence)
+    const tracker = trackRegistrations(h.group.authority)
     const filter = jest.spyOn(h.group, 'filterPartitionsByNode')
     const yielded = jest.spyOn(global, 'setImmediate')
     const events = instrument(h)
-    const prepared = await h.group.prepareFetch(0, h.group.idleWait, h.group.ownership.token())
+    const prepared = await h.group.prepareFetch(0, h.group.authority, h.group.ownership.token())
     expect(prepared.parts).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
     expect(filter).toHaveBeenCalledTimes(1)
     expect(events.filter(([label]) => label === 'seek')).toHaveLength(1)
@@ -1351,12 +1354,12 @@ describe('run fence and preparation snapshot', () => {
   it('a snapshot is current by one version compare and bounds an idle wait by its lease', async () => {
     const { FetchPreparation } = require('../fetchPreparation')
     const group = idleGroup()
-    const run = group.idleWait
+    const fence = group.authority
     const token = group.ownership.token()
-    const open = new FetchPreparation(group, run, [], Infinity, token)
+    const open = new FetchPreparation(group, fence, [], Infinity, token)
     expect(open.isCurrent()).toBe(true)
     expect(open.idleDuration(5000)).toBe(5000)
-    const leased = new FetchPreparation(group, run, [], Date.now() + 1000, token)
+    const leased = new FetchPreparation(group, fence, [], Date.now() + 1000, token)
     expect(leased.idleDuration(5000)).toBe(1000)
     expect(leased.idleDuration(400)).toBe(400)
     group.routingChanged()
@@ -1371,7 +1374,7 @@ describe('run fence and preparation snapshot', () => {
     const { FetchPreparation, PreparationSuperseded } = require('../fetchPreparation')
     const group = idleGroup()
     const make = () =>
-      new FetchPreparation(group, group.idleWait, [], Infinity, group.ownership.token())
+      new FetchPreparation(group, group.authority, [], Infinity, group.ownership.token())
     const preparation = make()
     group.routingChanged()
     expect(preparation.guard()).toBeNull()
@@ -1394,11 +1397,6 @@ describe('run fence and preparation snapshot', () => {
 })
 
 describe('a refused guard stops the broker request before it is written', () => {
-  let h
-  afterEach(async () => {
-    if (h) await h.broker.disconnect()
-  })
-
   it.each([
     ['fetch', { topics: [{ topic: TOPIC, partitions: [{ partition: 0, fetchOffset: '0' }] }] }],
     ['listOffsets', { topics: [{ topic: TOPIC, partitions: [{ partition: 0 }] }] }],
@@ -1408,7 +1406,7 @@ describe('a refused guard stops the broker request before it is written', () => 
       { topics: [{ topic: TOPIC, partitions: [{ partition: 0, leaderEpoch: 1 }] }] },
     ],
   ])('%s', async (method, request) => {
-    h = await createFetchGroup()
+    const h = await createFetchGroup()
     const refusal = new Error('refused by the round')
     const written = h.requests().length
     await expect(h.broker[method]({ ...request, guard: () => refusal })).rejects.toBe(refusal)
@@ -1424,16 +1422,18 @@ describe('terminal run cancellation of work started by a run', () => {
     unhandled.length = 0
     process.on('unhandledRejection', onUnhandled)
   })
-  afterEach(async () => {
+  afterEach(() => {
     process.off('unhandledRejection', onUnhandled)
     jest.clearAllTimers()
     jest.useRealTimers()
-    if (h) await h.broker.disconnect()
   })
 
-  /** Retires the running run and starts its replacement, as a stop and restart do. */
+  /**
+   * Retires the running run and starts its replacement, as a stop and restart do.
+   * @returns {Generation} the retired run's fetch authority, which its fetch work is bound to
+   */
   const restart = () => {
-    const retired = h.group.idleWait
+    const retired = h.group.authority
     h.group.onStopRequested()
     h.group.startIdleWait()
     return retired
@@ -1499,7 +1499,7 @@ describe('terminal run cancellation of work started by a run', () => {
     expect(h.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
     const retired = restart()
     expect(h.cluster.refreshMetadata).toHaveBeenCalledWith(
-      expect.objectContaining({ fence: retired.fence })
+      expect.objectContaining({ fence: retired })
     )
     refresh.release()
     await expect(finish(pending)).resolves.toEqual([])
@@ -1515,7 +1515,7 @@ describe('terminal run cancellation of work started by a run', () => {
     await drain()
     const retired = restart()
     expect(h.cluster.refreshMetadata).toHaveBeenCalledWith(
-      expect.objectContaining({ fence: retired.fence })
+      expect.objectContaining({ fence: retired })
     )
     refresh.release()
     await expect(finish(pending)).resolves.toEqual([])
@@ -1536,7 +1536,7 @@ describe('terminal run cancellation of work started by a run', () => {
     await drain()
     const retired = restart()
     expect(h.cluster.refreshMetadata).toHaveBeenCalledWith(
-      expect.objectContaining({ fence: retired.fence })
+      expect.objectContaining({ fence: retired })
     )
     refresh.release()
     await expect(finish(pending)).resolves.toEqual([])
@@ -1560,7 +1560,7 @@ describe('terminal run cancellation of work started by a run', () => {
     const pending = h.group.fetch(0)
     await drain()
     const retired = restart()
-    expect(h.cluster.findGroupCoordinator.mock.calls[0][0]).toMatchObject({ fence: retired.fence })
+    expect(h.cluster.findGroupCoordinator.mock.calls[0][0]).toMatchObject({ fence: retired })
     discovery.release(h.broker)
     await expect(finish(pending)).resolves.toEqual([])
     expect(h.offsetCommit).not.toHaveBeenCalled()
@@ -1578,7 +1578,7 @@ describe('terminal run cancellation of work started by a run', () => {
     await drain()
     expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
     const retired = restart()
-    expect(h.cluster.findGroupCoordinator.mock.calls[0][0]).toMatchObject({ fence: retired.fence })
+    expect(h.cluster.findGroupCoordinator.mock.calls[0][0]).toMatchObject({ fence: retired })
     discovery.release(h.broker)
     await expect(finish(pending)).resolves.toEqual([])
     expect(h.offsetCommit).not.toHaveBeenCalled()
@@ -1633,7 +1633,7 @@ describe('validation response continuation', () => {
     const group = idleGroup()
     group.offsetManager = { clearPendingSeeks() {} }
     const { FetchPreparation } = require('../fetchPreparation')
-    const prep = new FetchPreparation(group, group.idleWait, [], Infinity, group.ownership.token())
+    const prep = new FetchPreparation(group, group.authority, [], Infinity, group.ownership.token())
     group.offsetManager.committedOffsets = () => ({ orders: { 0: '0', 1: '0' } })
     group.offsetManager.heldOffsetAt = (topic, partition) =>
       group.offsetManager.committedOffsets()[topic][partition]

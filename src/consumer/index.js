@@ -34,11 +34,14 @@ const {
 } = require('../errors')
 const {
   isConsumerProtocolFatal,
+  membershipCrashFatal,
+  isHandlerCrash,
   isJoinDeadline,
   consumerStoppingError,
   stampOwnership,
 } = require('./rebalanceErrorContract')
 const { roundRobin } = require('./assigners')
+const AssignerOffers = require('./groupProtocol/assignerOffers')
 const {
   EARLIEST_OFFSET,
   LATEST_OFFSET,
@@ -329,6 +332,9 @@ module.exports = (params) => {
     : partitionAssigners.map((createAssigner) =>
         createAssigner({ groupId, logger, cluster, rackAware: rackAwareAssignment })
       )
+  // The names the assigners declare must already be apart; what each one offers at join is
+  // checked again where JoinGroup is written.
+  AssignerOffers.declared(assigners)
 
   /** @type {Record<string, { fromBeginning?: boolean, resetPolicy?: object }>} */
   const topics = dictionary()
@@ -1511,7 +1517,7 @@ module.exports = (params) => {
       if (joining) await joining.promise.catch(() => {})
 
       const isErrorRetriable =
-        e.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause.retriable === true
+        e.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause?.retriable === true
 
       let shouldRestart = isErrorRetriable
       if (retry && retry.restartOnFailure) {
@@ -1527,7 +1533,12 @@ module.exports = (params) => {
         }
       }
 
-      if (isFencedInstance(e) || (isConsumerProtocol && isConsumerProtocolFatal(e))) {
+      const boundedFatal = membershipCrashFatal(e)
+      const cannotRestart =
+        boundedFatal !== undefined
+          ? isFencedInstance(e) || (isConsumerProtocol && boundedFatal)
+          : isFencedInstance(e) || (isConsumerProtocol && isConsumerProtocolFatal(e))
+      if (!isHandlerCrash(e) && cannotRestart) {
         // A fenced static member (82) has been evicted by a duplicate groupInstanceId elsewhere,
         // and a fatal membership error - unsupported assignor, invalid subscription regex,
         // unreleased instance id, group at capacity, a revoked group ACL, a malformed request, a

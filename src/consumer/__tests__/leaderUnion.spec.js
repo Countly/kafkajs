@@ -1,5 +1,6 @@
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const { MemberMetadata } = require('../assignerProtocol')
 
 beforeEach(() => {
@@ -84,6 +85,7 @@ const { connectionOpts, newLogger } = require('testHelpers')
 /** @returns {object} actual round methods with private, non-network dependencies */
 const roundGroup = () => {
   const group = Object.create(ConsumerGroup.prototype)
+  group.ownership = new GroupOwnership()
   group.idleWait = new IdleWait()
   group.rebalanceTimeout = 1000
   group.cluster = { allowAutoTopicCreation: true }
@@ -165,19 +167,21 @@ describe('round deadline ownership', () => {
 /** @param {Function} assign @returns {object} real classic sync with counted, non-network boundaries */
 const leader = (assign) => {
   const protocol = Object.create(ClassicGroupProtocol.prototype)
+  const assigners = [{ name: 'custom', assign }]
   Object.assign(protocol, {
     groupId: 'group',
     memberId: 'a',
     leaderId: 'a',
     generationId: 1,
     groupProtocol: 'custom',
+    selectedAssigner: assigners[0],
     protocolType: 'consumer',
     mode: 'eager',
     members: [
       { memberId: 'a', ...member(['A']) },
       { memberId: 'b', ...member(['B']) },
     ],
-    assigners: [{ name: 'custom', assign }],
+    assigners,
     logger: { debug() {}, warn() {} },
     cluster: {
       refreshMetadata: jest.fn(async () => {}),

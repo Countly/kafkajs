@@ -4,6 +4,7 @@ const createEosManager = require('../eosManager')
 const createProducer = require('../index')
 const Idempotence = require('../idempotence')
 const Accumulator = require('../state/accumulator')
+const PartitionSequencer = require('../state/partitionSequencer')
 const createRetry = require('../../retry')
 const Generation = require('../generation')
 const Broker = require('../../broker')
@@ -21,19 +22,29 @@ const { INT_32_MAX_VALUE } = require('../../constants')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const {
+  bufferedProducer,
+  owned,
+  sentRecords,
+  takeSent,
+  transactionalProducer,
+} = require('./fixtures/bufferHarness')
+const {
   KafkaJSConnectionClosedError,
   KafkaJSDeliveryTimeout,
   KafkaJSError,
+  KafkaJSInvalidConfigurationError,
   KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
+  KafkaJSTransactionAbortableError,
 } = require('../../errors')
 const {
   READY,
   IN_TRANSACTION,
   ABORTING,
   ABORTABLE_ERROR,
+  FATAL_ERROR,
 } = require('../eosManager/transactionStates')
 const {
   METADATA_ORDER_CASE,
@@ -60,6 +71,7 @@ const NOT_LEADER_OR_FOLLOWER = 6
 const REQUEST_TIMED_OUT = 7
 const OUT_OF_ORDER_SEQUENCE_NUMBER = 45
 const DUPLICATE_SEQUENCE_NUMBER = 46
+const INVALID_PRODUCER_ID_MAPPING = 49
 const INVALID_RECORD = 87
 
 /** The longest delay `setTimeout` honours, in ms. */
@@ -83,6 +95,19 @@ const deferred = () => {
 
 /** Lets every pending promise callback and queued microtask run. */
 const settle = () => new Promise((done) => setImmediate(done))
+
+/**
+ * Waits, a timer turn at a time, until `condition` holds.
+ * @param {() => boolean} condition
+ * @returns {Promise<void>}
+ * @throws {Error} when the condition never held
+ */
+const until = async (condition) => {
+  for (let turn = 0; turn < 500 && !condition(); turn += 1) {
+    await new Promise((done) => setTimeout(done, 2))
+  }
+  if (!condition()) throw new Error('The awaited condition never held')
+}
 
 /**
  * @param {Promise} promise
@@ -231,11 +256,15 @@ const seededRandom = (seed) => () => {
  * front of a partition log that checks sequences: what the broker processes is appended to `log`
  * in the order the requests were written.
  * @param {ReturnType<typeof createPartitionLog>} log
- * @returns {{ broker: Broker, answer: () => void, drop: () => void, destroy: () => Promise<void> }}
- *   `answer` processes and answers everything written so far; `drop` ends the socket, so nothing
- *   written so far is processed
+ * @param {object} [options]
+ * @param {number} [options.maxInFlightRequests] the connection's limit of unanswered requests: a
+ *   request above it waits in the connection's request queue until one is answered
+ * @returns {{ broker: Broker, answer: () => void, drop: () => void, destroy: () => Promise<void>,
+ *   written: () => number, waiting: () => number }} `answer` processes and answers everything
+ *   written so far; `drop` ends the socket, so nothing written so far is processed; `written` counts
+ *   the frames on the socket and `waiting` the requests held back in the request queue
  */
-const createDroppingBroker = (log) => {
+const createDroppingBroker = (log, { maxInFlightRequests } = {}) => {
   const { factory, state } = createFakeSocketFactory()
   const connection = new Connection({
     host: '127.0.0.1',
@@ -246,6 +275,7 @@ const createDroppingBroker = (log) => {
     connectionTimeout: 1000,
     requestTimeout: 1000,
     enforceRequestTimeout: false,
+    ...(maxInFlightRequests === undefined ? {} : { maxInFlightRequests }),
   })
   const versions = { [apiKeys.Produce]: { minVersion: 3, maxVersion: 7 } }
   const pool = {
@@ -263,7 +293,17 @@ const createDroppingBroker = (log) => {
       return connection
     },
     getConnectionByRequest: async () => pool.getConnection(),
-    send: async (protocolRequest) => (await pool.getConnection()).send(protocolRequest),
+    send: async (protocolRequest, _connection, options) =>
+      (await pool.getConnection()).send(
+        options?.guard || options?.owner != null
+          ? {
+              ...protocolRequest,
+              ...(options.guard ? { guard: options.guard } : {}),
+              ...(options.owner != null ? { owner: options.owner } : {}),
+            }
+          : protocolRequest
+      ),
+    revokePending: (owner, error) => connection.revokePending(owner, error),
     setVersions: () => {},
     destroy: async () => connection.disconnect(),
     retire: () => {},
@@ -309,6 +349,8 @@ const createDroppingBroker = (log) => {
       state.socket.emit('end')
     },
     destroy: () => connection.disconnect(),
+    written: () => state.writes.length,
+    waiting: () => connection.requestQueue.pending.length,
   }
 }
 
@@ -659,13 +701,13 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 0, messages: records(0) }],
+          batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)) }],
         }),
         harness.sendMessages.sendPartitioned({
           acks: -1,
           timeout: 30000,
           compression: 1,
-          batches: [{ topic: TOPIC, partition: 1, messages: records(1) }],
+          batches: [{ topic: TOPIC, partition: 1, messages: owned(records(1)) }],
         }),
       ])
 
@@ -828,9 +870,10 @@ describe('Producer > the idempotent drain loop', () => {
       partitioned.resolve()
       await Promise.all([pending, third])
 
-      const second = cluster.broker.produce.mock.calls
-        .map(([request]) => request)
-        .find(({ topicData }) => topicData[0].partitions[0].messages[0].value === 'second')
+      const requests = cluster.broker.produce.mock.calls.map(([request]) => request)
+      const read = await Promise.all(requests.map(sentRecords))
+      const second =
+        requests[read.findIndex(([batch]) => String(batch.records[0].value) === 'second')]
       expect(producer.isIdempotent()).toBe(false)
       expect(second).toMatchObject({ acks: -1, producerId: -1, producerEpoch: 0 })
       expect(second.topicData[0].partitions[0].firstSequence).toBeUndefined()
@@ -1075,14 +1118,14 @@ describe('Producer > the idempotent drain loop', () => {
         acks: -1,
         timeout: 30000,
         compression: 0,
-        batches: [{ topic: TOPIC, partition: 0, messages: records(0) }],
+        batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)) }],
       })
       await settle()
       const second = harness.sendMessages.sendPartitioned({
         acks: -1,
         timeout: 30000,
         compression: 0,
-        batches: [{ topic: TOPIC, partition: 1, messages: records(1) }],
+        batches: [{ topic: TOPIC, partition: 1, messages: owned(records(1)) }],
       })
       await settle()
 
@@ -1098,6 +1141,359 @@ describe('Producer > the idempotent drain loop', () => {
       expect(firstError).toMatchObject({ code: OUT_OF_ORDER_SEQUENCE_NUMBER })
       expect(secondError).toBe(harness.manager.transaction.armedError())
       expect(harness.sent()).toEqual([{ nodeId: 1, epoch: 0, partitions: ['topic-a/0@0'] }])
+    })
+
+    test.each([
+      ['an idempotent producer', false],
+      ['a transactional producer', true],
+    ])(
+      'a request drained before the producer turned fatal is refused at its write, nothing of it is written, and its send rejects, %s',
+      async (_, transactional) => {
+        const lookup = deferred()
+        const harness = createHarness({
+          transactional,
+          layout: { [TOPIC]: { 0: 1, 1: 2 } },
+          answer: (request, nodeId) =>
+            respond(request, nodeId, { 'topic-a/0': INVALID_PRODUCER_ID_MAPPING }),
+        })
+        const findBroker = harness.cluster.findBroker.getMockImplementation()
+        harness.cluster.findBroker.mockImplementation(async (options) => {
+          if (Number(options.nodeId) === 2) await lookup.promise
+          return findBroker(options)
+        })
+        await harness.start()
+
+        const sending = harness
+          .send([{ topic: TOPIC, messages: [...records(0), ...records(1)] }])
+          .catch((e) => e)
+        const settled = settledFlag(sending)
+        await settle()
+
+        expect(harness.manager.state()).toEqual(FATAL_ERROR)
+        expect(settled()).toBe(false)
+        expect(harness.sent()).toEqual([{ nodeId: 1, epoch: 0, partitions: ['topic-a/0@0'] }])
+
+        lookup.resolve()
+        await settle()
+
+        expect(settled()).toBe(true)
+        expect(await sending).toMatchObject({ code: INVALID_PRODUCER_ID_MAPPING })
+        expect(harness.sent()).toEqual([{ nodeId: 1, epoch: 0, partitions: ['topic-a/0@0'] }])
+        expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      }
+    )
+
+    test.each([
+      ['an idempotent producer', false],
+      ['a transactional producer', true],
+    ])(
+      'a batch refused at its write because the producer turned fatal rejects with the armed error at once, though its partition lost its leader meanwhile, %s',
+      async (_, transactional) => {
+        const lookup = deferred()
+        const harness = createHarness({
+          transactional,
+          layout: { [TOPIC]: { 0: 1, 1: 2 } },
+          answer: (request, nodeId) =>
+            respond(request, nodeId, { 'topic-a/0': INVALID_PRODUCER_ID_MAPPING }),
+        })
+        const findBroker = harness.cluster.findBroker.getMockImplementation()
+        harness.cluster.findBroker.mockImplementation(async (options) => {
+          if (Number(options.nodeId) === 2) await lookup.promise
+          return findBroker(options)
+        })
+        await harness.start()
+
+        const held = harness.send([{ topic: TOPIC, messages: records(1) }]).catch((e) => e)
+        const heldSettled = settledFlag(held)
+        await settle()
+        harness.send([{ topic: TOPIC, messages: records(0) }]).catch((e) => e)
+        await settle()
+
+        expect(harness.manager.state()).toEqual(FATAL_ERROR)
+        expect(heldSettled()).toBe(false)
+
+        delete harness.layout[TOPIC][1]
+        lookup.resolve()
+        await settle()
+
+        expect(heldSettled()).toBe(true)
+        expect(await held).toBe(harness.manager.transaction.armedError())
+        expect(harness.sent()).toEqual([{ nodeId: 1, epoch: 0, partitions: ['topic-a/0@0'] }])
+        expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      }
+    )
+
+    test('a request waiting in the real request queue when the producer turns fatal is refused at its write, nothing more is written, and its send rejects with the armed error though its partition lost its leader', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1, 1: 2, 2: 2 } },
+        answer: (request, nodeId) =>
+          respond(request, nodeId, { 'topic-a/0': INVALID_PRODUCER_ID_MAPPING }),
+      })
+      const findBroker = harness.cluster.findBroker.getMockImplementation()
+      harness.cluster.findBroker.mockImplementation(async (options) =>
+        Number(options.nodeId) === 2 ? connection.broker : findBroker(options)
+      )
+      await harness.start()
+
+      const written = harness.send([{ topic: TOPIC, messages: records(1) }])
+      await until(() => connection.written() === 1)
+      const waiting = harness.send([{ topic: TOPIC, messages: records(2) }]).catch((e) => e)
+      await until(() => connection.waiting() === 1)
+
+      expect(connection.written()).toBe(1)
+
+      harness.send([{ topic: TOPIC, messages: records(0) }]).catch((e) => e)
+      await until(() => harness.manager.state() === FATAL_ERROR)
+
+      delete harness.layout[TOPIC][2]
+      connection.answer()
+
+      await expect(written).resolves.toEqual([expect.objectContaining({ partition: 1 })])
+      expect(await waiting).toBe(harness.manager.transaction.armedError())
+      expect(connection.written()).toBe(1)
+      expect(connection.waiting()).toBe(0)
+      expect(log.written).toEqual(['topic-a/1:0@e0'])
+      expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      await connection.destroy()
+    })
+
+    test('a request waiting in the real request queue when a transaction arms abortable is refused at its write, nothing more is written, and its send rejects with the armed error', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const harness = createHarness({
+        transactional: true,
+        layout: { [TOPIC]: { 0: 1, 1: 2, 2: 2 } },
+        answer: (request, nodeId) => respond(request, nodeId, { 'topic-a/0': INVALID_RECORD }),
+      })
+      const findBroker = harness.cluster.findBroker.getMockImplementation()
+      harness.cluster.findBroker.mockImplementation(async (options) =>
+        Number(options.nodeId) === 2 ? connection.broker : findBroker(options)
+      )
+      await harness.start()
+
+      const written = harness.send([{ topic: TOPIC, messages: records(1) }])
+      await until(() => connection.written() === 1)
+      const waiting = harness.send([{ topic: TOPIC, messages: records(2) }]).catch((e) => e)
+      await until(() => connection.waiting() === 1)
+
+      expect(connection.written()).toBe(1)
+
+      harness.send([{ topic: TOPIC, messages: records(0) }]).catch((e) => e)
+      await until(() => harness.manager.state() === ABORTABLE_ERROR)
+
+      connection.answer()
+
+      await expect(written).resolves.toEqual([expect.objectContaining({ partition: 1 })])
+      expect(await waiting).toBe(harness.manager.transaction.armedError())
+      expect(connection.written()).toBe(1)
+      expect(connection.waiting()).toBe(0)
+      expect(log.written).toEqual(['topic-a/1:0@e0'])
+      expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      expect(harness.manager.nextSequence(TOPIC, 2)).toBe(0)
+      await connection.destroy()
+    })
+
+    test('a request waiting in the real request queue is immediately detached and rejected when a detached-Buffer capture failure arms the transaction', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const cluster = createFakeCluster({ partitions: 3 })
+      cluster.broker.negotiatedVersion = () => 5
+      cluster.broker.initProducerId.mockImplementation(async ({ producerEpoch = -1 } = {}) => ({
+        producerId: '1000',
+        producerEpoch: producerEpoch + 1,
+      }))
+      cluster.findBroker.mockImplementation(async () => connection.broker)
+      const { producer } = bufferedProducer({
+        cluster,
+        transactionalId: 'tx-queue-detached-buffer',
+        idempotent: true,
+        deliveryTimeout: 60000,
+        linger: 0,
+      })
+      let sequencer = null
+      const originalEnqueue = PartitionSequencer.prototype.enqueue
+      const enqueueSpy = jest
+        .spyOn(PartitionSequencer.prototype, 'enqueue')
+        .mockImplementation(function (...args) {
+          sequencer = this
+          return originalEnqueue.apply(this, args)
+        })
+
+      try {
+        await producer.connect()
+        const transaction = await producer.transaction()
+
+        const written = transaction.send({
+          topic: TOPIC,
+          messages: [{ partition: 1, value: 'in-flight' }],
+        })
+        await until(() => connection.written() === 1)
+
+        const waiting = transaction
+          .send({
+            topic: TOPIC,
+            messages: [{ partition: 2, value: 'queued-sibling' }],
+          })
+          .catch((error) => error)
+        const waitingSettled = settledFlag(waiting)
+        await until(() => connection.waiting() === 1)
+        expect(connection.written()).toBe(1)
+
+        const store = new ArrayBuffer(4)
+        const value = new Uint8Array(store)
+        value.set([1, 2, 3, 4])
+        Object.setPrototypeOf(value, Buffer.prototype)
+        const failed = transaction
+          .send({
+            topic: TOPIC,
+            messages: [{ partition: 0, value }],
+          })
+          .catch((error) => error)
+        structuredClone(store, { transfer: [store] })
+
+        const captureError = await failed
+        expect(captureError).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+        expect(captureError).toMatchObject({
+          category: 'invalidConfiguration',
+          message: 'A Buffer changed size while its send was being read',
+        })
+
+        // Before releasing the blocked in-flight slot, the pending sibling must be detached
+        // from the real RequestQueue, rejected immediately with the armed error, and have its
+        // sequence rebased and removed from in-flight while partition 1 remains blocked.
+        await until(() => waitingSettled())
+        expect(connection.waiting()).toBe(0)
+        expect(connection.written()).toBe(1)
+        const siblingError = await waiting
+        expect(siblingError).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(siblingError.cause).toBe(captureError)
+        expect(sequencer.nextSequence(TOPIC, 2)).toBe(0)
+        expect(sequencer.entry(TOPIC, 2)?.inFlight ?? []).toEqual([])
+        expect(sequencer.entry(TOPIC, 1)?.inFlight).toHaveLength(1)
+
+        // Release the already-written in-flight request: it settles normally, commit rejects
+        // with the same armed error, abort succeeds, and a subsequent transaction commits cleanly.
+        connection.answer()
+        await expect(written).resolves.toEqual([expect.objectContaining({ partition: 1 })])
+        expect(connection.written()).toBe(1)
+        expect(log.written).toEqual(['topic-a/1:0@e0'])
+        expect(sequencer.hasInFlight()).toBe(false)
+
+        const commitError = await transaction.commit().catch((error) => error)
+        expect(commitError).toBe(siblingError)
+        expect(commitError).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(commitError.cause).toBe(captureError)
+        await transaction.abort()
+
+        const next = await producer.transaction()
+        const nextSend = next.send({
+          topic: TOPIC,
+          messages: [{ partition: 2, value: 'after-abort' }],
+        })
+        await until(() => connection.written() === 2)
+        connection.answer()
+        await expect(nextSend).resolves.toEqual([expect.objectContaining({ partition: 2 })])
+        await next.commit()
+
+        expect(log.written).toEqual(['topic-a/1:0@e0', 'topic-a/2:0@e1'])
+        expect(cluster.broker.endTxn.mock.calls.map(([arg]) => arg.transactionResult)).toEqual([
+          false,
+          true,
+        ])
+      } finally {
+        enqueueSpy.mockRestore()
+        await producer.disconnect()
+        await connection.destroy()
+      }
+    })
+
+    test('expiring one batch in a shared pending Produce frame immediately retires live siblings with the armed error while the slot stays blocked', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const harness = createHarness({
+        transactional: true,
+        layout: { [TOPIC]: { 0: 2, 1: 2, 2: 2 } },
+        deliveryTimeout: 60000,
+      })
+      harness.cluster.findBroker.mockImplementation(async () => connection.broker)
+
+      try {
+        await harness.start()
+
+        const written = harness.send([{ topic: TOPIC, messages: records(0) }])
+        await until(() => connection.written() === 1)
+
+        const batchSettler = () => {
+          let resolve
+          let reject
+          const promise = new Promise((res, rej) => {
+            resolve = res
+            reject = rej
+          }).catch((error) => error)
+          return { settler: { resolve, reject }, promise, settled: settledFlag(promise) }
+        }
+        const first = batchSettler()
+        const second = batchSettler()
+        const now = Date.now()
+        const combined = harness.sendMessages
+          .sendPartitioned({
+            acks: -1,
+            timeout: 30000,
+            compression: 0,
+            batches: [
+              {
+                topic: TOPIC,
+                partition: 1,
+                messages: records(1),
+                createdAt: now - 59920,
+                settlers: [first.settler],
+              },
+              {
+                topic: TOPIC,
+                partition: 2,
+                messages: records(2),
+                createdAt: now,
+                settlers: [second.settler],
+              },
+            ],
+          })
+          .catch(() => {})
+
+        await until(() => connection.waiting() === 1)
+        expect(connection.written()).toBe(1)
+
+        // While partition 0's in-flight slot stays blocked, partition 1's deadline expires,
+        // detaches the shared pending frame, arms the transaction, and retires partition 2
+        // immediately with the armed error instead of requeuing it.
+        await until(() => first.settled() && second.settled())
+        expect(connection.waiting()).toBe(0)
+        expect(connection.written()).toBe(1)
+
+        const batch1Error = await first.promise
+        const batch2Error = await second.promise
+        expect(batch1Error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+        expect(batch2Error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(batch2Error.cause).toBe(batch1Error)
+        expect(batch2Error).toBe(harness.manager.transaction.armedError())
+        expect(harness.manager.state()).toBe(ABORTABLE_ERROR)
+        expect(harness.manager.nextSequence(TOPIC, 1)).toBe(0)
+        expect(harness.manager.nextSequence(TOPIC, 2)).toBe(0)
+        expect(harness.manager.sequencer.entry(TOPIC, 1)?.inFlight ?? []).toEqual([])
+        expect(harness.manager.sequencer.entry(TOPIC, 2)?.inFlight ?? []).toEqual([])
+        expect(harness.manager.sequencer.entry(TOPIC, 2)?.queued ?? []).toEqual([])
+        expect(harness.manager.sequencer.entry(TOPIC, 0)?.inFlight).toHaveLength(1)
+
+        connection.answer()
+        await expect(written).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await combined
+        expect(connection.written()).toBe(1)
+        expect(log.written).toEqual(['topic-a/0:0@e0'])
+        expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      } finally {
+        await connection.destroy()
+      }
     })
 
     test('a re-send queued before the same answer armed an error state is rejected at once, not after its backoff', async () => {
@@ -1147,7 +1543,7 @@ describe('Producer > the idempotent drain loop', () => {
         acks: -1,
         timeout: 30000,
         compression: 0,
-        batches: [{ topic: TOPIC, partition, messages: records(partition) }],
+        batches: [{ topic: TOPIC, partition, messages: owned(records(partition)) }],
       })
 
       const abandoned = harness.sendMessages.sendPartitioned(request(0)).catch((e) => e)
@@ -1316,7 +1712,7 @@ describe('Producer > the idempotent drain loop', () => {
               acks: -1,
               timeout: 30000,
               compression: 0,
-              batches: [{ topic: TOPIC, partition, messages: records(partition) }],
+              batches: [{ topic: TOPIC, partition, messages: owned(records(partition)) }],
             })
             .catch((e) => e)
 
@@ -1525,12 +1921,12 @@ describe('Producer > the idempotent drain loop', () => {
         harness.sendMessages.sendPartitioned({ acks: -1, timeout: 30000, compression: 0, batches })
 
       const sending = request([
-        { topic: TOPIC, partition: 0, messages: records(0) },
-        { topic: TOPIC, partition: 1, messages: records(1) },
-        { topic: OTHER_TOPIC, partition: 0, messages: records(0) },
+        { topic: TOPIC, partition: 0, messages: owned(records(0)) },
+        { topic: TOPIC, partition: 1, messages: owned(records(1)) },
+        { topic: OTHER_TOPIC, partition: 0, messages: owned(records(0)) },
       ]).catch((e) => e)
       await jest.advanceTimersByTimeAsync(1)
-      const sibling = request([{ topic: TOPIC, partition: 2, messages: records(2) }])
+      const sibling = request([{ topic: TOPIC, partition: 2, messages: owned(records(2)) }])
       await jest.advanceTimersByTimeAsync(1000)
       const error = await sending
 
@@ -1707,7 +2103,7 @@ describe('Producer > the idempotent drain loop', () => {
             acks: -1,
             timeout: 30000,
             compression: 0,
-            batches: [{ topic: TOPIC, partition: 0, messages: records(0), createdAt }],
+            batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)), createdAt }],
           })
           .catch((e) => e)
 
@@ -1734,7 +2130,7 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition, messages: records(partition) }],
+          batches: [{ topic: TOPIC, partition, messages: owned(records(partition)) }],
         })
 
       const first = request(0)
@@ -1923,7 +2319,7 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 1, messages: records(1), createdAt: 0 }],
+          batches: [{ topic: TOPIC, partition: 1, messages: owned(records(1)), createdAt: 0 }],
         })
         .catch((e) => e)
       const settled = settledFlag(Promise.all([queued, arriving]))
@@ -1948,7 +2344,7 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 0, messages: records(0), createdAt: 1000 }],
+          batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)), createdAt: 1000 }],
         })
         .catch((e) => e)
       await jest.advanceTimersByTimeAsync(0)
@@ -2005,7 +2401,7 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 0, messages: records(0), createdAt: 1000 }],
+          batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)), createdAt: 1000 }],
         })
         .catch((e) => e)
       const isSettled = settledFlag(sending)
@@ -2126,8 +2522,8 @@ describe('Producer > the idempotent drain loop', () => {
         timeout: 30000,
         compression: 0,
         batches: [
-          { topic: TOPIC, partition: 0, messages: records(0), settlers: [first] },
-          { topic: TOPIC, partition: 1, messages: records(1), settlers: [second] },
+          { topic: TOPIC, partition: 0, messages: owned(records(0)), settlers: [first] },
+          { topic: TOPIC, partition: 1, messages: owned(records(1)), settlers: [second] },
         ],
       })
 
@@ -2135,7 +2531,7 @@ describe('Producer > the idempotent drain loop', () => {
       expect(second.resolve).toHaveBeenCalledWith(expect.objectContaining({ partition: 1 }))
     })
 
-    test('a KIP-467 record error names the record of the batch it came from', async () => {
+    test('a KIP-467 record error reaches a send with no accumulator owners as the broker reported it', async () => {
       const harness = createHarness({
         layout: { [TOPIC]: { 0: 1 } },
         answer: (request, nodeId) => {
@@ -2153,9 +2549,10 @@ describe('Producer > the idempotent drain loop', () => {
       const error = await harness.send([{ topic: TOPIC, messages }]).catch((e) => e)
 
       expect(error.recordErrors).toEqual([
-        { batchIndex: 1, errorMessage: 'bad', record: messages[1] },
+        { batchIndex: 1, errorMessage: 'bad' },
         { batchIndex: 9 },
       ])
+      expect(error.recordErrors[0]).not.toHaveProperty('record')
     })
 
     test('without idempotence each entry settles with its own partition’s outcome: a request that fails rejects only its own entries', async () => {
@@ -2251,7 +2648,7 @@ describe('Producer > the idempotent drain loop', () => {
             messages: records(partition),
           }))
         ),
-        request([{ topic: TOPIC, partition: 4, messages: records(4) }], 30001),
+        request([{ topic: TOPIC, partition: 4, messages: owned(records(4)) }], 30001),
       ])
       await brokerHarness.pool.destroy()
 
@@ -2280,13 +2677,13 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 0, messages: records(0) }],
+          batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)) }],
         }),
         harness.sendMessages.sendPartitioned({
           acks: -1,
           timeout: 30000,
           compression: 1,
-          batches: [{ topic: TOPIC, partition: 1, messages: records(1) }],
+          batches: [{ topic: TOPIC, partition: 1, messages: owned(records(1)) }],
         }),
       ])
       await settle()
@@ -2320,7 +2717,7 @@ describe('Producer > the idempotent drain loop', () => {
             acks: -1,
             timeout: 30000,
             compression: 0,
-            batches: [{ topic: TOPIC, partition, messages: records(partition) }],
+            batches: [{ topic: TOPIC, partition, messages: owned(records(partition)) }],
           })
         )
         await settle()
@@ -2349,6 +2746,7 @@ describe('Producer > the idempotent drain loop', () => {
 
     test('a batch the broker wrote but answered retriably is re-sent inside the broker’s 5-batch window and completes as a duplicate', async () => {
       const log = createPartitionLog()
+      const appended = []
       let calls = 0
       const harness = createHarness({
         layout: { [TOPIC]: { 0: 1 } },
@@ -2356,23 +2754,25 @@ describe('Producer > the idempotent drain loop', () => {
           calls += 1
           const call = calls
           const errors = {}
-          for (const { topic, partitions } of request.topicData) {
-            for (const { partition, firstSequence, messages } of partitions) {
-              const key = `${topic}/${partition}`
-              const code = log.append(
-                key,
-                request.producerEpoch,
-                firstSequence,
-                messages.length,
-                messages[0].value
-              )
-              if (code === OUT_OF_ORDER_SEQUENCE_NUMBER) {
-                errors[key] = code
-              } else if (code === 'duplicate') {
-                errors[key] = DUPLICATE_SEQUENCE_NUMBER
-              } else if (call === 3) {
-                errors[key] = REQUEST_TIMED_OUT
-              }
+          const sent = takeSent(request)
+          for (const [at, { topic, partition, firstSequence, count }] of sent.batches.entries()) {
+            const key = `${topic}/${partition}`
+            const code = log.append(
+              key,
+              request.producerEpoch,
+              firstSequence,
+              count,
+              `s${firstSequence}`
+            )
+            if (code === 0) {
+              appended.push({ sent, at })
+            }
+            if (code === OUT_OF_ORDER_SEQUENCE_NUMBER) {
+              errors[key] = code
+            } else if (code === 'duplicate') {
+              errors[key] = DUPLICATE_SEQUENCE_NUMBER
+            } else if (call === 3) {
+              errors[key] = REQUEST_TIMED_OUT
             }
           }
           return respond(request, nodeId, errors)
@@ -2385,12 +2785,18 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 0, messages: [{ value: `m${index}` }] }],
+          batches: [{ topic: TOPIC, partition: 0, messages: owned([{ value: `m${index}` }]) }],
         })
       )
 
       await expect(Promise.all(sends)).resolves.toHaveLength(10)
-      expect(log.written).toEqual(Array.from({ length: 10 }, (_, index) => `topic-a/0:m${index}`))
+      expect(log.written).toEqual(Array.from({ length: 10 }, (_, index) => `topic-a/0:s${index}`))
+      const values = await Promise.all(
+        appended.map(async ({ sent, at }) =>
+          (await sent.read())[at].records.map(({ value }) => String(value))
+        )
+      )
+      expect(values).toEqual(Array.from({ length: 10 }, (_, index) => [`m${index}`]))
     })
 
     test('a fault in a pass fails the live sends with it, and the next send starts the loop again', async () => {
@@ -2652,7 +3058,7 @@ describe('Producer > the idempotent drain loop', () => {
           acks: -1,
           timeout: 30000,
           compression: 0,
-          batches: [{ topic: TOPIC, partition: 0, messages: records(0) }],
+          batches: [{ topic: TOPIC, partition: 0, messages: owned(records(0)) }],
         })
         .catch((e) => e)
       await jest.advanceTimersByTimeAsync(1000)
@@ -2676,8 +3082,8 @@ describe('Producer > the idempotent drain loop', () => {
           timeout: 30000,
           compression: 0,
           batches: [
-            { topic: TOPIC, partition: 0, messages: records(0) },
-            { topic: TOPIC, partition: 0, messages: records(0) },
+            { topic: TOPIC, partition: 0, messages: owned(records(0)) },
+            { topic: TOPIC, partition: 0, messages: owned(records(0)) },
           ],
         })
         .catch((e) => e)
@@ -2800,7 +3206,7 @@ describe('Producer > the idempotent drain loop', () => {
             acks: -1,
             timeout: 30000,
             compression: 0,
-            batches: [{ topic: TOPIC, partition, messages: records(partition) }],
+            batches: [{ topic: TOPIC, partition, messages: owned(records(partition)) }],
           })
           .then(
             () => 'sent',
@@ -2879,5 +3285,115 @@ describe('Producer > the idempotent drain loop', () => {
         expect(harness.manager.sequencer.hasInFlight()).toBe(false)
       }
     )
+  })
+
+  describe('a fatal producer writes nothing more, whichever identity or send path drained the request', () => {
+    test('a plain request held before its write, after idempotence was turned off, is refused once an idempotent request has made the producer fatal, and rejects with that error', async () => {
+      const { producer, cluster } = bufferedProducer()
+      const write = deferred()
+      const answer = deferred()
+      const written = []
+      let turn = 0
+      cluster.broker.produce.mockImplementation(async (request) => {
+        const mine = turn
+        turn += 1
+        if (mine === 2) await write.promise
+        const refusal = request.guard?.(100)
+        if (refusal) throw refusal
+        written.push(mine)
+        if (mine === 1) await answer.promise
+        return respond(request, 0, mine === 1 ? { 'topic-a/0': INVALID_PRODUCER_ID_MAPPING } : {})
+      })
+      try {
+        await producer.connect()
+        await producer.send({ topic: TOPIC, messages: [{ value: 'warm' }] })
+        const idempotent = producer
+          .send({ topic: TOPIC, messages: [{ value: 'idempotent' }] })
+          .catch((e) => e)
+        await until(() => written.length === 2)
+        const plain = producer
+          .send({ topic: TOPIC, acks: 1, messages: [{ value: 'plain' }] })
+          .catch((e) => e)
+        await until(() => turn === 3)
+
+        expect(producer.isIdempotent()).toBe(false)
+        expect(written).toEqual([0, 1])
+
+        answer.resolve()
+        const idempotentError = await idempotent
+        write.resolve()
+        const plainError = await plain
+        const armed = await producer
+          .send({ topic: TOPIC, messages: [{ value: 'later' }] })
+          .catch((e) => e)
+
+        expect(idempotentError).toMatchObject({ code: INVALID_PRODUCER_ID_MAPPING })
+        expect(plainError).toBe(armed)
+        expect(written).toEqual([0, 1])
+      } finally {
+        await producer.disconnect({ timeout: 0 })
+      }
+    })
+
+    test.each([
+      [
+        'a transactional request held before its write is refused once an ordinary request has made the producer fatal, and rejects with that error',
+        'transactional',
+        'ordinary',
+      ],
+      [
+        'an ordinary request held before its write is refused once a transactional request has made the producer fatal, and rejects with that error',
+        'ordinary',
+        'transactional',
+      ],
+    ])('%s', async (_, held, failing) => {
+      const { producer, cluster, transaction } = await transactionalProducer()
+      const write = deferred()
+      const answer = deferred()
+      const written = []
+      const entered = []
+      cluster.broker.produce.mockImplementation(async (request) => {
+        const kind = request.transactionalId === undefined ? 'ordinary' : 'transactional'
+        entered.push(kind)
+        if (kind === held) await write.promise
+        const refusal = request.guard?.(100)
+        if (refusal) throw refusal
+        written.push(kind)
+        if (kind === failing) await answer.promise
+        return respond(
+          request,
+          0,
+          kind === failing ? { 'topic-a/0': INVALID_PRODUCER_ID_MAPPING } : {}
+        )
+      })
+      const sends = {
+        transactional: () =>
+          transaction.send({ topic: TOPIC, messages: [{ value: 'transactional' }] }),
+        ordinary: () => producer.send({ topic: TOPIC, messages: [{ value: 'ordinary' }] }),
+      }
+      try {
+        const heldSend = sends[held]().catch((e) => e)
+        await until(() => entered.length === 1)
+        const failingSend = sends[failing]().catch((e) => e)
+        await until(() => written.length === 1)
+
+        expect(entered).toEqual([held, failing])
+        expect(written).toEqual([failing])
+
+        answer.resolve()
+        await failingSend
+        write.resolve()
+        const heldError = await heldSend
+        const armed = await producer
+          .send({ topic: TOPIC, messages: [{ value: 'later' }] })
+          .catch((e) => e)
+
+        expect(heldError).toBe(armed)
+        expect(armed).toBeInstanceOf(KafkaJSError)
+        expect(written).toEqual([failing])
+      } finally {
+        await producer.disconnect({ timeout: 0 })
+      }
+    })
   })
 })

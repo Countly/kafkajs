@@ -2,7 +2,7 @@ const { Kafka } = require('../../../../index')
 const Record = require('../../../protocol/recordBatch/record/v0')
 const buildRecordBatch = require('../../../protocol/requests/produce/buildRecordBatch')
 const Long = require('../../../utils/long')
-const { createErrorFromCode } = require('../../../protocol/error')
+const { partitionResults } = require('../../../protocol/requests/produce/partitionResults')
 const { mulberry32 } = require('../../../../testHelpers/schedule')
 const { wire, held, share, chargeOf, varintSize } = require('../recordSize')
 const Accumulator = require('../accumulator')
@@ -17,6 +17,7 @@ const {
   deferred,
   flushAll,
   quiescent,
+  readBatch,
   watch,
 } = require('../../__tests__/fixtures/bufferHarness')
 
@@ -425,18 +426,19 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(String(second.value)).toBe('a')
   })
 
-  test('a view at or under the thresholds, a string and a null are kept as the same objects; a view just above them is copied', () => {
+  test('views at or under the thresholds share storage and a view just above them is copied', () => {
     const atSixteenKiB = Buffer.alloc(16384).subarray(0, 1)
     const atSixteenTimes = Buffer.alloc(32768).subarray(0, 2048)
     const headers = { text: 'text', none: null, list: [atSixteenKiB, 'item'] }
 
     const [record] = snapshotOf([{ key: atSixteenKiB, value: atSixteenTimes, headers }])
 
-    expect(record.key).toBe(atSixteenKiB)
-    expect(record.value).toBe(atSixteenTimes)
+    expect(record.key).not.toBe(atSixteenKiB)
+    expect(record.key.buffer).toBe(atSixteenKiB.buffer)
+    expect(record.value.buffer).toBe(atSixteenTimes.buffer)
     expect(record.headers.text).toBe('text')
     expect(record.headers.none).toBeNull()
-    expect(record.headers.list[0]).toBe(atSixteenKiB)
+    expect(record.headers.list[0].buffer).toBe(atSixteenKiB.buffer)
     expect(record.headers.list[1]).toBe('item')
 
     const aboveSixteenKiB = Buffer.alloc(16385).subarray(0, 1)
@@ -471,7 +473,7 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(list[0]).toBe(first)
   })
 
-  test("pooled Buffer values are charged by their own bytes under a 64 KiB pool, and kept as the caller's under an 8 KiB pool", () => {
+  test('pooled Buffer values are charged by their own bytes under a 64 KiB pool and share an 8 KiB pool', () => {
     const texts = ['{"a":1}', '{"b":22}', 'x'.repeat(300)]
 
     withPool(65536, () => {
@@ -494,7 +496,7 @@ describe('Producer > the buffer > small views of large stores', () => {
       const heldBytes = messages.reduce((sum, message) => sum + held(message), 0)
       const pool = values[0].buffer
 
-      messages.forEach((message, i) => expect(message.value).toBe(values[i]))
+      messages.forEach((message) => expect(message.value.buffer).toBe(pool))
       expect(values.every((value) => value.buffer === pool)).toBe(true)
       expect(chargeOf([{ topic: TOPIC, messages }], Infinity)).toEqual({
         total: 1536 + heldBytes + pool.byteLength - (7 + 8 + 300),
@@ -578,7 +580,7 @@ describe('Producer > the buffer > small views of large stores', () => {
 
     const messages = snapshotOf([{ value: kept.value }])
 
-    expect(messages[0].value).toBe(kept.value)
+    expect(messages[0].value.buffer).toBe(kept.value.buffer)
     expect(chargeOf([{ topic: TOPIC, messages }], Infinity)).toEqual({
       total: 1536 + held(messages[0]) + 100,
       shell: 1536 + 200,
@@ -689,15 +691,23 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await release()
 
     expect(sent.state).toBe('fulfilled')
-    const [{ messages, bytes }] = written
-    expect(messages).toEqual([
+    const [{ bytes }] = written
+    const { records } = await readBatch(bytes)
+    expect(records).toEqual([
       {
-        key: 'k',
-        value: 'before',
-        headers: { h: 'x', list: ['a', 'b'] },
+        key: Buffer.from('k'),
+        value: Buffer.from('before'),
+        headers: { h: Buffer.from('x'), list: [Buffer.from('a'), Buffer.from('b')] },
         timestamp: '1700000000123',
+        offset: '0',
       },
-      { value: 'other', timestamp: '1700000000456' },
+      {
+        key: null,
+        value: Buffer.from('other'),
+        headers: {},
+        timestamp: '1700000000456',
+        offset: '1',
+      },
     ])
     expect(firstTimestampOf(bytes)).toBe(1700000000123n)
     expect(bytes.includes(Buffer.from('before'))).toBe(true)
@@ -731,7 +741,7 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await release()
     await sent
 
-    expect(written[0].messages[0].value).toBe(value)
+    expect(written[0].messages[0].value.buffer).toBe(value.buffer)
     expect(written[0].bytes.includes(Buffer.from('mutated!'))).toBe(true)
   })
 
@@ -932,45 +942,47 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await producer.disconnect()
   })
 
-  test.each([
-    [
-      'a Long whose value cannot be read',
-      () => {
-        const timestamp = Long.fromValue(1700000000000n)
-        const reads = { count: 0 }
-        Object.defineProperty(timestamp, 'value', {
-          get: () => {
-            reads.count += 1
-            throw new Error('the value cannot be read')
-          },
-        })
-        return { timestamp, reads }
+  test('a Long whose value getter throws rejects the send with that error, read once and charged nothing', async () => {
+    const { producer, admission } = await heldProducer()
+    const thrown = new Error('the value cannot be read')
+    const reads = { count: 0 }
+    const timestamp = Long.fromValue(1700000000000n)
+    Object.defineProperty(timestamp, 'value', {
+      get: () => {
+        reads.count += 1
+        throw thrown
       },
-    ],
-    [
-      'a Date whose time cannot be read',
-      () => ({ timestamp: Object.create(Date.prototype), reads: { count: 1 } }),
-    ],
-  ])(
-    '%s is refused with the invalid-input error it always had, read once and charged nothing',
-    async (_, make) => {
-      const { producer, admission } = await heldProducer()
-      const { timestamp, reads } = make()
+    })
 
-      const error = await producer
-        .send({ topic: TOPIC, messages: [{ value: 'v', timestamp }] })
-        .catch((e) => e)
+    const error = await producer
+      .send({ topic: TOPIC, messages: [{ value: 'v', timestamp }] })
+      .catch((e) => e)
 
-      expect(error).toBeInstanceOf(KafkaJSInvalidConfigurationError)
-      expect(error.message).toBe(
-        `Invalid message for topic "${TOPIC}": its timestamp must be an integer from 0 to 2^63 - 1: ` +
-          'a number, a numeric string, a Date, a BigInt or a Long'
-      )
-      expect(reads.count).toBe(1)
-      expect(countersOf(admission)).toEqual(quiescent(admission))
-      await producer.disconnect()
-    }
-  )
+    expect(error).toBe(thrown)
+    expect(reads.count).toBe(1)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test.each([
+    ['a Date whose time cannot be read', () => Object.create(Date.prototype)],
+    ['a timestamp that converts to no primitive', () => Object.create(null)],
+  ])('%s is refused with the invalid-input error and charged nothing', async (_, make) => {
+    const { producer, admission } = await heldProducer()
+
+    const error = await producer
+      .send({ topic: TOPIC, messages: [{ value: 'v', timestamp: make() }] })
+      .catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(error.message).toBe(
+      `Invalid message for topic "${TOPIC}": its timestamp must be an integer from 0 to 2^63 - 1: ` +
+        'a number, a numeric string, a Date, a BigInt or a Long'
+    )
+    expect(error.cause).toBeUndefined()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
 
   test('missing-value validation uses the value read once into the copy', async () => {
     const { producer, admission } = await heldProducer()
@@ -1043,7 +1055,7 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await producer.disconnect()
   })
 
-  test('a Buffer key is kept as a Buffer value is, and a timestamp object other than a Date or a Long is left to the encoder', async () => {
+  test('a Buffer key gets a private view and a timestamp object is converted before delivery', async () => {
     const { producer, written, release } = await heldProducer()
     const key = Buffer.alloc(4, 'k')
     const timestamp = { valueOf: () => 1700000000999 }
@@ -1052,19 +1064,32 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await release()
     await sent
 
-    expect(written[0].messages[0].key).toBe(key)
-    expect(written[0].messages[0].timestamp).toBe(timestamp)
+    expect(written[0].messages[0].key).not.toBe(key)
+    expect(written[0].messages[0].key.buffer).toBe(key.buffer)
+    expect(written[0].messages[0].timestamp).toBe('1700000000999')
     expect(firstTimestampOf(written[0].bytes)).toBe(1700000000999n)
     await producer.disconnect()
   })
 
-  test('an error that names a failing record names the copy: equal in its fields, not the same object', async () => {
+  test("an error that names a failing record carries a copy of its bytes, not the caller's object", async () => {
     const { producer, cluster } = bufferedProducer()
-    cluster.broker.produce.mockImplementation(async () => {
-      const error = createErrorFromCode(87)
-      Object.assign(error, { topic: TOPIC, partition: 0, recordErrors: [{ batchIndex: 0 }] })
-      return [{ topicName: TOPIC, partition: 0, errorCode: 87, error, baseOffset: '-1' }]
-    })
+    cluster.broker.produce.mockImplementation(async () =>
+      partitionResults({
+        topics: [
+          {
+            topicName: TOPIC,
+            partitions: [
+              {
+                partition: 0,
+                errorCode: 87,
+                baseOffset: '-1',
+                recordErrors: [{ batchIndex: 0, batchIndexErrorMessage: null }],
+              },
+            ],
+          },
+        ],
+      })
+    )
     await producer.connect()
     const record = { key: 'k', value: 'refused' }
 
@@ -1073,7 +1098,11 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     const error = sent.value
 
     expect(sent.state).toBe('rejected')
-    expect(error.recordErrors[0].record).toEqual(record)
+    expect(error.recordErrors[0].record).toEqual({
+      key: Buffer.from('k'),
+      value: Buffer.from('refused'),
+      headers: {},
+    })
     expect(error.recordErrors[0].record).not.toBe(record)
     await producer.disconnect()
   })

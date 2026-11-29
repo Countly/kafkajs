@@ -80,8 +80,13 @@ class Admission {
   #used = 0
   #debts = 0
   #waitingBytes = 0
+  #cancels = 0
+  /** @type {?Error} */
+  #lastCancel = null
   /** @type {Fifo<Waiter>} */
   #waiters = new Fifo()
+  /** @type {?Map<Waiter, () => void>} lazily allocated only when a waiter carries an abort signal */
+  #waiterAborts = null
   #give = (bytes) => {
     this.#used -= bytes
     this.#grant()
@@ -127,6 +132,9 @@ class Admission {
    * first served.
    * @param {number} bytes the send's charge
    * @param {import('../deadline').Deadline} deadline the send's delivery deadline
+   * @param {{ error: ?Error, add: (fn: (error: Error) => void) => void,
+   *   delete: (fn: (error: Error) => void) => void }} [abortSignal] optional transaction-owned
+   *   abort signal that cancels a waiting send before it acquires buffer space
    * @returns {Reservation|Promise<Reservation>} a reservation when it is granted at once, else a
    *   promise of one, which rejects when the wait runs out
    * @throws {KafkaJSRecordTooLargeError} `bytes` above `capacity`; nothing waits
@@ -135,7 +143,10 @@ class Admission {
    * @throws {KafkaJSDeliveryTimeout} `outcome: 'unsent'`, when the deadline has passed and the send
    *   would have to wait
    */
-  acquire(bytes, deadline) {
+  acquire(bytes, deadline, abortSignal = null) {
+    if (abortSignal?.error != null) {
+      throw abortSignal.error
+    }
     if (bytes > this.#capacity) {
       throw new KafkaJSRecordTooLargeError(
         `A send of ${bytes} bytes can never fit in bufferMemory (${this.#capacity} bytes)`,
@@ -161,17 +172,59 @@ class Admission {
       )
     }
 
+    const cancels = this.#cancels
     return new Promise((resolve, reject) => {
+      if (abortSignal?.error != null) {
+        reject(abortSignal.error)
+        return
+      }
+      if (this.#cancels !== cancels) {
+        reject(this.#lastCancel)
+        return
+      }
       const waiter = { bytes, since: Date.now(), timer: null, resolve, reject }
-      waiter.timer = setTimeout(() => {
-        this.#waiters.remove(waiter)
+      this.#waiters.push(waiter)
+      this.#waitingBytes += bytes
+      if (abortSignal != null) {
+        const onAbort = (error) => {
+          if (!this.#waiters.remove(waiter)) return
+          waiter.resolve = null
+          clearTimeout(waiter.timer)
+          this.#waiterAborts?.delete(waiter)
+          this.#waitingBytes -= bytes
+          reject(error)
+          this.#grant()
+        }
+        ;(this.#waiterAborts ??= new Map()).set(waiter, () => abortSignal.delete(onAbort))
+        abortSignal.add(onAbort)
+      }
+      const timer = setTimeout(() => {
+        if (!this.#waiters.remove(waiter)) return
+        waiter.resolve = null
+        this.#detachAbort(waiter)
         this.#waitingBytes -= bytes
         reject(this.#refusal(byDeadline, bytes, deadline, Date.now() - waiter.since))
         this.#grant()
       }, wait)
-      this.#waiters.push(waiter)
-      this.#waitingBytes += bytes
+      if (waiter.resolve === null) {
+        clearTimeout(timer)
+        return
+      }
+      waiter.timer = timer
     })
+  }
+
+  /**
+   * Detaches a waiter's abort listener, if any.
+   * @param {Waiter} waiter
+   * @returns {void}
+   */
+  #detachAbort(waiter) {
+    const detach = this.#waiterAborts?.get(waiter)
+    if (detach !== undefined) {
+      this.#waiterAborts.delete(waiter)
+      detach()
+    }
   }
 
   /**
@@ -180,9 +233,13 @@ class Admission {
    * @returns {void}
    */
   cancel(error) {
+    this.#cancels += 1
+    this.#lastCancel = error
     while (this.#waiters.size > 0) {
       const waiter = this.#waiters.shift()
+      waiter.resolve = null
       clearTimeout(waiter.timer)
+      this.#detachAbort(waiter)
       this.#waitingBytes -= waiter.bytes
       waiter.reject(error)
     }
@@ -220,10 +277,13 @@ class Admission {
       waiter = this.#waiters.peek()
     ) {
       this.#waiters.shift()
+      const resolve = waiter.resolve
+      waiter.resolve = null
       clearTimeout(waiter.timer)
+      this.#detachAbort(waiter)
       this.#waitingBytes -= waiter.bytes
       this.#used += waiter.bytes
-      waiter.resolve(new Reservation(waiter.bytes, this.#give))
+      resolve(new Reservation(waiter.bytes, this.#give))
     }
   }
 

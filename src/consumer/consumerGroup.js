@@ -66,6 +66,7 @@ const {
   KafkaJSRebalanceListenerError,
   KafkaJSStaleTopicMetadataAssignment,
   KafkaJSNoOffsetError,
+  KafkaJSPartialMessageError,
   isRebalancing,
   isLostMember,
   isFatalMembership,
@@ -81,6 +82,10 @@ const {
 } = require('./fetchErrorContract')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { requests } = require('../protocol/requests')
+const {
+  isMalformedGroupAnswer,
+  INVALID_ASSIGNER_OUTPUT,
+} = require('../protocol/requests/groupProtocolCheck')
 const ClassicGroupProtocol = require('./groupProtocol/classic')
 const ConsumerGroupProtocol = require('./groupProtocol/consumer')
 const ManualGroupProtocol = require('./groupProtocol/manual')
@@ -316,8 +321,12 @@ module.exports = class ConsumerGroup {
     this.metadataMaxAge = metadataMaxAge
     this.operations = operations
     this.ownership = new GroupOwnership({
-      isStale: (cause) =>
-        isStaleMembershipVerdict({ kind: 'lost', error: cause }, this.kind, this.generationId),
+      isStale: (cause, verdict) =>
+        isStaleMembershipVerdict(
+          verdict ?? { kind: 'lost', error: cause },
+          this.kind,
+          this.generationId
+        ),
     })
     /** @type {import('./rebalanceHooks')|null} awaited callbacks of this run, null without a listener */
     this.rebalanceHooks = rebalanceListener
@@ -497,6 +506,8 @@ module.exports = class ConsumerGroup {
 
     /** @type {Object|null} set by `attach`, absent until a `Runner` exists */
     this.rebalanceCoordinator = null
+    /** @type {import('./refusalEpisode')|null} set by `attach`, absent until a `Runner` exists */
+    this.refusal = null
 
     /**
      * Bumped every time the assignment is applied in a way that replaces the offsets, so a batch
@@ -519,12 +530,24 @@ module.exports = class ConsumerGroup {
    * The membership is also given the pre-release commit, because a leave at epoch > 0 has to
    * commit before it gives its partitions up and the membership cannot reach an offset manager.
    * @param {{ rebalanceCoordinator: Object, heartbeatManager: Object,
-   *   onHeartbeatFatal?: (error: Error) => void }} deps `onHeartbeatFatal` is forwarded to a
-   *   membership that hands its fatal heartbeat answers to the run
+   *   onHeartbeatFatal?: (error: Error) => void,
+   *   clearPartitionRetry?: (key: string) => void,
+   *   refusal?: import('./refusalEpisode') }} deps `onHeartbeatFatal` is forwarded to a
+   *   membership that hands its fatal heartbeat answers to the run; `clearPartitionRetry` drops the
+   *   runner's handler retry record of a `topic|partition` key whose assignment or position this
+   *   group just replaced; `refusal` is the run's episode of refused assignments
    * @returns {void}
    */
-  attach({ rebalanceCoordinator, heartbeatManager, onHeartbeatFatal }) {
+  attach({
+    rebalanceCoordinator,
+    heartbeatManager,
+    onHeartbeatFatal,
+    clearPartitionRetry,
+    refusal = null,
+  }) {
+    this.clearPartitionRetry = clearPartitionRetry
     this.rebalanceCoordinator = rebalanceCoordinator
+    this.refusal = refusal
     this.groupMembership.attach({
       rebalanceCoordinator,
       heartbeatManager,
@@ -553,11 +576,12 @@ module.exports = class ConsumerGroup {
    * assignment. Java's `onJoinPrepare` does the same (`assignFromSubscribed(emptySet)`) before a
    * round that gives everything up: the JoinGroup then carries no `OwnedPartitions`, so no peer
    * withholds a partition on this member's behalf and the round reports the whole previous
-   * assignment as revoked rather than a delta against a set it no longer holds.
+   * assignment as revoked rather than a delta against a set it no longer holds. It is not an apply:
+   * the membership acknowledges nothing, and a withheld member stays withheld until a usable install.
    * @returns {void}
    */
   forgetOwnedPartitions() {
-    this.groupMembership.setOwned([])
+    this.groupMembership.clearOwnedForRejoin()
   }
 
   /**
@@ -711,10 +735,13 @@ module.exports = class ConsumerGroup {
    * fencing learned somewhere other than a heartbeat still leaves the member where the recovery
    * round expects it. Idempotent; a no-op under classic.
    * @param {Error} error
+   * @param {import('./rebalanceCoordinator').Verdict} [verdict] already-bounded verdict, when available
    * @returns {void}
    */
-  onMembershipError(error) {
-    return this.groupMembership.onMembershipError(error)
+  onMembershipError(error, verdict) {
+    return verdict !== undefined
+      ? this.groupMembership.onMembershipError(error, verdict)
+      : this.groupMembership.onMembershipError(error)
   }
 
   /**
@@ -722,18 +749,29 @@ module.exports = class ConsumerGroup {
    * unsubscribe: disposing it removes the listener synchronously, so a stopped, restarted or
    * disposed consumer leaves none behind.
    * A cluster without `onRoutingChange` publishes nothing: such a run is woken only by its own
-   * lifecycle events.
+   * lifecycle events. The run also gets its fetch authority (`GroupOwnership#startRun`).
    * @private
    * @returns {IdleWait} an open run with its routing subscription registered on its fence
    */
   createRun() {
     const run = new IdleWait()
+    this.ownership.startRun(run.fence)
     const unsubscribe = this.cluster.onRoutingChange?.(() => {
       if (!run.fence.closed) this.routingChanged()
     })
     if (unsubscribe) run.fence.register(unsubscribe)
     run.fence.register(this.operations.onRelease(() => run.wake()))
     return run
+  }
+
+  /**
+   * The fetch authority: the one fence every Fetch captures at entry and checks wherever it would
+   * otherwise check the run's fence. Owned by `GroupOwnership`: it closes with its run or at a
+   * withhold, and only the next usable install opens another.
+   * @returns {Generation}
+   */
+  get authority() {
+    return this.ownership.authority
   }
 
   /**
@@ -957,8 +995,15 @@ module.exports = class ConsumerGroup {
    * inside its install and the newest desired revision is handed on afterwards. Every refresh lets
    * a partition without a leader through as leader -1, so routing skips it; a strict refresh would
    * fail until its retries end and take the fetch loop down with it.
+   *
+   * The hand-off of the newest observed snapshot to the membership is checked against the caller's
+   * fence and run immediately before the snapshot is taken: a caller whose fence closed meanwhile
+   * (a withheld assignment, a stopped run) leaves it where it is, so the next refresh of a live
+   * caller hands it on, even one that sends no request. Each observation replaces the snapshot, so
+   * whoever takes it takes the newest.
    * @param {object} [options]
-   * @param {Generation} [options.fence] the run's terminal fence, binding the refresh to the run
+   * @param {Generation} [options.fence] the caller's fence: the fetch authority on the Fetch path,
+   *   the run's terminal fence at connect; it binds the refresh and the hand-off
    * @param {boolean} [options.ifNecessary=false] refresh only when the cache is missing or expired
    * @returns {Promise<void>}
    * @throws {Error} the refresh's failure or the fence's close error
@@ -986,10 +1031,11 @@ module.exports = class ConsumerGroup {
       ? this.cluster.refreshMetadataIfNecessary(options)
       : this.cluster.refreshMetadata(options))
 
-    if (this.discovered) {
+    const handsOff = () => isCurrent() && !fence?.closed
+    if (this.discovered && handsOff()) {
       const snapshot = this.discovered
       this.discovered = null
-      await this.updateSubscription(snapshot, { isCurrent })
+      await this.updateSubscription(snapshot, { isCurrent: handsOff })
     }
   }
 
@@ -1078,34 +1124,73 @@ module.exports = class ConsumerGroup {
    * whatever learned it (a heartbeat, a commit, a poll expiry): any other apply is refused with that
    * loss before it changes anything, so the runner's LOST round reports and discards it first.
    *
+   * A withdrawal (`withholdAssignment`) since the round began wins over the round: checked at entry,
+   * after synchronous log and event callbacks before the metadata refresh, during and after the
+   * metadata refresh, after the release of revoked partitions and, inside the install, after every
+   * assigner callback, the apply then widens nothing more and resolves with an aborted result, never
+   * with an empty install. A round that begins after the withdrawal installs normally.
+   *
    * @param {{ assignment: Object, userData?: Buffer|null }} result the decoded sync result
-   * @param {{ rebuildOffsets?: boolean, lost?: boolean, round?: object, additionHold?: object }}
-   *   [options] `rebuildOffsets: false` selects the incremental apply; it still builds the first
-   *   manager, because there is nothing to keep. `lost` marks the LOST round's apply.
-   *   `additionHold` is the round's token for the partitions this apply adds: they are held before
-   *   they are published and the caller releases the token once its assigned callback has returned.
-   * @returns {Promise<import('./groupProtocol/interface').RebalanceResult>}
+   * @param {{ rebuildOffsets?: boolean, lost?: boolean, round?: object, additionHold?: object,
+   *   recover?: <T>(step: () => Promise<T>, stop?: () => unknown) => Promise<T>,
+   *   withholdSeq?: number }} [options] `rebuildOffsets: false` selects the incremental apply; it
+   *   still builds the first manager, because there is nothing to keep. `lost` marks the LOST
+   *   round's apply. `additionHold` is the round's token for the partitions this apply adds: they
+   *   are held before they are published and the caller releases the token once its assigned
+   *   callback has returned. `recover` is the round's foreground recovery: it retries the metadata
+   *   refresh made before anything is installed. `withholdSeq` is the withdrawal count the round
+   *   began under, the round's own by default and the current one without a round
+   * @returns {Promise<import('./groupProtocol/interface').RebalanceResult & { aborted?: true }>}
+   *   `aborted` when a withdrawal intervened: before `onAssignment` nothing was installed; when a
+   *   withdrawal occurs inside an assigner's `onAssignment` callback (which runs after
+   *   `ownership.renew()` and local assignment publication), the nested withdrawal clears local
+   *   state before the outer call returns `{ aborted: true }` (preventing final `setOwned` and
+   *   later round publication). `revoked` names only what the apply already released
    * @throws {Error} the round's refusal, the fatal error, or the loss the ownership carries
    */
   async applyRebalanceResult(
     result,
-    { rebuildOffsets = true, lost = false, round, additionHold } = {}
+    {
+      rebuildOffsets = true,
+      lost = false,
+      round,
+      additionHold,
+      recover,
+      withholdSeq = round ? round.withholdSeq : this.ownership.withholdSeq,
+    } = {}
   ) {
+    const withdrawn = () => this.ownership.withholdSeq !== withholdSeq
+    const superseded = () =>
+      this.ownership.isWithheld && Boolean(this.groupMembership.isResultSuperseded?.(result))
+    const aborted = (revoked = []) => ({ aborted: true, assignment: [], added: [], revoked })
+    const membershipFailure = () => {
+      if (this.kind !== 'consumer') return { error: null, verdict: null }
+      if (this.groupMembership.state === 'FATAL') {
+        return { error: this.groupMembership.fatalError, verdict: null }
+      }
+      if (this.groupMembership.state === 'FENCED' || !lost) {
+        const token = this.ownership.token()
+        const error = this.ownership.lost(token)
+        return error
+          ? { error, verdict: this.ownership.refusalVerdict(token) }
+          : { error: null, verdict: null }
+      }
+      return { error: null, verdict: null }
+    }
+    const membershipError = () => membershipFailure().error
     const check = () => {
-      const membershipError =
-        this.kind === 'consumer' &&
-        (this.groupMembership.state === 'FATAL'
-          ? this.groupMembership.fatalError
-          : this.groupMembership.state === 'FENCED' || !lost
-            ? this.ownership?.refusal(this.ownership.token())?.cause
-            : null)
-      const error = round?.guard() || membershipError
+      const guardError = round?.guard()
+      const { error: memberError, verdict: memberVerdict } = guardError
+        ? { error: null, verdict: null }
+        : membershipFailure()
+      const error = guardError || memberError
       if (error) {
-        round?.retire(error)
+        round?.retire(error, guardError ? null : memberVerdict)
         throw error
       }
     }
     check()
+    if (withdrawn() || superseded()) return aborted()
     const { groupId, generationId, memberId, coordinator } = this
     const topicsSubscribed = round?.pin ? round.pin.names : this.topicsSubscribed
     const decodedAssignment = result.assignment
@@ -1115,6 +1200,8 @@ module.exports = class ConsumerGroup {
       memberId,
       memberAssignment: decodedAssignment,
     })
+    check()
+    if (withdrawn() || superseded()) return aborted()
 
     const assignedTopics = keys(decodedAssignment)
     const topicsNotSubscribed = arrayDiff(assignedTopics, topicsSubscribed)
@@ -1133,6 +1220,8 @@ module.exports = class ConsumerGroup {
         this.logger.debug('Dropping assigned topics outside the round subscription', payload)
       } else {
         this.instrumentationEmitter.emit(RECEIVED_UNSUBSCRIBED_TOPICS, payload)
+        check()
+        if (withdrawn() || superseded()) return aborted()
         this.logger.warn('Consumer group received unsubscribed topics', {
           ...payload,
           helpUrl: websiteUrl(
@@ -1141,6 +1230,8 @@ module.exports = class ConsumerGroup {
           ),
         })
       }
+      check()
+      if (withdrawn() || superseded()) return aborted()
     }
 
     // Remove unsubscribed topics from the list
@@ -1168,12 +1259,33 @@ module.exports = class ConsumerGroup {
           knownPartitions,
           assignedPartitions,
         })
+        check()
+        if (withdrawn() || superseded()) return aborted()
 
         // If the consumer is not aware of all assigned partitions, refresh metadata
         // and update the list of partitions per subscribed topic. It's enough to perform
-        // this operation once since refresh metadata will update metadata for all topics
-        await this.cluster.refreshMetadata({ guard: round?.guard })
+        // this operation once since refresh metadata will update metadata for all topics.
+        // Nothing is installed yet, so foreground recovery may retry the refresh alone.
+        const refreshAborted = Object.assign(new Error('Assignment withdrawn'), {
+          retriable: false,
+        })
+        const refreshGuard = () =>
+          round?.guard() ||
+          membershipError() ||
+          (withdrawn() || superseded()
+            ? this.ownership.refusal(this.ownership.token()) || refreshAborted
+            : null)
+        const refresh = () => this.cluster.refreshMetadata({ guard: refreshGuard })
+        const runRefresh = () => (recover ? recover(refresh, refreshGuard) : refresh())
+        try {
+          await (round?.wait ? round.wait(runRefresh) : runRefresh())
+        } catch (error) {
+          check()
+          if (withdrawn() || superseded()) return aborted()
+          throw error
+        }
         check()
+        if (withdrawn() || superseded()) return aborted()
         this.partitionsPerSubscribedTopic = this.generatePartitionsPerSubscribedTopic()
         break
       }
@@ -1189,14 +1301,105 @@ module.exports = class ConsumerGroup {
       check()
     }
 
+    check()
+    if (withdrawn() || superseded()) return aborted(revoked)
+    this.ownership.renew()
+    this.coordinatorLookup.detach()
+    let installed
+    try {
+      installed = this.publishAssignment(currentMemberAssignment, {
+        identity: { groupId, generationId, memberId, coordinator },
+        rebuildOffsets,
+        added,
+        revoked,
+        round,
+        additionHold,
+        userData: result.userData,
+        unionSnapshot: result.unionSnapshot,
+        withholdSeq,
+      })
+    } catch (error) {
+      check()
+      if (withdrawn() || superseded()) return aborted(revoked)
+      throw error
+    }
+    if (!installed) {
+      check()
+      return aborted(revoked)
+    }
+    return { assignment: this.assigned(), added, revoked }
+  }
+
+  /**
+   * Refuses the current assignment synchronously, without awaiting anything, and keeps the
+   * membership: the ownership token is withheld, not renewed, so answers stamped with it stay
+   * current, while every commit, resolution and seek under it is refused as `assignment-refused`.
+   * The fetch authority closes with `cause` in the same step (`GroupOwnership#withhold`), so a
+   * Fetch that crossed it publishes nothing, and every later Fetch parks until the next usable
+   * install opens a new one. The partitions are given up through the install's own core with an
+   * empty assignment: their acquisitions retired, queued seeks popped, halts, fetch errors,
+   * validations and preferred replicas cleared, and an empty offset manager installed
+   * (`uncommittedOffsets()` is `{ topics: [] }`). The membership protocol withdraws what it
+   * advertises (`withdrawOwned`) and acknowledges nothing; if a classic JoinGroup is waiting for
+   * its write, `withdrawOwned` invokes each configured assigner's `protocol()` once with an empty
+   * owned set (containing any throw) outside the connection queue. `onAssignment` is not called.
+   * @param {Error} cause the refusal
+   * @returns {void}
+   */
+  withholdAssignment(cause) {
+    const lost = this.subscriptionState.assigned()
+    this.ownership.withhold(cause)
+    this.publishAssignment([], {
+      identity: this,
+      rebuildOffsets: true,
+      added: [],
+      revoked: lost,
+      withhold: true,
+    })
+  }
+
+  /**
+   * The one synchronous core of an install and of a withhold: publishes `currentMemberAssignment`
+   * as the member's assignment, rebuilding the offsets (eager) or updating them (cooperative), and
+   * retiring the acquisitions it ends before dropping them.
+   * @private
+   * @param {Array<import('./groupProtocol/interface').TopicPartitions>} currentMemberAssignment
+   * @param {object} options
+   * @param {{groupId: string, generationId: number, memberId: string, coordinator: object}} options.identity
+   *   the membership the offset manager commits under
+   * @param {boolean} options.rebuildOffsets a fresh offset manager instead of an incremental update
+   * @param {Array<import('./groupProtocol/interface').TopicPartitions>} options.added
+   * @param {Array<import('./groupProtocol/interface').TopicPartitions>} options.revoked
+   * @param {object} [options.round] the round, whose pinned subscription is published
+   * @param {object} [options.additionHold] holds the added partitions until released
+   * @param {Buffer|null} [options.userData] the assignment's user data for the assigners
+   * @param {Map<string, number[]>} [options.unionSnapshot] the leader's union snapshot to watch
+   * @param {boolean} [options.withhold=false] a withhold: the membership withdraws what it owns
+   *   instead of being told of an applied assignment, and the assigners are not notified
+   * @param {number} [options.withholdSeq] an install's withdrawal count: an assigner callback that
+   *   withholds stops the install before the next callback, the widening `setOwned` and the tail
+   * @returns {boolean} false when a withdrawal stopped the install
+   */
+  publishAssignment(
+    currentMemberAssignment,
+    {
+      identity: { groupId, generationId, memberId, coordinator },
+      rebuildOffsets,
+      added,
+      revoked,
+      round,
+      additionHold,
+      userData,
+      unionSnapshot,
+      withhold = false,
+      withholdSeq,
+    }
+  ) {
+    if (round?.pin) this.publishSubscription(round.pin)
+    this.topics = currentMemberAssignment.map(({ topic }) => topic)
     // Narrowed before the apply mutates anything: a revoked partition must stop being advertised
     // and stop accepting resolved offsets the instant the apply decides it is gone. `setOwned`
     // below is the widening half.
-    check()
-    this.ownership?.renew()
-    this.coordinatorLookup.detach()
-    if (round?.pin) this.publishSubscription(round.pin)
-    this.topics = currentMemberAssignment.map(({ topic }) => topic)
     this.groupMembership.narrowOwned(currentMemberAssignment)
 
     const memberAssignment = dictionary(
@@ -1284,9 +1487,10 @@ module.exports = class ConsumerGroup {
     // Wholesale in both branches: its members are broker node ids, not partitions.
     this.validationUnusableLogged.clear()
 
+    const previousAcquisitions = rebuildOffsets ? this.acquired : null
     if (rebuildOffsets) {
       this.retireAcquisitions()
-      this.acquired.clear()
+      this.acquired = new Map()
       this.haltedPartitions.clear()
     }
     for (const { topic, partitions } of revoked) {
@@ -1295,6 +1499,7 @@ module.exports = class ConsumerGroup {
         const acquired = this.acquired.get(key)
         if (acquired) acquired.retired = true
         this.acquired.delete(key)
+        if (!rebuildOffsets) this.clearPartitionRetry?.(key)
         this.haltedPartitions.delete(key)
         this.seekOffset.pop(topic, partition)
       }
@@ -1304,8 +1509,11 @@ module.exports = class ConsumerGroup {
         const key = `${topic}|${partition}`
         if (!this.acquired.has(key)) {
           const acquiredAt = (this.lastAcquiredAt = ++this.acquireClock)
+          const previous = previousAcquisitions?.get(key)
           this.acquired.set(key, {
             acquiredAt,
+            assignmentToken: previous?.assignmentToken ?? Symbol('partition retry position'),
+            positionChangedAt: previous?.positionChangedAt ?? 0,
             changedAt: acquiredAt,
             recreatedAt: 0,
             soughtAt: 0,
@@ -1317,27 +1525,41 @@ module.exports = class ConsumerGroup {
         }
       }
     }
+    if (previousAcquisitions && this.clearPartitionRetry) {
+      for (const key of previousAcquisitions.keys()) {
+        if (!this.acquired.has(key)) this.clearPartitionRetry(key)
+      }
+    }
     if (additionHold) {
       this.subscriptionState.hold(rebuildOffsets ? currentMemberAssignment : added, additionHold)
     }
     this.subscriptionState.update(currentMemberAssignment)
 
-    // A copy: the assignment reaches third-party assigners here, and one that sorts or splices
-    // its argument would otherwise corrupt the ownership set `setOwned` retains below.
-    this.groupMembership.notifyAssignment({
-      partitions: currentMemberAssignment.map(({ topic, partitions }) => ({
-        topic,
-        partitions: [...partitions],
-      })),
-      userData: result.userData == null ? null : result.userData,
-    })
-
-    this.groupMembership.setOwned(currentMemberAssignment)
+    if (withhold) {
+      this.groupMembership.withdrawOwned()
+    } else {
+      // Assigners are third-party code that may withhold the assignment: an install stops at the
+      // first withdrawal, so it neither tells another assigner nor restores the owned set.
+      const current = () => withholdSeq === undefined || this.ownership.withholdSeq === withholdSeq
+      // A copy: the assignment reaches third-party assigners here, and one that sorts or splices
+      // its argument would otherwise corrupt the ownership set `setOwned` retains below.
+      this.groupMembership.notifyAssignment(
+        {
+          partitions: currentMemberAssignment.map(({ topic, partitions }) => ({
+            topic,
+            partitions: [...partitions],
+          })),
+          userData: userData == null ? null : userData,
+        },
+        current
+      )
+      if (!current()) return false
+      this.groupMembership.setOwned(currentMemberAssignment)
+    }
     this.clearStaleAssignmentPending()
-    this.leaderUnionWatch.arm(result.unionSnapshot)
+    this.leaderUnionWatch.arm(unionSnapshot)
     this.pruneAssignmentState()
-
-    return { assignment: currentMemberAssignment, added, revoked }
+    return true
   }
 
   /**
@@ -1362,7 +1584,12 @@ module.exports = class ConsumerGroup {
     const result = await this.groupMembership.rebalance()
     refuse()
     await this.applyRebalanceResult(result, {
-      round: { guard, retire: () => {}, fence: run.fence },
+      round: {
+        guard,
+        retire: () => {},
+        fence: run.fence,
+        withholdSeq: this.ownership.withholdSeq,
+      },
     })
     refuse()
   }
@@ -1444,19 +1671,35 @@ module.exports = class ConsumerGroup {
    * @param {'onPartitionsRevoked'|'onPartitionsAssigned'|'onPartitionsLost'} name the callback
    * @param {Array<import('./groupProtocol/interface').TopicPartitions>} partitions the callback's set
    * @param {object} identity the invocation identity from `hookIdentity`
+   * @param {{ allowTimeout?: boolean, skip?: () => boolean }} [options] when `allowTimeout` is
+   *   true, a round-budget timeout fences the callback without retiring the round so the refusal
+   *   episode remains live; `skip`, when given, is checked when the callback would start and true
+   *   skips it
    * @returns {Promise<void>} resolves without a listener, or once the callback has settled
    * @throws {Error} the round's refusal, or a non-ordinary callback failure
    */
-  async invokeHook(round, name, partitions, identity) {
+  async invokeHook(round, name, partitions, identity, { allowTimeout = false, skip } = {}) {
     if (!this.rebalanceHooks?.has(name)) return
     try {
       await this.rebalanceHooks.invoke(name, this.hookPayload(partitions), {
         deadlineAt: round.roundDeadlineAt,
         identity,
+        allowTimeout,
+        skip,
       })
     } catch (error) {
       const refusal = round.guard()
-      if (refusal) throw refusal
+      if (refusal) {
+        if (allowTimeout && this.isRoundDeadlineOnly(round, refusal)) return
+        throw refusal
+      }
+      if (
+        allowTimeout &&
+        error instanceof KafkaJSRebalanceListenerError &&
+        error.reason === 'timeout'
+      ) {
+        return
+      }
       if (!(error instanceof KafkaJSRebalanceListenerError) || error.reason !== 'threw') throw error
       if (!this.listenerFailures.has(round)) this.listenerFailures.set(round, error)
     }
@@ -1542,12 +1785,18 @@ module.exports = class ConsumerGroup {
     // Pinned before the round's first await and kept through its retries and its apply.
     const pin = this.subscription?.pin() ?? null
     let retired = null
+    let retiredVerdict = null
     let issued = false
     let currentAttempt = leaderAttempt
     const round = {
       run,
       leaderAttempt,
       roundDeadlineAt,
+      /**
+       * The withdrawal count when the round began: a withdrawal after it, in any callback, join or
+       * apply of the round, stops everything the round would still claim.
+       */
+      withholdSeq: this.ownership.withholdSeq,
       /** Closed with the round, so work started for it stops dialling and retrying. */
       fence,
       /** The desired subscription this round joins and applies; null without a client pattern. */
@@ -1588,10 +1837,17 @@ module.exports = class ConsumerGroup {
           : this.roundContext !== round || performance.now() >= roundDeadlineAt
             ? expired
             : null),
-      /** @param {Error} [error] terminal reason; first reason wins @returns {void} */
-      retire: (error = expired) => {
+      /** @returns {import('./rebalanceCoordinator').Verdict|null} the latched retirement verdict */
+      retiredVerdict: () => retiredVerdict,
+      /**
+       * @param {Error} [error] terminal reason; first reason wins
+       * @param {import('./rebalanceCoordinator').Verdict|null} [verdict] bounded verdict latched with the first reason
+       * @returns {void}
+       */
+      retire: (error = expired, verdict = null) => {
         if (retired) return
         retired = error
+        retiredVerdict = verdict
         if (pin) this.subscription.abandon(pin)
         fence.close(error)
         for (const reject of waiters) reject(error)
@@ -1673,20 +1929,99 @@ module.exports = class ConsumerGroup {
    * whether it is seen when such an attempt fails (even past the session timeout) or after the
    * pause. A consumer-protocol member keeps the retrier's counted attempts.
    *
+   * A classic assignment this member cannot use is not retried: the sync result carries `refused`
+   * instead and is recorded in the run's refusal episode. The first refused assignment of an
+   * episode is asked for once more in the same generation (`verifyAssignment`); the answer to that
+   * replaces the refused result.
+   *
    * Applying the result and reporting the round belong to the caller: this method performs one
    * exchange and returns what it decoded.
-   * @returns {Promise<{ assignment: Object, userData: Buffer|null }>} the decoded sync result
+   * @returns {Promise<{ assignment: Object, userData: Buffer|null }|{ refused: Error }>} the
+   *   decoded sync result, or the refusal of an assignment this member cannot use
    * @throws {Error} what the join retrier gave up with, when it is not a loss this method rides out
    *   or the outage has lasted the session timeout; `CONSUMER_STOPPING` when a stop came during one
    * @param {object} [round] original pre-callback round identity and deadline
    */
+  /**
+   * Whether `error` is only this round's own join deadline passing, while the run is still live
+   * and has not been stopped, replaced or ended by its refusal episode.
+   * @param {object} round
+   * @param {Error|null} error
+   * @returns {boolean}
+   */
+  isRoundDeadlineOnly(round, error) {
+    return (
+      error?.type === 'JOIN_DEADLINE_EXCEEDED' &&
+      !this.isStopping() &&
+      this.idleWait === round.run &&
+      !round.run.disposed &&
+      this.roundContext === round &&
+      !this.refusal?.error
+    )
+  }
+
   async joinAndSync(round = this.beginRebalanceRound()) {
     if (this.kind === 'consumer') return this.joinAndSyncAttempt(round)
+    return this.joinAndSyncRiding(round)
+  }
+
+  /**
+   * Asks once more, in the generation this member holds, for the assignment it just refused: a
+   * stable group answers with the bytes it stored and does not rebalance, so this heals bytes
+   * damaged on their way. Any failure other than a stop, replacement or episode expiry counts as no
+   * answer (including the original round's own join deadline passing while verification is in
+   * flight); a rebalance it reveals reaches the member through its heartbeat.
+   * @param {object} round the round the refused assignment belongs to
+   * @returns {Promise<object|null>} the sync result as `joinAndSync` returns it; null when no answer
+   *   came
+   * @throws {Error} a stop, a replacement or the refusal episode's expiry
+   */
+  async verifyAssignment(round) {
+    const before = round.guard()
+    if (before) {
+      if (this.isRoundDeadlineOnly(round, before)) return null
+      throw before
+    }
+    try {
+      return await this.groupMembership.syncAgain({ round })
+    } catch (error) {
+      const refusal = round.guard()
+      if (refusal) {
+        if (this.isRoundDeadlineOnly(round, refusal)) {
+          this.logger.debug(
+            'Asking again for a refused assignment timed out at the round deadline',
+            {
+              groupId: this.groupId,
+              memberId: this.memberId,
+              error: describeThrown(error),
+            }
+          )
+          return null
+        }
+        throw refusal
+      }
+      this.logger.debug('Asking again for a refused assignment got no answer', {
+        groupId: this.groupId,
+        memberId: this.memberId,
+        error: describeThrown(error),
+      })
+      return null
+    }
+  }
+
+  /**
+   * The classic join retrier, riding out a lost coordinator as `joinAndSync` describes.
+   * @private
+   * @param {object} round
+   * @returns {Promise<object>} the sync result
+   */
+  async joinAndSyncRiding(round) {
     const outage = new Outage(this.sessionTimeout)
+    const last = { refused: null }
 
     while (true) {
       try {
-        return await this.joinAndSyncAttempt(round)
+        return await this.joinAndSyncAttempt(round, last, { riding: true })
       } catch (e) {
         if (
           this.isStopping() &&
@@ -1695,7 +2030,7 @@ module.exports = class ConsumerGroup {
         ) {
           throw consumerStoppingError()
         }
-        if (round.guard() || !outage.absorbs(e)) throw e
+        if (round.guard() || !outage.absorbs(e)) throw this.finishJoinFailure(round, last, e)
 
         const delay = this.backoff.initial()
         this.logger.warn('Lost the group coordinator while joining, trying again', {
@@ -1704,20 +2039,92 @@ module.exports = class ConsumerGroup {
           error: describeThrown(e),
           delay,
         })
-        await round.delay(delay)
+        try {
+          await round.delay(delay)
+        } catch (delayError) {
+          throw this.finishJoinFailure(round, last, delayError)
+        }
         if (this.isStopping()) throw consumerStoppingError()
       }
     }
   }
 
   /**
-   * One run of the join retrier: JoinGroup and SyncGroup, retried on a rebalance-class error.
+   * Converts a terminal join failure into a non-retriable `KafkaJSPartialMessageError` when the
+   * last JoinGroup answer received in this round was refused and neither a stop nor a replacement
+   * ended the round.
    * @private
-   * @returns {Promise<{ assignment: Object, userData: Buffer|null }>} the decoded sync result
+   * @param {object} round
+   * @param {{ refused: Error|null }} last
+   * @param {Error} error
+   * @returns {Error}
+   */
+  finishJoinFailure(round, last, error) {
+    if (error?.type === INVALID_ASSIGNER_OUTPUT) {
+      this.refusal?.end(error)
+      return error
+    }
+    // Only the round's own deadline, or nothing, may have ended it: a stop and a replacement win.
+    const ended = round.guard()
+    if (
+      last.refused === null ||
+      this.isStopping() ||
+      this.idleWait !== round.run ||
+      round.run.disposed ||
+      this.roundContext !== round ||
+      (ended !== null && ended.type !== 'JOIN_DEADLINE_EXCEEDED')
+    ) {
+      return error
+    }
+    // No cause: the crash policy restarts on a retriable cause, and the refusal is one.
+    const stop = new KafkaJSPartialMessageError(
+      `Group ${this.groupId} member ${this.memberId || '(no id yet)'}: the join ended on a refused group answer: ${last.refused.message}`
+    )
+    this.refusal?.end(stop)
+    return stop
+  }
+
+  /**
+   * One run of the join retrier: JoinGroup and SyncGroup, retried on a rebalance-class error and
+   * on a refused JoinGroup answer (`MALFORMED_GROUP_ANSWER`), which counts against the retries like
+   * any other. A join that ends while the last JoinGroup answer it received was refused - the
+   * retries or `retry.maxTotalTime` run out, or the round's deadline passes in the backoff or in a
+   * later attempt that got no answer - fails with a non-retriable `KafkaJSPartialMessageError`
+   * naming the group, the member and the refusal: the coordinator that wrote it may answer a
+   * restarted member the same. A stop, or a round another one replaced, ends it as before, and so
+   * does a join whose last answer was not refused. That error, and a leader's own assigner output
+   * it cannot send (`INVALID_ASSIGNER_OUTPUT`), end the run's refusal episode, so the run's stop
+   * leaves the group. A refused SyncGroup assignment is a result, not a failure (`joinAndSync`).
+   * @private
+   * @returns {Promise<{ assignment: Object, userData: Buffer|null }|{ refused: Error }>} the
+   *   decoded sync result
    * @throws {Error} what the retrier gave up with
    * @param {object} round original round; retries create attempts without renewing its time
+   * @param {{ refused: Error|null }} [last] refusal tracker shared across outage continuations
+   * @param {{ riding?: boolean }} [options]
    */
-  joinAndSyncAttempt(round) {
+  async joinAndSyncAttempt(round, last = { refused: null }, { riding = false } = {}) {
+    try {
+      return await this.joinAndSyncRetried(round, last)
+    } catch (error) {
+      if (error?.type === INVALID_ASSIGNER_OUTPUT) {
+        this.refusal?.end(error)
+        throw error
+      }
+      if (riding) throw error
+      throw this.finishJoinFailure(round, last, error)
+    }
+  }
+
+  /**
+   * The join retrier itself, for `joinAndSyncAttempt`.
+   * @private
+   * @param {object} round
+   * @param {{ refused: Error|null }} last the refusal of the last JoinGroup answer received, null
+   *   when that answer was not refused
+   * @returns {Promise<{ assignment: Object, userData: Buffer|null }|{ refused: Error }>}
+   */
+  joinAndSyncRetried(round, last) {
     return this.retrier(async (bail) => {
       const { membershipRevision } = this.groupMembership
       const attempt = round.attempt()
@@ -1738,6 +2145,9 @@ module.exports = class ConsumerGroup {
               const refusal = attempt.guard()
               if (refusal) throw refusal
               return this.growSubscription(names)
+            },
+            onJoinAnswer: (refusal) => {
+              if (!attempt.guard()) last.refused = refusal
             },
             round: attempt,
           })
@@ -1773,6 +2183,23 @@ module.exports = class ConsumerGroup {
           throw new KafkaJSError(e)
         }
 
+        // A JoinGroup answer no coordinator sends was refused before it changed anything; join
+        // again while retries are left, as after a rebalance.
+        if (isMalformedGroupAnswer(e)) {
+          this.logger.warn('Refused a group answer this member cannot use', {
+            groupId: this.groupId,
+            memberId: this.memberId,
+            error: e.message,
+          })
+          throw e
+        }
+
+        // A cooperative member joined with an unreadable owned-partitions section: retry with
+        // backoff until that client is fixed or leaves, and let retry exhaustion surface as
+        // KafkaJSNumberOfRetriesExceeded so the default restart policy applies.
+        if (e.type === 'UNREADABLE_MEMBER_SUBSCRIPTION') {
+          throw e
+        }
         bail(e)
       }
     }, round)
@@ -1896,9 +2323,11 @@ module.exports = class ConsumerGroup {
 
   /**
    * @param {import("../../types").TopicPartitionOffset & { leaderEpoch?: number }} topicPartitionOffset
+   * @returns {boolean} whether the offset was recorded (`false` when the partition is no longer
+   *   owned)
    */
   resolveOffset({ topic, partition, offset, leaderEpoch }) {
-    this.offsetManager.resolveOffset({ topic, partition, offset, leaderEpoch })
+    return this.offsetManager.resolveOffset({ topic, partition, offset, leaderEpoch })
   }
 
   /**
@@ -1972,8 +2401,24 @@ module.exports = class ConsumerGroup {
    * @returns {void}
    */
   markChanged(topic, partition) {
-    const acquired = this.acquired.get(`${topic}|${partition}`)
-    if (acquired) acquired.changedAt = ++this.acquireClock
+    const key = `${topic}|${partition}`
+    const acquired = this.acquired.get(key)
+    if (!acquired) return
+    acquired.changedAt = ++this.acquireClock
+    this.replaceRetryPosition(key, acquired, acquired.changedAt)
+  }
+
+  /**
+   * Gives the new log position its own retry identity and invalidates the old position at once.
+   * @param {string} key the partition key
+   * @param {import('./handlerContext').Acquisition} acquired the current acquisition
+   * @param {number} clock when the position changed
+   * @returns {void}
+   */
+  replaceRetryPosition(key, acquired, clock) {
+    acquired.positionChangedAt = clock
+    acquired.assignmentToken = Symbol('partition retry position')
+    this.clearPartitionRetry?.(key)
   }
 
   /**
@@ -1993,6 +2438,7 @@ module.exports = class ConsumerGroup {
     const acquired = this.acquired.get(key)
     if (!acquired) return
     acquired.soughtAt = this.lastSoughtAt = ++this.acquireClock
+    this.replaceRetryPosition(key, acquired, acquired.soughtAt)
   }
 
   /**
@@ -2181,6 +2627,7 @@ module.exports = class ConsumerGroup {
     const acquired = this.acquired.get(key)
     if (!acquired) return
     acquired.changedAt = acquired.recreatedAt = ++this.acquireClock
+    this.replaceRetryPosition(key, acquired, acquired.recreatedAt)
   }
 
   pause(topicPartitions) {
@@ -2452,9 +2899,13 @@ module.exports = class ConsumerGroup {
    * snapshot is built. A stop or restart of the run, or a preparation replaced under it, returns
    * an empty round without error; an idle round sleeps only while its snapshot is current.
    *
-   * The run's fence follows the call to its end: every refresh, hint and recovery the response
-   * starts is bound to it, and each continuation checks it before it publishes, so a response
-   * still being processed at stop changes nothing in a replacement run and returns no batch.
+   * The fetch authority captured at entry (`GroupOwnership#authority`) follows the call to its
+   * end: every refresh, hint, recovery and discovery hand-off the response starts is bound to it,
+   * and each continuation checks it before it publishes. It closes with the run and when the
+   * assignment is withheld, so a response still being processed then changes nothing, returns no
+   * batch and resets only its own pending session; an ordinary install keeps it, so the response
+   * of a rebalance-crossing call is used. While the current authority is closed (withheld), the
+   * call sends nothing (`parkWithheld`).
    *
    * @param {number} nodeId the broker to fetch from
    * @returns {Promise<Batch[]>} one batch per fetched partition; empty when nothing was owed,
@@ -2462,11 +2913,13 @@ module.exports = class ConsumerGroup {
    */
   async fetch(nodeId) {
     const run = this.idleWait
+    const authority = this.authority
+    if (authority.closed) return this.parkWithheld(run, authority)
     const ownershipToken = this.ownership.token()
     let prepared = null
     let requestClock
     try {
-      prepared = await this.prepareFetch(nodeId, run, ownershipToken)
+      prepared = await this.prepareFetch(nodeId, authority, ownershipToken)
       if (!prepared) return []
 
       // The request is built from the positions as they stand now; a corruption marker in its
@@ -2480,6 +2933,7 @@ module.exports = class ConsumerGroup {
         for (const { topic, partitions } of missing) {
           for (const { partition } of partitions) {
             this.recordFetchError(topic, partition, UNKNOWN_TOPIC_ID_CODE)
+            authority.check()
           }
         }
       }
@@ -2511,7 +2965,7 @@ module.exports = class ConsumerGroup {
         })
       }
 
-      const broker = await run.fence.wait(this.cluster.findBroker({ nodeId, fence: run.fence }))
+      const broker = await authority.wait(this.cluster.findBroker({ nodeId, fence: authority }))
       prepared.check()
 
       let tracked = null
@@ -2550,9 +3004,9 @@ module.exports = class ConsumerGroup {
           forgottenTopics: tracked?.wire.forgottenTopics,
         })
       } catch (error) {
-        // A retired run's failure may only reset the session whose epoch it left unknown: replica
-        // hints and routing belong to the run that replaced it.
-        if (tracked && run.fence.closed) {
+        // A closed authority's failure may only reset the session whose epoch it left unknown:
+        // replica hints and routing belong to whoever holds the next one.
+        if (tracked && authority.closed) {
           tracked.session.handleError(tracked.token)
           return []
         }
@@ -2561,10 +3015,10 @@ module.exports = class ConsumerGroup {
         throw error
       }
 
-      // A response that outlived its run is dropped whole: it must not apply hints, preferred
-      // replicas or offsets to a replacement run, and the wire request is not cancelled. The
-      // broker may have advanced its epoch for it, so a session still waiting on it starts over.
-      if (run.fence.closed) {
+      // A response that outlived its authority (a stop, a withheld assignment) is dropped whole: it
+      // must not apply hints, preferred replicas or offsets, and the wire request is not cancelled.
+      // The broker may have advanced its epoch for it, so a session still waiting on it starts over.
+      if (authority.closed) {
         tracked?.session.handleError(tracked.token)
         return []
       }
@@ -2574,7 +3028,7 @@ module.exports = class ConsumerGroup {
         // the session and is handled below its own contract.
         if (!tracked.session.current(tracked.token)) return []
         if (!tracked.session.handleResponse(tracked.token, response)) {
-          await this.refuseTrackedResponse(response, run.fence)
+          await this.refuseTrackedResponse(response, authority)
           return []
         }
       }
@@ -2584,7 +3038,7 @@ module.exports = class ConsumerGroup {
       // The top-level code is only decoded from Fetch v7 up, so an older response carries none -
       // and `failure(undefined)` is true, which is why the guard is on the field's presence.
       if (topLevelErrorCode != null && failure(topLevelErrorCode)) {
-        await this.handleFetchTopLevelError(topLevelErrorCode, run.fence)
+        await this.handleFetchTopLevelError(topLevelErrorCode, authority)
         return []
       }
 
@@ -2605,10 +3059,12 @@ module.exports = class ConsumerGroup {
             memberId: this.memberId,
             topicId,
           })
+          authority.check()
           needsRefresh = true
           continue
         }
 
+        authority.check()
         const topicRequestData = requestsByTopic.get(topicName)
 
         let preferredReadReplicas = this.preferredReadReplicasPerTopicPartition[topicName]
@@ -2629,25 +3085,25 @@ module.exports = class ConsumerGroup {
           assignmentEpoch,
           requestClock,
           prepared,
-          fence: run.fence,
+          fence: authority,
         }
 
         for (const partitionData of partitions) {
           const partitionNeedsRefresh = await this.handleFetchedPartition(partitionData, context)
-          run.fence.check()
+          authority.check()
           needsRefresh = needsRefresh || partitionNeedsRefresh
         }
       }
 
       if (needsRefresh) {
-        await this.refreshCluster({ fence: run.fence })
-        run.fence.check()
+        await this.refreshCluster({ fence: authority })
+        authority.check()
       } else if (missing) {
-        await this.refreshMissingTopicIds(run)
-        run.fence.check()
+        await this.refreshMissingTopicIds(authority)
+        authority.check()
       } else if (prepared.leaderless) {
-        await this.refreshLeaderlessMetadata(run)
-        run.fence.check()
+        await this.refreshLeaderlessMetadata(authority)
+        authority.check()
       }
 
       for (const batch of batches) {
@@ -2659,18 +3115,18 @@ module.exports = class ConsumerGroup {
 
       return batches
     } catch (e) {
-      // A retired run, or a preparation replaced under it, is a local outcome, not a failure.
-      if (run.fence.closed || prepared?.isSuperseded(e)) return []
+      // A closed authority, or a preparation replaced under it, is a local outcome, not a failure.
+      if (authority.closed || prepared?.isSuperseded(e)) return []
       stampOwnership(e, ownershipToken)
       if (obsoleteOwnership(this.ownership, e)) throw e
       try {
         await this.recoverFromFetch(
           e,
-          run.fence,
+          authority,
           ...(prepared ? [this.fetchedResetContext(prepared, requestClock)] : [])
         )
       } catch (recoveryError) {
-        if (run.fence.closed) return []
+        if (authority.closed) return []
         throw recoveryError
       }
       return []
@@ -2678,23 +3134,45 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Waits out a round with nothing to ask this node: it sleeps while its snapshot stays current,
-   * after asking for the metadata of partitions that have no leader or no topic id.
+   * Parks a Fetch that found the fetch authority closed (a withheld assignment): it sends nothing
+   * and returns after `maxWaitTime`, or sooner when a usable install replaces that authority or the
+   * run ends. Any other wake (a routing change, a resume) re-arms the wait for the time left, so it
+   * cannot shorten the round. There is always at least one wait, so a zero wait time cannot spin.
    * @private
-   * @param {FetchPreparation} prepared the round's snapshot
+   * @param {IdleWait} run the run of the call
+   * @param {Generation} authority the closed authority the call found
+   * @returns {Promise<Batch[]>} always empty
+   */
+  async parkWithheld(run, authority) {
+    const parked = () => this.authority === authority && !run.fence.closed
+    const deadline = performance.now() + this.maxWaitTime
+    let left = this.maxWaitTime
+    do {
+      await run.wait(left, parked, run.fence)
+      left = deadline - performance.now()
+    } while (parked() && left > 0)
+    return []
+  }
+
+  /**
+   * Waits out a round with nothing to ask this node: it sleeps while its snapshot stays current
+   * and its fetch authority open, after asking for the metadata of partitions that have no leader
+   * or no topic id.
+   * @private
+   * @param {FetchPreparation} prepared the round's snapshot, bound to the round's authority
    * @param {IdleWait} run the run that owns the round
    * @param {boolean} [missingIds=false] whether a topic was left out for a missing topic id
    * @returns {Promise<Batch[]>} always empty
    * @throws {Error} a terminal topic refusal learned for a missing id, see `refreshMissingTopicIds`
    */
   async idleFetchRound(prepared, run, missingIds = false) {
-    if (missingIds) await this.refreshMissingTopicIds(run)
-    else if (prepared.leaderless) await this.refreshLeaderlessMetadata(run)
+    if (missingIds) await this.refreshMissingTopicIds(prepared.fence)
+    else if (prepared.leaderless) await this.refreshLeaderlessMetadata(prepared.fence)
     // Registers only while the snapshot is current: an invalidated one returns through the
     // fetcher's yield floor and a fresh snapshot is captured next round.
     await run.wait(
       prepared.idleDuration(this.maxWaitTime),
-      () => !run.fence.closed && prepared.isCurrent()
+      () => !prepared.fence.closed && prepared.isCurrent()
     )
     return []
   }
@@ -2799,6 +3277,7 @@ module.exports = class ConsumerGroup {
         memberId: this.memberId,
         topicId: unknownTopic.topicId,
       })
+      fence?.check()
       await this.refreshCluster({ fence })
       return
     }
@@ -2819,47 +3298,56 @@ module.exports = class ConsumerGroup {
    * moved again: it never substitutes a newer filter result or admits a partition it did not
    * prepare. The unchanged path costs one filter and scalar checks.
    *
-   * Every wait is released when the run's fence closes, and every continuation checks the
-   * snapshot's guard, so a pending preparation never outlives a stop or restart.
+   * Every wait is released when the fetch authority closes, and every continuation checks the
+   * snapshot's guard, so a pending preparation never outlives a stop, a restart or a withheld
+   * assignment.
    *
    * @private
    * @param {number} nodeId the broker this round fetches from
-   * @param {IdleWait} run the run that owns this call, captured at entry
+   * @param {Generation} fence the fetch authority the call captured at entry
    * @param {number} ownershipToken the membership identity captured before any await
    * @returns {Promise<FetchPreparation|null>} the prepared snapshot, or null when there is
-   *   nothing safe to send: the run was retired or the last preparation was replaced
-   * @throws {Error} a real failure of the live run, for `recoverFromFetch`
+   *   nothing safe to send: the authority closed or the last preparation was replaced
+   * @throws {Error} a real failure of the live run, for `recoverFromFetch`, or the authority's
+   *   close error when it was closed at entry
    */
-  async prepareFetch(nodeId, run, ownershipToken) {
-    run.fence.check()
-    await run.fence.wait(this.refreshCluster({ fence: run.fence, ifNecessary: true }))
-    run.fence.check()
-    this.checkSubscriptionChange()
-    this.groupMembership.recheckHeldTopics?.()
-    if (this.leaderUnionWatch.armed) await this.pollLeaderUnion(run.fence)
-    this.checkForStaleAssignment()
+  async prepareFetch(nodeId, fence, ownershipToken) {
+    fence.check()
+    await fence.wait(this.refreshCluster({ fence, ifNecessary: true }))
+    fence.check()
+    // A member waiting for a usable assignment asks for no rejoin of its own: it joins the
+    // rebalances the coordinator starts, and their join carries the newest subscription.
+    if (!this.refusal?.open) {
+      this.checkSubscriptionChange()
+      this.groupMembership.recheckHeldTopics?.()
+      if (this.leaderUnionWatch.armed) {
+        await this.pollLeaderUnion(fence)
+        fence.check()
+      }
+      this.checkForStaleAssignment()
+    }
 
     let prepared = null
     for (let attempt = 1; attempt <= MAX_PREPARATION_ATTEMPTS; attempt++) {
       // Captured before anything is awaited: this is the assignment the request is built from,
       // and it is what every batch this round produces is stamped with.
-      const snapshot = this.captureFetchPreparation(nodeId, run, ownershipToken)
+      const snapshot = this.captureFetchPreparation(nodeId, fence, ownershipToken)
       prepared = null
       try {
         snapshot.check()
-        await run.fence.wait(this.seekOffsets(snapshot.parts, snapshot))
+        await fence.wait(this.seekOffsets(snapshot.parts, snapshot))
         snapshot.check()
-        await run.fence.wait(this.validatePositions(snapshot.parts, snapshot))
+        await fence.wait(this.validatePositions(snapshot.parts, snapshot))
         snapshot.check()
         prepared = snapshot
       } catch (error) {
-        if (run.fence.closed) return null
+        if (fence.closed) return null
         if (!snapshot.isSuperseded(error)) throw error
       }
 
       if ((prepared && prepared.isCurrent()) || attempt === MAX_PREPARATION_ATTEMPTS) break
-      await fencedDelay(run.fence)
-      run.fence.check()
+      await fencedDelay(fence)
+      fence.check()
     }
 
     return prepared
@@ -2871,16 +3359,21 @@ module.exports = class ConsumerGroup {
    * does not invalidate the snapshot it belongs to.
    * @private
    * @param {number} nodeId the broker this round fetches from
-   * @param {IdleWait} run the owning run
+   * @param {Generation} fence the fetch authority captured by `fetch`
    * @param {number} ownershipToken the membership identity captured by `fetch`
    * @returns {FetchPreparation} the snapshot with its stamps
    */
-  captureFetchPreparation(nodeId, run, ownershipToken) {
+  captureFetchPreparation(nodeId, fence, ownershipToken) {
     const routing = { expiresAt: Infinity, leaderless: false }
-    const parts = this.filterPartitionsByNode(nodeId, this.subscriptionState.assigned(), routing)
+    const parts = this.filterPartitionsByNode(
+      nodeId,
+      this.subscriptionState.assigned(),
+      routing,
+      fence
+    )
     return new FetchPreparation(
       this,
-      run,
+      fence,
       parts,
       routing.expiresAt,
       ownershipToken,
@@ -3008,6 +3501,7 @@ module.exports = class ConsumerGroup {
       memberId: this.memberId,
       errorCode,
     })
+    fence?.check()
 
     await this.refreshCluster({ fence })
   }
@@ -3042,8 +3536,8 @@ module.exports = class ConsumerGroup {
    * @param {number} context.requestClock the acquisition clock when the request was built
    * @param {FetchPreparation} context.prepared the round's preparation, whose identity a refusal
    *   raised from this answer carries
-   * @param {import('../producer/generation')} [context.fence] the terminal fence of the run that
-   *   received the response; the recovery and hint work it starts is bound to it
+   * @param {import('../producer/generation')} [context.fence] the fetch authority the round
+   *   captured at entry; the recovery and hint work it starts is bound to it
    * @returns {Promise<boolean>} whether this partition asks for a metadata refresh
    * @throws {Error} the error an unclassified partition code maps to, or the fence's close error
    */
@@ -3060,6 +3554,7 @@ module.exports = class ConsumerGroup {
         highWatermark: partitionData.highWatermark,
         messageCount: partitionData.messages ? partitionData.messages.length : 0,
       })
+      context.fence?.check()
     }
 
     // An answer for a position the partition has left (another node's answer came first, or a
@@ -3086,6 +3581,7 @@ module.exports = class ConsumerGroup {
       }
 
       this.recordFetchError(topicName, partition, errorCode)
+      context.fence?.check()
 
       if (action === 'offset-out-of-range') {
         // The existing recovery, for this partition only: drop the preferred replica if one is
@@ -3107,6 +3603,7 @@ module.exports = class ConsumerGroup {
           topic: topicName,
           partition,
         })
+        context.fence?.check()
         this.cluster.forgetLeaderEpoch(topicName, partition)
       } else if (action === 'stale-metadata') {
         const applied = await this.applyFetchLeaderHint(
@@ -3155,6 +3652,7 @@ module.exports = class ConsumerGroup {
           topic: topicName,
           partition,
         })
+        context.fence?.check()
       }
       preferredReadReplicas[partition] = {
         nodeId: preferredReadReplica,
@@ -3410,6 +3908,7 @@ module.exports = class ConsumerGroup {
         memberId: this.memberId,
         error: e.message,
       })
+      fence?.check()
 
       await this.refreshCluster({ fence })
       fence?.check()
@@ -3424,6 +3923,7 @@ module.exports = class ConsumerGroup {
         topic: e.topic,
         unknownPartitions: e.unknownPartitions,
       })
+      fence?.check()
 
       this.requestResync(e)
       return
@@ -3441,6 +3941,7 @@ module.exports = class ConsumerGroup {
 
     if (e.name === 'KafkaJSBrokerNotFound' || e.name === 'KafkaJSConnectionClosedError') {
       this.logger.debug(`${e.message}, refreshing metadata and retrying...`)
+      fence?.check()
       await this.refreshCluster({ fence })
       fence?.check()
       return
@@ -3602,6 +4103,7 @@ module.exports = class ConsumerGroup {
         groupId: this.groupId,
         memberId: this.memberId,
       })
+      fence?.check()
       delete preferredReadReplicas[e.partition]
       this.routingChanged()
     } else if (this.topicConfigurations[e.topic]?.resetPolicy?.kind === 'none') {
@@ -3721,7 +4223,8 @@ module.exports = class ConsumerGroup {
    * partition added to one of them reaches `checkForStaleAssignment`. A member that is no longer
    * the leader stops watching instead.
    * @private
-   * @param {Generation} fence the run's fence; a stop or restart cancels the read
+   * @param {Generation} fence the round's fetch authority; a stop, a restart or a withheld
+   *   assignment cancels the read
    * @returns {Promise<void>}
    * @throws {Error} the fence's close error
    */
@@ -3884,7 +4387,7 @@ module.exports = class ConsumerGroup {
    * Given a preparation, every step uses its captured offset manager and checks its guard before
    * popping an intent, after every await, before the resolution retry and its yield, and before
    * any local effect, so a late continuation of a retired or replaced preparation changes nothing.
-   * The retry yield is bound to the run's fence. Without one, nothing changes.
+   * The retry yield is bound to the preparation's fetch authority. Without one, nothing changes.
    * @param {import("../../types").TopicPartitions[]} topicPartitions
    * @param {FetchPreparation} [preparation] the fetch round's identity
    * @returns {Promise<void>}
@@ -4000,7 +4503,7 @@ module.exports = class ConsumerGroup {
    *   offset, which are skipped here - there is no position to check.
    * @param {FetchPreparation} [preparation] the fetch round's identity. Its refusal is never
    *   swallowed by the fail-open policy above: it is rethrown, and the entries this call put in
-   *   flight are returned to unvalidated by identity, also at once when the run's fence closes,
+   *   flight are returned to unvalidated by identity, also at once when its fetch authority closes,
    *   so a held broker reply is not needed to remove them. Without one, nothing changes.
    * @returns {Promise<void>}
    * @throws {Error} the preparation's refusal
@@ -4406,7 +4909,10 @@ module.exports = class ConsumerGroup {
    * A truncation is marked changed and announced with `LOG_TRUNCATION` unless its reposition
    * applied nothing and the partition has since left the validated position: it is no longer
    * owned, or a seek, reset or other position change took the rewind's place. A reposition that
-   * applied nothing while the position is still the validated one is announced as before.
+   * applied nothing while the position is still the validated one is announced as before. An
+   * unknown divergence under the `none` policy is announced whether or not its halt was installed.
+   * Nothing is announced when the assignment was withheld since this call began, also by user code
+   * it ran (the log sink, a halt listener); the call then returns.
    *
    * @private
    * @param {string} topic
@@ -4421,6 +4927,7 @@ module.exports = class ConsumerGroup {
    * @throws {Error} the preparation's refusal
    */
   async applyValidationOutcome(topic, partition, offset, outcome, preparation, requestClock) {
+    const { withholdSeq } = this.ownership
     const manager = preparation?.manager ?? this.offsetManager
     const bound =
       requestClock === undefined
@@ -4484,6 +4991,9 @@ module.exports = class ConsumerGroup {
       return
     }
 
+    // The log sink and a PARTITION_HALTED listener above run user code, which may withhold the
+    // assignment: a withdrawal since this call began announces nothing.
+    if (this.ownership.withholdSeq !== withholdSeq) return
     this.instrumentationEmitter.emit(LOG_TRUNCATION, {
       topic,
       partition,
@@ -4514,13 +5024,15 @@ module.exports = class ConsumerGroup {
    *   `expiresAt` is lowered to the earliest preferred-replica expiry that decided a placement
    *   here, and `leaderless` is set when a partition had no leader. The no-preference path does no
    *   extra work for it.
+   * @param {import('../producer/generation')} [fence] the fetch authority to check after logging an
+   *   expired preferred replica, so a withdrawal from the log sink cannot publish a routing change
    * @returns {{[nodeId: number]: number[]}} per-node assignment of partitions
    * @throws {import('../errors').KafkaJSError} for a metadata row whose leader is absent
    * @see Cluster~findLeaderForPartitions
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
    */
   // Invariant: The resulting object has each partition referenced exactly once
-  findReadReplicaForPartitions(topic, partitions, routing) {
+  findReadReplicaForPartitions(topic, partitions, routing, fence) {
     const partitionMetadata = this.cluster.findTopicPartitionMetadata(topic)
     // A short array is searched faster than it is indexed.
     const rows =
@@ -4560,6 +5072,7 @@ module.exports = class ConsumerGroup {
             preferredReadReplica,
             leader: metadata.leader,
           })
+          fence?.check()
           // Drop the entry
           delete preferredReadReplicas[partitionId]
           this.routingChanged()
@@ -4591,12 +5104,14 @@ module.exports = class ConsumerGroup {
    * @param {number} nodeId the broker a fetch round asks
    * @param {import("../../types").TopicPartitions[]} topicPartitions the assignment
    * @param {{expiresAt?: number, leaderless?: boolean}} [routing] see `findReadReplicaForPartitions`
+   * @param {import('../producer/generation')} [fence] see `findReadReplicaForPartitions`
    * @returns {import("../../types").TopicPartitions[]} the partitions routed to that node
    */
-  filterPartitionsByNode(nodeId, topicPartitions, routing) {
+  filterPartitionsByNode(nodeId, topicPartitions, routing, fence) {
     return topicPartitions.map(({ topic, partitions }) => ({
       topic,
-      partitions: this.findReadReplicaForPartitions(topic, partitions, routing)[nodeId] || [],
+      partitions:
+        this.findReadReplicaForPartitions(topic, partitions, routing, fence)[nodeId] || [],
     }))
   }
 
@@ -4619,26 +5134,28 @@ module.exports = class ConsumerGroup {
    * refresh, an early one returns at once. There is no retry timer: the next round that finds a
    * leader or an id missing and the interval elapsed asks again.
    *
-   * The refresh is bound to the run's fence, so a stop or restart settles every caller and the
-   * refresh publishes nothing afterwards. A failure is logged at debug level and never becomes a
-   * membership verdict by itself; it is returned to every caller that waited for it, so a caller
-   * can judge it for its own reason.
+   * The refresh is bound to the fetch authority that started it, so a stop, a restart or a
+   * withheld assignment settles every caller and the refresh publishes nothing afterwards. A caller
+   * joins only a refresh started under its own authority, so one admitted after a heal never waits
+   * for a cancelled one. A failure is logged at debug level and never becomes a membership verdict
+   * by itself; it is returned to every caller that waited for it, so a caller can judge it for its
+   * own reason.
    * @private
-   * @param {IdleWait} run the run that owns the calling round, captured before any await
+   * @param {Generation} fence the calling round's fetch authority, captured before any await
    * @returns {Promise<Error|undefined>} the failure of the refresh this caller waited for, if it
    *   failed; undefined when it succeeded or was not due
    */
-  async refreshLeaderlessMetadata(run) {
-    if (run.fence.closed) return
+  async refreshLeaderlessMetadata(fence) {
+    if (fence.closed) return
     let attempt = this.leaderlessRefresh
-    if (!attempt) {
+    if (attempt?.fence !== fence) {
       const now = performance.now()
       if (now - this.leaderlessRefreshAt < this.leaderlessRefreshInterval) return
       this.leaderlessRefreshAt = now
-      attempt = { promise: null }
-      attempt.promise = this.refreshCluster({ fence: run.fence })
+      attempt = { promise: null, fence }
+      attempt.promise = this.refreshCluster({ fence })
         .catch((error) => {
-          if (!run.fence.closed) {
+          if (!fence.closed) {
             this.logger.debug('Metadata refresh for unavailable leaders failed', {
               groupId: this.groupId,
               memberId: this.memberId,
@@ -4652,7 +5169,7 @@ module.exports = class ConsumerGroup {
         })
       this.leaderlessRefresh = attempt
     }
-    await run.fence.wait(attempt.promise).catch(() => {})
+    await fence.wait(attempt.promise).catch(() => {})
     return attempt.error
   }
 
@@ -4662,12 +5179,12 @@ module.exports = class ConsumerGroup {
    * `INVALID_TOPIC_EXCEPTION`), as a conditional refresh before the round would. Other failures
    * are waited out: the next refresh may bring the id.
    * @private
-   * @param {IdleWait} run the run that owns the calling round
+   * @param {Generation} fence the calling round's fetch authority
    * @returns {Promise<void>}
    * @throws {Error} the refresh's terminal topic refusal
    */
-  async refreshMissingTopicIds(run) {
-    const error = await this.refreshLeaderlessMetadata(run)
+  async refreshMissingTopicIds(fence) {
+    const error = await this.refreshLeaderlessMetadata(fence)
     if (isFatalTopicError(error)) throw error
   }
 }

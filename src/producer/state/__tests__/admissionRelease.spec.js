@@ -1,5 +1,5 @@
 const ProducerStateManager = require('..')
-const { held } = require('../recordSize')
+const { held, share } = require('../recordSize')
 const { interleavings } = require('../../../../testHelpers/schedule')
 const { createErrorFromCode } = require('../../../protocol/error')
 const {
@@ -16,6 +16,8 @@ const {
   deferred,
   flushAll,
   quiescent,
+  readBatch,
+  takeSent,
   succeeded,
   transactionalProducer,
   watch,
@@ -593,7 +595,8 @@ describe('Producer > the buffer > release at the terminal owner', () => {
     await flushAll()
 
     expect(calls).toHaveLength(1)
-    expect(calls[0].request.topicData[0].partitions[0].messages).toHaveLength(3)
+    const first = takeSent(calls[0].request)
+    expect(first.batches.map(({ count }) => count)).toEqual([3])
     expect([admission.reserved, admission.debts]).toEqual([1536 + 2 * share, 2 * 1024])
     calls[0].answer()
     await flushAll()
@@ -605,6 +608,7 @@ describe('Producer > the buffer > release at the terminal owner', () => {
     expect(sent.state).toBe('fulfilled')
     expect(sent.value).toEqual([expect.objectContaining({ partition: 0, baseOffset: '0' })])
     expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect((await first.read())[0].records).toHaveLength(3)
     await producer.disconnect()
   })
 
@@ -1191,7 +1195,11 @@ describe('Producer > the buffer > a join that fails while planning', () => {
 })
 
 describe('Producer > the buffer > a custom partitioner that changes a record', () => {
-  const { createFakeCluster } = require('../../__tests__/fixtures/fakeCluster')
+  const Accumulator = require('../accumulator')
+  const { Admission } = require('../admission')
+  const Generation = require('../../generation')
+  const buildRecordBatch = require('../../../protocol/requests/produce/buildRecordBatch')
+  const produceRequestV11 = require('../../../protocol/requests/produce/v11/request')
 
   beforeEach(() => {
     jest.useFakeTimers({ now: 0, doNotFake: ['nextTick', 'setImmediate'] })
@@ -1205,24 +1213,105 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
   const LINGER = 5
 
   /**
-   * A producer without idempotence over two partitions, with `batchSize: 1` and `partitioner` as
-   * its custom partitioner, whose cluster counts the topic pins it holds. `options` override the
-   * producer's.
+   * An accumulator over a 1 MiB buffer with `batchSize: 1` and `route` as its partitioner, whose
+   * pinner counts the topic pins it holds and whose `sendPartitioned` encodes each batch through
+   * the real Produce request encoder before settling and retiring it.
    */
-  const pinnedProducer = (partitioner, options = {}) => {
-    const cluster = createFakeCluster({ partitions: 2 })
+  const pinnedAccumulator = (route, { hold = false, ...options } = {}) => {
+    const admission = new Admission({ capacity: 1048576, maxBlockMs: 0 })
+    const generation = new Generation()
     const pins = new Map()
-    cluster.holdTopic = (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1)
-    cluster.releaseTopic = (topic) =>
-      pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1)
-    const fixture = bufferedProducer({
-      cluster,
-      idempotent: false,
+    const calls = []
+    const sendPartitioned = jest.fn(async (request) => {
+      const { acks, timeout, compression, batches } = request
+      const encoded = await produceRequestV11({
+        acks,
+        timeout: timeout ?? 30000,
+        compression: compression ?? 0,
+        topicData: batches.map(({ topic, partition, messages }) => ({
+          topic,
+          partitions: [{ partition, messages }],
+        })),
+      }).encode()
+      const decoded = await Promise.all(
+        batches.map(async ({ topic, partition, messages }) => {
+          const { buffer } = await buildRecordBatch({
+            compression: compression ?? 0,
+            messages,
+          })
+          return { topic, partition, ...(await readBatch(buffer)) }
+        })
+      )
+      const settle = () => {
+        for (const batch of batches) {
+          const metadata = {
+            topicName: batch.topic,
+            partition: batch.partition,
+            errorCode: 0,
+            baseOffset: '0',
+          }
+          batch.settlers.forEach((settler) => settler.resolve(metadata))
+          batch.retire()
+        }
+      }
+      const entry = { request, encoded, decoded, answer: null }
+      calls.push(entry)
+      if (hold) {
+        const heldAnswer = deferred()
+        entry.answer = () => {
+          settle()
+          heldAnswer.resolve()
+        }
+        await heldAnswer.promise
+      } else {
+        settle()
+      }
+    })
+    const accumulator = new Accumulator({
+      linger: 0,
       batchSize: 1,
-      createPartitioner: () => partitioner,
+      admission,
+      getGeneration: () => generation,
+      partition: async ({ records }) => {
+        const entries = []
+        for (const { topic, messages } of records) {
+          const grouped = new Map()
+          for (const message of messages) {
+            const partition = route({ topic, message })
+            if (!grouped.has(partition)) grouped.set(partition, [])
+            grouped.get(partition).push(message)
+          }
+          for (const [partition, groupedMessages] of grouped) {
+            entries.push({ topic, partition, messages: groupedMessages })
+          }
+        }
+        return entries
+      },
+      sendPartitioned,
+      pinner: {
+        holdTopic: (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1),
+        releaseTopic: (topic) =>
+          pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1),
+      },
       ...options,
     })
-    return { ...fixture, pins }
+    const send = ({ topic = TOPIC, messages, acks = -1, timeout, compression, prepared = false }) =>
+      accumulator.append({
+        acks,
+        timeout,
+        compression,
+        topicMessages: [{ topic, messages }],
+        prepared,
+      })
+    const forceClose = () => {
+      const error = new KafkaJSProducerClosedError('The producer was closed before sending', {
+        outcome: 'unsent',
+      })
+      generation.close(error)
+      accumulator.forceClose(error)
+      return accumulator.close()
+    }
+    return { accumulator, admission, generation, pins, calls, sendPartitioned, send, forceClose }
   }
 
   /** Sends every record to partition 0, after `change(message)` ran on each but `a`. */
@@ -1233,23 +1322,20 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       return 0
     }
 
-  /** The values of the records a Produce request carries, in order. */
-  const valuesOf = ({ topicData }) =>
-    topicData.flatMap(({ partitions }) =>
-      partitions.flatMap(({ messages }) => messages.map(({ value }) => value))
-    )
+  /** The UTF-8 values of the records a recorded Produce hand-off carried, in order. */
+  const valuesOf = ({ decoded }) =>
+    decoded.flatMap(({ records }) => records.map(({ value }) => value.toString()))
 
   /**
    * Sends `a`, which waits `LINGER` ms in its batch, then `b` with a header, whose record the
    * partitioner changes with `change` and puts in the same batch.
    */
   const shareBatch = async (change) => {
-    const fixture = pinnedProducer(sameBatch(change), { linger: LINGER, batchSize: 16384 })
-    await fixture.producer.connect()
-    const earlier = watch(fixture.producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    const fixture = pinnedAccumulator(sameBatch(change), { linger: LINGER, batchSize: 16384 })
+    const earlier = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
     await flushAll()
     const changed = watch(
-      fixture.producer.send({ topic: TOPIC, messages: [{ value: 'b', headers: { h: 'ok' } }] })
+      fixture.send({ topic: TOPIC, messages: [{ value: 'b', headers: { h: 'ok' } }] })
     )
     await flushAll()
     return { ...fixture, earlier, changed }
@@ -1259,18 +1345,25 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
    * Lets the earlier send's batch go out, and checks that it carried that send alone and that
    * nothing stays charged or pinned.
    */
-  const expectEarlierWrittenAlone = async ({ producer, cluster, admission, pins, earlier }) => {
+  const expectEarlierWrittenAlone = async ({
+    accumulator,
+    admission,
+    pins,
+    calls,
+    sendPartitioned,
+    earlier,
+  }) => {
     expect(earlier.state).toBe('pending')
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(sendPartitioned).not.toHaveBeenCalled()
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
     expect(earlier.state).toBe('fulfilled')
-    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
-    expect(valuesOf(cluster.broker.produce.mock.calls[0][0])).toEqual(['a'])
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(valuesOf(calls[0])).toEqual(['a'])
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
-    await producer.disconnect()
+    await accumulator.close()
   }
 
   /** Sends `a` to partition 0 and `b` to partition 1, after `change(message)` ran on `b`. */
@@ -1284,7 +1377,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
 
   test('a timestamp getter that throws on the second of two partitions with batchSize 1 rejects the send with its error, writes nothing and leaves nothing charged or pinned', async () => {
     const failure = new RangeError('timestamp read failed')
-    const { producer, cluster, admission, pins } = pinnedProducer(
+    const { accumulator, admission, pins, sendPartitioned, send } = pinnedAccumulator(
       byValue((message) =>
         Object.defineProperty(message, 'timestamp', {
           get() {
@@ -1293,36 +1386,34 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
         })
       )
     )
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'a' }, { value: 'b' }] }))
+    const sent = watch(send({ topic: TOPIC, messages: [{ value: 'a' }, { value: 'b' }] }))
     await flushAll()
 
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBe(failure)
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
-    await producer.disconnect()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    await accumulator.close()
+    expect(sendPartitioned).not.toHaveBeenCalled()
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
   })
 
   test('a timestamp getter that disconnects the producer at once while the send joins refuses the send unsent, writes nothing and leaves nothing charged or pinned', async () => {
     let disconnected = null
-    const { producer, cluster, admission, pins } = pinnedProducer(
+    const fixture = pinnedAccumulator(
       byValue((message) =>
         Object.defineProperty(message, 'timestamp', {
           get() {
-            disconnected ??= producer.disconnect({ timeout: 0 })
+            disconnected ??= fixture.forceClose()
             return 1
           },
         })
       )
     )
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'a' }, { value: 'b' }] }))
+    const sent = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'a' }, { value: 'b' }] }))
     await flushAll()
 
     expect(disconnected).toBeInstanceOf(Promise)
@@ -1331,9 +1422,9 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     expect(sent.value.outcome).toBe('unsent')
     await disconnected
     await flushAll()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(countersOf(admission)).toEqual(quiescent(admission))
-    expect([...pins]).toEqual([])
+    expect(fixture.sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
   })
 
   test.each([
@@ -1387,17 +1478,6 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       },
     ],
     [
-      'a timestamp whose conversion throws',
-      'timestamp',
-      (message) => {
-        message.timestamp = {
-          [Symbol.toPrimitive]() {
-            throw new RangeError('timestamp conversion failed')
-          },
-        }
-      },
-    ],
-    [
       'a negative timestamp',
       'timestamp',
       (message) => {
@@ -1418,6 +1498,87 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     }
   )
 
+  test('a timestamp whose conversion throws by the partitioner refuses that send alone, and the earlier send sharing its batch is written without it', async () => {
+    const failure = new RangeError('timestamp conversion failed')
+    const fixture = await shareBatch((message) => {
+      message.timestamp = {
+        [Symbol.toPrimitive]() {
+          throw failure
+        },
+      }
+    })
+
+    expect(fixture.changed.state).toBe('rejected')
+    expect(fixture.changed.value).toBe(failure)
+    await expectEarlierWrittenAlone(fixture)
+  })
+
+  test('a timestamp object whose conversion throws only on the third call is prepared once and does not fail a coalesced send', async () => {
+    let conversions = 0
+    const int64Max = 2n ** 63n - 1n
+    const fixture = await shareBatch((message) => {
+      if (message.value !== 'b') return
+      message.timestamp = {
+        [Symbol.toPrimitive]() {
+          conversions += 1
+          if (conversions >= 3) throw new RangeError('third timestamp conversion')
+          return 1
+        },
+      }
+    })
+    const snapshot = Accumulator.snapshot([
+      {
+        topic: TOPIC,
+        messages: [
+          {
+            value: 'c',
+            timestamp: {
+              [Symbol.toPrimitive]() {
+                return int64Max
+              },
+            },
+          },
+          { value: 'd', timestamp: '0' },
+          { value: 'e', timestamp: 0 },
+        ],
+      },
+    ])
+    const extra = watch(
+      fixture.send({
+        topic: TOPIC,
+        messages: snapshot[0].messages,
+        compression: 0,
+        prepared: true,
+      })
+    )
+    await flushAll()
+
+    expect(fixture.earlier.state).toBe('pending')
+    expect(fixture.changed.state).toBe('pending')
+    expect(extra.state).toBe('pending')
+    expect(conversions).toBe(1)
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(fixture.earlier.state).toBe('fulfilled')
+    expect(fixture.changed.state).toBe('fulfilled')
+    expect(extra.state).toBe('fulfilled')
+    expect(conversions).toBe(1)
+    expect(fixture.sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(valuesOf(fixture.calls[0])).toEqual(['a', 'b', 'c', 'd', 'e'])
+    expect(fixture.calls[0].decoded[0].records.map(({ timestamp }) => timestamp)).toEqual([
+      String(LINGER),
+      '1',
+      int64Max.toString(),
+      '0',
+      String(LINGER),
+    ])
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
+    await fixture.accumulator.close()
+  })
+
   test('a value the partitioner makes larger than its send was charged refuses that send alone, and the earlier send sharing its batch is written without it', async () => {
     const larger = 'x'.repeat(4096)
     const fixture = await shareBatch((message) => {
@@ -1436,22 +1597,76 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await expectEarlierWrittenAlone(fixture)
   })
 
+  test('a Buffer view into a large store with a spoofed own buffer property is charged against its real backing store and refused before adoption', async () => {
+    const store = new ArrayBuffer(65536)
+    const fixture = await shareBatch((message) => {
+      const view = Buffer.from(store, 0, 1)
+      Object.defineProperty(view, 'buffer', { value: new ArrayBuffer(1) })
+      message.value = view
+    })
+
+    expect(fixture.changed.state).toBe('rejected')
+    expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(fixture.changed.value.message).toContain(
+      'The records of a send changed after it was charged:'
+    )
+    await expectEarlierWrittenAlone(fixture)
+  })
+
+  test('a Buffer with an own throwing copy property is isolated from the encoder and split accounting while preserving mutable payload bytes', async () => {
+    const payload = Buffer.from('init')
+    Object.defineProperty(payload, 'copy', {
+      value() {
+        throw new Error('caller copy must not run')
+      },
+    })
+    Object.defineProperty(payload, 'length', { value: 1 })
+    const fixture = pinnedAccumulator(
+      sameBatch((message) => {
+        message.value = payload
+      }),
+      { linger: LINGER, batchSize: 16384 }
+    )
+
+    const earlier = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+    const changed = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'bbbb' }] }))
+    await flushAll()
+
+    payload[0] = 0x58
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(earlier.state).toBe('fulfilled')
+    expect(changed.state).toBe('fulfilled')
+    expect(fixture.sendPartitioned).toHaveBeenCalledTimes(1)
+    const sentValue = fixture.calls[0].request.batches[0].messages[1].value
+    expect(Object.hasOwn(sentValue, 'copy')).toBe(false)
+    expect(Object.hasOwn(sentValue, 'length')).toBe(false)
+    expect(sentValue.length).toBe(4)
+    expect(share({ value: payload })).toBe(share({ value: Buffer.from('Xnit') }))
+    expect(valuesOf(fixture.calls[0])).toEqual(['a', 'Xnit'])
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
+    await fixture.accumulator.close()
+  })
+
   test('a Buffer the partitioner puts in place of a longer string is charged while its request is in flight as its batch carries it, and released at the answer', async () => {
     const replacement = Buffer.alloc(4096, 'r')
-    const { producer, cluster, admission, pins } = pinnedProducer(
+    const { accumulator, admission, pins, calls, send } = pinnedAccumulator(
       sameBatch((message) => {
         message.value = replacement
       }),
-      { batchSize: 16384 }
+      { batchSize: 16384, hold: true }
     )
-    const calls = holdProduce(cluster)
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'b'.repeat(8192) }] }))
+    const sent = watch(send({ topic: TOPIC, messages: [{ value: 'b'.repeat(8192) }] }))
     await flushAll()
 
     expect(calls).toHaveLength(1)
-    expect(calls[0].request.topicData[0].partitions[0].messages[0].value).toBe(replacement)
+    const sentValue = calls[0].request.batches[0].messages[0].value
+    expect(sentValue.buffer).toBe(replacement.buffer)
+    expect(sentValue.equals(replacement)).toBe(true)
     expect(admission.reserved).toBe(1536 + held({ value: replacement }))
     calls[0].answer()
     await flushAll()
@@ -1459,42 +1674,40 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     expect(sent.state).toBe('fulfilled')
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
-    await producer.disconnect()
+    await accumulator.close()
   })
 
   test('a record whose value the partitioner removes is still sent, as a tombstone', async () => {
-    const { producer, cluster, admission, pins } = pinnedProducer(
+    const { accumulator, admission, pins, calls, send } = pinnedAccumulator(
       sameBatch((message) => {
         delete message.value
       })
     )
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, messages: [{ key: 'k', value: 'b' }] }))
+    const sent = watch(send({ topic: TOPIC, messages: [{ key: 'k', value: 'b' }] }))
     await flushAll()
 
     expect(sent.state).toBe('fulfilled')
-    const [record] = cluster.broker.produce.mock.calls[0][0].topicData[0].partitions[0].messages
-    expect(record.key).toBe('k')
-    expect('value' in record).toBe(false)
+    const [record] = calls[0].decoded[0].records
+    expect(record.key.toString()).toBe('k')
+    expect(record.value).toBeNull()
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
-    await producer.disconnect()
+    await accumulator.close()
   })
 
   test('a send option whose conversion disconnects the producer refuses the send unsent before any batch forms, and writes or charges nothing', async () => {
     let disconnected = null
-    const { producer, cluster, admission, pins } = pinnedProducer(() => 0)
-    const debit = jest.spyOn(admission, 'debit')
+    const fixture = pinnedAccumulator(() => 0)
+    const debit = jest.spyOn(fixture.admission, 'debit')
     const timeout = {
       [Symbol.toPrimitive]() {
-        disconnected ??= producer.disconnect({ timeout: 0 })
+        disconnected ??= fixture.forceClose()
         return 1000
       },
     }
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, timeout, messages: [{ value: 'a' }] }))
+    const sent = watch(fixture.send({ topic: TOPIC, timeout, messages: [{ value: 'a' }] }))
     await flushAll()
 
     expect(disconnected).toBeInstanceOf(Promise)
@@ -1504,31 +1717,73 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     expect(debit).not.toHaveBeenCalled()
     await disconnected
     await flushAll()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(countersOf(admission)).toEqual(quiescent(admission))
-    expect([...pins]).toEqual([])
+    expect(fixture.sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
   })
 
   test('a send option whose conversion throws rejects the send with that error, and writes or charges nothing', async () => {
     const failure = new RangeError('timeout conversion failed')
-    const { producer, cluster, admission, pins } = pinnedProducer(() => 0)
-    const debit = jest.spyOn(admission, 'debit')
+    const fixture = pinnedAccumulator(() => 0)
+    const debit = jest.spyOn(fixture.admission, 'debit')
     const timeout = {
       [Symbol.toPrimitive]() {
         throw failure
       },
     }
-    await producer.connect()
 
-    const sent = watch(producer.send({ topic: TOPIC, timeout, messages: [{ value: 'a' }] }))
+    const sent = watch(fixture.send({ topic: TOPIC, timeout, messages: [{ value: 'a' }] }))
     await flushAll()
 
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBe(failure)
     expect(debit).not.toHaveBeenCalled()
-    expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(countersOf(admission)).toEqual(quiescent(admission))
-    expect([...pins]).toEqual([])
-    await producer.disconnect()
+    expect(fixture.sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
+    await fixture.accumulator.close()
+  })
+
+  test('a timeout object whose string coercion returns 1000 and whose numeric coercion throws refuses that send before adoption, and a coalesced send with timeout 1000 completes unaffected', async () => {
+    const failure = new RangeError('numeric timeout failed')
+    const badTimeout = {
+      [Symbol.toPrimitive](hint) {
+        if (hint === 'string') return '1000'
+        throw failure
+      },
+    }
+    const goodTimeout = {
+      [Symbol.toPrimitive](hint) {
+        if (hint === 'number') return 1000
+        throw new RangeError('string timeout must not run')
+      },
+    }
+    const fixture = pinnedAccumulator(() => 0, { linger: LINGER, batchSize: 16384 })
+
+    const rejected = watch(
+      fixture.send({ topic: TOPIC, timeout: badTimeout, messages: [{ value: 'bad' }] })
+    )
+    await flushAll()
+    expect(rejected.state).toBe('rejected')
+    expect(rejected.value).toBe(failure)
+
+    const first = watch(
+      fixture.send({ topic: TOPIC, timeout: goodTimeout, messages: [{ value: 'a' }] })
+    )
+    await flushAll()
+    const second = watch(fixture.send({ topic: TOPIC, timeout: 1000, messages: [{ value: 'b' }] }))
+    await flushAll()
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(first.state).toBe('fulfilled')
+    expect(second.state).toBe('fulfilled')
+    expect(fixture.sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(fixture.calls[0].request.timeout).toBe(1000)
+    expect(valuesOf(fixture.calls[0])).toEqual(['a', 'b'])
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
+    await fixture.accumulator.close()
   })
 })

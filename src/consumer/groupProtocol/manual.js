@@ -174,6 +174,11 @@ class ManualGroupProtocol {
     return false
   }
 
+  /** @returns {boolean} false: manual assignments have no target revision */
+  isResultSuperseded() {
+    return false
+  }
+
   /** @param {Error} error offset refusal, never membership loss @returns {void} */
   onMembershipError(error) {}
   /** @returns {void} retires ownership before teardown awaits */
@@ -222,6 +227,16 @@ class ManualGroupProtocol {
   setOwned(entries) {
     this.assertCurrent()
     this.ownedPartitions = ManualGroupProtocol.snapshot(entries)
+  }
+
+  /** @returns {void} gives up the whole owned set; no membership is told */
+  withdrawOwned() {
+    this.ownedPartitions = []
+  }
+
+  /** @returns {void} gives up the whole owned set before a rejoin; no membership is told */
+  clearOwnedForRejoin() {
+    this.ownedPartitions = []
   }
 
   /** @param {object[]} entries retained assignment @returns {void} drops only revoked partitions */

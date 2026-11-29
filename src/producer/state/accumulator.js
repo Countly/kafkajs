@@ -1,20 +1,30 @@
 const Long = require('../../utils/long')
 const Fifo = require('../../utils/fifo')
+const { toPrimitive, isObject, NO_PRIMITIVE } = require('../../utils/toPrimitive')
 const {
   KafkaJSApplicationRecoverableError,
   KafkaJSDeliveryTimeout,
   KafkaJSInvalidConfigurationError,
+  KafkaJSNonRetriableError,
   KafkaJSRecordTooLargeError,
   KafkaJSProducerClosedError,
 } = require('../../errors')
-const { Deadline, ExpiryTimer } = require('../deadline')
+const { Deadline, ExpiryTimer, MAX_DELAY } = require('../deadline')
+const { classifyAcks, classifyTimeout, classifyCompression } = require('../sendOptions')
 const { Admission } = require('./admission')
 const JoinOrder = require('./joinOrder')
+const {
+  projectionsOf,
+  deliverRecords,
+  markCustomTimestamp,
+  copyCustomTimestamp,
+} = require('./recordErrors')
 const {
   chargeOf,
   share,
   SendCharge,
   SendCopy,
+  ownedBuffer,
   wire,
   recordsBytes,
   RequestBudget,
@@ -107,9 +117,7 @@ const unencodableField = ({ key, value, headers, timestamp }) => {
 const assertEncodable = (topic, message) => {
   const field = unencodableField(message)
   if (field !== null) {
-    throw new KafkaJSInvalidConfigurationError(
-      `Invalid message for topic "${topic}": its ${field} must be ${ENCODABLE[field]}`
-    )
+    throw Accumulator.recordError(topic, field)
   }
 }
 
@@ -262,12 +270,14 @@ class BatchTracker {
   #done = false
 
   /**
-   * @param {() => void} added increments this partition's handed-on batch count
-   * @param {() => void} settled decrements that count
+   * @param {(key: string) => void} added increments this partition's handed-on batch count
+   * @param {(key: string) => void} settled decrements that count
+   * @param {string} key the partition key
    */
-  constructor(added, settled) {
+  constructor(added, settled, key) {
     this.added = added
     this.settled = settled
+    this.key = key
   }
 
   /**
@@ -276,47 +286,71 @@ class BatchTracker {
    */
   cut() {
     this.#done = true
-    this.added()
-    return [new BatchTracker(this.added, this.settled), new BatchTracker(this.added, this.settled)]
+    this.added(this.key)
+    return [
+      new BatchTracker(this.added, this.settled, this.key),
+      new BatchTracker(this.added, this.settled, this.key),
+    ]
   }
 
   /** Ends the live count once, whatever its outcome. @returns {void} */
-  resolve = () => {
+  resolve() {
     if (this.#done) return
     this.#done = true
-    this.settled()
+    this.settled(this.key)
   }
 
   /** Ends the live count after failure. @returns {void} */
-  reject = () => this.resolve()
+  reject() {
+    this.resolve()
+  }
 }
 
 /** The fields of a record the producer reads, beside its own enumerable ones. */
 const RECORD_FIELDS = ['key', 'value', 'headers', 'timestamp', 'partition']
 
+/** @returns {boolean} whether the value can supply record or batch entry properties */
+const hasProperties = (value) =>
+  value !== null && (typeof value === 'object' || typeof value === 'function')
+
 /**
- * A timestamp the producer keeps: a `Date` or a `Long` is mutable and the encoder reads it again
- * when it builds the batch, so it is read once now and kept as its exact decimal string, which the
- * encoder and the range check read as the same instant (`Date(0)` and a `Long` of 0 stay the
- * literal epoch). A reading that throws (a `Date` whose time cannot be read, a `value` getter that
- * throws) gives `NaN`, which the encodability check refuses with the typed error it always gave,
- * without reading the caller's object again. Every other form is immutable, or is left to the
- * encodability check, and is kept.
- * @param {*} timestamp
- * @returns {*}
+ * Captures a record's object timestamp as an exact decimal string, so object zero stays the
+ * literal epoch. A `Date` is read through the built-in `getTime`, so one that only claims to be a
+ * `Date` runs no code of the caller's. A value that converts to no integer becomes `NaN`, which
+ * the record's encodability check refuses with the record error; what the caller's own getter or
+ * conversion method throws propagates unchanged, so the send rejects with that error. A timestamp
+ * converted through the caller's own conversion method is marked (`markCustomTimestamp`), so a
+ * record error's copy of the record carries no timestamp for it, as for any such object.
+ * @param {object} record the producer's copy, whose `timestamp` is replaced
+ * @returns {void}
+ * @throws {*} whatever the timestamp's getters or conversion methods throw
  */
-const ownedTimestamp = (timestamp) => {
-  if (timestamp === null || typeof timestamp !== 'object') {
-    return timestamp
+const ownTimestamp = (record) => {
+  const { timestamp } = record
+  if (!isObject(timestamp)) return
+  if (timestamp instanceof Date) {
+    try {
+      record.timestamp = String(Reflect.apply(Date.prototype.getTime, timestamp, []))
+    } catch {
+      record.timestamp = NaN
+    }
+    return
+  }
+  const { value } = timestamp
+  if (typeof value === 'bigint') {
+    record.timestamp = String(value)
+    return
+  }
+  markCustomTimestamp(record)
+  const primitive = toPrimitive(timestamp, 'number')
+  if (primitive === NO_PRIMITIVE) {
+    record.timestamp = NaN
+    return
   }
   try {
-    if (timestamp instanceof Date) {
-      return String(timestamp.getTime())
-    }
-    const { value } = timestamp
-    return typeof value === 'bigint' ? String(value) : timestamp
+    record.timestamp = String(BigInt(primitive))
   } catch {
-    return NaN
+    record.timestamp = NaN
   }
 }
 
@@ -373,14 +407,14 @@ const ownedList = (list, own) => {
  * custom partitioner still sees them, and the fields the producer reads, also when they come from
  * a prototype. A header container, a header-value array, a `Date` and a `Long` are copied, so
  * changing them after the call changes nothing; each Buffer is put in the copy as it is and noted
- * in `copies`, which copies those that pin a large store. Anything that is not an object is kept,
- * so validation fails it as before.
+ * in `copies`, which copies those that pin a large store. Primitive values keep their existing
+ * validation behavior.
  * @param {*} message
  * @param {SendCopy} copies
  * @returns {*}
  */
 const ownedRecord = (message, copies) => {
-  if (message === null || typeof message !== 'object') {
+  if (!hasProperties(message)) {
     return message
   }
 
@@ -399,37 +433,62 @@ const ownedRecord = (message, copies) => {
     record.headers = ownedHeaders(record.headers, copies)
   }
   if (record.timestamp != null) {
-    record.timestamp = ownedTimestamp(record.timestamp)
+    ownTimestamp(record)
+  }
+  const { partition } = record
+  if (partition != null && (typeof partition === 'object' || typeof partition === 'function')) {
+    record.partition = String(partition)
   }
   return record
 }
 
-/** Notes nothing: headers copied for a batch keep their Buffers as they are. */
-const NO_COPIES = { note() {} }
+/** Replaces each Buffer in a batch record with a fixed-length producer-owned view. */
+const OWN_BUFFERS = {
+  note(container, key) {
+    const view = container[key]
+    if (Buffer.isBuffer(view)) {
+      container[key] = ownedBuffer(view)
+    }
+  },
+}
 
 /**
  * A record as its batch carries it, read once into plain data before any batch changes: a custom
  * partitioner works on the producer's copy and may have changed it, getters included. Its key,
  * value, headers and timestamp are each read exactly once, its other own enumerable fields are
- * kept, its headers are copied as `ownedHeaders` copies them and its timestamp is kept as
- * `ownedTimestamp` keeps it. A `BigInt` timestamp other than `0n` becomes a `Long`: the record
- * encoder subtracts a batch's timestamps from each other, and a `BigInt` cannot be mixed with the
- * numbers of the other sends' records; like `0`, `0n` means the send time, which a `Long` of 0
- * would not. The copy is what `#plan` validates, sizes and charges, and what the batch carries.
+ * kept, its headers are copied as `ownedHeaders` copies them, every Buffer is wrapped in a
+ * producer-owned view over the same bytes (`OWN_BUFFERS`) and an object timestamp is captured once
+ * as an exact decimal string (`ownTimestamp`). A `BigInt` timestamp other than `0n` becomes a
+ * `Long`: the record encoder subtracts a batch's timestamps from each other, and a `BigInt` cannot
+ * be mixed with the numbers of the other sends' records; like `0`, `0n` means the send time, which
+ * a `Long` of 0 would not. The copy is what `#measure` validates, sizes and charges, and what the
+ * batch carries.
  * @param {object} message
  * @returns {object}
- * @throws {*} whatever reading one of its fields throws
+ * @throws {*} whatever reading one of its fields or converting its timestamp throws
  */
 const batchRecord = (message) => {
   const { key, value, headers, timestamp, ...record } = message
-  if (key !== undefined) record.key = key
-  if (value !== undefined) record.value = value
+  if (key !== undefined) {
+    record.key = key
+    OWN_BUFFERS.note(record, 'key')
+  }
+  if (value !== undefined) {
+    record.value = value
+    OWN_BUFFERS.note(record, 'value')
+  }
   if (headers !== undefined) {
-    record.headers = headers === null ? null : ownedHeaders(headers, NO_COPIES)
+    record.headers = headers === null ? null : ownedHeaders(headers, OWN_BUFFERS)
   }
   if (timestamp !== undefined) {
-    const owned = ownedTimestamp(timestamp)
-    record.timestamp = typeof owned === 'bigint' && owned !== 0n ? Long.fromValue(owned) : owned
+    record.timestamp = timestamp
+    copyCustomTimestamp(message, record)
+    if (timestamp !== null) {
+      ownTimestamp(record)
+      if (typeof record.timestamp === 'bigint' && record.timestamp !== 0n) {
+        record.timestamp = Long.fromValue(record.timestamp)
+      }
+    }
   }
   return record
 }
@@ -446,9 +505,100 @@ const offsetBy = (metadata, index) =>
     ? metadata
     : { ...metadata, baseOffset: String(BigInt(metadata.baseOffset) + BigInt(index)) }
 
+/** @type {WeakMap<Function, number>} an id per codec factory a batch key has named */
+const CODEC_IDS = new WeakMap()
+let nextCodecId = 1
+
+/**
+ * Tells codec factories apart in a batch key by identity, without keeping a factory alive.
+ * @param {?Function} [codec] a send's pinned codec factory
+ * @returns {number} 0 for none; otherwise the same id for the same factory
+ */
+const codecId = (codec) => {
+  if (codec == null) return 0
+  let id = CODEC_IDS.get(codec)
+  if (id === undefined) {
+    id = nextCodecId++
+    CODEC_IDS.set(codec, id)
+  }
+  return id
+}
+
 /** Sorts `RecordMetadata` by topic name, then partition. */
 const byTopicThenPartition = (a, b) =>
   a.topicName < b.topicName ? -1 : a.topicName > b.topicName ? 1 : a.partition - b.partition
+
+/**
+ * One run of a send's records for one partition while its join is prepared: what the run adds to
+ * a batch, read from its records once, and the batch it joins. Nothing of it is published until
+ * the whole join is.
+ */
+class JoinStep {
+  /** whether it is the last run of its partition in the send */
+  last = false
+  /** the bytes of its records' keys and values */
+  bytes = 0
+  /** its records' shares in the producer's buffer */
+  shares = 0
+  /** @type {?PendingBatch} the batch it joins: a pending one, or a new shell */
+  batch = null
+  /** whether `batch` is a new shell, linked when the join is published */
+  fresh = false
+  /** @type {?PendingBatch} the pending batch it does not fit in, handed on after publication */
+  displaced = null
+  /** @type {?Settler} */
+  settler = null
+  /** whether its batch leaves in the join's own hand-off */
+  full = false
+  /** whether publication makes its batch, which stays pending, due at once */
+  hurry = false
+  /** whether its batch gets a new timer after publication (`cap`, `expiresAt`) */
+  armed = false
+  /** at most how many ms that timer waits from when it is set: the linger of a new batch */
+  cap = Infinity
+  /** the epoch ms that timer fires by at the latest: its delivery deadline or original linger */
+  expiresAt = Infinity
+  /** @type {?PendingBatch} the pending batch placement read for it, which must still be pending */
+  found = null
+  /** its batch's bytes once the run joins it */
+  filled = 0
+  /** its batch's wire bytes once the run joins it */
+  wired = 0
+  /** its batch's record count once the run joins it */
+  length = 0
+
+  /**
+   * @param {string} topic
+   * @param {number} partition
+   * @param {number} origin the position of its first record among the send's records for the
+   *   partition
+   * @param {number} capacity the chunk capacity of the topic and codec
+   */
+  constructor(topic, partition, origin, capacity) {
+    this.topic = topic
+    this.partition = partition
+    this.key = `${topic}/${partition}`
+    this.messages = []
+    this.wire = 0
+    this.origin = origin
+    this.capacity = capacity
+  }
+
+  /**
+   * Forgets its placement, so the join can place it again against the current pending batches:
+   * the batch, shell and settler it chose are dropped unpublished.
+   * @returns {void}
+   */
+  unplace() {
+    this.fresh = false
+    this.displaced = null
+    this.found = null
+    this.hurry = false
+    this.armed = false
+    this.cap = Infinity
+    this.expiresAt = Infinity
+  }
+}
 
 /**
  * Two settlers that settle `settler` once both have: with the first one's value, or with the
@@ -459,12 +609,18 @@ const byTopicThenPartition = (a, b) =>
 const halvesOf = (settler) => {
   let pending = 2
   let value
+  let failed = false
   let error
+  let settlement
   const end = () => {
     pending -= 1
     if (pending === 0) {
-      if (error !== undefined) settler.reject(error)
-      else settler.resolve(value)
+      if (failed) {
+        if (settlement === undefined) settler.reject(error)
+        else settler.reject(error, undefined, settlement)
+      } else {
+        settler.resolve(value)
+      }
     }
   }
   const half = (first) => {
@@ -476,10 +632,14 @@ const halvesOf = (settler) => {
         if (first) value = metadata
         end()
       },
-      reject: (failure) => {
+      reject: (failure, _projected, outcome) => {
         if (done) return
         done = true
-        error = error ?? failure
+        if (!failed) {
+          failed = true
+          error = failure
+          settlement = outcome
+        }
         end()
       },
     }
@@ -488,9 +648,37 @@ const halvesOf = (settler) => {
 }
 
 /**
+ * A failure's `outcome`, read once: a send path may fail with any value, and one whose `outcome`
+ * cannot be read has none, so reading it never interrupts a settlement.
+ * @param {*} error
+ * @returns {*}
+ */
+const outcomeOf = (error) => {
+  try {
+    return error?.outcome
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * A failure's `cause`, read safely so a throwing accessor never interrupts settlement.
+ * @param {*} error
+ * @returns {*}
+ */
+const causeOf = (error) => {
+  try {
+    return error?.cause
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * One `append()`: settles once every share of its records - one per batch carrying some of them -
  * has settled, resolving with one `RecordMetadata` per partition, by topic, then partition, or
- * rejecting with the first error any share failed with. A partition's metadata is that of the
+ * rejecting with the first error any share failed with, whatever value that is (`null` and
+ * `undefined` included). A partition's metadata is that of the
  * share holding its first record, whatever order the answers came in. The send counts as one
  * more share until `joined()`, so no share can settle it while its records are still joining.
  * Settling it ends its holder's place in the flush inventory (`PendingSend#untrack`).
@@ -499,20 +687,27 @@ const halvesOf = (settler) => {
  * same class, `outcome: 'unknown'`, the first error as `cause`; that error is never changed, as
  * other sends may share it.
  */
+/** Sentinel for an `AppendedSend` that has not recorded a failure yet. */
+const NO_ERROR = Symbol('no-error')
+const FLAG_PROJECTED = 1
+const FLAG_OPAQUE = 2
+const FLAG_WRITTEN = 4
+const FLAG_UNSENT = 8
+
 class AppendedSend {
   #pending = 1
   /** @type {?object[]} created by the first metadata, so a held send keeps no array */
   #metadata = null
-  #error = null
-  /** whether a share was delivered or failed with an outcome other than `'unsent'` */
-  #written = false
+  /** the first failure, whatever its value, or `NO_ERROR` when none failed */
+  #error = NO_ERROR
+  #flags = 0
   #resolve
   #reject
   #holder
 
   /**
    * @param {PendingSend} holder the send whose flush tracking ends when this settles
-   * @param {(metadata: object[]) => void} resolve settles the append's promise
+   * @param {(result: object[]|object) => void} resolve settles the append's promise
    * @param {(error: Error) => void} reject
    */
   constructor(holder, resolve, reject) {
@@ -543,18 +738,33 @@ class AppendedSend {
       this.#metadata ??= []
       this.#metadata.push(metadata)
     }
-    this.#written = true
+    this.#flags |= FLAG_WRITTEN
     this.#settleOne()
   }
 
   /**
    * One share failed.
-   * @param {Error} error
+   * @param {*} error what the share failed with; any value, as a send path may throw anything
+   * @param {object} [projected] this send's detached record failure
+   * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
+   *   that tracks write status separately from `error` so opaque caller errors are never inspected
    * @returns {void}
    */
-  failed(error) {
-    this.#error = this.#error || error
-    if (error?.outcome !== 'unsent') this.#written = true
+  failed(error, projected, settlement) {
+    const opaque = settlement?.opaque === true
+    const unsent =
+      settlement !== undefined ? !settlement.written : !opaque && outcomeOf(error) === 'unsent'
+    if (this.#error === NO_ERROR) {
+      this.#error = projected ?? error
+      if (projected !== undefined) this.#flags |= FLAG_PROJECTED
+      if (opaque) this.#flags |= FLAG_OPAQUE
+      if (!opaque && unsent) this.#flags |= FLAG_UNSENT
+    }
+    if (settlement !== undefined) {
+      if (settlement.written) this.#flags |= FLAG_WRITTEN
+    } else if (!unsent) {
+      this.#flags |= FLAG_WRITTEN
+    }
     this.#settleOne()
   }
 
@@ -565,17 +775,53 @@ class AppendedSend {
       return
     }
 
-    const error = this.#error
-    if (error !== null && error.outcome === 'unsent' && this.#written) {
-      const message = `Some records of this send may have been written: ${error.message}`
-      this.#reject(new error.constructor(message, { cause: error, outcome: 'unknown' }))
-    } else if (error !== null) {
-      this.#reject(error)
+    if (this.#error !== NO_ERROR) {
+      const mixed = (this.#flags & (FLAG_UNSENT | FLAG_WRITTEN)) === (FLAG_UNSENT | FLAG_WRITTEN)
+      if ((this.#flags & FLAG_PROJECTED) !== 0) {
+        this.#error.mixedOutcome = mixed
+        this.#resolve(this.#error)
+      } else {
+        this.#reject((this.#flags & FLAG_OPAQUE) === 0 && mixed ? this.#widened() : this.#error)
+      }
     } else {
       this.#resolve((this.#metadata ?? []).sort(byTopicThenPartition))
     }
     this.#holder.untrack()
     this.#holder = null
+  }
+
+  /**
+   * The first failure, said `'unsent'`, widened to `outcome: 'unknown'` for a send some of whose
+   * records may have been written. Falls back to a producer-owned error with `outcome: 'unknown'`
+   * and the original failure as `cause` whenever reading `message` throws, invoking the
+   * constructor throws, or the rebuilt error does not reflect `outcome === 'unknown'` and `cause`.
+   * @returns {Error}
+   */
+  #widened() {
+    const error = this.#error
+    let detail = ''
+    try {
+      const raw = error.message
+      if (typeof raw === 'string') {
+        detail = raw
+      }
+    } catch {
+      detail = ''
+    }
+    const message = detail
+      ? `Some records of this send may have been written: ${detail}`
+      : 'Some records of this send may have been written'
+    try {
+      const rebuilt = new error.constructor(message, { cause: error, outcome: 'unknown' })
+      if (outcomeOf(rebuilt) === 'unknown' && causeOf(rebuilt) === error) {
+        return rebuilt
+      }
+    } catch {
+      // Fall through to a producer-owned error so the caller never sees a stale `'unsent'` outcome.
+    }
+    const fallback = new KafkaJSNonRetriableError(message, { cause: error })
+    fallback.outcome = 'unknown'
+    return fallback
   }
 }
 
@@ -592,7 +838,7 @@ class Settler {
   #settled = false
 
   /**
-   * Counts itself as one share of `send`.
+   * A settler not counted yet: `register()` counts it as one share of `send`.
    * @param {AppendedSend} send
    * @param {number} index the position of the share's first record in the batch
    * @param {number} [origin=0] the position of that record among the send's records for the
@@ -602,7 +848,15 @@ class Settler {
     this.#send = send
     this.#index = index
     this.#origin = origin
-    send.share()
+  }
+
+  /**
+   * Counts it as one share of its send, once it is in a batch: a join's settlers are made while
+   * the join is prepared and registered when it is published.
+   * @returns {void}
+   */
+  register() {
+    this.#send.share()
   }
 
   /** @returns {number} the position of its first record in its batch */
@@ -646,8 +900,10 @@ class Settler {
         settler.#index -= at
         second.push(settler)
       } else {
+        const tail = new Settler(settler.#send, 0, settler.#origin + at - settler.#index)
+        tail.register()
         first.push(settler)
-        second.push(new Settler(settler.#send, 0, settler.#origin + at - settler.#index))
+        second.push(tail)
       }
     }
     return [first, second]
@@ -670,14 +926,16 @@ class Settler {
 
   /**
    * @param {Error} error
+   * @param {object} [projected] detached failure data for this send
+   * @param {{ written: boolean, opaque?: boolean }} [settlement] producer-owned settlement outcome
    * @returns {void}
    */
-  reject(error) {
+  reject(error, projected, settlement) {
     if (this.#settled) {
       return
     }
     this.#settled = true
-    this.#send.failed(error)
+    this.#send.failed(error, projected, settlement)
   }
 }
 
@@ -767,7 +1025,7 @@ class PendingSend {
     this.deadline = deadline
     this.settled = false
     this.pins = 0
-    /** @type {?(error: Error) => void} rejects the send; set while it is held */
+    /** @type {?((error: Error) => void)} rejects the send; set while held */
     this.reject = null
     /** @type {?import('./admission').Reservation} the send's bytes in the buffer, once admitted */
     this.reservation = null
@@ -784,9 +1042,12 @@ class PendingSend {
     this.lanes = null
     /** @type {?object[]} its records assigned to partitions, while it waits to join */
     this.entries = null
-    /** @type {?(outcome: Promise<object[]>) => void} resolves the send; set while it is held */
+    /** @type {?((outcome: object[]|object) => void)} resolves the send; set while held */
     this.resolve = null
-    /** @type {?{ acks: number, timeout?: number, compression?: number }} its request options */
+    /**
+     * @type {?{ acks: number, timeout?: number, compression?: number, codec?: ?Function }} its
+     *   request options
+     */
     this.options = null
     /**
      * whether the partitioner call of its current partitioning attempt failed, which queued
@@ -937,12 +1198,13 @@ class PendingSend {
 /**
  * @typedef {object} PendingBatch
  * @property {string} key the batch's topic and partition
- * @property {string} options its `acks`, `timeout` and `compression`, as one key
+ * @property {string} options its `acks`, `timeout`, `compression` and codec identity, as one key
  * @property {string} topic
  * @property {number} partition
  * @property {number} acks
  * @property {number} [timeout]
  * @property {number} [compression]
+ * @property {?Function} [codec] the codec factory pinned by its sends
  * @property {object[]|null} messages null once the batch has detached
  * @property {Settler[]} settlers one per append whose records it carries, in arrival order
  * @property {number} bytes its keys' and values' bytes
@@ -960,12 +1222,21 @@ class PendingSend {
  * @property {(PendingSend|number)[]|null} owners each send whose records it carries, followed by
  *   the bytes of their shares still charged; null once it has retired
  * @property {BatchOwnership} ownership transfers the payload and debit when a guard subdivides it
+ * @property {object|null} [token] set by the first answer that reports an error for it; a cut
+ *   clears it, so an answer to the uncut batch names no record of a half
  * @property {() => void} retire releases its shares and repays its debt, once; the send path calls
  *   it when nothing holds the batch any more
  * @property {() => void} detach drops its records and gives back the bytes of their shares, once;
  *   until `retire`, its sends keep their shells and it keeps its debt. The send path calls it when
  *   the batch has settled and no request carries it, while a continuation of its own may still hold
  *   the batch
+ */
+
+/**
+ * @typedef {object} Outgoing one request's batches, out of `#pending` and waiting in `#outbox`
+ * @property {PendingBatch[]} batches the batches, which share their options, in hand-off order
+ * @property {?Promise<void>} sent its request's outcome once it began, which never rejects; null
+ *   until then, and for good when a forced close refused the batches instead
  */
 
 /**
@@ -1022,8 +1293,33 @@ class Accumulator {
   #expiry = new ExpiryTimer((now) => this.#expireHolders(now))
   /** @type {Map<string, PendingBatch>} */
   #pending = new Map()
+  /**
+   * @type {Fifo<Outgoing>} the batches taken out of `#pending` and not handed to the send path
+   *   yet, one entry per request, in hand-off order. Every batch leaving `#pending` enters it in
+   *   the same step, before anything a caller supplied can run, and leaves it only when its own
+   *   request begins (`#dispatch`) or a forced close takes it: so a batch is always in `#pending`,
+   *   here, or owned by the send path, and every hand-off, flush and forced close reads both
+   */
+  #outbox = new Fifo()
+  /** how many `flush()` calls began: a join prepared across one hands its batches on at once */
+  #flushes = 0
+  /** the joins under way refuse with its `error` once a transaction's abort sweep sets it */
+  #sweep = { error: null }
   /** @type {Map<string, number>} by key, the batches handed on and not settled yet */
   #unsettled = new Map()
+  /** @type {?Map<PendingSend, { error: ?Error, add: Function, delete: Function }>} */
+  #aborts = null
+  /** @type {?Map<PendingSend, (error: Error) => void>} */
+  #abortWatchers = null
+
+  #addUnsettled = (key) => {
+    this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1)
+  }
+
+  #settleKey = (key) => {
+    this.#settled(key)
+  }
+
   /** Whether a hand-off of the due batches is queued */
   #handOffQueued = false
   /** How many appends are being assigned their partitions, not yet in a batch */
@@ -1042,21 +1338,27 @@ class Accumulator {
    *   assigns every record its partition once; it reads the records from `send.records` after each
    *   await and stops when that is `null`
    * @param {(request: { acks: number, timeout?: number, compression?: number,
-   *   batches: PendingBatch[] }) => Promise<object[]>} options.sendPartitioned sends the batches
+   *   codec?: ?Function, batches: PendingBatch[] }) => Promise<object[]>} options.sendPartitioned
+   *   sends the batches
    *   and settles each one's `settlers` as it settles; it must enqueue them before it returns, so
    *   that a flush is complete when `flush()` returns. Once it returns it owns them and retires
    *   each; when it throws instead it took none, and the accumulator retires them
-   * @param {() => boolean} [options.lingers] whether a batch that forms now may wait for `linger`
+   * @param {() => boolean} [options.lingers] whether a batch that forms now may wait for `linger`;
+   *   asked while a join is prepared, before any of it is published: a close it causes refuses
+   *   that send, and a flush it causes makes the join place its records again and hand them on
    * @param {() => boolean} [options.holds] whether a due batch waits for its partition's batch in
-   *   flight to settle
+   *   flight to settle; asked once per hand-off of the due batches, before any is taken, and once
+   *   per placement of a join that fills a batch
    * @param {(topic: string, partition: number) => number|null|undefined} [options.leaderOf]
    *   the node that leads a partition, read from what the client already knows and never fetched;
-   *   asked once for each batch that waits for its `linger`. A negative id, null, undefined or a
-   *   throw all mean the leader is not known, and a batch whose leader is not known is never
-   *   merged
+   *   asked once for each batch that waits for its `linger`, while the join that makes it is
+   *   prepared, as `lingers` is. A negative id, null, undefined or a throw all mean the leader is
+   *   not known, and a batch whose leader is not known is never merged
    * @param {number} [options.deadline] ms from a send's public call to its delivery deadline, the
    *   send path's own: a send still waiting for its partitions settles with `KafkaJSDeliveryTimeout`
-   *   when it is reached, and a held batch goes out then
+   *   when it is reached, and a held batch goes out then. `linger`, `batchSize` and `deadline` are
+   *   each read once, here, as numbers (null or undefined `deadline`: none), so no later timer or
+   *   size decision converts them again
    * @param {(error: Error) => Error} [options.expired] called with the error of a send that
    *   expired before it joined a batch, or that the buffer refused, to arm a transaction; returns
    *   the error to reject with. Not called for a send whose deadline passed while it waited to
@@ -1085,14 +1387,14 @@ class Accumulator {
     pinner = NO_PINNER,
     getGeneration = () => undefined,
   }) {
-    this.#linger = linger
-    this.#batchSize = batchSize
+    this.#linger = Number(linger)
+    this.#batchSize = Number(batchSize)
     this.#partition = partition
     this.#sendPartitioned = sendPartitioned
     this.#lingers = lingers
     this.#holds = holds
     this.#leaderOf = leaderOf
-    this.#deadline = deadline
+    this.#deadline = deadline == null ? undefined : Number(deadline)
     this.#expired = expired
     this.#admission = admission
     this.#pinner = pinner
@@ -1107,27 +1409,51 @@ class Accumulator {
    * changes nothing. A record's own enumerable fields are kept beside the fields the producer
    * reads; the bytes of its Buffers are shared, as in 2.2.4, except a small view of a large backing
    * store: all of those in the send are copied into one store of their own (`SendCopy`). Entries
-   * and records that are not objects are kept as they are, and so is a `messages` that is not an
+   * and records that are primitives are kept as they are, and so is a `messages` that is not an
    * array, so validation refuses them as before.
    * @param {{ topic: string, messages: object[] }[]} topicMessages
+   * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
+   *   invoked for each unencodable record field encountered during capture
    * @returns {{ topic: string, messages: object[] }[]}
    */
-  static snapshot(topicMessages) {
+  static snapshot(topicMessages, captureError) {
     const copies = new SendCopy()
     const snapshot = ownedList(topicMessages, (entry) => {
-      if (entry === null || typeof entry !== 'object') {
+      if (!hasProperties(entry)) {
         return entry
       }
       const { topic, messages } = entry
+      const name = topic && typeof topic !== 'string' ? String(topic) : topic
       return {
-        topic,
+        topic: name,
         messages: Array.isArray(messages)
-          ? ownedList(messages, (message) => ownedRecord(message, copies))
-          : messages,
+          ? ownedList(messages, (message) => {
+              const record = ownedRecord(message, copies)
+              if (captureError && record != null) {
+                const field = unencodableField(record)
+                if (field !== null) captureError(name, field)
+              }
+              return record
+            })
+          : captureError && messages
+            ? true
+            : messages,
       }
     })
     copies.copy()
     return snapshot
+  }
+
+  /**
+   * Builds the refusal for a record the encoder cannot write.
+   * @param {string} topic
+   * @param {keyof ENCODABLE} field
+   * @returns {KafkaJSInvalidConfigurationError}
+   */
+  static recordError(topic, field) {
+    return new KafkaJSInvalidConfigurationError(
+      `Invalid message for topic "${topic}": its ${field} must be ${ENCODABLE[field]}`
+    )
   }
 
   /**
@@ -1155,6 +1481,7 @@ class Accumulator {
         recordCount: child.messages.length,
         wire: recordsBytes(child.messages),
         settlers: index === 0 ? first : second,
+        token: null,
       }))
     }
     const retires = bothOf(retire)
@@ -1166,6 +1493,7 @@ class Accumulator {
       recordCount: payload.length,
       wire: recordsBytes(payload),
       settlers: index === 0 ? first : second,
+      token: null,
       retire: () => {
         payload.length = 0
         retires[index]?.()
@@ -1175,6 +1503,22 @@ class Accumulator {
         detaches[index]?.()
       },
     }))
+  }
+
+  /**
+   * Each accumulator send's own error for a batch that fails with `delivered`, from the answer
+   * occurrence its settlement received (see `recordErrors.projectionsOf`). A send's records are
+   * the range from its settler's index to the next settler's; a send that owns none of the
+   * reported indices still gets its own result, with the shared raw entries. Called before the
+   * batch detaches. Other settlers are not in the map and get `delivered` itself.
+   * @param {{ settlers: object[], messages: object[], token?: object|null }} batch
+   * @param {Error} delivered
+   * @param {{ error: Error, token: object }} occurrence
+   * @returns {Map<Settler, object>|null} null when every settler gets `delivered`
+   */
+  static projectionsFor(batch, delivered, occurrence) {
+    const owners = batch.settlers.filter((settler) => settler instanceof Settler)
+    return projectionsOf(batch, delivered, occurrence, owners)
   }
 
   /**
@@ -1199,10 +1543,17 @@ class Accumulator {
    * @param {object} request
    * @param {number} request.acks
    * @param {number} [request.timeout]
-   * @param {number} [request.compression]
+   * @param {number} [request.compression] the batch attribute bits of its codec
+   * @param {?Function} [request.codec] the codec factory pinned at the call; every batch, size
+   *   plan and request of the send uses it, never the registry
    * @param {{ topic: string, messages: object[] }[]} request.topicMessages the producer's own
    *   copy, which nothing changes afterwards
    * @param {number} [request.startedAt] when the public call began, in epoch ms; now when absent
+   * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
+   * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
+   * @param {() => void} [request.onAdmitted] commits a send option once a reservation is granted
+   * @param {?{ error: ?Error, add: Function, delete: Function }} [request.abortSignal] optional
+   *   transaction-owned abort signal captured at send entry
    * @returns {Promise<object[]>}
    * @throws {KafkaJSInvalidConfigurationError} for a record the encoder cannot write; nothing is
    *   queued
@@ -1212,15 +1563,34 @@ class Accumulator {
    * @throws {import('../../errors').KafkaJSBufferExhaustedError} no room within `maxBlockMs`, or
    *   too many bytes already waiting
    */
-  async append({ acks, timeout, compression, topicMessages, startedAt = Date.now() }) {
-    for (const { topic, messages } of topicMessages) {
-      assertAllEncodable(topic, messages)
+  async append({
+    acks,
+    timeout,
+    compression,
+    codec,
+    topicMessages,
+    startedAt = Date.now(),
+    generation = this.#getGeneration(),
+    prepared = false,
+    onAdmitted,
+    abortSignal = null,
+  }) {
+    if (!prepared) {
+      acks = classifyAcks(acks)
+      timeout = classifyTimeout(timeout)
+      ;({ bits: compression, factory: codec } = classifyCompression(compression))
+      for (const { topic, messages } of topicMessages) {
+        assertAllEncodable(topic, messages)
+      }
     }
     if (!hasRecords(topicMessages)) {
       return []
     }
 
-    this.#getGeneration()?.check()
+    if (!prepared) generation?.check()
+    if (abortSignal?.error != null) {
+      throw abortSignal.error
+    }
     const send = new PendingSend(
       topicMessages,
       new Deadline(startedAt, this.#deadline),
@@ -1231,41 +1601,61 @@ class Accumulator {
     }
 
     this.#appending += 1
+    if (abortSignal !== null) {
+      ;(this.#aborts ??= new Map()).set(send, abortSignal)
+    }
     send.holdTopics()
     send.lanes = send.topics
     this.#order.enter(send)
     this.track(send)
+    let reservation
     try {
-      this.#assertFits(topicMessages, compression)
+      this.#assertFits(topicMessages, compression, codec)
       const charge = chargeOf(topicMessages, this.#admission.capacity)
-      const granted = this.#admission.acquire(charge.total, send.deadline)
-      send.admit(granted instanceof Promise ? this.#granted(await granted) : granted, charge)
+      const granted = this.#admission.acquire(charge.total, send.deadline, abortSignal)
+      reservation =
+        granted instanceof Promise ? this.#granted(await granted, generation, abortSignal) : granted
+      send.admit(reservation, charge)
+      if (onAdmitted) {
+        onAdmitted()
+        generation?.check()
+        if (abortSignal?.error != null) {
+          throw abortSignal.error
+        }
+      }
     } catch (error) {
+      this.#aborts?.delete(send)
       send.records = null
       send.settled = true
+      reservation?.releaseAll()
       send.releaseTopics()
       send.untrack()
       this.#end()
       this.#order.passed(send)
-      throw this.#expired(error)
+      throw abortSignal !== null && error === abortSignal.error ? error : this.#expired(error)
     }
-    return this.#hold(send, { acks, timeout, compression })
+    return this.#hold(send, { acks, timeout, compression, codec })
   }
 
   /**
-   * A reservation granted after a wait, unless the producer closed meanwhile: then it is given
-   * back and the send is refused as never sent.
+   * A reservation granted after a wait, unless the producer closed or its transaction aborted
+   * meanwhile: then it is given back and the send is refused as never sent.
    * @param {import('./admission').Reservation} reservation
+   * @param {import('../generation')} [lifecycle]
+   * @param {?{ error: ?Error }} [abortSignal]
    * @returns {import('./admission').Reservation}
    * @throws {KafkaJSProducerClosedError} `outcome: 'unsent'`, when the lifecycle closed
    * @throws {KafkaJSApplicationRecoverableError} the exact armed error when initial fencing
    *   revoked the lifecycle before the admission continuation resumed
    */
-  #granted(reservation) {
-    const lifecycle = this.#getGeneration()
+  #granted(reservation, lifecycle, abortSignal) {
     if (lifecycle?.closed) {
       reservation.releaseAll()
       throw this.#closedError(lifecycle, 'The producer was closed before admission completed')
+    }
+    if (abortSignal?.error != null) {
+      reservation.releaseAll()
+      throw abortSignal.error
     }
     return reservation
   }
@@ -1273,9 +1663,8 @@ class Accumulator {
   /**
    * @param {import('../generation')} lifecycle a closed lifecycle
    * @param {string} message
-   * @returns {Error} what a send it closed before any of its records joined a batch rejects with:
-   *   the exact armed error when initial fencing closed it, else `KafkaJSProducerClosedError`,
-   *   `outcome: 'unsent'`
+   * @returns {Error} what a send refused by that close rejects with: the exact armed error when
+   *   initial fencing closed it, else `KafkaJSProducerClosedError`, `outcome: 'unsent'`
    */
   #closedError(lifecycle, message) {
     return lifecycle.error instanceof KafkaJSApplicationRecoverableError
@@ -1309,13 +1698,40 @@ class Accumulator {
   }
 
   /**
+   * Takes every entry out of `#outbox` (queued and transferring) and marks each cancelled so an
+   * active send-path transfer will abort before registering. Returns the entry objects without
+   * spreading their batch arrays into call arguments.
+   * @param {Error} error
+   * @returns {object[]}
+   */
+  #takeOutbox(error) {
+    const entries = []
+    for (let entry = this.#outbox.shift(); entry !== undefined; entry = this.#outbox.shift()) {
+      entry.state = 'cancelled'
+      entry.error = error
+      entries.push(entry)
+    }
+    return entries
+  }
+
+  /**
    * Rejects every send still waiting for its partitions and every batch that has not left this
    * accumulator, with `outcome: 'unsent'`, and clears their timers. Admission waiters are
    * cancelled by their `Admission`; a held assignment keeps its send's shell until it returns.
+   * Every batch is taken out of `#outbox` and `#pending` before the first rejection, so a flush or
+   * close that a rejection reaches finds none of them.
    * @param {Error} [surfaced] what the sends reject with instead of that error
    * @returns {void}
    */
   forceClose(surfaced) {
+    const closeError =
+      surfaced ??
+      new KafkaJSProducerClosedError('The producer was closed before sending', {
+        outcome: 'unsent',
+      })
+    const entries = this.#takeOutbox(closeError)
+    const pending = [...this.#pending.values()]
+    this.#pending.clear()
     this.#order.clear()
     for (let send = this.#holders.peek(); send !== undefined; send = this.#holders.peek()) {
       this.#settleHolder(
@@ -1329,18 +1745,54 @@ class Accumulator {
           )
       )
     }
-    for (const batch of this.#pending.values()) {
-      clearTimeout(batch.timer)
-      const error =
-        surfaced ??
-        new KafkaJSProducerClosedError('The producer was closed before sending', {
-          outcome: 'unsent',
-        })
-      batch.settlers.forEach((settler) => settler.reject(error))
-      batch.retire()
+    for (const entry of entries) {
+      for (const batch of entry.batches) {
+        this.#refuse(batch, surfaced)
+      }
     }
-    this.#pending.clear()
+    for (const batch of pending) {
+      this.#refuse(batch, surfaced)
+    }
     this.#checkIdle()
+  }
+
+  /**
+   * Rejects a batch that never left this accumulator, for a forced close or abort, and retires it.
+   * @param {PendingBatch} batch
+   * @param {Error} [surfaced] what its sends reject with instead of `outcome: 'unsent'`
+   * @returns {void}
+   */
+  #refuse(batch, surfaced) {
+    clearTimeout(batch.timer)
+    const error =
+      surfaced ??
+      new KafkaJSProducerClosedError('The producer was closed before sending', {
+        outcome: 'unsent',
+      })
+    batch.settlers.forEach((settler) => settler.reject(error))
+    batch.retire()
+  }
+
+  /**
+   * Refuses every send whose join is under way and has not been published, and cancels every
+   * outbox entry not yet registered with the send path: each rejects with `error`, and none of its
+   * records joins a batch or registers with the sequencer. A transaction's abort calls it before
+   * it drops the queued batches. Joins that begin later are not refused by `#sweep`.
+   * @param {Error} error
+   * @returns {void}
+   */
+  abortJoins(error) {
+    this.#sweep.error = error
+    this.#sweep = { error: null }
+    const entries = this.#takeOutbox(error)
+    for (const entry of entries) {
+      for (const batch of entry.batches) {
+        this.#refuse(batch, error)
+      }
+    }
+    if (entries.length > 0) {
+      this.#checkIdle()
+    }
   }
 
   /**
@@ -1351,12 +1803,13 @@ class Accumulator {
    * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/producer/KafkaProducer.java
    * @param {{ topic: string, messages: object[] }[]} topicMessages
    * @param {number} [compression]
+   * @param {?Function} [codec] the send's pinned codec factory
    * @returns {void}
    * @throws {KafkaJSRecordTooLargeError} `reason: 'maxRequestSize'`, `scope: 'record'`
    */
-  #assertFits(topicMessages, compression) {
+  #assertFits(topicMessages, compression, codec) {
     for (const { topic, messages } of topicMessages) {
-      const limit = this.#budget.chunkCapacity(topic, compression)
+      const limit = this.#budget.chunkCapacity(topic, compression, codec)
       if (limit === Infinity) {
         continue
       }
@@ -1391,15 +1844,29 @@ class Accumulator {
    * deadline even while the assignment never returns or it waits for an earlier send: its records
    * are dropped, and what the assignment does afterwards is ignored.
    * @param {PendingSend} send
-   * @param {{ acks: number, timeout?: number, compression?: number }} options
+   * @param {{ acks: number, timeout?: number, compression?: number, codec?: ?Function }} options
    * @returns {Promise<object[]>} the send's outcome, as `append()` describes it
    */
   #hold(send, options) {
-    return new Promise((resolve, reject) => {
+    const pending = new Promise((resolve, reject) => {
       send.reject = reject
       send.resolve = resolve
       send.options = options
       this.#register(send)
+      const abort = this.#aborts?.get(send) ?? null
+      if (abort !== null) {
+        if (abort.error !== null) {
+          this.#settleHolder(send, abort.error, true)
+          return
+        }
+        const onAbort = (error) => {
+          if (!send.settled) {
+            this.#settleHolder(send, error, true)
+          }
+        }
+        ;(this.#abortWatchers ??= new Map()).set(send, onAbort)
+        abort.add(onAbort)
+      }
 
       send.pin()
       let assigned
@@ -1419,6 +1886,7 @@ class Accumulator {
         (error) => {
           send.unpin()
           if (this.#leave(send)) {
+            this.#aborts?.delete(send)
             send.release()
             reject(error)
             send.untrack()
@@ -1428,6 +1896,8 @@ class Accumulator {
         }
       )
     })
+    // Delivery takes the hop previously used to adopt the separate batch promise.
+    return pending.then(deliverRecords)
   }
 
   /**
@@ -1439,11 +1909,12 @@ class Accumulator {
     const { entries, resolve, reject, options } = send
     this.#leave(send)
     try {
-      resolve(this.#join(entries, { ...options, createdAt: send.deadline.startedAt }, send))
+      this.#join(entries, { ...options, createdAt: send.deadline.startedAt }, send, resolve, reject)
     } catch (error) {
       reject(error)
       send.untrack()
     } finally {
+      this.#aborts?.delete(send)
       send.release()
       this.#end()
     }
@@ -1478,6 +1949,11 @@ class Accumulator {
     }
 
     send.settled = true
+    const onAbort = this.#abortWatchers?.get(send)
+    if (onAbort !== undefined) {
+      this.#abortWatchers.delete(send)
+      this.#aborts?.get(send)?.delete(onAbort)
+    }
     send.records = null
     send.entries = null
     send.reject = null
@@ -1534,6 +2010,7 @@ class Accumulator {
   #settleHolder(send, error, refused = false) {
     const { reject } = send
     this.#leave(send)
+    this.#aborts?.delete(send)
     send.release()
     reject(refused ? error : this.#expired(error))
     send.untrack()
@@ -1564,117 +2041,144 @@ class Accumulator {
    * full and goes out in this hand-off, and no batch grows past `batchSize` or the chunk capacity.
    * Each batch takes the shares of the send's records it carries (see `PendingSend#share`), and a
    * batch created here debits its own charge from the buffer, without waiting.
-   * The request options are read into one key and every chunk is planned and measured first
-   * (`#plan`), which changes nothing, so a send that fails there leaves no batch, share, debit or
-   * timer behind. Both can run user code that closes the producer (an option's conversion, a
-   * record's getter): a send whose lifecycle closed meanwhile is refused then. Applying the plan
-   * only changes batches and timers, reads no record or option and calls no user code; the batches
-   * it displaces or fills are handed on after it, in order, and `#send` never lets a hand-off
-   * throw.
+   * A join publishes all of the send or nothing. It is prepared first, changing no batch: the
+   * records are read once into producer-owned copies, validated, sized and charged (`#measure`,
+   * the only place they are read), each run's batch is chosen, new batches are made as shells with
+   * their settlers, `lingers`, `holds` and `leaderOf` are asked (`#place`, `#plan`) and each
+   * timer's intent is decided. A failure there leaves no batch, share, debit or timer behind.
+   * Those callbacks may flush or close: a pending batch the placement chose that is no longer
+   * pending afterwards, or any flush begun since the join did, makes it place the send again
+   * against the pending batches as they are now - after a flush, with every batch handed on at
+   * once, as the flush asked, and with no callback asked. Each placement ends at the fence: a send
+   * whose producer closed, or whose transaction began its abort sweep, is refused. Publication
+   * (`#publish`) only links and counts, and calls nothing.
+   *
+   * Invariant: from publication until the send path owns it, each batch is in `#pending` or in
+   * `#outbox`, both of which every hand-off, flush and forced close reads; a timer is set only
+   * after publication and only on a batch still pending. So whatever a timer's creation or a
+   * hand-off calls finds the join wholly published, and nothing it closes or flushes is handed on
+   * or timed afterwards.
    * @param {{ topic: string, partition: number, messages: object[] }[]} entries
-   * @param {{ acks: number, timeout?: number, compression?: number, createdAt: number }} options
+   * @param {{ acks: number, timeout?: number, compression?: number, codec?: ?Function,
+   *   createdAt: number }} options
    * @param {PendingSend} holder the send whose records these are
-   * @returns {Promise<object[]>} the append's outcome, as `append()` describes it
+   * @param {Function} resolve settles the held send with metadata or detached failure data
+   * @param {Function} reject settles the held send with an ordinary failure
+   * @returns {void}
    * @throws {KafkaJSProducerClosedError} `outcome: 'unsent'`, when the lifecycle closed while the
-   *   options or records were read; the lifecycle's own error when initial fencing closed it
+   *   join was prepared; the lifecycle's own error when initial fencing closed it
    * @throws {KafkaJSInvalidConfigurationError} a record the encoder cannot write, or records that
-   *   take more of the buffer than the send was charged (see `#plan`)
-   * @throws {KafkaJSRecordTooLargeError} a record above its chunk capacity (see `#plan`)
+   *   take more of the buffer than the send was charged (see `#measure`)
+   * @throws {KafkaJSRecordTooLargeError} a record above its chunk capacity (see `#measure`)
+   * @throws {*} the error `abortJoins` was given, when it was called while the join was prepared;
+   *   whatever reading a record, `chunkCapacity`, `lingers` or `holds` throws
    */
-  #join(entries, { acks, timeout, compression, createdAt }, holder) {
-    const lifecycle = this.#getGeneration()
-    const options = `${acks}/${timeout}/${compression}`
-    const { plan, shell } = this.#plan(entries, compression, holder)
-    if (lifecycle?.closed) {
-      throw this.#closedError(lifecycle, 'The producer was closed before the send joined a batch')
+  #join(entries, { acks, timeout, compression, codec, createdAt }, holder, resolve, reject) {
+    const abort = this.#aborts?.get(holder) ?? null
+    if (abort?.error != null) {
+      throw abort.error
     }
-    holder.carry(shell)
-    let send
-    const appended = new Promise((resolve, reject) => {
-      send = new AppendedSend(holder, resolve, reject)
-    })
+    const lifecycle = this.#getGeneration()
+    const sweep = this.#sweep
+    const flushes = this.#flushes
     // One due time for every batch this append creates, so they fall due together.
-    const dueAt = Date.now() + this.#linger
-    /** @type {PendingBatch[]} earlier batches its records do not fit in, out of the pending ones */
-    const displaced = []
-    /** @type {PendingBatch[]} the batches this append fills, out of the pending ones */
+    const shape = {
+      options: `${acks}/${timeout}/${compression}/${codecId(codec)}`,
+      acks,
+      timeout,
+      compression,
+      codec,
+      createdAt,
+      dueAt: Date.now() + this.#linger,
+    }
+    const { steps, shell } = this.#measure(entries, compression, codec, holder)
+    const send = new AppendedSend(holder, resolve, reject)
+    /** @type {PendingBatch[]} the batches this append fills, then the due ones going with them */
     const full = []
-    /** @type {PendingBatch[]} the other batches carrying its records, still pending */
+    /** @type {JoinStep[]} each partition's last run whose batch stays pending after the join */
     const joined = []
-    for (const { topic, partition, capacity, chunks } of plan) {
-      chunks.forEach((chunk, index) => {
-        const batch = this.#add(topic, partition, chunk, capacity, holder, send, displaced, {
-          options,
-          acks,
-          timeout,
-          compression,
-          createdAt,
-          dueAt,
-        })
-        if (index < chunks.length - 1 || batch.bytes >= this.#batchSize || !this.#lingers()) {
-          clearTimeout(batch.timer)
-          this.#pending.delete(batch.key)
-          full.push(batch)
-        } else {
-          joined.push(batch)
-        }
-      })
+    let hurried = false
+    let holding
+    for (;;) {
+      this.#place(steps, shape, send, full, joined, hurried)
+      holding = full.length > 0 && this.#holds()
+      this.#plan(joined, full.length > 0 || this.#linger === 0, createdAt)
+      if (lifecycle?.closed) {
+        throw this.#closedError(lifecycle, 'The producer was closed before the send joined a batch')
+      }
+      if (abort?.error != null) {
+        throw abort.error
+      }
+      if (sweep.error !== null) {
+        throw sweep.error
+      }
+      const flushed = !hurried && this.#flushes !== flushes
+      if (!flushed && !this.#moved(steps)) {
+        break
+      }
+      hurried ||= flushed
+      full.length = 0
+      joined.length = 0
+      for (const step of steps) {
+        step.unplace()
+      }
     }
 
-    const due = full.length > 0 || this.#linger === 0
-    for (const batch of joined) {
-      if (batch.due) {
-        continue
-      }
-      if (due) {
-        clearTimeout(batch.timer)
-        batch.timer = null
-        batch.due = true
-      } else if (batch.timer === null) {
-        batch.mergeKey = this.#mergeKeyOf(batch)
-        batch.timer = setTimeout(() => this.#expire(batch), this.#lingerOf(batch))
-      }
-    }
-    for (const batch of displaced) {
-      this.#send([batch])
-    }
-    if (full.length > 0) {
-      this.#handOnDue(full)
-    } else if (this.#linger === 0) {
+    holder.carry(shell)
+    const filled = full.length > 0
+    const held = this.#publish(steps, full, holder, createdAt, holding)
+    this.#arm(steps, joined, full)
+    this.#dispatch()
+    this.#timeHeld(held)
+    if (!filled && this.#linger === 0) {
       this.#queueHandOff()
     }
     send.joined()
-    return appended
   }
 
   /**
-   * The chunks a send's assigned records join, prepared before any batch changes. This is the one
-   * place after the custom partitioner where the records are read: each record once, in one walk,
+   * Whether a callback asked while the join was placed took a pending batch it chose: placement
+   * then starts again. A batch never returns to `#pending` once it leaves and no join is published
+   * while another is prepared, so each new placement relies on fewer pending batches, and the
+   * placements end.
+   * @param {JoinStep[]} steps
+   * @returns {boolean}
+   */
+  #moved(steps) {
+    for (const { found } of steps) {
+      if (found !== null && this.#pending.get(found.key) !== found) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * The runs a send's assigned records join, prepared before anything of the join changes. This is
+   * the one place after partitioning where the records are read: each record once, in one walk,
    * into the plain copy its batch carries (see `batchRecord`), which is then checked as `append`
    * checks the caller's records and sized as `chargeOf` sizes them (see `SendCharge`). Per entry
-   * the chunk capacity of its topic and codec; its records cut greedily, in order, into chunks
-   * that fit it; and per chunk the wire bytes, the key and value bytes and the shares `#add`
-   * charges. Everything after it reads only that data.
+   * the chunk capacity of its topic and codec; its records cut greedily, in order, into runs that
+   * fit it; and per run the wire bytes, the key and value bytes and the shares `#publish` charges.
+   * Everything after it reads only that data.
    * @param {{ topic: string, partition: number, messages: object[] }[]} entries
    * @param {number} [compression]
+   * @param {?Function} [codec]
    * @param {PendingSend} holder whose admitted charge must cover the copies
-   * @returns {{ plan: { topic: string, partition: number, capacity: number, chunks: { messages:
-   *   object[], wire: number, origin: number, bytes: number, shares: number }[] }[],
-   *   shell: number }} `shell` is the copies' part of the charge no batch releases
+   * @returns {{ steps: JoinStep[], shell: number }} `steps` in the order of `entries`, each
+   *   entry's runs in order; `shell` is the copies' part of the charge no batch releases
    * @throws {KafkaJSInvalidConfigurationError} a copy the encoder cannot write, or copies that take
-   *   more of the buffer than the send was charged: a custom partitioner changed them
-   * @throws {KafkaJSRecordTooLargeError} a record above the chunk capacity now, which can be
-   *   smaller than when the send was admitted (a codec registered or replaced since), as
-   *   `#assertFits` refuses it
-   * @throws {*} whatever reading a record throws
+   *   more of the buffer than the send was charged
+   * @throws {KafkaJSRecordTooLargeError} a record above its chunk capacity now
+   * @throws {*} whatever `chunkCapacity`, reading a record or converting its timestamp throws
    */
-  #plan(entries, compression, holder) {
+  #measure(entries, compression, codec, holder) {
     const charge = new SendCharge()
-    const plan = []
+    const steps = []
     for (const { topic, partition, messages: assigned } of entries) {
-      const capacity = this.#budget.chunkCapacity(topic, compression)
-      let chunk = { messages: [], wire: 0, origin: 0, bytes: 0, shares: 0 }
-      const chunks = [chunk]
+      const capacity = this.#budget.chunkCapacity(topic, compression, codec)
+      let step = new JoinStep(topic, partition, 0, capacity)
+      steps.push(step)
       for (let index = 0; index < assigned.length; index++) {
         const record = batchRecord(assigned[index])
         assertEncodable(topic, record)
@@ -1683,16 +2187,16 @@ class Accumulator {
         if (size > capacity) {
           throw this.#tooLarge(topic, size, capacity)
         }
-        if (index > chunk.origin && chunk.wire + size > capacity) {
-          chunk = { messages: [], wire: 0, origin: index, bytes: 0, shares: 0 }
-          chunks.push(chunk)
+        if (index > step.origin && step.wire + size > capacity) {
+          step = new JoinStep(topic, partition, index, capacity)
+          steps.push(step)
         }
-        chunk.messages.push(record)
-        chunk.wire += size
-        chunk.bytes += charge.payload
-        chunk.shares += charge.share
+        step.messages.push(record)
+        step.wire += size
+        step.bytes += charge.payload
+        step.shares += charge.share
       }
-      plan.push({ topic, partition, capacity, chunks })
+      step.last = true
     }
     if (charge.total > holder.charged) {
       throw new KafkaJSInvalidConfigurationError(
@@ -1700,126 +2204,281 @@ class Accumulator {
           `bufferMemory, and the send was charged ${holder.charged}`
       )
     }
-    return { plan, shell: charge.shell }
+    return { steps, shell: charge.shell }
   }
 
   /**
-   * Adds one planned chunk of a send's records to its partition's pending batch, or to a new one
-   * when the pending batch has other options or would pass `batchSize` or `capacity`: that one
-   * leaves the pending ones and its timer is cleared, to be handed on by the caller.
-   * @param {string} topic
-   * @param {number} partition
-   * @param {{ messages: object[], wire: number, origin: number, bytes: number, shares: number }}
-   *   chunk prepared by `#plan`
-   * @param {number} capacity the chunk capacity of the topic and codec
-   * @param {PendingSend} holder
-   * @param {AppendedSend} send
-   * @param {PendingBatch[]} displaced takes the pending batch the chunk does not fit in
+   * Chooses each run's batch as publication will leave it, changing none: its partition's pending
+   * batch, or a new shell when there is none or when the pending one has other options or would
+   * pass `batchSize` or the run's capacity (that one is displaced). Makes the shells and settlers,
+   * and decides which batches are full: every run's but the last of its partition, one at
+   * `batchSize`, every one when `hurried`, and any while `lingers()` is false, which is asked for
+   * each last run whose batch is not full otherwise. Each pending batch it reads is kept as the
+   * run's `found`, for `#moved`.
+   * @param {JoinStep[]} steps
    * @param {{ options: string, acks: number, timeout?: number, compression?: number,
-   *   createdAt: number, dueAt: number }} shape
-   * @returns {PendingBatch} the batch now carrying the chunk, still pending
+   *   codec?: ?Function, createdAt: number, dueAt: number }} shape
+   * @param {AppendedSend} send
+   * @param {PendingBatch[]} full takes the batches that leave in the join's hand-off
+   * @param {JoinStep[]} joined takes, per partition, the last run whose batch stays pending
+   * @param {boolean} hurried a flush began while the join was prepared: every batch is full
+   * @returns {void}
+   * @throws {*} whatever `lingers` throws
    */
-  #add(topic, partition, chunk, capacity, holder, send, displaced, shape) {
-    const { messages, wire: wireBytes, origin, bytes, shares } = chunk
-    const { options, acks, timeout, compression, createdAt, dueAt } = shape
-    const key = `${topic}/${partition}`
-    let batch = this.#pending.get(key)
-    if (
-      batch !== undefined &&
-      (batch.options !== options ||
-        batch.bytes + bytes > this.#batchSize ||
-        batch.wire + wireBytes > capacity)
-    ) {
-      clearTimeout(batch.timer)
-      this.#pending.delete(key)
-      displaced.push(batch)
-      batch = undefined
-    }
-    if (batch === undefined) {
-      batch = {
-        key,
-        options,
-        topic,
-        partition,
-        acks,
-        timeout,
-        compression,
-        messages: [],
-        settlers: [],
-        bytes: 0,
-        wire: 0,
-        createdAt,
-        dueAt,
-        mergeKey: null,
-        timer: null,
-        due: false,
-        heldBytes: 0,
-        debt: BATCH_DEBIT,
-        owners: [],
-        retire: null,
-        detach: null,
+  #place(steps, shape, send, full, joined, hurried) {
+    /** @type {?Map<string, ?JoinStep>} per partition, its last run on a batch left open, or null */
+    const open = steps.length > 1 ? new Map() : null
+    for (const step of steps) {
+      const previous = open?.get(step.key)
+      let batch
+      let filled = 0
+      let wired = 0
+      let length = 0
+      if (previous === undefined) {
+        batch = this.#pending.get(step.key)
+        if (batch !== undefined) {
+          step.found = batch
+          filled = batch.bytes
+          wired = batch.wire
+          length = batch.messages.length
+        }
+      } else if (previous !== null) {
+        batch = previous.batch
+        filled = previous.filled
+        wired = previous.wired
+        length = previous.length
       }
-      batch.ownership = new BatchOwnership(this.#admission, batch, false)
-      batch.retire = batch.ownership.retire
-      batch.detach = batch.ownership.detach
-      this.#admission.debit(BATCH_DEBIT)
-      this.#pending.set(key, batch)
+      if (
+        batch !== undefined &&
+        (batch.options !== shape.options ||
+          filled + step.bytes > this.#batchSize ||
+          wired + step.wire > step.capacity)
+      ) {
+        step.displaced = batch
+        batch = undefined
+      }
+      if (batch === undefined) {
+        batch = this.#shell(step, shape)
+        step.fresh = true
+        filled = 0
+        wired = 0
+        length = 0
+      }
+      step.batch = batch
+      step.settler = new Settler(send, length, step.origin)
+      step.filled = filled + step.bytes
+      step.wired = wired + step.wire
+      step.length = length + step.messages.length
+      step.full = !step.last || step.filled >= this.#batchSize || hurried || !this.#lingers()
+      if (step.full) {
+        full.push(batch)
+      }
+      open?.set(step.key, step.full ? null : step)
     }
+    for (const step of open === null ? steps : open.values()) {
+      if (step !== null && !step.full) {
+        joined.push(step)
+      }
+    }
+  }
 
-    if (createdAt < batch.createdAt) {
-      batch.createdAt = createdAt
-      this.#rearm(batch)
+  /**
+   * Decides, before anything of the join is published, what happens to the timer of each batch
+   * left pending: in a join that is due, a batch not yet due becomes due and loses its timer;
+   * a new shell gets its merge key (`leaderOf` is asked here) and a timer for its `linger`, fired
+   * no later than its delivery deadline; a pending batch an older send joins has its timer moved
+   * to the earlier deadline - a lingering one still fires no later than its original `linger`,
+   * which is not restarted, and a held one goes out at the deadline. Each timer is planned as a
+   * `cap` and an absolute `expiresAt`, and its delay is taken from the clock when it is set
+   * (`#setTimer`), so time a callback takes here never pushes it past either.
+   * @param {JoinStep[]} joined each partition's last run whose batch stays pending
+   * @param {boolean} due whether the join hands its batches on now
+   * @param {number} createdAt when the send's public call began
+   * @returns {void}
+   */
+  #plan(joined, due, createdAt) {
+    for (const step of joined) {
+      const { batch } = step
+      if (!batch.due && due) {
+        step.hurry = true
+      } else if (!batch.due && batch.timer === null) {
+        // Only a new shell is pending, not due and without a timer.
+        batch.mergeKey = this.#mergeKeyOf(batch)
+        step.armed = true
+        step.cap = this.#linger
+        if (this.#deadline !== undefined) {
+          step.expiresAt = batch.createdAt + this.#deadline
+        }
+      } else if (
+        createdAt < batch.createdAt &&
+        batch.timer !== null &&
+        this.#deadline !== undefined
+      ) {
+        const deadlineAt = createdAt + this.#deadline
+        step.armed = true
+        step.expiresAt = batch.due ? deadlineAt : Math.min(batch.dueAt, deadlineAt)
+      }
     }
-    batch.settlers.push(new Settler(send, batch.messages.length, origin))
-    for (const message of messages) {
-      batch.messages.push(message)
+  }
+
+  /**
+   * A new batch for a run, not linked yet: publication links it and debits its charge.
+   * @param {JoinStep} step
+   * @param {{ options: string, acks: number, timeout?: number, compression?: number,
+   *   codec?: ?Function, createdAt: number, dueAt: number }} shape
+   * @returns {PendingBatch}
+   */
+  #shell(
+    { key, topic, partition },
+    { options, acks, timeout, compression, codec, createdAt, dueAt }
+  ) {
+    const batch = {
+      key,
+      options,
+      topic,
+      partition,
+      acks,
+      timeout,
+      compression,
+      codec,
+      messages: [],
+      settlers: [],
+      bytes: 0,
+      wire: 0,
+      createdAt,
+      dueAt,
+      mergeKey: null,
+      timer: null,
+      due: false,
+      heldBytes: 0,
+      debt: BATCH_DEBIT,
+      owners: [],
+      retire: null,
+      detach: null,
     }
-    batch.bytes += bytes
-    batch.wire += wireBytes
-    batch.heldBytes += shares
-    batch.owners.push(holder, shares)
-    holder.share(shares)
+    batch.ownership = new BatchOwnership(this.#admission, batch, false)
+    batch.retire = batch.ownership.retire
+    batch.detach = batch.ownership.detach
     return batch
   }
 
   /**
-   * How long a batch waits for more records: its `linger`, or less when its delivery deadline
-   * comes first, so the send path sees it by then.
-   * @param {PendingBatch} batch
-   * @returns {number} ms
+   * Publishes a prepared join in one step that only links and counts: per run it moves the batch
+   * the run displaced from `#pending` to `#outbox`, alone, links a new shell and debits its
+   * charge, registers the run's settler with its send, adds the run's records, bytes and shares to
+   * its batch and its earlier start when it brings one, and takes a full batch out of `#pending`
+   * or makes a batch due as `#plan` decided. When the join fills a batch, the due batches not held
+   * then leave `#pending` too (`#sweepDue`), and they and the full ones enter `#outbox` together.
+   * It reads no record, sets or clears no timer and calls nothing a caller or the producer
+   * supplied; the outbox entries, trackers and the arrays and maps it grows are all it allocates.
+   * @param {JoinStep[]} steps
+   * @param {PendingBatch[]} full the batches the join fills; takes the due batches going with them
+   * @param {PendingSend} holder
+   * @param {number} createdAt when the send's public call began
+   * @param {boolean} holding what `holds()` answered while the join was prepared
+   * @returns {?PendingBatch[]} the due batches held behind their partition's batch in flight, which
+   *   have a delivery deadline and no timer yet
    */
-  #lingerOf(batch) {
-    return this.#deadline === undefined
-      ? this.#linger
-      : Math.max(0, Math.min(this.#linger, batch.createdAt + this.#deadline - Date.now()))
+  #publish(steps, full, holder, createdAt, holding) {
+    for (const step of steps) {
+      const { batch, displaced } = step
+      if (displaced !== null) {
+        this.#pending.delete(displaced.key)
+        this.#handOn([displaced])
+      }
+      if (step.fresh) {
+        this.#admission.debit(BATCH_DEBIT)
+        this.#pending.set(batch.key, batch)
+      }
+      if (createdAt < batch.createdAt) {
+        batch.createdAt = createdAt
+      }
+      step.settler.register()
+      batch.settlers.push(step.settler)
+      for (const message of step.messages) {
+        batch.messages.push(message)
+      }
+      batch.bytes += step.bytes
+      batch.wire += step.wire
+      batch.heldBytes += step.shares
+      batch.owners.push(holder, step.shares)
+      holder.share(step.shares)
+      if (step.full) {
+        this.#pending.delete(batch.key)
+      } else if (step.hurry) {
+        batch.due = true
+      }
+    }
+    if (full.length === 0) {
+      return null
+    }
+    const held = this.#sweepDue(holding, full)
+    this.#handOn(full)
+    return held
   }
 
   /**
-   * Moves a batch's timer to its delivery deadline after an older send joined it and brought that
-   * deadline forward. A lingering batch still waits no longer than its original `linger` limit,
-   * which is not restarted; a held batch goes out at the deadline. A batch with no timer is left
-   * to the code that arms one.
-   * @param {PendingBatch} batch
+   * The timer work of a published join, after publication: clears the timers of the batches it
+   * moved to `#outbox` and of those it made due or whose timer it moves, then sets the timers
+   * `#plan` decided (`#setTimer`).
+   * @param {JoinStep[]} steps
+   * @param {JoinStep[]} joined each partition's last run whose batch stays pending
+   * @param {PendingBatch[]} full the batches the join's hand-off carries
    * @returns {void}
    */
-  #rearm(batch) {
-    if (batch.timer === null || this.#deadline === undefined) {
+  #arm(steps, joined, full) {
+    for (const { displaced } of steps) {
+      if (displaced !== null) {
+        clearTimeout(displaced.timer)
+      }
+    }
+    for (const batch of full) {
+      clearTimeout(batch.timer)
+    }
+    for (const { hurry, armed, batch } of joined) {
+      if (hurry || armed) {
+        clearTimeout(batch.timer)
+        batch.timer = null
+      }
+    }
+    for (const { armed, batch, cap, expiresAt } of joined) {
+      if (armed) {
+        this.#setTimer(batch, cap, expiresAt)
+      }
+    }
+  }
+
+  /**
+   * Sets a pending batch's one timer: a due batch goes out when it fires (`#flushBatch`), any
+   * other batch's `linger` runs out (`#expire`). It fires after `cap` ms and no later than
+   * `expiresAt`, read against the clock now, when it is set; at most 2147483647 ms on.
+   * Creating a timer can call an application's hook, which may close or flush the producer:
+   * nothing is set for a batch that is no longer pending or already has a timer, and a timer whose
+   * creation let that happen is cleared at once.
+   * @param {PendingBatch} batch
+   * @param {number} cap ms
+   * @param {number} expiresAt epoch ms, or Infinity
+   * @returns {void}
+   */
+  #setTimer(batch, cap, expiresAt) {
+    if (this.#pending.get(batch.key) !== batch || batch.timer !== null) {
       return
     }
-
-    clearTimeout(batch.timer)
-    const deadlineAt = batch.createdAt + this.#deadline
-    batch.timer = batch.due
-      ? setTimeout(() => this.#flushBatch(batch), Math.max(0, deadlineAt - Date.now()))
-      : setTimeout(
-          () => this.#expire(batch),
-          Math.max(0, Math.min(batch.dueAt, deadlineAt) - Date.now())
-        )
+    const bound = expiresAt === Infinity ? cap : Math.min(cap, expiresAt - Date.now())
+    const delay = Math.min(MAX_DELAY, Math.max(0, bound))
+    const timer = batch.due
+      ? setTimeout(() => this.#flushBatch(batch), delay)
+      : setTimeout(() => this.#expire(batch), delay)
+    if (this.#pending.get(batch.key) === batch && batch.timer === null) {
+      batch.timer = timer
+    } else {
+      clearTimeout(timer)
+    }
   }
 
   /**
    * How many batches wait for a partition: its pending batch and the batches handed on and not
-   * settled yet - the queue an adaptive partitioner weighs. Reads two maps by one `topic/partition`
+   * settled yet, those in `#outbox` included - the queue an adaptive partitioner weighs. Reads two maps by one `topic/partition`
    * key, only when an adaptive partitioner picks.
    * @param {string} topic
    * @param {number} partition
@@ -1832,14 +2491,26 @@ class Accumulator {
 
   /**
    * Hands every pending batch to the send path now - in one call per `acks`, `timeout` and
-   * `compression` - and clears their timers.
-   * @returns {Promise<void>} settles once every batch it handed on has settled; never rejects
+   * `compression` - and clears their timers; first, in order, the batches already waiting in
+   * `#outbox`, which are older than the pending ones of their partitions. Every one of them is in
+   * `#outbox` before the first request begins, so a request that closes or flushes the producer
+   * meanwhile finds the rest there. A join being prepared meanwhile hands its batches on at once.
+   * @returns {Promise<void>} settles once every batch it handed on or found waiting has settled,
+   *   whichever call began its request; a batch a forced close refused counts as settled. Never
+   *   rejects
    */
   async flush() {
+    this.#flushes += 1
     const batches = [...this.#pending.values()]
     batches.forEach((batch) => clearTimeout(batch.timer))
     this.#pending.clear()
-    await this.#sendGrouped(batches)
+    this.#handOn(batches)
+    const outgoing = [...this.#outbox]
+    this.#dispatch()
+    if (outgoing.some(({ sent }) => sent === null)) {
+      await Promise.resolve()
+    }
+    await Promise.all(outgoing.map(({ sent }) => sent))
   }
 
   /**
@@ -1866,6 +2537,7 @@ class Accumulator {
       this.#closers.length > 0 &&
       this.#appending === 0 &&
       this.#pending.size === 0 &&
+      this.#outbox.size === 0 &&
       this.#unsettled.size === 0
     ) {
       for (const resolve of this.#closers.splice(0)) {
@@ -1921,8 +2593,8 @@ class Accumulator {
    * asks for, the two things batches must share to leave in one request.
    * @param {PendingBatch} batch
    * @returns {string|null} null when the node is not known: `leaderOf` answered with anything but
-   *   a node id, or threw - this runs while a send is being appended, where a throw would lose the
-   *   send
+   *   a node id, or threw - a leader that cannot be read only keeps the batch from merging, and
+   *   never refuses the send whose join asks for it
    */
   #mergeKeyOf({ topic, partition, options }) {
     try {
@@ -1944,28 +2616,60 @@ class Accumulator {
 
   /**
    * Hands on every due batch that is not held for its partition's batch in flight, in one call
-   * with `full` per options; a held one with a delivery deadline is timed to go out at it.
-   * @param {PendingBatch[]} [full] batches already taken out of the pending ones, never held
+   * per options; then a held one with a delivery deadline is timed to go out at it
+   * (`#timeHeld`). `holds()` is asked once, before any batch is taken, so nothing runs between
+   * taking a batch out of `#pending` and putting it in `#outbox`.
    * @returns {void}
    */
-  #handOnDue(full = []) {
+  #handOnDue() {
     const ready = []
+    const held = this.#sweepDue(this.#holds(), ready)
+    for (const batch of ready) {
+      clearTimeout(batch.timer)
+    }
+    this.#handOn(ready)
+    this.#dispatch()
+    this.#timeHeld(held)
+  }
+
+  /**
+   * Takes every due batch that is not held out of `#pending`, onto `taken`, and calls nothing:
+   * held means that `holding` is true and its partition has a batch handed on and not settled,
+   * one waiting in `#outbox` included.
+   * @param {boolean} holding what `holds()` answered
+   * @param {PendingBatch[]} taken
+   * @returns {?PendingBatch[]} the held due batches that have a delivery deadline and no timer
+   */
+  #sweepDue(holding, taken) {
+    /** @type {?PendingBatch[]} */
+    let held = null
     for (const batch of this.#pending.values()) {
       if (!batch.due) {
         continue
       }
-      if (!this.#isHeld(batch)) {
-        ready.push(batch)
+      if (!holding || !this.#unsettled.has(batch.key)) {
+        this.#pending.delete(batch.key)
+        taken.push(batch)
       } else if (this.#deadline !== undefined && batch.timer === null) {
-        const remaining = batch.createdAt + this.#deadline - Date.now()
-        batch.timer = setTimeout(() => this.#flushBatch(batch), Math.max(0, remaining))
+        held ??= []
+        held.push(batch)
       }
     }
-    for (const batch of ready) {
-      clearTimeout(batch.timer)
-      this.#pending.delete(batch.key)
+    return held
+  }
+
+  /**
+   * Times each held due batch to go out at its delivery deadline (`#setTimer`).
+   * @param {?PendingBatch[]} held
+   * @returns {void}
+   */
+  #timeHeld(held) {
+    if (held === null) {
+      return
     }
-    this.#sendGrouped(full.length === 0 ? ready : [...full, ...ready])
+    for (const batch of held) {
+      this.#setTimer(batch, Infinity, batch.createdAt + this.#deadline)
+    }
   }
 
   /**
@@ -2004,22 +2708,45 @@ class Accumulator {
   }
 
   /**
-   * Sends batches in one call per `acks`, `timeout` and `compression`. Batches that share their
-   * options - every hand-off of a send that asked for one set of them - go to the send path as
-   * they are, with no grouping.
-   * @param {PendingBatch[]} batches
-   * @returns {Promise<unknown>} settles once they all have; never rejects
+   * A due batch's timer fired: it goes out alone, if it is still pending.
+   * @param {PendingBatch} batch
+   * @returns {void}
    */
-  #sendGrouped(batches) {
+  #flushBatch(batch) {
+    if (this.#pending.get(batch.key) !== batch) {
+      return
+    }
+    this.#pending.delete(batch.key)
+    batch.timer = null
+    this.#handOn([batch])
+    this.#dispatch()
+  }
+
+  /**
+   * Puts batches just taken out of `#pending` in `#outbox`, one entry per `acks`, `timeout` and
+   * `compression`, in the order of their first batch, and counts each as handed on and unsettled
+   * from now, with one more settler that ends that count when it settles. Batches that share
+   * their options - every hand-off of a send that asked for one set of them - make one entry as
+   * they are, with no grouping. Calls nothing.
+   * @param {PendingBatch[]} batches nothing else changes the array afterwards
+   * @returns {void}
+   */
+  #handOn(batches) {
     if (batches.length === 0) {
-      return Promise.resolve()
+      return
+    }
+    for (const batch of batches) {
+      const { key } = batch
+      this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1)
+      batch.settlers.push(new BatchTracker(this.#addUnsettled, this.#settleKey, key))
     }
     let shared = true
     for (let i = 1; i < batches.length && shared; i++) {
       shared = batches[i].options === batches[0].options
     }
     if (shared) {
-      return this.#send(batches)
+      this.#outbox.push({ batches, sent: null, state: 'queued', error: null })
+      return
     }
     /** @type {Map<string, PendingBatch[]>} */
     const groups = new Map()
@@ -2031,51 +2758,96 @@ class Accumulator {
         group.push(batch)
       }
     }
-    return Promise.all(Array.from(groups.values(), (group) => this.#send(group)))
+    for (const group of groups.values()) {
+      this.#outbox.push({ batches: group, sent: null, state: 'queued', error: null })
+    }
   }
 
   /**
-   * @param {PendingBatch} batch
-   * @returns {Promise<void>}
+   * Sends what waits in `#outbox`, oldest entry first, keeping the head visible and cancellable
+   * until the send path synchronously registers it. If a nested flush runs while the head is still
+   * transferring, this loop returns without letting newer entries register ahead of it; once the
+   * outer transfer finishes, the outer loop continues with the entries behind it in FIFO order.
+   * @returns {void}
    */
-  #flushBatch(batch) {
-    clearTimeout(batch.timer)
-    this.#pending.delete(batch.key)
-    return this.#send([batch])
+  #dispatch() {
+    while (this.#outbox.size > 0) {
+      const entry = this.#outbox.peek()
+      if (entry.state !== 'queued') {
+        return
+      }
+      entry.state = 'transferring'
+      entry.sent = this.#send(entry)
+      if (this.#outbox.peek() === entry) {
+        this.#outbox.shift()
+        if (entry.state === 'transferring') {
+          entry.state = 'registered'
+        }
+        this.#checkIdle()
+      }
+    }
   }
 
   /**
-   * Sends batches that share their options, each with one more settler that counts it as unsettled
-   * until it settles. A failure of the call itself - one that settled no batch, whether the send
-   * path threw or rejected - rejects every settler that is still waiting, so a hand-off never
-   * throws into the join or timer that made it. A send path that throws took none of the batches,
-   * so they retire here, once; one that rejects took them and retires them itself, when nothing of
-   * it holds them any more.
-   * @param {PendingBatch[]} batches
+   * Sends batches that share their options. Passes a `transfer` handle whose synchronous
+   * `register()` is the ownership boundary: until `register()` runs, `entry` remains at the head
+   * of `#outbox` so forced close and transaction abort can cancel it cleanly. A failure of the
+   * call itself - one that settled no batch, whether the send path threw or rejected - rejects
+   * every settler that is still waiting, so a hand-off never throws into the join or timer that
+   * made it. A send path that throws before registering took none of the batches, so they retire
+   * here; one that registered or rejected took them and retires them itself.
+   * @param {{ batches: PendingBatch[], sent: ?Promise<void>, state: string, error: ?Error }} entry
    * @returns {Promise<void>} never rejects
    */
-  #send(batches) {
-    for (const batch of batches) {
-      const { key } = batch
-      this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1)
-      batch.settlers.push(
-        new BatchTracker(
-          () => this.#unsettled.set(key, (this.#unsettled.get(key) ?? 0) + 1),
-          () => this.#settled(key)
-        )
-      )
+  #send(entry) {
+    const { batches } = entry
+    const [{ acks, timeout, compression, codec }] = batches
+    const transfer = {
+      register: () => {
+        if (entry.state !== 'transferring') {
+          return false
+        }
+        entry.state = 'registered'
+        if (this.#outbox.peek() === entry) {
+          this.#outbox.shift()
+          this.#checkIdle()
+        }
+        return true
+      },
     }
-    const [{ acks, timeout, compression }] = batches
     let sent
     try {
-      sent = this.#sendPartitioned({ acks, timeout, compression, batches })
+      sent = this.#sendPartitioned({ acks, timeout, compression, codec, batches, transfer })
     } catch (error) {
-      batches.forEach((batch) => batch.retire())
+      if (entry.state === 'cancelled') {
+        return Promise.resolve()
+      }
+      if (entry.state === 'transferring') {
+        entry.state = 'registered'
+        if (this.#outbox.peek() === entry) {
+          this.#outbox.shift()
+        }
+        batches.forEach((batch) => batch.retire())
+        this.#checkIdle()
+      }
       sent = Promise.reject(error)
+    }
+    if (entry.state === 'cancelled') {
+      return Promise.resolve()
+    }
+    if (this.#outbox.peek() === entry) {
+      this.#outbox.shift()
+      if (entry.state === 'transferring') {
+        entry.state = 'registered'
+      }
+      this.#checkIdle()
     }
     return sent.then(
       () => {},
       (error) => {
+        if (entry.state === 'cancelled') {
+          return
+        }
         for (const batch of batches) {
           for (const settler of batch.settlers) {
             settler.reject(error)

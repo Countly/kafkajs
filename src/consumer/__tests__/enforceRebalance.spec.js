@@ -1,5 +1,6 @@
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const IdleWait = require('../idleWait')
 const RebalanceHooks = require('../rebalanceHooks')
 const handlerContext = require('../handlerContext')
@@ -166,6 +167,7 @@ describe('consumer.enforceRebalance', () => {
     })
     const group = Object.create(ConsumerGroup.prototype)
     Object.assign(group, {
+      ownership: new GroupOwnership(),
       idleWait: new IdleWait(),
       rebalanceTimeout: 60000,
       cluster: { allowAutoTopicCreation: true },

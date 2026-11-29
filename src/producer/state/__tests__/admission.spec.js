@@ -564,6 +564,8 @@ describe('Producer > the buffer > through the producer', () => {
     }
   )
 
+  const valueGetterError = new Error('the value cannot be read')
+
   test.each([
     [
       'an unencodable record',
@@ -577,17 +579,23 @@ describe('Producer > the buffer > through the producer', () => {
         const timestamp = Long.fromValue(5n)
         Object.defineProperty(timestamp, 'value', {
           get: () => {
-            throw new Error('the value cannot be read')
+            throw valueGetterError
           },
         })
         return { messages: [{ value: 'v', timestamp }] }
       },
-      KafkaJSInvalidConfigurationError,
+      valueGetterError,
       null,
     ],
     [
       'a timestamp that only claims to be a Date',
       () => ({ messages: [{ value: 'v', timestamp: Object.create(Date.prototype) }] }),
+      KafkaJSInvalidConfigurationError,
+      null,
+    ],
+    [
+      'a timestamp that converts to no primitive',
+      () => ({ messages: [{ value: 'v', timestamp: Object.create(null) }] }),
       KafkaJSInvalidConfigurationError,
       null,
     ],
@@ -601,7 +609,7 @@ describe('Producer > the buffer > through the producer', () => {
     ],
   ])(
     'inside a transaction, %s leaves the transaction unarmed',
-    async (_, send, ErrorClass, createPartitioner) => {
+    async (_, send, expected, createPartitioner) => {
       const { producer, transaction, admission, release } = await transactional({
         capacity: 1048576,
         ...(createPartitioner ? { createPartitioner: createPartitioner() } : {}),
@@ -609,7 +617,8 @@ describe('Producer > the buffer > through the producer', () => {
 
       const error = await transaction.send({ topic: TOPIC, ...send() }).catch((e) => e)
 
-      expect(error).toBeInstanceOf(ErrorClass)
+      if (expected instanceof Error) expect(error).toBe(expected)
+      else expect(error).toBeInstanceOf(expected)
       expect(error).not.toBeInstanceOf(KafkaJSTransactionAbortableError)
       expect(countersOf(admission)).toEqual(quiescent(admission))
       await release()

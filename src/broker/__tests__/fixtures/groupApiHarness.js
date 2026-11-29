@@ -88,6 +88,7 @@ const createGroupApiBroker = ({
     connectionTimeout: 120000,
     generation: 0,
     isConnected: () => connection.isConnected(),
+    throwIfRetired: () => {},
     isAuthenticated: () => true,
     getConnection: async () => {
       if (!connection.isConnected()) {

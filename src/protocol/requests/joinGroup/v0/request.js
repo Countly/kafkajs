@@ -12,19 +12,23 @@ const { JoinGroup: apiKey } = require('../../apiKeys')
  *     protocol_metadata => BYTES
  */
 
-module.exports = ({ groupId, sessionTimeout, memberId, protocolType, groupProtocols }) => ({
-  apiKey,
-  apiVersion: 0,
-  apiName: 'JoinGroup',
-  encode: async () => {
-    return new Encoder()
+module.exports = ({ groupId, sessionTimeout, memberId, protocolType, groupProtocols }) => {
+  /** @returns {Encoder} the body, synchronously, for a frame built at its write */
+  const encodeSync = () =>
+    new Encoder()
       .writeString(groupId)
       .writeInt32(sessionTimeout)
       .writeString(memberId)
       .writeString(protocolType)
       .writeArray(groupProtocols.map(encodeGroupProtocols))
-  },
-})
+  return {
+    apiKey,
+    apiVersion: 0,
+    apiName: 'JoinGroup',
+    encode: async () => encodeSync(),
+    encodeSync,
+  }
+}
 
 const encodeGroupProtocols = ({ name, metadata = Buffer.alloc(0) }) => {
   return new Encoder().writeString(name).writeBytes(metadata)
