@@ -30,6 +30,8 @@ const buildRecordBatch = require('../buildRecordBatch')
  * @param timeout {number} see producer request v0
  * @param [compression=CompressionTypes.None] {CompressionTypes}
  * @param [compressionLevel] {number} optional codec level
+ * @param [compressionCodec] {Function} the codec factory a producer send pinned; a partition's
+ *   own `compressionCodec` replaces it for that partition's batch
  * @param topicData {Array}
  */
 module.exports = ({
@@ -40,6 +42,7 @@ module.exports = ({
   producerEpoch = 0,
   compression = Types.None,
   compressionLevel,
+  compressionCodec,
   topicData,
 }) => ({
   apiKey,
@@ -47,7 +50,7 @@ module.exports = ({
   apiName: 'Produce',
   expectResponse: () => acks !== 0,
   encode: async () => {
-    const encodeTopic = topicEncoder(compression, compressionLevel)
+    const encodeTopic = topicEncoder(compression, compressionLevel, compressionCodec)
     const encodedTopicData = []
 
     for (const data of topicData) {
@@ -66,9 +69,9 @@ module.exports = ({
 })
 
 const topicEncoder =
-  (compression, compressionLevel) =>
+  (compression, compressionLevel, compressionCodec) =>
   async ({ topic, partitions, transactionalId, producerId, producerEpoch }) => {
-    const encodePartitions = partitionsEncoder(compression, compressionLevel)
+    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
     const encodedPartitions = []
 
     for (const data of partitions) {
@@ -84,11 +87,20 @@ const topicEncoder =
   }
 
 const partitionsEncoder =
-  (compression, compressionLevel) =>
-  async ({ partition, messages, transactionalId, firstSequence, producerId, producerEpoch }) => {
+  (compression, compressionLevel, compressionCodec) =>
+  async ({
+    partition,
+    messages,
+    transactionalId,
+    firstSequence,
+    producerId,
+    producerEpoch,
+    compressionCodec: own,
+  }) => {
     const recordBatch = await buildRecordBatch({
       compression,
       compressionLevel,
+      compressionCodec: own ?? compressionCodec,
       messages,
       transactionalId,
       firstSequence,
