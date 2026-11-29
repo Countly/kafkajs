@@ -565,11 +565,13 @@ module.exports = class RebalanceCoordinator {
             group.hookIdentity(round, previous),
             { allowTimeout: true }
           )
-          await this.runner.quiesceRun({
-            deadlineAt: round.roundDeadlineAt,
-            identity: { round, membership: group.ownership.token() },
-            allowTimeout: true,
-          })
+          if (!group.listenerFailures?.has(round)) {
+            await this.runner.quiesceRun({
+              deadlineAt: round.roundDeadlineAt,
+              identity: { round, membership: group.ownership.token() },
+              allowTimeout: true,
+            })
+          }
         }
         group.discardUncommittedOffsets()
       } else {

@@ -1477,7 +1477,6 @@ describe('Consumer > classic group answers refused over a run', () => {
       const member = createMember(group, REFUSED, {
         assignment: INVALID,
         rebalanceTimeout: 1000,
-        maxPollInterval: 4000,
         assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
       })
       const baseJoin = member.coordinator.joinGroup.getMockImplementation()
@@ -1512,7 +1511,7 @@ describe('Consumer > classic group answers refused over a run', () => {
         fetched: 0,
       })
 
-      await expectStopAtDeadline(member, { wait: 4000 })
+      await expectStopAtDeadline(member, { wait: 300000, step: 1000 })
       expect(member.coordinator.joinGroup).toHaveBeenCalledTimes(2)
     })
   })

@@ -1608,13 +1608,19 @@ module.exports = class Broker {
       protocolType,
       groupProtocols: protocols,
     })
+    let offeredProtocols = groupProtocols
     const makeRequest = (assignedMemberId = memberId) => {
+      offeredProtocols = groupProtocols
       const protocolRequest = joinGroup(fields(assignedMemberId, groupProtocols))
       const request = selectGroupProtocols
         ? {
             ...protocolRequest,
-            prepareAtWrite: () =>
-              joinGroup(fields(assignedMemberId, selectGroupProtocols())).request,
+            prepareAtWrite: () => {
+              const selected = selectGroupProtocols()
+              const prepared = joinGroup(fields(assignedMemberId, selected)).request
+              offeredProtocols = selected
+              return prepared
+            },
           }
         : protocolRequest
       const observed = onResponse
@@ -1658,7 +1664,7 @@ module.exports = class Broker {
 
     try {
       assertSameProtocol(response.protocolType, protocolType)
-      assertJoinAnswer(response, groupProtocols)
+      assertJoinAnswer(response, offeredProtocols)
     } catch (error) {
       onResponse?.(error)
       throw error
