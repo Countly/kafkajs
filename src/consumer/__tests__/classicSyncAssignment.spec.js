@@ -605,6 +605,91 @@ describe('Consumer > classic group answers no coordinator sends', () => {
       },
     ])
   })
+
+  test('a refused JoinGroup followed by a pre-send ApiVersions protocol error keeps the refusal and ends with a non-retriable partial message error', async () => {
+    const errors = []
+    const apiVersionsError = new Encoder()
+      .writeInt16(-1)
+      .writeUVarIntArray([])
+      .writeInt32(0)
+      .writeTaggedFields().buffer
+    const harness = createGroupApiBroker({
+      versions: versionsUpTo(3),
+      respond: ({ apiKey }) => {
+        if (apiKey === apiKeys.JoinGroup) {
+          harness.pool.generation += 1
+          return joinAnswer({ memberId: null })
+        }
+        if (apiKey === apiKeys.ApiVersions) {
+          return apiVersionsError
+        }
+        return null
+      },
+    })
+    harnesses.push(harness)
+
+    const group = new ConsumerGroup({
+      retry: { retries: 2, initialRetryTime: 1, factor: 0 },
+      cluster: {
+        connect: async () => {},
+        refreshMetadata: async () => {},
+        refreshMetadataIfNecessary: async () => {},
+        committedOffsets: () => ({}),
+        findTopicPartitionMetadata: () => [],
+        findGroupCoordinator: async () => harness.broker,
+      },
+      groupId: GROUP_ID,
+      topics: [TOPIC],
+      topicConfigurations: { [TOPIC]: {} },
+      logger: newLogger(),
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+      assigners: [
+        {
+          name: PROTOCOL,
+          protocol: () => ({ name: PROTOCOL, metadata: Buffer.alloc(0) }),
+        },
+      ],
+      sessionTimeout: 30000,
+      rebalanceTimeout: 60000,
+      maxBytesPerPartition: 1048576,
+      minBytes: 1,
+      maxBytes: 1048576,
+      maxWaitTimeInMs: 100,
+      autoCommit: false,
+      autoCommitInterval: null,
+      autoCommitThreshold: null,
+      isolationLevel: 0,
+      rackId: '',
+      checkCrcs: true,
+      groupInstanceId: 'instance-1',
+      metadataMaxAge: 300000,
+    })
+    const { episode } = attachCoordinator(group, errors)
+
+    try {
+      let caught
+      try {
+        await group.joinAndSync()
+      } catch (error) {
+        caught = error
+      }
+
+      expect(caught).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect({
+        retriable: caught.retriable,
+        message: caught.message,
+        episodeError: episode.error,
+        apis: harness.requests.map(({ apiKey }) => apiKey),
+      }).toEqual({
+        retriable: false,
+        message: `Group ${GROUP_ID} member (no id yet): the join ended on a refused group answer: JoinGroup response has no member id`,
+        episodeError: caught,
+        apis: [JOIN, apiKeys.ApiVersions],
+      })
+    } finally {
+      episode.close()
+    }
+  })
 })
 
 describe('Consumer > classic group answers refused over a run', () => {
@@ -870,6 +955,9 @@ describe('Consumer > classic group answers refused over a run', () => {
       removeBroker: jest.fn(),
       onTopicRecreated: jest.fn(() => () => {}),
       addMultipleTargetTopics: jest.fn(async () => {}),
+      useConsumerMetadataScope: jest.fn(),
+      releaseConsumerMetadataScope: jest.fn(),
+      resetTargetTopics: jest.fn(async () => true),
       refreshMetadata: jest.fn(async () => {}),
       // Called once by every fetch preparation.
       refreshMetadataIfNecessary: jest.fn(async () => {
@@ -938,7 +1026,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       events.pollExpired.push(payload)
     })
     consumers.push(consumer)
-    return { consumer, coordinator, broker, crashes, refused, refusals, leaves, events }
+    return { consumer, coordinator, broker, cluster, crashes, refused, refusals, leaves, events }
   }
 
   /**
@@ -1405,9 +1493,12 @@ describe('Consumer > classic group answers refused over a run', () => {
       group.rejoining = true
       await drive('later round starts JoinGroup', 1000, () => joinCalls === 2)
       group.rejoining = false
+      const heartbeatsAtJoinStart = member.coordinator.heartbeat.mock.calls.length
 
-      // Past the later round's own rebalanceTimeout (1000 ms), no crash or restart occurs.
+      // Past the later round's own rebalanceTimeout (1000 ms), heartbeats resume while the
+      // second JoinGroup promise is still held, and no crash or restart occurs.
       await drive('past the later round deadline', 1500)
+      expect(member.coordinator.heartbeat.mock.calls.length).toBeGreaterThan(heartbeatsAtJoinStart)
       expect({
         joins: member.coordinator.joinGroup.mock.calls.length,
         crashes: member.crashes.length,
@@ -1625,6 +1716,194 @@ describe('Consumer > classic group answers refused over a run', () => {
 
       handlerBlocker.resolve()
       await drive('after retired handler resolves', 1000)
+      expect({
+        crashes: member.crashes.length,
+        leaves: leavesOf(member),
+        lostCalls,
+      }).toEqual({
+        crashes: 1,
+        leaves: [[REFUSED, null]],
+        lostCalls: 1,
+      })
+    })
+  })
+
+  test('a classic RegExp subscription heals in the same generation after a refused SyncGroup and fetches without stopping', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const matchedTopic = 'test-topic-1'
+      const matchedAssignment = MemberAssignment.encode({
+        version: 0,
+        assignment: { [matchedTopic]: [0, 1] },
+      })
+      const member = createMember(group, REFUSED, {
+        assignment: [INVALID, matchedAssignment],
+        maxPollInterval: 3000,
+      })
+      member.cluster.refreshMetadata.mockImplementation(async (options) => {
+        options?.onMetadata?.({
+          topicMetadata: [
+            {
+              topic: matchedTopic,
+              topicErrorCode: 0,
+              topicId: '01020304-0506-0708-090a-0b0c0d0e0f10',
+              partitions: [
+                { partitionId: 0, leader: 0 },
+                { partitionId: 1, leader: 0 },
+              ],
+            },
+          ],
+        })
+      })
+
+      await settle('subscribe pattern', member.consumer.subscribe({ topic: /test-topic-.*/ }), 2000)
+      await settle('member run', member.consumer.run({ eachMessage: async () => {} }), 5000)
+      await drive('fetches after same-generation heal', 2000, () => fetchesOf(group, REFUSED) > 0)
+      await drive('past the original refusal wait', 4000)
+
+      expect({
+        joins: member.coordinator.joinGroup.mock.calls.length,
+        syncs: syncsOf(member),
+        refusals: refusalsOf(member),
+        crashes: member.crashes.length,
+        leaves: member.leaves.length,
+      }).toEqual({
+        joins: 1,
+        syncs: [
+          [1, []],
+          [1, []],
+        ],
+        refusals: [[1, SHORTER]],
+        crashes: 0,
+        leaves: 0,
+      })
+      expect(fetchesOf(group, REFUSED)).toBeGreaterThan(0)
+    })
+  })
+
+  test('a cooperative member with a rebalance listener whose verification reply needs metadata still leaves once and crashes once with restart false before a withheld metadata response settles', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      // Partition 2 is unknown to findTopicPartitionMetadata ([0, 1]), forcing refreshMetadata.
+      const needsMetadata = assignmentOf([0, 1, 2])
+      const member = createMember(group, REFUSED, {
+        assignment: [INVALID, needsMetadata],
+        rebalanceTimeout: 1000,
+        maxPollInterval: 3000,
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      const metadataBlocker = heldAnswer()
+      let refreshCalls = 0
+      member.cluster.refreshMetadata.mockImplementation(() => {
+        refreshCalls += 1
+        return metadataBlocker.promise
+      })
+
+      await settle(
+        'member run',
+        start(member, {
+          eachMessage: async () => {},
+          rebalanceListener: {
+            onPartitionsAssigned: async () => {},
+            onPartitionsLost: async () => {},
+          },
+        }),
+        5000
+      )
+      expect(refreshCalls).toBe(1)
+
+      // Terminal cleanup completes at the episode deadline before the withheld Metadata settles.
+      await expectStopAtDeadline(member, { wait: 3000 })
+
+      metadataBlocker.resolve()
+      await drive('after withheld metadata resolves', 1000)
+      expect({
+        crashes: member.crashes.length,
+        leaves: leavesOf(member),
+      }).toEqual({
+        crashes: 1,
+        leaves: [[REFUSED, null]],
+      })
+    })
+  })
+
+  test('a cooperative member with a rebalance listener whose onPartitionsLost and pre-refusal eachBatch both remain pending past the round deadline still leaves once and crashes once with restart false before either settles', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const member = createMember(group, REFUSED, {
+        assignment: [assignmentOf([0]), INVALID],
+        rebalanceTimeout: 1000,
+        maxPollInterval: 3000,
+        assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
+      })
+      let delivered = false
+      member.broker.fetch.mockImplementation(async ({ topics }) => {
+        for (const { partitions } of topics) group.fetches.push(...partitions.map(() => REFUSED))
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (!delivered && topics.some(({ topic }) => topic === TOPIC)) {
+          delivered = true
+          return {
+            errorCode: 0,
+            responses: [
+              {
+                topicName: TOPIC,
+                partitions: [
+                  {
+                    partition: 0,
+                    errorCode: 0,
+                    highWatermark: '6',
+                    messages: [
+                      {
+                        offset: '5',
+                        key: null,
+                        value: Buffer.from('v'),
+                        headers: {},
+                        timestamp: '0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        return { errorCode: 0, responses: [] }
+      })
+
+      let handlerEntered = false
+      let lostCalls = 0
+      const handlerBlocker = heldAnswer()
+      const lostBlocker = heldAnswer()
+      await settle(
+        'member run',
+        start(member, {
+          eachBatch: async () => {
+            handlerEntered = true
+            await handlerBlocker.promise
+          },
+          rebalanceListener: {
+            onPartitionsLost: async () => {
+              lostCalls += 1
+              await lostBlocker.promise
+            },
+          },
+        }),
+        5000
+      )
+      await drive('eachBatch starts', 2000, () => handlerEntered)
+
+      group.rejoining = true
+      await drive('the refusal while handler and lost listener are pending', 2000, () => {
+        return member.refusals.length > 0 && lostCalls === 1
+      })
+
+      // Neither onPartitionsLost nor eachBatch settles before the episode deadline.
+      await expectStopAtDeadline(member, { wait: 3000 })
+      expect(lostCalls).toBe(1)
+
+      lostBlocker.resolve()
+      handlerBlocker.resolve()
+      await drive('after both pending promises resolve', 1000)
       expect({
         crashes: member.crashes.length,
         leaves: leavesOf(member),
@@ -1878,7 +2157,10 @@ describe('Consumer > classic group answers refused over a run', () => {
       refused.coordinator.joinGroup.mockImplementation(async (request, options) => {
         calls += 1
         if (calls === 1) return baseJoin(request, options)
-        if (calls === 2) throw new KafkaJSProtocolError(createErrorFromCode(14))
+        if (calls === 2) {
+          options?.onResponse?.(null)
+          throw new KafkaJSProtocolError(createErrorFromCode(14))
+        }
         return new Promise(() => {})
       })
 

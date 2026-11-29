@@ -12,7 +12,6 @@ const {
   KafkaJSError,
   KafkaJSNonRetriableError,
   KafkaJSPartialMessageError,
-  KafkaJSProtocolError,
   KafkaJSConnectionError,
   KafkaJSRequestTimeoutError,
   isStaleCoordinator,
@@ -295,6 +294,8 @@ module.exports = class ClassicGroupProtocol {
     this.protocolType = null
     this.lastRequest = Date.now()
     this.staticMembershipInactiveWarned = false
+    /** @type {object|null} token of the join attempt currently suspending heartbeats */
+    this.heartbeatSuspension = null
 
     /** @type {import('./interface').TopicPartitions[]} */
     this.ownedPartitions = []
@@ -613,6 +614,18 @@ module.exports = class ClassicGroupProtocol {
         ? null
         : joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout }))
 
+    const suspension = {}
+    let heartbeatsReleased = false
+    const releaseHeartbeats = () => {
+      if (heartbeatsReleased) return
+      heartbeatsReleased = true
+      if (this.heartbeatSuspension === suspension) {
+        this.heartbeatSuspension = null
+        this.heartbeatManager?.enable()
+      }
+    }
+    let unregisterFence = null
+
     try {
       // Heartbeats are suspended for exactly this request and no longer. The broker keeps an
       // existing member alive only while a join or sync future is pending, and the Java client
@@ -622,7 +635,9 @@ module.exports = class ClassicGroupProtocol {
       // @see https://github.com/apache/kafka/blob/4.3/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/classic/ClassicGroupMember.java
       // @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
       if (this.heartbeatManager) {
+        this.heartbeatSuspension = suspension
         this.heartbeatManager.disable()
+        unregisterFence = round?.fence?.register?.(() => releaseHeartbeats()) ?? null
       }
 
       offers = AssignerOffers.collect(this.assigners, (assigner) =>
@@ -646,14 +661,13 @@ module.exports = class ClassicGroupProtocol {
               onJoinAnswer?.(null)
               this.keepPendingMemberId(assigned, membershipRevision)
             },
+            onResponse: onJoinAnswer,
           }
         )
         onJoinAnswer?.(null)
       } catch (joinError) {
         if (isMalformedGroupAnswer(joinError)) {
           onJoinAnswer?.(joinError)
-        } else if (joinError instanceof KafkaJSProtocolError) {
-          onJoinAnswer?.(null)
         }
         throw joinError
       }
@@ -673,11 +687,11 @@ module.exports = class ClassicGroupProtocol {
       }
       throw error
     } finally {
-      // In the `finally`, so a join that threw, bailed or is about to be retried heartbeats
-      // through its own backoff - which is precisely the window that needs them.
-      if (this.heartbeatManager) {
-        this.heartbeatManager.enable()
-      }
+      // In the `finally` (and on round retirement via `fence`), so a join that threw, bailed,
+      // timed out or is about to be retried heartbeats through its own backoff - while a late
+      // settlement of a retired attempt never disturbs a newer suspension.
+      unregisterFence?.()
+      releaseHeartbeats()
     }
 
     this.joinCount += 1

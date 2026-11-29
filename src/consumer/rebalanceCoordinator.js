@@ -507,7 +507,8 @@ module.exports = class RebalanceCoordinator {
             round,
             'onPartitionsLost',
             previous,
-            group.hookIdentity(round, previous)
+            group.hookIdentity(round, previous),
+            { allowTimeout: true }
           )
           await this.runner.quiesceRun({
             deadlineAt: round.roundDeadlineAt,
@@ -526,7 +527,9 @@ module.exports = class RebalanceCoordinator {
       const refusal = round.guard()
       return refusal && !group.isRoundDeadlineOnly?.(round, refusal) ? refusal : null
     }
-    const holdRound = { ...round, guard: holdGuard }
+    // Keep the round's subscription pin intact for a same-generation verification apply, and avoid
+    // publishing an already-abandoned pin if the round expired while releasing.
+    const holdRound = { ...round, pin: null, guard: holdGuard }
     const applyNothing = () =>
       group.applyRebalanceResult(
         { assignment: {}, userData: null, unionSnapshot: null },

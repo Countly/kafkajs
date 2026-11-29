@@ -238,7 +238,9 @@ module.exports = class Runner extends EventEmitter {
    */
   expireRefusal(error) {
     if (!this.running || this.stopRequested) return
-    this.consumerGroup.roundContext?.retire(error)
+    const round = this.consumerGroup.roundContext
+    round?.retire(error)
+    if (round) this.consumerGroup.rebalanceHooks?.retire({ run: round.run, round }, error)
     this.fetchManager.stop().catch((failure) =>
       this.logger.debug('Error while stopping the fetch manager after a refused assignment', {
         error: describeThrown(failure),

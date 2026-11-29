@@ -1182,7 +1182,8 @@ module.exports = class ConsumerGroup {
         // If the consumer is not aware of all assigned partitions, refresh metadata
         // and update the list of partitions per subscribed topic. It's enough to perform
         // this operation once since refresh metadata will update metadata for all topics
-        await this.cluster.refreshMetadata({ guard: round?.guard })
+        const refresh = () => this.cluster.refreshMetadata({ guard: round?.guard })
+        await (round?.wait ? round.wait(refresh) : refresh())
         check()
         this.partitionsPerSubscribedTopic = this.generatePartitionsPerSubscribedTopic()
         break
@@ -1454,19 +1455,32 @@ module.exports = class ConsumerGroup {
    * @param {'onPartitionsRevoked'|'onPartitionsAssigned'|'onPartitionsLost'} name the callback
    * @param {Array<import('./groupProtocol/interface').TopicPartitions>} partitions the callback's set
    * @param {object} identity the invocation identity from `hookIdentity`
+   * @param {{ allowTimeout?: boolean }} [options] when `allowTimeout` is true, a round-budget
+   *   timeout fences the callback without retiring the round so the refusal episode remains live
    * @returns {Promise<void>} resolves without a listener, or once the callback has settled
    * @throws {Error} the round's refusal, or a non-ordinary callback failure
    */
-  async invokeHook(round, name, partitions, identity) {
+  async invokeHook(round, name, partitions, identity, { allowTimeout = false } = {}) {
     if (!this.rebalanceHooks?.has(name)) return
     try {
       await this.rebalanceHooks.invoke(name, this.hookPayload(partitions), {
         deadlineAt: round.roundDeadlineAt,
         identity,
+        allowTimeout,
       })
     } catch (error) {
       const refusal = round.guard()
-      if (refusal) throw refusal
+      if (refusal) {
+        if (allowTimeout && this.isRoundDeadlineOnly(round, refusal)) return
+        throw refusal
+      }
+      if (
+        allowTimeout &&
+        error instanceof KafkaJSRebalanceListenerError &&
+        error.reason === 'timeout'
+      ) {
+        return
+      }
       if (!(error instanceof KafkaJSRebalanceListenerError) || error.reason !== 'threw') throw error
       if (!this.listenerFailures.has(round)) this.listenerFailures.set(round, error)
     }
