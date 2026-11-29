@@ -631,8 +631,10 @@ module.exports = class Runner extends EventEmitter {
             }
             return !this.running
           } catch (error) {
-            if (this.refusalForced || this.stopRequested || this.retirement) return true
+            if (this.refusalForced) return true
+            if (error?.type === 'CONSUMER_STOPPING' && this.stopRequested) return true
             if (this.refusal.error) {
+              if (this.stopRequested || this.retirement) return true
               bail(this.refusal.error)
               return true
             }
