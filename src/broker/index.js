@@ -1438,7 +1438,13 @@ module.exports = class Broker {
    * @param {string|null} [request.serverAssignor=null]
    * @param {{topicId: string, partitions: number[]}[]|null} [request.topicPartitions=null]
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
-   *   caller's operation; it never reaches the request
+   *   caller's operation; it never reaches the request. It must not depend on the frame length,
+   *   which a frame built at its write does not have when the check runs
+   * @param {() => object} [request.prepareAtWrite] private: returns the fields of this request as
+   *   they are at the instant of its write, synchronously; the frame is then built from them, at
+   *   the version negotiated now, instead of from the fields above
+   * @param {() => void} [request.onSent] private: called synchronously right after `socket.write`
+   *   accepts the built frame, never on pre-write or synchronous socket failure
    * @returns {Promise<object>} the decoded response, including a nullable `assignment`
    * @throws {KafkaJSNonRetriableError} when a regex is given and the broker only offers v0
    * @throws {KafkaJSServerDoesNotSupportApiKey} when the broker does not offer the API
@@ -1456,6 +1462,8 @@ module.exports = class Broker {
     serverAssignor = null,
     topicPartitions = null,
     guard,
+    prepareAtWrite,
+    onSent,
   }) {
     this.throwIfRefused(guard)
     // Only a regex needs the version up front, and this method runs once per heartbeat interval:
@@ -1480,19 +1488,26 @@ module.exports = class Broker {
       requests.ConsumerGroupHeartbeat
     )
 
+    const protocolRequest = consumerGroupHeartbeat({
+      groupId,
+      memberId,
+      memberEpoch,
+      instanceId,
+      rackId,
+      rebalanceTimeoutMs,
+      subscribedTopicNames,
+      subscribedTopicRegex,
+      serverAssignor,
+      topicPartitions,
+    })
     return await this[PRIVATE.SEND_REQUEST](
-      consumerGroupHeartbeat({
-        groupId,
-        memberId,
-        memberEpoch,
-        instanceId,
-        rackId,
-        rebalanceTimeoutMs,
-        subscribedTopicNames,
-        subscribedTopicRegex,
-        serverAssignor,
-        topicPartitions,
-      }),
+      prepareAtWrite
+        ? {
+            ...protocolRequest,
+            prepareAtWrite: () => consumerGroupHeartbeat(prepareAtWrite()).request,
+            ...(onSent && { onSent }),
+          }
+        : protocolRequest,
       guard
     )
   }
@@ -1566,6 +1581,9 @@ module.exports = class Broker {
    * @param {(refusal: Error|null) => void} [options.onResponse] called only when an actual
    *   JoinGroup response frame is decoded or validated: with the refusal error for a malformed
    *   JoinGroup answer, or null for a valid response or JoinGroup protocol error
+   * @param {() => Array} [options.selectGroupProtocols] private: returns, synchronously at each
+   *   send's write, the protocols that send carries instead of `groupProtocols`; it must run no
+   *   user code. The guard must then not depend on the frame length
    */
   async joinGroup(
     {
@@ -1577,28 +1595,36 @@ module.exports = class Broker {
       protocolType = 'consumer',
       groupProtocols,
     },
-    { guard, onMemberIdRequired, onResponse } = {}
+    { guard, onMemberIdRequired, onResponse, selectGroupProtocols } = {}
   ) {
     this.throwIfRefused(guard)
     const joinGroup = this.lookupRequest(apiKeys.JoinGroup, requests.JoinGroup)
+    const fields = (assignedMemberId, protocols) => ({
+      groupId,
+      sessionTimeout,
+      rebalanceTimeout,
+      memberId: assignedMemberId,
+      groupInstanceId,
+      protocolType,
+      groupProtocols: protocols,
+    })
     const makeRequest = (assignedMemberId = memberId) => {
-      const protocolRequest = joinGroup({
-        groupId,
-        sessionTimeout,
-        rebalanceTimeout,
-        memberId: assignedMemberId,
-        groupInstanceId,
-        protocolType,
-        groupProtocols,
-      })
-      const observed = onResponse
+      const protocolRequest = joinGroup(fields(assignedMemberId, groupProtocols))
+      const request = selectGroupProtocols
         ? {
             ...protocolRequest,
+            prepareAtWrite: () =>
+              joinGroup(fields(assignedMemberId, selectGroupProtocols())).request,
+          }
+        : protocolRequest
+      const observed = onResponse
+        ? {
+            ...request,
             response: {
-              ...protocolRequest.response,
+              ...request.response,
               decode: async (rawData) => {
                 try {
-                  return await protocolRequest.response.decode(rawData)
+                  return await request.response.decode(rawData)
                 } catch (error) {
                   if (error instanceof KafkaJSProtocolError) onResponse(null)
                   throw error
@@ -1606,7 +1632,7 @@ module.exports = class Broker {
               },
               parse: async (data) => {
                 try {
-                  return await protocolRequest.response.parse(data)
+                  return await request.response.parse(data)
                 } catch (error) {
                   if (error instanceof KafkaJSProtocolError) onResponse(null)
                   throw error
@@ -1614,7 +1640,7 @@ module.exports = class Broker {
               },
             },
           }
-        : protocolRequest
+        : request
       return this[PRIVATE.SEND_REQUEST](observed, guard)
     }
 

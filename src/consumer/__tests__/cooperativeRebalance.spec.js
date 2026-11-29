@@ -1,4 +1,5 @@
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const OffsetManager = require('../offsetManager')
 const Cluster = require('../../cluster')
 const Runner = require('../runner')
@@ -29,6 +30,7 @@ const rounds = []
 const realRound = () => {
   const group = Object.create(ConsumerGroup.prototype)
   Object.assign(group, {
+    ownership: new GroupOwnership(),
     idleWait: new IdleWait(),
     rebalanceTimeout: 60000,
     cluster: { allowAutoTopicCreation: true },
@@ -127,6 +129,7 @@ const createCoordinator = () => {
   const applies = []
   const consumerGroup = {
     rebalanceProtocol: () => COOPERATIVE,
+    ownership: new GroupOwnership(),
     generationId: 1,
     groupId: 'cooperative-group',
     discardUncommittedOffsets: jest.fn(),
@@ -144,6 +147,7 @@ const createCoordinator = () => {
     clearStaleAssignmentPending: jest.fn(),
     forgetOwnedPartitions: jest.fn(),
     beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),

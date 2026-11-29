@@ -55,7 +55,10 @@ const build = (state, error) => {
     info: jest.fn(),
   }
   const broker = {
-    consumerGroupHeartbeat: jest.fn(async () => {
+    // The fault answers a frame that was written.
+    consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       throw error
     }),
   }

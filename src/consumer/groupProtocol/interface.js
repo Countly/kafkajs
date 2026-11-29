@@ -58,6 +58,9 @@ const COOPERATIVE = 'cooperative'
  *   heartbeat manager reads this and nothing else when it schedules
  * @property {() => boolean} needsReconciliation whether the coordinator wants something this member
  *   does not have yet; always false for a protocol whose assignment is decided at join time
+ * @property {(result: Object) => boolean} isResultSuperseded whether a step
+ *   result was superseded by a newer target before its apply published; always false for classic
+ *   and manual protocols
  * @property {(error: Error) => void} onMembershipError performs the state move a lost-membership
  *   error implies, wherever it was learned - the heartbeat, an offset commit or a fetch
  * @property {() => void} onStopRequested fails whatever the protocol is waiting on, because the
@@ -73,7 +76,13 @@ const COOPERATIVE = 'cooperative'
  *   the revision names, the current one when absent; false when it was retired or the protocol keeps its id
  * @property {() => TopicPartitions[]} owned
  * @property {(topicPartitions: TopicPartitions[]) => void} narrowOwned shrink only
- * @property {(topicPartitions: TopicPartitions[]) => void} setOwned widen to what was applied
+ * @property {(topicPartitions: TopicPartitions[]) => void} setOwned widen to what a usable install
+ *   applied, an empty one included
+ * @property {() => void} clearOwnedForRejoin stop advertising ownership before the join of a round
+ *   that gives everything up; not an apply, so nothing is acknowledged
+ * @property {() => void} withdrawOwned give up the whole owned set for a withheld assignment,
+ *   acknowledging nothing; the consumer protocol keeps its member epoch and reports no owned
+ *   partitions on its next heartbeat
  * @property {(snapshot: {names: string[], revision: number}) => void} updateSubscription takes the
  *   newest desired subscription: the consumer protocol declares it on its next heartbeat, the
  *   classic protocol on its next join
