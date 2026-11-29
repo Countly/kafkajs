@@ -9,6 +9,21 @@ const answered = new WeakSet()
 /** Answered error objects reported more than once: never projected. */
 const ambiguous = new WeakSet()
 
+/**
+ * The producer's record copies whose timestamp was converted through the caller's own conversion
+ * method: their copy in a record error carries no timestamp, as for any such object.
+ */
+const customTimestamps = new WeakSet()
+
+/**
+ * Marks a record copy whose timestamp came from the caller's own conversion method.
+ * @param {object} record the producer's copy of a record
+ * @returns {void}
+ */
+const markCustomTimestamp = (record) => {
+  customTimestamps.add(record)
+}
+
 const TypedArray = Object.getPrototypeOf(Uint8Array.prototype)
 const byteLengthOf = Object.getOwnPropertyDescriptor(TypedArray, 'byteLength').get
 const copyBytes = TypedArray.set
@@ -252,12 +267,15 @@ const timestampOf = (timestamp) =>
 
 /**
  * A record's recognised fields, each byte field passed through `place`: key, value, then each
- * header value in the encoder's order, an array header's holes skipped.
+ * header value in the encoder's order, an array header's holes skipped. A timestamp the caller's
+ * own conversion method gave (`markCustomTimestamp`) is left out.
  * @param {object} message a record as its batch carries it
  * @param {(field: *) => *} place
  * @returns {{ key: *, value: *, headers: object, timestamp?: string }}
  */
-const shapeOf = ({ key, value, headers, timestamp }, place) => {
+const shapeOf = (message, place) => {
+  const { key, value, headers } = message
+  const timestamp = customTimestamps.has(message) ? undefined : message.timestamp
   const record = { key: place(key), value: place(value) }
   const placed = []
   for (const name of Object.keys(headers ?? {})) {
@@ -427,4 +445,5 @@ module.exports = {
   unresolvedIndices,
   projectionsOf,
   deliverRecords,
+  markCustomTimestamp,
 }

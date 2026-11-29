@@ -17,6 +17,8 @@ const {
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { isUsableTopicId, usableTopicIds } = require('../../protocol/requests/topicIds')
 const ProducerStateManager = require('../state')
+const TransactionOffsets = require('../state/transactionOffsets')
+const { int32, text } = require('../state/offsetFields')
 const { transactionStateFor } = require('../state/errorClassifier')
 const assert = require('assert')
 
@@ -169,6 +171,9 @@ const hasPartitions = (topics) => topics.some(({ partitions }) => partitions.len
 /** The captured ids of a call that names no topic; never written to. */
 const NO_TOPIC_IDS = new Map()
 
+/** The refusal of a `sendOffsets` caller with no eligibility of its own to ask again. */
+const NOT_REFUSED = () => null
+
 /**
  * The error a commit whose `EndTxn` outcome is unknown rejects with: the last retriable error of a
  * request whose retries ran out, or whose `retry.maxTotalTime` passed, unwrapped from the retrier's
@@ -282,6 +287,25 @@ const consumerGroupOf = ({ consumerGroupId, consumerGroupMetadata }) => {
       groupInstanceId: null,
     }
   )
+}
+
+/**
+ * Reads the caller's membership and offset fields before eligibility or a ledger lookup.
+ * @param {object} request
+ * @returns {object} the normalized membership and copied topic offsets
+ */
+const captureOffsets = (request) => {
+  const { consumerGroupId, consumerGroupMetadata, topics } = request
+  const group = consumerGroupOf({ consumerGroupId, consumerGroupMetadata })
+  const { generationId = -1 } = group
+  const membership = {
+    groupId: text(group.groupId),
+    generationId: int32(generationId),
+    memberId: text(group.memberId),
+    groupInstanceId: text(group.groupInstanceId),
+  }
+  assert(topics, 'Missing offset topics')
+  return { ...membership, copied: TransactionOffsets.copy(topics) }
 }
 
 /**
@@ -624,6 +648,13 @@ const createEosManager = ({
       return running.promise
     }
   }
+
+  /**
+   * The eligibility and tracking a transaction facade gives the one `sendOffsets` call it is
+   * making (see `gateOffsets`); taken by that call's first statement, before any caller code runs.
+   * @type {?{ refusalOf: () => ?Error, track: (operation: Promise<void>) => Promise<void> }}
+   */
+  let offsetGate = null
 
   /** Whether a KIP-360 epoch bump is owed before the next transaction; kept until one succeeds. */
   let bumpOwed = false
@@ -1182,6 +1213,26 @@ const createEosManager = ({
     },
 
     /**
+     * Makes one `sendOffsets` call under a transaction facade's own eligibility and tracking,
+     * keeping that call's one argument: `send` must call `sendOffsets` synchronously, which takes
+     * the gate at its first statement. A gate `send` leaves untaken is dropped.
+     * @template T
+     * @param {{ refusalOf: () => ?Error, track: (operation: Promise<void>) => Promise<void> }} gate
+     *   `refusalOf` is asked once after the caller's values are read: the error the call is
+     *   refused with now, or null; `track` receives the accepted offset work
+     * @param {() => T} send
+     * @returns {T} what `send` returns
+     */
+    gateOffsets(gate, send) {
+      offsetGate = gate
+      try {
+        return send()
+      } finally {
+        offsetGate = null
+      }
+    },
+
+    /**
      * Mark the provided offsets as participating in the transaction for the given consumer group,
      * so they are committed only if the transaction is.
      *
@@ -1216,9 +1267,13 @@ const createEosManager = ({
      *
      * The offsets are copied, and their ledger fence taken, when the method is called, before any
      * await; the calls of one transaction then run one at a time in call order, each with its
-     * retries. Accepted offsets are staged, the last call winning for a partition, and reach the
-     * shared committed-offset cache only when `commit()` is confirmed; a failed call releases its
-     * own fence.
+     * retries. Between the two, once everything the caller gave has been read, the call is checked
+     * once: refused, with no state changed, when the lifecycle it captured has closed or the
+     * eligibility a transaction facade gave it (`gateOffsets`) names an error, which a getter of the
+     * caller's own can cause. Called without one, the transaction's state is checked first, as
+     * before. Accepted offsets are staged,
+     * the last call winning for a partition, and reach the shared committed-offset cache only when
+     * `commit()` is confirmed; a failed call releases its own fence.
      * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics
      * @param {object} options
      * @param {import('../../../types').ConsumerGroupMetadata} [options.consumerGroupMetadata]
@@ -1249,18 +1304,30 @@ const createEosManager = ({
      * @property {number} [leaderEpoch] the committed leader epoch; -1 when absent
      * @property {string|null} [metadata]
      */
-    async sendOffsets({ consumerGroupId, consumerGroupMetadata, topics } = {}) {
+    async sendOffsets(request) {
+      const { refusalOf = NOT_REFUSED, track = (operation) => operation } = offsetGate ?? {}
+      offsetGate = null
       const generation = getGeneration()
-      stateManager.transaction.guard('sendOffsets')
-      const { groupId, generationId, memberId, groupInstanceId } = consumerGroupOf({
-        consumerGroupId,
-        consumerGroupMetadata,
-      })
-      assert(topics, 'Missing offset topics')
-      const snapshot = stateManager.offsets.snapshot(
+      if (refusalOf === NOT_REFUSED) stateManager.transaction.guard('sendOffsets')
+      if (request == null) {
+        const refused = generation?.guard() ?? refusalOf()
+        if (refused) {
+          throw refused
+        }
+      }
+      const { groupId, generationId, memberId, groupInstanceId, copied } = captureOffsets(
+        request === undefined ? {} : request
+      )
+      // The caller's values are all read without throwing: what they did to the producer or the
+      // transaction while being read is checked once, before the call changes any state.
+      const refused = generation?.guard() ?? refusalOf()
+      if (refused) {
+        throw refused
+      }
+      const snapshot = stateManager.offsets.hold(
         cluster.offsetOperations({ groupId }),
         groupId,
-        topics
+        copied
       )
       const captured = captureTopicIds(snapshot.topics, (name) => cluster.topicId(name))
       const topicIds = usableTopicIds(
@@ -1281,7 +1348,7 @@ const createEosManager = ({
         stateManager.offsets.abandon(snapshot)
         throw armWith(refusal)
       }
-      return stateManager.offsets.enqueue(snapshot, async () => {
+      const queued = stateManager.offsets.enqueue(snapshot, async () => {
         const transactionVersion = stateManager.transactionVersion()
 
         try {
@@ -1381,6 +1448,7 @@ const createEosManager = ({
           throw armWith(isDiscoveryExhausted(error) ? abortOnly(error) : error)
         }
       })
+      return track(queued)
     },
   }
 
