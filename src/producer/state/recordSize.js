@@ -35,11 +35,14 @@ const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
 const lengthOf = Object.getOwnPropertyDescriptor(typedArray, 'length').get
 const bufferOf = Object.getOwnPropertyDescriptor(typedArray, 'buffer').get
 const byteOffsetOf = Object.getOwnPropertyDescriptor(typedArray, 'byteOffset').get
+const atOf = typedArray.at
 const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get
 const sharedBufferLength = Object.getOwnPropertyDescriptor(
   SharedArrayBuffer.prototype,
   'byteLength'
 ).get
+/** Fixed-length Buffer views created by this module, never rewrapped on a later pass. */
+const OWNED_BUFFERS = new WeakSet()
 
 /**
  * @param {ArrayBuffer|SharedArrayBuffer} buffer
@@ -51,12 +54,27 @@ const storeLength = (buffer) =>
     : arrayBufferLength.call(buffer)
 
 /**
- * Captures the extent of a Buffer in a library-owned view. The byte storage remains shared.
+ * Captures the extent of a Buffer in a library-owned fixed view without reading own properties of
+ * the view or its backing store. An already owned view is returned as-is, and a view whose store
+ * is already detached or out of bounds is returned untouched so its revoked state is preserved
+ * rather than rewrapped into an empty view.
  * @param {Buffer} view
  * @returns {Buffer}
  */
-const ownedBuffer = (view) =>
-  Buffer.from(bufferOf.call(view), byteOffsetOf.call(view), lengthOf.call(view))
+const ownedBuffer = (view) => {
+  if (OWNED_BUFFERS.has(view)) {
+    return view
+  }
+  try {
+    atOf.call(view, Infinity)
+  } catch {
+    return view
+  }
+  const copy = new Uint8Array(bufferOf.call(view), byteOffsetOf.call(view), lengthOf.call(view))
+  Object.setPrototypeOf(copy, Buffer.prototype)
+  OWNED_BUFFERS.add(copy)
+  return copy
+}
 
 /**
  * Java's `ByteUtils.sizeOfVarint` of a length: the bytes of its zigzag varint.
@@ -342,7 +360,7 @@ class SendCopy {
       return
     }
     const owned = ownedBuffer(view)
-    if (!pinsStore(owned)) {
+    if (!OWNED_BUFFERS.has(owned) || !pinsStore(owned)) {
       container[key] = owned
       return
     }
@@ -371,7 +389,9 @@ class SendCopy {
         throw new KafkaJSNonRetriableError('A Buffer changed size while its send was being read')
       }
       store.set(view, offset)
-      slots[i][slots[i + 1]] = store.subarray(offset, offset + length)
+      const slice = store.subarray(offset, offset + length)
+      OWNED_BUFFERS.add(slice)
+      slots[i][slots[i + 1]] = slice
       offset += length
     }
   }

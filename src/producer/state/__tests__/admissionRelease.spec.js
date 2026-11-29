@@ -1651,6 +1651,265 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await fixture.accumulator.close()
   })
 
+  test('a Buffer whose backing store has an own throwing or spoofed byteLength getter is owned without invoking it and encodes its exact bytes', async () => {
+    const throwingStore = new ArrayBuffer(8)
+    const fromPartitioner = Buffer.from(throwingStore, 2, 4)
+    fromPartitioner.write('good')
+    Object.defineProperty(throwingStore, 'byteLength', {
+      get() {
+        throw new Error('store byteLength must not run')
+      },
+    })
+
+    const spoofedStore = new ArrayBuffer(8)
+    const spoofedView = Buffer.from(spoofedStore, 2, 4)
+    spoofedView.write('tiny')
+    Object.defineProperty(spoofedStore, 'byteLength', { value: 0 })
+
+    const sharedStore = new ArrayBuffer(8)
+    const afterCapture = Buffer.from(sharedStore, 1, 4)
+    afterCapture.write('live')
+
+    const p1 = 'p1'.padEnd(16, 'x')
+    const p2 = 'p2'.padEnd(16, 'x')
+    const fixture = pinnedAccumulator(
+      sameBatch((message) => {
+        if (message.value === p1) message.value = fromPartitioner
+        else if (message.value === p2) message.value = spoofedView
+      }),
+      { linger: LINGER, batchSize: 16384 }
+    )
+
+    const earlier = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+    const first = watch(fixture.send({ topic: TOPIC, messages: [{ value: p1 }] }))
+    const second = watch(fixture.send({ topic: TOPIC, messages: [{ value: p2 }] }))
+    const snapshot = Accumulator.snapshot([{ topic: TOPIC, messages: [{ value: afterCapture }] }])
+    Object.defineProperty(sharedStore, 'byteLength', {
+      get() {
+        throw new Error('shared store byteLength must not run')
+      },
+    })
+    const third = watch(
+      fixture.send({
+        topic: TOPIC,
+        messages: snapshot[0].messages,
+        compression: 0,
+        prepared: true,
+      })
+    )
+    await flushAll()
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(earlier.state).toBe('fulfilled')
+    expect(first.state).toBe('fulfilled')
+    expect(second.state).toBe('fulfilled')
+    expect(third.state).toBe('fulfilled')
+    expect(fixture.sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(valuesOf(fixture.calls[0])).toEqual(['a', 'good', 'tiny', 'live'])
+    expect(countersOf(fixture.admission)).toEqual(quiescent(fixture.admission))
+    expect([...fixture.pins]).toEqual([])
+    await fixture.accumulator.close()
+  })
+
+  test('a resizable Buffer shrunk before join is refused as changed-size instead of sending empty bytes, while shrink-then-regrow and an ordinary empty Buffer succeed', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const shrunkStore = new ArrayBuffer(16, { maxByteLength: 32 })
+    const shrunkView = new Uint8Array(shrunkStore, 4, 4)
+    shrunkView.set([0x61, 0x62, 0x63, 0x64])
+    Object.setPrototypeOf(shrunkView, Buffer.prototype)
+
+    const stayedShrunk = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
+    )
+    shrunkStore.resize(2)
+    await flushAll()
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(stayedShrunk.state).toBe('rejected')
+    expect(stayedShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(stayedShrunk.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(calls).toHaveLength(0)
+
+    const alreadyShrunk = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
+    )
+    await flushAll()
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(alreadyShrunk.state).toBe('rejected')
+    expect(alreadyShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(alreadyShrunk.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(calls).toHaveLength(0)
+
+    const regrownStore = new ArrayBuffer(16, { maxByteLength: 32 })
+    const regrownView = new Uint8Array(regrownStore, 4, 4)
+    regrownView.set([0x77, 0x78, 0x79, 0x7a])
+    Object.setPrototypeOf(regrownView, Buffer.prototype)
+
+    const regrown = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: regrownView }] })
+    )
+    const empty = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: Buffer.alloc(0) }] })
+    )
+    regrownStore.resize(2)
+    await flushAll()
+
+    regrownStore.resize(16)
+    regrownView.set([0x77, 0x78, 0x79, 0x7a])
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(regrown.state).toBe('fulfilled')
+    expect(empty.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['wxyz', ''])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test('splitting a batch with a wrapped Buffer view or a revoked Buffer retires head and tail independently and releases all reservations and topic pins', async () => {
+    const wrapped = Buffer.allocUnsafeSlow(100).fill(0x77)
+    Object.defineProperty(wrapped, 'copy', {
+      value() {
+        throw new Error('caller copy must not run')
+      },
+    })
+    Object.defineProperty(wrapped, 'length', { value: 1 })
+
+    const wrappedBatches = []
+    const wrappedDone = deferred()
+    const wrappedFixture = pinnedAccumulator(
+      sameBatch((message) => {
+        message.value = wrapped
+      }),
+      {
+        linger: LINGER,
+        batchSize: 16384,
+        sendPartitioned: jest.fn(async ({ batches }) => {
+          wrappedBatches.push(...batches)
+          await wrappedDone.promise
+        }),
+      }
+    )
+
+    const first = watch(wrappedFixture.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+    const second = watch(
+      wrappedFixture.send({ topic: TOPIC, messages: [{ value: 'b'.repeat(100) }] })
+    )
+    await flushAll()
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(wrappedBatches).toHaveLength(1)
+    const [wrappedHead, wrappedTail] = Accumulator.cut(wrappedBatches[0], 1)
+    const tailValue = wrappedTail.messages[0].value
+    expect(Object.hasOwn(tailValue, 'copy')).toBe(false)
+    expect(Object.hasOwn(tailValue, 'length')).toBe(false)
+    expect(tailValue.length).toBe(100)
+    const { buffer: tailWire } = await buildRecordBatch({
+      compression: 0,
+      messages: wrappedTail.messages,
+    })
+    const decodedTail = await readBatch(tailWire)
+    expect(decodedTail.records[0].value.toString()).toBe('w'.repeat(100))
+
+    wrappedHead.settlers.forEach((settler) =>
+      settler.resolve({ topicName: TOPIC, partition: 0, errorCode: 0, baseOffset: '0' })
+    )
+    wrappedHead.retire()
+    await flushAll()
+    expect(first.state).toBe('fulfilled')
+    expect(second.state).toBe('pending')
+    expect(wrappedFixture.pins.get(TOPIC)).toBe(1)
+    expect(wrappedFixture.admission.debts).toBe(1024)
+
+    wrappedTail.settlers.forEach((settler) =>
+      settler.resolve({ topicName: TOPIC, partition: 0, errorCode: 0, baseOffset: '1' })
+    )
+    wrappedTail.retire()
+    wrappedDone.resolve()
+    await flushAll()
+    expect(second.state).toBe('fulfilled')
+    expect(countersOf(wrappedFixture.admission)).toEqual(quiescent(wrappedFixture.admission))
+    expect([...wrappedFixture.pins]).toEqual([])
+    await wrappedFixture.accumulator.close()
+
+    const revokedBatches = []
+    const revokedDone = deferred()
+    const revokedFixture = pinnedAccumulator(() => 0, {
+      linger: LINGER,
+      batchSize: 16384,
+      sendPartitioned: jest.fn(async ({ batches }) => {
+        revokedBatches.push(...batches)
+        await revokedDone.promise
+      }),
+    })
+    const store = new ArrayBuffer(100)
+    const revoked = new Uint8Array(store)
+    revoked.fill(0x72)
+    Object.setPrototypeOf(revoked, Buffer.prototype)
+    const snapshot = Accumulator.snapshot([{ topic: TOPIC, messages: [{ value: revoked }] }])
+
+    const headSend = watch(
+      revokedFixture.send({
+        topic: TOPIC,
+        messages: snapshot[0].messages,
+        compression: 0,
+        prepared: true,
+      })
+    )
+    await flushAll()
+    const tailSend = watch(revokedFixture.send({ topic: TOPIC, messages: [{ value: 'tail' }] }))
+    await flushAll()
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(revokedBatches).toHaveLength(1)
+    structuredClone(store, { transfer: [store] })
+    const [revokedHead, revokedTail] = Accumulator.cut(revokedBatches[0], 1)
+
+    const revokedError = new KafkaJSInvalidConfigurationError(
+      'A Buffer changed size while its send was being read'
+    )
+    revokedHead.settlers.forEach((settler) => settler.reject(revokedError))
+    revokedHead.retire()
+    await flushAll()
+    expect(headSend.state).toBe('rejected')
+    expect(headSend.value).toBe(revokedError)
+    expect(tailSend.state).toBe('pending')
+    expect(revokedFixture.pins.get(TOPIC)).toBe(2)
+    expect(revokedFixture.admission.debts).toBe(1024)
+
+    revokedTail.settlers.forEach((settler) =>
+      settler.resolve({ topicName: TOPIC, partition: 0, errorCode: 0, baseOffset: '0' })
+    )
+    revokedTail.retire()
+    revokedDone.resolve()
+    await flushAll()
+    expect(tailSend.state).toBe('fulfilled')
+    expect(countersOf(revokedFixture.admission)).toEqual(quiescent(revokedFixture.admission))
+    expect([...revokedFixture.pins]).toEqual([])
+    await revokedFixture.accumulator.close()
+  })
+
   test('a Buffer the partitioner puts in place of a longer string is charged while its request is in flight as its batch carries it, and released at the answer', async () => {
     const replacement = Buffer.alloc(4096, 'r')
     const { accumulator, admission, pins, calls, send } = pinnedAccumulator(
