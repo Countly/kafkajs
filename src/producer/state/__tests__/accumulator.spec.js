@@ -5849,6 +5849,8 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
 
     let fired = false
     let competingCommit = null
+    let timersBefore = null
+    let timersAfter = null
     // eslint-disable-next-line n/no-unsupported-features/node-builtins
     const hook = asyncHooks.createHook({
       promiseResolve() {
@@ -5856,7 +5858,9 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
         if (!new Error().stack.includes('onAbort')) return
         fired = true
         hook.disable()
+        timersBefore = jest.getTimerCount()
         competingCommit = watch(transaction.commit())
+        timersAfter = jest.getTimerCount()
       },
     })
     hook.enable()
@@ -5870,6 +5874,8 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     }
 
     expect(fired).toBe(true)
+    expect(timersBefore).toBe(1)
+    expect(timersAfter).toBe(1)
     expect(competingCommit).not.toBeNull()
     expect(competingCommit.state).toBe('rejected')
     expect(competingCommit.value).toBeInstanceOf(KafkaJSNonRetriableError)
@@ -5909,6 +5915,8 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
 
     let fired = false
     let competingCommit = null
+    let timersBefore = null
+    let timersAfter = null
     // eslint-disable-next-line n/no-unsupported-features/node-builtins
     const hook = asyncHooks.createHook({
       init(_asyncId, type) {
@@ -5916,7 +5924,9 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
         if (!new Error().stack.includes('endWith')) return
         fired = true
         hook.disable()
+        timersBefore = jest.getTimerCount()
         competingCommit = watch(transaction.commit())
+        timersAfter = jest.getTimerCount()
       },
     })
     hook.enable()
@@ -5930,6 +5940,8 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     }
 
     expect(fired).toBe(true)
+    expect(timersBefore).toBe(2)
+    expect(timersAfter).toBe(2)
     expect(competingCommit).not.toBeNull()
     expect(competingCommit.state).toBe('rejected')
     expect(competingCommit.value).toBeInstanceOf(KafkaJSNonRetriableError)
@@ -5941,6 +5953,57 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
     expect(cluster.broker.endTxn).toHaveBeenCalledWith(
       expect.objectContaining({ transactionResult: false })
+    )
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction commit shares the same outcome when a synchronous promise-init hook during endWith calls commit again', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction, release } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+    })
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+
+    let fired = false
+    let reentrantCommit = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('endWith')) return
+        fired = true
+        hook.disable()
+        reentrantCommit = watch(transaction.commit())
+      },
+    })
+    hook.enable()
+    let committed
+    try {
+      committed = watch(transaction.commit())
+    } finally {
+      hook.disable()
+    }
+    await release()
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(reentrantCommit).not.toBeNull()
+    expect(sent.state).toBe('fulfilled')
+    expect(committed.state).toBe('fulfilled')
+    expect(reentrantCommit.state).toBe('fulfilled')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: true })
     )
     expect(transaction.isActive()).toBe(false)
     expect(countersOf(admission)).toEqual(quiescent(admission))

@@ -428,7 +428,12 @@ const createProducer = ({
     rackAware,
   })
   /**
-   * @type {Promise<void>|null} the commit under way - a transaction's `commit()`, or the one
+   * @typedef {Object} ActiveCommit
+   * @property {Promise<void>|null} promise
+   * @property {Array<{ resolve: (() => void)|null, reject: ((error: unknown) => void)|null }>} waiters
+   */
+  /**
+   * @type {ActiveCommit|null} the commit under way - a transaction's `commit()`, or the one
    *   `disconnect()` sends again - which a further `commit()` and `disconnect()` join; only one
    *   transaction can be committing at a time
    */
@@ -440,16 +445,80 @@ const createProducer = ({
   let endPrevious = () => {}
 
   /**
+   * Claims the active commit slot synchronously before any promise is allocated, so a reentrant
+   * `commit()` or `disconnect()` during promise initialization joins this same commit operation.
+   * @returns {{
+   *   attach: (promise: Promise<void>) => Promise<void>,
+   *   clear: () => void,
+   *   settleWaiters: (error?: unknown, failed?: boolean) => void,
+   * }}
+   */
+  const beginCommit = () => {
+    /** @type {ActiveCommit['waiters']} */
+    const waiters = []
+    /** @type {ActiveCommit} */
+    const active = {
+      promise: null,
+      waiters,
+    }
+    committing = active
+    return {
+      attach(promise) {
+        active.promise = promise
+        return promise
+      },
+      clear() {
+        if (committing === active) committing = null
+      },
+      settleWaiters(error, failed = false) {
+        const joined = waiters.splice(0)
+        for (const waiter of joined) {
+          if (failed) {
+            waiter.reject(error)
+          } else {
+            waiter.resolve()
+          }
+        }
+      },
+    }
+  }
+
+  /**
+   * Returns a promise for the commit currently under way, or `null` when none is active.
+   * If the active commit has not finished allocating its own promise yet, creates a waiter
+   * that settles with the same outcome.
+   * @returns {Promise<void>|null}
+   */
+  const joinCommit = () => {
+    if (committing === null) return null
+    if (committing.promise !== null) return committing.promise
+    const active = committing
+    const waiter = { resolve: null, reject: null }
+    active.waiters.push(waiter)
+    return new Promise((resolve, reject) => {
+      waiter.resolve = resolve
+      waiter.reject = reject
+    })
+  }
+
+  /**
    * Makes `commit` the commit under way until it settles.
    * @param {Promise<void>} commit
    * @returns {Promise<void>} commit
    */
   const joinable = (commit) => {
-    committing = commit
-    const settled = () => {
-      if (committing === commit) committing = null
-    }
-    commit.then(settled, settled)
+    const active = beginCommit()
+    active.attach(commit)
+    commit.then(
+      () => {
+        active.clear()
+        active.settleWaiters()
+      },
+      (error) => {
+        active.clear()
+        active.settleWaiters(error, true)
+      }
+    )
     return commit
   }
 
@@ -618,10 +687,24 @@ const createProducer = ({
     /**
      * Synchronous FIFO queue of end operations so reentrant calls during promise initialization
      * serialize strictly behind the caller that claimed end ownership first.
-     * @type {Array<{ end: () => Promise<void>, lifecycle: Generation, resolve: (() => void)|null, reject: ((error: unknown) => void)|null }>}
+     * @type {Array<{
+     *   end: () => Promise<void>,
+     *   lifecycle: Generation,
+     *   commit: { clear: () => void, settleWaiters: (error?: unknown, failed?: boolean) => void }|null,
+     *   resolve: (() => void)|null,
+     *   reject: ((error: unknown) => void)|null,
+     * }>}
      */
     const endQueue = []
-    /** @type {{ end: () => Promise<void>, lifecycle: Generation, resolve: (() => void)|null, reject: ((error: unknown) => void)|null }|null} */
+    /**
+     * @type {{
+     *   end: () => Promise<void>,
+     *   lifecycle: Generation,
+     *   commit: { clear: () => void, settleWaiters: (error?: unknown, failed?: boolean) => void }|null,
+     *   resolve: (() => void)|null,
+     *   reject: ((error: unknown) => void)|null,
+     * }|null}
+     */
     let latestEnd = null
     let drainingEnds = false
     /** @type {Set<Promise<unknown>>} the sends and `sendOffsets` not settled yet */
@@ -717,9 +800,13 @@ const createProducer = ({
             entry.lifecycle.check()
             await entry.end()
             transactionDidEnd = true
+            entry.commit?.clear()
             entry.resolve()
+            entry.commit?.settleWaiters()
           } catch (error) {
+            entry.commit?.clear()
             entry.reject(error)
+            entry.commit?.settleWaiters(error, true)
           }
         }
       } finally {
@@ -737,14 +824,16 @@ const createProducer = ({
      * failed `commit()` can still be followed by `abort()`, and two ends never race. Ownership and
      * queue order are published synchronously before any promise is allocated.
      * @param {() => Promise<void>} end
+     * @param {{ clear: () => void, settleWaiters: (error?: unknown, failed?: boolean) => void }|null} [commit]
      * @returns {Promise<void>}
      */
-    const endWith = (end) => {
+    const endWith = (end, commit = null) => {
       const lifecycle = getGeneration()
       endingClaimed = true
       const entry = {
         end,
         lifecycle,
+        commit,
         resolve: null,
         reject: null,
       }
@@ -838,14 +927,17 @@ const createProducer = ({
         if (transactionDidEnd) {
           return Promise.reject(endedTransactionError())
         }
-        if (committing === null) {
-          const alreadyEnding = endingClaimed
-          const committed = joinable(endWith(() => transactionalEosManager.commit()))
-          if (!alreadyEnding) {
-            transactionalMessageProducer.flush(committed)
-          }
+        const joined = joinCommit()
+        if (joined !== null) {
+          return joined
         }
-        return committing
+        const alreadyEnding = endingClaimed
+        const active = beginCommit()
+        const committed = active.attach(endWith(() => transactionalEosManager.commit(), active))
+        if (!alreadyEnding) {
+          transactionalMessageProducer.flush(committed)
+        }
+        return committed
       }),
       /**
        * Sends a list of specified offsets to the consumer group coordinator, and also marks those
@@ -900,7 +992,7 @@ const createProducer = ({
   const settleCommit = async (joined) => {
     const commit =
       joined ??
-      committing ??
+      joinCommit() ??
       (transactionalEosManager?.stateManager.transaction.commitPending()
         ? joinable(transactionalEosManager.commit())
         : null)
@@ -965,13 +1057,14 @@ const createProducer = ({
    */
   const closeGracefully = async (lifecycle) => {
     try {
-      const joined = committing
+      const joined = joinCommit()
       await deliverAccumulated()
       if (lifecycle.closed) return
       await settleCommit(joined)
-      // eslint-disable-next-line no-unmodified-loop-condition -- joinable() clears it while the loop awaits
-      while (committing !== null && !lifecycle.closed) {
-        await committing.catch(() => {})
+      while (!lifecycle.closed) {
+        const pendingCommit = joinCommit()
+        if (pendingCommit === null) break
+        await pendingCommit.catch(() => {})
       }
       if (lifecycle.closed) return
       await abortOpenTransaction()
