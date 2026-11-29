@@ -6012,6 +6012,96 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     await producer.disconnect()
   })
 
+  test('a graceful disconnect started from a synchronous promise-init hook during endWith observes a failing commit without unhandled rejection', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { createLogger, LEVELS } = require('../../../loggers')
+    const { cluster, pins } = pinnedCluster(1)
+    const warnings = []
+    const logger = createLogger({
+      level: LEVELS.WARN,
+      logCreator: () => (entry) => warnings.push(entry),
+    })
+    const retry = { retries: 2, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
+    const attempts = retry.retries + 1
+    const { producer, admission, transaction, release } = await transactionalProducer({
+      cluster,
+      linger: 0,
+      retry,
+      logger,
+    })
+
+    const txnSent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'txn' }] }))
+    await flushAll()
+    await release()
+    expect(txnSent.state).toBe('fulfilled')
+
+    const unrelated = watch(producer.send({ topic: TOPIC, messages: [{ value: 'unrelated' }] }))
+    await flushAll()
+    expect(unrelated.state).toBe('pending')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+
+    cluster.broker.endTxn.mockImplementation(async () => {
+      throw new KafkaJSConnectionError('Connection error')
+    })
+
+    const unhandled = []
+    const onUnhandledRejection = (reason) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    let fired = false
+    let disconnecting = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('endWith')) return
+        fired = true
+        hook.disable()
+        disconnecting = watch(producer.disconnect())
+      },
+    })
+
+    let committed
+    try {
+      hook.enable()
+      committed = watch(transaction.commit())
+      hook.disable()
+
+      await flushAll()
+      await jest.advanceTimersByTimeAsync(100)
+      await flushAll()
+
+      expect(fired).toBe(true)
+      expect(disconnecting).not.toBeNull()
+      expect(committed.state).toBe('rejected')
+      expect(committed.value).toBeInstanceOf(KafkaJSConnectionError)
+      expect(cluster.broker.endTxn).toHaveBeenCalledTimes(attempts)
+      expect(unrelated.state).toBe('pending')
+      expect(disconnecting.state).toBe('pending')
+      expect(cluster.disconnect).not.toHaveBeenCalled()
+      expect(unhandled).toEqual([])
+
+      await release()
+      await flushAll()
+    } finally {
+      hook.disable()
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+
+    expect(unhandled).toEqual([])
+    expect(unrelated.state).toBe('fulfilled')
+    expect(disconnecting.state).toBe('fulfilled')
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(attempts)
+    expect(cluster.disconnect).toHaveBeenCalledTimes(1)
+    expect(warnings.filter(({ log }) => /commit/.test(log.message))).toHaveLength(1)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
   test('a forced close from the first request of a wide mixed-option due sweep refuses a large second group without call-argument spreading', async () => {
     clock()
     const WIDE_COUNT = 150000

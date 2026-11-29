@@ -1058,6 +1058,7 @@ const createProducer = ({
   const closeGracefully = async (lifecycle) => {
     try {
       const joined = joinCommit()
+      joined?.catch(() => {})
       await deliverAccumulated()
       if (lifecycle.closed) return
       await settleCommit(joined)
