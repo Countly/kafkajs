@@ -2,6 +2,7 @@ const { Kafka } = require('../../../../index')
 const Runner = require('../../runner')
 const RequestQueue = require('../../../network/requestQueue')
 const Cluster = require('../../../cluster')
+const CoordinatorRegistry = require('../../../cluster/coordinatorRegistry')
 const Connection = require('../../../network/connection')
 const ConnectionPool = require('../../../network/connectionPool')
 const { Schedule } = require('../../../../testHelpers/schedule')
@@ -102,9 +103,9 @@ const runLifecycleCell = async (cell) => {
     const original = target[method]
     spies.push(
       jest.spyOn(target, method).mockImplementation(async function (...args) {
-        if (before && select(...args)) await at()
+        if (before && select.call(this, ...args)) await at()
         const result = await original.apply(this, args)
-        if (!before && select(...args)) await at()
+        if (!before && select.call(this, ...args)) await at()
         return result
       })
     )
@@ -318,11 +319,13 @@ const runLifecycleCell = async (cell) => {
         )
       }
       if (cell.boundary === 'commit:coordinator-lookup') {
-        group.offsetManager.coordinator = { isConnected: () => false }
-        wrap(Cluster.prototype, 'findGroupCoordinator', true)
+        group.coordinatorLookup.invalidate(group.coordinatorLookup.currentBinding)
+        wrap(CoordinatorRegistry.prototype, 'runDiscoveryAttempt', true)
       }
       if (cell.boundary === 'commit:pool-connect')
-        wrap(ConnectionPool.prototype, 'getConnection', true)
+        wrap(ConnectionPool.prototype, 'getConnection', true, function () {
+          return this.role === 'coordinator'
+        })
       if (cell.boundary === 'commit:auth-encode') {
         const original = Connection.prototype.send
         spies.push(
@@ -410,7 +413,12 @@ const runLifecycleCell = async (cell) => {
         operation = settled(consumer.commitOffsets([{ topic: TOPIC, partition: 0, offset: '1' }]))
         await pump(
           () =>
-            Object.values(group.cluster.brokerPool.brokers).some((broker) =>
+            [
+              ...Object.values(group.cluster.brokerPool.brokers),
+              ...(group.coordinatorLookup?.currentBinding
+                ? [group.coordinatorLookup.currentBinding.transport.broker]
+                : []),
+            ].some((broker) =>
               broker.connectionPool.pool.some(
                 (connection) => connection.requestQueue.pending.length > 0
               )
@@ -515,22 +523,8 @@ const runLifecycleCell = async (cell) => {
         scripted.requests().filter((record) => record.api === 'OffsetCommit')
       const runStopped =
         ['stop', 'disconnect', 'crash'].includes(cell.event) && cell.boundary.startsWith('commit:')
-      // A static classic member forgets its generation locally when the run stops, so the held
-      // lookup's answer is installed for no one and the admitted commit fails before any frame.
-      const lookupRetired =
-        runStopped &&
-        cell.boundary === 'commit:coordinator-lookup' &&
-        cell.membership === 'static' &&
-        cell.protocol !== 'consumer'
-      if (lookupRetired) {
-        expect(operation.error).toMatchObject({
-          type: 'CONSUMER_STOPPING',
-          cause: { type: 'JOIN_DEADLINE_EXCEEDED' },
-        })
-        expect(manager.lastCommit).toBe(lastCommit)
-        expect(offsetCommits()).toHaveLength(framesBefore)
-      } else if (runStopped) {
-        // Any other admitted commit still completes, and only after its frame was answered.
+      if (runStopped) {
+        // Any admitted commit still completes, and only after its frame was answered.
         expect(operation.error).toBeNull()
         expect(offsetCommits().length).toBeGreaterThan(0)
       } else if (cell.event === 'force' && cell.boundary.startsWith('commit:')) {

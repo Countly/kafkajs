@@ -334,7 +334,7 @@ module.exports = class CoordinatorRegistry {
           ? slot.pendingAttempt
           : null
       if (inflight) {
-        return await this.waitForShared(inflight.promise, {
+        return await this.waitForAttempt(inflight, {
           lease,
           fence,
           guard: callerGuard,
@@ -351,6 +351,7 @@ module.exports = class CoordinatorRegistry {
       written: false,
       cancelled: false,
       settled: false,
+      waiters: 0,
       supersededBy: null,
       activeProbe: null,
       delayCancelers: new Set(),
@@ -364,7 +365,7 @@ module.exports = class CoordinatorRegistry {
     attempt.promise = sharedSetup(() => this.runDiscoveryAttempt(attempt))
     attempt.promise.catch(() => {})
 
-    return await this.waitForShared(attempt.promise, {
+    return await this.waitForAttempt(attempt, {
       lease,
       fence,
       guard: callerGuard,
@@ -1208,6 +1209,48 @@ module.exports = class CoordinatorRegistry {
     connectPromise.catch(() => {})
     transport.connectPromise = connectPromise
     return connectPromise
+  }
+
+  /**
+   * Waits for a shared discovery attempt while tracking its active waiters so that when every
+   * caller leaves before the attempt settles, the abandoned discovery stops retrying and dialing.
+   * @private
+   */
+  async waitForAttempt(attempt, options) {
+    attempt.waiters += 1
+    try {
+      return await this.waitForShared(attempt.promise, options)
+    } finally {
+      attempt.waiters -= 1
+      if (attempt.waiters === 0 && !attempt.settled && !attempt.supersededBy) {
+        this.cancelAttempt(
+          attempt,
+          new KafkaJSConnectionError(
+            `Coordinator discovery for ${attempt.slot.roleSpace} "${attempt.slot.key}" was abandoned`
+          )
+        )
+      }
+    }
+  }
+
+  /**
+   * Cancels an abandoned discovery attempt: marks it cancelled, clears its slot pointers, cancels
+   * any pending retry backoff or setup timers, and revokes any unwritten probe.
+   * @private
+   */
+  cancelAttempt(attempt, reason) {
+    if (attempt.cancelled || attempt.settled) return
+    attempt.cancelled = true
+    const { slot } = attempt
+    if (slot.pendingAttempt === attempt) slot.pendingAttempt = null
+    if (slot.writtenAttempt === attempt) slot.writtenAttempt = null
+    if (attempt.delayCancelers && attempt.delayCancelers.size > 0) {
+      cancelWaiters(attempt.delayCancelers, reason)
+    }
+    const probe = attempt.activeProbe
+    if (probe && !probe.written && probe.broker) {
+      probe.broker.revokePending(probe, reason)
+    }
   }
 
   /**

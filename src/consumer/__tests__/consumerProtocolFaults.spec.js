@@ -1127,9 +1127,11 @@ describe('Consumer > seam fault episodes', () => {
         const registry = episode.group.cluster.coordinatorRegistry
         const resolve = registry.resolve.bind(registry)
         episode.spies.push(
-          jest.spyOn(registry, 'resolve').mockImplementation(async (...args) => {
-            await lookupGate
-            return resolve(...args)
+          jest.spyOn(registry, 'resolve').mockImplementation(async (lease, options) => {
+            if (!lease?.binding?.active || options?.force) {
+              await lookupGate
+            }
+            return resolve(lease, options)
           })
         )
         let readWithNoCoordinator = false

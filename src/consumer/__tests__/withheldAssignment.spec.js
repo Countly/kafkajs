@@ -1671,7 +1671,6 @@ describe('requests queued before their write across a withhold', () => {
     membership.acknowledge()
     expect(membership.state).toBe('ACKNOWLEDGING')
     const coordinator = membership.coordinator
-    const connection = coordinator.connectionPool.pool[0]
     const framesBefore = rig.frames('ConsumerGroupHeartbeat').length
 
     // 1. Framing fails after the real prepareAtWrite builder runs: no epoch, stays ACKNOWLEDGING, 0 frames written.
@@ -1700,10 +1699,11 @@ describe('requests queued before their write across a withhold', () => {
     expect(rig.frames('ConsumerGroupHeartbeat')).toHaveLength(framesBefore)
 
     // 2. Synchronous socket.write throws on the real Connection: no epoch, stays ACKNOWLEDGING, 0 frames written.
-    // Restore the cached coordinator dropped by the transport failure above so the write spy intercepts
-    // ConsumerGroupHeartbeat directly rather than FindCoordinator.
-    membership.coordinator = coordinator
-    jest.spyOn(connection.socket, 'write').mockImplementationOnce(() => {
+    // Re-resolve the coordinator binding invalidated by the transport failure above so the write
+    // spy intercepts ConsumerGroupHeartbeat directly rather than FindCoordinator.
+    const rebound = await membership.coordinatorLookup.resolve()
+    const reboundConnection = rebound.transport.broker.connectionPool.pool[0]
+    jest.spyOn(reboundConnection.socket, 'write').mockImplementationOnce(() => {
       throw new Error('sync socket write failure')
     })
     const writeErr = await membership.sendHeartbeat({ guard: () => null }).catch((error) => error)

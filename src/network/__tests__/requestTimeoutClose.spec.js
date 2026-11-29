@@ -685,7 +685,6 @@ describe('Failure removal across delayed reactions', () => {
           errorMessage: null,
         })),
       }))
-      const find = jest.spyOn(h.cluster, 'findGroupCoordinator')
       const protocol = new ClassicGroupProtocol({
         cluster: h.cluster,
         groupId: 'coordinator-refind',
@@ -695,12 +694,18 @@ describe('Failure removal across delayed reactions', () => {
         instrumentationEmitter: new InstrumentationEventEmitter(),
         logger: newLogger(),
       })
+      const findRequests = () =>
+        h.seam.requests().filter((request) => request.api === 'FindCoordinator')
       try {
         await protocol.connect()
         Object.assign(protocol, { memberId: 'member-1', generationId: 3 })
         await send(protocol)
-        expect(protocol.coordinator).toBe(h.old)
-        expect(find).toHaveBeenCalledTimes(1)
+        const firstBinding = protocol.coordinatorLookup.currentBinding
+        const firstCoordinator = protocol.coordinator
+        expect(firstBinding).not.toBeNull()
+        expect(firstCoordinator).toBe(firstBinding.transport.broker)
+        expect(firstCoordinator.isConnected()).toBe(true)
+        expect(findRequests()).toHaveLength(1)
         // A leave forgets the member id; the second send needs it again.
         protocol.memberId = 'member-1'
 
@@ -710,14 +715,19 @@ describe('Failure removal across delayed reactions', () => {
           source: { broker: h.old, generation: h.old.connectionPool.generation },
         })
         expect(h.old.retired).toBe(true)
+        h.cluster.coordinatorRegistry.retireTransport(firstBinding.transport, { drainTimeout: 0 })
+        expect(firstCoordinator.retired).toBe(true)
 
         await expect(send(protocol)).resolves.toBeUndefined()
-        expect(find).toHaveBeenCalledTimes(2)
-        expect(protocol.coordinator).toBe(h.cluster.brokerPool.brokers[1])
-        expect(protocol.coordinator).not.toBe(h.old)
+        expect(findRequests()).toHaveLength(2)
+        expect(protocol.coordinator).toBe(
+          protocol.coordinatorLookup.currentBinding.transport.broker
+        )
+        expect(protocol.coordinator).not.toBe(firstCoordinator)
         expect(protocol.coordinator.isConnected()).toBe(true)
         expect(h.seam.requests().filter((request) => request.api === api)).toHaveLength(2)
       } finally {
+        protocol.coordinatorLookup.release()
         jest.restoreAllMocks()
         await h.close()
       }

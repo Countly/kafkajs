@@ -675,9 +675,10 @@ describe('ScriptedCluster', () => {
 
       const generationOf = (api) =>
         cluster.requests().find((record) => record.api === api).generation
-      expect(generationOf('JoinGroup')).toBe(1)
-      expect(generationOf('Fetch')).toBe(2)
-      expect(cluster.sockets()).toHaveLength(2)
+      expect(generationOf('FindCoordinator')).toBe(1)
+      expect(generationOf('JoinGroup')).toBe(2)
+      expect(generationOf('Fetch')).toBe(3)
+      expect(cluster.sockets()).toHaveLength(3)
     })
   })
 

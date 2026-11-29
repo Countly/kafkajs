@@ -330,6 +330,7 @@ const leader = async (env, assigner, members) => {
     instrumentationEmitter: { emit() {} },
     logger: newLogger(),
   })
+  await protocol.connect()
   return Object.assign(protocol, {
     memberId: 'a',
     leaderId: 'a',
@@ -338,7 +339,6 @@ const leader = async (env, assigner, members) => {
     selectedAssigner: protocol.assigners[0],
     protocolType: 'consumer',
     members: members.map(([memberId, memberMetadata]) => ({ memberId, memberMetadata })),
-    coordinator: await env.cluster.findGroupCoordinator({ groupId: 'group' }),
   })
 }
 

@@ -1,6 +1,6 @@
 const { Kafka } = require('../../../../index')
 const Runner = require('../../runner')
-const Cluster = require('../../../cluster')
+const CoordinatorRegistry = require('../../../cluster/coordinatorRegistry')
 const Connection = require('../../../network/connection')
 const ConnectionPool = require('../../../network/connectionPool')
 const IdleWait = require('../../idleWait')
@@ -80,7 +80,7 @@ const runManualLifecycleCell = async (cell) => {
     const original = target[method]
     spies.push(
       jest.spyOn(target, method).mockImplementation(async function (...args) {
-        if (select(...args)) await at()
+        if (select.call(this, ...args)) await at()
         return original.apply(this, args)
       })
     )
@@ -160,10 +160,13 @@ const runManualLifecycleCell = async (cell) => {
       }
       if (cell.boundary === 'commit:coordinator-lookup') {
         await pump(() => scripted.requests().some(({ api }) => api === 'Fetch'), 'the first fetch')
-        group().offsetManager.coordinator = { isConnected: () => false }
-        wrap(Cluster.prototype, 'findGroupCoordinator')
+        group().coordinatorLookup.invalidate(group().coordinatorLookup.currentBinding)
+        wrap(CoordinatorRegistry.prototype, 'runDiscoveryAttempt')
       }
-      if (cell.boundary === 'commit:pool-connect') wrap(ConnectionPool.prototype, 'getConnection')
+      if (cell.boundary === 'commit:pool-connect')
+        wrap(ConnectionPool.prototype, 'getConnection', function () {
+          return this.role === 'coordinator'
+        })
       if (cell.boundary === 'commit:auth-encode') {
         const original = Connection.prototype.send
         spies.push(
@@ -206,7 +209,12 @@ const runManualLifecycleCell = async (cell) => {
         operation = commitOnce()
         await pump(
           () =>
-            Object.values(group().cluster.brokerPool.brokers).some((broker) =>
+            [
+              ...Object.values(group().cluster.brokerPool.brokers),
+              ...(group().coordinatorLookup?.currentBinding
+                ? [group().coordinatorLookup.currentBinding.transport.broker]
+                : []),
+            ].some((broker) =>
               broker.connectionPool.pool.some(
                 (connection) => connection.requestQueue.pending.length > 0
               )

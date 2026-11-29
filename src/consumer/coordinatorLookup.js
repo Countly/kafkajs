@@ -114,6 +114,8 @@ class CoordinatorLookup {
   #released = false
   /** @type {Error|null} reason recorded when this membership owner was released */
   #releaseError = null
+  /** @type {number} active lease-backed resolve/send calls that entered before release */
+  #inFlight = 0
   /** @type {Generation} waiter fence for unfenced callers on the lease path */
   #unfenced = new Generation()
   #cluster
@@ -182,10 +184,13 @@ class CoordinatorLookup {
     const baseFence = fence ?? this.#unfenced
     const adapted = adaptWaiterFence(baseFence, signal)
     const composedGuard = composeGuards(adapted.guard, guard)
+    let tracked = false
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       const lease = this.ensureLease()
+      this.#inFlight += 1
+      tracked = true
       return await this.#cluster.resolveCoordinator(lease, {
         force,
         fence: adapted.fence,
@@ -193,6 +198,7 @@ class CoordinatorLookup {
       })
     } finally {
       adapted.cleanup()
+      if (tracked) this.#finishInFlight()
     }
   }
 
@@ -216,10 +222,13 @@ class CoordinatorLookup {
     const baseFence = fence ?? this.#unfenced
     const adapted = adaptWaiterFence(baseFence, signal)
     const composedGuard = composeGuards(adapted.guard, guard)
+    let tracked = false
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       const lease = this.ensureLease()
+      this.#inFlight += 1
+      tracked = true
       return await this.#cluster.sendToCoordinator(lease, work, {
         binding,
         force,
@@ -229,6 +238,7 @@ class CoordinatorLookup {
       })
     } finally {
       adapted.cleanup()
+      if (tracked) this.#finishInFlight()
     }
   }
 
@@ -248,20 +258,39 @@ class CoordinatorLookup {
   /**
    * Releases this membership's group coordinator lease terminally and idempotently. Called after
    * authorized final work (`LeaveGroup`, final offset commits), restart, replacement, or teardown.
-   * Once released, this owner will never open a fresh lease.
+   * Once released, this owner will never open a fresh lease. When `immediate` is false and
+   * already-admitted calls are still in flight (such as an outside commit admitted before a
+   * graceful stop), the physical lease is released as soon as the last in-flight call settles.
    * @param {Error|null} [error=null]
+   * @param {{ immediate?: boolean }} [options]
    * @returns {void}
    */
-  release(error = null) {
+  release(error = null, { immediate = false } = {}) {
     if (!this.#released) {
       this.#released = true
       this.#releaseError =
         error ||
         new KafkaJSConnectionError(`Coordinator lease for group "${this.#groupId}" was released`)
     }
+    if (!immediate && this.#inFlight > 0) {
+      return
+    }
     const lease = this.#lease
     this.#lease = null
     lease?.release()
+  }
+
+  /**
+   * @private
+   * @returns {void}
+   */
+  #finishInFlight() {
+    this.#inFlight -= 1
+    if (this.#released && this.#inFlight === 0 && this.#lease) {
+      const lease = this.#lease
+      this.#lease = null
+      lease.release()
+    }
   }
 
   /**
@@ -329,7 +358,7 @@ class CoordinatorLookup {
       const released = this.#unfenced
       this.#unfenced = new Generation()
       released.close(error)
-      this.release(error)
+      this.release(error, { immediate: true })
       return
     }
 

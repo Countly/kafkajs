@@ -510,7 +510,7 @@ module.exports = class OffsetManager {
       let refusal = check() || memberEpochRefusal(this.membershipProtocol, payload)
       if (refusal) throw refusal
       let result
-      if (this.usesCoordinatorLease()) {
+      if (this.usesCoordinatorLease?.()) {
         result = await this.sendWithCoordinatorLease(
           async (coordinator) => {
             refusal = check()

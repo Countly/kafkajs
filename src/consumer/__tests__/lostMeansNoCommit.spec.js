@@ -2138,7 +2138,11 @@ class TransportMember {
   async lose() {
     const protocol = this.group.groupMembership
     const coordinator = protocol.coordinator
-    protocol.coordinator = await this.group.cluster.findBroker({ nodeId: 0 })
+    const otherBroker = await this.group.cluster.findBroker({ nodeId: 0 })
+    const originalSend = protocol.coordinatorLookup.send
+    protocol.coordinatorLookup.send = async (work) =>
+      work(otherBroker, protocol.coordinatorLookup.currentBinding)
+    protocol.coordinator = otherBroker
     protocol.lastRequest = 0
     protocol.lastRequestAt = 0
     this.cluster.schedule.once(
@@ -2153,6 +2157,7 @@ class TransportMember {
       this.runner.onHeartbeatError(error)
       cause = error
     } finally {
+      protocol.coordinatorLookup.send = originalSend
       protocol.coordinator = coordinator
     }
     expect(cause).toBeInstanceOf(KafkaJSProtocolError)
@@ -2244,12 +2249,13 @@ describe.each([
       const before = member.frames('OffsetCommit').length
       let gate
       let blocker
-      if (boundary === 'connect' || boundary === 'lookup') {
+      if (boundary === 'connect') {
         await broker.disconnect({ drainTimeout: 0 })
-        if (boundary === 'connect') {
-          gate = member.completion('connect')
-          member.connectGate = gate.wait
-        } else gate = member.hold({ api: 'FindCoordinator' })
+        gate = member.completion('connect')
+        member.connectGate = gate.wait
+      } else if (boundary === 'lookup') {
+        group.coordinatorLookup.invalidate(group.coordinatorLookup.currentBinding)
+        gate = member.hold({ api: 'FindCoordinator' })
       } else if (boundary === 'authentication') {
         gate = member.hold({ api: 'SaslAuthenticate', node: 1 })
         broker.connectionPool.pool[0].authenticatedAt = null
@@ -2665,6 +2671,7 @@ describe('real ownership transport on consumer for a heartbeat coordinator looku
     const { group, runner } = member
     const protocol = group.groupMembership
     const gate = member.hold({ api: 'FindCoordinator' })
+    protocol.coordinatorLookup.invalidate(protocol.coordinatorLookup.currentBinding)
     protocol.coordinator = null
     const token = group.ownership.token()
     const late = member.observe(protocol.sendHeartbeat({}))

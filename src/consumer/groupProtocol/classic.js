@@ -319,7 +319,7 @@ module.exports = class ClassicGroupProtocol {
 
         let usedBinding = null
         try {
-          if (this.coordinatorLookup.hasLeaseApi) {
+          if (this.coordinatorLookup?.hasLeaseApi) {
             await this.coordinatorLookup.send(
               async (broker, binding) => {
                 usedBinding = binding
@@ -518,7 +518,7 @@ module.exports = class ClassicGroupProtocol {
    * @returns {boolean} whether the current coordinator binding was invalidated
    */
   invalidateCoordinatorBinding(binding, error) {
-    if (!this.coordinatorLookup.hasLeaseApi) {
+    if (!this.coordinatorLookup?.hasLeaseApi) {
       this.coordinatorUnknown = true
       return true
     }
@@ -563,7 +563,7 @@ module.exports = class ClassicGroupProtocol {
   async connect(round) {
     const { membershipRevision } = this
     const ownershipToken = this.ownership?.token()
-    const coordinator = this.coordinatorLookup.hasLeaseApi
+    const coordinator = this.coordinatorLookup?.hasLeaseApi
       ? (
           await this.coordinatorLookup.resolve({
             force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
@@ -717,7 +717,7 @@ module.exports = class ClassicGroupProtocol {
         },
         selectGroupProtocols: () => this.selectSubscriptions(attempt, joinToken),
       }
-      groupData = this.coordinatorLookup.hasLeaseApi
+      groupData = this.coordinatorLookup?.hasLeaseApi
         ? await this.coordinatorLookup.send(
             async (broker, binding) => {
               usedBinding = binding
@@ -745,7 +745,7 @@ module.exports = class ClassicGroupProtocol {
       // per-entry in `members`, populated for the leader. `this.groupInstanceId` is the value the
       // caller configured and must not be overwritten with undefined here.
     } catch (error) {
-      if (!joinRefusal() && losesCoordinator(error)) {
+      if (this.coordinatorLookup?.hasLeaseApi && !joinRefusal() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       if (error.type === 'INVALID_SESSION_TIMEOUT' && error.code === 26) {
@@ -1234,7 +1234,7 @@ module.exports = class ClassicGroupProtocol {
     let memberAssignment
     try {
       ;({ memberAssignment } = await round.wait(() =>
-        this.coordinatorLookup.hasLeaseApi
+        this.coordinatorLookup?.hasLeaseApi
           ? this.coordinatorLookup.send(
               async (broker, binding) => {
                 usedBinding = binding
@@ -1247,7 +1247,7 @@ module.exports = class ClassicGroupProtocol {
           : coordinator.syncGroup(syncPayload, { guard: round.guard })
       ))
     } catch (error) {
-      if (!round.guard() && losesCoordinator(error)) {
+      if (this.coordinatorLookup?.hasLeaseApi && !round.guard() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       throw error
@@ -1441,12 +1441,12 @@ module.exports = class ClassicGroupProtocol {
     let usedBinding = null
     try {
       if (memberId && leaveGroup !== false) {
-        const hasKnownCoordinator = this.coordinatorLookup.hasLeaseApi
+        const hasKnownCoordinator = this.coordinatorLookup?.hasLeaseApi
           ? Boolean(this.coordinatorLookup.currentBinding)
           : !this.coordinatorUnknown
         if (!hasKnownCoordinator) {
           this.logger.debug('Leaving without a LeaveGroup: no coordinator is known', { groupId })
-        } else if (this.coordinatorLookup.hasLeaseApi) {
+        } else if (this.coordinatorLookup?.hasLeaseApi) {
           await this.coordinatorLookup.send(
             async (broker, binding) => {
               usedBinding = binding
@@ -1475,7 +1475,7 @@ module.exports = class ClassicGroupProtocol {
         }
       }
     } catch (error) {
-      if (!operation?.guard() && losesCoordinator(error)) {
+      if (this.coordinatorLookup?.hasLeaseApi && !operation?.guard() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       throw error

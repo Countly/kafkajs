@@ -252,9 +252,11 @@ describe('a consumer-protocol commit answered after its public call expired', ()
       const stopping = m.consumer.stop()
       const call = await leave.arrived()
       expect(call.fields.memberEpoch).toBeLessThan(0)
+      const coordinatorBroker = m.group.coordinatorLookup.currentBinding.transport.broker
       await m.consumer.disconnect({ timeout: 0 })
       expect(m.runner.retirement).not.toBeNull()
-      expect(m.manager.coordinator.isConnected()).toBe(false)
+      expect(m.group.coordinatorLookup.currentBinding).toBeNull()
+      expect(coordinatorBroker.isConnected()).toBe(false)
       leave.release()
       await stopping
     }
