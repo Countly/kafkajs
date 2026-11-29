@@ -1,4 +1,3 @@
-const ConsumerGroup = require('../consumerGroup')
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const Cluster = require('../../cluster')
 const IdleWait = require('../idleWait')
@@ -10,10 +9,11 @@ const { Schedule } = require('../../../testHelpers/schedule')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { watch, flushAll } = require('../../producer/__tests__/fixtures/bufferHarness')
 
+const { createRoundOwner } = require('./fixtures/roundOwner')
+
 /** @returns {object} actual round owner with non-network lifecycle boundaries */
-const buildGroup = () => {
-  const group = Object.create(ConsumerGroup.prototype)
-  Object.assign(group, {
+const buildGroup = () =>
+  createRoundOwner({
     idleWait: new IdleWait(),
     rebalanceTimeout: 1000,
     sessionTimeout: 45000,
@@ -34,8 +34,6 @@ const buildGroup = () => {
     backoff: { initial: () => 2000 },
     coordinatorLookup: { releaseUnfenced() {} },
   })
-  return group
-}
 
 /** @param {Promise<*>} task @returns {object} settlement observed without an unhandled rejection */
 const observe = (task) => {

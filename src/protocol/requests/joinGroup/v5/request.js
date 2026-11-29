@@ -25,12 +25,10 @@ module.exports = ({
   groupInstanceId = null,
   protocolType,
   groupProtocols,
-}) => ({
-  apiKey,
-  apiVersion: 5,
-  apiName: 'JoinGroup',
-  encode: async () => {
-    return new Encoder()
+}) => {
+  /** @returns {Encoder} the body, synchronously, for a frame built at its write */
+  const encodeSync = () =>
+    new Encoder()
       .writeString(groupId)
       .writeInt32(sessionTimeout)
       .writeInt32(rebalanceTimeout)
@@ -38,8 +36,14 @@ module.exports = ({
       .writeString(groupInstanceId)
       .writeString(protocolType)
       .writeArray(groupProtocols.map(encodeGroupProtocols))
-  },
-})
+  return {
+    apiKey,
+    apiVersion: 5,
+    apiName: 'JoinGroup',
+    encode: async () => encodeSync(),
+    encodeSync,
+  }
+}
 
 const encodeGroupProtocols = ({ name, metadata = Buffer.alloc(0) }) => {
   return new Encoder().writeString(name).writeBytes(metadata)
