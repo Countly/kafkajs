@@ -318,9 +318,12 @@ module.exports = class BrokerPool {
         const seed = this.seedBroker
         const table = this.brokers
         const publication = this.metadataPublications
+        const disconnects = this.disconnects
         const brokers = new Set([seed, ...values(table)])
         const ownsRouting = () =>
-          this.brokers === table && this.metadataPublications === publication
+          this.brokers === table &&
+          this.metadataPublications === publication &&
+          this.disconnects === disconnects
         const installed = await this.createSeedBroker({
           fence,
           isCurrent: () => ownsRouting() && this.seedBroker === seed,
@@ -329,7 +332,6 @@ module.exports = class BrokerPool {
           },
         })
         fence?.check()
-        checked(null)
         if (!ownsRouting() || this.seedBroker !== installed) {
           throw new KafkaJSConnectionError('Recovery routing was superseded')
         }
@@ -1866,26 +1868,36 @@ module.exports = class BrokerPool {
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, no further broker is tried
    * @param {(() => Error|null)|null} [options.guard] optional authority check evaluated before
-   *   each peer acquisition and before invoking `callback`; throws its refusal without starting
-   *   further peer connections
+   *   each peer acquisition, before arming a peer dial, and before invoking `callback`; throws its
+   *   refusal without starting further peer connections
+   * @param {((fn: (error: Error) => void) => () => void)|null} [options.preDialCancel] optional
+   *   unarmed pre-dial cancellation registrar forwarded to peer acquisition
    * @returns {Promise<T|null>}
    * @throws {Error} a lookup failure, the last connection failure, a guard refusal, or the
    *   lifecycle's close error
    * @template T
    */
-  async withBroker(callback, { fence, guard } = {}) {
+  async withBroker(callback, { fence, guard, preDialCancel } = {}) {
     throwIfRefused(guard)
     const brokers = shuffle(keys(this.brokers))
     if (brokers.length === 0) {
       throw new KafkaJSBrokerNotFound('No brokers in the broker pool')
     }
 
+    const brokerPreDial =
+      guard || preDialCancel
+        ? {
+            ...(guard ? { preDialGuard: guard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
+
     let connectionError = null
     for (const nodeId of brokers) {
       throwIfRefused(guard)
       let broker
       try {
-        broker = await this.findBroker({ nodeId, fence })
+        broker = await this.findBroker({ nodeId, fence, ...brokerPreDial })
       } catch (e) {
         fence?.check()
         checked(null)
@@ -2021,12 +2033,16 @@ module.exports = class BrokerPool {
       try {
         fence?.check()
         checked(null)
+        const preDialRefusal = evaluateGuard(preDialGuard)
+        if (preDialRefusal) return bail(preDialRefusal)
         await broker.connect(...(connectOptions ? [connectOptions] : []))
         fence?.check()
         checked(null)
       } catch (caught) {
         fence?.check()
         checked(null)
+        const preDialRefusal = evaluateGuard(preDialGuard)
+        if (preDialRefusal) return bail(preDialRefusal)
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })

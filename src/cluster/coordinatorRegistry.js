@@ -925,7 +925,10 @@ module.exports = class CoordinatorRegistry {
     let brokerMetadata
     if (this.cluster.brokerPool.getNodeIds().length > 0) {
       brokerMetadata = await this.cluster.brokerPool
-        .withBroker(findCoordinator, { guard: attemptGuard })
+        .withBroker(findCoordinator, {
+          guard: attemptGuard,
+          ...(attemptScope ? { preDialCancel: (fn) => attemptScope.own(fn) } : null),
+        })
         .catch((error) => {
           if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
           if (refusal === undefined || !isConnectionFailure(error)) throw error
