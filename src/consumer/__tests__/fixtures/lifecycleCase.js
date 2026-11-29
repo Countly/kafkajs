@@ -4,7 +4,6 @@ const RequestQueue = require('../../../network/requestQueue')
 const Cluster = require('../../../cluster')
 const CoordinatorRegistry = require('../../../cluster/coordinatorRegistry')
 const Connection = require('../../../network/connection')
-const ConnectionPool = require('../../../network/connectionPool')
 const { Schedule } = require('../../../../testHelpers/schedule')
 const {
   createScriptedCluster,
@@ -323,9 +322,7 @@ const runLifecycleCell = async (cell) => {
         wrap(CoordinatorRegistry.prototype, 'runDiscoveryAttempt', true)
       }
       if (cell.boundary === 'commit:pool-connect')
-        wrap(ConnectionPool.prototype, 'getConnection', true, function () {
-          return this.role === 'coordinator'
-        })
+        wrap(CoordinatorRegistry.prototype, 'ensureTransportConnected', true)
       if (cell.boundary === 'commit:auth-encode') {
         const original = Connection.prototype.send
         spies.push(
@@ -463,7 +460,7 @@ const runLifecycleCell = async (cell) => {
         jest
           .spyOn(group.operations, 'publish')
           .mockImplementation(function (ticket, topic, partition, offset) {
-            published.push({ topic, partition, offset })
+            published.push({ topic, partition, offset: String(offset) })
             return publish.call(this, ticket, topic, partition, offset)
           })
       )

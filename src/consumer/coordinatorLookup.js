@@ -116,6 +116,8 @@ class CoordinatorLookup {
   #releaseError = null
   /** @type {number} active lease-backed resolve/send calls that entered before release */
   #inFlight = 0
+  /** @type {Set<() => void>} waiters resolved once deferred in-flight lease work drains */
+  #drainWaiters = new Set()
   /** @type {Generation} waiter fence for unfenced callers on the lease path */
   #unfenced = new Generation()
   #cluster
@@ -139,6 +141,11 @@ class CoordinatorLookup {
   /** @returns {boolean} whether this membership owner has been terminally released */
   get released() {
     return this.#released
+  }
+
+  /** @returns {boolean} whether lease-backed calls admitted before release remain in flight */
+  get hasInFlight() {
+    return this.#inFlight > 0
   }
 
   /** @returns {object|null} the currently active lease, if any */
@@ -278,6 +285,21 @@ class CoordinatorLookup {
     const lease = this.#lease
     this.#lease = null
     lease?.release()
+    this.#notifyDrained()
+  }
+
+  /**
+   * Resolves once no lease-backed call admitted before release remains in flight, or immediately
+   * when none is in flight or the physical lease has already been released.
+   * @returns {Promise<void>}
+   */
+  drain() {
+    if (!this.#lease || this.#inFlight === 0) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+      this.#drainWaiters.add(resolve)
+    })
   }
 
   /**
@@ -286,11 +308,23 @@ class CoordinatorLookup {
    */
   #finishInFlight() {
     this.#inFlight -= 1
-    if (this.#released && this.#inFlight === 0 && this.#lease) {
+    if (this.#released && this.#inFlight === 0) {
       const lease = this.#lease
       this.#lease = null
-      lease.release()
+      lease?.release()
+      this.#notifyDrained()
     }
+  }
+
+  /**
+   * @private
+   * @returns {void}
+   */
+  #notifyDrained() {
+    if (this.#drainWaiters.size === 0) return
+    const waiters = [...this.#drainWaiters]
+    this.#drainWaiters.clear()
+    for (const resolve of waiters) resolve()
   }
 
   /**

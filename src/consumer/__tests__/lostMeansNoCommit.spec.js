@@ -2139,9 +2139,13 @@ class TransportMember {
     const protocol = this.group.groupMembership
     const coordinator = protocol.coordinator
     const otherBroker = await this.group.cluster.findBroker({ nodeId: 0 })
-    const originalSend = protocol.coordinatorLookup.send
-    protocol.coordinatorLookup.send = async (work) =>
-      work(otherBroker, protocol.coordinatorLookup.currentBinding)
+    const originalLookup = protocol.coordinatorLookup
+    protocol.coordinatorLookup = {
+      hasLeaseApi: true,
+      currentBinding: { transport: { broker: otherBroker } },
+      send: async (work) => work(otherBroker, null),
+      invalidate: () => false,
+    }
     protocol.coordinator = otherBroker
     protocol.lastRequest = 0
     protocol.lastRequestAt = 0
@@ -2157,7 +2161,7 @@ class TransportMember {
       this.runner.onHeartbeatError(error)
       cause = error
     } finally {
-      protocol.coordinatorLookup.send = originalSend
+      protocol.coordinatorLookup = originalLookup
       protocol.coordinator = coordinator
     }
     expect(cause).toBeInstanceOf(KafkaJSProtocolError)

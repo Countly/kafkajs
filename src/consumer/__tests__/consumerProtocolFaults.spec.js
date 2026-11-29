@@ -654,8 +654,8 @@ class FaultEpisode {
     )
     const classify = protocol.classifyHeartbeatError.bind(protocol)
     this.spies.push(
-      jest.spyOn(protocol, 'classifyHeartbeatError').mockImplementation((error) => {
-        const result = classify(error)
+      jest.spyOn(protocol, 'classifyHeartbeatError').mockImplementation((...args) => {
+        const result = classify(...args)
         if (this.holdsApply() && ['FENCED', 'FATAL'].includes(protocol.state)) this.applyGate?.()
         this.classified += 1
         return result

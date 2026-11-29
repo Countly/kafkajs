@@ -2,7 +2,6 @@ const { Kafka } = require('../../../../index')
 const Runner = require('../../runner')
 const CoordinatorRegistry = require('../../../cluster/coordinatorRegistry')
 const Connection = require('../../../network/connection')
-const ConnectionPool = require('../../../network/connectionPool')
 const IdleWait = require('../../idleWait')
 const ManualGroupProtocol = require('../../groupProtocol/manual')
 const { Schedule } = require('../../../../testHelpers/schedule')
@@ -164,9 +163,7 @@ const runManualLifecycleCell = async (cell) => {
         wrap(CoordinatorRegistry.prototype, 'runDiscoveryAttempt')
       }
       if (cell.boundary === 'commit:pool-connect')
-        wrap(ConnectionPool.prototype, 'getConnection', function () {
-          return this.role === 'coordinator'
-        })
+        wrap(CoordinatorRegistry.prototype, 'ensureTransportConnected')
       if (cell.boundary === 'commit:auth-encode') {
         const original = Connection.prototype.send
         spies.push(

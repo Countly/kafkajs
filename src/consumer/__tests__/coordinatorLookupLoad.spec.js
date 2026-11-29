@@ -473,7 +473,6 @@ class HeldLookup {
     await ready
     const { schedule } = rig.cluster
     const lookup = schedule.hold({ api: 'FindCoordinator' })
-    schedule.once({ api: HEARTBEAT[protocol] }, () => new Error('The scripted connection was cut'))
     lookups.makeStale()
     await lookup.arrived()
     const joins = jest.spyOn(CoordinatorLookup.prototype, 'send')
