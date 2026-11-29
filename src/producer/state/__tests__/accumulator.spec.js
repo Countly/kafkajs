@@ -3118,7 +3118,9 @@ describe('Producer > the accumulator', () => {
         const sent = transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e)
         await settledWithin(transaction.abort())
 
-        expect(await sent).toEqual(
+        const error = await sent
+        expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(error).toEqual(
           new KafkaJSTransactionAbortableError(
             'The transaction was aborted while this batch was waiting to be sent'
           )
@@ -5876,7 +5878,70 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(waiting.state).toBe('rejected')
     expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
     expect(cluster.broker.produce).not.toHaveBeenCalled()
-    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: false })
+    )
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction abort keeps end ownership when a synchronous promise-init hook during endWith calls commit', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
+
+    let fired = false
+    let competingCommit = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('endWith')) return
+        fired = true
+        hook.disable()
+        competingCommit = watch(transaction.commit())
+      },
+    })
+    hook.enable()
+    let aborted
+    try {
+      aborted = transaction.abort()
+      await aborted
+      await flushAll()
+    } finally {
+      hook.disable()
+    }
+
+    expect(fired).toBe(true)
+    expect(competingCommit).not.toBeNull()
+    expect(competingCommit.state).toBe('rejected')
+    expect(competingCommit.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: false })
+    )
     expect(transaction.isActive()).toBe(false)
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])

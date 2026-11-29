@@ -611,8 +611,19 @@ const createProducer = ({
     endPrevious = () => {
       transactionDidEnd = true
     }
-    /** @type {Promise<void>|null} the last `commit()` or `abort()` called; the next one waits for it */
+    /** @type {Promise<void>|null} the last `commit()` or `abort()` promise created */
     let ending = null
+    /** @type {boolean} whether any `commit()` or `abort()` has claimed end ownership */
+    let endingClaimed = false
+    /**
+     * Synchronous FIFO queue of end operations so reentrant calls during promise initialization
+     * serialize strictly behind the caller that claimed end ownership first.
+     * @type {Array<{ end: () => Promise<void>, lifecycle: Generation, resolve: (() => void)|null, reject: ((error: unknown) => void)|null }>}
+     */
+    const endQueue = []
+    /** @type {{ end: () => Promise<void>, lifecycle: Generation, resolve: (() => void)|null, reject: ((error: unknown) => void)|null }|null} */
+    let latestEnd = null
+    let drainingEnds = false
     /** @type {Set<Promise<unknown>>} the sends and `sendOffsets` not settled yet */
     const pending = new Set()
 
@@ -650,7 +661,7 @@ const createProducer = ({
       if (stateManager.transaction.commitPending()) {
         return TransactionState.pendingCommitError(method)
       }
-      return ending !== null || state !== IN_TRANSACTION ? endedTransactionError() : null
+      return endingClaimed || state !== IN_TRANSACTION ? endedTransactionError() : null
     }
 
     /**
@@ -688,27 +699,69 @@ const createProducer = ({
       connectionStatusError(isClosing() ? CONNECTION_STATUS.DISCONNECTING : connectionStatus)
 
     /**
+     * Drains queued transaction end operations one at a time in FIFO order.
+     * @returns {Promise<void>}
+     */
+    const drainEnds = async () => {
+      try {
+        await Promise.resolve()
+        while (endQueue.length > 0) {
+          const entry = endQueue.shift()
+          try {
+            if (transactionDidEnd) {
+              throw endedTransactionError()
+            }
+
+            entry.lifecycle.check()
+            await Promise.allSettled(pending)
+            entry.lifecycle.check()
+            await entry.end()
+            transactionDidEnd = true
+            entry.resolve()
+          } catch (error) {
+            entry.reject(error)
+          }
+        }
+      } finally {
+        drainingEnds = false
+        if (endQueue.length > 0) {
+          drainingEnds = true
+          drainEnds()
+        }
+      }
+    }
+
+    /**
      * Ends the transaction once its own operations have settled. A `commit()` or `abort()` called
      * while another one is under way waits for it, and is refused if it ended the transaction: so a
-     * failed `commit()` can still be followed by `abort()`, and two ends never race.
+     * failed `commit()` can still be followed by `abort()`, and two ends never race. Ownership and
+     * queue order are published synchronously before any promise is allocated.
      * @param {() => Promise<void>} end
      * @returns {Promise<void>}
      */
     const endWith = (end) => {
       const lifecycle = getGeneration()
-      const previous = ending === null ? Promise.resolve() : ending.catch(() => {})
-      ending = previous.then(async () => {
-        if (transactionDidEnd) {
-          throw endedTransactionError()
-        }
-
-        lifecycle.check()
-        await Promise.allSettled(pending)
-        lifecycle.check()
-        await end()
-        transactionDidEnd = true
+      endingClaimed = true
+      const entry = {
+        end,
+        lifecycle,
+        resolve: null,
+        reject: null,
+      }
+      latestEnd = entry
+      endQueue.push(entry)
+      const promise = new Promise((resolve, reject) => {
+        entry.resolve = resolve
+        entry.reject = reject
       })
-      return ending
+      if (latestEnd === entry) {
+        ending = promise
+      }
+      if (!drainingEnds) {
+        drainingEnds = true
+        drainEnds()
+      }
+      return promise
     }
 
     /**
@@ -734,10 +787,10 @@ const createProducer = ({
       const droppedError = new KafkaJSTransactionAbortableError(
         'The transaction was aborted while this batch was waiting to be sent'
       )
-      // Claim end ownership synchronously before cancelling or flushing so a synchronous hook on
-      // a cancelled send cannot start a competing commit ahead of this abort.
+      // Claim end ownership synchronously before allocating promises, cancelling, or flushing so a
+      // synchronous hook cannot start a competing commit ahead of this abort.
       const state = stateManager.state()
-      const owned = ending === null && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
+      const owned = !endingClaimed && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
       let droppedSequences = false
       const ended = endWith(() => transactionalEosManager.abort({ droppedSequences }))
       if (owned) {
@@ -786,7 +839,7 @@ const createProducer = ({
           return Promise.reject(endedTransactionError())
         }
         if (committing === null) {
-          const alreadyEnding = ending !== null
+          const alreadyEnding = endingClaimed
           const committed = joinable(endWith(() => transactionalEosManager.commit()))
           if (!alreadyEnding) {
             transactionalMessageProducer.flush(committed)
