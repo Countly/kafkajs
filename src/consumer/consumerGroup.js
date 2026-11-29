@@ -61,7 +61,6 @@ const {
 } = require('./instrumentationEvents')
 const {
   KafkaJSError,
-  KafkaJSProtocolError,
   KafkaJSCommitFailedError,
   KafkaJSNonRetriableError,
   KafkaJSRebalanceListenerError,
@@ -1881,7 +1880,7 @@ module.exports = class ConsumerGroup {
    */
   joinAndSyncRetried(round, last) {
     return this.retrier(async (bail) => {
-      const { membershipRevision, joinCount: joinedBefore } = this.groupMembership
+      const { membershipRevision } = this.groupMembership
       const attempt = round.attempt()
       const topicsSubscribed = attempt.pin ? [...attempt.pin.names] : this.topicsSubscribed
       try {
@@ -1901,24 +1900,14 @@ module.exports = class ConsumerGroup {
               if (refusal) throw refusal
               return this.growSubscription(names)
             },
+            onJoinAnswer: (refusal) => {
+              if (!attempt.guard()) last.refused = refusal
+            },
             round: attempt,
           })
         )
       } catch (e) {
         const refusal = attempt.guard()
-        // Only an actual JoinGroup answer updates `last.refused`: a round end or a transport or
-        // coordinator failure that received no JoinGroup answer keeps the previous refusal.
-        if (isMalformedGroupAnswer(e)) {
-          last.refused = e
-        } else if (
-          !refusal &&
-          (this.groupMembership.joinCount !== joinedBefore ||
-            (e instanceof KafkaJSProtocolError &&
-              !isStaleCoordinator(e) &&
-              e.code !== COORDINATOR_LOAD_IN_PROGRESS_CODE))
-        ) {
-          last.refused = null
-        }
         if (refusal || isHeartbeatFatal(e)) return bail(e)
         if (isRebalancing(e)) {
           throw new KafkaJSError(e)

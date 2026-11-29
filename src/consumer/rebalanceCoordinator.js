@@ -447,6 +447,24 @@ module.exports = class RebalanceCoordinator {
         if (listenerFailure) throw listenerFailure
 
         ;({ kind, reason } = await this.followUp(revoked.length > 0 && cooperative))
+      } catch (error) {
+        if (group.refusal?.open && group.isRoundDeadlineOnly?.(round, error)) {
+          this.logger.debug(
+            'Rebalance round timed out while waiting for a usable assignment; keeping the refusal episode open',
+            {
+              groupId: this.groupId,
+              memberId: group.memberId,
+              error: describeThrown(error),
+            }
+          )
+          this.pollTimer.reset()
+          if (!this.runner.stopRequested) {
+            this.heartbeatManager.ensureStarted()
+          }
+          ;({ kind, reason } = await this.followUp(false))
+          continue
+        }
+        throw error
       } finally {
         if (hooks) this.finishListenerRound(round, additionHold)
         round.retire()
@@ -494,6 +512,7 @@ module.exports = class RebalanceCoordinator {
           await this.runner.quiesceRun({
             deadlineAt: round.roundDeadlineAt,
             identity: { round, membership: group.ownership.token() },
+            allowTimeout: true,
           })
         }
         group.discardUncommittedOffsets()

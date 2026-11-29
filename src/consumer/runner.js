@@ -2217,10 +2217,13 @@ module.exports = class Runner extends EventEmitter {
    * @param {object} options captured invocation boundary, as for `waitForPartitions`
    * @param {number} options.deadlineAt original absolute monotonic deadline
    * @param {object} options.identity original run and round
+   * @param {boolean} [options.allowTimeout=false] when true, a round-deadline expiry resolves
+   *   instead of failing the round with `KafkaJSRebalanceListenerError`, so an open SyncGroup
+   *   refusal episode can finish releasing its assignment and keep its own expiry deadline armed
    * @returns {Promise<void>} quiescent success
    * @throws {KafkaJSRebalanceListenerError|Error} typed expiry or owner retirement
    */
-  quiesceRun({ deadlineAt, identity }) {
+  quiesceRun({ deadlineAt, identity, allowTimeout = false }) {
     let stopped = false
     this.fetchManager.stop().then(() => {
       stopped = true
@@ -2229,6 +2232,7 @@ module.exports = class Runner extends EventEmitter {
     return this.awaitQuiescence(() => !stopped || this.inFlightHandlers > 0, {
       deadlineAt,
       identity,
+      allowTimeout,
     })
   }
 
@@ -2275,7 +2279,7 @@ module.exports = class Runner extends EventEmitter {
    * @returns {Promise<void>} quiescent success
    * @throws {KafkaJSRebalanceListenerError|Error} typed expiry or owner retirement
    */
-  async awaitQuiescence(busy, { deadlineAt, identity }) {
+  async awaitQuiescence(busy, { deadlineAt, identity, allowTimeout = false }) {
     const { round } = identity
     let timer, check, expired
     const timeout = () => {
@@ -2292,20 +2296,25 @@ module.exports = class Runner extends EventEmitter {
       this.consumerGroup.ownership?.lose(expired, identity.membership)
       round.retire(expired)
     }
+    const timedOut = () => performance.now() >= deadlineAt
     const guard = () => {
-      if (!expired && performance.now() >= deadlineAt) expire()
-      return expired || round.guard()
+      if (!allowTimeout && !expired && timedOut()) expire()
+      const refusal = expired || round.guard()
+      if (allowTimeout && refusal && this.consumerGroup.isRoundDeadlineOnly?.(round, refusal)) {
+        return null
+      }
+      return refusal
     }
     const before = guard()
     if (before) throw before
-    if (!busy()) return
+    if (!busy() || (allowTimeout && timedOut())) return
     this.hookWaiters ||= new Set()
     const pending = () =>
       new Promise((resolve, reject) => {
         check = () => {
           const refusal = guard()
           if (refusal) return reject(refusal)
-          if (!busy()) resolve()
+          if (!busy() || (allowTimeout && timedOut())) resolve()
         }
         this.hookWaiters.add(check)
         timer = setTimeout(
@@ -2323,6 +2332,9 @@ module.exports = class Runner extends EventEmitter {
       const after = guard()
       if (after) throw after
     } catch (error) {
+      if (allowTimeout && this.consumerGroup.isRoundDeadlineOnly?.(round, error)) {
+        return
+      }
       // The round's own timer can win the race by a rounding step: its expiry is this deadline.
       if (error?.type === 'JOIN_DEADLINE_EXCEEDED') expire()
       throw guard() || error

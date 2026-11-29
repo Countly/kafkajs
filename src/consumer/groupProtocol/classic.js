@@ -12,6 +12,7 @@ const {
   KafkaJSError,
   KafkaJSNonRetriableError,
   KafkaJSPartialMessageError,
+  KafkaJSProtocolError,
   KafkaJSConnectionError,
   KafkaJSRequestTimeoutError,
   isStaleCoordinator,
@@ -557,13 +558,14 @@ module.exports = class ClassicGroupProtocol {
 
   /**
    * One JoinGroup followed by one SyncGroup.
-   * @param {{ topics: string[], topicsSubscribed: string[], beforeSync: () => void, round: object }} context
+   * @param {{ topics: string[], topicsSubscribed: string[], beforeSync: () => void, round: object,
+   *   onJoinAnswer?: (refusal: Error|null) => void }} context
    * @returns {Promise<{ assignment: Object, userData: Buffer|null }|{ refused: Error }>} the
    *   decoded member assignment, `{}` when the coordinator assigned nothing, or the refusal of an
    *   assignment this member cannot use (see `sync`)
    */
-  async rebalance({ topics, topicsSubscribed, beforeSync, round }) {
-    await round.wait(() => this.join({ topicsSubscribed, round }))
+  async rebalance({ topics, topicsSubscribed, beforeSync, round, onJoinAnswer }) {
+    await round.wait(() => this.join({ topicsSubscribed, round, onJoinAnswer }))
     return this.sync({ topics, topicsSubscribed, beforeSync, round })
   }
 
@@ -584,14 +586,15 @@ module.exports = class ClassicGroupProtocol {
    * JoinGroup request and re-enabled in a `finally`, so a join that throws or is retried keeps
    * heartbeating.
    *
-   * @param {{ topicsSubscribed: string[], round?: object }} context
+   * @param {{ topicsSubscribed: string[], round?: object,
+   *   onJoinAnswer?: (refusal: Error|null) => void }} context
    * @returns {Promise<void>}
    * @throws {KafkaJSNonRetriableError} for a session timeout refused by the broker, naming
    *   the client option and broker settings, and, before anything is written, for two assigners
    *   whose different offered names are written as the same bytes; other failures retain their
    *   original identity.
    */
-  async join({ topicsSubscribed, round }) {
+  async join({ topicsSubscribed, round, onJoinAnswer }) {
     const { groupId, sessionTimeout, rebalanceTimeout, groupInstanceId, membershipRevision } = this
 
     await this.connect(round)
@@ -626,21 +629,34 @@ module.exports = class ClassicGroupProtocol {
         this.subscriptionFor(assigner, topicsSubscribed)
       )
 
-      groupData = await this.coordinator.joinGroup(
-        {
-          groupId,
-          sessionTimeout,
-          rebalanceTimeout,
-          memberId: this.memberId || this.pendingMemberId || '',
-          groupInstanceId,
-          protocolType: PROTOCOL_TYPE,
-          groupProtocols: offers.rows,
-        },
-        {
-          guard: joinRefusal,
-          onMemberIdRequired: (assigned) => this.keepPendingMemberId(assigned, membershipRevision),
+      try {
+        groupData = await this.coordinator.joinGroup(
+          {
+            groupId,
+            sessionTimeout,
+            rebalanceTimeout,
+            memberId: this.memberId || this.pendingMemberId || '',
+            groupInstanceId,
+            protocolType: PROTOCOL_TYPE,
+            groupProtocols: offers.rows,
+          },
+          {
+            guard: joinRefusal,
+            onMemberIdRequired: (assigned) => {
+              onJoinAnswer?.(null)
+              this.keepPendingMemberId(assigned, membershipRevision)
+            },
+          }
+        )
+        onJoinAnswer?.(null)
+      } catch (joinError) {
+        if (isMalformedGroupAnswer(joinError)) {
+          onJoinAnswer?.(joinError)
+        } else if (joinError instanceof KafkaJSProtocolError) {
+          onJoinAnswer?.(null)
         }
-      )
+        throw joinError
+      }
       const stale = round?.guard()
       if (stale) throw stale
       const installed = this.changeIdentity(membershipRevision, {
