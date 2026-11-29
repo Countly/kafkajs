@@ -900,8 +900,8 @@ module.exports = class Runner extends EventEmitter {
           error: error.message,
         })
       }
-      const refusal = ownership?.refusal(ownership.token())
-      if (refusal) {
+      if (ownership?.lost(ownership.token())) {
+        const refusal = ownership.refusal(ownership.token())
         const queued =
           this.rebalanceCoordinator.verdict?.error === refusal.cause
             ? this.rebalanceCoordinator.verdict
@@ -1220,7 +1220,7 @@ module.exports = class Runner extends EventEmitter {
     episode.invoked = true
     const group = this.consumerGroup
     const { ownership } = group
-    const lost = Boolean(ownership?.refusal(ownership.token()))
+    const lost = Boolean(ownership?.lost(ownership.token()))
     const deadlineAt = Math.min(
       performance.now() + group.rebalanceTimeout,
       operation?.deadlineAt ?? Infinity
@@ -2568,7 +2568,7 @@ module.exports = class Runner extends EventEmitter {
         error: error.message,
       })
     }
-    return Boolean(ownership?.refusal(ownership.token()))
+    return Boolean(ownership?.lost(ownership.token()))
   }
 
   /** Ends the admission-only stop of an eager listener round. @returns {void} */

@@ -1,7 +1,6 @@
 const Encoder = require('../../protocol/encoder')
 const { createGroupApiBroker } = require('./fixtures/groupApiHarness')
 const ClassicGroupProtocol = require('../../consumer/groupProtocol/classic')
-const ConsumerGroup = require('../../consumer/consumerGroup')
 const IdleWait = require('../../consumer/idleWait')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const apiKeys = require('../../protocol/requests/apiKeys')
@@ -193,8 +192,8 @@ describe('Broker > the protocol the coordinator reports', () => {
 
     /** @returns {object} a real round over a private idle wait, for a protocol call made directly */
     const realRound = () => {
-      const group = Object.create(ConsumerGroup.prototype)
-      Object.assign(group, {
+      const { createRoundOwner } = require('../../consumer/__tests__/fixtures/roundOwner')
+      const group = createRoundOwner({
         idleWait: new IdleWait(),
         rebalanceTimeout: 60000,
         cluster: { allowAutoTopicCreation: true },

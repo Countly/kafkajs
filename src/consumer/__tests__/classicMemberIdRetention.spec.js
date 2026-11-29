@@ -203,8 +203,8 @@ describe('Consumer > classic member id retention', () => {
             })
         })
     )
-    const group = Object.create(ConsumerGroup.prototype)
-    Object.assign(group, {
+    const { createRoundOwner } = require('./fixtures/roundOwner')
+    const group = createRoundOwner({
       groupMembership: protocol,
       idleWait: new IdleWait(),
       rebalanceTimeout: 60000,
@@ -329,8 +329,8 @@ describe('Consumer > classic member id retention', () => {
       const IdleWait = require('../idleWait')
       expect(typeof ConsumerGroup.prototype.beginRebalanceRound).toBe('function')
       const { protocol } = build()
-      const group = Object.create(ConsumerGroup.prototype)
-      Object.assign(group, {
+      const { createRoundOwner } = require('./fixtures/roundOwner')
+      const group = createRoundOwner({
         idleWait: new IdleWait(),
         rebalanceTimeout: 60000,
         cluster: {},
@@ -457,8 +457,8 @@ describe('Consumer > classic member id retention', () => {
       const IdleWait = require('../idleWait')
       expect(typeof ConsumerGroup.prototype.beginRebalanceRound).toBe('function')
       const { protocol, coordinator } = build()
-      const group = Object.create(ConsumerGroup.prototype)
-      Object.assign(group, {
+      const { createRoundOwner } = require('./fixtures/roundOwner')
+      const group = createRoundOwner({
         groupMembership: protocol,
         idleWait: new IdleWait(),
         rebalanceTimeout: 60000,

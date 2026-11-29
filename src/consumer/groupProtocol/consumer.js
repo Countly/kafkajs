@@ -297,6 +297,7 @@ module.exports = class ConsumerGroupProtocol {
     /** @type {{ localEpoch: number, byTopicId: Map<string, number[]> }|null} what the coordinator wants */
     this.membershipRevision = Symbol('membership')
     this.targetRevision = Symbol('target')
+    this.resultTargetRevisions = new WeakMap()
     this.immediateResolutionRevision = null
     this.resolutionInFlight = null
     this.target = null
@@ -318,6 +319,7 @@ module.exports = class ConsumerGroupProtocol {
     this.pendingResolved = null
 
     this.sentFields = new SentFields()
+    /** When the last heartbeat was admitted; 0 owes the next tick one at once (`withdrawOwned`). */
     this.lastRequestAt = 0
     this.immediatePending = false
     this.backoff = new HeartbeatBackoff(retry)
@@ -553,6 +555,19 @@ module.exports = class ConsumerGroupProtocol {
   }
 
   /**
+   * Whether a rebalance step result was superseded by a newer target before its apply published.
+   * @param {Object|null|undefined} result
+   * @returns {boolean}
+   */
+  isResultSuperseded(result) {
+    const revision =
+      result != null && typeof result === 'object'
+        ? this.resultTargetRevisions.get(result)
+        : undefined
+    return revision !== undefined && revision !== this.targetRevision
+  }
+
+  /**
    * The names a round's apply would keep from a target, or null when it keeps every resolvable
    * one. A client-pattern round pins the desired subscription and drops the rest; every other
    * subscription is widened with the assigned names before the apply.
@@ -617,7 +632,9 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     if (this.target == null) {
-      return { assignment: this.ownedAsObject(), userData: null }
+      const result = { assignment: this.ownedAsObject(), userData: null }
+      this.resultTargetRevisions.set(result, this.targetRevision)
+      return result
     }
 
     let isCurrent, resolved
@@ -637,6 +654,8 @@ module.exports = class ConsumerGroupProtocol {
     const stopped = round?.guard()
     if (stopped) throw stopped
     // Growth may have left names pending: what is applied and acknowledged is what remains.
+    const targetRevision = this.targetRevision
+    const targetLocalEpoch = this.target.localEpoch
     resolved = this.resolveFromCache(this.target)
     this.recordResolution(resolved)
     this.cluster.retireFirstAddTopics?.([
@@ -648,16 +667,27 @@ module.exports = class ConsumerGroupProtocol {
     // nothing never calls `setOwned` with a difference - so a subset that already equals what is
     // owned is acknowledged here, under the target's bumped local epoch.
     if (this.matchesOwned(resolved, this.eligibleTopics())) {
+      this.pendingResolved = null
+      const unacknowledged = this.localAssignment.localEpoch !== targetLocalEpoch
       this.adoptLocalAssignment(
-        this.target.localEpoch,
+        targetLocalEpoch,
         this.appliedSubsetOf(resolved, this.ownedPartitions)
       )
 
       if (this.state === RECONCILING) {
         this.acknowledge()
+      } else if (
+        this.ownership?.isWithheld &&
+        unacknowledged &&
+        canHandleNewAssignment(this.state)
+      ) {
+        this.transitionTo(RECONCILING)
+        this.acknowledge()
       }
 
-      return { assignment: this.ownedAsObject(), userData: null }
+      const result = { assignment: this.ownedAsObject(), userData: null }
+      this.resultTargetRevisions.set(result, targetRevision)
+      return result
     }
 
     // Owned partitions the subscription dropped while the target still names them: the apply
@@ -665,10 +695,12 @@ module.exports = class ConsumerGroupProtocol {
     if (this.state !== RECONCILING && canHandleNewAssignment(this.state)) {
       this.transitionTo(RECONCILING)
     }
-    this.pendingResolved = resolved
+    this.pendingResolved = { ...resolved, targetRevision }
     beforeSync()
 
-    return { assignment: resolved.assignment, userData: null }
+    const result = { assignment: resolved.assignment, userData: null }
+    this.resultTargetRevisions.set(result, targetRevision)
+    return result
   }
 
   /**
@@ -1189,6 +1221,13 @@ module.exports = class ConsumerGroupProtocol {
    * ordinary call returns false. Only the wire outcome is classified: a HEARTBEAT listener's throw,
    * of any value, is logged, and the guard is checked again after it before the success applies.
    *
+   * The frame is built at its write, from the member's state at that instant (`prepareAtWrite`), so
+   * it keeps its place in the connection's queue and states what the member owns when it leaves:
+   * a withdrawal while it waits is reported by the frame itself. What is remembered, the epoch an
+   * error is judged under and the "on generated" transition all belong to that written frame. A
+   * frame that failed before its write acknowledged nothing: its error is classified without an
+   * epoch and moves no state, except that a leave completes as it does without a coordinator.
+   *
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractHeartbeatRequestManager.java
    * @param {{ sendAllFields?: boolean, leaveEpoch?: number|null, guard?: () => Error|null,
    *   onAccepted?: () => void, fenced?: boolean }} options `guard` is the caller's pre-write and
@@ -1237,11 +1276,37 @@ module.exports = class ConsumerGroupProtocol {
       if (this.ownershipReplaced(ownershipToken) || !current()) return false
     }
 
-    const request = buildRequest(this, { sendAllFields, leaveEpoch })
+    /**
+     * One frame from the member's state at this instant. An epoch-0 frame always states every field.
+     * @returns {{ request: object, stateAtRequest: string, assignmentAtRequest: object }}
+     */
+    const frame = () => ({
+      request: buildRequest(this, {
+        sendAllFields: sendAllFields || (leaveEpoch == null && this.memberEpoch === 0),
+        leaveEpoch,
+      }),
+      stateAtRequest: this.state,
+      assignmentAtRequest: this.localAssignment,
+    })
+    const admitted = frame()
     if (leaveEpoch === -1 || leaveEpoch === -2) this.sentFields.reset()
-    const sentUnderEpoch = request.MemberEpoch
-    const stateAtRequest = this.state
-    const assignmentAtRequest = this.localAssignment
+    // The transport builds the frame it writes again at that instant, from the same live state, so
+    // a frame that waited in the queue states what the member owns at its write. `provisional`
+    // becomes `written` only when the connection reports the frame was handed to the socket
+    // (`onSent`), so a frame that fails before its write — framing error, queue collision,
+    // synchronous socket failure, or a transport that never built it — stamps no epoch and
+    // acknowledges nothing. A leave states no ownership, so it is written as admitted.
+    let provisional = null
+    let written = null
+    let answered = false
+    const prepareAtWrite = () => {
+      provisional = frame()
+      return toBrokerPayload(provisional.request)
+    }
+    const onSent = () => {
+      written = provisional
+      provisional = null
+    }
 
     this.lastRequestAt = Date.now()
     this.immediatePending = false
@@ -1251,9 +1316,11 @@ module.exports = class ConsumerGroupProtocol {
       let response
       try {
         response = await this.coordinator.consumerGroupHeartbeat({
-          ...toBrokerPayload(request),
+          ...toBrokerPayload(admitted.request),
+          ...(leaveEpoch == null && { prepareAtWrite, onSent }),
           ...(refusal && { guard: refusal }),
         })
+        answered = true
       } catch (error) {
         const owned =
           leaveEpoch == null
@@ -1275,22 +1342,25 @@ module.exports = class ConsumerGroupProtocol {
           return false
         }
 
+        // A frame never written carries no epoch the coordinator could have answered about.
+        if (!written) throw this.classifyHeartbeatError(error)
         const fencing = error.code === UNKNOWN_MEMBER_ID || error.code === FENCED_MEMBER_EPOCH
         // A fenced join is retried by the next LOST round at once; the backoff paces those joins.
-        if (fencing && sentUnderEpoch === 0) {
+        if (fencing && written.request.MemberEpoch === 0) {
           this.backoff.onFailedAttempt(Date.now(), MIN_FENCED_JOIN_BACKOFF_MS)
         }
 
-        throw this.classifyHeartbeatError(stampGeneration(error, sentUnderEpoch))
+        throw this.classifyHeartbeatError(stampGeneration(error, written.request.MemberEpoch))
       }
 
       if (!current()) return false
+      const { request } = written ?? admitted
       this.sentFields.remember(request)
       if (request.SubscribedTopicRegex !== undefined) {
         this.regexUpdated = false
       }
       this.backoff.reset()
-      this.emitHeartbeat(sentUnderEpoch)
+      this.emitHeartbeat(request.MemberEpoch)
       if (!current()) return false
 
       this.onSuccess(response)
@@ -1298,7 +1368,13 @@ module.exports = class ConsumerGroupProtocol {
       onAccepted?.()
       return true
     } finally {
-      if (leaveEpoch != null ? leaveOwned() : current()) {
+      // A leave completes whatever happened to its frame, as without a coordinator; an unwritten
+      // ordinary frame acknowledged nothing, so it moves no state. A successful response from a
+      // transport double that resolved without invoking `prepareAtWrite`/`onSent` stands for the
+      // admitted frame.
+      const sent = written ?? (answered || leaveEpoch != null ? admitted : null)
+      if (sent && (leaveEpoch != null ? leaveOwned() : current())) {
+        const { stateAtRequest, assignmentAtRequest } = sent
         this.onRequestGenerated({ leaveEpoch, stateAtRequest, assignmentAtRequest })
       }
     }
@@ -2073,22 +2149,28 @@ module.exports = class ConsumerGroupProtocol {
 
   /**
    * Widens `owned` to what was applied AND, when a reconciliation was under way, acknowledges it.
+   * Called only by a usable install, an empty one included.
    *
    * What is acknowledged is what was **applied**, which is not always what the step returned: the
    * apply legitimately drops topics the consumer is no longer subscribed to before it calls back
    * here. Acknowledging the returned set instead would tell the coordinator this member holds
    * partitions it does not, and the coordinator would never reassign them.
    *
-   * The state guard is required: the round also calls this with an empty set before the join of
-   * every lost round, when the member is fenced or stale and the acknowledging transition would be
-   * an illegal edge.
+   * Outside a reconciliation nothing is acknowledged, since no step result is owed.
    * @param {import('./interface').TopicPartitions[]} topicPartitions the set actually applied
    * @returns {void}
    */
   setOwned(topicPartitions) {
-    this.ownedPartitions = topicPartitions
-
     const resolved = this.pendingResolved
+    if (
+      this.ownership?.isWithheld &&
+      resolved?.targetRevision !== undefined &&
+      resolved.targetRevision !== this.targetRevision
+    ) {
+      return
+    }
+
+    this.ownedPartitions = topicPartitions
     this.pendingResolved = null
 
     if (this.state !== RECONCILING) {
@@ -2103,6 +2185,47 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     this.acknowledge()
+  }
+
+  /**
+   * Stops advertising ownership before the join of a round that gives everything up. It is not an
+   * apply: nothing is acknowledged, and a withheld member stays withheld (`GroupOwnership`).
+   * @returns {void}
+   */
+  clearOwnedForRejoin() {
+    this.ownedPartitions = []
+    this.pendingResolved = null
+  }
+
+  /**
+   * Gives up the whole owned set for a withheld assignment, without acknowledging anything. The
+   * owned partitions and the local assignment become empty under the same local epoch, so the next
+   * heartbeat reports no owned partitions, and the member epoch is kept. A step result not applied
+   * yet is dropped: only a later successful apply (`setOwned`) acknowledges the target.
+   *
+   * Until the next usable install (`GroupOwnership#isWithheld`), through any loss and rejoin, every
+   * heartbeat carries the empty owned set explicitly: the coordinator reads an omitted set as
+   * "unchanged" and, for partitions it later revokes, as still owned (Kafka 4.0.0 to 4.4.0
+   * `CurrentAssignmentBuilder#ownsRevokedPartitions`), so only the explicit empty set lets it
+   * complete a revocation before its rebalance timeout.
+   *
+   * A member in the group that still holds a target it no longer owns moves to RECONCILING, so an
+   * acknowledgement in flight cannot settle it as STABLE. When partitions were advertised, the
+   * interval since the last heartbeat counts as elapsed, so the next tick sends one in whatever
+   * in-group state the member is, also after a heartbeat in flight answers; an armed backoff still
+   * paces it. No round is asked for.
+   * @returns {void}
+   */
+  withdrawOwned() {
+    const advertised = this.localAssignment.byTopicId.size > 0
+    this.ownedPartitions = []
+    this.pendingResolved = null
+    this.localAssignment = { localEpoch: this.localAssignment.localEpoch, byTopicId: new Map() }
+    if (this.state !== STABLE && this.state !== RECONCILING && this.state !== ACKNOWLEDGING) return
+    if (this.needsReconciliation()) this.transitionTo(RECONCILING)
+    if (!advertised) return
+    this.lastRequestAt = 0
+    this.requestTick()
   }
 
   /**

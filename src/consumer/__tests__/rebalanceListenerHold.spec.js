@@ -1,4 +1,5 @@
 const SubscriptionState = require('../subscriptionState')
+const GroupOwnership = require('../groupOwnership')
 const Runner = require('../runner')
 const Batch = require('../batch')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
@@ -68,7 +69,12 @@ describe('admission holds against running handlers', () => {
       await runner.stop()
     }
   })
-  const round = () => ({ guard: () => null, wait: (work) => work(), retire: jest.fn() })
+  const round = (ownership) => ({
+    withholdSeq: ownership.withholdSeq,
+    guard: () => null,
+    wait: (work) => work(),
+    retire: jest.fn(),
+  })
   const batchOf = (topic, partition, offset) =>
     new Batch(topic, offset, {
       partition,
@@ -92,6 +98,7 @@ describe('admission holds against running handlers', () => {
       assignmentEpoch: 0,
       attach: jest.fn(),
       kind: 'classic',
+      ownership: new GroupOwnership(),
       subscriptionState: state,
       rebalanceHooks: { has: (name) => name === 'onPartitionsRevoked' },
       isAssigned: (t, p) => state.isAssigned(t, p),
@@ -113,7 +120,7 @@ describe('admission holds against running handlers', () => {
       connect: jest.fn(),
       joinAndSync: jest.fn(async () => ({ assignment: {} })),
       applyRebalanceResult: jest.fn(async () => ({ assignment: [], added: [], revoked: [] })),
-      beginRebalanceRound: jest.fn(round),
+      beginRebalanceRound: jest.fn(() => round(consumerGroup.ownership)),
       assigned: () => [],
       forgetOwnedPartitions: jest.fn(),
       clearStaleAssignmentPending: jest.fn(),
@@ -158,7 +165,10 @@ describe('admission holds against running handlers', () => {
   it.each(['orders', '__proto__'])(
     'a held key admits no queued batch but its running handler resolves and commits (%s)',
     async (topic) => {
-      const { runner, state, resolved, commits, entered, held } = await rig(topic, 'eachBatch')
+      const { runner, state, resolved, commits, entered, held, consumerGroup } = await rig(
+        topic,
+        'eachBatch'
+      )
       const running = runner.handleBatch(batchOf(topic, 0, 4))
       await settle()
       expect(entered).toEqual([[0, '4']])
@@ -176,7 +186,7 @@ describe('admission holds against running handlers', () => {
       const waiting = runner
         .waitForPartitions([{ topic, partitions: [0] }], {
           deadlineAt: performance.now() + 5000,
-          identity: { round: round(), membership: 0 },
+          identity: { round: round(consumerGroup.ownership), membership: 0 },
         })
         .then(() => {
           quiescent = true
@@ -198,7 +208,7 @@ describe('admission holds against running handlers', () => {
   )
 
   it('applies the same admission rule to eachMessage and keeps a retained handler independent', async () => {
-    const { runner, state, entered, held } = await rig('orders', 'eachMessage')
+    const { runner, state, entered, held, consumerGroup } = await rig('orders', 'eachMessage')
     const running = runner.handleBatch(batchOf('orders', 0, 4))
     await settle()
     state.hold([{ topic: 'orders', partitions: [0] }], {})
@@ -208,7 +218,7 @@ describe('admission holds against running handlers', () => {
     let waited = false
     const keep = runner.waitForPartitions([{ topic: 'orders', partitions: [1] }], {
       deadlineAt: performance.now() + 5000,
-      identity: { round: round(), membership: 0 },
+      identity: { round: round(consumerGroup.ownership), membership: 0 },
     })
     await keep
     waited = true

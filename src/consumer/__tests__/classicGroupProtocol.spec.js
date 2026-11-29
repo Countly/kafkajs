@@ -49,10 +49,11 @@ trackFixtures()
 /** Rounds the cases below begin, retired after each case. */
 const rounds = []
 
+const { createRoundOwner } = require('./fixtures/roundOwner')
+
 /** @returns {object} a real round over a private idle wait, for a protocol call made directly */
 const realRound = () => {
-  const group = Object.create(ConsumerGroup.prototype)
-  Object.assign(group, {
+  const group = createRoundOwner({
     idleWait: new IdleWait(),
     rebalanceTimeout: 60000,
     cluster: { allowAutoTopicCreation: true },
@@ -578,6 +579,77 @@ describe('Consumer > classic group protocol > the leader round guards', () => {
 
     protocol.resetGeneration()
 
+    expect(protocol.leaderId).toBeNull()
+    expect(protocol.groupProtocol).toBeNull()
+    expect(protocol.selectedAssigner).toBeNull()
+  })
+
+  it('empties owned partitions and advances the owned revision before assigner reset callbacks run, even when an assigner throws', () => {
+    const failure = new Error('assigner reset failed')
+    const observations = []
+    const first = {
+      name: 'first',
+      assign: async () => [],
+      onAssignment: jest.fn((assignment, meta) => {
+        observations.push({
+          assigner: 'first',
+          assignment,
+          meta,
+          owned: protocol.owned(),
+          ownedRevision: protocol.ownedRevision,
+        })
+        throw failure
+      }),
+    }
+    const second = {
+      name: 'second',
+      assign: async () => [],
+      onAssignment: jest.fn((assignment, meta) => {
+        observations.push({
+          assigner: 'second',
+          assignment,
+          meta,
+          owned: protocol.owned(),
+          ownedRevision: protocol.ownedRevision,
+        })
+      }),
+    }
+    const protocol = leader({ assigners: [first, second] })
+    protocol.generationId = 7
+    protocol.setOwned([{ topic: 'topic-a', partitions: [0, 1] }])
+    const revisionBefore = protocol.ownedRevision
+    expect(protocol.owned()).toEqual([{ topic: 'topic-a', partitions: [0, 1] }])
+
+    let thrown
+    try {
+      protocol.resetGeneration({ clearMemberId: true })
+    } catch (error) {
+      thrown = error
+    }
+
+    expect(thrown).toBe(failure)
+    expect(first.onAssignment).toHaveBeenCalledTimes(1)
+    expect(second.onAssignment).toHaveBeenCalledTimes(1)
+    expect(observations).toEqual([
+      {
+        assigner: 'first',
+        assignment: null,
+        meta: { generationId: -1, groupProtocol: null },
+        owned: [],
+        ownedRevision: revisionBefore + 1,
+      },
+      {
+        assigner: 'second',
+        assignment: null,
+        meta: { generationId: -1, groupProtocol: null },
+        owned: [],
+        ownedRevision: revisionBefore + 1,
+      },
+    ])
+    expect(protocol.owned()).toEqual([])
+    expect(protocol.ownedRevision).toBe(revisionBefore + 1)
+    expect(protocol.generationId).toBeNull()
+    expect(protocol.memberId).toBeNull()
     expect(protocol.leaderId).toBeNull()
     expect(protocol.groupProtocol).toBeNull()
     expect(protocol.selectedAssigner).toBeNull()
