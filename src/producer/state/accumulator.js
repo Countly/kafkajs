@@ -5,6 +5,7 @@ const {
   KafkaJSApplicationRecoverableError,
   KafkaJSDeliveryTimeout,
   KafkaJSInvalidConfigurationError,
+  KafkaJSNonRetriableError,
   KafkaJSRecordTooLargeError,
   KafkaJSProducerClosedError,
 } = require('../../errors')
@@ -649,6 +650,19 @@ const outcomeOf = (error) => {
 }
 
 /**
+ * A failure's `cause`, read safely so a throwing accessor never interrupts settlement.
+ * @param {*} error
+ * @returns {*}
+ */
+const causeOf = (error) => {
+  try {
+    return error?.cause
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * One `append()`: settles once every share of its records - one per batch carrying some of them -
  * has settled, resolving with one `RecordMetadata` per partition, by topic, then partition, or
  * rejecting with the first error any share failed with, whatever value that is (`null` and
@@ -764,18 +778,34 @@ class AppendedSend {
   }
 
   /**
-   * The first failure, said `'unsent'`, as `outcome: 'unknown'` for a send some of whose records
-   * may have been written; the failure itself when it cannot be read or rebuilt.
-   * @returns {*}
+   * The first failure, said `'unsent'`, widened to `outcome: 'unknown'` for a send some of whose
+   * records may have been written. Falls back to a producer-owned error with `outcome: 'unknown'`
+   * and the original failure as `cause` whenever reading `message` throws, invoking the
+   * constructor throws, or the rebuilt error does not reflect `outcome === 'unknown'` and `cause`.
+   * @returns {Error}
    */
   #widened() {
     const error = this.#error
+    let detail = ''
     try {
-      const message = `Some records of this send may have been written: ${error.message}`
-      return new error.constructor(message, { cause: error, outcome: 'unknown' })
+      detail = error.message
     } catch {
-      return error
+      detail = ''
     }
+    const message = detail
+      ? `Some records of this send may have been written: ${detail}`
+      : 'Some records of this send may have been written'
+    try {
+      const rebuilt = new error.constructor(message, { cause: error, outcome: 'unknown' })
+      if (outcomeOf(rebuilt) === 'unknown' && causeOf(rebuilt) === error) {
+        return rebuilt
+      }
+    } catch {
+      // Fall through to a producer-owned error so the caller never sees a stale `'unsent'` outcome.
+    }
+    const fallback = new KafkaJSNonRetriableError(message, { cause: error })
+    fallback.outcome = 'unknown'
+    return fallback
   }
 }
 
@@ -972,8 +1002,10 @@ class PendingSend {
    * @param {Deadline} deadline the send's delivery deadline, counted from the public call
    * @param {{ holdTopic(topic: string): void, releaseTopic(topic: string): void }} pinner the
    *   producer cluster's topic pins, which keep its topics' metadata while the shell is charged
+   * @param {?{ error: ?Error, add: Function, delete: Function }} [abortSignal=null] optional
+   *   transaction-owned abort signal captured at send entry
    */
-  constructor(records, deadline, pinner) {
+  constructor(records, deadline, pinner, abortSignal = null) {
     /** @type {?{ topic: string, messages: object[] }[]} `null` once the send has settled or joined */
     this.records = records
     this.deadline = deadline
@@ -1008,6 +1040,10 @@ class PendingSend {
      * nothing; set at that call, cleared when an attempt starts
      */
     this.refused = false
+    /** @type {?{ error: ?Error, add: Function, delete: Function }} */
+    this.abort = abortSignal
+    /** @type {?(() => void)} detaches this send from `abort` when it leaves `#holders` */
+    this.unwatchAbort = null
   }
 
   /**
@@ -1473,6 +1509,8 @@ class Accumulator {
    * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
    * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
    * @param {() => void} [request.onAdmitted] commits a send option once a reservation is granted
+   * @param {?{ error: ?Error, add: Function, delete: Function }} [request.abortSignal] optional
+   *   transaction-owned abort signal captured at send entry
    * @returns {Promise<object[]>}
    * @throws {KafkaJSInvalidConfigurationError} for a record the encoder cannot write; nothing is
    *   queued
@@ -1492,6 +1530,7 @@ class Accumulator {
     generation = this.#getGeneration(),
     prepared = false,
     onAdmitted,
+    abortSignal = null,
   }) {
     if (!prepared) {
       for (const { topic, messages } of topicMessages) {
@@ -1503,10 +1542,14 @@ class Accumulator {
     }
 
     if (!prepared) generation?.check()
+    if (abortSignal?.error != null) {
+      throw abortSignal.error
+    }
     const send = new PendingSend(
       topicMessages,
       new Deadline(startedAt, this.#deadline),
-      this.#pinner
+      this.#pinner,
+      abortSignal
     )
     if (send.deadline.remaining() === 0) {
       throw this.#expired(this.#timedOut(send))
@@ -1521,12 +1564,16 @@ class Accumulator {
     try {
       this.#assertFits(topicMessages, compression, codec)
       const charge = chargeOf(topicMessages, this.#admission.capacity)
-      const granted = this.#admission.acquire(charge.total, send.deadline)
-      reservation = granted instanceof Promise ? this.#granted(await granted, generation) : granted
+      const granted = this.#admission.acquire(charge.total, send.deadline, abortSignal)
+      reservation =
+        granted instanceof Promise ? this.#granted(await granted, generation, abortSignal) : granted
       send.admit(reservation, charge)
       if (onAdmitted) {
         onAdmitted()
         generation?.check()
+        if (abortSignal?.error != null) {
+          throw abortSignal.error
+        }
       }
     } catch (error) {
       send.records = null
@@ -1536,24 +1583,30 @@ class Accumulator {
       send.untrack()
       this.#end()
       this.#order.passed(send)
-      throw this.#expired(error)
+      throw abortSignal !== null && error === abortSignal.error ? error : this.#expired(error)
     }
     return this.#hold(send, { acks, timeout, compression, codec })
   }
 
   /**
-   * A reservation granted after a wait, unless the producer closed meanwhile: then it is given
-   * back and the send is refused as never sent.
+   * A reservation granted after a wait, unless the producer closed or its transaction aborted
+   * meanwhile: then it is given back and the send is refused as never sent.
    * @param {import('./admission').Reservation} reservation
+   * @param {import('../generation')} [lifecycle]
+   * @param {?{ error: ?Error }} [abortSignal]
    * @returns {import('./admission').Reservation}
    * @throws {KafkaJSProducerClosedError} `outcome: 'unsent'`, when the lifecycle closed
    * @throws {KafkaJSApplicationRecoverableError} the exact armed error when initial fencing
    *   revoked the lifecycle before the admission continuation resumed
    */
-  #granted(reservation, lifecycle) {
+  #granted(reservation, lifecycle, abortSignal) {
     if (lifecycle?.closed) {
       reservation.releaseAll()
       throw this.#closedError(lifecycle, 'The producer was closed before admission completed')
+    }
+    if (abortSignal?.error != null) {
+      reservation.releaseAll()
+      throw abortSignal.error
     }
     return reservation
   }
@@ -1596,6 +1649,23 @@ class Accumulator {
   }
 
   /**
+   * Takes every entry out of `#outbox` (queued and transferring) and marks each cancelled so an
+   * active send-path transfer will abort before registering. Returns the entry objects without
+   * spreading their batch arrays into call arguments.
+   * @param {Error} error
+   * @returns {object[]}
+   */
+  #takeOutbox(error) {
+    const entries = []
+    for (let entry = this.#outbox.shift(); entry !== undefined; entry = this.#outbox.shift()) {
+      entry.state = 'cancelled'
+      entry.error = error
+      entries.push(entry)
+    }
+    return entries
+  }
+
+  /**
    * Rejects every send still waiting for its partitions and every batch that has not left this
    * accumulator, with `outcome: 'unsent'`, and clears their timers. Admission waiters are
    * cancelled by their `Admission`; a held assignment keeps its send's shell until it returns.
@@ -1605,14 +1675,13 @@ class Accumulator {
    * @returns {void}
    */
   forceClose(surfaced) {
-    /** @type {PendingBatch[]} the batches waiting for their request, in hand-off order, then pending */
-    const refused = []
-    for (let entry = this.#outbox.shift(); entry !== undefined; entry = this.#outbox.shift()) {
-      refused.push(...entry.batches)
-    }
-    for (const batch of this.#pending.values()) {
-      refused.push(batch)
-    }
+    const closeError =
+      surfaced ??
+      new KafkaJSProducerClosedError('The producer was closed before sending', {
+        outcome: 'unsent',
+      })
+    const entries = this.#takeOutbox(closeError)
+    const pending = [...this.#pending.values()]
     this.#pending.clear()
     this.#order.clear()
     for (let send = this.#holders.peek(); send !== undefined; send = this.#holders.peek()) {
@@ -1627,14 +1696,19 @@ class Accumulator {
           )
       )
     }
-    for (const batch of refused) {
+    for (const entry of entries) {
+      for (const batch of entry.batches) {
+        this.#refuse(batch, surfaced)
+      }
+    }
+    for (const batch of pending) {
       this.#refuse(batch, surfaced)
     }
     this.#checkIdle()
   }
 
   /**
-   * Rejects a batch that never left this accumulator, for a forced close, and retires it.
+   * Rejects a batch that never left this accumulator, for a forced close or abort, and retires it.
    * @param {PendingBatch} batch
    * @param {Error} [surfaced] what its sends reject with instead of `outcome: 'unsent'`
    * @returns {void}
@@ -1651,16 +1725,25 @@ class Accumulator {
   }
 
   /**
-   * Refuses every send whose join is under way and has not been published: each rejects with
-   * `error`, and none of its records joins a batch. A transaction's abort calls it before it drops
-   * the queued batches, so a send whose join a record accessor interrupted with that abort is
-   * dropped with them rather than written after it. Joins that begin later are not refused.
+   * Refuses every send whose join is under way and has not been published, and cancels every
+   * outbox entry not yet registered with the send path: each rejects with `error`, and none of its
+   * records joins a batch or registers with the sequencer. A transaction's abort calls it before
+   * it drops the queued batches. Joins that begin later are not refused by `#sweep`.
    * @param {Error} error
    * @returns {void}
    */
   abortJoins(error) {
     this.#sweep.error = error
     this.#sweep = { error: null }
+    const entries = this.#takeOutbox(error)
+    for (const entry of entries) {
+      for (const batch of entry.batches) {
+        this.#refuse(batch, error)
+      }
+    }
+    if (entries.length > 0) {
+      this.#checkIdle()
+    }
   }
 
   /**
@@ -1711,6 +1794,19 @@ class Accumulator {
       send.resolve = resolve
       send.options = options
       this.#register(send)
+      if (send.abort !== null) {
+        if (send.abort.error !== null) {
+          this.#settleHolder(send, send.abort.error, true)
+          return
+        }
+        const onAbort = (error) => {
+          if (!send.settled) {
+            this.#settleHolder(send, error, true)
+          }
+        }
+        send.unwatchAbort = () => send.abort.delete(onAbort)
+        send.abort.add(onAbort)
+      }
 
       send.pin()
       let assigned
@@ -1791,6 +1887,8 @@ class Accumulator {
     }
 
     send.settled = true
+    send.unwatchAbort?.()
+    send.unwatchAbort = null
     send.records = null
     send.entries = null
     send.reject = null
@@ -1907,6 +2005,9 @@ class Accumulator {
    *   whatever reading a record, `chunkCapacity`, `lingers` or `holds` throws
    */
   #join(entries, { acks, timeout, compression, codec, createdAt }, holder, resolve, reject) {
+    if (holder.abort?.error != null) {
+      throw holder.abort.error
+    }
     const lifecycle = this.#getGeneration()
     const sweep = this.#sweep
     const flushes = this.#flushes
@@ -1934,6 +2035,9 @@ class Accumulator {
       this.#plan(joined, full.length > 0 || this.#linger === 0, createdAt)
       if (lifecycle?.closed) {
         throw this.#closedError(lifecycle, 'The producer was closed before the send joined a batch')
+      }
+      if (holder.abort?.error != null) {
+        throw holder.abort.error
       }
       if (sweep.error !== null) {
         throw sweep.error
@@ -2308,6 +2412,9 @@ class Accumulator {
     this.#handOn(batches)
     const outgoing = [...this.#outbox]
     this.#dispatch()
+    if (outgoing.some(({ sent }) => sent === null)) {
+      await Promise.resolve()
+    }
     await Promise.all(outgoing.map(({ sent }) => sent))
   }
 
@@ -2548,7 +2655,7 @@ class Accumulator {
       shared = batches[i].options === batches[0].options
     }
     if (shared) {
-      this.#outbox.push({ batches, sent: null })
+      this.#outbox.push({ batches, sent: null, state: 'queued', error: null })
       return
     }
     /** @type {Map<string, PendingBatch[]>} */
@@ -2562,42 +2669,91 @@ class Accumulator {
       }
     }
     for (const group of groups.values()) {
-      this.#outbox.push({ batches: group, sent: null })
+      this.#outbox.push({ batches: group, sent: null, state: 'queued', error: null })
     }
   }
 
   /**
-   * Sends what waits in `#outbox`, oldest entry first, taking each entry out only as its request
-   * begins. A request that flushes or closes the producer meanwhile hands on or refuses the rest
-   * itself, in the same order, and this loop then finds nothing left.
+   * Sends what waits in `#outbox`, oldest entry first, keeping the head visible and cancellable
+   * until the send path synchronously registers it. If a nested flush runs while the head is still
+   * transferring, this loop returns without letting newer entries register ahead of it; once the
+   * outer transfer finishes, the outer loop continues with the entries behind it in FIFO order.
    * @returns {void}
    */
   #dispatch() {
-    for (let entry = this.#outbox.shift(); entry !== undefined; entry = this.#outbox.shift()) {
-      entry.sent = this.#send(entry.batches)
+    while (this.#outbox.size > 0) {
+      const entry = this.#outbox.peek()
+      if (entry.state !== 'queued') {
+        return
+      }
+      entry.state = 'transferring'
+      entry.sent = this.#send(entry)
+      if (this.#outbox.peek() === entry) {
+        this.#outbox.shift()
+        if (entry.state === 'transferring') {
+          entry.state = 'registered'
+        }
+      }
     }
   }
 
   /**
-   * Sends batches that share their options. A failure of the call itself - one that settled no
-   * batch, whether the send path threw or rejected - rejects every settler that is still waiting,
-   * so a hand-off never throws into the join or timer that made it. A send path that throws took
-   * none of the batches, so they retire here; one that rejects took them and retires them itself.
-   * @param {PendingBatch[]} batches
+   * Sends batches that share their options. Passes a `transfer` handle whose synchronous
+   * `register()` is the ownership boundary: until `register()` runs, `entry` remains at the head
+   * of `#outbox` so forced close and transaction abort can cancel it cleanly. A failure of the
+   * call itself - one that settled no batch, whether the send path threw or rejected - rejects
+   * every settler that is still waiting, so a hand-off never throws into the join or timer that
+   * made it. A send path that throws before registering took none of the batches, so they retire
+   * here; one that registered or rejected took them and retires them itself.
+   * @param {{ batches: PendingBatch[], sent: ?Promise<void>, state: string, error: ?Error }} entry
    * @returns {Promise<void>} never rejects
    */
-  #send(batches) {
+  #send(entry) {
+    const { batches } = entry
     const [{ acks, timeout, compression, codec }] = batches
+    const transfer = {
+      register: () => {
+        if (entry.state !== 'transferring') {
+          return false
+        }
+        entry.state = 'registered'
+        if (this.#outbox.peek() === entry) {
+          this.#outbox.shift()
+        }
+        return true
+      },
+    }
     let sent
     try {
-      sent = this.#sendPartitioned({ acks, timeout, compression, codec, batches })
+      sent = this.#sendPartitioned({ acks, timeout, compression, codec, batches, transfer })
     } catch (error) {
-      batches.forEach((batch) => batch.retire())
+      if (entry.state === 'cancelled') {
+        return Promise.resolve()
+      }
+      if (entry.state === 'transferring') {
+        entry.state = 'registered'
+        if (this.#outbox.peek() === entry) {
+          this.#outbox.shift()
+        }
+        batches.forEach((batch) => batch.retire())
+      }
       sent = Promise.reject(error)
+    }
+    if (entry.state === 'cancelled') {
+      return Promise.resolve()
+    }
+    if (this.#outbox.peek() === entry) {
+      this.#outbox.shift()
+      if (entry.state === 'transferring') {
+        entry.state = 'registered'
+      }
     }
     return sent.then(
       () => {},
       (error) => {
+        if (entry.state === 'cancelled') {
+          return
+        }
         for (const batch of batches) {
           for (const settler of batch.settlers) {
             settler.reject(error)

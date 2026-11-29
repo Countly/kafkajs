@@ -142,6 +142,9 @@ module.exports = ({
       if (error === null) {
         return sendPath().sendPartitioned(request)
       }
+      if (request.transfer && !request.transfer.register()) {
+        return Promise.resolve()
+      }
       request.batches.forEach((batch) => batch.retire())
       return Promise.reject(error)
     },
@@ -269,13 +272,14 @@ module.exports = ({
    * @param {SendBatchRequest} request
    * @param {(() => ?Error)|undefined} refusal
    * @param {(operation: Promise<object[]>) => Promise<object[]>} [track]
+   * @param {object} [abortSignal]
    * @returns {Promise}
    */
-  const sendBatchBy = async (request, refusal, track) => {
+  const sendBatchBy = async (request, refusal, track, abortSignal) => {
     // The delivery deadline counts from here, the option reads included.
     const startedAt = Date.now()
     const generation = getGeneration()
-    return produce(startedAt, request, false, generation, refusal, track)
+    return produce(startedAt, request, false, generation, refusal, track, abortSignal)
   }
 
   /**
@@ -320,12 +324,13 @@ module.exports = ({
    *   conversions, the records' getters) and before anything changes: the error the send is
    *   refused with, or null
    * @param {(operation: Promise<object[]>) => Promise<object[]>} [track]
+   * @param {object} [abortSignal]
    * @returns {Promise<object[]>}
    * @throws {Error} whatever a getter or conversion threw, or what `refusal` returned for a
    *   completed capture, or the refusal of the topic, the records, the `acks` rule or the
    *   connection status, which includes a producer a conversion has closed
    */
-  const produce = (startedAt, request, single, generation, refusal, track) => {
+  const produce = (startedAt, request, single, generation, refusal, track, abortSignal) => {
     if (request == null) {
       const refused = refusal?.() ?? null
       if (refused !== null) {
@@ -410,6 +415,7 @@ module.exports = ({
       generation,
       prepared: true,
       onAdmitted: disablesIdempotence ? downgrade : undefined,
+      abortSignal,
     })
     return track ? track(delivery) : delivery
   }
@@ -438,12 +444,13 @@ module.exports = ({
    * @param {ProduceRequest} request
    * @param {(() => ?Error)|undefined} refusal see `produce`
    * @param {(operation: Promise<object[]>) => Promise<object[]>} [track]
+   * @param {object} [abortSignal]
    * @returns {Promise}
    */
-  const sendBy = async (request, refusal, track) => {
+  const sendBy = async (request, refusal, track, abortSignal) => {
     const startedAt = Date.now()
     const generation = getGeneration()
-    return produce(startedAt, request, true, generation, refusal, track)
+    return produce(startedAt, request, true, generation, refusal, track, abortSignal)
   }
 
   /**
@@ -453,14 +460,15 @@ module.exports = ({
    * @param {(method: 'send'|'sendBatch') => ?Error} refusal the error the named send must be
    *   refused with now, or null
    * @param {(operation: Promise<object[]>) => Promise<object[]>} track accepted sends
+   * @param {object} [abortSignal] transaction-owned abort signal for accepted sends
    * @returns {{ send: (request: ProduceRequest) => Promise, sendBatch: (request: SendBatchRequest) => Promise }}
    */
-  const sendersWith = (refusal, track) => {
+  const sendersWith = (refusal, track, abortSignal) => {
     const sendRefusal = () => refusal('send')
     const sendBatchRefusal = () => refusal('sendBatch')
     return {
-      send: (request) => sendBy(request, sendRefusal, track),
-      sendBatch: (request) => sendBatchBy(request, sendBatchRefusal, track),
+      send: (request) => sendBy(request, sendRefusal, track, abortSignal),
+      sendBatch: (request) => sendBatchBy(request, sendBatchRefusal, track, abortSignal),
     }
   }
 

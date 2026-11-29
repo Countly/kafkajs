@@ -122,6 +122,9 @@ class Admission {
    * first served.
    * @param {number} bytes the send's charge
    * @param {import('../deadline').Deadline} deadline the send's delivery deadline
+   * @param {{ error: ?Error, add: (fn: (error: Error) => void) => void,
+   *   delete: (fn: (error: Error) => void) => void }} [abortSignal] optional transaction-owned
+   *   abort signal that cancels a waiting send before it acquires buffer space
    * @returns {Reservation|Promise<Reservation>} a reservation when it is granted at once, else a
    *   promise of one, which rejects when the wait runs out
    * @throws {KafkaJSRecordTooLargeError} `bytes` above `capacity`; nothing waits
@@ -130,7 +133,10 @@ class Admission {
    * @throws {KafkaJSDeliveryTimeout} `outcome: 'unsent'`, when the deadline has passed and the send
    *   would have to wait
    */
-  acquire(bytes, deadline) {
+  acquire(bytes, deadline, abortSignal = null) {
+    if (abortSignal?.error != null) {
+      throw abortSignal.error
+    }
     if (bytes > this.#capacity) {
       throw new KafkaJSRecordTooLargeError(
         `A send of ${bytes} bytes can never fit in bufferMemory (${this.#capacity} bytes)`,
@@ -157,9 +163,23 @@ class Admission {
     }
 
     return new Promise((resolve, reject) => {
-      const waiter = { bytes, since: Date.now(), timer: null, resolve, reject }
+      const waiter = { bytes, since: Date.now(), timer: null, resolve, reject, detach: null }
+      if (abortSignal != null) {
+        const onAbort = (error) => {
+          if (!this.#waiters.remove(waiter)) return
+          clearTimeout(waiter.timer)
+          waiter.detach = null
+          this.#waitingBytes -= bytes
+          reject(error)
+          this.#grant()
+        }
+        waiter.detach = () => abortSignal.delete(onAbort)
+        abortSignal.add(onAbort)
+      }
       waiter.timer = setTimeout(() => {
         this.#waiters.remove(waiter)
+        waiter.detach?.()
+        waiter.detach = null
         this.#waitingBytes -= bytes
         reject(this.#refusal(byDeadline, bytes, deadline, Date.now() - waiter.since))
         this.#grant()
@@ -178,6 +198,8 @@ class Admission {
     while (this.#waiters.size > 0) {
       const waiter = this.#waiters.shift()
       clearTimeout(waiter.timer)
+      waiter.detach?.()
+      waiter.detach = null
       this.#waitingBytes -= waiter.bytes
       waiter.reject(error)
     }
@@ -216,6 +238,8 @@ class Admission {
     ) {
       this.#waiters.shift()
       clearTimeout(waiter.timer)
+      waiter.detach?.()
+      waiter.detach = null
       this.#waitingBytes -= waiter.bytes
       this.#used += waiter.bytes
       waiter.resolve(new Reservation(waiter.bytes, this.#give))

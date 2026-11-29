@@ -4169,6 +4169,7 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
   const joining = ({
     linger = LINGER,
     batchSize = BATCH_SIZE,
+    capacity = 1048576,
     partition = byMessage,
     lingers,
     leaderOf,
@@ -4177,10 +4178,11 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     getGeneration,
     handOff = () => {},
   } = {}) => {
-    const admission = new Admission({ capacity: 1048576, maxBlockMs: 0 })
+    const admission = new Admission({ capacity, maxBlockMs: 0 })
     const generation = new Generation()
     const requests = []
-    const sendPartitioned = jest.fn(async ({ batches }) => {
+    const sendPartitioned = jest.fn(async ({ batches, transfer }) => {
+      transfer?.register()
       handOff(batches)
       requests.push(
         batches.map(({ topic, partition: id, messages }) => ({
@@ -4844,7 +4846,8 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
       let nested = null
       const fixture = joining(options)
       const { accumulator, admission, sendPartitioned } = fixture
-      sendPartitioned.mockImplementation(async ({ batches }) => {
+      sendPartitioned.mockImplementation(async ({ batches, transfer }) => {
+        transfer?.register()
         handed.push(batches.map(({ messages }) => messages.map(({ value }) => value)))
         if (handed.length === 1) {
           nested = watch(accumulator.flush())
@@ -5400,5 +5403,423 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(countersOf(admission)).toEqual(quiescent(admission))
     expect([...pins]).toEqual([])
     await producer.disconnect()
+  })
+
+  /**
+   * Runs `body` with an `async_hooks` promise-init hook that invokes `onInit` once, the first time
+   * a Promise is created while `sendPartitioned` is on the call stack (before synchronous
+   * send-path registration). Always disables the hook on exit.
+   * @param {() => void} onInit
+   * @param {() => Promise<void>} body
+   * @returns {Promise<boolean>} whether the hook fired
+   */
+  const onSendPromiseInit = async (onInit, body) => {
+    const asyncHooks = require('async_hooks')
+    let fired = false
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('sendPartitioned')) return
+        fired = true
+        hook.disable()
+        onInit()
+      },
+    })
+    hook.enable()
+    try {
+      await body()
+    } finally {
+      hook.disable()
+    }
+    return fired
+  }
+
+  /**
+   * A cluster with topic pin accounting for real-producer witnesses.
+   * @param {number} [partitions=1]
+   * @returns {{ cluster: object, pins: Map<string, number> }}
+   */
+  const pinnedCluster = (partitions = 1) => {
+    const cluster = createFakeCluster({ partitions })
+    const pins = new Map()
+    cluster.holdTopic = (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1)
+    cluster.releaseTopic = (topic) =>
+      pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1)
+    return { cluster, pins }
+  }
+
+  test('a flush from synchronous promise init before enqueue keeps a displaced batch ahead of the newer batch of the same partition', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const captured = []
+    const originalProduce = cluster.broker.produce
+    cluster.broker.produce = jest.fn(async (request) => {
+      captured.push(takeSent(request))
+      return originalProduce(request)
+    })
+    const { producer, admission } = bufferedProducer({
+      cluster,
+      idempotent: true,
+      linger: 60000,
+      batchSize: 3,
+    })
+    await producer.connect()
+
+    const firstPromise = producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'a' }] })
+    const first = watch(firstPromise)
+    await flushAll()
+
+    let nestedFlushPromise = null
+    let nestedFlush = null
+    let secondPromise = null
+    let second = null
+    const fired = await onSendPromiseInit(
+      () => {
+        nestedFlushPromise = producer.flush()
+        nestedFlush = watch(nestedFlushPromise)
+      },
+      async () => {
+        secondPromise = producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'bbb' }] })
+        second = watch(secondPromise)
+        await flushAll()
+      }
+    )
+    await Promise.all([firstPromise, secondPromise, nestedFlushPromise])
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('fulfilled')
+    expect(second.state).toBe('fulfilled')
+    expect(nestedFlush.state).toBe('fulfilled')
+    const wireBatches = (await Promise.all(captured.map((item) => item.read()))).flatMap((list) =>
+      list.map(({ firstSequence, records: batchRecords }) => ({
+        firstSequence,
+        values: batchRecords.map(({ value }) => value.toString()),
+      }))
+    )
+    expect(wireBatches).toEqual([
+      { firstSequence: 0, values: ['a'] },
+      { firstSequence: 1, values: ['bbb'] },
+    ])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test('a transaction abort from synchronous promise init before enqueue cancels the active transfer and writes nothing', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      batchSize: 3,
+    })
+
+    const first = watch(
+      transaction.send({ topic: TOPIC, messages: [{ partition: 0, value: 'a' }] })
+    )
+    await flushAll()
+
+    let abortedPromise = null
+    let second = null
+    const fired = await onSendPromiseInit(
+      () => {
+        abortedPromise = transaction.abort()
+      },
+      async () => {
+        second = watch(
+          transaction.send({ topic: TOPIC, messages: [{ partition: 0, value: 'bbb' }] })
+        )
+        await flushAll()
+      }
+    )
+    await abortedPromise
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(second.state).toBe('rejected')
+    expect(second.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn.mock.calls[0][0]).toMatchObject({ transactionResult: false })
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test.each([
+    ['idempotent', true],
+    ['plain', false],
+  ])(
+    'a forced close from synchronous promise init before enqueue on the %s path refuses both batches unsent and writes nothing',
+    async (_, idempotent) => {
+      clock()
+      const { cluster, pins } = pinnedCluster(1)
+      const { producer, admission } = bufferedProducer({
+        cluster,
+        idempotent,
+        linger: 60000,
+        batchSize: 3,
+      })
+      await producer.connect()
+
+      const first = watch(producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'a' }] }))
+      await flushAll()
+
+      let disconnected = null
+      let second = null
+      const fired = await onSendPromiseInit(
+        () => {
+          disconnected = producer.disconnect({ timeout: 0 })
+        },
+        async () => {
+          second = watch(
+            producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'bbb' }] })
+          )
+          await flushAll()
+        }
+      )
+      await disconnected
+      await flushAll()
+
+      expect(fired).toBe(true)
+      expect(first.state).toBe('rejected')
+      expect(first.value).toBeInstanceOf(KafkaJSProducerClosedError)
+      expect(first.value).toMatchObject({ outcome: 'unsent' })
+      expect(second.state).toBe('rejected')
+      expect(second.value).toBeInstanceOf(KafkaJSProducerClosedError)
+      expect(second.value).toMatchObject({ outcome: 'unsent' })
+      expect(cluster.broker.produce).not.toHaveBeenCalled()
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+      expect([...pins]).toEqual([])
+    }
+  )
+
+  test("an initial record getter that aborts the send's own transaction refuses the send with nothing written, charged or pinned", async () => {
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({ cluster })
+
+    let ended = null
+    const record = {}
+    Object.defineProperty(record, 'value', {
+      enumerable: true,
+      get() {
+        ended ??= transaction.abort()
+        return 'a'
+      },
+    })
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [record] }))
+    await flushAll()
+
+    expect(ended).toBeInstanceOf(Promise)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    await ended
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test("a custom partitioner that directly aborts the send's own transaction drops the send with nothing written, charged or pinned", async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    let ended = null
+    const fixture = await transactionalProducer({
+      cluster,
+      createPartitioner: () => () => {
+        ended ??= fixture.transaction.abort()
+        return 0
+      },
+    })
+    const { producer, admission, transaction } = fixture
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+
+    expect(ended).toBeInstanceOf(Promise)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(sent.value.message).toBe(
+      'The transaction was aborted while this batch was waiting to be sent'
+    )
+    await ended
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test("a custom partitioner that directly commits the send's own transaction waits for the send to write and commits it", async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    let ended = null
+    const fixture = await transactionalProducer({
+      cluster,
+      createPartitioner: () => () => {
+        ended ??= fixture.transaction.commit()
+        return 0
+      },
+    })
+    const { producer, admission, transaction, release } = fixture
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+
+    expect(ended).toBeInstanceOf(Promise)
+    expect(sent.state).toBe('pending')
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+    await release()
+    await ended
+    expect(sent.state).toBe('fulfilled')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn.mock.calls[0][0]).toMatchObject({ transactionResult: true })
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test('a transaction abort cancels an accepted send waiting for buffer space before it acquires memory or writes', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
+    expect(first.state).toBe('pending')
+    expect(waiting.state).toBe('pending')
+
+    await transaction.abort()
+    await flushAll()
+
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test('a forced close from the first request of a wide mixed-option flush refuses a large second group without call-argument spreading', async () => {
+    clock()
+    const WIDE_COUNT = 150000
+    let closing = true
+    const fixture = joining({
+      linger: 0,
+      batchSize: 1024,
+      capacity: 1024 * 1024 * 1024,
+      partition: async ({ records }) =>
+        records.flatMap(({ topic, messages }) =>
+          messages.map((message) => ({ topic, partition: message.partition, messages: [message] }))
+        ),
+      handOff: () => {
+        if (!closing) return
+        closing = false
+        forceClosed(fixture)
+      },
+    })
+    const { accumulator, admission, sendPartitioned } = fixture
+
+    const first = watch(append(accumulator, [{ partition: 0, value: 'a' }], { acks: 1 }))
+    const wide = Array.from({ length: WIDE_COUNT }, (_, index) => ({
+      partition: index + 1,
+      value: '',
+    }))
+    const second = watch(append(accumulator, wide))
+    await flushAll()
+
+    expect(first.state).toBe('fulfilled')
+    expect(first.value).toEqual([metadataOf(0, '100')])
+    expect(second.state).toBe('rejected')
+    expect(second.value).toBeInstanceOf(KafkaJSProducerClosedError)
+    expect(second.value).toMatchObject({ outcome: 'unsent' })
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a partial write whose unsent failure has a throwing message getter rejects with a producer-owned unknown-outcome error keeping it as cause', async () => {
+    clock()
+    const failure = { outcome: 'unsent' }
+    Object.defineProperty(failure, 'message', {
+      get() {
+        throw new Error('message read failed')
+      },
+    })
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(failure))
+      batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+      batches.forEach((batch) => batch.retire())
+    })
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(sent.value.outcome).toBe('unknown')
+    expect(sent.value.cause).toBe(failure)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a partial write whose unsent failure constructor ignores options rejects with a producer-owned unknown-outcome error keeping it as cause', async () => {
+    clock()
+    class IgnoresOptionsError extends Error {
+      constructor(message) {
+        super(message)
+        this.outcome = 'unsent'
+      }
+    }
+    const failure = new IgnoresOptionsError('unsent failure')
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(failure))
+      batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+      batches.forEach((batch) => batch.retire())
+    })
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(sent.value.outcome).toBe('unknown')
+    expect(sent.value.cause).toBe(failure)
+    expect(failure.outcome).toBe('unsent')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+
+    const singleFailure = new IgnoresOptionsError('single unsent')
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(singleFailure))
+      batches[0].retire()
+    })
+    const single = watch(append(accumulator, records(0, 'c')))
+    await flushAll()
+    expect(single.state).toBe('rejected')
+    expect(single.value).toBe(singleFailure)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
   })
 })

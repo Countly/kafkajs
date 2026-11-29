@@ -653,9 +653,33 @@ const createProducer = ({
       return ending !== null || state !== IN_TRANSACTION ? endedTransactionError() : null
     }
 
+    /**
+     * Transaction-owned abort marker shared by every send accepted by this transaction. Triggered
+     * once when `abort()` owns the transaction's unwritten work; never triggered by `commit()`.
+     */
+    const abortWaiters = new Set()
+    const abortSignal = {
+      error: null,
+      add(cancel) {
+        abortWaiters.add(cancel)
+      },
+      delete(cancel) {
+        abortWaiters.delete(cancel)
+      },
+      abort(error) {
+        if (this.error !== null) return
+        this.error = error
+        for (const cancel of [...abortWaiters]) {
+          abortWaiters.delete(cancel)
+          cancel(error)
+        }
+      },
+    }
+
     const { send: sendTxn, sendBatch: sendBatchTxn } = transactionalMessageProducer.sendersWith(
       refusalOf,
-      track
+      track,
+      abortSignal
     )
 
     /** @returns {Error|null} refusal of captured transactional offsets before any fence is taken */
@@ -716,13 +740,18 @@ const createProducer = ({
         const state = stateManager.state()
         return ending === null && (state === IN_TRANSACTION || state === ABORTABLE_ERROR)
       }
+      if (owns()) {
+        // Cancel every accepted send of this transaction still waiting in admission, assignment,
+        // or join preparation before flushing and dropping queued batches.
+        abortSignal.abort(droppedError)
+      }
       const revoked = owns() ? transactionalMessageProducer.abortUnwritten(droppedError) : []
       // The accumulated batches join the queue, so the abort rejects them with the rest.
       transactionalMessageProducer.flush()
       let dropped = []
       if (owns()) {
-        // A send this abort interrupted while it joined its batches, from a record accessor, is
-        // dropped with them rather than written after them.
+        // Cancel any join still being prepared and any outbox transfer not yet registered with the
+        // send path, then drop everything already queued in the sequencer.
         transactionalMessageProducer.abortJoins(droppedError)
         dropped = stateManager.sequencer.abortQueued(droppedError)
       }
