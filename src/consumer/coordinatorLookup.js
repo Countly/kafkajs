@@ -116,7 +116,7 @@ class CoordinatorLookup {
   #releaseError = null
   /** @type {number} active lease-backed resolve/send calls that entered before release */
   #inFlight = 0
-  /** @type {Set<() => void>} waiters resolved once deferred in-flight lease work drains */
+  /** @type {Set<() => void>} waiters resolved once in-flight lease work drains or the lease is released */
   #drainWaiters = new Set()
   /** @type {Generation} waiter fence for unfenced callers on the lease path */
   #unfenced = new Generation()
@@ -289,8 +289,8 @@ class CoordinatorLookup {
   }
 
   /**
-   * Resolves once no lease-backed call admitted before release remains in flight, or immediately
-   * when none is in flight or the physical lease has already been released.
+   * Resolves once no lease-backed call remains in flight, or immediately when none is in flight or
+   * the physical lease has already been released.
    * @returns {Promise<void>}
    */
   drain() {
@@ -308,12 +308,13 @@ class CoordinatorLookup {
    */
   #finishInFlight() {
     this.#inFlight -= 1
-    if (this.#released && this.#inFlight === 0) {
+    if (this.#inFlight !== 0) return
+    if (this.#released) {
       const lease = this.#lease
       this.#lease = null
       lease?.release()
-      this.#notifyDrained()
     }
+    this.#notifyDrained()
   }
 
   /**
