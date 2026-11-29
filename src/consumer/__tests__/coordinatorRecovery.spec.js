@@ -195,12 +195,17 @@ describe('Consumer > coordinator recovery', () => {
       return originalFindCoordinator.call(this, {
         ...args,
         [ON_WRITE]: () => {
-          physicalFindWrites.push({
-            groupId: args.groupId,
-            coordinatorType: args.coordinatorType,
-            attempt: args[OWNER]?.attempt ?? null,
-          })
-          return originalOnWrite?.()
+          const afterWrite = originalOnWrite?.()
+          return () => {
+            if (typeof afterWrite === 'function') {
+              afterWrite()
+            }
+            physicalFindWrites.push({
+              groupId: args.groupId,
+              coordinatorType: args.coordinatorType,
+              attempt: args[OWNER]?.attempt ?? null,
+            })
+          }
         },
       })
     })
