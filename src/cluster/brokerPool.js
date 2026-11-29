@@ -21,6 +21,7 @@ const {
   KafkaJSNonRetriableError,
 } = require('../errors')
 const { isConnectionFailure } = require('../network/connectionFailure')
+const { throwIfRefused } = require('../network/evaluateGuard')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const { checkPartitions } = require('../protocol/requests/metadata')
 
@@ -186,8 +187,10 @@ module.exports = class BrokerPool {
     metadataRecoveryRebootstrapTriggerMs,
     drainTimeout,
     onRebootstrap = null,
+    extraSetupEndpoints = null,
   }) {
     this.onRebootstrap = onRebootstrap
+    this.extraSetupEndpoints = extraSetupEndpoints
     this.captureTopics = captureTopics
     this.dropTopic = dropTopic
     this.isNewTarget = isNewTarget
@@ -413,6 +416,7 @@ module.exports = class BrokerPool {
     this.setupStates?.retain([
       ...(this.connectionPoolBuilder.bootstrapEndpoints || []),
       ...this.setupMetadataEndpoints.values(),
+      ...(this.extraSetupEndpoints ? this.extraSetupEndpoints() : []),
     ])
   }
 
@@ -1776,11 +1780,16 @@ module.exports = class BrokerPool {
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, no further broker is tried
+   * @param {(() => Error|null)|null} [options.guard] optional authority check evaluated before
+   *   each peer acquisition and before invoking `callback`; throws its refusal without starting
+   *   further peer connections
    * @returns {Promise<T|null>}
-   * @throws {Error} a lookup failure, the last connection failure or the lifecycle's close error
+   * @throws {Error} a lookup failure, the last connection failure, a guard refusal, or the
+   *   lifecycle's close error
    * @template T
    */
-  async withBroker(callback, { fence } = {}) {
+  async withBroker(callback, { fence, guard } = {}) {
+    throwIfRefused(guard)
     const brokers = shuffle(keys(this.brokers))
     if (brokers.length === 0) {
       throw new KafkaJSBrokerNotFound('No brokers in the broker pool')
@@ -1788,21 +1797,25 @@ module.exports = class BrokerPool {
 
     let connectionError = null
     for (const nodeId of brokers) {
+      throwIfRefused(guard)
       let broker
       try {
         broker = await this.findBroker({ nodeId, fence })
       } catch (e) {
         fence?.check()
         checked(null)
+        throwIfRefused(guard)
         if (!isConnectionFailure(e)) throw e
         connectionError = e
         continue
       }
+      throwIfRefused(guard)
       try {
         return await callback({ nodeId, broker })
       } catch (e) {
         fence?.check()
         checked(null)
+        throwIfRefused(guard)
       }
     }
 

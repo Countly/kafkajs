@@ -7,6 +7,7 @@ const { ON_WRITE, OWNER } = require('../../broker/privateOptions')
 const { runWithDeadline } = require('../../admin/deadline')
 const Generation = require('../../producer/generation')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const networkEvents = require('../../network/instrumentationEvents')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
@@ -58,13 +59,22 @@ const createTestCluster = ({
   instrumentationEmitter = null,
   logger = newLogger(),
   requestTimeout = 5000,
+  connectionTimeout = 5000,
+  connectionTimeoutMax,
+  reconnectBackoff,
+  reconnectBackoffMax,
+  setupPolicy,
 }) =>
   new Cluster({
     brokers,
     clientId: 'coordinator-registry-test',
     socketFactory: scripted.socketFactory,
     logger,
-    connectionTimeout: 5000,
+    connectionTimeout,
+    connectionTimeoutMax,
+    reconnectBackoff,
+    reconnectBackoffMax,
+    setupPolicy,
     authenticationTimeout: 5000,
     requestTimeout,
     enforceRequestTimeout: false,
@@ -2618,5 +2628,292 @@ describe('Cluster > CoordinatorRegistry', () => {
     await expect(coordWritten).rejects.toThrow()
     expect(cluster.brokerPool.draining.size).toBe(0)
     expect(cluster.coordinatorRegistry.draining.size).toBe(0)
+  })
+
+  test('discovery stops acquiring subsequent cold peers once the last lease releases or a newer attempt supersedes during a held dial', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+        { id: 3, host: '127.0.0.1', port: 9094 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+        { nodeId: 3, host: '127.0.0.1', port: 9094, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    expect(cluster.brokerPool.brokers['2'].isConnected()).toBe(false)
+    expect(cluster.brokerPool.brokers['3'].isConnected()).toBe(false)
+
+    // Part 1: last lease releases while peer A (node 2) has a cold dial held, then peer A fails ->
+    // discovery stops immediately without opening any socket or sending frames to cold peer B (node 3).
+    scripted.blackhole(2)
+    mockPeerOrder = () => ['2', '3']
+
+    const lease1 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolve1 = cluster.resolveCoordinator(lease1).catch((e) => e)
+    await flushMicrotasks()
+    expect(scripted.heldDialsTo(2)).toBe(1)
+
+    lease1.release()
+    const heldA1 = scripted.heldDials.find(({ node, socket }) => node.id === 2 && !socket.destroyed)
+    expect(heldA1).toBeTruthy()
+    heldA1.socket.emit(
+      'error',
+      Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+    )
+    heldA1.socket.destroy()
+    await flushMicrotasks(12)
+
+    expect(await resolve1).toBeInstanceOf(KafkaJSConnectionError)
+    expect(scripted.sockets().filter((s) => s.endpoint === '127.0.0.1:9094')).toHaveLength(0)
+    expect(scripted.log.filter(({ node }) => node === 3)).toHaveLength(0)
+
+    // Part 2: a forced challenger physically supersedes while peer A (node 2) has a cold dial held,
+    // then peer A fails -> superseded attempt follows the winner and opens zero sockets/frames on peer B.
+    const lease2 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    mockPeerOrder = () => ['2', '3']
+    const resolve2 = cluster.resolveCoordinator(lease2)
+    await flushMicrotasks()
+    expect(scripted.heldDialsTo(2)).toBe(1)
+
+    mockPeerOrder = () => ['1']
+    const winner = await cluster.resolveCoordinator(lease2, { force: true })
+    expect(winner.nodeId).toBe(1)
+
+    const heldA2 = scripted.heldDials.find(({ node, socket }) => node.id === 2 && !socket.destroyed)
+    expect(heldA2).toBeTruthy()
+    heldA2.socket.emit(
+      'error',
+      Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+    )
+    heldA2.socket.destroy()
+    await flushMicrotasks(12)
+
+    expect(await resolve2).toBe(winner)
+    expect(scripted.sockets().filter((s) => s.endpoint === '127.0.0.1:9094')).toHaveLength(0)
+    expect(scripted.log.filter(({ node }) => node === 3)).toHaveLength(0)
+
+    lease2.release()
+  })
+
+  test('seed-only cold acquisition refusal maps to KafkaJSBrokerNotFound with original transport cause and runs Metadata recovery', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+
+    // Part A: raw seed-only discovery against a cold refused seed maps to KafkaJSBrokerNotFound
+    // carrying the original KafkaJSConnectionError cause.
+    scripted.down(1)
+    const rawCluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+    })
+    clusters.push(rawCluster)
+
+    const rawLease = rawCluster.acquireCoordinatorLease({ key: GROUP_G })
+    const rawAttempt = {
+      id: 1,
+      lifecycle: rawCluster.coordinatorRegistry.lifecycle,
+      slot: rawLease.slot,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      key: GROUP_G,
+      written: false,
+      cancelled: false,
+      settled: false,
+      supersededBy: null,
+      activeProbe: null,
+    }
+    const rawErr = await rawCluster.coordinatorRegistry
+      .discoverMetadata(rawAttempt, {
+        attemptGuard: () => null,
+        createOnPhysicalWrite: () => () => {},
+      })
+      .catch((e) => e)
+    expect(rawErr).toBeInstanceOf(KafkaJSBrokerNotFound)
+    expect(rawErr.cause).toBeInstanceOf(KafkaJSConnectionError)
+    rawLease.release()
+
+    // Part B: full resolveCoordinator runs the outer Metadata recovery branch and succeeds on retry
+    // once the seed becomes reachable.
+    const recoveryCluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 1, initialRetryTime: 1 },
+    })
+    clusters.push(recoveryCluster)
+
+    let recoveryRefreshCount = 0
+    const origRefresh = recoveryCluster.refreshMetadataBestEffort.bind(recoveryCluster)
+    jest.spyOn(recoveryCluster, 'refreshMetadataBestEffort').mockImplementation(async (...args) => {
+      recoveryRefreshCount += 1
+      scripted.up(1)
+      return origRefresh(...args)
+    })
+
+    const recoveryLease = recoveryCluster.acquireCoordinatorLease({ key: GROUP_G })
+    const binding = await recoveryCluster.resolveCoordinator(recoveryLease)
+    expect(recoveryRefreshCount).toBe(1)
+    expect(
+      scripted.requests().filter(({ api }) => api === 'Metadata').length
+    ).toBeGreaterThanOrEqual(1)
+    expect(binding.nodeId).toBe(1)
+    expect(binding.port).toBe(9092)
+    recoveryLease.release()
+
+    // Part C: non-transport failures during seed acquisition propagate unchanged without Metadata recovery.
+    const authCluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+    })
+    clusters.push(authCluster)
+
+    const refreshSpy = jest.spyOn(authCluster, 'refreshMetadataBestEffort')
+    jest
+      .spyOn(authCluster.brokerPool, 'findConnectedBroker')
+      .mockRejectedValueOnce(new KafkaJSSASLAuthenticationError('bad credentials'))
+
+    const authLease = authCluster.acquireCoordinatorLease({ key: GROUP_G })
+    const authErr = await authCluster.resolveCoordinator(authLease).catch((e) => e)
+    expect(authErr).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(refreshSpy).not.toHaveBeenCalled()
+    authLease.release()
+  })
+
+  test('active unlisted coordinator binding retains shared setup backoff across failed reconnects and prunes on transport retirement', async () => {
+    jest.useFakeTimers()
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 101, host: '127.0.0.1', port: 19092 },
+      ],
+    })
+
+    // Only node 1 (9092) is configured and advertised in Metadata; node 101 (19092) is unlisted.
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 101, port: 19092 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      setupPolicy: ConnectionSetupPolicy.resolve(
+        {
+          connectionTimeout: 1000,
+          connectionTimeoutMax: 4000,
+          reconnectBackoff: 100,
+          reconnectBackoffMax: 400,
+        },
+        () => 0.5
+      ),
+    })
+    clusters.push(cluster)
+
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveP = cluster.resolveCoordinator(lease)
+    await jest.advanceTimersByTimeAsync(10)
+    const binding = await resolveP
+    expect(binding.nodeId).toBe(101)
+    expect(binding.port).toBe(19092)
+
+    const setupStates = cluster.brokerPool.setupStates
+    expect(binding.transport.pool.setupStates).toBe(setupStates)
+    expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(true)
+
+    // Drop the unlisted coordinator socket and fail a reconnect while the binding remains live.
+    scripted.brokerDisconnect(101, 1)
+    scripted.down(101)
+    await jest.advanceTimersByTimeAsync(1)
+    expect(binding.transport.broker.isConnected()).toBe(false)
+
+    const failedSend = cluster
+      .sendToCoordinator(
+        lease,
+        (broker) => broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'm1' }),
+        { binding }
+      )
+      .catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    expect(await failedSend).toBeInstanceOf(KafkaJSConnectionError)
+
+    // Backoff entry persists after setup token finishes because the active binding retains the endpoint.
+    expect(setupStates.live.has('127.0.0.1:19092')).toBe(false)
+    const afterFail = setupStates.state('127.0.0.1:19092', performance.now())
+    expect(afterFail.failures).toBe(1)
+    expect(afterFail.waitMs).toBeGreaterThan(0)
+
+    // Metadata refresh (which does not list 127.0.0.1:19092) does not prune the live coordinator's state.
+    const refreshDuringBackoff = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshDuringBackoff
+    expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(true)
+    expect(setupStates.state('127.0.0.1:19092', performance.now()).failures).toBe(1)
+
+    // Next reconnect setup observes the backed-off timeout and remaining wait.
+    const nextSetup = binding.transport.pool.beginSetup()
+    expect(nextSetup.timeout).toBe(2000)
+    expect(nextSetup.waitMs()).toBeGreaterThan(0)
+    nextSetup.cancel()
+
+    // Retiring the transport removes the unlisted endpoint and prunes its settled failure entry.
+    lease.release()
+    await jest.advanceTimersByTimeAsync(10)
+    expect(binding.transport.retired).toBe(true)
+    expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(false)
+    expect(setupStates.entries.has('127.0.0.1:19092')).toBe(false)
+    expect(setupStates.state('127.0.0.1:19092', performance.now()).failures).toBe(0)
   })
 })

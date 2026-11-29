@@ -10,6 +10,7 @@ const {
   KafkaJSConnectionError,
   KafkaJSGroupCoordinatorNotFound,
   KafkaJSNonRetriableError,
+  KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSRequestTimeoutError,
 } = require('../errors')
@@ -106,6 +107,25 @@ const securityContextKeyOf = ({ ssl = null, sasl = null } = {}) =>
  */
 const isEligibleAttempt = (candidate) =>
   Boolean(candidate && !candidate.settled && !candidate.cancelled && !candidate.supersededBy)
+
+/**
+ * Extracts a transport failure (`KafkaJSConnectionError` or `KafkaJSRequestTimeoutError`) thrown
+ * directly or wrapped as the `cause` of `KafkaJSNumberOfRetriesExceeded`.
+ * @param {unknown} error
+ * @returns {Error|null}
+ */
+const unwrapSeedTransportCause = (error) => {
+  if (error instanceof KafkaJSConnectionError || error instanceof KafkaJSRequestTimeoutError) {
+    return error
+  }
+  if (error instanceof KafkaJSNumberOfRetriesExceeded) {
+    const cause = error.cause
+    if (cause instanceof KafkaJSConnectionError || cause instanceof KafkaJSRequestTimeoutError) {
+      return cause
+    }
+  }
+  return null
+}
 
 /**
  * Owns dedicated width-1 coordinator transports keyed by
@@ -824,26 +844,42 @@ module.exports = class CoordinatorRegistry {
       })
     }
 
+    throwIfRefused(attemptGuard)
+
     let brokerMetadata
     if (this.cluster.brokerPool.getNodeIds().length > 0) {
-      brokerMetadata = await this.cluster.brokerPool.withBroker(findCoordinator).catch((error) => {
-        if (attempt.supersededBy || attempt.cancelled) throw error
-        if (refusal === undefined || !isConnectionFailure(error)) throw error
-        return null
-      })
+      brokerMetadata = await this.cluster.brokerPool
+        .withBroker(findCoordinator, { guard: attemptGuard })
+        .catch((error) => {
+          if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
+          if (refusal === undefined || !isConnectionFailure(error)) throw error
+          return null
+        })
     } else {
-      const broker = await this.cluster.brokerPool.findConnectedBroker()
+      throwIfRefused(attemptGuard)
+      let broker
+      try {
+        broker = await this.cluster.brokerPool.findConnectedBroker()
+      } catch (error) {
+        const guardRefusal = evaluateGuard(attemptGuard)
+        if (guardRefusal) throw guardRefusal
+        const transportCause = unwrapSeedTransportCause(error)
+        if (transportCause) {
+          const message = `FindCoordinator failed on the seed broker: ${transportCause.message}`
+          throw new KafkaJSBrokerNotFound(message, { cause: transportCause })
+        }
+        throw error
+      }
+      throwIfRefused(attemptGuard)
       brokerMetadata = await findCoordinator({
         nodeId: broker.nodeId,
         broker,
       }).catch((error) => {
-        if (attempt.supersededBy || attempt.cancelled) throw error
-        if (
-          error instanceof KafkaJSConnectionError ||
-          error instanceof KafkaJSRequestTimeoutError
-        ) {
-          const message = `FindCoordinator failed on the seed broker: ${error.message}`
-          throw new KafkaJSBrokerNotFound(message, { cause: error })
+        if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
+        const transportCause = unwrapSeedTransportCause(error)
+        if (transportCause) {
+          const message = `FindCoordinator failed on the seed broker: ${transportCause.message}`
+          throw new KafkaJSBrokerNotFound(message, { cause: transportCause })
         }
         return null
       })
@@ -1013,7 +1049,24 @@ module.exports = class CoordinatorRegistry {
       activeDrainTimeout: Infinity,
     }
     this.transports.set(key, transport)
+    brokerPool.retainSetupEndpoints()
     return transport
+  }
+
+  /**
+   * Returns the broker addresses (`host:port`) of all live, non-retired coordinator transports so
+   * `BrokerPool#retainSetupEndpoints` keeps shared setup backoff state alive for active bindings
+   * pointing at unlisted coordinator addresses.
+   * @returns {string[]}
+   */
+  activeEndpoints() {
+    const endpoints = []
+    for (const transport of this.transports.values()) {
+      if (!transport.retired && transport.lifecycle === this.lifecycle) {
+        endpoints.push(`${transport.host}:${transport.port}`)
+      }
+    }
+    return endpoints
   }
 
   /**
@@ -1220,6 +1273,7 @@ module.exports = class CoordinatorRegistry {
     if (this.transports.get(transport.key) === transport) {
       this.transports.delete(transport.key)
     }
+    this.cluster.brokerPool.retainSetupEndpoints()
 
     const drainOptions = options ?? { drainTimeout: this.drainTimeout }
     const effectiveTimeout =
