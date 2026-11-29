@@ -7,7 +7,7 @@ const {
 } = require('../admin/deadline')
 const Lock = require('../utils/lock')
 const describeThrown = require('../network/describeThrown')
-const { throwIfRefused } = require('../network/evaluateGuard')
+const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const { Types: Compression } = require('../protocol/message/compression')
 const Encoder = require('../protocol/encoder')
 const { requests, lookup, selectVersion } = require('../protocol/requests')
@@ -3170,8 +3170,12 @@ module.exports = class Broker {
     if (scopedAuthority?.guard) {
       const outerGuard = scopedAuthority.guard
       const innerGuard = guard
+      const revalidate = scopedAuthority.revalidate
       guard = innerGuard
-        ? (frameLength) => outerGuard(frameLength) || innerGuard(frameLength)
+        ? (frameLength) =>
+            evaluateGuard(outerGuard, frameLength) ||
+            evaluateGuard(innerGuard, frameLength) ||
+            (revalidate ? evaluateGuard(revalidate) : null)
         : outerGuard
     }
     const setupGuard = guard
@@ -3230,11 +3234,12 @@ module.exports = class Broker {
       this.throwIfRefused(guard)
       generation = pool.generation
       const sendOptions =
-        scopedAuthority?.owner != null || scopedAuthority?.onWrite
+        scopedAuthority?.owner != null || scopedAuthority?.onWrite || scopedAuthority?.revalidate
           ? {
               ...(guard ? { guard } : null),
               ...(scopedAuthority.owner != null ? { owner: scopedAuthority.owner } : null),
               ...(scopedAuthority.onWrite ? { onWrite: scopedAuthority.onWrite } : null),
+              ...(scopedAuthority.revalidate ? { revalidate: scopedAuthority.revalidate } : null),
             }
           : null
       return checked(

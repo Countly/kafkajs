@@ -353,6 +353,7 @@ module.exports = class CoordinatorRegistry {
       settled: false,
       supersededBy: null,
       activeProbe: null,
+      delayCancelers: new Set(),
       promise: null,
     }
 
@@ -390,10 +391,17 @@ module.exports = class CoordinatorRegistry {
     work,
     { binding = null, guard = null, onWrite = null, force = false, fence } = {}
   ) {
-    const callerGuard = composeGuards(fenceGuardOf(fence), guard)
+    const fenceGuard = fenceGuardOf(fence)
+    const callerGuard = composeGuards(fenceGuard, guard)
     this.assertLeaseActive(lease, { fence, guard: callerGuard })
     const activeBinding = binding || (await this.resolve(lease, { force, fence, guard }))
-    const composedGuard = composeGuards(this.bindingGuard(lease, activeBinding), callerGuard)
+    const ownershipCheck = composeGuards(this.bindingGuard(lease, activeBinding), fenceGuard)
+    const composedGuard = guard
+      ? (frameLength) =>
+          evaluateGuard(ownershipCheck) ||
+          evaluateGuard(guard, frameLength) ||
+          evaluateGuard(ownershipCheck)
+      : ownershipCheck
     throwIfRefused(composedGuard)
 
     const { transport } = activeBinding
@@ -412,6 +420,7 @@ module.exports = class CoordinatorRegistry {
       {
         broker: transport.broker,
         guard: composedGuard,
+        revalidate: ownershipCheck,
         owner: activeBinding,
         onWrite,
         ensureReady,
@@ -456,15 +465,21 @@ module.exports = class CoordinatorRegistry {
       }
     }
 
-    const callerGuard = composeGuards(fenceGuardOf(fence), guard)
+    const fenceGuard = fenceGuardOf(fence)
     const guards = snapshot.map(({ lease, binding }) => this.bindingGuard(lease, binding))
-    const batchGuard = (frameLength) => {
+    const ownershipCheck = () => {
       for (const check of guards) {
         const refusal = check()
         if (refusal) return refusal
       }
-      return evaluateGuard(callerGuard, frameLength)
+      return evaluateGuard(fenceGuard)
     }
+    const batchGuard = guard
+      ? (frameLength) =>
+          evaluateGuard(ownershipCheck) ||
+          evaluateGuard(guard, frameLength) ||
+          evaluateGuard(ownershipCheck)
+      : ownershipCheck
 
     throwIfRefused(batchGuard)
 
@@ -483,6 +498,7 @@ module.exports = class CoordinatorRegistry {
       {
         broker: transport.broker,
         guard: batchGuard,
+        revalidate: ownershipCheck,
         owner: owners,
         onWrite,
         ensureReady,
@@ -634,24 +650,59 @@ module.exports = class CoordinatorRegistry {
         slot.pendingAttempt = null
 
         const toRevoke = []
+        const delayCancelers = []
         for (const other of slot.activeAttempts) {
           if (other === attempt || other.settled) continue
           other.supersededBy = attempt
+          if (other.delayCancelers && other.delayCancelers.size > 0) {
+            delayCancelers.push(other.delayCancelers)
+          }
           const otherProbe = other.activeProbe
           if (otherProbe && !otherProbe.written && otherProbe.broker) {
             toRevoke.push({ broker: otherProbe.broker, owner: otherProbe })
           }
         }
 
-        if (toRevoke.length > 0) {
+        if (delayCancelers.length > 0 || toRevoke.length > 0) {
           const reason = new KafkaJSConnectionError(
             `Coordinator discovery for ${slot.roleSpace} "${slot.key}" was superseded`
           )
+          for (const cancelers of delayCancelers) {
+            cancelWaiters(cancelers, reason)
+          }
           for (const { broker, owner } of toRevoke) {
             broker.revokePending(owner, reason)
           }
         }
       }
+    }
+
+    const attemptScope = {
+      guard: attemptGuard,
+      wait: (run) => run(),
+      delay: (ms) =>
+        new Promise((resolve, reject) => {
+          const refusal = attemptGuard()
+          if (refusal) {
+            reject(refusal)
+            return
+          }
+          let settled = false
+          const cancel = (error) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            attempt.delayCancelers.delete(cancel)
+            reject(error)
+          }
+          const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            attempt.delayCancelers.delete(cancel)
+            resolve()
+          }, ms)
+          attempt.delayCancelers.add(cancel)
+        }),
     }
 
     try {
@@ -666,6 +717,7 @@ module.exports = class CoordinatorRegistry {
           const { coordinator, probe } = await this.discoverMetadata(attempt, {
             attemptGuard,
             createOnPhysicalWrite,
+            attemptScope,
           })
 
           if (attempt.supersededBy) {
@@ -750,8 +802,19 @@ module.exports = class CoordinatorRegistry {
 
           return bail(error)
         }
-      })
+      }, attemptScope)
+    } catch (error) {
+      if (attempt.supersededBy) {
+        return await this.followWinner(attempt)
+      }
+      throw error
     } finally {
+      cancelWaiters(
+        attempt.delayCancelers,
+        new KafkaJSConnectionError(
+          `Coordinator discovery for ${slot.roleSpace} "${slot.key}" settled`
+        )
+      )
       attempt.settled = true
       attempt.activeProbe = null
       slot.activeAttempts.delete(attempt)
@@ -771,7 +834,7 @@ module.exports = class CoordinatorRegistry {
    * in the same attempt wrote and failed.
    * @private
    */
-  async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite }) {
+  async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite, attemptScope = null }) {
     const { slot } = attempt
     const { key: groupId, coordinatorType } = slot
     let lastError
@@ -841,7 +904,7 @@ module.exports = class CoordinatorRegistry {
 
           return bail(error)
         }
-      })
+      }, attemptScope)
     }
 
     throwIfRefused(attemptGuard)
@@ -859,7 +922,10 @@ module.exports = class CoordinatorRegistry {
       throwIfRefused(attemptGuard)
       let broker
       try {
-        broker = await this.cluster.brokerPool.findConnectedBroker()
+        broker = await this.cluster.brokerPool.findConnectedBroker({
+          guard: attemptGuard,
+          retryScope: attemptScope,
+        })
       } catch (error) {
         const guardRefusal = evaluateGuard(attemptGuard)
         if (guardRefusal) throw guardRefusal
@@ -1206,8 +1272,12 @@ module.exports = class CoordinatorRegistry {
     }
 
     const toRevoke = []
+    const delayCancelers = []
     for (const attempt of slot.activeAttempts) {
       attempt.cancelled = true
+      if (attempt.delayCancelers && attempt.delayCancelers.size > 0) {
+        delayCancelers.push(attempt.delayCancelers)
+      }
       const probe = attempt.activeProbe
       if (probe && !probe.written && probe.broker) {
         toRevoke.push({ broker: probe.broker, owner: probe })
@@ -1226,6 +1296,10 @@ module.exports = class CoordinatorRegistry {
     slot.binding = null
     if (binding) {
       this.detachBinding(binding, reason, retireOptions)
+    }
+
+    for (const cancelers of delayCancelers) {
+      cancelWaiters(cancelers, reason)
     }
 
     for (const { broker, owner } of toRevoke) {

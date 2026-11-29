@@ -54,6 +54,7 @@ const requestAuthority = new AsyncLocalStorage()
  * @param {{
  *   broker: object,
  *   guard?: ((frameLength?: number) => Error|null)|null,
+ *   revalidate?: (() => Error|null)|null,
  *   owner?: *|Array<*>|null,
  *   onWrite?: (() => (() => void)|void)|null,
  *   ensureReady?: (() => Promise<void>)|null
@@ -67,6 +68,7 @@ const withRequestAuthority = (authority, fn) => requestAuthority.run(authority, 
  * @returns {{
  *   broker: object,
  *   guard?: ((frameLength?: number) => Error|null)|null,
+ *   revalidate?: (() => Error|null)|null,
  *   owner?: *|Array<*>|null,
  *   onWrite?: (() => (() => void)|void)|null,
  *   ensureReady?: (() => Promise<void>)|null

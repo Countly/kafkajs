@@ -2,7 +2,7 @@ const { withAdminGuard } = require('../admin/deadline')
 const apiKeys = require('../protocol/requests/apiKeys')
 const Connection = require('./connection')
 const { ConnectionSetupPolicy, NodeSetupStates, SetupAttempt } = require('./connectionSetup')
-const { throwIfRefused } = require('./evaluateGuard')
+const { evaluateGuard, throwIfRefused } = require('./evaluateGuard')
 
 /** Fetch and share data use the second slot; coordinator requests use the first. @type {number} */
 const POOL_SIZE = 2
@@ -296,14 +296,31 @@ module.exports = class ConnectionPool {
     if (established) {
       resolvedConnection.failIfNotConnected()
     }
-    const guard = composeGuards(options?.guard, protocolRequest.guard)
-    const onWrite = composeOnWrite(options?.onWrite, protocolRequest.onWrite)
+    const composedGuard = composeGuards(options?.guard, protocolRequest.guard)
+    const guard =
+      options?.revalidate && protocolRequest.guard
+        ? (frameLength) =>
+            evaluateGuard(composedGuard, frameLength) || evaluateGuard(options.revalidate)
+        : composedGuard
+    const composedOnWrite = composeOnWrite(options?.onWrite, protocolRequest.onWrite)
+    const onWrite = options?.revalidate
+      ? composedOnWrite
+        ? () => {
+            const afterWrite = composedOnWrite()
+            throwIfRefused(options.revalidate)
+            return afterWrite
+          }
+        : () => {
+            throwIfRefused(options.revalidate)
+          }
+      : composedOnWrite
     const owner = mergeOwners(options?.owner, protocolRequest.owner)
     const hasOverrides =
       guard !== (protocolRequest.guard || null) ||
       onWrite !== (protocolRequest.onWrite || null) ||
       owner !== (protocolRequest.owner ?? null) ||
-      Boolean(options?.guard)
+      Boolean(options?.guard) ||
+      Boolean(options?.revalidate)
     return resolvedConnection.send(
       hasOverrides
         ? {

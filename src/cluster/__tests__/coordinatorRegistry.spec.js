@@ -29,6 +29,7 @@ const GROUP_G = 'group-G'
 const GROUP_H = 'group-H'
 const TXN_T = 'txn-T'
 
+const GROUP_COORDINATOR_NOT_AVAILABLE = 15
 const NOT_COORDINATOR = 16
 const GROUP_AUTHORIZATION_FAILED = 30
 
@@ -64,6 +65,7 @@ const createTestCluster = ({
   reconnectBackoff,
   reconnectBackoffMax,
   setupPolicy,
+  connectionsMaxIdle,
 }) =>
   new Cluster({
     brokers,
@@ -75,6 +77,7 @@ const createTestCluster = ({
     reconnectBackoff,
     reconnectBackoffMax,
     setupPolicy,
+    connectionsMaxIdle,
     authenticationTimeout: 5000,
     requestTimeout,
     enforceRequestTimeout: false,
@@ -2688,7 +2691,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     await flushMicrotasks(12)
 
     expect(await resolve1).toBeInstanceOf(KafkaJSConnectionError)
-    expect(scripted.sockets().filter((s) => s.endpoint === '127.0.0.1:9094')).toHaveLength(0)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9094 })).toBe(0)
     expect(scripted.log.filter(({ node }) => node === 3)).toHaveLength(0)
 
     // Part 2: a forced challenger physically supersedes while peer A (node 2) has a cold dial held,
@@ -2713,7 +2716,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     await flushMicrotasks(12)
 
     expect(await resolve2).toBe(winner)
-    expect(scripted.sockets().filter((s) => s.endpoint === '127.0.0.1:9094')).toHaveLength(0)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9094 })).toBe(0)
     expect(scripted.log.filter(({ node }) => node === 3)).toHaveLength(0)
 
     lease2.release()
@@ -2915,5 +2918,414 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(false)
     expect(setupStates.entries.has('127.0.0.1:19092')).toBe(false)
     expect(setupStates.state('127.0.0.1:19092', performance.now()).failures).toBe(0)
+  })
+
+  test('seed-only discovery stops rotating and retrying to second seed once the last lease releases during a held dial', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+      ],
+    })
+
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 2, port: 9093 })
+    )
+    scripted.blackhole(1)
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092', '127.0.0.1:9093'],
+      retry: { retries: 2, initialRetryTime: 1 },
+    })
+    clusters.push(cluster)
+
+    // Empty broker table: discovery falls back to seed acquisition against seed A (9092).
+    expect(cluster.brokerPool.getNodeIds()).toHaveLength(0)
+
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveP = cluster.resolveCoordinator(lease).catch((e) => e)
+    await flushMicrotasks()
+    expect(scripted.heldDialsTo(1)).toBe(1)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9093 })).toBe(0)
+
+    // Last lease releases while seed A is held in TCP setup; resolve settles immediately.
+    lease.release()
+    expect(await resolveP).toBeInstanceOf(KafkaJSConnectionError)
+
+    // Failing seed A must not rotate to or dial seed B (9093) even with retries available.
+    const heldA = scripted.heldDials.find(({ node, socket }) => node.id === 1 && !socket.destroyed)
+    expect(heldA).toBeTruthy()
+    heldA.socket.emit(
+      'error',
+      Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+    )
+    heldA.socket.destroy()
+    await flushMicrotasks(12)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9093 })).toBe(0)
+    expect(scripted.log.filter(({ node }) => node === 2)).toHaveLength(0)
+  })
+
+  test('revalidates coordinator ownership after reentrant caller guard, method guard, batch guard, and pre-write hook at final queue admission', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+    scripted.answer('OffsetCommit', ({ topics }) => ({
+      throttleTime: 0,
+      responses: topics.map(({ name, partitions }) => ({
+        topic: name,
+        partitions: partitions.map(({ partitionIndex }) => ({
+          partition: partitionIndex,
+          errorCode: 0,
+        })),
+      })),
+    }))
+    scripted.answer('OffsetFetch', ({ groups }) => ({
+      throttleTime: 0,
+      groups: groups.map(({ groupId }) => ({ groupId, errorCode: 0, topics: [] })),
+    }))
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      maxInFlightRequests: 1,
+      retry: { retries: 0, initialRetryTime: 1 },
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    const leaseH = cluster.acquireCoordinatorLease({ key: GROUP_H })
+    const bindingH = await cluster.resolveCoordinator(leaseH)
+
+    // 1) Single-send reentrant frame-length caller guard at pending dequeue invalidates G's binding
+    //    and returns null while H retains the same transport.
+    const leaseG1 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const bindingG1 = await cluster.resolveCoordinator(leaseG1)
+    expect(bindingG1.transport).toBe(bindingH.transport)
+
+    const holdH1 = schedule.hold({
+      api: 'Heartbeat',
+      node: 1,
+      match: ({ fields }) => fields.memberId === 'h-hold-1',
+    })
+    const hReq1 = cluster.sendToCoordinator(
+      leaseH,
+      (broker) =>
+        broker.heartbeat({ groupId: GROUP_H, groupGenerationId: 1, memberId: 'h-hold-1' }),
+      { binding: bindingH }
+    )
+    await holdH1.arrived()
+
+    let callerGuardFrameCalls = 0
+    let onWriteAfterCallerGuard = false
+    const gReq1 = cluster
+      .sendToCoordinator(
+        leaseG1,
+        (broker) =>
+          broker.heartbeat({
+            groupId: GROUP_G,
+            groupGenerationId: 1,
+            memberId: 'g-reentrant-caller-guard',
+          }),
+        {
+          binding: bindingG1,
+          guard: (frameLength) => {
+            if (frameLength != null) {
+              callerGuardFrameCalls += 1
+              cluster.coordinatorRegistry.invalidateBinding(leaseG1, bindingG1)
+            }
+            return null
+          },
+          onWrite: () => {
+            onWriteAfterCallerGuard = true
+          },
+        }
+      )
+      .catch((e) => e)
+    await flushMicrotasks()
+
+    holdH1.release()
+    await expect(hReq1).resolves.toMatchObject({ errorCode: 0 })
+    expect(await gReq1).toBeInstanceOf(KafkaJSConnectionError)
+    expect(callerGuardFrameCalls).toBe(1)
+    expect(onWriteAfterCallerGuard).toBe(false)
+    expect(
+      scripted
+        .requests()
+        .filter(
+          ({ api, fields }) =>
+            api === 'Heartbeat' && fields?.memberId === 'g-reentrant-caller-guard'
+        )
+    ).toHaveLength(0)
+
+    // 2) Reentrant Broker method-level guard on OffsetCommit releases G and returns null.
+    const bindingG2 = await cluster.resolveCoordinator(leaseG1)
+    expect(bindingG2.transport).toBe(bindingH.transport)
+
+    let methodGuardFrameCalls = 0
+    const gReq2 = cluster
+      .sendToCoordinator(
+        leaseG1,
+        (broker) =>
+          broker.offsetCommit(
+            {
+              groupId: GROUP_G,
+              groupGenerationId: 1,
+              memberId: 'g-reentrant-method-guard',
+              topics: [{ topic: 'topic-a', partitions: [{ partition: 0, offset: '1' }] }],
+            },
+            {
+              guard: (frameLength) => {
+                if (frameLength != null) {
+                  methodGuardFrameCalls += 1
+                  leaseG1.release()
+                }
+                return null
+              },
+            }
+          ),
+        { binding: bindingG2 }
+      )
+      .catch((e) => e)
+    expect(await gReq2).toBeInstanceOf(KafkaJSConnectionError)
+    expect(methodGuardFrameCalls).toBe(1)
+    expect(scripted.requests().filter(({ api }) => api === 'OffsetCommit')).toHaveLength(0)
+
+    // 3) Batch-send reentrant frame-length guard releases one member (G) at pending dequeue.
+    const leaseG3 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const bindingG3 = await cluster.resolveCoordinator(leaseG3)
+    expect(bindingG3.transport).toBe(bindingH.transport)
+
+    const holdH2 = schedule.hold({
+      api: 'Heartbeat',
+      node: 1,
+      match: ({ fields }) => fields.memberId === 'h-hold-2',
+    })
+    const hReq2 = cluster.sendToCoordinator(
+      leaseH,
+      (broker) =>
+        broker.heartbeat({ groupId: GROUP_H, groupGenerationId: 1, memberId: 'h-hold-2' }),
+      { binding: bindingH }
+    )
+    await holdH2.arrived()
+
+    let batchGuardFrameCalls = 0
+    const batchReq = cluster
+      .sendBatchToCoordinator(
+        [
+          { lease: leaseG3, binding: bindingG3 },
+          { lease: leaseH, binding: bindingH },
+        ],
+        (broker) =>
+          broker.offsetFetch({
+            groups: [
+              { groupId: GROUP_G, topics: [] },
+              { groupId: GROUP_H, topics: [] },
+            ],
+          }),
+        {
+          guard: (frameLength) => {
+            if (frameLength != null) {
+              batchGuardFrameCalls += 1
+              leaseG3.release()
+            }
+            return null
+          },
+        }
+      )
+      .catch((e) => e)
+    await flushMicrotasks()
+
+    holdH2.release()
+    await expect(hReq2).resolves.toMatchObject({ errorCode: 0 })
+    expect(await batchReq).toBeInstanceOf(KafkaJSConnectionError)
+    expect(batchGuardFrameCalls).toBe(1)
+    expect(scripted.requests().filter(({ api }) => api === 'OffsetFetch')).toHaveLength(0)
+
+    // 4) Reentrant pre-write onWrite hook releases G immediately before socket.write.
+    const leaseG4 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const bindingG4 = await cluster.resolveCoordinator(leaseG4)
+    expect(bindingG4.transport).toBe(bindingH.transport)
+
+    let onWriteCalls = 0
+    let afterWriteRan = false
+    const gReq4 = cluster
+      .sendToCoordinator(
+        leaseG4,
+        (broker) =>
+          broker.heartbeat({
+            groupId: GROUP_G,
+            groupGenerationId: 1,
+            memberId: 'g-reentrant-onwrite',
+          }),
+        {
+          binding: bindingG4,
+          onWrite: () => {
+            onWriteCalls += 1
+            leaseG4.release()
+            return () => {
+              afterWriteRan = true
+            }
+          },
+        }
+      )
+      .catch((e) => e)
+    expect(await gReq4).toBeInstanceOf(KafkaJSConnectionError)
+    expect(onWriteCalls).toBe(1)
+    expect(afterWriteRan).toBe(false)
+    expect(
+      scripted
+        .requests()
+        .filter(
+          ({ api, fields }) => api === 'Heartbeat' && fields?.memberId === 'g-reentrant-onwrite'
+        )
+    ).toHaveLength(0)
+
+    // H continues succeeding on the same physical transport.
+    await expect(
+      cluster.sendToCoordinator(
+        leaseH,
+        (broker) =>
+          broker.heartbeat({ groupId: GROUP_H, groupGenerationId: 1, memberId: 'h-final-ok' }),
+        { binding: bindingH }
+      )
+    ).resolves.toMatchObject({ errorCode: 0 })
+    expect(bindingH.transport.retired).toBe(false)
+
+    leaseH.release()
+  })
+
+  test('cancels discovery retry backoff timers immediately on last lease release, disconnect, and supersession while preserving remaining owners', async () => {
+    jest.useFakeTimers()
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 101, host: '127.0.0.1', port: 19092 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+
+    let mode = 'not-available'
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      const key = coordinatorKeys[0]
+      if (mode === 'not-available') {
+        return coordinatorEntry({
+          key,
+          nodeId: -1,
+          host: '',
+          port: -1,
+          errorCode: GROUP_COORDINATOR_NOT_AVAILABLE,
+        })
+      }
+      if (mode === 'down-transport') {
+        return coordinatorEntry({ key, nodeId: 101, port: 19092 })
+      }
+      return coordinatorEntry({ key, nodeId: 1, port: 9092 })
+    })
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      connectionsMaxIdle: 0,
+      retry: { retries: 5, initialRetryTime: 60000, maxRetryTime: 60000, factor: 0 },
+    })
+    clusters.push(cluster)
+
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+    expect(jest.getTimerCount()).toBe(0)
+
+    // 1) Inner GROUP_COORDINATOR_NOT_AVAILABLE backoff: releasing one of two leases preserves the
+    //    scheduled retry; releasing the last lease cancels the timer immediately before 60s expires.
+    const lease1 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const lease2 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolve1 = cluster.resolveCoordinator(lease1).catch((e) => e)
+    const resolve2 = cluster.resolveCoordinator(lease2).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+
+    const slot1 = lease1.slot
+    expect(slot1.activeAttempts.size).toBe(1)
+    expect(jest.getTimerCount()).toBe(1)
+
+    lease1.release()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(await resolve1).toBeInstanceOf(KafkaJSConnectionError)
+    expect(slot1.activeAttempts.size).toBe(1)
+    expect(jest.getTimerCount()).toBe(1)
+
+    lease2.release()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(await resolve2).toBeInstanceOf(KafkaJSConnectionError)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(slot1.activeAttempts.size).toBe(0)
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+
+    // 2) Superseded attempt asleep in inner backoff clears its timer immediately and follows winner.
+    const leaseSup = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveOld = cluster.resolveCoordinator(leaseSup)
+    await jest.advanceTimersByTimeAsync(10)
+
+    const oldAttempt = [...leaseSup.slot.activeAttempts][0]
+    expect(oldAttempt.delayCancelers.size).toBe(1)
+    expect(jest.getTimerCount()).toBe(1)
+
+    mode = 'ok'
+    const winnerP = cluster.resolveCoordinator(leaseSup, { force: true })
+    await jest.advanceTimersByTimeAsync(10)
+    const winner = await winnerP
+
+    expect(oldAttempt.delayCancelers.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(await resolveOld).toBe(winner)
+    leaseSup.release()
+    await jest.advanceTimersByTimeAsync(10)
+
+    // 3) Outer retry backoff timer (failed coordinator transport setup) is cancelled immediately on disconnect.
+    scripted.down(101)
+    mode = 'down-transport'
+    const leaseOuter = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveOuter = cluster.resolveCoordinator(leaseOuter).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+
+    expect(leaseOuter.slot.activeAttempts.size).toBe(1)
+    expect(jest.getTimerCount()).toBe(1)
+
+    const disconnectP = cluster.disconnect({ drainTimeout: 0 })
+    await jest.advanceTimersByTimeAsync(0)
+    await disconnectP
+    expect(await resolveOuter).toBeInstanceOf(KafkaJSConnectionError)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(leaseOuter.slot.activeAttempts.size).toBe(0)
   })
 })

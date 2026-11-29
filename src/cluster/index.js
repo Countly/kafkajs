@@ -209,7 +209,7 @@ module.exports = class Cluster {
     this.rootLogger = rootLogger
     this.logger = rootLogger.namespace('Cluster')
     this.retryOptions = { ...retry }
-    this.retrier = (action) => retrierOf(this.retryOptions)(action)
+    this.retrier = (action, scope) => retrierOf(this.retryOptions)(action, scope)
     this.connectionPoolBuilder = connectionPoolBuilder({
       telemetryMetrics,
       logger: rootLogger,
