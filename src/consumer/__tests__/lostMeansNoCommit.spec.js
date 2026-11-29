@@ -2439,9 +2439,10 @@ describe.each([
     )
     const before = member.frames('OffsetCommit').length
     await member.commit()
-    expect(checks).toBe(4)
+    // Broker entry, SEND_REQUEST, PREPARE, owned PREPARE-to-push enqueue, and RequestQueue write.
+    expect(checks).toBe(5)
     expect(lookup).toHaveBeenCalledTimes(1)
-    expect(checks + lookup.mock.calls.length).toBe(5)
+    expect(checks + lookup.mock.calls.length).toBe(6)
     expect(member.frames('OffsetCommit')).toHaveLength(before + 1)
     expect(runner.inFlightHandlers).toBeGreaterThan(0)
     member.finish()
