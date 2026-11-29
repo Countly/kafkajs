@@ -5836,13 +5836,18 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     const { producer, admission, transaction } = await transactionalProducer({
       cluster,
       linger: 60000,
-      capacity: 4096,
+      capacity: 8192,
       maxBlockMs: 60000,
     })
 
     const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
     await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
 
+    let targetPromiseId = null
     let armed = false
     let fired = false
     let competingCommit = null
@@ -5850,10 +5855,13 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     let timersAfter = null
     // eslint-disable-next-line n/no-unsupported-features/node-builtins
     const hook = asyncHooks.createHook({
-      init() {},
-      promiseResolve() {
-        if (!armed || fired) return
-        if (!new Error().stack.includes('onAbort')) return
+      init(asyncId, type) {
+        if (targetPromiseId !== null || type !== 'PROMISE') return
+        if (!new Error().stack.includes('Admission.acquire')) return
+        targetPromiseId = asyncId
+      },
+      promiseResolve(asyncId) {
+        if (!armed || fired || asyncId !== targetPromiseId) return
         fired = true
         hook.disable()
         timersBefore = jest.getTimerCount()
@@ -5861,12 +5869,15 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
         timersAfter = jest.getTimerCount()
       },
     })
-    let waiting
+    let queuedBehind
     let aborted
     hook.enable()
     try {
-      waiting = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] }))
+      queuedBehind = watch(
+        transaction.send({ topic: TOPIC, messages: [{ value: 'z'.repeat(100) }] })
+      )
       await flushAll()
+      expect(targetPromiseId).not.toBeNull()
       armed = true
       aborted = transaction.abort()
       await aborted
@@ -5885,6 +5896,8 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
     expect(waiting.state).toBe('rejected')
     expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(queuedBehind.state).toBe('rejected')
+    expect(queuedBehind.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
     expect(cluster.broker.produce).not.toHaveBeenCalled()
     expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
     expect(cluster.broker.endTxn).toHaveBeenCalledWith(
