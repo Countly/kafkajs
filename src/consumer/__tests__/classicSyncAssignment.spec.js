@@ -1647,31 +1647,39 @@ describe('Consumer > classic group answers refused over a run', () => {
   test('a cooperative member whose pre-refusal eachBatch rejects retriably into handler backoff alongside an independent loop error still wakes at refusal expiry and crashes once with the latched refusal error and restart false', async () => {
     const group = createGroup()
     await withJournal(group, async () => {
+      const timers = jest.spyOn(global, 'setTimeout')
       const member = createMember(group, REFUSED, {
         assignment: [assignmentOf([0, 1]), INVALID],
         maxPollInterval: 2000,
         retry: { initialRetryTime: 10000, retries: 2, factor: 0 },
         assigners: [assignerNamed(PROTOCOL, undefined, ['eager', 'cooperative'])],
       })
-      member.cluster.getNodeIds = () => [0, 1]
+      let failNodeIds = false
+      let loopErrorTriggered = false
+      member.cluster.getNodeIds = () => {
+        if (failNodeIds) {
+          failNodeIds = false
+          loopErrorTriggered = true
+          throw new KafkaJSNoBrokerAvailableError('no broker available')
+        }
+        return [0, 1]
+      }
       member.cluster.findTopicPartitionMetadata = () => [
         { partitionId: 0, leader: 0 },
         { partitionId: 1, leader: 1 },
       ]
 
       const broker1Trigger = heldAnswer()
-      let broker1Failed = false
-      const failingBroker = {
+      const broker1 = {
         isConnected: () => true,
         nodeId: 1,
         fetch: jest.fn(async () => {
           await broker1Trigger.promise
-          broker1Failed = true
-          throw new KafkaJSNoBrokerAvailableError('no broker available')
+          return { errorCode: 0, responses: [] }
         }),
       }
       member.cluster.findBroker.mockImplementation(async ({ nodeId }) =>
-        nodeId === 1 ? failingBroker : member.broker
+        nodeId === 1 ? broker1 : member.broker
       )
 
       let delivered = false
@@ -1723,20 +1731,32 @@ describe('Consumer > classic group answers refused over a run', () => {
         }),
         5000
       )
-      await drive('eachBatch starts', 2000, () => handlerEntered)
-
-      // Trigger an independent terminal loop error on broker 1 while broker 0's handler is pending.
-      broker1Trigger.resolve()
-      await drive('independent loop error recorded during drain', 2000, () => broker1Failed)
+      await drive(
+        'eachBatch starts and broker 1 fetch is held',
+        2000,
+        () => handlerEntered && broker1.fetch.mock.calls.length > 0
+      )
 
       // Open a cooperative refusal episode while the pre-refusal handler is still pending.
+      // Refusal applies an empty assignment and renews ownership.
       group.rejoining = true
       await drive('the refusal while handler is pending', 2000, () => member.refusals.length > 0)
 
+      // Trigger an independent, unstamped terminal loop error after ownership renewal so it
+      // remains eligible through drain when broker 0's handler finishes.
+      failNodeIds = true
+      broker1Trigger.resolve()
+      await drive('independent loop error recorded during drain', 2000, () => loopErrorTriggered)
+
       // Reject the pre-refusal handler retriably before the refusal deadline so the drained attempt
       // enters handler retry backoff (10000 ms) with the independent loop error queued behind it.
+      timers.mockClear()
       rejectHandler(new Error('transient handler failure'))
-      await drive('handler enters retry backoff before refusal deadline', 200)
+      await drive('handler enters 10000 ms retry backoff before refusal deadline', 200, () =>
+        timers.mock.calls.some(([, delay]) => delay === 10000)
+      )
+      expect(timers.mock.calls.some(([, delay]) => delay === 10000)).toBe(true)
+      expect(member.crashes).toHaveLength(0)
 
       // Refusal expiry at 2000 ms must wake handler backoff immediately and report the latched
       // refusal error (not the independent loop error) with restart: false and one LeaveGroup.
@@ -1749,6 +1769,7 @@ describe('Consumer > classic group answers refused over a run', () => {
         crashes: 1,
         leaves: [[REFUSED, null]],
       })
+      expect(jest.getTimerCount()).toBe(0)
     })
   })
 

@@ -624,18 +624,25 @@ module.exports = class Runner extends EventEmitter {
           const terminal = { verdict: null }
           try {
             await this.handleRebalanceError(verdict, { retryCount, retryTime }, terminal)
-            return !this.running || this.stopRequested || this.refusalForced
+            if (this.refusalForced || this.stopRequested || this.retirement) return true
+            if (this.refusal.error) {
+              bail(this.refusal.error)
+              return true
+            }
+            return !this.running
           } catch (error) {
-            if (this.refusalForced) return true
-            if (error?.type === 'CONSUMER_STOPPING' && this.stopRequested) return true
+            if (this.refusalForced || this.stopRequested || this.retirement) return true
+            if (this.refusal.error) {
+              bail(this.refusal.error)
+              return true
+            }
             const resolvedVerdict = terminal.verdict ?? verdict
             const sameVerdictError = error === resolvedVerdict?.error
             const heartbeatFatal =
               sameVerdictError && typeof resolvedVerdict.heartbeatFatal === 'boolean'
                 ? resolvedVerdict.heartbeatFatal
                 : isHeartbeatFatal(error)
-            const refusalError = error !== null && error === this.refusal.error
-            if (!heartbeatFatal && !refusalError && this.rebalanceCoordinator.hasFatalVerdict()) {
+            if (!heartbeatFatal && this.rebalanceCoordinator.hasFatalVerdict()) {
               verdict = this.rebalanceCoordinator.takeVerdict()
               continue
             }
@@ -644,8 +651,7 @@ module.exports = class Runner extends EventEmitter {
               error instanceof KafkaJSRebalanceNotConvergedError ||
               error instanceof KafkaJSNumberOfRetriesExceeded ||
               heartbeatFatal ||
-              isJoinDeadline(error) ||
-              refusalError
+              isJoinDeadline(error)
             const outcome = typed ? error : new KafkaJSNonRetriableError(error, { cause: error })
             if (sameVerdictError && typeof resolvedVerdict.fatal === 'boolean') {
               markMembershipCrashFatal(outcome, resolvedVerdict.fatal)
@@ -666,22 +672,31 @@ module.exports = class Runner extends EventEmitter {
       this.roundHandlerFailures = []
       this.roundLoopErrors = []
       this.roundFetchVerdict = null
+      let handlers
+      let drainedFetchVerdict
       let failure = null
       try {
-        this.pollTimer.reset()
-        await this.fetchManager.start()
-      } catch (error) {
-        failure = this.selectRoundLoopError(error)
+        let failed = false
+        let caught = null
+        try {
+          this.pollTimer.reset()
+          await this.fetchManager.start()
+        } catch (error) {
+          failed = true
+          caught = error
+        }
+        handlers = this.roundHandlerFailures
+        drainedFetchVerdict = this.roundFetchVerdict
+        if (!handlers?.length) this.handlerRetryDelay = 0
+        if (this.refusalForced || this.stopRequested || this.retirement) return
+        if (this.refusal.error) return bail(this.refusal.error)
+        if (!handlers) return
+        if (failed) failure = this.selectRoundLoopError(caught)
+      } finally {
+        this.roundHandlerFailures = null
+        this.roundLoopErrors = null
+        this.roundFetchVerdict = null
       }
-      const handlers = this.roundHandlerFailures
-      const drainedFetchVerdict = this.roundFetchVerdict
-      this.roundHandlerFailures = null
-      this.roundLoopErrors = null
-      this.roundFetchVerdict = null
-      if (!handlers?.length) this.handlerRetryDelay = 0
-      if (this.refusalForced || this.stopRequested || this.retirement) return
-      if (this.refusal.error) return bail(this.refusal.error)
-      if (!handlers) return
 
       const pending = coordinator.takeVerdict()
       const group = this.consumerGroup
