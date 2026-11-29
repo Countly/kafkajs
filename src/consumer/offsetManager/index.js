@@ -293,8 +293,9 @@ module.exports = class OffsetManager {
   }) {
     this.cluster = cluster
     this.coordinatorLookup = coordinatorLookup
+    this.groupId = groupId
     this.findCoordinator = findCoordinator
-    this.coordinator = coordinator
+    this.coordinator = this.usesCoordinatorLease() ? null : coordinator
 
     // memberAssignment format:
     // {
@@ -312,7 +313,6 @@ module.exports = class OffsetManager {
 
     this.topicConfigurations = topicConfigurations
     this.instrumentationEmitter = instrumentationEmitter
-    this.groupId = groupId
     this.privateOffsets = offsets
     this.generationId = generationId
     this.memberId = memberId
@@ -328,7 +328,7 @@ module.exports = class OffsetManager {
       (() => ({
         generationId: this.snapshotGenerationId,
         memberId: this.memberId,
-        coordinator: this.coordinator,
+        ...(this.usesCoordinatorLease() ? {} : { coordinator: this.coordinator }),
       }))
     this.isStopping = isStopping || (() => false)
     this.stopRun = stopRun || (() => {})
@@ -656,7 +656,6 @@ module.exports = class OffsetManager {
   usesCoordinatorLease() {
     return (
       this.groupId !== undefined &&
-      this.getCoordinator === OffsetManager.prototype.getCoordinator &&
       (Boolean(this.coordinatorLookup?.hasLeaseApi) || CoordinatorLookup.hasLeaseApi(this.cluster))
     )
   }
@@ -679,7 +678,6 @@ module.exports = class OffsetManager {
         return await this.coordinatorLookup.send(
           async (broker, binding) => {
             usedBinding = binding
-            this.coordinator = broker
             return await work(broker, binding)
           },
           { fence, guard }
@@ -705,7 +703,6 @@ module.exports = class OffsetManager {
         lease,
         async (broker, binding) => {
           usedBinding = binding
-          this.coordinator = broker
           return await work(broker, binding)
         },
         { fence: adapted.fence, guard: composedGuard }
@@ -722,6 +719,8 @@ module.exports = class OffsetManager {
   }
 
   /**
+   * Legacy coordinator lookup restricted to test doubles that do not expose the lease-backed
+   * coordinator registry API. Real clusters always dispatch through `sendWithCoordinatorLease`.
    * @param {{guard: () => Error|null, fence?: import('../../producer/generation')}} [preparation]
    *   a caller's identity: its optional fence binds discovery's connections, retries and refreshes, and
    *   its guard is checked before the answer is published, so a retired caller installs nothing
@@ -729,16 +728,10 @@ module.exports = class OffsetManager {
    * @throws {Error} the lookup's failure or the caller's guard or fence refusal
    */
   async getCoordinator(preparation) {
-    if (this.coordinatorLookup?.hasLeaseApi) {
-      this.refuse(preparation)
-      const binding = await this.coordinatorLookup.resolve({
-        fence: preparation?.fence,
-        guard: preparation?.guard,
-      })
-      this.refuse(preparation)
-      preparation?.fence?.check()
-      this.coordinator = binding.transport.broker
-      return this.coordinator
+    if (this.usesCoordinatorLease()) {
+      throw new KafkaJSNonRetriableError(
+        'OffsetManager#getCoordinator is only available on clusters without the coordinator lease API'
+      )
     }
 
     if (!this.coordinator?.isConnected()) {
@@ -855,7 +848,9 @@ module.exports = class OffsetManager {
     this.resolvedCount = null
     this.generationId = generationId
     this.memberId = memberId
-    this.coordinator = coordinator
+    if (!this.usesCoordinatorLease()) {
+      this.coordinator = coordinator
+    }
 
     // Keys first, prune second: another consumer of this group on the same client shares the
     // committed-offsets object and may have removed a topic key since the last round.
@@ -907,7 +902,9 @@ module.exports = class OffsetManager {
   useMembership({ generationId, memberId, coordinator }) {
     this.generationId = generationId
     this.memberId = memberId
-    this.coordinator = coordinator
+    if (!this.usesCoordinatorLease()) {
+      this.coordinator = coordinator
+    }
   }
 
   /**
@@ -945,7 +942,7 @@ module.exports = class OffsetManager {
     this.useMembership({
       generationId,
       memberId,
-      coordinator: coordinator || this.coordinator,
+      ...(this.usesCoordinatorLease() ? {} : { coordinator: coordinator || this.coordinator }),
     })
   }
 
@@ -1725,10 +1722,9 @@ module.exports = class OffsetManager {
           this.refuse(guard && { guard })
           fence?.check()
           if (this.coordinatorLookup?.hasLeaseApi) {
-            const binding = await this.coordinatorLookup.resolve({ fence, guard })
+            await this.coordinatorLookup.resolve({ fence, guard })
             this.refuse(guard && { guard })
             fence?.check()
-            this.coordinator = binding.transport.broker
           } else if (!this.usesCoordinatorLease()) {
             const coordinator = await this.findCoordinator(fence, guard)
             this.refuse(guard && { guard })

@@ -110,6 +110,10 @@ class CoordinatorLookup {
   #pending = null
   /** @type {object|null} active CoordinatorLease when backed by a real Cluster */
   #lease = null
+  /** @type {boolean} once released, this membership owner can never open a fresh lease */
+  #released = false
+  /** @type {Error|null} reason recorded when this membership owner was released */
+  #releaseError = null
   /** @type {Generation} waiter fence for unfenced callers on the lease path */
   #unfenced = new Generation()
   #cluster
@@ -130,21 +134,30 @@ class CoordinatorLookup {
     return hasCoordinatorLeaseApi(this.#cluster)
   }
 
+  /** @returns {boolean} whether this membership owner has been terminally released */
+  get released() {
+    return this.#released
+  }
+
   /** @returns {object|null} the currently active lease, if any */
   get lease() {
-    return this.#lease?.active ? this.#lease : null
+    return !this.#released && this.#lease?.active ? this.#lease : null
   }
 
   /** @returns {object|null} the currently active coordinator binding on this membership's lease */
   get currentBinding() {
-    return this.#lease?.binding ?? null
+    return this.#released ? null : (this.#lease?.binding ?? null)
   }
 
   /**
    * Lazily acquires this membership's group coordinator lease when none is active.
+   * Refuses once this membership owner has been released.
    * @returns {object} active `CoordinatorLease`
    */
   ensureLease() {
+    if (this.#released) {
+      throw this.#releaseError
+    }
     if (!this.#lease || !this.#lease.active) {
       this.#lease = this.#cluster.acquireCoordinatorLease({
         coordinatorType: COORDINATOR_TYPES.GROUP,
@@ -233,11 +246,19 @@ class CoordinatorLookup {
   }
 
   /**
-   * Releases this membership's group coordinator lease idempotently. Called after authorized
-   * final work (`LeaveGroup`, final offset commits), restart, replacement, or teardown.
+   * Releases this membership's group coordinator lease terminally and idempotently. Called after
+   * authorized final work (`LeaveGroup`, final offset commits), restart, replacement, or teardown.
+   * Once released, this owner will never open a fresh lease.
+   * @param {Error|null} [error=null]
    * @returns {void}
    */
-  release() {
+  release(error = null) {
+    if (!this.#released) {
+      this.#released = true
+      this.#releaseError =
+        error ||
+        new KafkaJSConnectionError(`Coordinator lease for group "${this.#groupId}" was released`)
+    }
     const lease = this.#lease
     this.#lease = null
     lease?.release()
@@ -308,7 +329,7 @@ class CoordinatorLookup {
       const released = this.#unfenced
       this.#unfenced = new Generation()
       released.close(error)
-      this.release()
+      this.release(error)
       return
     }
 

@@ -317,7 +317,7 @@ module.exports = class CoordinatorRegistry {
         if (existing.transport.broker.isConnected()) {
           return existing
         }
-        await this.waitForShared(this.ensureTransportConnected(existing.transport), {
+        await this.waitForShared(this.ensureBindingConnected(slot, existing), {
           lease,
           binding: existing,
           fence,
@@ -406,7 +406,7 @@ module.exports = class CoordinatorRegistry {
 
     const { transport } = activeBinding
     const ensureReady = () =>
-      this.waitForShared(this.ensureTransportConnected(transport), {
+      this.waitForShared(this.ensureBindingConnected(lease.slot, activeBinding), {
         lease,
         binding: activeBinding,
         fence,
@@ -483,12 +483,20 @@ module.exports = class CoordinatorRegistry {
 
     throwIfRefused(batchGuard)
 
-    const ensureReady = () =>
-      this.waitForShared(this.ensureTransportConnected(transport), {
+    const ensureReady = () => {
+      const connectPromise = this.ensureTransportConnected(transport).catch((error) => {
+        for (const entry of snapshot) {
+          this.invalidateSlotBinding(entry.lease.slot, entry.binding, error)
+        }
+        throw error
+      })
+      connectPromise.catch(() => {})
+      return this.waitForShared(connectPromise, {
         entries: snapshot,
         fence,
         guard: batchGuard,
       })
+    }
 
     await ensureReady()
     throwIfRefused(batchGuard)
@@ -1149,6 +1157,21 @@ module.exports = class CoordinatorRegistry {
       }
     }
     return endpoints
+  }
+
+  /**
+   * Ensures `binding`'s physical transport is connected and invalidates that exact binding at the
+   * slot boundary if shared transport setup itself fails (never disturbing a newer binding
+   * installed concurrently and never invalidating on caller-side cancellation).
+   * @private
+   */
+  ensureBindingConnected(slot, binding) {
+    const connectPromise = this.ensureTransportConnected(binding.transport).catch((error) => {
+      this.invalidateSlotBinding(slot, binding, error)
+      throw error
+    })
+    connectPromise.catch(() => {})
+    return connectPromise
   }
 
   /**

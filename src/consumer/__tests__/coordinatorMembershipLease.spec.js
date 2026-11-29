@@ -1,7 +1,10 @@
 const { Kafka } = require('../../../index')
 const Cluster = require('../../cluster')
+const CoordinatorRegistry = require('../../cluster/coordinatorRegistry')
 const Generation = require('../../producer/generation')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+const { KafkaJSDeliveryTimeout } = require('../../errors')
+const ConsumerGroup = require('../consumerGroup')
 const CoordinatorLookup = require('../coordinatorLookup')
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroupProtocol = require('../groupProtocol/consumer')
@@ -9,7 +12,6 @@ const ManualGroupProtocol = require('../groupProtocol/manual')
 const OffsetManager = require('../offsetManager')
 const CommittedOffsetReader = require('../committedOffsets')
 const GroupOwnership = require('../groupOwnership')
-const { ConsumerOperation } = require('../groupProtocol/interface')
 const { roundRobin } = require('../assigners')
 const {
   createScriptedCluster,
@@ -20,6 +22,7 @@ const { TOPIC, TOPIC_ID } = require('./fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
 
 const GROUP = 'lease-group'
+const COORDINATOR_LOAD_IN_PROGRESS = 14
 const NOT_COORDINATOR = 16
 const UNKNOWN_MEMBER_ID = 25
 const GROUP_AUTHORIZATION_FAILED = 30
@@ -130,131 +133,145 @@ const createRound = (fence = new Generation()) => ({
 describe('Consumer > coordinator membership lease', () => {
   const clusters = []
   const consumers = []
+  const scriptedClusters = []
 
   afterEach(async () => {
-    for (const consumer of consumers.splice(0)) {
-      await drive(
-        consumer.disconnect({ timeout: 0 }).catch(() => {}),
-        'consumer cleanup'
-      ).catch(() => {})
+    const failures = []
+    try {
+      for (const consumer of consumers.splice(0)) {
+        try {
+          await drive(consumer.disconnect({ timeout: 0 }), 'consumer cleanup')
+        } catch (error) {
+          failures.push(error)
+        }
+      }
+      for (const cluster of clusters.splice(0)) {
+        try {
+          await drive(cluster.disconnect({ drainTimeout: 0 }), 'cluster cleanup')
+        } catch (error) {
+          failures.push(error)
+        }
+      }
+      await jest.advanceTimersByTimeAsync(0)
+      for (const scripted of scriptedClusters.splice(0)) {
+        try {
+          scripted.assertClean()
+        } catch (error) {
+          failures.push(error)
+        }
+      }
+      if (jest.isMockFunction(setTimeout)) {
+        expect(jest.getTimerCount()).toBe(0)
+      }
+    } finally {
+      jest.restoreAllMocks()
+      jest.useRealTimers()
     }
-    for (const cluster of clusters.splice(0)) {
-      await drive(
-        cluster.disconnect({ drainTimeout: 0 }).catch(() => {}),
-        'cluster cleanup'
-      ).catch(() => {})
+    if (failures.length > 0) {
+      throw failures[0]
     }
-    jest.restoreAllMocks()
-    jest.useRealTimers()
   })
 
   test('Cancelling a lookup waiter preserves the membership lease and final Leave/commit', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate'] })
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
-      batches: 0,
+      batches: 1,
     })
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     const destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
       coordinatorAnswer(coordinatorKeys[0], destination)
     )
 
-    const cluster = createTestCluster({ scripted })
-    clusters.push(cluster)
-    await drive(cluster.connect(), 'cluster connect')
-    await drive(cluster.refreshMetadata(), 'initial metadata')
-
-    const emitter = new InstrumentationEventEmitter()
-    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
-    const protocol = new ClassicGroupProtocol({
-      cluster,
-      groupId: GROUP,
-      sessionTimeout: 10000,
-      rebalanceTimeout: 10000,
-      heartbeatInterval: 100,
-      assigners: [roundRobin({ cluster })],
-      coordinatorLookup: lookup,
-      instrumentationEmitter: emitter,
-      logger: newLogger(),
+    let registry = null
+    let membershipLease = null
+    const originalAcquire = CoordinatorRegistry.prototype.acquireLease
+    jest.spyOn(CoordinatorRegistry.prototype, 'acquireLease').mockImplementation(function (args) {
+      registry = this
+      const lease = originalAcquire.call(this, args)
+      membershipLease ??= lease
+      return lease
     })
 
-    // Hold the initial FindCoordinator so we can cancel one waiter while another stays active.
-    const heldFind = scripted.schedule.hold({ api: 'FindCoordinator' })
-    const cancelledController = new AbortController()
-    const cancelledWaiter = lookup
-      .resolve({ signal: cancelledController.signal })
-      .catch((error) => error)
-    const joinRound = createRound()
-    const joining = protocol.rebalance({
-      topics: [TOPIC],
-      topicsSubscribed: [TOPIC],
-      beforeSync: () => {},
-      round: joinRound,
-    })
-
-    await settle(() => heldFind.call != null, 'held FindCoordinator')
-
-    // Cancel the individual waiter: it must reject without releasing the membership's lease.
-    cancelledController.abort(new Error('waiter cancelled'))
-    const cancelledError = await drive(cancelledWaiter, 'cancelled waiter rejection')
-    expect(cancelledError.message).toBe('waiter cancelled')
-    expect(lookup.lease?.active).toBe(true)
-    expect(cluster.coordinatorRegistry.slots.size).toBe(1)
-
-    heldFind.release()
-    await drive(joining, 'classic rebalance')
-    expect(cluster.coordinatorRegistry.slots.size).toBe(1)
-    expect(cluster.coordinatorRegistry.transports.size).toBe(1)
-
-    // Cancelling another waiter while bound also preserves the lease and active transport.
-    const waiterFence = new ConsumerOperation()
-    const cancelledAfterBind = lookup.resolve({ force: true, fence: waiterFence }).catch((e) => e)
-    waiterFence.retire(new Error('caller deadline expired'))
-    expect((await drive(cancelledAfterBind, 'fenced waiter cancel')).message).toBe(
-      'caller deadline expired'
+    const kafka = new Kafka(
+      scripted.kafkaOptions({
+        brokers: ['127.0.0.1:9092'],
+        retry: { retries: 1, initialRetryTime: 10, maxRetryTime: 20, maxTotalTime: 150 },
+      })
     )
-    expect(lookup.lease?.active).toBe(true)
-    expect(cluster.coordinatorRegistry.slots.size).toBe(1)
-
-    // Authorized final OffsetCommit + LeaveGroup succeed on the membership's coordinator lease.
-    const offsetManager = new OffsetManager({
-      cluster,
-      coordinator: protocol.coordinator,
-      coordinatorLookup: lookup,
-      memberAssignment: { [TOPIC]: [0] },
-      autoCommit: false,
-      autoCommitInterval: null,
-      autoCommitThreshold: null,
-      topicConfigurations: { [TOPIC]: { fromBeginning: true } },
-      instrumentationEmitter: emitter,
+    const consumer = kafka.consumer({
       groupId: GROUP,
-      generationId: protocol.generationId,
-      memberId: protocol.memberId,
-      logger: newLogger(),
+      heartbeatInterval: 5000,
+      maxWaitTimeInMs: 20,
     })
-    offsetManager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+    consumers.push(consumer)
 
-    const stopOp = new ConsumerOperation()
-    lookup.releaseUnfenced(new Error('stopping'))
+    await drive(consumer.connect(), 'consumer connect')
+    await drive(consumer.subscribe({ topic: TOPIC, fromBeginning: true }), 'consumer subscribe')
+
+    let handled = 0
     await drive(
-      offsetManager.commitOffsets({}, { fence: stopOp, guard: stopOp.guard }),
-      'final commit'
+      consumer.run({
+        autoCommit: true,
+        autoCommitInterval: 60000,
+        eachMessage: async () => {
+          handled += 1
+        },
+      }),
+      'consumer run'
     )
-    await drive(protocol.leave({ operation: stopOp }), 'final LeaveGroup')
-    stopOp.finish()
+    await settle(() => handled > 0, 'first message handled')
+    expect(membershipLease?.active).toBe(true)
+    expect(registry.slots.size).toBe(1)
 
-    const commits = scripted.requests().filter(({ api }) => api === 'OffsetCommit')
-    const leaves = scripted.requests().filter(({ api }) => api === 'LeaveGroup')
-    expect(commits).toHaveLength(1)
-    expect(commits[0].node).toBe(1)
-    expect(leaves).toHaveLength(1)
-    expect(leaves[0].node).toBe(1)
+    // Invalidate the current binding via a real NOT_COORDINATOR on OffsetFetch, then hold the
+    // rediscovery FindCoordinator while a bounded public committed() read expires at maxTotalTime.
+    scripted.schedule.once(
+      { api: 'OffsetFetch' },
+      {
+        groupId: GROUP,
+        errorCode: NOT_COORDINATOR,
+        topics: [
+          {
+            topic: TOPIC,
+            partitions: [
+              { partition: 0, offset: '-1', leaderEpoch: -1, metadata: null, errorCode: 0 },
+            ],
+          },
+        ],
+      }
+    )
+    const heldFind = scripted.schedule.hold({ api: 'FindCoordinator' })
+    const timedOutRead = consumer
+      .committed([{ topic: TOPIC, partition: 0 }])
+      .catch((error) => error)
 
-    // Final release drops the slot and retires the coordinator transport cleanly.
-    lookup.release()
-    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
-    expect(cluster.coordinatorRegistry.transports.size).toBe(0)
+    await settle(() => heldFind.call != null, 'held FindCoordinator after NOT_COORDINATOR')
+
+    // Let the caller's real maxTotalTime deadline expire without touching the membership's lease.
+    const expiredError = await drive(timedOutRead, 'bounded committed read deadline expiry')
+    expect(expiredError).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(membershipLease.active).toBe(true)
+    expect(registry.slots.size).toBe(1)
+
+    // Release the held discovery and stop the consumer: stop's own authorized final OffsetCommit
+    // and LeaveGroup run in order on the surviving membership lease, then release it.
+    heldFind.release()
+    await drive(consumer.stop(), 'consumer stop with authorized final work')
+
+    const apis = scripted.requests().map(({ api }) => api)
+    const lastCommitIdx = apis.lastIndexOf('OffsetCommit')
+    const lastLeaveIdx = apis.lastIndexOf('LeaveGroup')
+    expect(lastCommitIdx).toBeGreaterThan(-1)
+    expect(lastLeaveIdx).toBeGreaterThan(lastCommitIdx)
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+    expect(membershipLease.active).toBe(false)
+
+    await drive(consumer.disconnect(), 'consumer disconnect')
+    consumers.pop()
   })
 
   test('Stale failure after rebind cannot invalidate the next heartbeat', async () => {
@@ -263,6 +280,7 @@ describe('Consumer > coordinator membership lease', () => {
       coordinator: 1,
       batches: 0,
     })
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     let destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
@@ -347,6 +365,7 @@ describe('Consumer > coordinator membership lease', () => {
       coordinator: 1,
       batches: 0,
     })
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     let destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
@@ -398,68 +417,41 @@ describe('Consumer > coordinator membership lease', () => {
     await drive(cluster.connect(), 'cluster connect')
     await drive(cluster.refreshMetadata(), 'initial metadata')
 
-    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
-    const protocol = new ClassicGroupProtocol({
+    const consumerGroup = new ConsumerGroup({
       cluster,
       groupId: GROUP,
-      sessionTimeout: 500,
-      rebalanceTimeout: 500,
+      topics: [TOPIC],
+      topicConfigurations: { [TOPIC]: { fromBeginning: true } },
+      sessionTimeout: 5000,
+      rebalanceTimeout: 5000,
       heartbeatInterval: 100,
-      assigners: [roundRobin({ cluster })],
-      coordinatorLookup: lookup,
+      partitionAssigners: [roundRobin],
+      retry: { retries: 5, initialRetryTime: 10, maxRetryTime: 20 },
       instrumentationEmitter: new InstrumentationEventEmitter(),
       logger: newLogger(),
+      maxBytesPerPartition: 1048576,
+      minBytes: 1,
+      maxBytes: 10485760,
+      maxWaitTimeInMs: 50,
+      isolationLevel: 0,
     })
 
     // Hold SyncGroup on port 9092 until its request timeout fires while coordinator moves to 19092.
+    // ConsumerGroup#joinAndSync automatically rides out the timeout, rediscovers 19092, forgets
+    // the unknown memberId, retries empty-ID -> MEMBER_ID_REQUIRED -> assigned-ID, and syncs.
     const heldSync = scripted.schedule.hold({ api: 'SyncGroup', node: 1 })
-    const firstRebalance = protocol
-      .rebalance({
-        topics: [TOPIC],
-        topicsSubscribed: [TOPIC],
-        beforeSync: () => {},
-        round: createRound(),
-      })
-      .catch((error) => error)
+    const joined = consumerGroup.joinAndSync()
 
     await settle(() => heldSync.call != null, 'held SyncGroup on old port')
     destination = { nodeId: 1, host: '127.0.0.1', port: 19092 }
 
-    const syncError = await drive(firstRebalance, 'SyncGroup timeout', 15000)
-    expect(syncError.name).toBe('KafkaJSRequestTimeoutError')
-    expect(lookup.currentBinding).toBeNull()
+    const applied = await drive(joined, 'automatic ConsumerGroup joinAndSync recovery', 15000)
     heldSync.release()
 
-    // Retry rebalance: rediscovers port 19092, gets UNKNOWN_MEMBER_ID for old id.
-    const unknownMemberError = await drive(
-      protocol
-        .rebalance({
-          topics: [TOPIC],
-          topicsSubscribed: [TOPIC],
-          beforeSync: () => {},
-          round: createRound(),
-        })
-        .catch((error) => error),
-      'UNKNOWN_MEMBER_ID on moved coordinator'
-    )
-    expect(unknownMemberError.code).toBe(UNKNOWN_MEMBER_ID)
-    expect(lookup.currentBinding?.port).toBe(19092)
-
-    // Forget memberId -> empty-ID JoinGroup -> MEMBER_ID_REQUIRED -> assigned-ID retry -> SyncGroup!
-    protocol.forgetMemberId()
-    const applied = await drive(
-      protocol.rebalance({
-        topics: [TOPIC],
-        topicsSubscribed: [TOPIC],
-        beforeSync: () => {},
-        round: createRound(),
-      }),
-      'empty-ID rejoin and assigned-ID retry on moved coordinator'
-    )
-
     expect(applied.assignment).toEqual({ [TOPIC]: [0] })
-    expect(protocol.memberId).toBe('member-new')
-    expect(protocol.generationId).toBe(2)
+    expect(consumerGroup.memberId).toBe('member-new')
+    expect(consumerGroup.generationId).toBe(2)
+    expect(consumerGroup.coordinatorLookup.currentBinding?.port).toBe(19092)
 
     const movedJoins = scripted
       .requests()
@@ -475,7 +467,7 @@ describe('Consumer > coordinator membership lease', () => {
     expect(movedSyncs).toHaveLength(1)
     expect(movedSyncs[0].fields.memberId).toBe('member-new')
 
-    lookup.release()
+    consumerGroup.releaseCoordinatorLease()
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
@@ -486,6 +478,7 @@ describe('Consumer > coordinator membership lease', () => {
       coordinator: 1,
       batches: 0,
     })
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     let destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
@@ -563,6 +556,7 @@ describe('Consumer > coordinator membership lease', () => {
       createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
       { coordinator: 1, batches: 0, heartbeatIntervalMs: 50 }
     )
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     let destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
@@ -641,10 +635,36 @@ describe('Consumer > coordinator membership lease', () => {
       coordinator: 1,
       batches: 1,
     })
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
       coordinatorAnswer(coordinatorKeys[0], { nodeId: 1, host: '127.0.0.1', port: 9092 })
     )
+
+    const timeline = []
+    const leases = []
+    let classicRegistry = null
+    const originalAcquire = CoordinatorRegistry.prototype.acquireLease
+    const originalRelease = CoordinatorRegistry.prototype.releaseLease
+    jest.spyOn(CoordinatorRegistry.prototype, 'acquireLease').mockImplementation(function (args) {
+      const lease = originalAcquire.call(this, args)
+      classicRegistry ??= this
+      leases.push(lease)
+      timeline.push(`acquire:${leases.length}`)
+      return lease
+    })
+    jest.spyOn(CoordinatorRegistry.prototype, 'releaseLease').mockImplementation(function (lease) {
+      const index = leases.indexOf(lease) + 1
+      const wasActive = lease?.active === true
+      const result = originalRelease.call(this, lease)
+      if (wasActive) {
+        const apis = scripted.requests().map(({ api }) => api)
+        timeline.push(
+          `release:${index}:commits=${apis.filter((a) => a === 'OffsetCommit').length}:leaves=${apis.filter((a) => a === 'LeaveGroup').length}`
+        )
+      }
+      return result
+    })
 
     const kafka = new Kafka(
       scripted.kafkaOptions({
@@ -674,15 +694,22 @@ describe('Consumer > coordinator membership lease', () => {
       'first consumer run'
     )
     await settle(() => handled > 0, 'first run message handled')
+    expect(leases).toHaveLength(1)
+    expect(leases[0].active).toBe(true)
 
-    // Stop commits final offsets, sends LeaveGroup, and releases the membership lease.
+    // 1. Stop: final OffsetCommit before LeaveGroup, lease released AFTER both.
     await drive(consumer.stop(), 'first consumer stop')
-    expect(
-      scripted.requests().filter(({ api }) => api === 'OffsetCommit').length
-    ).toBeGreaterThanOrEqual(1)
-    expect(scripted.requests().filter(({ api }) => api === 'LeaveGroup')).toHaveLength(1)
+    const apisAfterStop = scripted.requests().map(({ api }) => api)
+    expect(apisAfterStop.lastIndexOf('OffsetCommit')).toBeGreaterThan(-1)
+    expect(apisAfterStop.lastIndexOf('LeaveGroup')).toBeGreaterThan(
+      apisAfterStop.lastIndexOf('OffsetCommit')
+    )
+    expect(timeline).toContain('release:1:commits=1:leaves=1')
+    expect(leases[0].active).toBe(false)
+    expect(classicRegistry.slots.size).toBe(0)
+    expect(classicRegistry.transports.size).toBe(0)
 
-    // Restarting acquires a fresh membership lease cleanly, and disconnecting releases everything.
+    // 2. Restart acquires a fresh distinct lease, and disconnect leaves and releases it.
     await drive(
       consumer.run({
         autoCommit: false,
@@ -690,8 +717,87 @@ describe('Consumer > coordinator membership lease', () => {
       }),
       'restarted consumer run'
     )
+    expect(leases).toHaveLength(2)
+    expect(leases[1]).not.toBe(leases[0])
+    expect(leases[1].active).toBe(true)
     await drive(consumer.disconnect(), 'consumer disconnect')
+    expect(leases[1].active).toBe(false)
+    expect(classicRegistry.slots.size).toBe(0)
+    expect(classicRegistry.transports.size).toBe(0)
     expect(scripted.requests().filter(({ api }) => api === 'LeaveGroup')).toHaveLength(2)
+    consumers.pop()
+
+    // 3. Forced teardown releases the lease immediately with zero retained slots/transports.
+    const forcedConsumer = kafka.consumer({
+      groupId: GROUP,
+      heartbeatInterval: 200,
+      maxWaitTimeInMs: 20,
+    })
+    consumers.push(forcedConsumer)
+    await drive(forcedConsumer.connect(), 'forced consumer connect')
+    await drive(
+      forcedConsumer.subscribe({ topic: TOPIC, fromBeginning: true }),
+      'forced consumer subscribe'
+    )
+    await drive(
+      forcedConsumer.run({ autoCommit: false, eachMessage: async () => {} }),
+      'forced consumer run'
+    )
+    expect(leases).toHaveLength(3)
+    await drive(forcedConsumer.disconnect({ timeout: 0 }), 'forced teardown')
+    expect(leases[2].active).toBe(false)
+    consumers.pop()
+
+    // 4. Consumer-protocol stop sends leave epoch -1 before releasing its lease.
+    const consumerScripted = consumerProtocolScript(
+      createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
+      { coordinator: 1, batches: 0, heartbeatIntervalMs: 200 }
+    )
+    scriptedClusters.push(consumerScripted)
+    answerOrdinaryMetadata(consumerScripted)
+    consumerScripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorAnswer(coordinatorKeys[0], { nodeId: 1, host: '127.0.0.1', port: 9092 })
+    )
+
+    let k848Registry = null
+    let leaveSeenBeforeRelease = false
+    jest.spyOn(CoordinatorRegistry.prototype, 'releaseLease').mockImplementation(function (lease) {
+      if (this !== classicRegistry && lease?.active) {
+        k848Registry = this
+        leaveSeenBeforeRelease = consumerScripted
+          .requests()
+          .some(({ api, fields }) => api === 'ConsumerGroupHeartbeat' && fields.memberEpoch === -1)
+      }
+      return originalRelease.call(this, lease)
+    })
+
+    const k848Kafka = new Kafka(
+      consumerScripted.kafkaOptions({
+        brokers: ['127.0.0.1:9092'],
+        retry: { retries: 1, initialRetryTime: 10, maxRetryTime: 20 },
+      })
+    )
+    const k848Consumer = k848Kafka.consumer({
+      groupId: GROUP,
+      groupProtocol: 'consumer',
+      maxWaitTimeInMs: 20,
+    })
+    consumers.push(k848Consumer)
+    await drive(k848Consumer.connect(), 'consumer-protocol connect')
+    await drive(
+      k848Consumer.subscribe({ topic: TOPIC, fromBeginning: true }),
+      'consumer-protocol subscribe'
+    )
+    await drive(
+      k848Consumer.run({ autoCommit: false, eachMessage: async () => {} }),
+      'consumer-protocol run'
+    )
+    await drive(k848Consumer.stop(), 'consumer-protocol stop')
+    expect(leaveSeenBeforeRelease).toBe(true)
+    expect(k848Registry.slots.size).toBe(0)
+    expect(k848Registry.transports.size).toBe(0)
+
+    await drive(k848Consumer.disconnect(), 'consumer-protocol disconnect')
     consumers.pop()
   })
 
@@ -702,6 +808,7 @@ describe('Consumer > coordinator membership lease', () => {
       batches: 0,
       committed: { 0: '42' },
     })
+    scriptedClusters.push(scripted)
     answerOrdinaryMetadata(scripted)
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
       coordinatorAnswer(coordinatorKeys[0], { nodeId: 1, host: '127.0.0.1', port: 9092 })
@@ -711,6 +818,24 @@ describe('Consumer > coordinator membership lease', () => {
     clusters.push(cluster)
     await drive(cluster.connect(), 'cluster connect')
     await drive(cluster.refreshMetadata(), 'initial metadata')
+
+    // 0. Manual no-work path: connect, rebalance, and stop without offset work opens zero leases.
+    const noWorkLookup = new CoordinatorLookup({ cluster, groupId: GROUP })
+    const noWorkManual = new ManualGroupProtocol({
+      cluster,
+      groupId: GROUP,
+      coordinatorLookup: noWorkLookup,
+      topicPartitions: [{ topic: TOPIC, partitions: [0] }],
+      runIdentity: { isCurrent: () => true },
+    })
+    await drive(noWorkManual.connect(), 'manual no-work connect')
+    await drive(noWorkManual.rebalance(), 'manual no-work rebalance')
+    await drive(noWorkManual.leave(), 'manual no-work leave')
+    expect(noWorkLookup.released).toBe(true)
+    expect(noWorkLookup.lease).toBeNull()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+    expect(cluster.coordinatorRegistry.transports.size).toBe(0)
+    expect(scripted.requests().filter(({ api }) => api === 'FindCoordinator')).toHaveLength(0)
 
     // 1. Manual protocol: no lease or coordinator transport until offset work runs.
     const manualLookup = new CoordinatorLookup({ cluster, groupId: GROUP })
@@ -762,6 +887,7 @@ describe('Consumer > coordinator membership lease', () => {
 
     // Manual leave releases the lease and drops the slot and transport cleanly.
     await drive(manual.leave(), 'manual leave')
+    expect(manualLookup.released).toBe(true)
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
 
@@ -797,6 +923,267 @@ describe('Consumer > coordinator membership lease', () => {
     await expect(
       drive(reader.read([{ topic: TOPIC, partition: 0 }]), 'standalone committed read failure')
     ).rejects.toMatchObject({ code: GROUP_AUTHORIZATION_FAILED })
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+    expect(cluster.coordinatorRegistry.transports.size).toBe(0)
+  })
+
+  test('Rediscovers a moved coordinator after a failed reconnect without a prior NOT_COORDINATOR', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
+      coordinator: 1,
+      batches: 0,
+    })
+    scriptedClusters.push(scripted)
+    answerOrdinaryMetadata(scripted)
+    let destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorAnswer(coordinatorKeys[0], destination)
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({
+      scripted,
+      retry: { retries: 2, initialRetryTime: 10, maxRetryTime: 20 },
+    })
+    clusters.push(cluster)
+    await drive(cluster.connect(), 'cluster connect')
+    await drive(cluster.refreshMetadata(), 'initial metadata')
+
+    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
+    const protocol = new ClassicGroupProtocol({
+      cluster,
+      groupId: GROUP,
+      sessionTimeout: 10000,
+      rebalanceTimeout: 10000,
+      heartbeatInterval: 50,
+      assigners: [roundRobin({ cluster })],
+      coordinatorLookup: lookup,
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+      logger: newLogger(),
+    })
+
+    await drive(
+      protocol.rebalance({
+        topics: [TOPIC],
+        topicsSubscribed: [TOPIC],
+        beforeSync: () => {},
+        round: createRound(),
+      }),
+      'initial join on port 9092'
+    )
+    const oldBinding = lookup.currentBinding
+    expect(oldBinding?.port).toBe(9092)
+
+    // Drop the coordinator transport socket and shut down port 9092 with NO NOT_COORDINATOR frame
+    // while node 2 (port 9093) advertises the moved coordinator on port 19092 (node 101).
+    await drive(oldBinding.transport.pool.destroy({ drainTimeout: 0 }), 'drop old socket')
+    scripted.down(1)
+    destination = { nodeId: 1, host: '127.0.0.1', port: 19092 }
+
+    // First heartbeat fails to reconnect to the dead old port and invalidates that exact binding.
+    await jest.advanceTimersByTimeAsync(100)
+    await expect(
+      drive(protocol.heartbeat({ interval: 50 }), 'failed reconnect on dead port 9092')
+    ).rejects.toThrow()
+    expect(lookup.currentBinding).toBeNull()
+
+    // Next heartbeat rediscovers port 19092 via node 2 and succeeds without ever seeing NOT_COORDINATOR.
+    await jest.advanceTimersByTimeAsync(100)
+    await drive(protocol.heartbeat({ interval: 50 }), 'heartbeat on rediscovered port 19092')
+    expect(lookup.currentBinding?.port).toBe(19092)
+    expect(
+      scripted.requests().filter(({ api, node }) => api === 'Heartbeat' && node === 101)
+    ).toHaveLength(1)
+
+    scripted.up(1)
+    lookup.release()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+    expect(cluster.coordinatorRegistry.transports.size).toBe(0)
+  })
+
+  test('Stopped consumer with an outstanding committed read opens no new membership lease on retry', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
+      coordinator: 1,
+      batches: 1,
+      committed: { 0: '42' },
+    })
+    scriptedClusters.push(scripted)
+    answerOrdinaryMetadata(scripted)
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorAnswer(coordinatorKeys[0], { nodeId: 1, host: '127.0.0.1', port: 9092 })
+    )
+
+    let registry = null
+    let membershipLookup = null
+    const originalAcquire = CoordinatorRegistry.prototype.acquireLease
+    jest.spyOn(CoordinatorRegistry.prototype, 'acquireLease').mockImplementation(function (args) {
+      registry = this
+      return originalAcquire.call(this, args)
+    })
+    const originalEnsure = CoordinatorLookup.prototype.ensureLease
+    jest.spyOn(CoordinatorLookup.prototype, 'ensureLease').mockImplementation(function () {
+      membershipLookup ??= this
+      return originalEnsure.call(this)
+    })
+
+    const kafka = new Kafka(
+      scripted.kafkaOptions({
+        brokers: ['127.0.0.1:9092'],
+        retry: { retries: 2, initialRetryTime: 25, maxRetryTime: 25 },
+      })
+    )
+    const consumer = kafka.consumer({
+      groupId: GROUP,
+      heartbeatInterval: 5000,
+      maxWaitTimeInMs: 20,
+    })
+    consumers.push(consumer)
+
+    await drive(consumer.connect(), 'consumer connect')
+    await drive(consumer.subscribe({ topic: TOPIC, fromBeginning: true }), 'consumer subscribe')
+
+    let handled = 0
+    await drive(
+      consumer.run({
+        autoCommit: false,
+        eachMessage: async () => {
+          handled += 1
+        },
+      }),
+      'consumer run'
+    )
+    await settle(() => handled > 0, 'message handled')
+    expect(membershipLookup?.lease?.active).toBe(true)
+
+    // Hold a public committed() OffsetFetch response, then stop the consumer completely.
+    const heldFetch = scripted.schedule.hold({ api: 'OffsetFetch' })
+    const reading = consumer.committed([{ topic: TOPIC, partition: 0 }])
+    await settle(() => heldFetch.call != null, 'held OffsetFetch')
+
+    await drive(consumer.stop(), 'stop consumer while committed read is in flight')
+    expect(membershipLookup.released).toBe(true)
+    expect(membershipLookup.lease).toBeNull()
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+
+    // Release the held response with a retriable error so the read retries after stop:
+    // the retired membership owner must open ZERO new membership leases, and the standalone
+    // fallback lease must be released cleanly when the read settles.
+    heldFetch.release({
+      groupId: GROUP,
+      errorCode: COORDINATOR_LOAD_IN_PROGRESS,
+      topics: [
+        {
+          topic: TOPIC,
+          partitions: [
+            { partition: 0, offset: '-1', leaderEpoch: -1, metadata: null, errorCode: 0 },
+          ],
+        },
+      ],
+    })
+    const rows = await drive(reading, 'committed read retry after stop')
+    expect(rows).toEqual([{ topic: TOPIC, partition: 0, offset: '42', metadata: null }])
+    expect(membershipLookup.lease).toBeNull()
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+
+    await drive(consumer.disconnect(), 'consumer disconnect')
+    consumers.pop()
+  })
+
+  test('Classic heartbeat coalesces with an in-flight offset FindCoordinator after a real heartbeat failure', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
+      coordinator: 1,
+      batches: 0,
+    })
+    scriptedClusters.push(scripted)
+    answerOrdinaryMetadata(scripted)
+    const destination = { nodeId: 1, host: '127.0.0.1', port: 9092 }
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorAnswer(coordinatorKeys[0], destination)
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({ scripted })
+    clusters.push(cluster)
+    await drive(cluster.connect(), 'cluster connect')
+    await drive(cluster.refreshMetadata(), 'initial metadata')
+
+    const emitter = new InstrumentationEventEmitter()
+    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
+    const protocol = new ClassicGroupProtocol({
+      cluster,
+      groupId: GROUP,
+      sessionTimeout: 10000,
+      rebalanceTimeout: 10000,
+      heartbeatInterval: 50,
+      assigners: [roundRobin({ cluster })],
+      coordinatorLookup: lookup,
+      instrumentationEmitter: emitter,
+      logger: newLogger(),
+    })
+
+    await drive(
+      protocol.rebalance({
+        topics: [TOPIC],
+        topicsSubscribed: [TOPIC],
+        beforeSync: () => {},
+        round: createRound(),
+      }),
+      'initial join'
+    )
+
+    // Real heartbeat failure invalidates the binding and marks coordinatorUnknown.
+    scripted.schedule.once({ api: 'Heartbeat' }, { throttleTime: 0, errorCode: NOT_COORDINATOR })
+    await jest.advanceTimersByTimeAsync(100)
+    await expect(
+      drive(protocol.heartbeat({ interval: 50 }), 'heartbeat NOT_COORDINATOR')
+    ).rejects.toMatchObject({ code: NOT_COORDINATOR })
+    expect(lookup.currentBinding).toBeNull()
+    expect(protocol.coordinatorUnknown).toBe(true)
+
+    const offsetManager = new OffsetManager({
+      cluster,
+      coordinator: null,
+      coordinatorLookup: lookup,
+      memberAssignment: { [TOPIC]: [0] },
+      autoCommit: false,
+      autoCommitInterval: null,
+      autoCommitThreshold: null,
+      topicConfigurations: { [TOPIC]: { fromBeginning: true } },
+      instrumentationEmitter: emitter,
+      groupId: GROUP,
+      generationId: protocol.generationId,
+      memberId: protocol.memberId,
+      logger: newLogger(),
+    })
+
+    const findsBefore = scripted.requests().filter(({ api }) => api === 'FindCoordinator').length
+    const heldFind = scripted.schedule.hold({ api: 'FindCoordinator' })
+
+    const committing = offsetManager.commitOffsets({
+      topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '5' }] }],
+    })
+    await settle(() => heldFind.call != null, 'held offset FindCoordinator')
+
+    // Next classic heartbeat arrives while the offset call's FindCoordinator is in flight:
+    // it must coalesce onto the same probe instead of writing a second FindCoordinator.
+    await jest.advanceTimersByTimeAsync(100)
+    const heartbeating = protocol.heartbeat({ interval: 50 })
+    await jest.advanceTimersByTimeAsync(20)
+    expect(
+      scripted.requests().filter(({ api }) => api === 'FindCoordinator').length - findsBefore
+    ).toBe(1)
+
+    heldFind.release()
+    await drive(Promise.all([committing, heartbeating]), 'coalesced commit and heartbeat')
+    expect(
+      scripted.requests().filter(({ api }) => api === 'FindCoordinator').length - findsBefore
+    ).toBe(1)
+
+    lookup.release()
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })

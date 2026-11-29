@@ -329,7 +329,10 @@ module.exports = class ClassicGroupProtocol {
                 if (refusal) throw refusal
                 await broker.heartbeat(guard ? { ...payload, guard } : payload)
               },
-              { force: this.coordinatorUnknown, guard }
+              {
+                force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
+                guard,
+              }
             )
           } else {
             const coordinator = await this.liveCoordinator()
@@ -563,7 +566,7 @@ module.exports = class ClassicGroupProtocol {
     const coordinator = this.coordinatorLookup.hasLeaseApi
       ? (
           await this.coordinatorLookup.resolve({
-            force: this.coordinatorUnknown,
+            force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
             fence: round?.fence,
             guard: round?.guard,
           })
@@ -1439,7 +1442,7 @@ module.exports = class ClassicGroupProtocol {
     try {
       if (memberId && leaveGroup !== false) {
         const hasKnownCoordinator = this.coordinatorLookup.hasLeaseApi
-          ? !this.coordinatorUnknown || Boolean(this.coordinatorLookup.currentBinding)
+          ? Boolean(this.coordinatorLookup.currentBinding)
           : !this.coordinatorUnknown
         if (!hasKnownCoordinator) {
           this.logger.debug('Leaving without a LeaveGroup: no coordinator is known', { groupId })

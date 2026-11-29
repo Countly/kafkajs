@@ -69,21 +69,26 @@ class CommittedOffsetReader {
       partitions.push({ partition })
     }
 
-    const useSharedLease = Boolean(this.coordinatorLookup?.hasLeaseApi)
-    const useStandaloneLease = !useSharedLease && CoordinatorLookup.hasLeaseApi(this.cluster)
-    const standaloneLease = useStandaloneLease
-      ? this.cluster.acquireCoordinatorLease({
+    const hasLeaseApi = CoordinatorLookup.hasLeaseApi(this.cluster)
+    let standaloneLease = null
+    const ensureStandaloneLease = () => {
+      if (!standaloneLease) {
+        standaloneLease = this.cluster.acquireCoordinatorLease({
           coordinatorType: COORDINATOR_TYPES.GROUP,
           key: this.groupId,
         })
-      : null
+      }
+      return standaloneLease
+    }
 
     let responses
     try {
       const attempt = async (bail) => {
         let usedBinding = null
+        let usedSharedLookup = false
         try {
-          if (useSharedLease) {
+          if (this.coordinatorLookup?.hasLeaseApi && !this.coordinatorLookup.released) {
+            usedSharedLookup = true
             return await this.coordinatorLookup.send(
               async (coordinator, binding) => {
                 usedBinding = binding
@@ -101,11 +106,12 @@ class CommittedOffsetReader {
             )
           }
 
-          if (standaloneLease) {
+          if (hasLeaseApi) {
+            const lease = ensureStandaloneLease()
             const adapted = CoordinatorLookup.adaptWaiterFence(operation)
             try {
               return await this.cluster.sendToCoordinator(
-                standaloneLease,
+                lease,
                 async (coordinator, binding) => {
                   usedBinding = binding
                   operation?.check()
@@ -140,7 +146,7 @@ class CommittedOffsetReader {
           })
         } catch (error) {
           if (!operation?.guard() && losesCoordinator(error) && usedBinding) {
-            if (useSharedLease) {
+            if (usedSharedLookup) {
               this.coordinatorLookup.invalidate(usedBinding, error)
             } else if (standaloneLease) {
               this.cluster.invalidateCoordinatorBinding(standaloneLease, usedBinding, error)

@@ -108,21 +108,26 @@ class LookupSwitch {
     this.cluster = null
     this.stale = false
     this.steps = []
-    this.original = CoordinatorRegistry.prototype.runDiscoveryAttempt
+    this.original = CoordinatorRegistry.prototype.discoverMetadata
     this.originalLegacy = Cluster.prototype.findGroupCoordinator
     const self = this
     this.spy = jest
-      .spyOn(CoordinatorRegistry.prototype, 'runDiscoveryAttempt')
-      .mockImplementation(async function (attempt) {
+      .spyOn(CoordinatorRegistry.prototype, 'discoverMetadata')
+      .mockImplementation(async function (attempt, options) {
         self.calls.push({ groupId: attempt.key, coordinatorType: attempt.coordinatorType })
         self.cluster ??= this.cluster
         const step = self.steps.shift()
         return step
           ? await step(
-              () => self.original.call(this, attempt),
-              () => self.original.call(this, attempt)
+              () => self.original.call(this, attempt, options),
+              async () => {
+                if (attempt.cancelled || attempt.slot.closed) {
+                  return { coordinator: null, probe: null }
+                }
+                return await self.original.call(this, attempt, options)
+              }
             )
-          : await self.original.call(this, attempt)
+          : await self.original.call(this, attempt, options)
       })
     this.legacySpy = jest
       .spyOn(Cluster.prototype, 'findGroupCoordinator')

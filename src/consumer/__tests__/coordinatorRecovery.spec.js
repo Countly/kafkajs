@@ -1,3 +1,5 @@
+const Broker = require('../../broker')
+const { KafkaJSConnectionError } = require('../../errors')
 const createConsumer = require('../index')
 const createProducer = require('../../producer')
 const {
@@ -77,6 +79,7 @@ describe('Consumer > coordinator recovery', () => {
   afterEach(async () => {
     consumer && (await consumer.disconnect())
     producer && (await producer.disconnect())
+    jest.restoreAllMocks()
   })
 
   it('re-discovers the group coordinator when the cached one is disconnected', async () => {
@@ -119,32 +122,49 @@ describe('Consumer > coordinator recovery', () => {
     // Quiet the fetch loop so the only remaining network activity is the commit itself.
     consumer.pause([{ topic: topicName }])
 
-    // Simulate the coordinator going away: invalidate the active coordinator binding and
-    // disconnect its dedicated coordinator transport so the next commit must rediscover it.
+    // Simulate the coordinator going away: disconnect its dedicated coordinator transport and fail
+    // the first reconnect attempt on that stale transport so the registry invalidates the dead
+    // binding at the boundary and the retry runs a physical FindCoordinator rediscovery.
     const slot = cluster.coordinatorRegistry.slots.get(`0:${groupId}`)
     const cachedBinding = slot?.binding
     expect(cachedBinding).toBeDefined()
     const cachedCoordinator = cachedBinding.transport.broker
+    const findCoordinatorSpy = jest.spyOn(Broker.prototype, 'findGroupCoordinator')
     const resolveSpy = jest.spyOn(cluster.coordinatorRegistry, 'resolve')
     const findBrokerSpy = jest.spyOn(cluster, 'findBroker')
     // A topic created moments ago can still be propagating when the consumer joins, and the
     // resync that causes is not what this spec measures: only a rebalance from here on counts.
     rebalances.length = 0
-    cluster.coordinatorRegistry.invalidateSlotBinding(slot, cachedBinding)
     await cachedCoordinator.disconnect()
     expect(cachedCoordinator.isConnected()).toBe(false)
+    jest
+      .spyOn(cachedCoordinator, 'connect')
+      .mockRejectedValueOnce(new KafkaJSConnectionError('coordinator moved'))
 
     // A commit must now succeed...
     await expect(
       consumer.commitOffsets([{ topic: topicName, partition: 0, offset: '1' }])
     ).resolves.not.toThrow()
+    expect(slot.binding).not.toBe(cachedBinding)
     expect(slot.binding?.transport.broker.isConnected()).toBe(true)
 
-    // ...and it must have recovered by re-running coordinator discovery, not by a rejoin (no
-    // rebalance happened) and not by silently reconnecting the same cached broker reference via
-    // findBroker(staleCoordinator), which the old code called directly.
+    // ...and it must have recovered by re-running a physical FindCoordinator under the initiating
+    // commit's fence, not by a rejoin (no rebalance happened) and not by silently reconnecting the
+    // same cached broker reference via findBroker(staleCoordinator).
     expect(rebalances).toHaveLength(0)
-    expect(resolveSpy).toHaveBeenCalled()
+    expect(findCoordinatorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        groupId,
+        coordinatorType: 0,
+      })
+    )
+    expect(resolveSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        fence: expect.objectContaining({ guard: expect.any(Function) }),
+        guard: expect.any(Function),
+      })
+    )
     expect(findBrokerSpy).not.toHaveBeenCalledWith(cachedCoordinator)
   }, 60000)
 })

@@ -80,12 +80,14 @@ const holdNextCommitLookup = () => {
   const released = new Promise((resolve) => {
     release = resolve
   })
-  const getCoordinator = OffsetManager.prototype.getCoordinator
-  jest.spyOn(OffsetManager.prototype, 'getCoordinator').mockImplementationOnce(async function () {
-    arrive()
-    await released
-    return getCoordinator.call(this)
-  })
+  const sendWithCoordinatorLease = OffsetManager.prototype.sendWithCoordinatorLease
+  jest
+    .spyOn(OffsetManager.prototype, 'sendWithCoordinatorLease')
+    .mockImplementationOnce(async function (...args) {
+      arrive()
+      await released
+      return sendWithCoordinatorLease.apply(this, args)
+    })
   return { arrived: () => arrival, release: () => release() }
 }
 
@@ -2050,7 +2052,8 @@ class TransportMember {
     this.runner = spy.mock.instances[0]
     this.group = this.runner.consumerGroup
     this.manager = this.group.offsetManager
-    this.broker = this.manager.coordinator
+    this.broker =
+      this.group.coordinatorLookup?.currentBinding?.transport.broker ?? this.manager.coordinator
     // The wait between two rounds of one chain lasts the broker's heartbeat interval: advanced at
     // once instead of slept, so a chain that owes another round never meets a 5 s guard.
     this.wrap(this.runner.rebalanceCoordinator, 'yieldBetweenRounds', (wait) => () => {
@@ -2411,7 +2414,7 @@ describe.each([
   it('enters context once per handler batch and runs the approved transport guard sites', async () => {
     const { broker, runner } = member
     let checks = 0
-    const lookup = jest.spyOn(member.manager, 'getCoordinator')
+    const lookup = jest.spyOn(member.manager, 'sendWithCoordinatorLease')
     member.restores.push(() => lookup.mockRestore())
     member.wrap(
       broker,
