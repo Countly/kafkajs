@@ -1,11 +1,9 @@
 /**
  * Seeded seek schedules checked against an independent model. The fixed `SEEDS` and the named
  * schedules are a gate: each title must pass. Any other seed is exploratory, and a failure there
- * is a lead to reproduce as a named case, not a verdict. The model does not yet cover three
+ * is a lead to reproduce as a named case, not a verdict. The model does not yet cover two
  * documented behaviours: a revoke is stamped when its step starts, not when the consumer revokes;
- * a deliberate commit recorded before a seek's answer while the broker applied the seek last
- * keeps the commit as the position; a position is served from the shared committed cache with no
- * OffsetFetch.
+ * a position is served from the shared committed cache with no OffsetFetch.
  */
 const { AsyncLocalStorage } = require('node:async_hooks')
 const Broker = require('../../broker')
@@ -915,8 +913,24 @@ class Model {
           state.reset = false
           state.resolved = String(e.attempt.admission.target)
         } else if (e.accepted) {
-          // Accepted but outranked by a later deliberate commit: that commit's value stands.
-          state.resolved = null
+          // Accepted but outranked by a later deliberate commit: that commit's value stands,
+          // even when the seek arrived at the broker last.
+          const outranking = this.events
+            .filter(
+              (a) =>
+                a.type === 'arrival' &&
+                a.commit &&
+                (a.outcome === 'ok' || (a.outcome === 'held' && a.answeredAt < e.t)) &&
+                !a.candidate?.failed &&
+                a.t < e.t &&
+                (a.began ?? a.t) > e.attempt.t &&
+                a.cells.some((c) => c.partition === partition)
+            )
+            .sort((a, b) => (b.began ?? b.t) - (a.began ?? a.t))[0]
+          state.reset = false
+          state.resolved = outranking
+            ? outranking.cells.find((c) => c.partition === partition).offset
+            : null
         }
       }
     }
