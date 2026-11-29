@@ -613,7 +613,7 @@ module.exports = class Runner extends EventEmitter {
       const loopError =
         failure &&
         !selectedFetchVerdict &&
-        (!verdict || handlers.length || !createRetry.isRetriable(failure.error)) &&
+        failure.error !== verdict?.error &&
         !isObsoleteLoopError(failure.error, group)
           ? failure.error
           : null

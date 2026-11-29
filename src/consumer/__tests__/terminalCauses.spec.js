@@ -2059,6 +2059,7 @@ describe('Consumer > partition handler retry state', () => {
         Object.assign(Object.create(null), { retriable: false, cause: 'inner' }),
         'KafkaJSNonRetriableError',
       ],
+      [{ stack: Symbol('handler stack') }, 'KafkaJSNumberOfRetriesExceeded'],
     ]
     for (const [rejected, expectedName] of cases) {
       let msgCalls = 0
@@ -5104,6 +5105,174 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     } finally {
       fatalRevFetch0Gate.resolve()
       fatalRevFetch1Gate.resolve()
+      await teardown()
+    }
+  }, 60000)
+
+  it('carries an independent retriable Fetch failure through a recoverable Fetch rejoin in both arrival orders', async () => {
+    // Order 1: Fetch 0 fails with independent retriable REQUEST_TIMED_OUT (7) first while Fetch 1
+    // returns recoverable LOST (22) second. Recovery must rejoin, after which the independent
+    // retriable failure is still charged against the Fetch retry budget (exhausting retries: 0).
+    const order1Fetch0Gate = deferred()
+    const order1Fetch1Gate = deferred()
+    const timedOutFirst = protocolError(7)
+    const lostSecond = protocolError(22)
+    const order1Policy = jest.fn(async () => false)
+    let order1Fetch0Started = false
+    let order1Fetch1Started = false
+    let order1TimedOutSent = false
+    let order1LostSent = false
+    let order1Broker0
+    let order1Broker1
+    const order1Run = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: { ...RETRY, restartOnFailure: order1Policy },
+      run: { partitionsConsumedConcurrently: 2 },
+      prepare: ({ cluster }) => {
+        order1Broker0 = {
+          fetch: jest.fn(async () => {
+            order1Fetch0Started = true
+            await order1Fetch0Gate.promise
+            if (!order1TimedOutSent) {
+              order1TimedOutSent = true
+              throw timedOutFirst
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        order1Broker1 = {
+          fetch: jest.fn(async () => {
+            order1Fetch1Started = true
+            await order1Fetch1Gate.promise
+            if (!order1LostSent) {
+              order1LostSent = true
+              throw lostSecond
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? order1Broker1 : order1Broker0
+        )
+      },
+    })
+    try {
+      const joined = jest.fn()
+      order1Run.consumer.on(order1Run.consumer.events.GROUP_JOIN, joined)
+      await advanceUntil(() => order1Fetch0Started && order1Fetch1Started, 5000)
+      const coordinator = order1Run.coordinators[0]
+      const tokenBefore = coordinator.consumerGroup.ownership.token()
+
+      order1Fetch0Gate.resolve()
+      await advanceUntil(() => coordinator.runner.roundLoopErrors?.includes(timedOutFirst), 5000)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+
+      order1Fetch1Gate.resolve()
+      await advanceUntil(() => order1Run.crashes.length > 0, 5000)
+
+      expect(joined).toHaveBeenCalledTimes(1)
+      expect(coordinator.consumerGroup.ownership.token()).toBeGreaterThan(tokenBefore)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+      expect(order1Broker0.fetch).toHaveBeenCalledTimes(1)
+      expect(order1Broker1.fetch).toHaveBeenCalledTimes(1)
+      expect(order1Run.crashes).toHaveLength(1)
+      expect(order1Run.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(order1Run.crashes[0].error.code).toBe(7)
+      expect(order1Run.crashes[0].error.cause).toBe(timedOutFirst)
+      expect(order1Run.crashes[0].error.retryCount).toBe(0)
+    } finally {
+      order1Fetch0Gate.resolve()
+      order1Fetch1Gate.resolve()
+      await teardown()
+    }
+
+    // Order 2: Fetch 0 returns recoverable LOST (22) first while Fetch 1 fails with independent
+    // retriable REQUEST_TIMED_OUT (7) second. Recovery must rejoin, after which code 7 still
+    // exhausts retries: 0 without starting a fresh Fetch attempt.
+    const order2Fetch0Gate = deferred()
+    const order2Fetch1Gate = deferred()
+    const lostFirst = protocolError(22)
+    const timedOutSecond = protocolError(7)
+    const order2Policy = jest.fn(async () => false)
+    let order2Fetch0Started = false
+    let order2Fetch1Started = false
+    let order2LostSent = false
+    let order2TimedOutSent = false
+    let order2Broker0
+    let order2Broker1
+    const order2Run = await start({
+      partitions: [0, 1],
+      records: { 'topic-a|0': [40], 'topic-a|1': [40] },
+      eachMessage: async () => {},
+      retry: { ...RETRY, restartOnFailure: order2Policy },
+      run: { partitionsConsumedConcurrently: 2 },
+      prepare: ({ cluster }) => {
+        order2Broker0 = {
+          fetch: jest.fn(async () => {
+            order2Fetch0Started = true
+            await order2Fetch0Gate.promise
+            if (!order2LostSent) {
+              order2LostSent = true
+              throw lostFirst
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        order2Broker1 = {
+          fetch: jest.fn(async () => {
+            order2Fetch1Started = true
+            await order2Fetch1Gate.promise
+            if (!order2TimedOutSent) {
+              order2TimedOutSent = true
+              throw timedOutSecond
+            }
+            return { throttleTime: 0, errorCode: 0, sessionId: 0, responses: [] }
+          }),
+        }
+        cluster.getNodeIds = () => [0, 1]
+        cluster.findTopicPartitionMetadata = () => [
+          { partitionId: 0, leader: 0 },
+          { partitionId: 1, leader: 1 },
+        ]
+        cluster.findBroker.mockImplementation(async ({ nodeId }) =>
+          nodeId === 1 ? order2Broker1 : order2Broker0
+        )
+      },
+    })
+    try {
+      const joined = jest.fn()
+      order2Run.consumer.on(order2Run.consumer.events.GROUP_JOIN, joined)
+      await advanceUntil(() => order2Fetch0Started && order2Fetch1Started, 5000)
+      const coordinator = order2Run.coordinators[0]
+      const tokenBefore = coordinator.consumerGroup.ownership.token()
+
+      order2Fetch0Gate.resolve()
+      await advanceUntil(() => coordinator.runner.roundFetchVerdict?.error === lostFirst, 5000)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(true)
+
+      order2Fetch1Gate.resolve()
+      await advanceUntil(() => order2Run.crashes.length > 0, 5000)
+
+      expect(joined).toHaveBeenCalledTimes(1)
+      expect(coordinator.consumerGroup.ownership.token()).toBeGreaterThan(tokenBefore)
+      expect(coordinator.consumerGroup.ownership.refused()).toBe(false)
+      expect(order2Broker0.fetch).toHaveBeenCalledTimes(1)
+      expect(order2Broker1.fetch).toHaveBeenCalledTimes(1)
+      expect(order2Run.crashes).toHaveLength(1)
+      expect(order2Run.crashes[0].error.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(order2Run.crashes[0].error.code).toBe(7)
+      expect(order2Run.crashes[0].error.cause).toBe(timedOutSecond)
+      expect(order2Run.crashes[0].error.retryCount).toBe(0)
+    } finally {
+      order2Fetch0Gate.resolve()
+      order2Fetch1Gate.resolve()
       await teardown()
     }
   }, 60000)

@@ -203,7 +203,7 @@ class KafkaJSNumberOfRetriesExceeded extends KafkaJSNonRetriableError {
   constructor(e, { retryCount, retryTime }) {
     super(e, { cause: e })
     this.name = 'KafkaJSNumberOfRetriesExceeded'
-    this.stack = `${this.name}\n  Caused by: ${e?.stack}`
+    this.stack = `${this.name}\n  Caused by: ${describeThrown(e, 'stack')}`
     this.retryCount = retryCount
     this.retryTime = retryTime
 
