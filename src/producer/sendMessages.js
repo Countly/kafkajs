@@ -444,10 +444,27 @@ class ProduceAttempt {
     this.getArmedError = getArmedError
     this.partitionOrder = partitionOrder
     this.owner = {}
-    this.broker = null
+    this.transport = null
     this.written = false
     this.revoked = null
     for (const delivery of this.deliveries) delivery.currentAttempt = this
+  }
+
+  /**
+   * Binds revocation to the transport that accepts this attempt's handoff (the broker's active
+   * connection pool when present, so a later pool replacement on the same broker still revokes the
+   * draining pool that queued the frame).
+   * @param {object} broker
+   * @returns {void}
+   */
+  bindTransport(broker) {
+    const pool = broker?.connectionPool
+    this.transport =
+      typeof pool?.revokePending === 'function'
+        ? pool
+        : typeof broker?.revokePending === 'function'
+          ? broker
+          : null
   }
 
   /**
@@ -459,10 +476,10 @@ class ProduceAttempt {
   revoke(error) {
     if (this.written || this.revoked) return
     this.revoked = error ?? new ProduceAttemptRefused('The Produce attempt was revoked')
-    const broker = this.broker
-    this.broker = null
+    const transport = this.transport
+    this.transport = null
     this.cancelCodec?.(this.revoked)
-    broker?.revokePending?.(this.owner, this.revoked)
+    transport?.revokePending(this.owner, this.revoked)
   }
 
   /**
@@ -534,7 +551,7 @@ class ProduceAttempt {
       return new ProduceAttemptOutOfOrder()
     }
     this.written = true
-    this.broker = null
+    this.transport = null
     for (const delivery of this.deliveries) {
       delivery.everWritten = true
       delivery.batch.child = null
@@ -977,7 +994,11 @@ class DrainLoop {
       for (const delivery of [...send.deliveries]) {
         const attempt = delivery.currentAttempt
         if (!delivery.dispatched || delivery.settled || !attempt || attempt.written) continue
-        attempt.revoke(error)
+        attempt.revoke(
+          new ProduceAttemptRefused(
+            'The transaction was aborted before the Produce attempt was written'
+          )
+        )
         if (delivery.everWritten) {
           sequencer.fail(delivery.batch)
           spent.push(delivery.batch)
@@ -1576,11 +1597,11 @@ class DrainLoop {
       .then(({ answer }) => answer)
       .then(
         (results) => {
-          attempt.broker = null
+          attempt.transport = null
           this.#answered(nodeId, batches, results)
         },
         (error) => {
-          attempt.broker = null
+          attempt.transport = null
           this.#rejected(nodeId, batches, error)
         }
       )
@@ -1616,7 +1637,7 @@ class DrainLoop {
     )
     const transactional = this.#eosManager.isTransactional()
 
-    attempt.broker = broker
+    attempt.bindTransport(broker)
     const answer = broker.produce({
       transactionalId: transactional ? this.#eosManager.getTransactionalId() : undefined,
       producerId,
@@ -1760,7 +1781,12 @@ class DrainLoop {
       } else if (error instanceof ProduceAttemptTooLarge) {
         refused.push(batch)
       } else if (error instanceof ProduceAttemptRefused) {
-        manager.sequencer.requeue(batch, 0, { counted: false })
+        const armed = this.#getArmedError()
+        if (armed !== null) {
+          this.#refuseUnwritten(manager, batch, armed)
+        } else {
+          manager.sequencer.requeue(batch, 0, { counted: false })
+        }
       } else this.#failed(manager, batch, error)
     }
     if (refused.length > 0) this.#repartition(manager, refused, error)
@@ -2954,7 +2980,7 @@ const createSendMessages = ({
       )
       /** The request ended: a batch that settled meanwhile detaches now. @returns {void} */
       const ended = () => {
-        attempt.broker = null
+        attempt.transport = null
         for (const delivery of carried) {
           delivery.carried = false
           if (delivery.settled) delivery.batch.detach?.()
@@ -2965,7 +2991,7 @@ const createSendMessages = ({
       })
       let results
       try {
-        attempt.broker = broker
+        attempt.bindTransport(broker)
         const answer = broker.produce(requestOf(sent, attempt, owned))
         owned = null
         results = await answer

@@ -4,6 +4,7 @@ const createEosManager = require('../eosManager')
 const createProducer = require('../index')
 const Idempotence = require('../idempotence')
 const Accumulator = require('../state/accumulator')
+const PartitionSequencer = require('../state/partitionSequencer')
 const createRetry = require('../../retry')
 const Generation = require('../generation')
 const Broker = require('../../broker')
@@ -1311,6 +1312,14 @@ describe('Producer > the idempotent drain loop', () => {
         deliveryTimeout: 60000,
         linger: 0,
       })
+      let sequencer = null
+      const originalEnqueue = PartitionSequencer.prototype.enqueue
+      const enqueueSpy = jest
+        .spyOn(PartitionSequencer.prototype, 'enqueue')
+        .mockImplementation(function (...args) {
+          sequencer = this
+          return originalEnqueue.apply(this, args)
+        })
 
       try {
         await producer.connect()
@@ -1352,20 +1361,28 @@ describe('Producer > the idempotent drain loop', () => {
         })
 
         // Before releasing the blocked in-flight slot, the pending sibling must be detached
-        // from the real RequestQueue and rejected immediately with the armed error.
+        // from the real RequestQueue, rejected immediately with the armed error, and have its
+        // sequence rebased and removed from in-flight while partition 1 remains blocked.
         await until(() => waitingSettled())
         expect(connection.waiting()).toBe(0)
         expect(connection.written()).toBe(1)
-        expect(await waiting).toBe(captureError)
+        const siblingError = await waiting
+        expect(siblingError).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(siblingError.cause).toBe(captureError)
+        expect(sequencer.nextSequence(TOPIC, 2)).toBe(0)
+        expect(sequencer.entry(TOPIC, 2)?.inFlight ?? []).toEqual([])
+        expect(sequencer.entry(TOPIC, 1)?.inFlight).toHaveLength(1)
 
         // Release the already-written in-flight request: it settles normally, commit rejects
-        // with the abortable error, abort succeeds, and a subsequent transaction commits cleanly.
+        // with the same armed error, abort succeeds, and a subsequent transaction commits cleanly.
         connection.answer()
         await expect(written).resolves.toEqual([expect.objectContaining({ partition: 1 })])
         expect(connection.written()).toBe(1)
         expect(log.written).toEqual(['topic-a/1:0@e0'])
+        expect(sequencer.hasInFlight()).toBe(false)
 
         const commitError = await transaction.commit().catch((error) => error)
+        expect(commitError).toBe(siblingError)
         expect(commitError).toBeInstanceOf(KafkaJSTransactionAbortableError)
         expect(commitError.cause).toBe(captureError)
         await transaction.abort()
@@ -1380,13 +1397,101 @@ describe('Producer > the idempotent drain loop', () => {
         await expect(nextSend).resolves.toEqual([expect.objectContaining({ partition: 2 })])
         await next.commit()
 
-        expect(log.written).toEqual(['topic-a/1:0@e0', 'topic-a/2:0@e0'])
+        expect(log.written).toEqual(['topic-a/1:0@e0', 'topic-a/2:0@e1'])
         expect(cluster.broker.endTxn.mock.calls.map(([arg]) => arg.transactionResult)).toEqual([
           false,
           true,
         ])
       } finally {
+        enqueueSpy.mockRestore()
         await producer.disconnect()
+        await connection.destroy()
+      }
+    })
+
+    test('expiring one batch in a shared pending Produce frame immediately retires live siblings with the armed error while the slot stays blocked', async () => {
+      const log = createPartitionLog()
+      const connection = createDroppingBroker(log, { maxInFlightRequests: 1 })
+      const harness = createHarness({
+        transactional: true,
+        layout: { [TOPIC]: { 0: 2, 1: 2, 2: 2 } },
+        deliveryTimeout: 60000,
+      })
+      harness.cluster.findBroker.mockImplementation(async () => connection.broker)
+
+      try {
+        await harness.start()
+
+        const written = harness.send([{ topic: TOPIC, messages: records(0) }])
+        await until(() => connection.written() === 1)
+
+        const batchSettler = () => {
+          let resolve
+          let reject
+          const promise = new Promise((res, rej) => {
+            resolve = res
+            reject = rej
+          }).catch((error) => error)
+          return { settler: { resolve, reject }, promise, settled: settledFlag(promise) }
+        }
+        const first = batchSettler()
+        const second = batchSettler()
+        const now = Date.now()
+        const combined = harness.sendMessages
+          .sendPartitioned({
+            acks: -1,
+            timeout: 30000,
+            compression: 0,
+            batches: [
+              {
+                topic: TOPIC,
+                partition: 1,
+                messages: records(1),
+                createdAt: now - 59920,
+                settlers: [first.settler],
+              },
+              {
+                topic: TOPIC,
+                partition: 2,
+                messages: records(2),
+                createdAt: now,
+                settlers: [second.settler],
+              },
+            ],
+          })
+          .catch(() => {})
+
+        await until(() => connection.waiting() === 1)
+        expect(connection.written()).toBe(1)
+
+        // While partition 0's in-flight slot stays blocked, partition 1's deadline expires,
+        // detaches the shared pending frame, arms the transaction, and retires partition 2
+        // immediately with the armed error instead of requeuing it.
+        await until(() => first.settled() && second.settled())
+        expect(connection.waiting()).toBe(0)
+        expect(connection.written()).toBe(1)
+
+        const batch1Error = await first.promise
+        const batch2Error = await second.promise
+        expect(batch1Error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+        expect(batch2Error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(batch2Error.cause).toBe(batch1Error)
+        expect(batch2Error).toBe(harness.manager.transaction.armedError())
+        expect(harness.manager.state()).toBe(ABORTABLE_ERROR)
+        expect(harness.manager.nextSequence(TOPIC, 1)).toBe(0)
+        expect(harness.manager.nextSequence(TOPIC, 2)).toBe(0)
+        expect(harness.manager.sequencer.entry(TOPIC, 1)?.inFlight ?? []).toEqual([])
+        expect(harness.manager.sequencer.entry(TOPIC, 2)?.inFlight ?? []).toEqual([])
+        expect(harness.manager.sequencer.entry(TOPIC, 2)?.queued ?? []).toEqual([])
+        expect(harness.manager.sequencer.entry(TOPIC, 0)?.inFlight).toHaveLength(1)
+
+        connection.answer()
+        await expect(written).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        await combined
+        expect(connection.written()).toBe(1)
+        expect(log.written).toEqual(['topic-a/0:0@e0'])
+        expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      } finally {
         await connection.destroy()
       }
     })

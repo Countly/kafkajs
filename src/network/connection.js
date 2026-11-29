@@ -1224,7 +1224,7 @@ module.exports = class Connection {
             }
           : guard
       const enqueue = (encoded) => {
-        throwIfRefused(guard)
+        if (owner != null) throwIfRefused(guard)
         return this[PRIVATE.ENQUEUE](
           encoded,
           requestTimeout,
