@@ -1575,7 +1575,9 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             .writeArray([new Encoder().writeString(null).writeArray([0])])
             .writeBytes(Buffer.alloc(0)).buffer
 
-          // Active receiver turns a null topic key into the legal topic string "null".
+          // Public MemberAssignment.decode turns a null topic key into the legal topic string
+          // "null", while the active classic receiver (`decodeApplied` / `readSyncAssignment`)
+          // refuses it.
           expect(MemberAssignment.decode(nullTopicRow).assignment).toEqual({ null: [0] })
           expect(() => readSyncAssignment(nullTopicRow)).toThrow(
             'SyncGroup response carries an assignment row with no topic'

@@ -1,6 +1,6 @@
 const Encoder = require('../protocol/encoder')
 const Decoder = require('../protocol/decoder')
-const { readAssignmentRows } = require('./assignmentRows')
+const { readAssignmentRows, unionRows } = require('./assignmentRows')
 
 /**
  * `ConsumerProtocolSubscription`, versions 0-3. `validVersions 0-3`, `flexibleVersions none`.
@@ -125,10 +125,11 @@ const MemberAssignment = {
   },
 
   /**
-   * Decodes an assignment as kafkajs always has: a topic named in two rows keeps the last row's
-   * partitions, a null partition list reads as `[]`, and a null topic key is coerced to the string
-   * `"null"` by `Object.fromEntries` (outgoing leader plans refuse null topics with partitions
-   * before SyncGroup).
+   * Reads the wire as written: a partition named twice stays twice, a topic written in more than
+   * one row gets the partitions of every row in row order, a null topic or partition list reads as
+   * empty, and a null topic name is normalized to the string key `"null"` before merging so it
+   * joins with any literal `"null"` topic rows in row order instead of overwriting them (outgoing
+   * leader plans refuse null topics with partitions before SyncGroup).
    * @param {Buffer} buffer
    * @returns {Object|null} null when the buffer is shorter than its version
    */
@@ -140,9 +141,7 @@ const MemberAssignment = {
 
     return {
       version: rows.version,
-      assignment: Object.fromEntries(
-        (rows.topics ?? []).map(({ topic, partitions }) => [topic, partitions ?? []])
-      ),
+      assignment: unionRows(rows.topics ?? []),
       userData: rows.userData,
     }
   },
