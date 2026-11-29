@@ -3443,13 +3443,15 @@ describe('Cluster > CoordinatorRegistry', () => {
     })
     scripted2.down(1)
 
-    const setupPolicy = new ConnectionSetupPolicy({
-      connectionTimeout: 1000,
-      connectionTimeoutMax: 4000,
-      reconnectBackoff: 5000,
-      reconnectBackoffMax: 5000,
-      jitter: () => 1,
-    })
+    const setupPolicy = ConnectionSetupPolicy.resolve(
+      {
+        connectionTimeout: 1000,
+        connectionTimeoutMax: 4000,
+        reconnectBackoff: 5000,
+        reconnectBackoffMax: 5000,
+      },
+      () => 1
+    )
 
     const cluster2 = createTestCluster({
       scripted: scripted2,
@@ -3465,15 +3467,22 @@ describe('Cluster > CoordinatorRegistry', () => {
     await jest.advanceTimersByTimeAsync(10)
     expect(await initialFail).toBeInstanceOf(Error)
     expect(scripted2.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(1)
-    expect(
-      cluster2.brokerPool.setupStates.state('127.0.0.1:9092', performance.now()).failures
-    ).toBe(1)
+    const recordedBackoff = cluster2.brokerPool.setupStates.state(
+      '127.0.0.1:9092',
+      performance.now()
+    )
+    expect(recordedBackoff.failures).toBe(1)
+    expect(recordedBackoff.waitMs).toBeGreaterThan(0)
+    expect(recordedBackoff.waitMs).toBeLessThanOrEqual(5000)
 
     scripted2.up(1)
     const lease2 = cluster2.acquireCoordinatorLease({ key: GROUP_G })
     const resolveP2 = cluster2.resolveCoordinator(lease2).catch((e) => e)
     await jest.advanceTimersByTimeAsync(10)
     expect(scripted2.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(1)
+    expect(
+      cluster2.brokerPool.setupStates.state('127.0.0.1:9092', performance.now()).waitMs
+    ).toBeGreaterThan(0)
     expect(jest.getTimerCount()).toBe(1)
 
     lease2.release()
@@ -3504,13 +3513,15 @@ describe('Cluster > CoordinatorRegistry', () => {
     }))
     scripted.down(1)
 
-    const setupPolicy = new ConnectionSetupPolicy({
-      connectionTimeout: 1000,
-      connectionTimeoutMax: 1000,
-      reconnectBackoff: 0,
-      reconnectBackoffMax: 0,
-      jitter: () => 1,
-    })
+    const setupPolicy = ConnectionSetupPolicy.resolve(
+      {
+        connectionTimeout: 1000,
+        connectionTimeoutMax: 1000,
+        reconnectBackoff: 0,
+        reconnectBackoffMax: 0,
+      },
+      () => 1
+    )
 
     const cluster = createTestCluster({
       scripted,
@@ -3564,6 +3575,106 @@ describe('Cluster > CoordinatorRegistry', () => {
     await jest.advanceTimersByTimeAsync(60010)
     await expect(independentRefreshP).resolves.toBeUndefined()
     expect(cluster.brokerPool.getNodeIds()).toEqual(['1'])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('cancels recovery seed endpoint reconnect backoff immediately on last lease release while preserving an independent concurrent refreshMetadata caller', async () => {
+    jest.useFakeTimers()
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.down(1)
+
+    const setupPolicy = ConnectionSetupPolicy.resolve(
+      {
+        connectionTimeout: 1000,
+        connectionTimeoutMax: 4000,
+        reconnectBackoff: 5000,
+        reconnectBackoffMax: 5000,
+      },
+      () => 1
+    )
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      setupPolicy,
+      connectionsMaxIdle: 0,
+      retry: { retries: 0, initialRetryTime: 1 },
+    })
+    clusters.push(cluster)
+
+    const refreshSpy = jest.spyOn(cluster, 'refreshMetadata')
+
+    // 1) Cold seed fails once (recording positive endpoint backoff) and enters Metadata recovery;
+    //    releasing the last discovery lease during the recovery seed's endpoint reconnect wait
+    //    clears the timer immediately, opens zero additional dials, and adds no failure backoff.
+    const lease1 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolve1 = cluster.resolveCoordinator(lease1).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    expect(refreshSpy).toHaveBeenCalledTimes(1)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(1)
+    const backoffBeforeRelease = cluster.brokerPool.setupStates.state(
+      '127.0.0.1:9092',
+      performance.now()
+    )
+    expect(backoffBeforeRelease.failures).toBe(1)
+    expect(backoffBeforeRelease.waitMs).toBeGreaterThan(0)
+    expect(jest.getTimerCount()).toBe(1)
+
+    scripted.up(1)
+    lease1.release()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(await resolve1).toBeInstanceOf(KafkaJSConnectionError)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(6000)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(1)
+    expect(cluster.brokerPool.setupStates.state('127.0.0.1:9092', performance.now()).failures).toBe(
+      1
+    )
+
+    // 2) An independent concurrent refreshMetadata() joining the same recovery episode keeps the
+    //    recovery seed's endpoint reconnect wait alive after the last discovery lease releases.
+    scripted.down(1)
+    const lease2 = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolve2 = cluster.resolveCoordinator(lease2).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    expect(refreshSpy).toHaveBeenCalledTimes(2)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(2)
+    const secondBackoff = cluster.brokerPool.setupStates.state('127.0.0.1:9092', performance.now())
+    expect(secondBackoff.failures).toBe(2)
+    expect(secondBackoff.waitMs).toBeGreaterThan(0)
+    expect(jest.getTimerCount()).toBe(1)
+
+    const independentRefreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(refreshSpy).toHaveBeenCalledTimes(3)
+
+    lease2.release()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(await resolve2).toBeInstanceOf(KafkaJSConnectionError)
+    expect(jest.getTimerCount()).toBe(1)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(2)
+
+    scripted.up(1)
+    await jest.advanceTimersByTimeAsync(5010)
+    await expect(independentRefreshP).resolves.toBeUndefined()
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(3)
+    expect(cluster.brokerPool.getNodeIds()).toEqual(['1'])
+    expect(cluster.brokerPool.setupStates.state('127.0.0.1:9092', performance.now()).failures).toBe(
+      0
+    )
     expect(jest.getTimerCount()).toBe(0)
   })
 })

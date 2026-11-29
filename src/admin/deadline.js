@@ -393,7 +393,7 @@ class MetadataDiscovery extends AdminDeadline {
     this.settled = false
   }
 
-  /** @returns {Error|null} refusal when no live caller remains; no physical setup is cancelled */
+  /** @returns {Error|null} refusal when no live caller remains; armed physical setup is never cancelled */
   refusal() {
     if (this.reason) return this.reason
     if (this.running && !this.settled && ![...this.callers].some((caller) => !caller?.guard())) {
@@ -824,6 +824,7 @@ const wrapAdmin = (methods, optionsAt, defaultTimeout, lifecycle, inputs = {}) =
 
 module.exports = {
   AdminDeadline,
+  MetadataDiscovery,
   runWithDeadline,
   retrierOf,
   currentDeadline,

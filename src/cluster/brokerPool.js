@@ -1,4 +1,5 @@
 const {
+  MetadataDiscovery,
   currentDeadline,
   checked,
   shareMetadata,
@@ -932,7 +933,7 @@ module.exports = class BrokerPool {
    * @returns {Promise<void>}
    * @throws {Error} the lifecycle's close error
    */
-  async connect({ fence, guard, retryScope } = {}) {
+  async connect({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
     checked(null)
     throwIfRefused(guard)
@@ -960,12 +961,19 @@ module.exports = class BrokerPool {
       await this.createSeedBroker({ fence, guard })
     }
 
+    const effectivePreDialGuard =
+      guard && preDialGuard
+        ? (frameLength) =>
+            evaluateGuard(guard, frameLength) || evaluateGuard(preDialGuard, frameLength)
+        : guard || preDialGuard
+    const effectivePreDialCancel =
+      preDialCancel || (guard && retryScope?.own ? (fn) => retryScope.own(fn) : null)
     const connectOptions =
-      fence || guard
+      fence || effectivePreDialGuard || effectivePreDialCancel
         ? {
             ...(fence ? { guard: fence.guard } : null),
-            ...(guard ? { preDialGuard: guard } : null),
-            ...(guard && retryScope?.own ? { preDialCancel: (fn) => retryScope.own(fn) } : null),
+            ...(effectivePreDialGuard ? { preDialGuard: effectivePreDialGuard } : null),
+            ...(effectivePreDialCancel ? { preDialCancel: effectivePreDialCancel } : null),
           }
         : null
 
@@ -1255,6 +1263,21 @@ module.exports = class BrokerPool {
       ...((accept || establishment) && { retainTopicErrors: true }),
     }
     const requestArgs = Object.keys(requestOptions).length ? [requestOptions] : []
+    const metadataEpisode = currentDeadline()
+    const episodePreDial =
+      metadataEpisode instanceof MetadataDiscovery
+        ? {
+            preDialGuard: metadataEpisode.guard,
+            preDialCancel: (fn) => metadataEpisode.own(fn),
+          }
+        : null
+    const findBrokerOptions =
+      fence || episodePreDial
+        ? {
+            ...(fence ? { fence } : null),
+            ...episodePreDial,
+          }
+        : null
     let dispatched = false
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
@@ -1262,7 +1285,7 @@ module.exports = class BrokerPool {
         let broker
         try {
           check()
-          broker = await this.findConnectedBroker(...(fence ? [{ fence }] : []))
+          broker = await this.findConnectedBroker(...(findBrokerOptions ? [findBrokerOptions] : []))
           check()
         } catch (err) {
           return bail(err)
@@ -1780,7 +1803,7 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence }) {
+  async findBroker({ nodeId, fence, preDialGuard, preDialCancel }) {
     fence?.check()
     checked(null)
     const broker = this.brokers[nodeId]
@@ -1789,7 +1812,15 @@ module.exports = class BrokerPool {
       throw new KafkaJSBrokerNotFound(`Broker ${nodeId} not found in the cached metadata`)
     }
 
-    await this.connectBroker(broker, ...(fence ? [{ fence }] : []))
+    const connectOptions =
+      fence || preDialGuard || preDialCancel
+        ? {
+            ...(fence ? { fence } : null),
+            ...(preDialGuard ? { preDialGuard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
+    await this.connectBroker(broker, ...(connectOptions ? [connectOptions] : []))
     fence?.check()
     checked(null)
     return broker
@@ -1885,15 +1916,22 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findConnectedBroker({ fence, guard, retryScope } = {}) {
+  async findConnectedBroker({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
     checked(null)
     throwIfRefused(guard)
+    const brokerPreDial =
+      preDialGuard || preDialCancel
+        ? {
+            ...(preDialGuard ? { preDialGuard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
     const nodeIds = shuffle(keys(this.brokers))
     const connectedBrokerId = nodeIds.find((nodeId) => this.brokers[nodeId].isConnected())
 
     if (connectedBrokerId) {
-      return await this.findBroker({ nodeId: connectedBrokerId, fence })
+      return await this.findBroker({ nodeId: connectedBrokerId, fence, ...brokerPreDial })
     }
 
     // Cycle through the nodes until one connects. Tracked alongside: whether every failure seen
@@ -1907,7 +1945,7 @@ module.exports = class BrokerPool {
       checked(null)
       throwIfRefused(guard)
       try {
-        return await this.findBroker({ nodeId, fence })
+        return await this.findBroker({ nodeId, fence, ...brokerPreDial })
       } catch (e) {
         fence?.check()
         checked(null)
@@ -1942,11 +1980,12 @@ module.exports = class BrokerPool {
 
     // Failed to connect to all known brokers, metadata might be old
     const connectOptions =
-      fence || guard || retryScope
+      fence || guard || retryScope || brokerPreDial
         ? {
             ...(fence ? { fence } : null),
             ...(guard ? { guard } : null),
             ...(retryScope ? { retryScope } : null),
+            ...brokerPreDial,
           }
         : null
     await this.connect(...(connectOptions ? [connectOptions] : []))
@@ -1964,16 +2003,25 @@ module.exports = class BrokerPool {
    * @param {boolean} [options.retry=true] whether the pool owns retries for this connection
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, retry = true } = {}) {
+  async connectBroker(broker, { fence, retry = true, preDialGuard, preDialCancel } = {}) {
     if (broker.isConnected()) {
       return
     }
+
+    const connectOptions =
+      fence || preDialGuard || preDialCancel
+        ? {
+            ...(fence ? { guard: fence.guard } : null),
+            ...(preDialGuard ? { preDialGuard } : null),
+            ...(preDialCancel ? { preDialCancel } : null),
+          }
+        : null
 
     const connect = async (bail, retryCount, retryTime) => {
       try {
         fence?.check()
         checked(null)
-        await broker.connect(...guardArgs(fence))
+        await broker.connect(...(connectOptions ? [connectOptions] : []))
         fence?.check()
         checked(null)
       } catch (caught) {
