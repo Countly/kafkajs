@@ -115,6 +115,16 @@ const scripted = ({ topics, nodes = 1, profile = 'default', offsets = {} }) => {
     schedule: new Schedule(),
   })
   producerScript(cluster)
+  cluster.answer('InitProducerId', ({ producerEpoch = -1 }) => ({
+    producerId: '1000',
+    producerEpoch: Math.max(0, producerEpoch + 1),
+  }))
+  if (profile === 'tv2') {
+    cluster.answer('EndTxn', ({ producerId, producerEpoch }) => ({
+      producerId,
+      producerEpoch: producerEpoch + 1,
+    }))
+  }
   const frames = []
   const factory = cluster.socketFactory
   cluster.socketFactory = (options) => {
