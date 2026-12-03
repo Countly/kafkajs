@@ -10,13 +10,22 @@ const {
   KafkaJSProducerClosedError,
 } = require('../../errors')
 const { Deadline, ExpiryTimer, MAX_DELAY } = require('../deadline')
+const { classifyAcks, classifyTimeout, classifyCompression } = require('../sendOptions')
 const { Admission } = require('./admission')
 const JoinOrder = require('./joinOrder')
-const { projectionsOf, deliverRecords, markCustomTimestamp } = require('./recordErrors')
+const {
+  projectionsOf,
+  deliverRecords,
+  markCustomTimestamp,
+  copyCustomTimestamp,
+} = require('./recordErrors')
 const {
   chargeOf,
   share,
+  SendCharge,
   SendCopy,
+  isGenuineBuffer,
+  ownedBuffer,
   wire,
   recordsBytes,
   RequestBudget,
@@ -36,14 +45,25 @@ const ENCODABLE = {
  * @param {*} value
  * @returns {boolean} whether the record encoder writes `value` as bytes
  */
-const isBytes = (value) => typeof value === 'string' || Buffer.isBuffer(value)
+const isBytes = (value) => typeof value === 'string' || isGenuineBuffer(value)
 
 /**
  * @param {*} headers
- * @returns {boolean} whether the record encoder can write `headers`: each value bytes, or an
- *   array of them
+ * @returns {boolean} whether the record encoder can write `headers`: each own value bytes, or an
+ *   array of them, whose holes it skips
  */
-const isHeaders = (headers) => headers !== null && Object.values(headers).flat().every(isBytes)
+const isHeaders = (headers) => {
+  if (headers === null) {
+    return false
+  }
+  for (const name of Object.keys(headers)) {
+    const header = headers[name]
+    if (Array.isArray(header) ? !header.every(isBytes) : !isBytes(header)) {
+      return false
+    }
+  }
+  return true
+}
 
 /** The largest int64, the upper bound of a timestamp. */
 const MAX_TIMESTAMP = 2n ** 63n - 1n
@@ -90,17 +110,29 @@ const unencodableField = ({ key, value, headers, timestamp }) => {
  * batch: a coalesced batch, and the Produce request carrying it, fail as a whole when one record
  * cannot be encoded, which would fail every other send sharing them.
  * @param {string} topic
- * @param {object[]} messages
+ * @param {object} message
  * @returns {void}
  * @throws {KafkaJSInvalidConfigurationError} naming the topic and the field: the record has to be
  *   fixed
  */
-const assertEncodable = (topic, messages) => {
+const assertEncodable = (topic, message) => {
+  const field = unencodableField(message)
+  if (field !== null) {
+    throw Accumulator.recordError(topic, field)
+  }
+}
+
+/**
+ * `assertEncodable` for each record of a topic. A function of its own, so the loop's iterator and
+ * temporaries stay out of `append`, whose frame a send waiting for room keeps.
+ * @param {string} topic
+ * @param {object[]} messages
+ * @returns {void}
+ * @throws {KafkaJSInvalidConfigurationError} for the first record the encoder cannot write
+ */
+const assertAllEncodable = (topic, messages) => {
   for (const message of messages) {
-    const field = unencodableField(message)
-    if (field !== null) {
-      throw Accumulator.recordError(topic, field)
-    }
+    assertEncodable(topic, message)
   }
 }
 
@@ -411,18 +443,56 @@ const ownedRecord = (message, copies) => {
   return record
 }
 
+/** Replaces each genuine Buffer in a batch record with a fixed-length producer-owned view. */
+const OWN_BUFFERS = {
+  note(container, key) {
+    const view = container[key]
+    if (isGenuineBuffer(view)) {
+      container[key] = ownedBuffer(view)
+    }
+  },
+}
+
 /**
- * A record as its batch carries it: one with a `BigInt` timestamp is copied with that timestamp as
- * a `Long`. The record encoder subtracts a batch's timestamps from each other, and a `BigInt`
- * cannot be mixed with the numbers of the other sends' records. A `0n` stays as it is: like `0` it
- * is falsy and means the send time, which a `Long` of 0 would not.
+ * A record as its batch carries it, read once into plain data before any batch changes: a custom
+ * partitioner works on the producer's copy and may have changed it, getters included. Its key,
+ * value, headers and timestamp are each read exactly once, its other own enumerable fields are
+ * kept, its headers are copied as `ownedHeaders` copies them, every Buffer is wrapped in a
+ * producer-owned view over the same bytes (`OWN_BUFFERS`) and an object timestamp is captured once
+ * as an exact decimal string (`ownTimestamp`). A `BigInt` timestamp other than `0n` becomes a
+ * `Long`: the record encoder subtracts a batch's timestamps from each other, and a `BigInt` cannot
+ * be mixed with the numbers of the other sends' records; like `0`, `0n` means the send time, which
+ * a `Long` of 0 would not. The copy is what `#measure` validates, sizes and charges, and what the
+ * batch carries.
  * @param {object} message
  * @returns {object}
+ * @throws {*} whatever reading one of its fields or converting its timestamp throws
  */
-const withEncodableTimestamp = (message) =>
-  typeof message.timestamp === 'bigint' && message.timestamp !== 0n
-    ? { ...message, timestamp: Long.fromValue(message.timestamp) }
-    : message
+const batchRecord = (message) => {
+  const { key, value, headers, timestamp, ...record } = message
+  if (key !== undefined) {
+    record.key = key
+    OWN_BUFFERS.note(record, 'key')
+  }
+  if (value !== undefined) {
+    record.value = value
+    OWN_BUFFERS.note(record, 'value')
+  }
+  if (headers !== undefined) {
+    record.headers = headers === null ? null : ownedHeaders(headers, OWN_BUFFERS)
+  }
+  if (timestamp !== undefined) {
+    record.timestamp = timestamp
+    copyCustomTimestamp(message, record)
+    if (timestamp !== null) {
+      ownTimestamp(record)
+      if (typeof record.timestamp === 'bigint' && record.timestamp !== 0n) {
+        record.timestamp = Long.fromValue(record.timestamp)
+      }
+    }
+  }
+  return record
+}
 
 /**
  * A batch's `RecordMetadata` for the records a send placed at `index` in it: the base offset moves
@@ -501,55 +571,18 @@ class JoinStep {
   /**
    * @param {string} topic
    * @param {number} partition
-   * @param {object[]} messages
-   * @param {number} wireBytes their wire bytes
    * @param {number} origin the position of its first record among the send's records for the
    *   partition
    * @param {number} capacity the chunk capacity of the topic and codec
    */
-  constructor(topic, partition, messages, wireBytes, origin, capacity) {
+  constructor(topic, partition, origin, capacity) {
     this.topic = topic
     this.partition = partition
     this.key = `${topic}/${partition}`
-    this.messages = messages
-    this.wire = wireBytes
+    this.messages = []
+    this.wire = 0
     this.origin = origin
     this.capacity = capacity
-  }
-
-  /**
-   * Reads its records in one walk: their keys' and values' bytes, their shares (see `share`), and
-   * each record as its batch carries it (see `withEncodableTimestamp`); `messages` is copied only
-   * when a record changes.
-   * @returns {void}
-   * @throws {*} whatever reading a record throws
-   */
-  measure() {
-    const { messages } = this
-    let carried = messages
-    let bytes = 0
-    let shares = 0
-    for (let i = 0; i < messages.length; i++) {
-      const message = messages[i]
-      const { key, value } = message
-      if (key != null) {
-        bytes += Buffer.byteLength(key)
-      }
-      if (value != null) {
-        bytes += Buffer.byteLength(value)
-      }
-      const encodable = withEncodableTimestamp(message)
-      if (encodable !== message && carried === messages) {
-        carried = messages.slice(0, i)
-      }
-      if (carried !== messages) {
-        carried.push(encodable)
-      }
-      shares += share(message)
-    }
-    this.messages = carried
-    this.bytes = bytes
-    this.shares = shares
   }
 
   /**
@@ -566,33 +599,6 @@ class JoinStep {
     this.cap = Infinity
     this.expiresAt = Infinity
   }
-}
-
-/**
- * Cuts one partition's records of a send at record boundaries into runs that each fit a batch of
- * `capacity` wire bytes, greedily, in order; no record is above `capacity` (`append` refused it).
- * @param {string} topic
- * @param {number} partition
- * @param {object[]} messages
- * @param {number} capacity
- * @param {JoinStep[]} steps takes the runs, in order
- * @returns {void}
- */
-const chunksOf = (topic, partition, messages, capacity, steps) => {
-  let start = 0
-  let bytes = 0
-  for (let index = 0; index < messages.length; index++) {
-    const size = wire(messages[index])
-    if (index > start && bytes + size > capacity) {
-      steps.push(
-        new JoinStep(topic, partition, messages.slice(start, index), bytes, start, capacity)
-      )
-      start = index
-      bytes = 0
-    }
-    bytes += size
-  }
-  steps.push(new JoinStep(topic, partition, messages.slice(start), bytes, start, capacity))
 }
 
 /**
@@ -1108,6 +1114,26 @@ class PendingSend {
     this.payload = total - shell
   }
 
+  /**
+   * @returns {number} what it was admitted with, while its records have not joined a batch: no
+   *   part of the reservation is given back before then
+   */
+  get charged() {
+    return this.reservation.remaining
+  }
+
+  /**
+   * Divides the reservation again when its records join their batches, as those batches carry them
+   * (a custom partitioner may have changed them): `shell` of it stays until the send's last batch
+   * retires, and the rest is their shares, given back as their batches retire or, for what no batch
+   * takes, once the join ends.
+   * @param {number} shell at most `charged`
+   * @returns {void}
+   */
+  carry(shell) {
+    this.payload = this.charged - shell
+  }
+
   /** Counts one continuation that holds this send. @returns {void} */
   pin() {
     this.pins += 1
@@ -1551,8 +1577,11 @@ class Accumulator {
     abortSignal = null,
   }) {
     if (!prepared) {
+      acks = classifyAcks(acks)
+      timeout = classifyTimeout(timeout)
+      ;({ bits: compression, factory: codec } = classifyCompression(compression))
       for (const { topic, messages } of topicMessages) {
-        assertEncodable(topic, messages)
+        assertAllEncodable(topic, messages)
       }
     }
     if (!hasRecords(topicMessages)) {
@@ -1788,14 +1817,24 @@ class Accumulator {
       for (const message of messages) {
         const size = wire(message)
         if (size > limit) {
-          throw new KafkaJSRecordTooLargeError(
-            `A record of ${size} bytes for topic "${topic}" can never fit in a Produce request of ` +
-              `maxRequestSize (${this.#budget.maxRequestSize} bytes), which carries at most ${limit} bytes of records`,
-            { reason: 'maxRequestSize', scope: 'record', size, limit, topic }
-          )
+          throw this.#tooLarge(topic, size, limit)
         }
       }
     }
+  }
+
+  /**
+   * @param {string} topic
+   * @param {number} size a record's wire bytes
+   * @param {number} limit the chunk capacity of its topic and codec
+   * @returns {KafkaJSRecordTooLargeError} `reason: 'maxRequestSize'`, `scope: 'record'`
+   */
+  #tooLarge(topic, size, limit) {
+    return new KafkaJSRecordTooLargeError(
+      `A record of ${size} bytes for topic "${topic}" can never fit in a Produce request of ` +
+        `maxRequestSize (${this.#budget.maxRequestSize} bytes), which carries at most ${limit} bytes of records`,
+      { reason: 'maxRequestSize', scope: 'record', size, limit, topic }
+    )
   }
 
   /**
@@ -2003,17 +2042,17 @@ class Accumulator {
    * full and goes out in this hand-off, and no batch grows past `batchSize` or the chunk capacity.
    * Each batch takes the shares of the send's records it carries (see `PendingSend#share`), and a
    * batch created here debits its own charge from the buffer, without waiting.
-   *
    * A join publishes all of the send or nothing. It is prepared first, changing no batch: the
-   * records are read (`#measure`, the only place they are), each run's batch is chosen, new
-   * batches are made as shells with their settlers, `lingers`, `holds` and `leaderOf` are asked
-   * (`#place`, `#plan`) and each timer's intent is decided. A failure there leaves no batch, share,
-   * debit or timer behind. Those callbacks may flush or close: a pending batch the placement chose
-   * that is no longer pending afterwards, or any flush begun since the join did, makes it place
-   * the send again against the pending batches as they are now - after a flush, with every batch
-   * handed on at once, as the flush asked, and with no callback asked. Each placement ends at the
-   * fence: a send whose producer closed, or whose transaction began its abort sweep, is refused.
-   * Publication (`#publish`) only links and counts, and calls nothing.
+   * records are read once into producer-owned copies, validated, sized and charged (`#measure`,
+   * the only place they are read), each run's batch is chosen, new batches are made as shells with
+   * their settlers, `lingers`, `holds` and `leaderOf` are asked (`#place`, `#plan`) and each
+   * timer's intent is decided. A failure there leaves no batch, share, debit or timer behind.
+   * Those callbacks may flush or close: a pending batch the placement chose that is no longer
+   * pending afterwards, or any flush begun since the join did, makes it place the send again
+   * against the pending batches as they are now - after a flush, with every batch handed on at
+   * once, as the flush asked, and with no callback asked. Each placement ends at the fence: a send
+   * whose producer closed, or whose transaction began its abort sweep, is refused. Publication
+   * (`#publish`) only links and counts, and calls nothing.
    *
    * Invariant: from publication until the send path owns it, each batch is in `#pending` or in
    * `#outbox`, both of which every hand-off, flush and forced close reads; a timer is set only
@@ -2029,6 +2068,9 @@ class Accumulator {
    * @returns {void}
    * @throws {KafkaJSProducerClosedError} `outcome: 'unsent'`, when the lifecycle closed while the
    *   join was prepared; the lifecycle's own error when initial fencing closed it
+   * @throws {KafkaJSInvalidConfigurationError} a record the encoder cannot write, or records that
+   *   take more of the buffer than the send was charged (see `#measure`)
+   * @throws {KafkaJSRecordTooLargeError} a record above its chunk capacity (see `#measure`)
    * @throws {*} the error `abortJoins` was given, when it was called while the join was prepared;
    *   whatever reading a record, `chunkCapacity`, `lingers` or `holds` throws
    */
@@ -2050,7 +2092,7 @@ class Accumulator {
       createdAt,
       dueAt: Date.now() + this.#linger,
     }
-    const steps = this.#measure(entries, compression, codec)
+    const { steps, shell } = this.#measure(entries, compression, codec, holder)
     const send = new AppendedSend(holder, resolve, reject)
     /** @type {PendingBatch[]} the batches this append fills, then the due ones going with them */
     const full = []
@@ -2083,6 +2125,7 @@ class Accumulator {
       }
     }
 
+    holder.carry(shell)
     const filled = full.length > 0
     const held = this.#publish(steps, full, holder, createdAt, holding)
     this.#arm(steps, joined, full)
@@ -2112,33 +2155,57 @@ class Accumulator {
   }
 
   /**
-   * The runs a send's assigned records join, read before anything of the join changes: per entry
-   * the chunk capacity of its topic and codec, its records cut into runs that fit it (`chunksOf`),
-   * and each run measured (`JoinStep#measure`). This is the only step of a join that reads a
-   * record.
+   * The runs a send's assigned records join, prepared before anything of the join changes. This is
+   * the one place after partitioning where the records are read: each record once, in one walk,
+   * into the plain copy its batch carries (see `batchRecord`), which is then checked as `append`
+   * checks the caller's records and sized as `chargeOf` sizes them (see `SendCharge`). Per entry
+   * the chunk capacity of its topic and codec; its records cut greedily, in order, into runs that
+   * fit it; and per run the wire bytes, the key and value bytes and the shares `#publish` charges.
+   * Everything after it reads only that data.
    * @param {{ topic: string, partition: number, messages: object[] }[]} entries
    * @param {number} [compression]
    * @param {?Function} [codec]
-   * @returns {JoinStep[]} in the order of `entries`, each entry's runs in order
-   * @throws {*} whatever `chunkCapacity` or reading a record throws
+   * @param {PendingSend} holder whose admitted charge must cover the copies
+   * @returns {{ steps: JoinStep[], shell: number }} `steps` in the order of `entries`, each
+   *   entry's runs in order; `shell` is the copies' part of the charge no batch releases
+   * @throws {KafkaJSInvalidConfigurationError} a copy the encoder cannot write, or copies that take
+   *   more of the buffer than the send was charged
+   * @throws {KafkaJSRecordTooLargeError} a record above its chunk capacity now
+   * @throws {*} whatever `chunkCapacity`, reading a record or converting its timestamp throws
    */
-  #measure(entries, compression, codec) {
+  #measure(entries, compression, codec, holder) {
+    const charge = new SendCharge()
     const steps = []
-    for (const { topic, partition, messages } of entries) {
+    for (const { topic, partition, messages: assigned } of entries) {
       const capacity = this.#budget.chunkCapacity(topic, compression, codec)
-      const bytes = recordsBytes(messages)
-      const first = steps.length
-      if (bytes <= capacity) {
-        steps.push(new JoinStep(topic, partition, messages, bytes, 0, capacity))
-      } else {
-        chunksOf(topic, partition, messages, capacity, steps)
+      let step = new JoinStep(topic, partition, 0, capacity)
+      steps.push(step)
+      for (let index = 0; index < assigned.length; index++) {
+        const record = batchRecord(assigned[index])
+        assertEncodable(topic, record)
+        charge.add(record)
+        const size = charge.wire
+        if (size > capacity) {
+          throw this.#tooLarge(topic, size, capacity)
+        }
+        if (index > step.origin && step.wire + size > capacity) {
+          step = new JoinStep(topic, partition, index, capacity)
+          steps.push(step)
+        }
+        step.messages.push(record)
+        step.wire += size
+        step.bytes += charge.payload
+        step.shares += charge.share
       }
-      for (let i = first; i < steps.length; i++) {
-        steps[i].measure()
-      }
-      steps[steps.length - 1].last = true
+      step.last = true
     }
-    return steps
+    if (charge.total > holder.charged) {
+      throw new KafkaJSInvalidConfigurationError(
+        `The records of a send changed after it was charged: they need ${charge.total} bytes of ` +
+          `bufferMemory, and the send was charged ${holder.charged}`
+      )
+    }
+    return { steps, shell: charge.shell }
   }
 
   /**

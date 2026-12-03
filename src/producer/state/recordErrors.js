@@ -24,6 +24,16 @@ const markCustomTimestamp = (record) => {
   customTimestamps.add(record)
 }
 
+/**
+ * Copies the custom-timestamp mark from `from` to `to` when `from` was marked.
+ * @param {object} from
+ * @param {object} to
+ * @returns {void}
+ */
+const copyCustomTimestamp = (from, to) => {
+  if (customTimestamps.has(from)) customTimestamps.add(to)
+}
+
 const TypedArray = Object.getPrototypeOf(Uint8Array.prototype)
 const byteLengthOf = Object.getOwnPropertyDescriptor(TypedArray, 'byteLength').get
 const copyBytes = TypedArray.set
@@ -446,4 +456,5 @@ module.exports = {
   projectionsOf,
   deliverRecords,
   markCustomTimestamp,
+  copyCustomTimestamp,
 }

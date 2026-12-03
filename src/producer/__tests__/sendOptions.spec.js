@@ -1987,6 +1987,90 @@ describe('Producer > send options', () => {
       await expectReleased()
     })
 
+    test('keeps partitioner Buffer views unbranded across prototype mutation, resubmission, and revoked views', async () => {
+      const views = []
+      rig = await Rig.start({
+        linger: 60000,
+        createPartitioner:
+          () =>
+          ({ message }) => {
+            views.push(message)
+            return 0
+          },
+      })
+
+      const lingerValue = Buffer.from('linger-bytes')
+      const lingerSent = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: lingerValue, timestamp: 1000 }],
+      })
+      await waitFor(() => views.length === 1)
+      expect(views[0].value).not.toBe(lingerValue)
+      expect(Buffer.isBuffer(views[0].value)).toBe(true)
+      Object.setPrototypeOf(views[0].value, Uint8Array.prototype)
+      expect(rig.produced()).toEqual([])
+      await rig.producer.flush()
+      await expect(lingerSent).resolves.toHaveLength(1)
+
+      const resizable = new ArrayBuffer(16384, { maxByteLength: 32768 })
+      const oneByte = new Uint8Array(resizable, 0, 1)
+      oneByte[0] = 0x5a
+      Object.setPrototypeOf(oneByte, Buffer.prototype)
+      const firstResizable = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: oneByte, timestamp: 1000 }],
+      })
+      await waitFor(() => views.length === 2)
+      const retained = views[1].value
+      expect(retained).not.toBe(oneByte)
+      expect(retained.buffer).toBe(resizable)
+      await rig.producer.flush()
+      await expect(firstResizable).resolves.toHaveLength(1)
+
+      resizable.resize(20480)
+      Object.defineProperty(retained, 'length', {
+        get() {
+          throw new Error('retained length getter must not run')
+        },
+      })
+      const resubmitted = rig.producer.send({
+        topic: TOPIC,
+        messages: [{ value: retained, timestamp: 1000 }],
+      })
+      await rig.producer.flush()
+      await expect(resubmitted).resolves.toHaveLength(1)
+
+      const revokedStore = new ArrayBuffer(16, { maxByteLength: 32 })
+      const revokedView = new Uint8Array(revokedStore, 4, 4)
+      Object.setPrototypeOf(revokedView, Buffer.prototype)
+      revokedStore.resize(2)
+      const revokedSent = rig.producer
+        .send({
+          topic: TOPIC,
+          messages: [{ value: revokedView, timestamp: 1000 }],
+        })
+        .catch((error) => error)
+      await waitFor(() => views.length === 4)
+      expect(views[3].value).not.toBe(revokedView)
+      expect(Buffer.isBuffer(views[3].value)).toBe(true)
+      Object.setPrototypeOf(views[3].value, Uint8Array.prototype)
+      await rig.producer.flush()
+      const revokedError = await revokedSent
+      expect(revokedError).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(revokedError.message).toBe('A Buffer changed size while its send was being read')
+
+      const batches = rig.produced().flatMap(({ partitions }) => partitions)
+      expect(batches).toHaveLength(3)
+      const decoded = await Promise.all(
+        batches.map(async ({ batch }) => {
+          const { records } = await RecordBatchDecoder(new Decoder(batch))
+          return records.map(({ value }) => String(value))
+        })
+      )
+      expect(decoded).toEqual([['linger-bytes'], ['Z'], ['Z']])
+      await expectReleased()
+    })
+
     test.each(['partitioner throw', 'partitioner rejection', 'codec throw', 'codec rejection'])(
       'isolates a %s between successful sends to the same partition',
       async (failure) => {

@@ -4,7 +4,18 @@ const buildRecordBatch = require('../../../protocol/requests/produce/buildRecord
 const Long = require('../../../utils/long')
 const { partitionResults } = require('../../../protocol/requests/produce/partitionResults')
 const { mulberry32 } = require('../../../../testHelpers/schedule')
-const { wire, held, share, chargeOf, varintSize } = require('../recordSize')
+const {
+  wire,
+  held,
+  share,
+  chargeOf,
+  varintSize,
+  SendCharge,
+  SendCopy,
+  isGenuineBuffer,
+  ownedBuffer,
+  routingBuffer,
+} = require('../recordSize')
 const Accumulator = require('../accumulator')
 const {
   KafkaJSInvalidConfigurationError,
@@ -448,6 +459,67 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.value).not.toBe(underSixteenTimes)
     expect(copied.key.buffer).toBe(copied.value.buffer)
     expect(copied.key.buffer.byteLength).toBe(1 + 2047)
+  })
+
+  test('an owned view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
+    const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
+    const view = new Uint8Array(store, 20000, 1)
+    Object.setPrototypeOf(view, Buffer.prototype)
+    const owned = ownedBuffer(view)
+    store.resize(19000)
+
+    const record = { value: owned }
+    const copies = new SendCopy()
+    copies.note(record, 'value')
+    expect(() => copies.copy()).not.toThrow()
+    expect(record.value).toBe(owned)
+
+    const exposed = routingBuffer(owned)
+    expect(exposed).not.toBe(owned)
+    expect(Buffer.isBuffer(exposed)).toBe(true)
+    let thrown
+    try {
+      exposed.at(Infinity)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeDefined()
+    expect(thrown.name).toBe('TypeError')
+    expect(thrown.message).toMatch(/detached|out-of-bounds/)
+  })
+
+  test('non-Uint8Array Buffer spoofs and Buffer proxies are rejected by sizing and skipped by ownedBuffer and SendCopy', () => {
+    const proxy = new Proxy(Buffer.from('a'), {})
+    const smallU16 = new Uint16Array(new ArrayBuffer(8), 0, 2)
+    Object.setPrototypeOf(smallU16, Buffer.prototype)
+    const largeU16 = new Uint16Array(new ArrayBuffer(32768), 0, 2)
+    Object.setPrototypeOf(largeU16, Buffer.prototype)
+
+    expect(isGenuineBuffer(Buffer.from('a'))).toBe(true)
+    expect(isGenuineBuffer(proxy)).toBe(false)
+    expect(isGenuineBuffer(smallU16)).toBe(false)
+    expect(isGenuineBuffer(largeU16)).toBe(false)
+    expect(isGenuineBuffer(new Uint8Array(4))).toBe(false)
+    expect(isGenuineBuffer('text')).toBe(false)
+    expect(isGenuineBuffer(null)).toBe(false)
+
+    expect(ownedBuffer(proxy)).toBe(proxy)
+    expect(ownedBuffer(smallU16)).toBe(smallU16)
+    expect(ownedBuffer(largeU16)).toBe(largeU16)
+
+    for (const bad of [proxy, smallU16, largeU16]) {
+      const record = { value: bad }
+      const copies = new SendCopy()
+      copies.note(record, 'value')
+      expect(() => copies.copy()).not.toThrow()
+      expect(record.value).toBe(bad)
+
+      expect(() => wire(record)).toThrow(TypeError)
+      expect(() => held(record)).toThrow(TypeError)
+      expect(() => share(record)).toThrow(TypeError)
+      expect(() => chargeOf([{ topic: TOPIC, messages: [record] }], Infinity)).toThrow(TypeError)
+      expect(() => new SendCharge().add(record)).toThrow(TypeError)
+    }
   })
 
   test("the keys, values and header values of one send, array elements included, land in one copy store; the caller's array keeps its views", () => {
