@@ -430,6 +430,49 @@ describe('share disconnect after coordinator transport recovery', () => {
     expect(socket.destroyed).toBe(true)
   })
 
+  test('recaptures a coordinator socket reconnected before the close and sends the leave on it', async () => {
+    const original = await begin(0, true)
+    const { binding } = original
+    const stale = binding.connection.socket
+    const connection = binding.pool.pool[0]
+    await connection.disconnect({ drainTimeout: 0 })
+    await connection.connect()
+    expect(binding.current()).toBe(false)
+    expect(connection.socket).not.toBe(stale)
+    const socket = connection.socket
+
+    handler.resolve()
+    await h.consumer.disconnect({ timeout: 400 })
+
+    expect(leaves()).toHaveLength(1)
+    expect(socketOf(leaves()[0])).toBe(socket)
+    expect(leaves()[0].answeredOrder).toBeGreaterThan(leaves()[0].order)
+    expect(warning).not.toHaveBeenCalledWith('Share leave skipped', expect.anything())
+  })
+
+  test('sends a membership frame without options and records its answer as current', async () => {
+    const original = await begin(0, true)
+
+    const response = await run.facade.shareGroupHeartbeat({
+      groupId: 'group',
+      memberId: original.memberId,
+      memberEpoch: original.memberEpoch,
+      rackId: null,
+      subscribedTopicNames: null,
+    })
+
+    expect(response.errorCode).toBe(0)
+    expect(run.tap).toMatchObject({ epoch: original.memberEpoch, current: true })
+    expect(run.tap.response).toBe(response)
+    const sent = h.frames(76).at(-1)
+    expect(sent.fields).toMatchObject({
+      memberId: original.memberId,
+      memberEpoch: original.memberEpoch,
+    })
+    expect(sent.answeredOrder).toBeGreaterThan(sent.order)
+    expect(run.coordinator.current()).toBe(true)
+  })
+
   test('reports an expired disconnect without leaving the recovered membership', async () => {
     const original = await begin()
     await recover(original)

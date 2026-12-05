@@ -501,6 +501,27 @@ describe('Cluster > refreshMetadataForTopicIds over a real bootstrap dial', () =
     expect(scripted.socketsOpenedTo(SEED)).toBe(0)
   })
 
+  test('findConnectedBroker honours a lifecycle fence and a caller guard given together', async () => {
+    const Generation = require('../../producer/generation')
+    const { scripted, cluster } = open()
+    const fence = new Generation()
+    let refusal = null
+    const guard = () => refusal
+
+    const broker = await cluster.findConnectedBroker({ fence, guard })
+    expect(broker.isConnected()).toBe(true)
+    expect(scripted.socketsOpenedTo(SEED)).toBe(1)
+
+    refusal = new Error('the guard refuses')
+    await expect(cluster.findConnectedBroker({ fence, guard })).rejects.toBe(refusal)
+
+    refusal = null
+    const closed = new Error('the fence closed')
+    fence.close(closed)
+    await expect(cluster.findConnectedBroker({ fence, guard })).rejects.toBe(closed)
+    expect(scripted.socketsOpenedTo(SEED)).toBe(1)
+  })
+
   test('ends the seed dial and its retries when the caller stops being current mid-dial and the cluster disconnects', async () => {
     const { scripted, cluster } = open()
     scripted.blackhole(SEED.id)
