@@ -1203,12 +1203,15 @@ module.exports = class Broker {
    * @param {string} [request.rackId=''] A rack identifier for this client. This can be any string value which indicates where this
    *                           client is physically located. It corresponds with the broker config `broker.rack`.
    * @param {boolean} [request.checkCrcs=true] Verify the CRC32C checksum of every record batch in the response
-   *                           (Java's `check.crcs`). A mismatch is a corrupt batch (`KafkaJSCorruptRecordError`,
-   *                           reason `checksum`) that ends its partition's records in the response.
-   * @param {number} [request.maxDecompressedBatchBytes=1073741824] The most a record batch may decompress
-   *                           to, in bytes, for every codec. It also sets the record ceiling,
-   *                           `max(1, floor(bytes / 512))` records per batch. A batch past either is a corrupt
-   *                           batch (`KafkaJSCorruptRecordError`) that ends its partition's records in the response.
+   *                           and the CRC-32 of every message of an old-format (magic 0 or 1) message set
+   *                           (Java's `check.crcs`). A mismatch is a corrupt batch or message
+   *                           (`KafkaJSCorruptRecordError`, reason `checksum`) that ends its partition's records
+   *                           in the response.
+   * @param {number} [request.maxDecompressedBatchBytes=1073741824] The most a record batch or compressed
+   *                           message may decompress to, in bytes, for every codec. It also sets the record
+   *                           ceiling, `max(1, floor(bytes / 512))` records per batch or compressed message. One
+   *                           past either is a corrupt batch or message (`KafkaJSCorruptRecordError`) that ends its
+   *                           partition's records in the response.
    * @param {Map<string, string>} [request.topicIds] topic name -> topic id, for every topic in
    *   this request. A request that supplies none is capped at the last version keyed by name, so a
    *   caller that knows nothing about topic ids keeps working unchanged.

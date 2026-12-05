@@ -23,6 +23,7 @@ const {
   KafkaJSGroupCoordinatorNotFound,
   KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
+  KafkaJSNonRetriableError,
 } = require('../errors')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const apiKeys = require('../protocol/requests/apiKeys')
@@ -712,6 +713,11 @@ module.exports = class Cluster {
    * fan-out never runs), and `unresolved` says only that the cache still cannot name the id - not
    * whether the cluster refused it or the client never managed to ask.
    *
+   * While the ordinary broker table is empty (before the first image, after a disconnect or a
+   * rebootstrap) the request goes to the bootstrap broker, as by-name discovery does; coordinator
+   * connections never fill that table. With `isCurrent`, every broker dial and its retries end as
+   * soon as it turns false, so a lookup outlived by its caller opens no socket afterwards.
+   *
    * @see https://kafka.apache.org/43/design/protocol
    * @see clients/src/main/resources/common/message/MetadataRequest.json
    * @public
@@ -732,11 +738,19 @@ module.exports = class Cluster {
     }
 
     const guarded = arguments[1]?.isCurrent !== undefined
+    const dial = guarded
+      ? {
+          guard: () =>
+            isCurrent()
+              ? null
+              : new KafkaJSNonRetriableError('Topic-id lookup is no longer current'),
+        }
+      : {}
     let outcome = null
     let fatal = null
 
     try {
-      outcome = await this.brokerPool.withBroker(async ({ broker }) => {
+      const resolve = async ({ broker }) => {
         if (!isCurrent()) return FAILED
         const version = broker.negotiatedVersion(apiKeys.Metadata, requests.Metadata)
 
@@ -756,7 +770,11 @@ module.exports = class Cluster {
           fatal = e
           return FAILED
         }
-      })
+      }
+      outcome =
+        this.brokerPool.getNodeIds().length > 0
+          ? await this.brokerPool.withBroker(resolve, dial)
+          : await resolve({ broker: await this.findConnectedBroker(dial) })
 
       if (outcome === TOO_OLD && isCurrent()) {
         this.logger.debug('Cannot request metadata by topic id; refreshing by name instead', {
@@ -765,9 +783,8 @@ module.exports = class Cluster {
         await this.refreshMetadata()
       }
     } catch (e) {
-      // `withBroker` throws KafkaJSBrokerNotFound on an empty pool (before the first connect, and
-      // after a rebootstrap), and `refreshMetadata` can reject for any transport reason. Both are
-      // reachable from the heartbeat path.
+      // No reachable bootstrap broker, or `refreshMetadata` rejecting for any transport reason:
+      // both are reachable from the heartbeat path.
       this.logger.debug('Could not refresh metadata for topic ids', {
         topicIds: ids,
         error: e.message,
@@ -1451,12 +1468,15 @@ module.exports = class Cluster {
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, no broker is tried and no socket opens
+   * @param {() => Error|null} [options.guard] the caller's authority: once it refuses, no further
+   *   broker or seed dial starts and the retries end with its refusal
    * @returns {Promise<import("../../types").Broker>}
-   * @throws {Error} the seed broker's connection error, when no broker connects, or the
-   *   lifecycle's close error
+   * @throws {Error} the seed broker's connection error, when no broker connects, the
+   *   lifecycle's close error, or the guard's refusal
    */
-  async findConnectedBroker({ fence } = {}) {
-    return await this.brokerPool.findConnectedBroker(...fenceArgs(fence))
+  async findConnectedBroker({ fence, guard } = {}) {
+    if (!guard) return await this.brokerPool.findConnectedBroker(...fenceArgs(fence))
+    return await this.brokerPool.findConnectedBroker({ ...(fence && { fence }), guard })
   }
 
   /**
