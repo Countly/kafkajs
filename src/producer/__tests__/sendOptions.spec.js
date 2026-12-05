@@ -76,6 +76,19 @@ const outcome = async (promise, turns = 2000) => {
 }
 
 /**
+ * Waits for a promise to settle, however long a real codec takes: compression runs on the zlib or
+ * native thread pool, so a count of event-loop turns says nothing about its progress. A promise that
+ * never settles ends at the test's own timeout.
+ * @param {Promise<*>} promise
+ * @returns {Promise<{ status: string, value?: *, error?: Error }>} its final state
+ */
+const settled = (promise) =>
+  promise.then(
+    (value) => ({ status: 'fulfilled', value }),
+    (error) => ({ status: 'rejected', error })
+  )
+
+/**
  * The Produce requests the client wrote, read from their bytes: acks, timeout and, per partition,
  * its whole record batch, the codec bits of that batch, its producer id, epoch and base sequence,
  * its record count and the batch body after its header.
@@ -724,7 +737,7 @@ describe('Producer > send options', () => {
       async (_, bits, register, make) => {
         rig = await Rig.start()
         register()
-        const state = await outcome(
+        const state = await settled(
           rig.producer.send({ topic: TOPIC, messages: MESSAGES, ...make() })
         )
         expect(state.status).toBe('fulfilled')
@@ -761,7 +774,7 @@ describe('Producer > send options', () => {
         })
       }
 
-      const state = await outcome(
+      const state = await settled(
         rig.producer.send({ topic: TOPIC, messages: MESSAGES, compression: 9 })
       )
 
@@ -928,7 +941,7 @@ describe('Producer > send options', () => {
           }))
         )
 
-        const state = await outcome(
+        const state = await settled(
           rig.producer.send(recorded(log, CompressionTypes.Snappy, { topic: TOPIC, messages }))
         )
 
@@ -957,7 +970,7 @@ describe('Producer > send options', () => {
         }
       )
 
-      const state = await outcome(rig.producer.sendBatch(request))
+      const state = await settled(rig.producer.sendBatch(request))
 
       expect(state.status).toBe('fulfilled')
       expect(log).toEqual([...READS.slice(0, 3), 'read topicMessages', ...READS.slice(3)])
@@ -1765,10 +1778,13 @@ describe('Producer > send options', () => {
       }
     )
 
-    /** Waits for a transport turn without advancing fake time. */
+    /**
+     * Waits turn by turn, without advancing fake time, until the predicate holds. Real codecs and
+     * the zlib pool finish on their own schedule, so no turn count is a safe bound: a predicate
+     * that never holds ends at the test's own timeout.
+     */
     const waitFor = async (predicate) => {
-      for (let turn = 0; turn < 2000 && !predicate(); turn += 1) await tick()
-      expect(predicate()).toBe(true)
+      while (!predicate()) await tick()
     }
 
     /** Asserts that the admission owner has retired every hold and debit. */
