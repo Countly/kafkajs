@@ -5705,7 +5705,7 @@
         "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a commit helper that eachBatch calls while the coordinator is still loading crashes with the loading error once the answer outlasts the session timeout, with no rejoin",
         "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a commit helper that eachBatch calls while the coordinator is still loading retries a loading answer that is short, with no crash and no rejoin",
         "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a consumer-protocol member and its fencing delivers nothing more from a batch once a background heartbeat answers that it is fenced",
-        "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a consumer-protocol member and its fencing reaches its coordinator again within about a second of its return, as Java's retry.backoff.max.ms caps the heartbeat backoff",
+        "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a consumer-protocol member and its fencing caps every heartbeat backoff at about a second while the coordinator is loading, as Java's retry.backoff.max.ms does",
         "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a consumer-protocol member rides a lost connection without spending retries",
         "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a cooperative member retries the commits a coordinator still loading answers COORDINATOR_LOAD_IN_PROGRESS, without a rejoin",
         "src/consumer/__tests__/brokerOutage.spec.js \u203a Consumer > broker outages a coordinator refused at the first join costs no crash: the consumer joins once it is back",
