@@ -411,3 +411,138 @@ describe('Cluster > refreshMetadataForTopicIds', () => {
     })
   })
 })
+
+describe('Cluster > refreshMetadataForTopicIds over a real bootstrap dial', () => {
+  const ConsumerProtocol = require('../../consumer/groupProtocol/consumer')
+  const GroupOwnership = require('../../consumer/groupOwnership')
+  const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+  const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
+
+  const SEED = { id: 0, host: '127.0.0.1', port: 9092 }
+  let clusters = []
+
+  afterEach(async () => {
+    await Promise.all(clusters.map((cluster) => cluster.disconnect({ drainTimeout: 0 })))
+    clusters = []
+  })
+
+  /**
+   * A real Cluster whose only configured broker is a scripted node that names the hosted ids. No
+   * metadata has been loaded, so the ordinary broker table is empty.
+   * @returns {{ scripted: ScriptedCluster, cluster: import('../index') }}
+   */
+  const open = () => {
+    const scripted = new ScriptedCluster({ nodes: [SEED] })
+    scripted.answer('Metadata', ({ topics }) => ({
+      brokers: [{ nodeId: SEED.id, host: SEED.host, port: SEED.port, rack: null }],
+      controllerId: SEED.id,
+      topics: (topics || [])
+        .filter(({ topicId }) => HOSTED.has(topicId))
+        .map(({ topicId }) => ({
+          errorCode: 0,
+          name: HOSTED.get(topicId),
+          topicId,
+          isInternal: false,
+          topicAuthorizedOperations: -2147483648,
+          partitions: [
+            {
+              errorCode: 0,
+              partitionIndex: 0,
+              leaderId: SEED.id,
+              leaderEpoch: 5,
+              replicas: [SEED.id],
+              isr: [SEED.id],
+              offlineReplicas: [],
+            },
+          ],
+        })),
+    }))
+    const cluster = createCluster(
+      {
+        socketFactory: scripted.socketFactory,
+        connectionTimeout: 1000,
+        retry: { retries: 3, initialRetryTime: 1, maxRetryTime: 5 },
+      },
+      [`${SEED.host}:${SEED.port}`]
+    )
+    clusters.push(cluster)
+    return { scripted, cluster }
+  }
+
+  /** @param {() => boolean} predicate @param {string} what @returns {Promise<void>} */
+  const until = async (predicate, what) => {
+    for (let turn = 0; turn < 200 && !predicate(); turn++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    if (!predicate()) throw new Error(`${what} did not happen`)
+  }
+
+  /** @param {ScriptedCluster} scripted @returns {object[]} Metadata requests that asked for TOPIC_ID */
+  const askedById = (scripted) =>
+    scripted
+      .requests()
+      .filter(
+        ({ api, fields }) =>
+          api === 'Metadata' && fields?.topics?.some(({ topicId }) => topicId === TOPIC_ID)
+      )
+
+  test('dials nothing for a caller that is not current, on entry or by the time the seed is dialled', async () => {
+    const { scripted, cluster } = open()
+    expect(cluster.brokerPool.getNodeIds()).toEqual([])
+    let checks = 0
+
+    const stale = await cluster.refreshMetadataForTopicIds([TOPIC_ID], { isCurrent: () => false })
+    const turned = await cluster.refreshMetadataForTopicIds([TOPIC_ID], {
+      isCurrent: () => checks++ === 0,
+    })
+
+    expect(stale).toEqual({ resolved: [], unresolved: [] })
+    expect(turned).toEqual({ resolved: [], unresolved: [] })
+    expect(scripted.socketsOpenedTo(SEED)).toBe(0)
+  })
+
+  test('ends the seed dial and its retries when the caller stops being current mid-dial and the cluster disconnects', async () => {
+    const { scripted, cluster } = open()
+    scripted.blackhole(SEED.id)
+    let current = true
+    const lookup = cluster.refreshMetadataForTopicIds([TOPIC_ID], { isCurrent: () => current })
+    await until(() => scripted.heldDialsTo(SEED.id) === 1, 'the held seed dial')
+
+    current = false
+    scripted.up(SEED.id)
+    await cluster.disconnect({ drainTimeout: 0 })
+
+    await expect(lookup).resolves.toEqual({ resolved: [], unresolved: [] })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(scripted.socketsOpenedTo(SEED)).toBe(1)
+    expect(scripted.sockets().filter((socket) => !socket.destroyed)).toEqual([])
+    expect(askedById(scripted)).toEqual([])
+  })
+
+  test('a consumer-protocol member resolves an assigned id through the seed right after a rebootstrap', async () => {
+    const { scripted, cluster } = open()
+    await cluster.connect()
+    await cluster.brokerPool.rebootstrap('required')
+    expect(cluster.brokerPool.getNodeIds()).toEqual([])
+    expect(cluster.topicName(TOPIC_ID)).toBeUndefined()
+    const member = new ConsumerProtocol({
+      cluster,
+      ownership: new GroupOwnership(),
+      groupId: 'by-id',
+      rebalanceTimeout: 30000,
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+      logger: newLogger(),
+      retry: { initialRetryTime: 300, factor: 0 },
+    })
+    member.state = 'RECONCILING'
+    member.memberEpoch = 7
+    member.replaceTarget({ topicPartitions: [{ topicId: TOPIC_ID, partitions: [0] }] })
+
+    const resolved = await member.resolveAssignmentTopicNames(member.target)
+
+    expect(resolved).toMatchObject({ names: [TOPIC_NAME], unresolved: [] })
+    expect(askedById(scripted).map(({ node, fields }) => [node, fields.topics])).toEqual([
+      [SEED.id, [{ topicId: TOPIC_ID, name: null }]],
+    ])
+  })
+})
