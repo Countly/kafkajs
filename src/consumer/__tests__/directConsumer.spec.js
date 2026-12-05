@@ -124,6 +124,60 @@ describe('Manual consumer construction and local protocol', () => {
     await expect(pending).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
     expect(protocol.coordinator).toBeNull()
   })
+  describe('offset coordinator on the lease path', () => {
+    /** @returns {object} a protocol whose lookup resolves a leased coordinator binding */
+    const createLeased = () => {
+      let current = true
+      const broker = { isConnected: () => true }
+      const resolve = jest.fn().mockResolvedValue({ transport: { broker } })
+      const cluster = { findGroupCoordinator: jest.fn() }
+      const protocol = new ManualGroupProtocol({
+        cluster,
+        groupId: 'offset-group',
+        coordinatorLookup: { hasLeaseApi: true, resolve, release: jest.fn() },
+        topicPartitions: [{ topic: 'records', partitions: [0] }],
+        runIdentity: { isCurrent: () => current },
+      })
+      return {
+        protocol,
+        cluster,
+        broker,
+        resolve,
+        retire: () => {
+          current = false
+        },
+      }
+    }
+
+    test('resolves the leased broker with the caller fence and never calls the cluster', async () => {
+      const { protocol, cluster, broker, resolve } = createLeased()
+      const operation = { isCurrent: () => true }
+      expect(await protocol.liveCoordinator(operation)).toBe(broker)
+      expect(protocol.coordinator).toBe(broker)
+      expect(resolve).toHaveBeenCalledTimes(1)
+      expect(resolve).toHaveBeenCalledWith({ fence: operation })
+      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
+    })
+    test('never installs a leased broker after the run retires during resolution', async () => {
+      const { protocol, resolve, retire } = createLeased()
+      resolve.mockImplementation(async () => {
+        retire()
+        return { transport: { broker: { isConnected: () => true } } }
+      })
+      await expect(protocol.liveCoordinator()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
+      expect(protocol.coordinator).toBeNull()
+    })
+  })
+  test('reports no superseded result and drops ownership for a withdraw or a rejoin', () => {
+    const { protocol } = create('offset-group')
+    expect(protocol.isResultSuperseded()).toBe(false)
+    protocol.setOwned([{ topic: 'records', partitions: [0, 1] }])
+    protocol.withdrawOwned()
+    expect(protocol.owned()).toEqual([])
+    protocol.setOwned([{ topic: 'records', partitions: [0, 1] }])
+    protocol.clearOwnedForRejoin()
+    expect(protocol.owned()).toEqual([])
+  })
   test('sorts and copies prototype-looking topics and partition arrays', async () => {
     const input = [
       { topic: '__proto__', partitions: [10, 2] },
