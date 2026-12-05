@@ -14,6 +14,7 @@ const {
   KafkaJSConnectionError,
   KafkaJSConnectionClosedError,
   KafkaJSNonRetriableError,
+  KafkaJSOAuthBearerProviderError,
   KafkaJSRequestTimeoutError,
   KafkaJSSASLAuthenticationError,
 } = require('../../errors')
@@ -260,7 +261,7 @@ describe('Broker > SASLAuthenticator > transport failures during the exchange', 
     )
   })
 
-  test('OAUTHBEARER: a library connection error thrown by the supplied token stays an authentication error without its text', async () => {
+  test('OAUTHBEARER: a library connection error thrown by the supplied token becomes a retriable provider error without its text', async () => {
     const token = {
       value: 'token',
       get extensions() {
@@ -272,8 +273,8 @@ describe('Broker > SASLAuthenticator > transport failures during the exchange', 
     })
 
     expect(sent).toBe(0)
-    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-    expect(error.retriable).toBe(false)
+    expect(error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+    expect(error.retriable).toBe(true)
     expect(error.cause).toBeUndefined()
     expect(textOf([error, entries])).not.toContain(SECRET)
   })
@@ -361,21 +362,6 @@ describe('Broker > SASLAuthenticator > failures that remain authentication error
       expect(textOf([error, entries])).not.toContain(SECRET)
     }
   )
-
-  test('OAUTHBEARER: a supplier rejection outside the exchange keeps its own error', async () => {
-    const rejection = new KafkaJSConnectionError('supplier unavailable')
-    const { error, sent } = await authenticate('OAUTHBEARER', () => ({}), {
-      sasl: {
-        mechanism: 'oauthbearer',
-        oauthBearerProvider: async () => {
-          throw rejection
-        },
-      },
-    })
-
-    expect(error).toBe(rejection)
-    expect(sent).toBe(0)
-  })
 })
 
 describe('Broker > SASLAuthenticator > the classification reaches the recovery policies', () => {
@@ -456,8 +442,9 @@ describe('Broker > SASLAuthenticator > a passed-through failure belongs to one i
     const { error, entries, sent } = await reuseInTokenGetter(refusal)
 
     expect(sent).toBe(0)
-    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-    expect(error.retriable).toBe(false)
+    expect(error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+    expect(error).not.toBe(refusal)
+    expect(error.retriable).toBe(true)
     expect(error.cause).toBeUndefined()
     expect(textOf([error, entries])).not.toContain(SECRET)
   })
@@ -470,8 +457,9 @@ describe('Broker > SASLAuthenticator > a passed-through failure belongs to one i
 
     const { error, entries } = await reuseInTokenGetter(refusal)
 
-    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-    expect(error.retriable).toBe(false)
+    expect(error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+    expect(error).not.toBe(refusal)
+    expect(error.retriable).toBe(true)
     expect(textOf([error, entries])).not.toContain(SECRET)
   })
 

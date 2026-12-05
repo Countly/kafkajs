@@ -179,6 +179,19 @@ const failure = (stage, context = {}, final = false) => {
 }
 
 /**
+ * Reads what this module recorded about an error by identity alone, running no property accessor
+ * or Proxy trap.
+ * @param {*} error anything a provider rejected with
+ * @returns {'final'|'transient'|undefined} `final` when this module built it as a failure that
+ *   retrying cannot cure, `transient` when it built it as one that may pass, `undefined` when it
+ *   did not build it
+ */
+const helperOutcome = (error) => {
+  if (!trusted.has(error)) return undefined
+  return terminal.has(error) ? 'final' : 'transient'
+}
+
+/**
  * @param {*} error anything a stage threw
  * @param {keyof typeof STAGES} stage the stage reported when the error was not built here
  * @param {object} [context] safe details for that report
@@ -356,7 +369,7 @@ class TokenCache {
    * @throws {KafkaJSSASLAuthenticationError} (as a rejection) when closed or the retrieval fails
    */
   get() {
-    if (this.closed) return Promise.reject(failure('closed'))
+    if (this.closed) return Promise.reject(failure('closed', {}, true))
     if (!this.revalidate && this.usable()) return Promise.resolve(this.response(this.token))
     const flight = this.flight || this.start(false)
     return flight.promise.then((record) => this.response(record))
@@ -372,7 +385,7 @@ class TokenCache {
     this.closed = true
     this.token = null
     clearTimeout(this.timer)
-    this.flight?.stop(failure('closed'))
+    this.flight?.stop(failure('closed', {}, true))
   }
 
   /** @returns {boolean} whether a token is kept and not yet `clockSkew` from its expiry */
@@ -550,6 +563,7 @@ module.exports = {
   integer,
   optionsOf,
   failure,
+  helperOutcome,
   safe,
   fileVersion,
   providerOf,

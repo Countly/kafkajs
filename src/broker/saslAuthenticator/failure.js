@@ -85,19 +85,26 @@ const failureDetail = (error) => {
 }
 
 /**
- * Finds the nearest class in `NAMEABLE_CLASSES` on a native error's prototype chain. A Proxy in
- * the chain ends the walk before its traps can run.
+ * Finds the nearest class of `classes` on a native error's prototype chain, by prototype identity.
+ * A Proxy in the chain ends the walk before its traps can run.
  * @param {Error} error a native error, never a Proxy itself
+ * @param {Function[]} classes the classes to look for
  * @returns {Function|undefined} the class, or undefined when the chain holds none
  */
-const nameableClass = (error) => {
+const chainClass = (error, classes) => {
   for (let proto = Object.getPrototypeOf(error); proto; proto = Object.getPrototypeOf(proto)) {
     if (isProxy(proto)) return undefined
-    const Class = NAMEABLE_CLASSES.find((candidate) => candidate.prototype === proto)
+    const Class = classes.find((candidate) => candidate.prototype === proto)
     if (Class) return Class
   }
   return undefined
 }
+
+/**
+ * @param {Error} error a native error, never a Proxy itself
+ * @returns {Function|undefined} the nearest class in `NAMEABLE_CLASSES` on its chain
+ */
+const nameableClass = (error) => chainClass(error, NAMEABLE_CLASSES)
 
 /**
  * Describes a failure by its class alone, for a message that must not carry the failure's text.
@@ -119,4 +126,4 @@ const failureCause = (error) => {
   return ` cause=${Class.name}${protocol}`
 }
 
-module.exports = { failureDetail, failureCause, trustedError }
+module.exports = { failureDetail, failureCause, trustedError, chainClass }

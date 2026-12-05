@@ -3466,6 +3466,15 @@ export class KafkaJSSASLAuthenticationError extends KafkaJSNonRetriableError {
   constructor(e: Error | string, options?: { cause?: Error })
 }
 
+/**
+ * The SASL OAUTHBEARER token provider failed in a way a later attempt may cure. Retried within the
+ * retry budget; never a reason to rebootstrap. Fixed text and no `cause`: nothing the provider
+ * threw is kept. A failure retrying cannot cure is a `KafkaJSSASLAuthenticationError`.
+ */
+export class KafkaJSOAuthBearerProviderError extends KafkaJSError {
+  constructor(e: Error | string, options?: { cause?: Error })
+}
+
 export class KafkaJSGroupCoordinatorNotFound extends KafkaJSNonRetriableError {
   /** The last failure a broker's FindCoordinator request ended with, when there was one. */
   lastError?: Error
