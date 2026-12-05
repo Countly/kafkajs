@@ -42,7 +42,10 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       return row
     },
   }
-  /** Observes and advances one bounded producer operation.
+  /** Observes one bounded producer operation and moves fake time only while it waits on a timer.
+   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first and the
+   * clock jumps to the next due timer only once the operation is idle; it never advances while
+   * work is still in flight and costs one real yield per fired timer, not per fake millisecond.
    * @param {Promise<*>} promise producer work, observed immediately
    * @returns {Promise<*>} result
    * @throws {Error} the operation error or fixture progress failure */
@@ -60,11 +63,13 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
         problem = error
       }
     )
-    // Every async advance also waits on a real timer, so a turn costs real time; a 5 ms step keeps
-    // the full duration profile's cost near a fifth while one operation ends within 5 ms of fake time.
-    for (let turn = 0; turn < 400; turn++) {
+    for (let jump = 0; jump < 400; jump++) {
+      for (let hop = 0; hop < 200; hop++) {
+        if (finished) break
+        await new Promise((resolve) => setImmediate(resolve))
+      }
       if (finished) break
-      await jest.advanceTimersByTimeAsync(5)
+      await jest.advanceTimersToNextTimerAsync()
     }
     if (!finished)
       throw new Error(
