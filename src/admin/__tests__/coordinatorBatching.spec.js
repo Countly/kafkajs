@@ -40,10 +40,13 @@ const NODES = [
 ]
 const PORT_OF = new Map(NODES.map(({ id, port }) => [id, port]))
 
+/** The groups of an OffsetFetch request; the wire reader returns a lone group's fields flat. */
+const offsetFetchGroups = (fields) => fields.groups ?? [fields]
+
 /** The keys each request names, by API. */
 const KEYS_OF = {
   FindCoordinator: (fields) => fields.coordinatorKeys,
-  OffsetFetch: (fields) => fields.groups.map(({ groupId }) => groupId),
+  OffsetFetch: (fields) => offsetFetchGroups(fields).map(({ groupId }) => groupId),
   ShareGroupDescribe: (fields) => fields.groupIds,
   DeleteGroups: (fields) => fields,
   DescribeTransactions: (fields) => fields.transactionalIds,
@@ -122,8 +125,8 @@ const fixture = ({
         coordinators: [{ key, nodeId, host: HOST, port, errorCode, errorMessage: null }],
       }
     })
-    .answer('OffsetFetch', ({ groups }, record) => ({
-      groups: groups.map(({ groupId }) => ({
+    .answer('OffsetFetch', (fields, record) => ({
+      groups: offsetFetchGroups(fields).map(({ groupId }) => ({
         groupId,
         errorCode: codeOf('OffsetFetch', groupId, portOf(record)),
         topics: [

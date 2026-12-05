@@ -2572,14 +2572,16 @@ describe('Admin > describeGroups > a coordinator node that moved to another addr
     const metadataRequests = () => scripted.requests().filter(({ api }) => api === 'Metadata')
     const resolve = Cluster.prototype.resolveCoordinator
     const initial = []
-    let initialReady
+    let pairReady
+    const pair = new Promise((ready) => (pairReady = ready))
     jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(function (...args) {
       const found = resolve.apply(this, args)
-      if (!mixed || state.moved) return found
-      // Release both initial, real discoveries in request order to exercise one mixed batch.
+      // Every retry looks its id up again; only the two first lookups are held.
+      if (!mixed || state.moved || initial.length >= 2) return found
+      // Release both initial, real discoveries together to exercise one mixed batch.
       const index = initial.push(found) - 1
-      initialReady ??= Promise.resolve().then(() => Promise.all(initial))
-      return initialReady.then((bindings) => bindings[index])
+      if (initial.length === 2) pairReady(Promise.all(initial))
+      return pair.then((bindings) => bindings[index])
     })
     const findCoordinatorKeys = () =>
       scripted

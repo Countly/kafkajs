@@ -1258,37 +1258,44 @@ describe('describeGroup under a consumer operation', () => {
         ],
       })),
     }
-    const findGroupCoordinator = jest.fn(async () => coordinator)
-    const cluster = descriptionCluster(coordinator, findGroupCoordinator)
-    const dispatch = jest.spyOn(cluster, 'withCoordinatorBroker')
-    const operation = new ConsumerOperation({ deadlineAt: performance.now() + 5000 })
-    const { groups } = await describer(cluster).describe(['g'], { operation })
-    expect(groups).toHaveLength(1)
-    expect(coordinator.describeGroups).toHaveBeenCalledWith(
-      expect.objectContaining({ guard: operation.guard }),
-      { [UNCHECKED_ROWS]: true }
-    )
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith(
-      expect.objectContaining({ fence: operation })
-    )
-    expect(dispatch).toHaveBeenCalledTimes(2)
-    for (const [, , { fence }] of dispatch.mock.calls) {
-      expect(fence).toBe(operation)
+    const { cluster, lookups, sends, close } = descriptionCluster(coordinator)
+    try {
+      await cluster.connect()
+      const operation = new ConsumerOperation({ deadlineAt: performance.now() + 5000 })
+      const { groups } = await describer(cluster).describe(['g'], { operation })
+      expect(groups).toHaveLength(1)
+      expect(coordinator.describeGroups).toHaveBeenCalledWith(
+        expect.objectContaining({ guard: operation.guard }),
+        { [UNCHECKED_ROWS]: true }
+      )
+      // Both lookups and both requests (ConsumerGroupDescribe, then the DescribeGroups fallback)
+      // wait under a fence that the original operation closes.
+      expect(lookups).toHaveBeenCalledTimes(2)
+      for (const [lease, { fence }] of lookups.mock.calls) {
+        expect(lease.key).toBe('g')
+        expect(fence).toBeInstanceOf(Generation)
+      }
+      expect(sends).toHaveBeenCalledTimes(2)
+      for (const [, , { fence }] of sends.mock.calls) {
+        expect(fence).toBeInstanceOf(Generation)
+      }
+      operation.finish()
+      lookups.mockClear()
+      sends.mockClear()
+      coordinator.describeGroups.mockClear()
+      await describer(cluster).describe(['g'])
+      expect(coordinator.describeGroups).toHaveBeenCalledWith(
+        {
+          groupIds: ['g'],
+          includeAuthorizedOperations: false,
+        },
+        { [UNCHECKED_ROWS]: true }
+      )
+      expect(lookups.mock.calls.map(([, { fence }]) => fence)).toEqual([undefined, undefined])
+      expect(sends.mock.calls.map(([, , { fence }]) => fence)).toEqual([undefined, undefined])
+    } finally {
+      await close()
     }
-    operation.finish()
-    dispatch.mockClear()
-    coordinator.describeGroups.mockClear()
-    await describer(cluster).describe(['g'])
-    expect(coordinator.describeGroups).toHaveBeenCalledWith(
-      {
-        groupIds: ['g'],
-        includeAuthorizedOperations: false,
-      },
-      { [UNCHECKED_ROWS]: true }
-    )
-    expect(cluster.findGroupCoordinator).toHaveBeenLastCalledWith({ groupId: 'g' })
-    const fences = dispatch.mock.calls.map(([, , { fence }]) => fence)
-    expect(fences).toEqual([undefined, undefined])
   })
 })
 

@@ -1,4 +1,5 @@
 const describeThrown = require('./describeThrown')
+const { KafkaJSProtocolError } = require('../errors')
 
 /**
  * Whether an error says the broker at an address could not be reached or did not speak the
@@ -38,4 +39,34 @@ const isConnectionLoss = (error) => {
   }
 }
 
-module.exports = { isConnectionFailure, isConnectionLoss }
+/**
+ * Whether a connection setup failed because the broker answered ILLEGAL_SASL_STATE. Such a
+ * connection cannot recover; the caller drops it before it reports `illegalSaslStateFailure`.
+ * @param {*} error what the setup threw
+ * @returns {boolean}
+ */
+const isIllegalSaslState = (error) => describeThrown(error, 'type') === 'ILLEGAL_SASL_STATE'
+
+/**
+ * The retriable error a setup reports for an ILLEGAL_SASL_STATE answer once it dropped the
+ * connection: a fresh connection may authenticate, so the caller's retrier tries again.
+ * @param {*} error the original failure, kept as `cause`
+ * @returns {Error} a retriable `KafkaJSProtocolError` with code 34
+ */
+const illegalSaslStateFailure = (error) => {
+  const failure = new KafkaJSProtocolError({
+    type: 'ILLEGAL_SASL_STATE',
+    code: 34,
+    message: describeThrown(error),
+    retriable: true,
+  })
+  failure.cause = error
+  return failure
+}
+
+module.exports = {
+  isConnectionFailure,
+  isConnectionLoss,
+  isIllegalSaslState,
+  illegalSaslStateFailure,
+}

@@ -18,10 +18,13 @@ const { CLUSTER_REBOOTSTRAP } = require('./instrumentationEvents')
 const {
   KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
-  KafkaJSProtocolError,
   KafkaJSNonRetriableError,
 } = require('../errors')
-const { isConnectionFailure } = require('../network/connectionFailure')
+const {
+  isConnectionFailure,
+  isIllegalSaslState,
+  illegalSaslStateFailure,
+} = require('../network/connectionFailure')
 const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const { checkPartitions } = require('../protocol/requests/metadata')
@@ -1010,7 +1013,7 @@ module.exports = class BrokerPool {
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (isConnectionFailure(e) || describeThrown(e, 'type') === 'ILLEGAL_SASL_STATE') {
+        if (isConnectionFailure(e) || isIllegalSaslState(e)) {
           // Connection builder rotates the seed broker, unless another seed was installed meanwhile
           if (ownsSeed()) {
             try {
@@ -2046,7 +2049,7 @@ module.exports = class BrokerPool {
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (isConnectionFailure(e) || describeThrown(e, 'type') === 'ILLEGAL_SASL_STATE') {
+        if (isConnectionFailure(e) || isIllegalSaslState(e)) {
           await broker.disconnect()
         }
 
@@ -2056,7 +2059,7 @@ module.exports = class BrokerPool {
           return bail(e)
         }
 
-        if (describeThrown(e, 'type') === 'ILLEGAL_SASL_STATE') {
+        if (isIllegalSaslState(e)) {
           // Rebuild the connection pool since it can't recover from illegal SASL state.
           // replaceConnectionPool also resets versionsGeneration, so the next connect() always
           // re-negotiates against the replacement pool (KIP-35 rule 7) rather than comparing
@@ -2086,14 +2089,7 @@ module.exports = class BrokerPool {
               retryTime,
             })
           } catch {}
-          const failure = new KafkaJSProtocolError({
-            type: 'ILLEGAL_SASL_STATE',
-            code: 34,
-            message: describeThrown(e),
-            retriable: true,
-          })
-          failure.cause = e
-          throw failure
+          throw illegalSaslStateFailure(e)
         }
 
         if (describeThrown(e, 'retriable') === 'true') throw e

@@ -178,6 +178,9 @@ const adminRegistry = (
       return reply
     },
   }
+  // A prototype-only double has no coordinator registry, so it declares no lease API and every
+  // coordinator call takes the lookup and dispatch scripted here.
+  cluster.acquireCoordinatorLease = undefined
   cluster.findGroupCoordinator = async () => coordinator
   cluster.brokerPool.withCoordinatorBroker = (_nodeId, work) => work(coordinator)
   const logger = {
