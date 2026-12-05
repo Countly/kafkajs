@@ -87,6 +87,8 @@ describe('scripts/packSmoke.sh with a supplied tarball', () => {
       'index.mjs': "import cjs from './index.js'\nexport const { oauthBearer, marker } = cjs",
       'docs/ShareConsumer.md': '',
       'docs/ClientTelemetry.md': '',
+      NOTICE: 'The Apache Software Foundation\nported from AbstractStickyAssignor.java\n',
+      'LICENSE-APACHE-2.0': 'Apache License\nVersion 2.0, January 2004\n',
     }
     for (const [file, content] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(stage, 'package', file)), { recursive: true })

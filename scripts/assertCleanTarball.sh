@@ -57,3 +57,12 @@ if ! tar -xOf "$1" package/NOTICE | grep -Fq "AbstractStickyAssignor"; then
   echo "NOTICE does not name the ported Kafka file" >&2
   exit 1
 fi
+if ! tar -xOf "$1" package/NOTICE | grep -Fq "The Apache Software Foundation"; then
+  echo "NOTICE does not carry the Apache Software Foundation attribution" >&2
+  exit 1
+fi
+LICENSE_TEXT="$(tar -xOf "$1" package/LICENSE-APACHE-2.0)"
+if ! echo "$LICENSE_TEXT" | grep -Fq "Apache License" || ! echo "$LICENSE_TEXT" | grep -Fq "Version 2.0"; then
+  echo "LICENSE-APACHE-2.0 is not the Apache License 2.0 text" >&2
+  exit 1
+fi
