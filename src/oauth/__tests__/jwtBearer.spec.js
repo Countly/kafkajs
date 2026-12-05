@@ -25,9 +25,10 @@ const observe = (promise) => {
   )
   return seen
 }
+const realSetTimeout = setTimeout
 /**
- * Advances fake time in small steps, so the real file reads between two backoffs can finish, until
- * the call has settled.
+ * Advances fake time in small steps until the call has settled. Each step first waits a few real
+ * milliseconds, so real file reads between two backoffs finish even on a loaded runner.
  * @param {Promise<*>} promise the call to settle
  * @returns {Promise<{ value?: *, error?: * }>} what the call resolved or rejected with
  */
@@ -35,6 +36,7 @@ const settled = async (promise) => {
   const seen = observe(promise)
   const done = () => 'value' in seen || 'error' in seen
   for (let step = 0; step < 100 && !done(); step++) {
+    await new Promise((resolve) => realSetTimeout(resolve, 5))
     await jest.advanceTimersByTimeAsync(10)
   }
   return seen
