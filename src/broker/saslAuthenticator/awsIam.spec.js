@@ -1,5 +1,6 @@
 const { newLogger } = require('testHelpers')
 const awsIAMAuthenticatorProvider = require('./awsIam')
+const { response } = require('../../protocol/sasl/awsIam')
 
 describe('Broker > SASL Authenticator > AWS-IAM', () => {
   it('throws KafkaJSSASLAuthenticationError for missing authorizationIdentity', async () => {
@@ -23,5 +24,31 @@ describe('Broker > SASL Authenticator > AWS-IAM', () => {
       accessKeyId: '<accessKeyId>',
     })({ host: '', port: 0, logger: newLogger() })
     await expect(awsIam.authenticate()).rejects.toThrow('SASL AWS-IAM: Missing secretAccessKey')
+  })
+
+  it('sends the credentials with an empty session token when none is configured and logs the success', async () => {
+    const sasl = {
+      authorizationIdentity: '<authorizationIdentity>',
+      accessKeyId: '<accessKeyId>',
+      secretAccessKey: '<secretAccessKey>',
+    }
+    const logger = { debug: jest.fn(), error: jest.fn() }
+    const saslAuthenticate = jest.fn().mockResolvedValue(undefined)
+    const awsIam = awsIAMAuthenticatorProvider(sasl)({
+      host: 'broker',
+      port: 9096,
+      logger,
+      saslAuthenticate,
+    })
+
+    await expect(awsIam.authenticate()).resolves.toBeUndefined()
+
+    expect(sasl.sessionToken).toBe('')
+    expect(saslAuthenticate).toHaveBeenCalledTimes(1)
+    expect(saslAuthenticate.mock.calls[0][0].response).toBe(response)
+    expect(logger.debug).toHaveBeenLastCalledWith('SASL AWS-IAM authentication successful', {
+      broker: 'broker:9096',
+    })
+    expect(logger.error).not.toHaveBeenCalled()
   })
 })
