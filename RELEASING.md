@@ -282,6 +282,8 @@ Neither package's locked production graph has an `npm audit` advisory (checked 2
 | `minimatch` 10.2.6, 9.0.9 | GHSA-g3hv-75wg-m249 (pattern amplification DoS) | Jest discovery and coverage (`glob`, `test-exclude`) | The fix is minimatch 11, a major that Jest 30 does not accept. Same reachability as above. |
 | `glob` 13.0.7, 10.5.0 | GHSA-3g3m-2fjr-6pw4 (walk continues after an AbortSignal) | Jest config, reporters, runtime and coverage | Nothing here cancels a glob walk with an AbortSignal. 13.0.7 contains the fix although the advisory still lists it; 10.5.0 comes from `test-exclude` 7, which Jest 30 requires. |
 
+The `audit` check of `gate.yml` and the `audit` job of `weekly.yml` (`scripts/ci/audit.sh`) fail on a high or critical production advisory in either lockfile and only print development advisories; Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for both packages and the workflows. They do not replace the manual check below, which stays as the second gate and also covers lower severities.
+
 Before a release candidate, run `npm audit --package-lock-only` and `npm audit --package-lock-only --omit=dev` at the root and in `otel/`. A production advisory blocks the release. A new development advisory is fixed by a lockfile refresh when a compatible release exists, or added to this table with its reachability.
 
 ## Benchmarks

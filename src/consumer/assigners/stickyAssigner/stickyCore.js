@@ -1,3 +1,8 @@
+/*
+ * Ported from Apache Kafka's AbstractStickyAssignor (Apache License 2.0, see NOTICE and
+ * LICENSE-APACHE-2.0). Modified: rewritten in JavaScript, with a reproducible member order
+ * where the Java original depends on hash order.
+ */
 const { compareMembers } = require('../memberInfo')
 const dictionary = require('../../../utils/dictionary')
 

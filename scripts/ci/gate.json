@@ -58,6 +58,20 @@
       "capMinutes": 20
     },
     {
+      "id": "audit",
+      "kind": "host",
+      "compose": null,
+      "env": {},
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": null,
+      "command": "bash scripts/ci/audit.sh",
+      "needs": {},
+      "evidence": [],
+      "titles": [],
+      "capMinutes": 10
+    },
+    {
       "id": "protocol",
       "kind": "host",
       "compose": null,
