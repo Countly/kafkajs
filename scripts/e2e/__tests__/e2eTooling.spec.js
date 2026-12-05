@@ -1217,16 +1217,14 @@ describe('broker telemetry fixture', () => {
     expect(summary.run).toContain(
       "rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })"
     )
-    expect(gate.jobs.plan.if).toBe(
-      "github.event_name != 'pull_request' || !github.event.pull_request.draft"
-    )
+    expect(gate.jobs.telemetry.if).toBe("needs.plan.outputs.telemetry == 'true'")
     expect(gate.on.pull_request.types).toEqual([
       'opened',
       'synchronize',
       'reopened',
       'ready_for_review',
     ])
-    expect(gate.on.push.branches).toEqual(['master'])
+    expect(gate.on.push.branches).toEqual(['master', 'p11/int'])
     expect(gate.on).toHaveProperty('workflow_dispatch')
     const plan = workflow.jobs.plan.steps.find((step) => step.id === 'plan')
     const source = plan.run.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1]
