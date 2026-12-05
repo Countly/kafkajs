@@ -1664,8 +1664,14 @@ describe('requests queued before their write across a withhold', () => {
   test('a consumer-protocol heartbeat through Broker and Connection reports the write boundary on framing failure, sync socket failure, recovery, and broker error', async () => {
     const { group } = await running({ protocol: 'consumer' })
     const membership = group.groupMembership
-    await waitFor(() => membership.state === 'STABLE', 'a stable member')
-    group.rebalanceCoordinator.heartbeatManager.stop()
+    const manager = group.rebalanceCoordinator.heartbeatManager
+    await waitFor(
+      () => membership.state === 'STABLE' && !manager.inFlight,
+      'a stable member with no heartbeat in flight'
+    )
+    // Shut down, not stopped: `acknowledge()` below asks the manager for an immediate tick, and only
+    // a shut down manager refuses it, so no background heartbeat races the explicit ones.
+    manager.shutdown()
 
     membership.transitionTo('RECONCILING')
     membership.acknowledge()
