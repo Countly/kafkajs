@@ -300,11 +300,14 @@ describe('position and committed inside awaited rebalance callbacks', () => {
     })
 
     test('is refused once the callback expired', async () => {
+      // The round budget must outlast the read reaching the broker, even on a stalled worker; the
+      // callback then stays open until that budget expires, which is what ends the run.
       const { held, running, read } = await runWithHeldPosition({
-        rebalanceTimeout: 100,
-        afterArrival: () => new Promise((resolve) => setTimeout(resolve, 300)),
+        rebalanceTimeout: 1500,
+        afterArrival: () => new Promise(() => {}),
       })
       await running
+      expect(held.call).not.toBeNull()
       held.release()
       const result = await read()
       expect(result.error).toBeInstanceOf(Error)
