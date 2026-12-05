@@ -568,7 +568,12 @@ describe('OAuth client credentials', () => {
       ++calls === 1 ? Promise.reject(new TypeError(MARKER)) : globalThis.fetch(url, init)
     const call = observe(make({ tokenEndpointUrl: endpoint.url, fetch })())
     await jest.advanceTimersByTimeAsync(100)
-    await realDelay(200)
+    const stop = AbortSignal.timeout(20000)
+    while (call.value === undefined && call.error === undefined) {
+      if (stop.aborted) throw new Error('token call still pending after 20000 ms of real time')
+      await realDelay(5)
+    }
+    expect(call.error).toBeUndefined()
     expect(call.value).toEqual({ value: 'opaque-token' })
     expect(endpoint.requests).toHaveLength(1)
   })
