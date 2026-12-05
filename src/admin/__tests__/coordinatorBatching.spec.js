@@ -544,6 +544,12 @@ describe('Admin > coordinator batching', () => {
       expect(hSends).toHaveLength(1)
       expect(hSends[0].transport).toBe(original)
       expect(rows(outcome.value).map(id).sort()).toEqual([g, h])
+      if (name === 'deleteGroups') {
+        // G: first lookup and the other owner's rediscovery; H keeps its lease through the retry.
+        const lookups = (key) => f.sent('FindCoordinator').filter(([, asked]) => asked === key)
+        expect(lookups(g)).toHaveLength(2)
+        expect(lookups(h)).toHaveLength(1)
+      }
     }
   )
 

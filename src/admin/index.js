@@ -2088,7 +2088,6 @@ module.exports = ({
 
           const batches = new Map()
           for (const groupId of pending) {
-            if (retryCount > 0) routes.relocate(groupId)
             const route = checked(await waitOf(async () => routes.locate(groupId)))
             if (!batches.has(route.target)) batches.set(route.target, [])
             batches.get(route.target).push(route)
@@ -2098,9 +2097,18 @@ module.exports = ({
           checked(
             await waitOf(() =>
               settleMutations(
-                sent.map(async ([, batch]) =>
-                  routes.send(batch, (broker) => broker.deleteGroups(batch.map(({ key }) => key)))
-                ),
+                sent.map(async ([, batch]) => {
+                  try {
+                    return await routes.send(batch, (broker) =>
+                      broker.deleteGroups(batch.map(({ key }) => key))
+                    )
+                  } catch (error) {
+                    if (error.type === 'NOT_CONTROLLER' || isStaleCoordinator(error)) {
+                      for (const { key } of batch) routes.relocate(key)
+                    }
+                    throw error
+                  }
+                }),
                 (value, index) => {
                   const [target, batch] = sent[index]
                   const node = rowsByTarget.get(target) || {
