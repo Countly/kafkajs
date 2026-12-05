@@ -1,6 +1,6 @@
 const { ShareRun } = require('../shareRun')
 const { createErrorFromCode } = require('../shareErrorContract')
-const { KafkaJSPartialMessageError } = require('../../../errors')
+const { KafkaJSNonRetriableError, KafkaJSPartialMessageError } = require('../../../errors')
 const {
   A,
   ShareClock,
@@ -33,11 +33,22 @@ describe('share disconnect after coordinator transport recovery', () => {
    * @param {object} frame A recorded request.
    * @returns {object} The scripted socket carrying that frame.
    */
-  const socketOf = ({ node, generation }) =>
-    h.cluster.sockets().filter(({ endpoint }) => endpoint.host === `node${node}`)[generation - 1]
+  const socketOf = ({ node, generation }) => h.cluster.socketOf(node, generation)
 
   /** @returns {object[]} Actual epoch -1 heartbeat writes. */
   const leaves = () => h.frames(76).filter(({ fields }) => fields.memberEpoch === -1)
+
+  /**
+   * @param {string} groupId The group whose heartbeat it is.
+   * @returns {object} A joining ShareGroupHeartbeat of another key on the same client.
+   */
+  const otherBeat = (groupId) => ({
+    groupId,
+    memberId: `${groupId}-member`,
+    memberEpoch: 0,
+    rackId: null,
+    subscribedTopicNames: ['topic-a'],
+  })
 
   /**
    * Starts an established session, then holds its next fetch on the wire. Only the recovery
@@ -95,8 +106,9 @@ describe('share disconnect after coordinator transport recovery', () => {
   }
 
   /**
-   * Closes the in-flight data socket and lets the original Broker retire its sibling and the
-   * actual ShareRun recover. No heartbeat refreshes the saved coordinator binding.
+   * Closes the in-flight data socket and lets the ordinary Broker retire its sibling and the
+   * actual ShareRun recover. The coordinator binding has its own socket, so neither the loss nor
+   * the recovery touches it and no heartbeat refreshes it.
    * @param {object} original Identities returned by `begin`.
    * @returns {Promise<void>} Resolves with the recovered acquisition's handler still blocked.
    */
@@ -106,7 +118,7 @@ describe('share disconnect after coordinator transport recovery', () => {
     const coordinatorSocket = binding.connection.socket
     socketOf(fetch.call).destroy()
     await flush()
-    if (dataNode === 0) expect(coordinatorSocket.destroyed).toBe(true)
+    expect(coordinatorSocket.destroyed).toBe(false)
     for (let step = 0; step < 20 && handled.length < 2; step++) await clock.advance(50)
     expect(handled).toHaveLength(2)
     expect(run.nodes.get(dataNode).session.epoch).toBeGreaterThan(0)
@@ -114,10 +126,124 @@ describe('share disconnect after coordinator transport recovery', () => {
     expect(run.membership.memberId).toBe(memberId)
     expect(run.membership.memberEpoch).toBe(memberEpoch)
     expect(h.frames(76)).toHaveLength(2)
-    expect(binding.current()).toBe(dataNode !== 0)
+    expect(binding.current()).toBe(true)
+    expect(binding.connection.socket).toBe(coordinatorSocket)
     expect(binding.broker.connectionPool).toBe(binding.pool)
     expect(binding.pool.pool[0].isConnected()).toBe(true)
   }
+
+  test('Dirty share stop releases G, H sends on the existing socket, and the ordinary share session survives', async () => {
+    const original = await begin(0, true)
+    const { cluster } = run.options
+    const registry = cluster.coordinatorRegistry
+    const other = cluster.acquireCoordinatorLease({ key: 'other' })
+    const otherBinding = await cluster.resolveCoordinator(other)
+    const shared = original.binding.binding.transport
+    expect(otherBinding.transport).toBe(shared)
+    const coordinatorSocket = original.binding.connection.socket
+    const [lookup] = h.frames(10)
+    const ordinarySocket = socketOf(lookup)
+    expect(ordinarySocket).not.toBe(coordinatorSocket)
+    const crashes = []
+    h.consumer.on(h.consumer.events.CRASH, (event) => crashes.push(event.payload))
+
+    h.script('ShareGroupHeartbeat', [{ errorCode: 69 }])
+    await expect(run.heartbeat()).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+    await until(() => run.finished && crashes.length === 1, 'the crash verdict')
+    await flush()
+
+    expect(crashes).toEqual([expect.objectContaining({ restart: false })])
+    expect(original.binding.binding.active).toBe(false)
+    expect(run.coordinatorLookup.lease).toBeNull()
+    expect([...registry.slots.keys()]).toEqual(['0:other'])
+    expect(registry.transports.size).toBe(1)
+    expect(registry.transports.values().next().value).toBe(shared)
+    expect(shared.retired).toBe(false)
+    expect(otherBinding.active).toBe(true)
+    expect(coordinatorSocket.destroyed).toBe(false)
+    expect(ordinarySocket.destroyed).toBe(false)
+
+    const answer = await cluster.sendToCoordinator(other, (broker) =>
+      broker.shareGroupHeartbeat(otherBeat('other'))
+    )
+    expect(answer.errorCode).toBe(0)
+    const sent = h.frames(76).at(-1)
+    expect(sent.fields).toMatchObject({ groupId: 'other', memberEpoch: 0 })
+    expect(socketOf(sent)).toBe(coordinatorSocket)
+
+    await cluster.refreshMetadata()
+    const metadataSocket = socketOf(h.frames(3).at(-1))
+    expect(metadataSocket).not.toBe(coordinatorSocket)
+    expect(metadataSocket.destroyed).toBe(false)
+    expect(ordinarySocket.destroyed).toBe(false)
+
+    other.release()
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+  })
+
+  test('A heartbeat held on the old coordinator cannot invalidate the moved binding, and two moved heartbeats keep the membership', async () => {
+    const original = await begin(1, true, 2)
+    const { cluster } = run.options
+    const oldBinding = original.binding.binding
+    const lookups = h.frames(10).length
+    const old = h.hold({
+      api: 'ShareGroupHeartbeat',
+      match: ({ fields }) => fields.memberEpoch > 0,
+    })
+    const held = run.heartbeat().catch((error) => error)
+    await until(() => old.call !== null, 'the written old heartbeat')
+    expect(old.call.node).toBe(0)
+
+    h.cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: 1,
+        host: 'node1',
+        port: 9092,
+        errorCode: 0,
+        errorMessage: null,
+      })),
+    }))
+    const moved = await cluster.resolveCoordinator(run.coordinatorLookup.lease, { force: true })
+    expect(moved).not.toBe(oldBinding)
+    expect(moved.nodeId).toBe(1)
+    expect(oldBinding.active).toBe(false)
+    expect(run.coordinatorLookup.currentBinding).toBe(moved)
+
+    old.release({
+      errorCode: 16,
+      errorMessage: null,
+      memberId: original.memberId,
+      memberEpoch: original.memberEpoch,
+      heartbeatIntervalMs: 0,
+      assignment: null,
+    })
+    const stale = await held
+    expect(stale).toHaveProperty('code', 16)
+    expect(old.call.answeredOrder).toBeGreaterThan(old.call.order)
+    expect(run.coordinatorLookup.currentBinding).toBe(moved)
+    expect(moved.active).toBe(true)
+    expect(oldBinding.transport.retired).toBe(true)
+
+    await clock.advance(200)
+    await run.heartbeat()
+    await run.heartbeat()
+
+    const beats = h.frames(76).filter(({ order }) => order > old.call.order)
+    expect(beats.map(({ node }) => node)).toEqual([1, 1])
+    expect(beats.map(({ fields }) => [fields.memberId, fields.memberEpoch])).toEqual([
+      [original.memberId, original.memberEpoch],
+      [original.memberId, original.memberEpoch],
+    ])
+    expect(beats.every(({ answeredOrder, order }) => answeredOrder > order)).toBe(true)
+    expect(h.frames(10)).toHaveLength(lookups + 1)
+    expect(run.membership.token).toBe(original.token)
+    expect(run.membership.memberEpoch).toBe(original.memberEpoch)
+    expect(run.coordinator.binding).toBe(moved)
+    expect(run.coordinator.current()).toBe(true)
+    expect(run.nodes.get(1).session.epoch).toBeGreaterThan(0)
+  })
 
   test.each([0, 1])(
     'writes and answers one leave after the data socket on node %p is lost',
@@ -192,6 +318,8 @@ describe('share disconnect after coordinator transport recovery', () => {
       'Share leave skipped',
       expect.objectContaining({ reason: 'close-deadline' })
     )
+    expect(run.coordinatorLookup.released).toBe(true)
+    expect(original.binding.binding.active).toBe(false)
   })
 
   test.each([25, 110])(
@@ -442,6 +570,8 @@ describe('share disconnect after coordinator transport recovery', () => {
           }),
         ],
       ])
+      expect(run.coordinatorLookup.released).toBe(true)
+      expect(original.binding.binding.active).toBe(false)
     }
   )
 })

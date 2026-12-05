@@ -3,7 +3,9 @@ const createRetry = require('../../retry')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { ConsumerOperation } = require('../groupProtocol/interface')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
+const CoordinatorLookup = require('../coordinatorLookup')
 const HeartbeatManager = require('../heartbeatManager')
+const { createErrorFromCode, membershipAction } = require('./shareErrorContract')
 const { ShareMembership, SharePollView } = require('./shareMembership')
 const { ShareSession } = require('./shareSession')
 const { ShareFetchLoop } = require('./shareFetchLoop')
@@ -89,6 +91,10 @@ class ShareRun {
     this.identity = Object.freeze({})
     this.coordinator = null
     this.facade = null
+    this.coordinatorLookup = new CoordinatorLookup({
+      cluster: options.cluster,
+      groupId: options.groupId,
+    })
     this.waiters = new Set()
     this.lookups = new Set()
     this.firstJoin = deferred()
@@ -155,10 +161,10 @@ class ShareRun {
   }
 
   /**
-   * The narrow Cluster facade the membership runs on. Coordinator lookup is delegated to the
-   * original Cluster under an operation bound to the asking membership, gated by the share
-   * capability, and returns a cached per-run object whose only transport method forwards to the
-   * original Broker and observes the answer.
+   * The narrow Cluster facade the membership runs on. Coordinator lookup resolves the run's group
+   * coordinator lease under an operation bound to the asking membership, is gated by the share
+   * capability, and returns a cached per-binding object whose only transport method sends on that
+   * binding's dedicated coordinator transport and observes the answer.
    * @private
    * @returns {object} `{ findGroupCoordinator, topicName, refreshMetadataForTopicIds }`.
    */
@@ -172,15 +178,18 @@ class ShareRun {
   }
 
   /**
-   * Finds the group coordinator for the membership that asks now. The lookup is fenced by an
-   * operation that refuses once the run retired or that membership closed or was replaced, so a
-   * late answer installs nothing, opens no connection and sends no frame, and the retries stop.
-   * Every refusal coincides with the membership no longer being current, so the membership
-   * discards the failure instead of classifying it.
+   * Resolves the run's group coordinator binding for the membership that asks now. Only this
+   * waiter is fenced, by an operation that refuses once the run retired or that membership closed
+   * or was replaced: its refusal leaves the run's lease and any shared discovery alone, and a late
+   * answer installs nothing, opens no connection and sends no frame. Every refusal coincides with
+   * the membership no longer being current, so the membership discards the failure instead of
+   * classifying it.
    * @private
-   * @param {string} groupId Share group id.
-   * @returns {Promise<{broker: object, shareGroupHeartbeat: Function}>} The cached coordinator facade.
-   * @throws {Error} The refusal of the retired lookup, or the capability error of the coordinator.
+   * @param {string} groupId Share group id; the run's lease is keyed by the same id.
+   * @returns {Promise<{broker: object, binding: object, shareGroupHeartbeat: Function}>} The
+   *   cached facade of the current binding.
+   * @throws {Error} The refusal of the retired lookup, the lookup's failure, or the capability
+   *   error of the coordinator.
    */
   async lookupCoordinator(groupId) {
     const { membership } = this
@@ -193,13 +202,15 @@ class ShareRun {
     })
     this.lookups.add(lookup)
     try {
-      const broker = await this.options.cluster.findGroupCoordinator({ groupId, fence: lookup })
+      const binding = await this.coordinatorLookup.resolve({ fence: lookup })
       lookup.check()
+      const { broker } = binding.transport
       this.runner.checkCapability(broker, [apiKeys.ShareGroupHeartbeat])
-      if (this.facade?.broker !== broker) {
+      if (this.facade?.binding !== binding) {
         this.facade = {
           broker,
-          shareGroupHeartbeat: (request, options) => this.transmit(broker, request, options),
+          binding,
+          shareGroupHeartbeat: (request, options) => this.transmit(binding, request, options),
         }
       }
       return this.facade
@@ -222,47 +233,80 @@ class ShareRun {
   }
 
   /**
-   * Sends a membership frame through the original Broker and, for a heartbeat (not a leave),
-   * records what was answered under which guard result without publishing anything.
+   * Sends a membership frame on exactly `binding`, fenced by the run's lease at every check and at
+   * the final write, and, for a heartbeat (not a leave), records what was answered under which
+   * guard result without publishing anything. A failure or answer that makes the membership
+   * forget its coordinator invalidates `binding` too, so the next lookup discovers again; the
+   * registry ignores that for a binding that is no longer current, so a late failure of an old
+   * binding never moves a newer one.
    * @private
-   * @param {object} broker Original coordinator Broker.
+   * @param {object} binding The coordinator binding the membership looked up.
    * @param {object} request The exact ShareGroupHeartbeat fields.
-   * @param {{guard?: () => Error|null}} [options] The exact guard.
+   * @param {{guard?: (frameLength?: number) => Error|null}} [options] The exact guard.
    * @returns {Promise<object>} The decoded answer, unchanged.
+   * @throws {Error} The refusal or transport failure of the send.
    */
-  async transmit(broker, request, options) {
-    const response = await broker.shareGroupHeartbeat(request, options)
+  async transmit(binding, request, options) {
+    let response
+    try {
+      response = await this.coordinatorLookup.send(
+        (broker) => broker.shareGroupHeartbeat(request),
+        { binding, guard: options?.guard ?? null }
+      )
+    } catch (error) {
+      this.forgetCoordinator(binding, error)
+      throw error
+    }
+    if (response.errorCode) this.forgetCoordinator(binding, createErrorFromCode(response.errorCode))
     if (request.memberEpoch >= 0) {
       this.tap = {
         epoch: request.memberEpoch,
         response,
         current: !options?.guard || options.guard() === null,
       }
-      if (this.tap.current && response.errorCode === 0)
-        this.coordinator = this.bindCoordinator(broker)
+      if (
+        this.tap.current &&
+        response.errorCode === 0 &&
+        this.coordinatorLookup.currentBinding === binding
+      )
+        this.coordinator = this.bindCoordinator(binding)
     }
     return response
   }
 
   /**
+   * Invalidates `binding` when `error` is one the membership answers by forgetting its
+   * coordinator (a coordinator error code or a transport failure).
    * @private
-   * @param {object} broker Original coordinator Broker after a successful answer.
-   * @returns {{broker: object, pool: object, connection: object, generation: number, current: () => boolean}}
-   *   The captured coordinator socket (slot 0) and its generation.
+   * @param {object} binding The binding the failed frame used.
+   * @param {Error} error The failure or decoded error answer.
+   * @returns {void}
    */
-  bindCoordinator(broker) {
-    const pool = broker.connectionPool
-    const binding = {
+  forgetCoordinator(binding, error) {
+    if (membershipAction(error) === 'coordinator') this.coordinatorLookup.invalidate(binding, error)
+  }
+
+  /**
+   * @private
+   * @param {object} binding The current coordinator binding after a successful answer.
+   * @returns {{broker: object, binding: object, pool: object, connection: object, generation: number, current: () => boolean}}
+   *   The binding with its captured socket and generation; current only while the binding is the
+   *   run's current one and that exact socket generation is still connected.
+   */
+  bindCoordinator(binding) {
+    const { broker, pool } = binding.transport
+    const captured = {
       broker,
+      binding,
       pool,
       connection: pool.pool[0],
       generation: pool.generationFor(apiKeys.ShareGroupHeartbeat),
     }
-    binding.current = () =>
-      broker.connectionPool === pool &&
-      binding.connection.isConnected() &&
-      pool.generationFor(apiKeys.ShareGroupHeartbeat) === binding.generation
-    return binding
+    captured.current = () =>
+      this.coordinatorLookup.currentBinding === binding &&
+      captured.connection.isConnected() &&
+      pool.generationFor(apiKeys.ShareGroupHeartbeat) === captured.generation
+    return captured
   }
 
   /**
@@ -1392,8 +1436,8 @@ class ShareRun {
 
   /**
    * Recaptures an already reconnected coordinator at the close boundary, only while the same
-   * established membership still owns the same Broker, pool and connection slot. No connection
-   * is opened here; once frozen, the captured generation cannot be replaced again.
+   * established membership still owns the same current binding and connection slot. No
+   * connection is opened here; once frozen, the captured generation cannot be replaced again.
    * @private
    * @param {ShareCloseEpisode} episode The episode whose authority is about to freeze.
    * @returns {void}
@@ -1410,12 +1454,12 @@ class ShareRun {
       membership.state !== MEMBER_STATES.STABLE ||
       membership.memberEpoch <= 0 ||
       membership.coordinator !== this.facade ||
-      this.facade?.broker !== coordinator.broker ||
-      coordinator.broker.connectionPool !== coordinator.pool ||
+      this.facade?.binding !== coordinator.binding ||
+      this.coordinatorLookup.currentBinding !== coordinator.binding ||
       coordinator.pool.pool[0] !== coordinator.connection
     )
       return
-    const current = this.bindCoordinator(coordinator.broker)
+    const current = this.bindCoordinator(coordinator.binding)
     if (current.current()) this.coordinator = current
   }
 
@@ -1544,7 +1588,8 @@ class ShareRun {
     await operation.wait(async () => {
       const refused = guard()
       if (refused) return
-      await coordinator.broker.shareGroupHeartbeat(
+      await this.transmit(
+        coordinator.binding,
         {
           groupId: this.options.groupId,
           memberId: membership.memberId,
@@ -1587,9 +1632,11 @@ class ShareRun {
   /**
    * Closes, once, every data connection of the episode that carries no confirmed final, so no
    * connection to an unfinished share session stays open. A clean stop keeps the connections of
-   * confirmed finals and the coordinator's; a disconnect, crash or revoked close closes every
-   * episode connection and the coordinator's. Only the exact frozen generations that are still
-   * current are touched, so a replacement socket is never closed.
+   * confirmed finals and the coordinator binding; a disconnect, crash or revoked close closes every
+   * episode connection and invalidates the run's coordinator binding. The coordinator socket is
+   * shared with any other key bound to the same coordinator, so it is never closed here: the
+   * registry retires it only when no binding references it. Only the exact frozen generations that
+   * are still current are touched, so a replacement socket is never closed.
    * @private
    * @param {ShareCloseEpisode} episode The run's episode.
    * @returns {void}
@@ -1601,7 +1648,11 @@ class ShareRun {
       if (!ShareSession.bindingLost(binding)) episode.closeConnection(connection)
     }
     for (const node of episode.records) node.captured = null
-    if (dirty && this.coordinator?.current()) episode.closeConnection(this.coordinator.connection)
+    if (dirty && this.coordinator?.current())
+      this.coordinatorLookup.invalidate(
+        this.coordinator.binding,
+        new KafkaJSNonRetriableError('Share run closed')
+      )
     episode.boundaryOperation?.retire()
   }
 
@@ -1642,8 +1693,10 @@ class ShareRun {
   }
 
   /**
-   * Ends the run for good: heartbeat, poll view, listeners, nodes and the first-join promise.
-   * The assignment and every public snapshot of the client are cleared; the subscription stays.
+   * Ends the run for good: heartbeat, poll view, listeners, nodes, the coordinator lease and the
+   * first-join promise. Releasing the lease drops only this run's binding: its unwritten requests
+   * are revoked and the coordinator socket closes only when no other key is bound to it. The
+   * assignment and every public snapshot of the client are cleared; the subscription stays.
    * @param {boolean} [release=true] Whether the client forgets this run as its current one,
    *   including if it has already been cleaned up before a restart verdict.
    * @returns {void}
@@ -1660,6 +1713,9 @@ class ShareRun {
     this.poll.stop()
     this.notifyDrained()
     this.retireLookups()
+    this.coordinatorLookup.release(new KafkaJSNonRetriableError('Share run finished'), {
+      immediate: true,
+    })
     this.membership.stop()
     this.unrouted()
     this.operation.finish()

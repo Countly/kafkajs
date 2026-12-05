@@ -200,7 +200,7 @@ describe('share membership across a rebootstrap', () => {
       .filter(([message]) => message === 'Share heartbeat failed')
       .map(([, extra]) => extra)
     expect(failures[0]).toEqual({
-      error: 'This broker connection was replaced',
+      error: 'Coordinator binding for group "group" is no longer current',
       name: 'KafkaJSConnectionError',
       type: undefined,
       code: undefined,
@@ -307,16 +307,16 @@ describe('share membership across a coordinator outage longer than one lookup', 
     await until(() => h.frames(78).length > 0, 'the first fetch')
 
     const { cluster } = run.options
-    const find = cluster.findGroupCoordinator
+    const resolve = cluster.resolveCoordinator
     const lookups = []
     let inFlight = 0
     let overlapping = 0
-    jest.spyOn(cluster, 'findGroupCoordinator').mockImplementation(async function (args) {
+    jest.spyOn(cluster, 'resolveCoordinator').mockImplementation(async function (...args) {
       const span = { start: performance.now(), end: null }
       lookups.push(span)
       if (++inFlight > 1) overlapping++
       try {
-        return await find.call(this, args)
+        return await resolve.apply(this, args)
       } finally {
         inFlight--
         span.end = performance.now()
