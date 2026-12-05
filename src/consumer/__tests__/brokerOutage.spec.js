@@ -3,6 +3,7 @@ const { KafkaJSConnectionError } = require('../../errors')
 const createConsumer = require('../index')
 const Runner = require('../runner')
 const ClassicMembership = require('../groupProtocol/classic')
+const HeartbeatBackoff = require('../groupProtocol/heartbeatBackoff')
 const { createCluster, newLogger } = require('testHelpers')
 const {
   createScriptedCluster,
@@ -1368,8 +1369,42 @@ describe('Consumer > broker outages', () => {
       return { cluster, breaker: outages(cluster), heartbeats }
     }
 
-    it("reaches its coordinator again within about a second of its return, as Java's retry.backoff.max.ms caps the heartbeat backoff", async () => {
-      const { cluster, breaker, heartbeats } = fencingScenario()
+    it("caps every heartbeat backoff at about a second while the coordinator is loading, as Java's retry.backoff.max.ms does", async () => {
+      // The schedule itself, with no clock: uncapped it would be 0.3, 0.6, 1.2, 2.4 and 4.8 s
+      // (each up to 20% either way), so the fourth step alone would already exceed the cap.
+      const schedule = new HeartbeatBackoff(SLOW_RETRY)
+      const steps = []
+      for (let attempt = 0; attempt < 6; attempt++) {
+        schedule.onFailedAttempt(0)
+        steps.push(schedule.remaining(0))
+      }
+      expect(steps.every((delay) => delay <= 1000)).toBe(true)
+      expect(steps.slice(-2).every((delay) => delay >= 800)).toBe(true)
+
+      // The consumer's own heartbeat arms that same schedule. A lost connection never reaches it:
+      // the coordinator lookup retries inside the cluster's retrier and the heartbeat only sees the
+      // lookup's final failure. A coordinator that answers it is still loading does, on every
+      // heartbeat, so every delay armed through that answer is within the cap.
+      const armed = []
+      const arm = HeartbeatBackoff.prototype.onFailedAttempt
+      jest
+        .spyOn(HeartbeatBackoff.prototype, 'onFailedAttempt')
+        .mockImplementation(function (now, floor) {
+          arm.call(this, now, floor)
+          armed.push(this.remaining(now))
+        })
+      let loading = false
+      const { cluster, heartbeats } = fencingScenario(({ memberId, memberEpoch }) =>
+        loading
+          ? {
+              errorCode: COORDINATOR_LOAD_IN_PROGRESS,
+              memberId,
+              memberEpoch,
+              heartbeatIntervalMs: 100,
+              assignment: null,
+            }
+          : null
+      )
       consumer = new Kafka(cluster.kafkaOptions({ retry: SLOW_RETRY })).consumer({
         groupId: 'outage-group',
         groupProtocol: 'consumer',
@@ -1381,16 +1416,15 @@ describe('Consumer > broker outages', () => {
       await start(events, { autoCommit: false })
       await until(() => events.records.length === 1, 'the first record')
 
-      breaker.take(COORDINATOR, 'reset')
-      await sleep(5000)
+      loading = true
+      await until(() => armed.length >= 5, 'five heartbeat backoffs while loading', 4000)
+      loading = false
       const before = heartbeats.length
-      const restoredAt = Date.now()
-      breaker.restore(COORDINATOR)
-      await until(() => heartbeats.length > before, 'a heartbeat after the restore', 2000)
+      await until(() => heartbeats.length > before, 'a heartbeat once loading ended', 4000)
 
-      // Uncapped, the attempts are 0.3, 0.6, 1.2, 2.4 and 4.8 s apart, so the first one after a
-      // 5 s outage comes 2.4 to 6.2 s after the coordinator is back.
-      expect(heartbeats[before] - restoredAt).toBeLessThan(1500)
+      // Uncapped, the fourth and fifth delays are 2.4 and 4.8 s (each up to 20% either way).
+      expect(armed.every((delay) => delay <= 1000)).toBe(true)
+      expect(armed.slice(3, 5).every((delay) => delay >= 800)).toBe(true)
       expect(events.crashes).toEqual([])
     })
 
