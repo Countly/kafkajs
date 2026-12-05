@@ -6,7 +6,6 @@ const {
   topError,
   until,
 } = require('../../../../testHelpers/shareHarness')
-const ConnectionPool = require('../../../network/connectionPool')
 const Broker = require('../../../broker')
 const { shareFetchV2 } = require('../../../../testHelpers/wire/expected')
 const { requests } = require('../../../protocol/requests')
@@ -3490,6 +3489,9 @@ class MembershipFaultCase extends FaultCase {
   }
 
   /**
+   * Holds the next steady heartbeat at one write stage. `connect` is the point a lease-routed
+   * frame reaches once its coordinator transport is ready: the Broker call, before it builds or
+   * checks anything (a steady frame on a connected coordinator never asks the pool for a socket).
    * @param {'connect'|'encode'|'queue'|'response'} boundary The write stage to hold.
    * @returns {{reached: () => boolean, release: () => void}} The hold.
    */
@@ -3512,18 +3514,15 @@ class MembershipFaultCase extends FaultCase {
       return true
     }
     if (boundary === 'connect') {
-      const original = ConnectionPool.prototype.getConnectionByRequest
-      jest.spyOn(ConnectionPool.prototype, 'getConnectionByRequest').mockImplementation(function (
-        protocolRequest,
+      const original = Broker.prototype.shareGroupHeartbeat
+      jest.spyOn(Broker.prototype, 'shareGroupHeartbeat').mockImplementation(async function (
+        request,
         ...rest
       ) {
-        const pending = original.call(this, protocolRequest, ...rest)
-        if (protocolRequest?.request?.apiKey !== 76 || taken) return pending
-        return pending.then(async (connection) => {
-          take()
-          await gate.promise
-          return connection
-        })
+        if (taken || !(request?.memberEpoch > 0)) return original.call(this, request, ...rest)
+        take()
+        await gate.promise
+        return original.call(this, request, ...rest)
       })
     } else if (boundary === 'encode') {
       const original = requests.ShareGroupHeartbeat.protocol
