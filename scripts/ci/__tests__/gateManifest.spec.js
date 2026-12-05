@@ -334,9 +334,12 @@ describe('exit gate manifest', () => {
       expect(verdict('true')).toBe(1)
     })
 
-    test('a push run is grouped by its commit and a dispatch by its selection', () => {
-      const { group } = yaml.load(workflow).concurrency
-      expect(group).toContain("github.event_name == 'push' && github.sha || github.ref")
+    test('only a push to the integration branch is grouped by its commit, so master keeps cancel-on-newer', () => {
+      const { group, 'cancel-in-progress': cancel } = yaml.load(workflow).concurrency
+      expect(cancel).toBe(true)
+      expect(group).toContain(
+        "github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref"
+      )
       expect(group).toContain('github.event_name')
       expect(group).toContain('inputs.only')
     })
@@ -345,11 +348,18 @@ describe('exit gate manifest', () => {
       const steps = jobs.check.steps
       const run = steps.find(({ id }) => id === 'run')
       expect(run['continue-on-error']).toBe('$' + "{{ matrix.id == 'coverage-frozen' }}")
-      expect(jobs.check.permissions).toEqual({ contents: 'read', actions: 'read' })
+      expect(jobs.check.permissions).toEqual({
+        contents: 'read',
+        actions: 'read',
+        'pull-requests': 'read',
+      })
       const base = steps.find(({ name }) => name === 'Find the coverage base')
       const judge = steps.find(({ name }) => name === 'Judge coverage')
       expect(steps.indexOf(base)).toBeLessThan(steps.indexOf(judge))
       expect(base.run).toContain('--name gate-evidence-coverage-frozen')
+      expect(base.run).toContain(
+        'select((.event == "push" or .event == "workflow_dispatch") and .head_branch == env.BASE_BRANCH)'
+      )
       expect(judge.run).toMatch(/^node scripts\/ci\/coverageRatchet\.js /)
       expect(judge.env.RUN_OUTCOME).toBe('$' + '{{ steps.run.outcome }}')
       const upload = steps.find(

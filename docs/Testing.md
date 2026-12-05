@@ -733,7 +733,7 @@ The Exit gate's `coverage-frozen` check runs the whole suite with coverage on it
 | Push to the integration branch | coverage-frozen alone; these runs are the base measurements |
 | Manual dispatch | The checks named in `only` (all when empty) |
 
-Its evidence artifact, `gate-evidence-coverage-frozen`, is kept for 90 days and holds `coverage/coverage-ratchet.json`: the measured commit, whether its tests passed, the per-file counts and the verdict. Each pushed commit runs in its own concurrency group, so a later push never cancels a base measurement.
+Its evidence artifact, `gate-evidence-coverage-frozen`, is kept for 90 days and holds `coverage/coverage-ratchet.json`: the measured commit, whether its tests passed, the per-file counts and the verdict. Each commit pushed to the integration branch runs in its own concurrency group, so a later push never cancels a base measurement; a push to `master` still cancels the run of an older push.
 
 **Temporary ratchet.** While the floors are not met, the workflow sets `COVERAGE_RATCHET_UNTIL_GREEN`. A run that misses a floor then passes only when all of these hold:
 
@@ -741,7 +741,11 @@ Its evidence artifact, `gate-evidence-coverage-frozen`, is kept for 90 days and 
 - for each threshold key (`global` and each path key), no uncovered count of statements, branches, functions or lines is higher than in the coverage-frozen run on the base commit. Keys group files as Jest does: a file under a path key counts there and not in `global`. Counts are compared, not percentages, and both runs are grouped with the current `jest.config.js`;
 - no `src/` line the change adds or edits is an uncovered line of `coverage/lcov.info`.
 
-The base commit is the merge base with the pull request's base branch (for a dispatch, the base branch of the branch's open pull request), or the parent commit when the run is on that branch itself. The newest coverage-frozen run of the gate on that commit whose tests all passed is the base; without one the check fails and names the commit to measure. A glob threshold key also fails the check, because only `global` and path keys are evaluated. The job summary names the rule that decided (thresholds or ratchet) and lists every key's uncovered counts beside the base's. Remove the switch from `.github/workflows/gate.yml` in the change that makes the floors pass.
+The base commit is the merge base with the pull request's base branch (for a dispatch, the base branch of the branch's open pull request), or the parent commit when the run is on that branch itself. The newest coverage-frozen run of the gate on that commit whose tests all passed is the base; only a push run or a dispatch run on the base branch counts, so a pull request run never serves as a base. Without a base the check fails and names the commit to measure. A glob threshold key also fails the check, because only `global` and path keys are evaluated, and so does a `src/` diff header the check cannot read, because the changed lines of that file could not be checked. The job summary names the rule that decided (thresholds or ratchet) and lists every key's uncovered counts beside the base's. Remove the switch from `.github/workflows/gate.yml` in the change that makes the floors pass.
+
+The comparison has no slack: one more uncovered item than the base fails it. A few branches of the live suite are decided by broker timing, so a change that touches none of that code can fail on a single extra uncovered branch. Rerun the check once before investigating a rise of a single item.
+
+A release refuses while the switch is on: `scripts/release/verify.js` fails when the tagged `gate.yml` still sets it, and it needs the `gate.yml` push run's measurement of the tagged commit to show a pass decided by the thresholds, never by the ratchet (see `RELEASING.md`, rule 12).
 
 ## Linting and types
 

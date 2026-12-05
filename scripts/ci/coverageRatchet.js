@@ -146,12 +146,17 @@ const thresholdFailures = (counts, thresholds) =>
   })
 
 /**
- * Reads the lines a change adds or edits from `git diff --unified=0` output.
+ * Reads the lines a change adds or edits from `git diff --unified=0 --src-prefix=a/ --dst-prefix=b/`
+ * output. A deleted file has no new side and is skipped. A new-side header that is neither
+ * `/dev/null` nor `b/<path>` (a quoted path, or a diff made without the prefixes) is reported, never
+ * skipped, so the changed lines of that file cannot go unchecked.
  * @param {string} diff unified diff with no context lines
- * @returns {Map<string, Set<number>>} new-side line numbers keyed by repo-relative path
+ * @returns {{lines: Map<string, Set<number>>, unreadable: string[]}} new-side line numbers keyed by
+ *   repo-relative path, and the header lines that could not be read
  */
 const changedLines = (diff) => {
-  const changed = new Map()
+  const lines = new Map()
+  const unreadable = []
   let file = null
   let header = false
   for (const line of diff.split('\n')) {
@@ -161,7 +166,9 @@ const changedLines = (diff) => {
       continue
     }
     if (header && line.startsWith('+++ ')) {
-      file = line.startsWith('+++ b/') ? line.slice('+++ b/'.length) : null
+      const target = line.slice('+++ '.length).replace(/\t.*$/, '')
+      file = target.startsWith('b/') ? target.slice('b/'.length) : null
+      if (file === null && target !== '/dev/null') unreadable.push(line)
       continue
     }
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line)
@@ -170,10 +177,10 @@ const changedLines = (diff) => {
     if (file === null) continue
     const start = Number(hunk[1])
     const length = hunk[2] === undefined ? 1 : Number(hunk[2])
-    if (!changed.has(file)) changed.set(file, new Set())
-    for (let at = start; at < start + length; at++) changed.get(file).add(at)
+    if (!lines.has(file)) lines.set(file, new Set())
+    for (let at = start; at < start + length; at++) lines.get(file).add(at)
   }
-  return changed
+  return { lines, unreadable }
 }
 
 /**
@@ -231,6 +238,7 @@ const pickBase = (candidates, commit) =>
  * @param {Measure|null} [input.base] base measurement
  * @param {string|null} [input.baseCommit] base commit
  * @param {Map<string, Set<number>>} [input.changed] lines the change adds or edits
+ * @param {string[]} [input.unreadable] diff header lines whose file could not be read
  * @param {Map<string, Set<number>>|null} [input.uncovered] lines this run left uncovered; null
  *   when there is no lcov report
  * @returns {{ok: boolean, decidedBy: 'thresholds'|'ratchet'|null, problems: string[],
@@ -246,6 +254,7 @@ const judge = ({
   base = null,
   baseCommit = null,
   changed = new Map(),
+  unreadable = [],
   uncovered = new Map(),
 }) => {
   const current = groupCounts(files, thresholds)
@@ -285,6 +294,10 @@ const judge = ({
     if (now === null || then === null) return [`${key} ${metric}: no coverage data to compare`]
     return now > then ? [`${key} ${metric}: ${now} uncovered, base ${then}`] : []
   })
+  for (const line of unreadable)
+    problems.push(
+      `cannot read the diff file header ${JSON.stringify(line)}: its changed lines cannot be checked`
+    )
   if (uncovered === null) problems.push('no lcov report: the changed lines cannot be checked')
   for (const [file, lines] of uncovered === null ? [] : changed) {
     const missed = uncovered.get(file)
@@ -396,19 +409,23 @@ const run = (argv, env = process.env, root = ROOT) => {
   }
   if (ratchet && baseCommit) {
     input.base = pickBase(readCandidates(values['base-dir']), baseCommit)
-    input.changed = changedLines(
+    const { lines, unreadable } = changedLines(
       git(
         'diff',
         '--unified=0',
         '--no-color',
         '--no-ext-diff',
         '--find-renames',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
         baseCommit,
         'HEAD',
         '--',
         'src/'
       )
     )
+    input.changed = lines
+    input.unreadable = unreadable
     const lcov = readText(path.join(root, 'coverage', 'lcov.info'))
     input.uncovered = lcov === null ? null : uncoveredLines(lcov, root)
   }
@@ -428,6 +445,7 @@ module.exports = {
   uncoveredLines,
   testsPassed,
   pickBase,
+  readCandidates,
   judge,
   run,
 }

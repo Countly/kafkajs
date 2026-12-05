@@ -11,6 +11,8 @@ const {
   createRegistry,
   verifyOtelManifest,
   verifyMemoryEvidence,
+  verifyCoverageEvidence,
+  createReadCoverageEvidence,
   ReleaseVerificationError,
   main,
 } = require('../verify')
@@ -133,6 +135,116 @@ const memorySeams = (...entries) => {
 }
 
 const checkMemory = (seams) => verifyMemoryEvidence({ sha: SHA, ...seams })
+
+const COVERAGE_ARTIFACT = 'gate-evidence-coverage-frozen'
+const GATE_WORKFLOW = 'name: Exit gate\nenv:\n  DEFAULT_KAFKA_VERSION: 4.4.0\n'
+
+/** The coverage measurement a gate run uploads: a pass decided by the thresholds unless overridden. */
+const measurement = (overrides = {}) => ({
+  commit: SHA,
+  testsPassed: true,
+  files: {},
+  baseCommit: null,
+  verdict: { ok: true, decidedBy: 'thresholds', problems: [], thresholdFailures: [], rows: [] },
+  ...overrides,
+})
+
+/**
+ * Runs rule 12 over gate push runs and the measurement of whichever run is asked for.
+ * @param {object} [options]
+ * @param {object|null} [options.evidence] what every run's artifact holds
+ * @param {string} [options.gateWorkflow] text of the tagged gate.yml
+ * @param {object[]} [options.gateRuns] gate.yml runs the list holds
+ * @returns {Promise<void>} the check, with `readEvidence` recorded on `check.readEvidence`
+ */
+const checkCoverage = ({
+  evidence = measurement(),
+  gateWorkflow = GATE_WORKFLOW,
+  gateRuns = [run()],
+} = {}) => {
+  const readEvidence = jest.fn(async () => evidence)
+  const check = verifyCoverageEvidence({
+    sha: SHA,
+    gateWorkflow,
+    listRuns: fakeListRuns({ 'gate.yml': gateRuns }),
+    readEvidence,
+  })
+  check.readEvidence = readEvidence
+  return check
+}
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let value = n
+  for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+  return value >>> 0
+})
+
+/** @param {Buffer} data @returns {number} its CRC-32, as a zip entry records it */
+const crc32 = (data) => {
+  let value = 0xffffffff
+  for (const byte of data) value = CRC_TABLE[(value ^ byte) & 0xff] ^ (value >>> 8)
+  return (value ^ 0xffffffff) >>> 0
+}
+
+/**
+ * A zip that stores each file as is, which is as much of the format as `unzip` needs.
+ * @param {Record<string, string>} files text by entry name
+ * @returns {Buffer}
+ */
+const zipOf = (files) => {
+  const locals = []
+  const directory = []
+  let offset = 0
+  for (const [name, text] of Object.entries(files)) {
+    const entry = Buffer.from(name)
+    const data = Buffer.from(text)
+    const [crc, size] = [crc32(data), data.length]
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(10, 4)
+    local.writeUInt16LE(0x21, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(size, 18)
+    local.writeUInt32LE(size, 22)
+    local.writeUInt16LE(entry.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(10, 4)
+    central.writeUInt16LE(10, 6)
+    central.writeUInt16LE(0x21, 14)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(size, 20)
+    central.writeUInt32LE(size, 24)
+    central.writeUInt16LE(entry.length, 28)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, entry, data)
+    directory.push(central, entry)
+    offset += local.length + entry.length + size
+  }
+  const central = Buffer.concat(directory)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(Object.keys(files).length, 8)
+  end.writeUInt16LE(Object.keys(files).length, 10)
+  end.writeUInt32LE(central.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, central, end])
+}
+
+/** The archive of a gate evidence artifact, laid out as the upload leaves it. */
+const evidenceZip = (measure = measurement()) =>
+  zipOf({
+    'kafkajs/kafkajs/coverage/coverage-ratchet.json': JSON.stringify(measure),
+    '_temp/report.json': '{}',
+  })
+
+const artifactEntry = (id, overrides = {}) => ({
+  id,
+  name: COVERAGE_ARTIFACT,
+  expired: false,
+  archive_download_url: `https://api.github.com/repos/${REPOSITORY}/actions/artifacts/${id}/zip`,
+  ...overrides,
+})
 
 const verify = (overrides = {}) =>
   verifyRelease({
@@ -428,6 +540,157 @@ describe('memory-gates evidence', () => {
     await expect(checkMemory(seams)).resolves.toBeUndefined()
     expect(seams.listRuns.calls).toEqual([[MEMORY, { event: 'workflow_dispatch', head_sha: SHA }]])
     expect(seams.listJobs.calls).toContain(green.id)
+  })
+})
+
+describe('coverage evidence', () => {
+  test('accepts a pass decided by the thresholds on the tagged commit', async () => {
+    const check = checkCoverage()
+    await expect(check).resolves.toBeUndefined()
+    expect(check.readEvidence).toHaveBeenCalledTimes(1)
+  })
+
+  test('reads the evidence of the newest gate push run on master for the commit', async () => {
+    const older = at(9)
+    const newer = at(11)
+    const foreign = [
+      at(13, { head_sha: OTHER_SHA }),
+      at(13, { event: 'workflow_dispatch' }),
+      at(13, { head_branch: 'p11/int' }),
+    ]
+    const check = checkCoverage({ gateRuns: [older, newer, ...foreign] })
+    await check
+    expect(check.readEvidence).toHaveBeenCalledWith(newer.id)
+  })
+
+  test('rejects a commit with no gate push run on master', async () => {
+    await expectRule(checkCoverage({ gateRuns: [] }), 12, /no push run of gate\.yml on master/)
+    const foreign = [run({ head_sha: OTHER_SHA }), run({ event: 'workflow_dispatch' })]
+    await expectRule(checkCoverage({ gateRuns: foreign }), 12, /no push run/)
+  })
+
+  test('rejects a pass that the ratchet decided, whatever else holds', async () => {
+    const evidence = measurement({
+      verdict: { ok: true, decidedBy: 'ratchet', problems: [], thresholdFailures: ['x'], rows: [] },
+    })
+    await expectRule(checkCoverage({ evidence }), 12, /decided by ratchet/)
+  })
+
+  test.each([
+    ['a failing verdict', { verdict: { ok: false, decidedBy: 'thresholds', problems: ['x'] } }],
+    ['a verdict decided by neither', { verdict: { ok: true, decidedBy: null, problems: [] } }],
+    ['no verdict', { verdict: undefined }],
+  ])('rejects %s', async (name, overrides) => {
+    await expectRule(checkCoverage({ evidence: measurement(overrides) }), 12, /a release needs/)
+  })
+
+  test('rejects tests that did not all pass', async () => {
+    const evidence = measurement({ testsPassed: false })
+    await expectRule(checkCoverage({ evidence }), 12, /tests did not all pass/)
+  })
+
+  test('rejects a measurement of another commit', async () => {
+    const evidence = measurement({ commit: OTHER_SHA })
+    await expectRule(checkCoverage({ evidence }), 12, new RegExp(`measured ${OTHER_SHA}`))
+  })
+
+  test('rejects a run with no measurement', async () => {
+    await expectRule(
+      checkCoverage({ evidence: null }),
+      12,
+      /holds no gate-evidence-coverage-frozen/
+    )
+  })
+
+  test('rejects a tagged gate.yml that still sets the ratchet switch, before reading any run', async () => {
+    const gateWorkflow = `${GATE_WORKFLOW}  COVERAGE_RATCHET_UNTIL_GREEN: '1'\n`
+    const check = checkCoverage({ gateWorkflow })
+    await expectRule(check, 12, /COVERAGE_RATCHET_UNTIL_GREEN/)
+    expect(check.readEvidence).not.toHaveBeenCalled()
+  })
+
+  test('accepts a gate.yml that only mentions the switch in a comment', async () => {
+    const gateWorkflow = `${GATE_WORKFLOW}  # COVERAGE_RATCHET_UNTIL_GREEN was removed\n`
+    await expect(checkCoverage({ gateWorkflow })).resolves.toBeUndefined()
+  })
+})
+
+describe('createReadCoverageEvidence', () => {
+  /** A `fetch` serving the run's artifact list and, for any other path, the archive bytes. */
+  const artifactFetch = ({
+    artifacts = [artifactEntry(7)],
+    archive = evidenceZip(),
+    status = 200,
+  }) => {
+    const requests = []
+    const fetch = async (url, init) => {
+      const parsed = new URL(String(url))
+      requests.push({ url: parsed, init })
+      if (parsed.pathname.endsWith('/artifacts')) {
+        return new Response(JSON.stringify({ total_count: artifacts.length, artifacts }))
+      }
+      return new Response(archive, { status })
+    }
+    fetch.requests = requests
+    return fetch
+  }
+  const readerOver = (fetch) =>
+    createReadCoverageEvidence({ repository: REPOSITORY, token: TOKEN, fetch })
+
+  test('reads the measurement from the folder layout the upload leaves', async () => {
+    const fetch = artifactFetch({})
+    await expect(readerOver(fetch)(42)).resolves.toEqual(measurement())
+    const [list, download] = fetch.requests
+    expect(list.url.pathname).toBe(`/repos/${REPOSITORY}/actions/runs/42/artifacts`)
+    expect(list.url.searchParams.get('name')).toBe(COVERAGE_ARTIFACT)
+    expect(download.url.pathname).toBe(`/repos/${REPOSITORY}/actions/artifacts/7/zip`)
+    expect(download.init.headers.Authorization).toBe(`Bearer ${TOKEN}`)
+  })
+
+  test('downloads the newest unexpired artifact of that name', async () => {
+    const artifacts = [
+      artifactEntry(6),
+      artifactEntry(9, { expired: true }),
+      artifactEntry(8, { name: 'gate-evidence-unit' }),
+      artifactEntry(5),
+    ]
+    const fetch = artifactFetch({ artifacts })
+    await readerOver(fetch)(42)
+    expect(fetch.requests.at(-1).url.pathname).toMatch(/\/artifacts\/6\/zip$/)
+  })
+
+  test('reads null when the run has no such artifact or the archive has no measurement', async () => {
+    await expect(readerOver(artifactFetch({ artifacts: [] }))(42)).resolves.toBeNull()
+    const expired = [artifactEntry(7, { expired: true })]
+    await expect(readerOver(artifactFetch({ artifacts: expired }))(42)).resolves.toBeNull()
+    const archive = zipOf({ '_temp/report.json': '{}' })
+    await expect(readerOver(artifactFetch({ archive }))(42)).resolves.toBeNull()
+  })
+
+  test('rejects an archive that cannot be read, holds two measurements or holds text that is not JSON', async () => {
+    const reader = (archive) => readerOver(artifactFetch({ archive }))(42)
+    await expectRule(reader(Buffer.from('not a zip')), 12, /cannot read/)
+    const twice = zipOf({ 'a/coverage-ratchet.json': '{}', 'b/coverage-ratchet.json': '{}' })
+    await expectRule(reader(twice), 12, /more than one/)
+    await expectRule(reader(zipOf({ 'a/coverage-ratchet.json': 'nope' })), 12, /not JSON/)
+  })
+
+  test('refuses a download address outside the GitHub API and sends no token to it', async () => {
+    const artifacts = [artifactEntry(7, { archive_download_url: 'https://example.com/7.zip' })]
+    const fetch = artifactFetch({ artifacts })
+    await expect(readerOver(fetch)(42)).rejects.toThrow(/not served by/)
+    expect(fetch.requests).toHaveLength(1)
+  })
+
+  test('fails on a download that GitHub refuses, without printing the token', async () => {
+    const error = await readerOver(artifactFetch({ status: 404 }))(42).catch((e) => e)
+    expect(error).toBeInstanceOf(ReleaseVerificationError)
+    expect(error.message).toMatch(/404 downloading gate-evidence-coverage-frozen of run 42/)
+    expect(error.message).not.toContain(TOKEN)
+  })
+
+  test.each([0, -1, 1.5, '42/../../x'])('rejects the run id %p', async (id) => {
+    await expect(readerOver(artifactFetch({}))(id)).rejects.toThrow(ReleaseVerificationError)
   })
 })
 
@@ -732,11 +995,17 @@ describe('main', () => {
   }
 
   /** A repository whose single release commit is also `origin/master`. */
-  const makeRepo = ({ version = VERSION, changelog = CHANGELOG } = {}) => {
+  const makeRepo = ({
+    version = VERSION,
+    changelog = CHANGELOG,
+    gateWorkflow = GATE_WORKFLOW,
+  } = {}) => {
     const dir = sandbox()
     git(dir, 'init', '-q', '-b', 'master')
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: MAIN_NAME, version }))
     fs.writeFileSync(path.join(dir, 'CHANGELOG.md'), changelog)
+    fs.mkdirSync(path.join(dir, '.github', 'workflows'), { recursive: true })
+    fs.writeFileSync(path.join(dir, '.github', 'workflows', 'gate.yml'), gateWorkflow)
     fs.mkdirSync(path.join(dir, 'otel'))
     fs.writeFileSync(path.join(dir, 'otel', 'package.json'), JSON.stringify(otelManifest()))
     git(dir, 'add', '.')
@@ -758,19 +1027,30 @@ describe('main', () => {
 
   /**
    * Answers GitHub and the registry: green CI runs for the queried commit, `memory(sha)` as the
-   * memory-gates runs (returned unfiltered, as a server might) and `jobs` as every run's jobs.
+   * memory-gates runs (returned unfiltered, as a server might), `jobs` as every run's jobs and
+   * `evidence(sha)` as the coverage measurement every gate run holds (null for none).
    */
-  const fakeGitHub =
-    ({ memory = (sha) => [memoryRun({ head_sha: sha })], jobs = memoryJobs() } = {}) =>
-    async (url) => {
+  const fakeGitHub = ({
+    memory = (sha) => [memoryRun({ head_sha: sha })],
+    jobs = memoryJobs(),
+    evidence = (sha) => measurement({ commit: sha }),
+  } = {}) => {
+    let tagged
+    return async (url) => {
       const parsed = new URL(String(url))
       const respond = (body) => new Response(JSON.stringify(body), { status: 200 })
       if (parsed.origin === 'https://registry.npmjs.org') return new Response('', { status: 404 })
       if (parsed.pathname.endsWith('/jobs')) return respond({ jobs })
+      if (parsed.pathname.endsWith('/artifacts')) {
+        return respond({ artifacts: evidence(tagged) ? [artifactEntry(77)] : [] })
+      }
+      if (parsed.pathname.endsWith('/zip')) return new Response(evidenceZip(evidence(tagged)))
       const sha = parsed.searchParams.get('head_sha')
+      tagged = sha
       if (parsed.pathname.includes(`/${MEMORY}/`)) return respond({ workflow_runs: memory(sha) })
       return respond({ workflow_runs: [run({ head_sha: sha })] })
     }
+  }
 
   let writes
   const spies = []
@@ -884,6 +1164,29 @@ describe('main', () => {
     globalThis.fetch.mockImplementation(fakeGitHub({ memory: rcOnly }))
     const env = environment({ ...repo, sha }, { GITHUB_REF_NAME: 'v3.0.0' })
     await expectRule(main(env, ['--reuse-from', TAG]), 11, new RegExp(`commit ${sha}`))
+    expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+  })
+
+  test('rejects a tagged commit whose coverage verdict the ratchet decided, and writes nothing', async () => {
+    const repo = makeRepo()
+    const ratchet = (sha) =>
+      measurement({ commit: sha, verdict: { ok: true, decidedBy: 'ratchet', problems: [] } })
+    globalThis.fetch.mockImplementation(fakeGitHub({ evidence: ratchet }))
+    const env = environment(repo)
+    await expectRule(main(env, []), 12, /decided by ratchet/)
+    expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+  })
+
+  test('rejects a tagged commit whose gate run holds no coverage measurement', async () => {
+    const repo = makeRepo()
+    globalThis.fetch.mockImplementation(fakeGitHub({ evidence: () => null }))
+    await expectRule(main(environment(repo), []), 12, /holds no gate-evidence-coverage-frozen/)
+  })
+
+  test('rejects a tagged gate.yml that still sets the ratchet switch', async () => {
+    const repo = makeRepo({ gateWorkflow: `${GATE_WORKFLOW}  COVERAGE_RATCHET_UNTIL_GREEN: '1'\n` })
+    const env = environment(repo)
+    await expectRule(main(env, []), 12, /COVERAGE_RATCHET_UNTIL_GREEN/)
     expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
   })
 

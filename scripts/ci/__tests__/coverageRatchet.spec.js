@@ -10,6 +10,7 @@ const {
   uncoveredLines,
   testsPassed,
   pickBase,
+  readCandidates,
   judge,
   run,
 } = require('../coverageRatchet')
@@ -143,7 +144,70 @@ describe('scripts > ci > coverageRatchet', () => {
         '-x',
         '-y',
       ].join('\n')
-      expect(changedLines(diff)).toEqual(new Map([['src/a.js', new Set([4, 5, 12])]]))
+      expect(changedLines(diff)).toEqual({
+        lines: new Map([['src/a.js', new Set([4, 5, 12])]]),
+        unreadable: [],
+      })
+    })
+
+    test('reads every line of a new file', () => {
+      const diff = [
+        'diff --git a/src/new.js b/src/new.js',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/src/new.js',
+        '@@ -0,0 +1,3 @@',
+        '+a',
+        '+b',
+        '+c',
+      ].join('\n')
+      expect(changedLines(diff)).toEqual({
+        lines: new Map([['src/new.js', new Set([1, 2, 3])]]),
+        unreadable: [],
+      })
+    })
+
+    test('reads a renamed and edited file under its new path, and a pure rename as no change', () => {
+      const diff = [
+        'diff --git a/src/old/a.js b/src/new/a.js',
+        'similarity index 90%',
+        'rename from src/old/a.js',
+        'rename to src/new/a.js',
+        '--- a/src/old/a.js',
+        '+++ b/src/new/a.js',
+        '@@ -2 +2 @@',
+        '-x',
+        '+y',
+        'diff --git a/src/old/b.js b/src/new/b.js',
+        'similarity index 100%',
+        'rename from src/old/b.js',
+        'rename to src/new/b.js',
+      ].join('\n')
+      expect(changedLines(diff)).toEqual({
+        lines: new Map([['src/new/a.js', new Set([2])]]),
+        unreadable: [],
+      })
+    })
+
+    test('keeps a path with a space, which git ends with a tab', () => {
+      const diff = [
+        'diff --git a/src/a b.js b/src/a b.js',
+        '--- a/src/a b.js\t',
+        '+++ b/src/a b.js\t',
+        '@@ -1 +1 @@',
+        '-x',
+        '+y',
+      ].join('\n')
+      expect(changedLines(diff).lines).toEqual(new Map([['src/a b.js', new Set([1])]]))
+    })
+
+    test.each([
+      ['a quoted path', '+++ "b/src/\\303\\251.js"'],
+      ['a diff made without the prefixes', '+++ src/a.js'],
+      ['a mnemonic prefix', '+++ w/src/a.js'],
+    ])('reports %s instead of skipping its file', (name, header) => {
+      const diff = ['diff --git x y', '--- x', header, '@@ -1 +1 @@', '-x', '+y'].join('\n')
+      expect(changedLines(diff)).toEqual({ lines: new Map(), unreadable: [header] })
     })
   })
 
@@ -203,7 +267,51 @@ describe('scripts > ci > coverageRatchet', () => {
     })
   })
 
+  describe('readCandidates', () => {
+    let dir
+
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-candidates-'))
+    })
+
+    afterEach(() => {
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    const put = (file, text) => {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true })
+      fs.writeFileSync(path.join(dir, file), text)
+    }
+
+    test('reads each run folder as the artifact download lays it out, at any depth', () => {
+      const measure = (commit) => JSON.stringify({ commit, testsPassed: true, files: {} })
+      put('41/kafkajs/kafkajs/coverage/coverage-ratchet.json', measure('one'))
+      put('42/coverage/coverage-ratchet.json', measure('two'))
+      put('43/kafkajs/kafkajs/coverage/coverage-summary.json', '{}')
+      const found = readCandidates(dir).sort((a, b) => a.runId - b.runId)
+      expect(found.map(({ runId, measure: { commit } }) => [runId, commit])).toEqual([
+        [41, 'one'],
+        [42, 'two'],
+      ])
+    })
+
+    test('skips a measurement that is not JSON and reads nothing from a missing folder', () => {
+      put('7/coverage/coverage-ratchet.json', 'not json')
+      expect(readCandidates(dir)).toEqual([])
+      expect(readCandidates(path.join(dir, 'missing'))).toEqual([])
+      expect(readCandidates(undefined)).toEqual([])
+    })
+  })
+
   describe('judge', () => {
+    test('fails the ratchet on a diff header it cannot read', () => {
+      const verdict = judge(ratchetInput({ unreadable: ['+++ "b/src/x.js"'] }))
+      expect(verdict.ok).toBe(false)
+      expect(verdict.problems).toEqual([
+        'cannot read the diff file header "+++ \\"b/src/x.js\\"": its changed lines cannot be checked',
+      ])
+    })
+
     test('passes on the thresholds when Jest met them', () => {
       const verdict = judge(ratchetInput({ runPassed: true, ratchet: false, base: null }))
       expect(verdict).toMatchObject({ ok: true, decidedBy: 'thresholds', problems: [] })
@@ -377,6 +485,51 @@ describe('scripts > ci > coverageRatchet', () => {
     test('without the switch a missed threshold fails even with a base', () => {
       const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
       expect(run([...argv, '--base-commit', git('rev-parse', 'HEAD^').trim()], {}, root)).toBe(1)
+    })
+
+    test('with the switch on and no base commit the check fails and records why', () => {
+      const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
+      expect(run(argv, { COVERAGE_RATCHET_UNTIL_GREEN: '1' }, root)).toBe(1)
+      const measure = JSON.parse(
+        fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
+      )
+      expect(measure.verdict.problems).toEqual([
+        'no coverage-frozen measurement with passing tests on the base commit (unknown); run coverage-frozen on it',
+      ])
+    })
+
+    test('fails when the coverage summary is missing, and writes no measurement', () => {
+      const error = jest.spyOn(console, 'error').mockImplementation(() => {})
+      fs.rmSync(path.join(root, 'coverage/coverage-summary.json'))
+      const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'success']
+      expect(run(argv, {}, root)).toBe(1)
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('coverage-summary.json'))
+      expect(fs.existsSync(path.join(root, 'coverage/coverage-ratchet.json'))).toBe(false)
+    })
+
+    test('reads the changed lines when git is configured to print diffs without prefixes', () => {
+      git('config', 'diff.noprefix', 'true')
+      expect(runRatchet('SF:src/a.js\nDA:1,1\nDA:3,0\nend_of_record\n')).toBe(1)
+      const measure = JSON.parse(
+        fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
+      )
+      expect(measure.verdict.problems).toEqual(['src/a.js:3 is changed and not covered'])
+    })
+
+    test('finds the base measurement in the layout the artifact download leaves', () => {
+      const base = git('rev-parse', 'HEAD^').trim()
+      write(
+        'downloads/41/kafkajs/kafkajs/coverage/coverage-ratchet.json',
+        JSON.stringify({ commit: base, testsPassed: true, files: { 'src/a.js': counts(4, 3) } })
+      )
+      write('coverage/lcov.info', 'SF:src/a.js\nDA:1,1\nDA:3,1\nend_of_record\n')
+      const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
+      const code = run(
+        [...argv, '--base-dir', baseDir, '--base-commit', base],
+        { COVERAGE_RATCHET_UNTIL_GREEN: '1' },
+        root
+      )
+      expect(code).toBe(0)
     })
   })
 })
