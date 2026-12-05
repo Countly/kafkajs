@@ -15102,6 +15102,7 @@
         "src/producer/__tests__/transactionCoordinatorLease.spec.js \u203a Producer > transaction and sendOffsets coordinator leases A request timeout at the transaction coordinator loses its connection and the retry looks it up again",
         "src/producer/__tests__/transactionCoordinatorLease.spec.js \u203a Producer > transaction and sendOffsets coordinator leases A fenced producer lifecycle releases its coordinator leases and closes their connections",
         "src/producer/__tests__/transactionCoordinatorLease.spec.js \u203a Producer > transaction and sendOffsets coordinator leases A reconnected producer lifecycle acquires its own coordinator leases after disconnect released the earlier ones",
+        "src/producer/__tests__/transactionCoordinatorLease.spec.js › Producer > transaction and sendOffsets coordinator leases A connected producer keeps its coordinator leases between transactions with no registration on its lifecycle, and disconnect releases them",
         "src/producer/__tests__/transactionCoordinatorLease.spec.js \u203a TransactionCoordinators An evicted group lease leaves the operation in flight on its own reference until it releases",
         "src/producer/__tests__/transactionErrorMatrix.spec.js \u203a AddOffsetsToTxn code 120 pins public guards and the abort recovery boundary",
         "src/producer/__tests__/transactionErrorMatrix.spec.js \u203a AddOffsetsToTxn code 47 pins public guards and the abort recovery boundary",

@@ -40,8 +40,10 @@ const losesCoordinator = (error) =>
  * coordinator and up to `capacity` group coordinator leases for `sendOffsets`, least recently used
  * evicted first, so a repeated call reuses its connection. Each group operation takes its own
  * reference, so an eviction never ends one in flight. The leases belong to one producer lifecycle:
- * its close releases them, and a later lifecycle acquires its own lazily. A cluster disconnect or
- * rebootstrap ends them too; they are then acquired again on next use.
+ * the producer calls `release()` when that lifecycle ends, and a later lifecycle acquires its own
+ * lazily; leases still cached from an earlier lifecycle are released at its first use. A cluster
+ * disconnect or rebootstrap ends them too; they are then acquired again on next use. Holding them
+ * registers nothing on the lifecycle, whose registrations are only work in flight.
  */
 class TransactionCoordinators {
   #cluster
@@ -53,7 +55,6 @@ class TransactionCoordinators {
   #groups = new Map()
   /** @type {import('../generation')|undefined} the lifecycle the cached leases belong to */
   #owner = undefined
-  #unregister = () => {}
 
   /**
    * @param {object} options
@@ -116,12 +117,11 @@ class TransactionCoordinators {
   }
 
   /**
-   * Releases every cached lease. In-flight group operations keep their own reference.
+   * Releases every cached lease; the producer calls it when its lifecycle ends. In-flight group
+   * operations keep their own reference. Idempotent.
    * @returns {void}
    */
   release() {
-    this.#unregister()
-    this.#unregister = () => {}
     this.#owner = undefined
     const leases = [this.#transaction, ...this.#groups.values()]
     this.#transaction = null
@@ -156,8 +156,7 @@ class TransactionCoordinators {
   }
 
   /**
-   * Ties the cached leases to `generation`: leases of an earlier lifecycle are released, and this
-   * lifecycle's close releases them.
+   * Ties the cached leases to `generation`, releasing those of an earlier lifecycle.
    * @param {import('../generation')} [generation]
    * @returns {void}
    */
@@ -165,7 +164,6 @@ class TransactionCoordinators {
     if (generation === this.#owner) return
     this.release()
     this.#owner = generation
-    if (generation) this.#unregister = generation.register(() => this.release())
   }
 
   /**

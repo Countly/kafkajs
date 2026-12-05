@@ -319,8 +319,8 @@ const captureOffsets = (request) => {
  * requests. A transactional manager keeps its transaction coordinator, and the group coordinators
  * of its 32 most recently used `sendOffsets` groups, on leases of the producer's lifecycle
  * (`TransactionCoordinators`): a coordinator is looked up again only once its binding is lost, a
- * request is written only while the binding it was given is current, and the lifecycle's close
- * releases them.
+ * request is written only while the binding it was given is current, and the producer releases
+ * them when its lifecycle ends (`releaseCoordinators`).
  *
  * @param {Object} options
  * @param {import('../../../types').Logger} options.logger
@@ -881,6 +881,16 @@ const createEosManager = ({
      */
     getTransactionalId() {
       return transactionalId
+    },
+
+    /**
+     * Releases the coordinator leases this manager holds, closing connections no other lease
+     * shares. The producer calls it when its lifecycle ends; a later transactional call acquires
+     * new ones. Idempotent.
+     * @returns {void}
+     */
+    releaseCoordinators() {
+      coordinators.release()
     },
 
     /**

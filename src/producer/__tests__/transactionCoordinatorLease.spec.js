@@ -2,6 +2,7 @@ const { Kafka } = require('../../../index')
 const Cluster = require('../../cluster')
 const CoordinatorRegistry = require('../../cluster/coordinatorRegistry')
 const TransactionCoordinators = require('../eosManager/transactionCoordinators')
+const Generation = require('../generation')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
@@ -543,6 +544,42 @@ describe('Producer > transaction and sendOffsets coordinator leases', () => {
       [100, 2],
     ])
     expect(wire.writes.map(({ offset }) => offset)).toEqual(['1', '2'])
+  })
+
+  test('A connected producer keeps its coordinator leases between transactions with no registration on its lifecycle, and disconnect releases them', async () => {
+    const live = new Set()
+    const { register, close } = Generation.prototype
+    jest.spyOn(Generation.prototype, 'register').mockImplementation(function (cancel) {
+      const open = !this.closed
+      const unregister = register.call(this, cancel)
+      if (!open) return unregister
+      const entry = { generation: this, cancel }
+      live.add(entry)
+      return () => {
+        live.delete(entry)
+        unregister()
+      }
+    })
+    jest.spyOn(Generation.prototype, 'close').mockImplementation(function (error) {
+      close.call(this, error)
+      for (const entry of live) if (entry.generation === this) live.delete(entry)
+    })
+    const wire = await openProducer('tv2')
+    wire.ports.transaction = 19092
+    wire.ports.groups.set(GROUP, 29092)
+
+    await wire.commit(1)
+
+    const registry = wire.registry()
+    expect([...registry.slots.keys()].sort()).toEqual(
+      [`${GROUP_KEY}:${GROUP}`, `${TRANSACTION_KEY}:lease-tv2`].sort()
+    )
+    await waitFor(() => live.size === 0, 'no registration outlives the finished transaction')
+
+    await wire.producer.disconnect()
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+    expect(wire.closed.map(({ node }) => node)).toEqual(expect.arrayContaining([100, 101]))
   })
 })
 
