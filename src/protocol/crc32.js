@@ -35,6 +35,12 @@ const CRC_TABLE = new Int32Array([
   0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,
 ])
 
+/**
+ * CRC-32 (IEEE 802.3, the polynomial of gzip and Java's `java.util.zip.CRC32`) of the legacy
+ * message format. It is not the CRC32C of record batches.
+ * @param {{ buffer: Buffer }} encoder an encoder or decoder; the whole of its `buffer` is covered
+ * @returns {number} the checksum as a signed 32-bit integer, the way the wire carries it
+ */
 module.exports = (encoder) => {
   const { buffer } = encoder
   const l = buffer.length

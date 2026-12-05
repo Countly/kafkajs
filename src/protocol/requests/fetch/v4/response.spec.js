@@ -211,6 +211,16 @@ describe('Protocol > Requests > Fetch > v4', () => {
     await expect(parse(data)).resolves.toBeTruthy()
   })
 
+  test('response with 0.10 format: a changed byte in the captured message is a checksum marker', async () => {
+    const captured = Buffer.from(require('../fixtures/v4_response_010_format.json'))
+    captured[captured.indexOf('value-9bf6284dc11345082649')] ^= 0xff
+
+    const [partition] = (await decode(captured)).responses[0].partitions
+
+    expect(partition.messages).toEqual([])
+    expect(partition.corruption).toMatchObject({ reason: 'checksum', offset: '0' })
+  })
+
   test('response with several RecordBatch (from Scala producer)', async () => {
     const data = await decode(
       Buffer.from(require('../fixtures/v4_from_scala_producer_response.json'))

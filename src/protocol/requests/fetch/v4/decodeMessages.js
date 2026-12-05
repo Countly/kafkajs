@@ -53,10 +53,13 @@ const nextBatchOf = (last) => {
  * block as well, but is not swallowed: the records before it are returned with a `corruption`
  * marker naming it, so the valid partitions of the same response are not thrown away with it. A
  * batch of magic 0 or 1 after a magic 2 batch also ends the block: the next fetch starts at it
- * and takes the legacy path.
+ * and takes the legacy path. A block that starts with a legacy message set follows the same rule
+ * (see the message set decoder): the messages before a corrupt message are returned with the
+ * marker, and a corrupt compressed message is withheld whole.
  * @param {import('../../../decoder')} decoder
  * @param {object} [options]
- * @param {boolean} [options.checkCrcs=true] forwarded to {@link RecordBatchDecoder}; see its JSDoc
+ * @param {boolean} [options.checkCrcs=true] forwarded to {@link RecordBatchDecoder} (CRC32C of a
+ *        batch) and to the legacy message set decoder (CRC-32 of each message); see their JSDoc
  * @param {number} [options.maxDecompressedBatchBytes] forwarded to {@link RecordBatchDecoder} and
  *        to the legacy message set decoder
  * @param {boolean} [options.compact=false] read the records block as COMPACT_RECORDS (a UVarInt of
@@ -68,11 +71,10 @@ const nextBatchOf = (last) => {
  *          the decoded records; `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
  *          last complete magic 2 batch and its leader epoch, which a batch emptied by compaction
  *          still carries (see {@link nextBatchOf}); and `corruption` naming the first corrupt
- *          complete batch when there was one. Each property is absent otherwise, so a codec can
- *          spread the result into a partition without changing its shape
- * @throws {KafkaJSCorruptRecordError} for a legacy (magic 0 or 1) message set whose compressed
- *         message is corrupt or decompresses past `maxDecompressedBatchBytes`: a legacy set carries
- *         no marker, so the response is rejected
+ *          complete batch or legacy message when there was one. Each property is absent
+ *          otherwise, so a codec can spread the result into a partition without changing its
+ *          shape. A legacy set never carries `nextBatchOffset`, and its marker's error has no
+ *          `nextOffset`
  * @throws {KafkaJSPartialMessageError} when the records block claims more bytes than the answer
  *         holds, so a malformed answer is not read as an empty fetch. A null, zero or negative
  *         length still means no records, as in the Java client. This is the block's own length: a
@@ -90,7 +92,7 @@ const decodeMessages = async (decoder, options = {}) => {
   const messagesDecoder = new Decoder(messagesBuffer)
 
   if (isLegacy(messagesBuffer, 0)) {
-    return { messages: await MessageSetDecoder(messagesDecoder, messagesSize, options) }
+    return MessageSetDecoder(messagesDecoder, messagesSize, options)
   }
 
   const messages = []
