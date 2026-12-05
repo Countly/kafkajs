@@ -202,7 +202,7 @@ const changedLines = (diff) => {
 const changedPaths = (text) => {
   const fields = text.split('\0')
   const changes = []
-  for (let at = 0; at < fields.length && fields[at]; ) {
+  for (let at = 0; at < fields.length && fields[at];) {
     const status = fields[at][0]
     if (status === 'R' || status === 'C') {
       changes.push({ status, from: fields[at + 1], path: fields[at + 2] })
