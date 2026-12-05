@@ -89,6 +89,9 @@ const CONFIDENTIAL_API_KEYS = new Set([
   apiKeys.IncrementalAlterConfigs,
 ])
 
+/** Whether this loaded copy of the module has already attempted the extended-dump warning. */
+let extendedDumpWarned = false
+
 /** APIs whose responses carry records. */
 const CONTENT_API_KEYS = new Set([apiKeys.Fetch, apiKeys.ShareFetch])
 
@@ -359,6 +362,14 @@ module.exports = class Connection {
     this.shouldLogBuffers = env.KAFKAJS_DEBUG_PROTOCOL_BUFFERS === '1'
     this.shouldLogFetchBuffer =
       this.shouldLogBuffers && env.KAFKAJS_DEBUG_EXTENDED_PROTOCOL_BUFFERS === '1'
+    if (this.shouldLogFetchBuffer && !extendedDumpWarned) {
+      extendedDumpWarned = true
+      try {
+        this.logWarn(
+          'KAFKAJS_DEBUG_PROTOCOL_BUFFERS and KAFKAJS_DEBUG_EXTENDED_PROTOCOL_BUFFERS are both set: record keys, values and headers will be written to the log'
+        )
+      } catch {}
+    }
 
     this.authenticatedAt = null
     this.sessionLifetime = Long.ZERO

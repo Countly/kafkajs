@@ -317,6 +317,76 @@ describe('Connection > DEBUG response logs', () => {
     return logged[0].log
   }
 
+  describe('extended dump warning', () => {
+    /**
+     * Builds `count` connections from one fresh copy of the module, so its once-only warning state
+     * is new, and returns the WARN entries their shared logger received.
+     * @param {{ first: boolean, extended: boolean }} flags
+     * @param {number} count
+     * @param {(entry: object) => void} [sink] receives every entry; may throw
+     * @returns {object[]} the WARN entries
+     */
+    const warningsFromFreshCopy = (flags, count, sink) => {
+      setFlag(FIRST_FLAG, flags.first)
+      setFlag(EXTENDED_FLAG, flags.extended)
+      const entries = []
+      const logger = createLogger({
+        level: LEVELS.DEBUG,
+        logCreator: () => (entry) => {
+          entries.push(entry)
+          sink?.(entry)
+        },
+      })
+      jest.isolateModules(() => {
+        const FreshConnection = require('../connection')
+        const built = Array.from(
+          { length: count },
+          () =>
+            new FreshConnection({
+              host: '127.0.0.1',
+              port: 9092,
+              logger,
+              socketFactory: createFactory().factory,
+              clientId: 'test-client',
+              connectionTimeout: 200,
+              requestTimeout: 200,
+              enforceRequestTimeout: false,
+            })
+        )
+        expect(built).toHaveLength(count)
+      })
+      return entries.filter(({ label }) => label === 'WARN')
+    }
+
+    it('warns once per loaded copy, naming both flags and the record data, when both are set', () => {
+      const warnings = warningsFromFreshCopy(BOTH, 2)
+
+      expect(warnings).toHaveLength(1)
+      const { message } = warnings[0].log
+      expect(message).toContain(FIRST_FLAG)
+      expect(message).toContain(EXTENDED_FLAG)
+      expect(message).toMatch(/record keys, values and headers will be written to the log/)
+      expect(warningsFromFreshCopy(BOTH, 1)).toHaveLength(1)
+    })
+
+    it.each([
+      ['neither flag', NEITHER],
+      ['only the first flag', FIRST_ONLY],
+      ['only the extended flag', EXTENDED_ONLY],
+    ])('does not warn with %s', (_name, flags) => {
+      expect(warningsFromFreshCopy(flags, 1)).toHaveLength(0)
+    })
+
+    it('builds the connection when the logger throws on the warning', () => {
+      const sink = jest.fn(() => {
+        throw new Error('sink failed')
+      })
+
+      expect(() => warningsFromFreshCopy(BOTH, 1, sink)).not.toThrow()
+      expect(sink).toHaveBeenCalledTimes(1)
+    })
+  })
+
   it('filters a ShareFetch response at DEBUG unless both buffer flags are set', async () => {
     for (const flags of [NEITHER, FIRST_ONLY, EXTENDED_ONLY]) {
       const log = await responseLog('ShareFetch', flags, false)
