@@ -602,6 +602,20 @@ says so, `groupProtocol: 'consumer'`.
   consumer (or on `Broker#fetch`) to restore the 2.2.4 behavior of delivering corrupt records
   without checking them.
 
+  The check covers old-format messages too (magic 0 and 1, the formats before Kafka 0.11). Each
+  message's CRC-32 is checked before it is decoded. A compressed message is checked in full before
+  it is decompressed, then each message inside it as it is read; it is delivered whole or not at
+  all. A bad message halts its partition with reason `checksum`, the offset of the message (of the
+  compressed message, for anything inside one) and no `nextOffset`, after the messages before it.
+  Before, a corrupt compressed old-format message, or one that decompressed past
+  `maxDecompressedBatchBytes`, rejected the whole Fetch response, so every partition in that answer
+  was stalled, not just the bad one; both now halt only their partition. So does a compressed
+  message with more inner messages than `maxDecompressedBatchBytes / 512` (which kafkajs 2.2.4
+  built without limit) or with none, and a message size below the smallest possible message. With
+  `checkCrcs: false` no old-format checksum is computed; sizes, decompression bounds and the record
+  ceiling are still enforced. Cost: one CRC-32 pass over each old-format message and nothing for
+  record batches (magic 2).
+
 - **A recreated topic resets that topic's consumer offsets, and keeps owing the reset until a confirmed commit.** Previously, when a topic was
   deleted and recreated under a running consumer, the consumer kept using the committed offset from
   the *previous* incarnation. Because the cleanup of `__consumer_offsets` is asynchronous, that

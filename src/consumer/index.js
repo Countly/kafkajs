@@ -247,8 +247,9 @@ const parseDisconnectOptions = (options) => {
  *   default is false, which preserves full requests.
  * @param {number} [params.requestTimeout=30000] The client's request timeout, which caps a session
  *   close that has no disconnect deadline.
- * @param {boolean} [params.checkCrcs=true] Verify the CRC32C checksum of every record batch
- *                                received (Java's `check.crcs`). A mismatch halts the partition
+ * @param {boolean} [params.checkCrcs=true] Verify the CRC32C checksum of every record batch and the
+ *                                CRC-32 of every message of an old-format (magic 0 or 1) message
+ *                                set received (Java's `check.crcs`). A mismatch halts the partition
  *                                like any corrupt batch (`consumer.partition_halted`, reason
  *                                `checksum`); its other partitions keep delivering.
  * @param {number} [params.maxDecompressedBatchBytes=1073741824] The most a record batch may

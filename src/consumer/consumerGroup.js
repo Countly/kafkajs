@@ -189,8 +189,9 @@ module.exports = class ConsumerGroup {
    * @param {number} options.autoCommitThreshold
    * @param {number} options.isolationLevel
    * @param {string} options.rackId
-   * @param {boolean} options.checkCrcs verify the CRC32C checksum of every record batch received
-   *                                (Java's `check.crcs`); a mismatch halts the partition
+   * @param {boolean} options.checkCrcs verify the CRC32C checksum of every record batch received and
+   *                                the CRC-32 of every message of an old-format (magic 0 or 1)
+   *                                message set (Java's `check.crcs`); a mismatch halts the partition
    * @param {number} [options.maxDecompressedBatchBytes] the most a record batch may decompress
    *                                to; a batch past it halts the partition
    * @param {import('./groupProtocol/interface').RebalanceProtocol} [options.rebalanceProtocol]

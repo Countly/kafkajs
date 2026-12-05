@@ -2,7 +2,15 @@ const Decoder = require('../../../decoder')
 const Encoder = require('../../../encoder')
 const decodeMessages = require('./decodeMessages')
 const { batch, record } = require('../__tests__/fixtures/recordBatchBytes')
-const { KafkaJSPartialMessageError } = require('../../../../errors')
+const { recordsField } = require('../../../message/compression/fixtures/compressedBatch')
+const {
+  entryOf,
+  plain,
+  flipped,
+  innerEntries,
+  wrapperEntry,
+} = require('../../../messageSet/fixtures/legacyBytes')
+const { KafkaJSCorruptRecordError, KafkaJSPartialMessageError } = require('../../../../errors')
 
 describe('Protocol > Requests > Fetch > v4 > decodeMessages', () => {
   describe('the length of the records block', () => {
@@ -163,6 +171,60 @@ describe('Protocol > Requests > Fetch > v4 > decodeMessages', () => {
       expect(partition.messages.length).toBeGreaterThan(0)
       expect(partition).not.toHaveProperty('nextBatchOffset')
       expect(partition).not.toHaveProperty('nextBatchLeaderEpoch')
+    })
+  })
+
+  describe('a legacy message set', () => {
+    const decodeSet = (entries, options) =>
+      decodeMessages(new Decoder(recordsField(...entries)), options)
+    const offsetsOf = ({ messages }) => messages.map(({ offset }) => offset)
+
+    test('carries a corrupt message as a marker, with the messages before it', async () => {
+      const decoded = await decodeSet([
+        entryOf(10, plain(1, 0)),
+        entryOf(11, flipped(plain(1, 1))),
+        entryOf(12, plain(1, 2)),
+      ])
+
+      expect(offsetsOf(decoded)).toEqual(['10'])
+      expect(decoded.corruption).toMatchObject({ reason: 'checksum', offset: '11' })
+      expect(decoded.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
+      expect(decoded.corruption.error).not.toHaveProperty('nextOffset')
+      expect(decoded).not.toHaveProperty('nextBatchOffset')
+    })
+
+    test('hands checkCrcs to the message set: a wrong checksum is delivered when it is off', async () => {
+      const entries = [entryOf(10, plain(0, 0)), entryOf(11, flipped(plain(0, 1)))]
+
+      const decoded = await decodeSet(entries, { checkCrcs: false })
+
+      expect(offsetsOf(decoded)).toEqual(['10', '11'])
+      expect(decoded).not.toHaveProperty('corruption')
+    })
+
+    test('a legacy wrapper over the record ceiling halts only its partition', async () => {
+      // 65,536 / 512: a record ceiling of 128 inner messages per wrapper
+      const options = { maxDecompressedBatchBytes: 65536 }
+      const over = await decodeSet(
+        [
+          entryOf(5, plain(1, 0)),
+          await wrapperEntry({ magic: 1, inner: innerEntries(1, 129), offset: '1000' }),
+        ],
+        options
+      )
+      const healthy = await decodeSet(
+        [
+          entryOf(20, plain(1, 0)),
+          await wrapperEntry({ magic: 1, inner: innerEntries(1, 2), offset: '22' }),
+        ],
+        options
+      )
+
+      expect(offsetsOf(over)).toEqual(['5'])
+      expect(over.corruption).toMatchObject({ reason: 'count', offset: '1000' })
+      expect(over.corruption.error).toMatchObject({ limit: 128 })
+      expect(offsetsOf(healthy)).toEqual(['20', '21', '22'])
+      expect(healthy).not.toHaveProperty('corruption')
     })
   })
 })

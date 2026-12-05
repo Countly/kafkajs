@@ -449,11 +449,13 @@ export interface ConsumerConfig extends ClientTelemetryConfig {
    */
   fetchSessions?: boolean
   /**
-   * Verify the CRC32C checksum of every record batch received (Java's `check.crcs`). Default
-   * `true`. A mismatch halts the partition like any corrupt batch (`consumer.partition_halted`,
-   * reason `checksum`): the records before the batch are delivered, the other partitions keep
-   * delivering, and the partition is not fetched again until `consumer.seek`. A checksum halt has
-   * no `nextOffset`. Set to `false` to skip the check and restore the pre-3.0 behavior.
+   * Verify the CRC32C checksum of every record batch received and the CRC-32 of every message of
+   * an old-format (magic 0 or 1) message set (Java's `check.crcs`). Default `true`. A mismatch
+   * halts the partition like any corrupt batch (`consumer.partition_halted`, reason `checksum`):
+   * the records before the batch or message are delivered, the other partitions keep delivering,
+   * and the partition is not fetched again until `consumer.seek`. A checksum halt has no
+   * `nextOffset`. A compressed old-format message is delivered whole or not at all. Set to `false`
+   * to skip the check and restore the pre-3.0 behavior.
    */
   checkCrcs?: boolean
   /**
