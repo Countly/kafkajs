@@ -1381,8 +1381,10 @@ describe('Consumer > broker outages', () => {
       expect(steps.every((delay) => delay <= 1000)).toBe(true)
       expect(steps.slice(-2).every((delay) => delay >= 800)).toBe(true)
 
-      // The consumer's own heartbeat arms that same schedule: every delay it armed through a
-      // real outage is within the cap, and the member is heartbeating again after the restore.
+      // The consumer's own heartbeat arms that same schedule. A lost connection never reaches it:
+      // the coordinator lookup retries inside the cluster's retrier and the heartbeat only sees the
+      // lookup's final failure. A coordinator that answers it is still loading does, on every
+      // heartbeat, so every delay armed through that answer is within the cap.
       const armed = []
       const arm = HeartbeatBackoff.prototype.onFailedAttempt
       jest
@@ -1391,7 +1393,18 @@ describe('Consumer > broker outages', () => {
           arm.call(this, now, floor)
           armed.push(this.remaining(now))
         })
-      const { cluster, breaker, heartbeats } = fencingScenario()
+      let loading = false
+      const { cluster, heartbeats } = fencingScenario(({ memberId, memberEpoch }) =>
+        loading
+          ? {
+              errorCode: COORDINATOR_LOAD_IN_PROGRESS,
+              memberId,
+              memberEpoch,
+              heartbeatIntervalMs: 100,
+              assignment: null,
+            }
+          : null
+      )
       consumer = new Kafka(cluster.kafkaOptions({ retry: SLOW_RETRY })).consumer({
         groupId: 'outage-group',
         groupProtocol: 'consumer',
@@ -1403,13 +1416,15 @@ describe('Consumer > broker outages', () => {
       await start(events, { autoCommit: false })
       await until(() => events.records.length === 1, 'the first record')
 
-      breaker.take(COORDINATOR, 'reset')
-      await until(() => armed.length >= 3, 'three heartbeat backoffs during the outage', 4000)
+      loading = true
+      await until(() => armed.length >= 5, 'five heartbeat backoffs while loading', 4000)
+      loading = false
       const before = heartbeats.length
-      breaker.restore(COORDINATOR)
-      await until(() => heartbeats.length > before, 'a heartbeat after the restore', 4000)
+      await until(() => heartbeats.length > before, 'a heartbeat once loading ended', 4000)
 
+      // Uncapped, the fourth and fifth delays are 2.4 and 4.8 s (each up to 20% either way).
       expect(armed.every((delay) => delay <= 1000)).toBe(true)
+      expect(armed.slice(3, 5).every((delay) => delay >= 800)).toBe(true)
       expect(events.crashes).toEqual([])
     })
 
