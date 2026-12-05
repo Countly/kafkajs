@@ -207,6 +207,7 @@ Versions before 3.0.0 are internal alpha tags and are not published.
 
 #### Tooling
 
+- The package ships `NOTICE` and `LICENSE-APACHE-2.0` to credit the code ported from Apache Kafka's `AbstractStickyAssignor` (Apache-2.0), and `scripts/assertCleanTarball.sh` fails when either is missing. Dependabot now proposes weekly updates for the root and `otel/` npm packages and for the GitHub Actions, and a new `audit` check (exit gate and weekly run) fails on a high or critical advisory in the locked production graph of the root or `otel/`; development advisories are only reported.
 - The benchmark report keeps raw observations and controls per row, labels each row valid, inconclusive, invalid, error or omitted, and compares round-robin, uniform sticky and adaptive partitioning on a healthy and a slow-broker cluster.
 - The decoder performance gate accepts a non-frame row that is inconclusive only from runner noise when its median is within 5 %, and lists such rows with their reason in the job summary.
 - The published package no longer contains test layout and reference JSON files.

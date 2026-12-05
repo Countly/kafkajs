@@ -4,6 +4,11 @@ const os = require('os')
 const path = require('path')
 
 const SCRIPT = path.join(__dirname, '..', 'assertCleanTarball.sh')
+const ATTRIBUTION = ['NOTICE', 'LICENSE-APACHE-2.0']
+const CONTENT = {
+  NOTICE: 'The Apache Software Foundation\nported from AbstractStickyAssignor.java\n',
+  'LICENSE-APACHE-2.0': 'Apache License\nVersion 2.0, January 2004\n',
+}
 
 describe('scripts/assertCleanTarball.sh', () => {
   let workDir
@@ -31,7 +36,7 @@ describe('scripts/assertCleanTarball.sh', () => {
         fs.mkdirSync(target, { recursive: true })
       } else {
         fs.mkdirSync(path.dirname(target), { recursive: true })
-        fs.writeFileSync(target, '')
+        fs.writeFileSync(target, CONTENT[file] ?? '')
       }
     }
 
@@ -59,6 +64,7 @@ describe('scripts/assertCleanTarball.sh', () => {
         'types/index.d.ts',
         'docs/ShareConsumer.md',
         'docs/ClientTelemetry.md',
+        ...ATTRIBUTION,
       ])
     )
 
@@ -89,6 +95,7 @@ describe('scripts/assertCleanTarball.sh', () => {
         'otel.js',
         'docs/ShareConsumer.md',
         'docs/ClientTelemetry.md',
+        ...ATTRIBUTION,
       ])
     )
 
