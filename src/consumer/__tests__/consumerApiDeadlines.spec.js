@@ -295,10 +295,9 @@ describe('describeGroup under one operation spanning its stages', () => {
     const described = describer(cluster)
       .describe(['g'], { operation })
       .catch((error) => error)
-    await jest.advanceTimersByTimeAsync(200)
+    await pump(() => coordinator.describeGroups.mock.calls.length === 1, 'the held fallback')
     expect(findCoordinatorFrames()).toBe(1)
     expect(coordinator.consumerGroupDescribe).toHaveBeenCalledTimes(1)
-    expect(coordinator.describeGroups).toHaveBeenCalledTimes(1)
     await expectAtOriginalDeadline(described, startedAt)
     response.resolve(classic)
     await jest.advanceTimersByTimeAsync(0)
@@ -320,7 +319,7 @@ describe('describeGroup under one operation spanning its stages', () => {
   })
 
   test('an ordinary admin call waits for the same held response', async () => {
-    const { cluster, coordinator, response } = await stages(100)
+    const { cluster, coordinator, response, findCoordinatorFrames } = await stages(100)
     let settled = false
     const described = describer(cluster)
       .describe(['g'])
@@ -328,10 +327,11 @@ describe('describeGroup under one operation spanning its stages', () => {
         settled = true
         return result
       })
-    await jest.advanceTimersByTimeAsync(200)
-    expect(coordinator.describeGroups).toHaveBeenCalledTimes(1)
+    await pump(() => coordinator.describeGroups.mock.calls.length === 1, 'the held fallback')
     await jest.advanceTimersByTimeAsync(BOUND_MS + 100)
     expect(settled).toBe(false)
+    expect(coordinator.describeGroups).toHaveBeenCalledTimes(1)
+    expect(findCoordinatorFrames()).toBe(1)
     response.resolve(classic)
     expect((await described).groups).toHaveLength(1)
   })
