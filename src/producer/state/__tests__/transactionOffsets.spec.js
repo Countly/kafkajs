@@ -295,3 +295,25 @@ describe('Transactional offset input dependencies', () => {
     expect(offsets.supersededInput()).toBeNull()
   })
 })
+
+describe('Transactional offset copy of malformed input', () => {
+  test.each([
+    ['null', null],
+    ['an object', { topic: 'topic', partitions: [] }],
+    ['a string', 'topic'],
+  ])('refuses topics given as %s, before reading anything', (_, value) => {
+    expect(() => TransactionOffsets.copy(value)).toThrow(
+      new TypeError('Offset topics must be an array')
+    )
+  })
+
+  test.each([
+    ['missing', undefined],
+    ['an object', { partition: 0, offset: '1' }],
+    ['null', null],
+  ])('refuses the partitions of a topic given as %s', (_, partitions) => {
+    expect(() => TransactionOffsets.copy([{ topic: 'topic', partitions }])).toThrow(
+      new TypeError('Offset partitions must be an array')
+    )
+  })
+})

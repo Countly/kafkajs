@@ -144,6 +144,42 @@ describe('Consumer > rack-aware range', () => {
       'm-2': { a: [0, 1], b: [0, 1], c: [1] },
     })
   })
+  it('keeps a lone topic that needs no rack matching in ordinary ranges beside a rack-matched topic', async () => {
+    const topics = ['c', 'd']
+    const v = {
+      nodes: [
+        { id: 0, rack: 'r' },
+        { id: 1, rack: 's' },
+      ],
+      topics: {
+        c: [
+          { partition: 0, replicas: [1] },
+          { partition: 1, replicas: [0] },
+        ],
+        d: [0, 1, 2].map((partition) => ({ partition, replicas: [0] })),
+      },
+      members: [
+        ['m-1', 'outside'],
+        ['m-2', 'r'],
+      ].map(([memberId, rackId]) => ({
+        memberId,
+        subscriptionBytesHex: MemberMetadata.encode({
+          version: 3,
+          topics,
+          ownedPartitions: [],
+          generationId: -1,
+          rackId,
+          userData: null,
+        }).toString('hex'),
+      })),
+    }
+    const expected = {
+      'm-1': { c: [0], d: [0, 1] },
+      'm-2': { c: [1], d: [2] },
+    }
+    expect(decode(await assign(v, false))).toEqual(expected)
+    expect(decode(await assign(v, true))).toEqual(expected)
+  })
   it('uses the authoritative snapshot for nonleader topics and never fills its holes from stale cache', async () => {
     const v = vector('discriminating')
     const map = new Map([

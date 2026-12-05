@@ -77,10 +77,6 @@ module.exports = ({ cluster }) => ({
         }
         const assignee = sortedMembers[cursor++ % membersCount]
 
-        if (!assignment[assignee]) {
-          assignment[assignee] = Object.create(null)
-        }
-
         if (!assignment[assignee][topic]) {
           assignment[assignee][topic] = []
         }

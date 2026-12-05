@@ -8,6 +8,7 @@
 const { spawnSync } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 /**
@@ -39,6 +40,11 @@ const path = require('node:path')
 /** @typedef {(runId: number) => Promise<WorkflowJob[]>} ListJobs the latest attempt's jobs of a run */
 
 /** @typedef {(name: string, version: string) => Promise<boolean>} Lookup true when the registry holds it */
+
+/**
+ * @typedef {(runId: number) => Promise<object|null>} ReadCoverageEvidence the coverage measurement a
+ *   gate run uploaded, or null when the run holds none
+ */
 
 /**
  * @typedef {object} PackedTarball
@@ -76,6 +82,13 @@ const OPERATORS = {
   '=': (order) => order === 0,
 }
 const COMPARATOR = /^(>=|<=|>|<|=)?(.+)$/
+const GATE_WORKFLOW = 'gate.yml'
+/** The gate artifact that holds a run's coverage measurement and verdict. */
+const COVERAGE_ARTIFACT = 'gate-evidence-coverage-frozen'
+const COVERAGE_MEASURE_FILE = 'coverage-ratchet.json'
+/** The `gate.yml` variable that lets a run pass a missed coverage floor on a no-drop ratchet. */
+const RATCHET_SWITCH = 'COVERAGE_RATCHET_UNTIL_GREEN'
+const MAX_MEASURE_BYTES = 64 * 1024 * 1024
 const MEMORY_WORKFLOW = 'memory-gates.yml'
 /** The job that fails on a partial selection and on any needed job that did not succeed. */
 const MEMORY_VERDICT_JOB = 'memory-gates-verdict'
@@ -260,6 +273,49 @@ const verifyMemoryEvidence = async ({ sha, listRuns, listJobs }) => {
 }
 
 /**
+ * Rule 12: the coverage floors were met by the tagged commit itself, not by the temporary ratchet.
+ * The tagged `gate.yml` must not set the ratchet switch on any non-comment line, and the newest
+ * push run of `gate.yml` on master for the commit must hold a coverage measurement of that commit
+ * whose tests passed and whose verdict is a pass decided by the thresholds.
+ * @param {object} input
+ * @param {string} input.sha the tagged commit
+ * @param {string} input.gateWorkflow text of `.github/workflows/gate.yml` in the tagged checkout
+ * @param {ListRuns} input.listRuns
+ * @param {ReadCoverageEvidence} input.readEvidence
+ * @returns {Promise<void>}
+ * @throws {ReleaseVerificationError} rule 12, naming what is missing or what decided the verdict
+ */
+const verifyCoverageEvidence = async ({ sha, gateWorkflow, listRuns, readEvidence }) => {
+  const switchedOn = gateWorkflow
+    .split(/\r\n|\n|\r/)
+    .some((line) => !line.trimStart().startsWith('#') && line.includes(RATCHET_SWITCH))
+  if (switchedOn) {
+    fail(12, `${GATE_WORKFLOW} still sets ${RATCHET_SWITCH}; a release needs it removed`)
+  }
+
+  const query = { event: 'push', branch: 'master', head_sha: sha }
+  const newest = newestRun(await matchingRuns(listRuns, GATE_WORKFLOW, query))
+  if (!newest) fail(12, `no push run of ${GATE_WORKFLOW} on master for commit ${sha}`)
+  const measure = await readEvidence(newest.id)
+  if (!measure) {
+    fail(12, `${GATE_WORKFLOW} run ${newest.id} holds no ${COVERAGE_ARTIFACT} measurement`)
+  }
+  if (measure.commit !== sha) {
+    fail(12, `run ${newest.id} measured ${measure.commit}, not the tagged commit ${sha}`)
+  }
+  if (measure.testsPassed !== true) {
+    fail(12, `run ${newest.id}: the coverage tests did not all pass`)
+  }
+  const { ok, decidedBy } = measure.verdict ?? {}
+  if (ok !== true || decidedBy !== 'thresholds') {
+    fail(
+      12,
+      `run ${newest.id}: the coverage verdict is ok=${ok} decided by ${decidedBy ?? 'nothing'}; a release needs a pass decided by the thresholds`
+    )
+  }
+}
+
+/**
  * Reads a strict semver version, as npm's `semver.valid` accepts it, without build metadata and with
  * every numeric part a safe integer.
  * @param {unknown} version `X.Y.Z` or `X.Y.Z-pre`
@@ -419,6 +475,12 @@ const createRegistry =
     return true
   }
 
+/** @param {string} token @returns {Record<string, string>} headers of a GitHub REST request */
+const apiHeaders = (token) => ({
+  Accept: 'application/vnd.github+json',
+  Authorization: `Bearer ${token}`,
+})
+
 /**
  * Builds a reader of one paged GitHub REST list. Each call requests pages 1, 2, … (100 items per page)
  * and joins them, stopping at the first page with fewer than 100 items.
@@ -432,7 +494,7 @@ const createRegistry =
 const createPagedList = ({ repository, token, fetch: request = globalThis.fetch }) => {
   if (!REPOSITORY_PATTERN.test(repository))
     fail(undefined, `repository ${JSON.stringify(repository)} is not owner/name`)
-  const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}` }
+  const headers = apiHeaders(token)
   return async (route, params, key, label) => {
     const items = []
     for (let page = 1; page <= MAX_PAGES; page++) {
@@ -479,6 +541,80 @@ const createListJobs = (options) => {
     if (!Number.isSafeInteger(runId) || runId <= 0)
       fail(undefined, `run id ${JSON.stringify(runId)} is not a number`)
     return list(`actions/runs/${runId}/jobs`, { filter: 'latest' }, 'jobs', `run ${runId} jobs`)
+  }
+}
+
+/**
+ * Reads `coverage-ratchet.json` out of a gate evidence archive with `unzip`. The file sits under the
+ * common folder of the uploaded paths, so it is found by its name.
+ * @param {Buffer} archive the artifact's zip
+ * @returns {object|null} the parsed measurement, or null when the archive has no such file
+ * @throws {ReleaseVerificationError} when the archive cannot be read, holds the file twice, or the
+ *   file is not JSON
+ */
+const measureFromArchive = (archive) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-evidence-'))
+  try {
+    const zip = path.join(dir, 'evidence.zip')
+    fs.writeFileSync(zip, archive)
+    const unzip = (...args) =>
+      spawnSync('unzip', [...args], { encoding: 'utf8', maxBuffer: MAX_MEASURE_BYTES })
+    const listing = unzip('-Z1', zip)
+    if (listing.status !== 0) fail(12, `cannot read the ${COVERAGE_ARTIFACT} archive`)
+    const entries = listing.stdout
+      .split('\n')
+      .filter((entry) => path.posix.basename(entry) === COVERAGE_MEASURE_FILE)
+    if (entries.length === 0) return null
+    if (entries.length > 1) {
+      fail(12, `the ${COVERAGE_ARTIFACT} archive holds more than one measurement`)
+    }
+    const content = unzip('-p', zip, entries[0])
+    if (content.status !== 0) {
+      fail(12, `cannot read ${entries[0]} from the ${COVERAGE_ARTIFACT} archive`)
+    }
+    try {
+      return JSON.parse(content.stdout)
+    } catch {
+      return fail(12, `${entries[0]} in the ${COVERAGE_ARTIFACT} archive is not JSON`)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Builds a `ReadCoverageEvidence` over the GitHub REST API: it lists the run's artifacts, downloads
+ * the newest unexpired `gate-evidence-coverage-frozen` and reads its measurement.
+ * @param {{ repository: string, token: string, fetch?: typeof fetch }} options `fetch` is the test seam
+ * @returns {ReadCoverageEvidence}
+ * @throws {ReleaseVerificationError} as `createPagedList`; the returned function throws for a run id
+ *   that is not a positive integer, a download address outside the GitHub API, a failed download or
+ *   an unreadable archive
+ */
+const createReadCoverageEvidence = ({ repository, token, fetch: request = globalThis.fetch }) => {
+  const list = createPagedList({ repository, token, fetch: request })
+  return async (runId) => {
+    if (!Number.isSafeInteger(runId) || runId <= 0)
+      fail(undefined, `run id ${JSON.stringify(runId)} is not a number`)
+    const artifacts = await list(
+      `actions/runs/${runId}/artifacts`,
+      { name: COVERAGE_ARTIFACT },
+      'artifacts',
+      `run ${runId} artifacts`
+    )
+    const newest = artifacts
+      .filter(({ name, expired }) => name === COVERAGE_ARTIFACT && !expired)
+      .sort((a, b) => b.id - a.id)[0]
+    if (!newest) return null
+    const address = new URL(String(newest.archive_download_url))
+    if (address.origin !== API)
+      fail(undefined, `artifact ${newest.id} of run ${runId} is not served by ${API}`)
+    const response = await request(address, { headers: apiHeaders(token) })
+    if (!response.ok) {
+      const label = `${COVERAGE_ARTIFACT} of run ${runId}`
+      fail(undefined, `GitHub answered ${response.status} downloading ${label}`)
+    }
+    return measureFromArchive(Buffer.from(await response.arrayBuffer()))
   }
 }
 
@@ -560,7 +696,7 @@ const postPack = (need, workspace, files) => {
 
 /**
  * Command line. With no argument, verifies the tag that triggered the workflow in the checked-out
- * repository, its memory-gates evidence and the OTel manifest, then appends `version=`, `dist-tag=`,
+ * repository, its memory-gates and coverage evidence and the OTel manifest, then appends `version=`, `dist-tag=`,
  * `sha=` (the commit that was judged) and `otel-version=` to `$GITHUB_OUTPUT`; nothing is written when
  * verification fails. With `--post-pack <main tgz> <otel tgz>`, runs the post-pack checks instead
  * (needs GITHUB_REF_NAME and MAIN_SRI).
@@ -601,6 +737,12 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
     listRuns,
   })
   await verifyMemoryEvidence({ sha, listRuns, listJobs: createListJobs({ repository, token }) })
+  await verifyCoverageEvidence({
+    sha,
+    gateWorkflow: fs.readFileSync(path.join(workspace, '.github', 'workflows', 'gate.yml'), 'utf8'),
+    listRuns,
+    readEvidence: createReadCoverageEvidence({ repository, token }),
+  })
   const { otelVersion } = await verifyOtelManifest({
     tag,
     mainVersion: version,
@@ -634,6 +776,8 @@ module.exports = {
   createListJobs,
   createRegistry,
   verifyMemoryEvidence,
+  verifyCoverageEvidence,
+  createReadCoverageEvidence,
   verifyOtelManifest,
   verifyPackedTarballs,
   ReleaseVerificationError,
