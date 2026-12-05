@@ -1,5 +1,4 @@
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
-const { hasLeaseApi } = require('../../consumer/coordinatorLookup')
 const {
   KafkaJSConnectionError,
   KafkaJSRequestTimeoutError,
@@ -43,9 +42,6 @@ const losesCoordinator = (error) =>
  * reference, so an eviction never ends one in flight. The leases belong to one producer lifecycle:
  * its close releases them, and a later lifecycle acquires its own lazily. A cluster disconnect or
  * rebootstrap ends them too; they are then acquired again on next use.
- *
- * Against a cluster without the internal lease API (a test double), every lookup asks
- * `findGroupCoordinator`, as before.
  */
 class TransactionCoordinators {
   #cluster
@@ -84,9 +80,6 @@ class TransactionCoordinators {
    * @throws {Error} the lookup's error, or the lifecycle's close error
    */
   async transaction(generation) {
-    if (!hasLeaseApi(this.#cluster)) {
-      return this.#legacy(this.#transactionalId, COORDINATOR_TYPES.TRANSACTION, generation)
-    }
     generation?.check()
     this.#adopt(generation)
     if (!this.#transaction?.active) {
@@ -105,13 +98,6 @@ class TransactionCoordinators {
    * @returns {GroupReference}
    */
   group(groupId) {
-    if (!hasLeaseApi(this.#cluster)) {
-      return {
-        find: (generation) => this.#legacy(groupId, COORDINATOR_TYPES.GROUP, generation),
-        release: () => {},
-      }
-    }
-
     let lease = null
     return {
       find: async (generation) => {
@@ -209,21 +195,6 @@ class TransactionCoordinators {
         }
       },
     }
-  }
-
-  /**
-   * @param {string} key
-   * @param {number} coordinatorType
-   * @param {import('../generation')} [generation]
-   * @returns {Promise<Coordinator>}
-   */
-  async #legacy(key, coordinatorType, generation) {
-    const broker = await this.#cluster.findGroupCoordinator({
-      groupId: key,
-      coordinatorType,
-      ...(generation ? { fence: generation } : {}),
-    })
-    return { broker, current: true, send: (work) => work(broker) }
   }
 }
 

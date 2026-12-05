@@ -891,7 +891,11 @@ describe('Producer > transaction.sendOffsets over TxnOffsetCommit v6', () => {
   test('a producer closed while the coordinator is looked up again refreshes nothing and sends nothing more', async () => {
     const { cluster, broker, producer, transaction } = await openTransaction()
     const held = deferred()
-    broker.txnOffsetCommit.mockRejectedValue(protocolError(UNKNOWN_TOPIC_ID))
+    broker.txnOffsetCommit.mockImplementation(async () => {
+      // The coordinator is lost too, so the refused attempt looks it up again.
+      cluster.dropCoordinatorBindings()
+      throw protocolError(UNKNOWN_TOPIC_ID)
+    })
     cluster.findGroupCoordinator.mockClear()
     cluster.findGroupCoordinator
       .mockImplementationOnce(async () => broker)

@@ -293,6 +293,7 @@ const HELD_STEPS = [
       const transaction = await producer.transaction()
       await sendOne(transaction)
       const held = deferred()
+      cluster.dropCoordinatorBindings()
       cluster.findGroupCoordinator.mockImplementation(async () => held.promise)
       return { held, caller: watch(transaction.commit()) }
     },

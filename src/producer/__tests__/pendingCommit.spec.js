@@ -178,6 +178,7 @@ describe('Producer > a commit whose outcome is unknown', () => {
     const refused = new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
       code: 'ECONNREFUSED',
     })
+    cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockRejectedValue(
       new KafkaJSNumberOfRetriesExceeded(refused, { retryCount: 2, retryTime: 1 })
     )
@@ -187,6 +188,7 @@ describe('Producer > a commit whose outcome is unknown', () => {
 
   test('after a coordinator lookup that gave up on an error that is not retriable, is not pending: the transaction can only be aborted', async () => {
     const { cluster, transaction } = await createCommittingProducer()
+    cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockRejectedValue(
       new KafkaJSNumberOfRetriesExceeded(new KafkaJSNonRetriableError('denied'), {
         retryCount: 2,
@@ -576,6 +578,7 @@ describe('Producer > a transaction coordinator that cannot be found while a tran
   test('abort() still ends the transaction, and the next one first sends its EndTxn again with the pair held', async () => {
     const { broker, cluster, producer, transaction } = await createCommittingProducer()
     const lost = new KafkaJSConnectionError('Connection error')
+    cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockRejectedValue(
       new KafkaJSNumberOfRetriesExceeded(lost, { retryCount: 2, retryTime: 1 })
     )

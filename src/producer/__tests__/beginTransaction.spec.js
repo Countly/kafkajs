@@ -11,6 +11,13 @@ describe('Producer > transaction() awaits the transaction it begins', () => {
 
   const recordUnhandled = (reason) => unhandled.push(reason)
 
+  /** InitProducerId finds the coordinator, which is then lost, so beginning looks it up again. */
+  const loseCoordinatorAfterInit = () =>
+    cluster.broker.initProducerId.mockImplementationOnce(async () => {
+      cluster.dropCoordinatorBindings()
+      return { producerId: '1000', producerEpoch: 0 }
+    })
+
   beforeEach(async () => {
     unhandled = []
     process.on('unhandledRejection', recordUnhandled)
@@ -29,7 +36,7 @@ describe('Producer > transaction() awaits the transaction it begins', () => {
 
   test('a coordinator lookup that fails while beginning rejects transaction() itself', async () => {
     const lookupFailed = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator')
-    // InitProducerId finds the coordinator first; beginning the transaction looks it up again.
+    loseCoordinatorAfterInit()
     cluster.findGroupCoordinator
       .mockImplementationOnce(async () => cluster.broker)
       .mockImplementationOnce(async () => {
@@ -43,6 +50,7 @@ describe('Producer > transaction() awaits the transaction it begins', () => {
   })
 
   test('after such a failure the producer is still ready to begin a transaction', async () => {
+    loseCoordinatorAfterInit()
     cluster.findGroupCoordinator
       .mockImplementationOnce(async () => cluster.broker)
       .mockImplementationOnce(async () => {

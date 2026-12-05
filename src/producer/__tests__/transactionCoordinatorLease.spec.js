@@ -5,6 +5,7 @@ const TransactionCoordinators = require('../eosManager/transactionCoordinators')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
+const { KafkaJSConnectionError } = require('../../errors')
 
 const HOST = 'node0'
 /** Node 0's ordinary listener and three coordinator listeners its FindCoordinator answers can name. */
@@ -181,9 +182,10 @@ describe('Producer > transaction and sendOffsets coordinator leases', () => {
    * A public transactional producer on a scripted wire, with the coordinator registry it uses and
    * every write of the shared committed-offset cache.
    * @param {'tv1'|'tv2'} profile
+   * @param {object} [clientOptions] laid over the client options, e.g. `requestTimeout`
    * @returns {Promise<object>}
    */
-  const openProducer = async (profile) => {
+  const openProducer = async (profile, clientOptions = {}) => {
     const wire = scriptWire(profile)
     const registries = new Set()
     const acquire = CoordinatorRegistry.prototype.acquireLease
@@ -198,7 +200,7 @@ describe('Producer > transaction and sendOffsets coordinator leases', () => {
       return mark.call(this, offsets)
     })
     const producer = new Kafka(
-      wire.scripted.kafkaOptions({ brokers: [`${HOST}:9092`], retry: RETRY })
+      wire.scripted.kafkaOptions({ brokers: [`${HOST}:9092`], retry: RETRY, ...clientOptions })
     ).producer({ transactionalId: `lease-${profile}`, maxInFlightRequests: 1, retry: RETRY })
     owned.push({ producer, scripted: wire.scripted })
     await producer.connect()
@@ -398,6 +400,70 @@ describe('Producer > transaction and sendOffsets coordinator leases', () => {
     expect(wire.lookups(TRANSACTION_KEY)).toBe(2)
     expect(wire.handshakes(100)).toBe(1)
     expect(wire.writes.map(({ offset }) => offset)).toEqual(['5', '7'])
+  })
+
+  test('A written EndTxn whose coordinator binding moves is answered on its old connection and never sent again', async () => {
+    const wire = await openProducer('tv2')
+    wire.ports.transaction = 19092
+    await wire.commit(1)
+
+    const transaction = await wire.producer.transaction()
+    await transaction.send({ topic: TOPIC, messages: [{ value: 'value-2' }] })
+    await transaction.sendOffsets({
+      consumerGroupId: GROUP,
+      topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '2' }] }],
+    })
+    const held = wire.scripted.schedule.hold({ api: 'EndTxn' })
+    const committed = transaction.commit()
+    const written = await held.arrived()
+    const registry = wire.registry()
+    const slot = registry.slots.get(`${TRANSACTION_KEY}:lease-tv2`)
+    expect(
+      registry.invalidateBinding(
+        [...slot.leases][0],
+        slot.binding,
+        new KafkaJSConnectionError('moved')
+      )
+    ).toBe(true)
+    held.release({ throttleTime: 0, errorCode: 0 })
+    await committed
+
+    expect(written).toMatchObject({ node: 100, generation: 1 })
+    expect(wire.nodesOf('EndTxn')).toEqual([100, 100])
+    expect(wire.writes.map(({ offset }) => offset)).toEqual(['1', '2'])
+    await waitFor(
+      () => wire.closed.some(({ node, generation }) => node === 100 && generation === 1),
+      'the retired connection closes once its written request is answered'
+    )
+
+    wire.ports.transaction = 9092
+    await wire.commit(3)
+    expect(wire.lookups(TRANSACTION_KEY)).toBe(2)
+    expect(wire.nodesOf('EndTxn')).toEqual([100, 100, 0])
+    expect(wire.acceptedOf('EndTxn').map(({ node }) => node)).toEqual([100, 0])
+  })
+
+  test('A request timeout at the transaction coordinator loses its connection and the retry looks it up again', async () => {
+    const wire = await openProducer('tv2', { requestTimeout: 200 })
+    wire.ports.transaction = 19092
+    await wire.commit(1)
+
+    const held = wire.scripted.schedule.hold({ api: 'EndTxn' })
+    await wire.commit(2)
+
+    expect(wire.lookups(TRANSACTION_KEY)).toBe(2)
+    expect(wire.opened(19092)).toBe(2)
+    expect(wire.handshakes(100)).toBe(2)
+    expect(wire.acceptedOf('EndTxn').map(({ node, generation }) => [node, generation])).toEqual([
+      [100, 1],
+      [100, 2],
+    ])
+    expect(wire.writes.map(({ offset }) => offset)).toEqual(['1', '2'])
+    await waitFor(
+      () => wire.closed.some(({ node, generation }) => node === 100 && generation === 1),
+      'the timed-out connection closes'
+    )
+    held.release({ throttleTime: 0, errorCode: 0 })
   })
 
   test('A fenced producer lifecycle releases its coordinator leases and closes their connections', async () => {
