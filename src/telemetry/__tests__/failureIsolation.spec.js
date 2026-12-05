@@ -754,6 +754,16 @@ async function transactionCoordinatorBroker(round) {
   }
 }
 
+/** Opens the producer's own transaction coordinator connection, which authenticates through the
+ * supplier once and is then kept by the producer's lease. A first transaction that opens it after
+ * the supplier fault is armed would fail on that authentication instead of on the refusal under test.
+ * @param {PublicTelemetryRound} round started producer client
+ * @returns {Promise<void>} an empty transaction began and aborted
+ */
+async function connectTransactionCoordinator(round) {
+  await (await round.client.transaction()).abort()
+}
+
 /** Exercises a real public refusal at its broker origin; public async methods normalize throws.
  * @param {PublicTelemetryRound} round started client @param {string} operation public operation
  * @param {'throw'|'reject'} outcome original broker outcome @returns {Promise<void>} exact identity asserted
@@ -840,6 +850,7 @@ describe('original public rejection crossed with each private failure', () => {
             if (spec.early) fault = spec.inject(r, privateReason)
           },
         })
+        if (spec.sasl && kind === 'producer') await connectTransactionCoordinator(round)
         await round.ready()
         if (!spec.early) fault = spec.inject(round, privateReason)
         await exerciseRefusal(round, operation, outcome)

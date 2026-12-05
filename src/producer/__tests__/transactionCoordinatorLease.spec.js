@@ -40,6 +40,23 @@ const waitFor = async (predicate, label) => {
 }
 
 /**
+ * Moves fake time one millisecond at a time, with a transport turn between steps, until
+ * `predicate` holds.
+ * @param {() => boolean} predicate
+ * @param {string} label
+ * @returns {Promise<void>}
+ * @throws {Error} when it does not hold within one second of fake time
+ */
+const advanceUntil = async (predicate, label) => {
+  for (let step = 0; step < 1000; step++) {
+    if (predicate()) return
+    await jest.advanceTimersByTimeAsync(1)
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  throw new Error(`Did not happen: ${label}`)
+}
+
+/**
  * A scripted cluster whose Metadata lists only node 0's ordinary listener, and whose transaction
  * and group coordinators sit on node 0 at the port `ports` names. A transactional request written
  * to another listener is answered NOT_COORDINATOR, as a broker answers once its coordinator moved.
@@ -444,26 +461,39 @@ describe('Producer > transaction and sendOffsets coordinator leases', () => {
   })
 
   test('A request timeout at the transaction coordinator loses its connection and the retry looks it up again', async () => {
-    const wire = await openProducer('tv2', { requestTimeout: 200 })
-    wire.ports.transaction = 19092
-    await wire.commit(1)
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    try {
+      const wire = await openProducer('tv2', { requestTimeout: 200 })
+      wire.ports.transaction = 19092
+      await wire.commit(1)
 
-    const held = wire.scripted.schedule.hold({ api: 'EndTxn' })
-    await wire.commit(2)
+      const held = wire.scripted.schedule.hold({ api: 'EndTxn' })
+      const committing = wire.commit(2)
+      let settled = false
+      committing.then(
+        () => (settled = true),
+        () => (settled = true)
+      )
+      await advanceUntil(() => held.call !== null, 'the EndTxn is written and held')
+      await advanceUntil(() => settled, 'the commit completes after the request timeout')
+      await committing
 
-    expect(wire.lookups(TRANSACTION_KEY)).toBe(2)
-    expect(wire.opened(19092)).toBe(2)
-    expect(wire.handshakes(100)).toBe(2)
-    expect(wire.acceptedOf('EndTxn').map(({ node, generation }) => [node, generation])).toEqual([
-      [100, 1],
-      [100, 2],
-    ])
-    expect(wire.writes.map(({ offset }) => offset)).toEqual(['1', '2'])
-    await waitFor(
-      () => wire.closed.some(({ node, generation }) => node === 100 && generation === 1),
-      'the timed-out connection closes'
-    )
-    held.release({ throttleTime: 0, errorCode: 0 })
+      expect(wire.lookups(TRANSACTION_KEY)).toBe(2)
+      expect(wire.opened(19092)).toBe(2)
+      expect(wire.handshakes(100)).toBe(2)
+      expect(wire.acceptedOf('EndTxn').map(({ node, generation }) => [node, generation])).toEqual([
+        [100, 1],
+        [100, 2],
+      ])
+      expect(wire.writes.map(({ offset }) => offset)).toEqual(['1', '2'])
+      await advanceUntil(
+        () => wire.closed.some(({ node, generation }) => node === 100 && generation === 1),
+        'the timed-out connection closes'
+      )
+      held.release({ throttleTime: 0, errorCode: 0 })
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   test('A fenced producer lifecycle releases its coordinator leases and closes their connections', async () => {
