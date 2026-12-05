@@ -235,10 +235,12 @@ class ShareRun {
   /**
    * Sends a membership frame on exactly `binding`, fenced by the run's lease at every check and at
    * the final write, and, for a heartbeat (not a leave), records what was answered under which
-   * guard result without publishing anything. A failure or answer that makes the membership
-   * forget its coordinator invalidates `binding` too, so the next lookup discovers again; the
-   * registry ignores that for a binding that is no longer current, so a late failure of an old
-   * binding never moves a newer one.
+   * guard result without publishing anything. The exact guard refuses setup waits on the lease
+   * and also travels with the Broker call itself, like every other share frame. A coordinator
+   * code or transport failure invalidates `binding`, so the next lookup discovers again; a fence
+   * keeps it, since the coordinator did not move. The registry ignores an invalidation of a
+   * binding that is no longer current, so a late failure of an old binding never moves a newer
+   * one.
    * @private
    * @param {object} binding The coordinator binding the membership looked up.
    * @param {object} request The exact ShareGroupHeartbeat fields.
@@ -247,11 +249,12 @@ class ShareRun {
    * @throws {Error} The refusal or transport failure of the send.
    */
   async transmit(binding, request, options) {
+    const guard = options?.guard ?? null
     let response
     try {
       response = await this.coordinatorLookup.send(
-        (broker) => broker.shareGroupHeartbeat(request),
-        { binding, guard: options?.guard ?? null }
+        (broker) => broker.shareGroupHeartbeat(request, { guard }),
+        { binding, guard }
       )
     } catch (error) {
       this.forgetCoordinator(binding, error)
@@ -262,7 +265,7 @@ class ShareRun {
       this.tap = {
         epoch: request.memberEpoch,
         response,
-        current: !options?.guard || options.guard() === null,
+        current: !guard || guard() === null,
       }
       if (
         this.tap.current &&
