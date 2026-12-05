@@ -721,6 +721,28 @@ Some tests are intentionally skipped against certain broker versions or environm
 
 A test that fails and then passes on a rerun of the same commit is flaky. Fix it, or quarantine it with an entry in `QUARANTINE.md`, before the next merge to `master`. A release needs `QUARANTINE.md` to list no quarantined test, or a recorded acceptance of each one that remains. No tool enforces this; it is a review rule.
 
+### Coverage gate
+
+The Exit gate's `coverage-frozen` check runs the whole suite with coverage on its own cluster. `scripts/ci/coverageRatchet.js` decides it, not Jest's exit code alone: it passes when every test passed and Jest met the `coverageThreshold` floors in `jest.config.js`.
+
+| Event | What runs |
+| --- | --- |
+| Ready pull request, push to `master` | Every gate check, coverage-frozen included |
+| Draft pull request that changes `src/`, `jest.config.js`, `testHelpers/` or a `*.spec.js` file | coverage-frozen alone |
+| Draft pull request that changes none of them | Nothing |
+| Push to the integration branch | coverage-frozen alone; these runs are the base measurements |
+| Manual dispatch | The checks named in `only` (all when empty) |
+
+Its evidence artifact, `gate-evidence-coverage-frozen`, is kept for 90 days and holds `coverage/coverage-ratchet.json`: the measured commit, whether its tests passed, the per-file counts and the verdict. Each pushed commit runs in its own concurrency group, so a later push never cancels a base measurement.
+
+**Temporary ratchet.** While the floors are not met, the workflow sets `COVERAGE_RATCHET_UNTIL_GREEN`. A run that misses a floor then passes only when all of these hold:
+
+- every test passed;
+- for each threshold key (`global` and each path key), no uncovered count of statements, branches, functions or lines is higher than in the coverage-frozen run on the base commit. Keys group files as Jest does: a file under a path key counts there and not in `global`. Counts are compared, not percentages, and both runs are grouped with the current `jest.config.js`;
+- no `src/` line the change adds or edits is an uncovered line of `coverage/lcov.info`.
+
+The base commit is the merge base with the pull request's base branch (for a dispatch, the base branch of the branch's open pull request), or the parent commit when the run is on that branch itself. The newest coverage-frozen run of the gate on that commit whose tests all passed is the base; without one the check fails and names the commit to measure. A glob threshold key also fails the check, because only `global` and path keys are evaluated. The job summary names the rule that decided (thresholds or ratchet) and lists every key's uncovered counts beside the base's. Remove the switch from `.github/workflows/gate.yml` in the change that makes the floors pass.
+
 ## Linting and types
 
 - `npm run lint` runs ESLint over the whole tree; files listed in `.gitignore` are skipped (Prettier additionally honours `.prettierignore`), so there is no `git ls-files` shell-out.
