@@ -436,6 +436,9 @@ describe.each([
 
       const error = await broker.connect().catch((e) => e)
       expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(error.message).toBe(
+        `${PROVIDER_TERMINAL_TEXT}: status: the token endpoint refused the request (endpoint=http://127.0.0.1:${server.address().port} status=401 error=unknown)`
+      )
       expect(cluster.requests().filter(({ api }) => api === 'SaslAuthenticate')).toEqual([])
       expect(events).toEqual([])
       expectNoSecret(`${textOf(error)}\n${diagnostics()}`)

@@ -549,6 +549,23 @@ describe('OAuth JWT bearer and signer', () => {
       expect(verifies(await supplier(), keys.rsaThird.publicKey, 'sha256')).toBe(true)
     })
 
+    test('a bad rotated key ends the retrieval at once instead of being retried', async () => {
+      const file = keyFile(keys.rsa.privateKey)
+      touch(file, 0)
+      const fetch = jest.fn()
+      const created = provider({ assertion: signAssertion({ privateKey: { file } }), fetch })
+      fs.writeFileSync(file, `not a key ${MARKER}`)
+      touch(file, 10)
+      const stat = jest.spyOn(fs.promises, 'stat')
+      const error = await created().catch((caught) => caught)
+      expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(error.message).toBe(
+        'SASL OAUTHBEARER helper: key: the signing key file could not be loaded'
+      )
+      expect(stat).toHaveBeenCalledTimes(1)
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
     test('a missing rotated key file fails without a path or cause', async () => {
       const file = keyFile(keys.rsa.privateKey)
       const supplier = signAssertion({ privateKey: { file } })

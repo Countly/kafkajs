@@ -394,17 +394,17 @@ class KafkaJSSASLAuthenticationError extends KafkaJSNonRetriableError {
 /**
  * The SASL OAUTHBEARER token provider failed in a way a later attempt may cure. The client retries
  * it within the usual retry budget and never treats it as a reason to rebootstrap. Its text is
- * fixed and it keeps no cause: nothing the provider threw is retained, so a token or secret the
- * failure named cannot reach a log, an event or a crash report. A failure that cannot be cured by
- * retrying is a `KafkaJSSASLAuthenticationError` instead.
+ * fixed, with only the closed-vocabulary diagnostic a shipped helper recorded for its own failure,
+ * and it keeps no cause: nothing the provider threw is retained, so a token or secret the failure
+ * named cannot reach a log, an event or a crash report. A failure that cannot be cured by retrying
+ * is a `KafkaJSSASLAuthenticationError` instead.
  */
 class KafkaJSOAuthBearerProviderError extends KafkaJSError {
   /**
    * @param {Error|string} e the message
-   * @param {{ cause?: Error }} [options]
    */
-  constructor(e, { cause } = {}) {
-    super(e, { retriable: true, cause })
+  constructor(e) {
+    super(e, { retriable: true })
     this.name = 'KafkaJSOAuthBearerProviderError'
   }
 }

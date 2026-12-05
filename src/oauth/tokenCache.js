@@ -1,4 +1,5 @@
 const { KafkaJSInvalidConfigurationError, KafkaJSSASLAuthenticationError } = require('../errors')
+const { readExtensions, validateExtensions } = require('../protocol/sasl/oauthBearer/extensions')
 
 /** The longest delay a Node timer accepts, and the upper bound of every integral option. */
 const MAX_INTEGER = 2147483647
@@ -25,8 +26,13 @@ const STAGES = {
   key: 'the signing key file could not be loaded',
 }
 
-/** Errors this module built, so a supplier's error of the same class is never trusted. */
-const trusted = new WeakSet()
+/**
+ * Errors this module built, each with the diagnostic text it minted, so a supplier's error of the
+ * same class is never trusted and an error's own `message`, which a wrapper can rewrite, is never
+ * read back.
+ * @type {WeakMap<object, string>}
+ */
+const minted = new WeakMap()
 /** Built errors that end an acquisition at once instead of being retried. */
 const terminal = new WeakSet()
 
@@ -86,15 +92,18 @@ const integer = (value, name, min) => {
 /**
  * @param {*} input the `extensions` option
  * @returns {Record<string, string>|undefined} a plain copy of its own string entries
- * @throws {KafkaJSInvalidConfigurationError} unless a record of nonempty keys and string values,
- *   neither holding NUL
+ * @throws {KafkaJSInvalidConfigurationError} unless a record the login would accept: the reserved
+ *   key `auth` is refused, keys match `[A-Za-z]+` and values `[\x21-\x7E \t\r\n]+`. Neither the key
+ *   nor the value is named.
  */
 const extensionsOf = (input) => {
   if (input === undefined) return undefined
   if (!isRecord(input)) invalid('extensions')
-  return Object.fromEntries(
-    Object.keys(input).map((key) => [text(key, 'extensions'), text(input[key], 'extensions', true)])
-  )
+  try {
+    return validateExtensions(readExtensions(input))
+  } catch {
+    return invalid('extensions')
+  }
 }
 
 /**
@@ -158,8 +167,9 @@ const optionsOf = (input) => {
 }
 
 /**
- * Builds a helper error from local text only: an endpoint's origin and path, a numeric status and
- * an allowlisted OAuth error code at most. No caller data, body, credential or cause enters it.
+ * Builds a helper error from local text only: an endpoint's origin, a numeric status and an
+ * allowlisted OAuth error code at most. No caller data, path, query, body, credential or cause
+ * enters it. The diagnostic is recorded privately at mint time; see {@link helperOutcome}.
  * @param {keyof typeof STAGES} stage where the retrieval failed
  * @param {{ endpoint?: string, status?: number, error?: string }} [context] safe details
  * @param {boolean} [final=false] whether the acquisition ends at once rather than retrying
@@ -170,25 +180,24 @@ const failure = (stage, context = {}, final = false) => {
     .filter((name) => context[name] !== undefined)
     .map((name) => `${name}=${context[name]}`)
   const suffix = details.length ? ` (${details.join(' ')})` : ''
-  const error = new KafkaJSSASLAuthenticationError(
-    `SASL OAUTHBEARER helper: ${stage}: ${STAGES[stage]}${suffix}`
-  )
-  trusted.add(error)
+  const diagnostic = `${stage}: ${STAGES[stage]}${suffix}`
+  const error = new KafkaJSSASLAuthenticationError(`SASL OAUTHBEARER helper: ${diagnostic}`)
+  minted.set(error, diagnostic)
   if (final) terminal.add(error)
   return error
 }
 
 /**
  * Reads what this module recorded about an error by identity alone, running no property accessor
- * or Proxy trap.
+ * or Proxy trap, and never the error's own `message`.
  * @param {*} error anything a provider rejected with
- * @returns {'final'|'transient'|undefined} `final` when this module built it as a failure that
- *   retrying cannot cure, `transient` when it built it as one that may pass, `undefined` when it
- *   did not build it
+ * @returns {{ final: boolean, text: string }|undefined} for an error this module built: whether it
+ *   is a failure retrying cannot cure, and the diagnostic text recorded when it was minted;
+ *   `undefined` when this module did not build it
  */
 const helperOutcome = (error) => {
-  if (!trusted.has(error)) return undefined
-  return terminal.has(error) ? 'final' : 'transient'
+  const text = minted.get(error)
+  return text === undefined ? undefined : { final: terminal.has(error), text }
 }
 
 /**
@@ -197,7 +206,7 @@ const helperOutcome = (error) => {
  * @param {object} [context] safe details for that report
  * @returns {KafkaJSSASLAuthenticationError} the error itself when built here, else a new one
  */
-const safe = (error, stage, context) => (trusted.has(error) ? error : failure(stage, context))
+const safe = (error, stage, context) => (minted.has(error) ? error : failure(stage, context))
 
 /**
  * @param {import('fs').BigIntStats} stat

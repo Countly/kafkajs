@@ -20,8 +20,7 @@ const jwtBearer = (input) => {
     input,
     options,
     async () => ({ grant_type: JWT_BEARER, assertion: await assertionOf(assertion) }),
-    {},
-    undefined
+    {}
   )
 }
 

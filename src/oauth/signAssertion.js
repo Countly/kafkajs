@@ -146,8 +146,9 @@ class AssertionSigner {
    * Reloads a `{ file }` key when the file's identity changed. The identity is taken before the
    * read, so a change during the read is seen again at the next call.
    * @returns {Promise<void>}
-   * @throws {KafkaJSSASLAuthenticationError} when the file cannot be read or holds an unfit key;
-   *   no file path or cause enters it
+   * @throws {KafkaJSSASLAuthenticationError} when the file cannot be read or holds an unfit key,
+   *   ending the retrieval at once since retrying cannot cure a bad key; no file path or cause
+   *   enters it
    */
   async reload() {
     try {
@@ -156,7 +157,7 @@ class AssertionSigner {
       this.key = this.load(await fs.promises.readFile(this.file))
       this.version = version
     } catch {
-      throw failure('key')
+      throw failure('key', {}, true)
     }
   }
 

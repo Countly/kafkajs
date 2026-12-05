@@ -1,7 +1,7 @@
 const oauthBearerAuthenticatorProvider = require('./oauthBearer')
 const Cluster = require('../../cluster')
 const { createLogger, LEVELS } = require('../../loggers')
-const { failure } = require('../../oauth/tokenCache')
+const { failure, optionsOf, providerOf } = require('../../oauth/tokenCache')
 const { ShareRunner } = require('../../consumer/share/shareRunner')
 const { membershipAction, lookupFailure } = require('../../consumer/share/shareErrorContract')
 const { newLogger, connectionOpts } = require('testHelpers')
@@ -82,7 +82,6 @@ const expectClean = ({ error, entries, saslAuthenticate }, thrown) => {
 describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => {
   describe('a failure retrying cannot cure', () => {
     test.each([
-      ['a helper failure marked final', () => failure('token', {}, true)],
       [
         'an error whose own retriable is false',
         () => Object.assign(new Error(SECRET), { retriable: false }),
@@ -150,7 +149,10 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
         'an error whose own retriable is true',
         () => Object.assign(new Error(SECRET), { retriable: true }),
       ],
-      ['a helper failure that is not final', () => failure('deadline')],
+      [
+        'a new error holding the message of a helper error',
+        () => new Error(failure('status', { status: 401, error: 'invalid_client' }, true).message),
+      ],
       [
         'a native error that only claims a terminal name',
         () => Object.assign(new Error(SECRET), { name: 'TypeError' }),
@@ -181,6 +183,58 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       expect(result.error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
       expect(result.error.message).toBe(TRANSIENT_TEXT)
       expectClean(result, thrown)
+    })
+  })
+
+  describe('a failure a shipped helper built', () => {
+    const REFUSED = 'status: the token endpoint refused the request'
+
+    test('a final one ends the login and carries the diagnostic the helper recorded', async () => {
+      const thrown = failure(
+        'status',
+        { endpoint: 'https://issuer.example', status: 401, error: 'invalid_client' },
+        true
+      )
+      const result = await authenticate(rejecting(thrown))
+
+      expect(result.error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(result.error.retriable).toBe(false)
+      expect(result.error.message).toBe(
+        `${TERMINAL_TEXT}: ${REFUSED} (endpoint=https://issuer.example status=401 error=invalid_client)`
+      )
+      expectClean(result, thrown)
+    })
+
+    test('one that is not final is retriable and carries the same kind of diagnostic', async () => {
+      const thrown = failure('deadline')
+      const result = await authenticate(rejecting(thrown))
+
+      expect(result.error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+      expect(result.error.retriable).toBe(true)
+      expect(result.error.message).toBe(`${TRANSIENT_TEXT}: deadline: the retrieval budget ran out`)
+      expectClean(result, thrown)
+    })
+
+    test('a wrapper that rewrites the message of a helper error changes nothing', async () => {
+      const thrown = failure('status', { status: 401, error: 'invalid_client' }, true)
+      thrown.message = `${thrown.message} ${SECRET}`
+      const result = await authenticate(rejecting(thrown))
+
+      expect(result.error.message).toBe(
+        `${TERMINAL_TEXT}: ${REFUSED} (status=401 error=invalid_client)`
+      )
+      expectClean(result, thrown)
+    })
+
+    test('a closed helper used as the provider ends the login with a non-retriable error', async () => {
+      const provider = providerOf(async () => ({ value: 'token' }), optionsOf({}))
+      provider.close()
+      const result = await authenticate(provider)
+
+      expect(result.error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(result.error.retriable).toBe(false)
+      expect(result.error.message).toBe(`${TERMINAL_TEXT}: closed: the provider is closed`)
+      expect(result.saslAuthenticate).not.toHaveBeenCalled()
     })
   })
 
@@ -305,7 +359,7 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
     })
 
     test.each([
-      ['a key outside the Java grammar', { 'bad-key': 'x' }, 'extension key "bad-key" is invalid'],
+      ['a key outside the Java grammar', { 'bad-key': 'x' }, 'extension key #1 is invalid'],
       ['an empty value', { trace: '' }, 'the value of extension "trace" is invalid'],
       [
         'a value holding the token separator',
@@ -313,12 +367,27 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
         'the value of extension "trace" is invalid',
       ],
       ['a value that is not a string', { trace: 5 }, 'the value of extension "trace" is invalid'],
-    ])('%s is refused naming the key and never the value', async (_, extensions, reason) => {
-      const result = await authenticate(async () => ({ value: 'tok', extensions }))
+    ])(
+      '%s is refused before anything is sent and the value is never named',
+      async (_, extensions, reason) => {
+        const result = await authenticate(async () => ({ value: 'tok', extensions }))
+
+        expect(result.error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+        expect(result.error.retriable).toBe(false)
+        expect(result.error.message).toBe(`SASL OAUTHBEARER: ${reason}`)
+        expect(result.saslAuthenticate).not.toHaveBeenCalled()
+        expect(textOf([result.error, result.entries])).not.toContain(SECRET)
+      }
+    )
+
+    test('an invalid key is named by its position and never by its text', async () => {
+      const result = await authenticate(async () => ({
+        value: 'tok',
+        extensions: { one: 'a', two: 'b', [`Bearer ${SECRET}`]: 'x' },
+      }))
 
       expect(result.error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-      expect(result.error.retriable).toBe(false)
-      expect(result.error.message).toBe(`SASL OAUTHBEARER: ${reason}`)
+      expect(result.error.message).toBe('SASL OAUTHBEARER: extension key #3 is invalid')
       expect(result.saslAuthenticate).not.toHaveBeenCalled()
       expect(textOf([result.error, result.entries])).not.toContain(SECRET)
     })
@@ -350,6 +419,45 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       await cluster.brokerPool.onMetadataFailure(new KafkaJSConnectionError('refused'))
 
       expect(cluster.brokerPool.metadataUnavailableSince).not.toBeNull()
+    })
+
+    /**
+     * @param {Cluster} cluster
+     * @param {Error} error what every cached broker fails with
+     * @returns {object} the broker pool, armed to rebootstrap, with a rebootstrap that is only counted
+     */
+    const everyBrokerFailing = (cluster, error) => {
+      const pool = cluster.brokerPool
+      const down = { isConnected: () => false }
+      pool.rebootstrapArmed = true
+      pool.brokers = { 1: down, 2: down }
+      pool.findBroker = async () => {
+        throw error
+      }
+      pool.connect = async () => {}
+      pool.rebootstrap = jest.fn(async () => {})
+      return pool
+    }
+
+    test.each([
+      ['a retriable provider error', new Error(SECRET)],
+      ['a terminal provider error', new TypeError(SECRET)],
+    ])('every broker failing with %s starts no rebootstrap', async (_, thrown) => {
+      const { error } = await authenticate(rejecting(thrown))
+      const pool = everyBrokerFailing(rebootstrapping(), error)
+
+      await pool.findConnectedBroker()
+
+      expect(pool.rebootstrap).not.toHaveBeenCalled()
+    })
+
+    test('every broker failing with a connection error does rebootstrap, so the checks above can fail', async () => {
+      const pool = everyBrokerFailing(rebootstrapping(), new KafkaJSConnectionError('refused'))
+
+      await pool.findConnectedBroker()
+
+      expect(pool.rebootstrap).toHaveBeenCalledTimes(1)
+      expect(pool.rebootstrap).toHaveBeenCalledWith('all-brokers-unavailable', { fence: undefined })
     })
 
     test('a retriable provider error is not fatal to a share consumer, a terminal one is', async () => {

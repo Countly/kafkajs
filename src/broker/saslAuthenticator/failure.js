@@ -101,6 +101,7 @@ const chainClass = (error, classes) => {
 }
 
 /**
+ * Finds the nearest class this library may name a failure by, by prototype identity.
  * @param {Error} error a native error, never a Proxy itself
  * @returns {Function|undefined} the nearest class in `NAMEABLE_CLASSES` on its chain
  */

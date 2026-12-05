@@ -149,7 +149,7 @@ describe('OAuth documentation recipes', () => {
       'They omit credentials, assertions, access tokens, response bodies and raw causes.',
       'A failure retrying cannot cure ends the login with a non-retriable `KafkaJSSASLAuthenticationError`.',
       'is a retriable `KafkaJSOAuthBearerProviderError`.',
-      'that names the key and never the value.',
+      'that names a key only when it is made of letters, and never a value.',
     ]) {
       expect(markdown).toContain(sentence)
     }
