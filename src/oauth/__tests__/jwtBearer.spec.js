@@ -610,6 +610,27 @@ describe('OAuth JWT bearer and signer', () => {
       expect(fetch).toHaveBeenCalledTimes(1)
     })
 
+    test('a bad key whose file vanishes before the recheck is retried as a rotation in progress', async () => {
+      const file = keyFile(keys.rsa.privateKey)
+      touch(file, 0)
+      const fetch = jest.fn(async () => json({ access_token: 'opaque-token' }))
+      const created = provider({ assertion: signAssertion({ privateKey: { file } }), fetch })
+      fs.writeFileSync(file, `not a key ${MARKER}`)
+      touch(file, 10)
+      const original = fs.promises.stat
+      const stat = jest.spyOn(fs.promises, 'stat')
+      stat.mockImplementationOnce(original)
+      stat.mockImplementationOnce(async () => {
+        fs.writeFileSync(file, pem(keys.rsaOther.privateKey))
+        touch(file, 20)
+        throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+      })
+      const call = await settled(created())
+      expect(call.error).toBeUndefined()
+      expect(call.value).toEqual({ value: 'opaque-token' })
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+
     test('a missing rotated key file fails without a path or cause', async () => {
       const file = keyFile(keys.rsa.privateKey)
       const supplier = signAssertion({ privateKey: { file } })

@@ -13237,6 +13237,7 @@
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a hung rotated key cannot escape retrieval close or deadline",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file that cannot be read is retried within the budget",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file rewritten during the read is retried within the budget",
+        "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a bad key whose file vanishes before the recheck is retried as a rotation in progress",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file path \"\" is refused",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file path \"a\u0000b\" is refused",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file path 5 is refused",
