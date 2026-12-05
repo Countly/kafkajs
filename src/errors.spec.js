@@ -1340,3 +1340,16 @@ test('KafkaJSUnknownOutcomeError carries outcome, requests and cause and is not 
   expect(new KafkaJSUnknownOutcomeError('lost').requests).toEqual([])
   expect(packageEntry.KafkaJSUnknownOutcomeError).toBe(KafkaJSUnknownOutcomeError)
 })
+
+test('an error built from an object whose message is not a string reads that message as text', () => {
+  expect(new KafkaJSError({ message: 42 }).message).toBe('42')
+})
+
+test('an error built from an object whose message cannot be read still gets a fixed message', () => {
+  const unreadable = {
+    get message() {
+      throw new Error('getter refused')
+    },
+  }
+  expect(new KafkaJSError(unreadable).message).toBe('<unreadable thrown value>')
+})

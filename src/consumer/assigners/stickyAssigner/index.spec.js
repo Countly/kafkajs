@@ -163,6 +163,30 @@ describe('Consumer > assigners > StickyAssigner', () => {
     })
   })
 
+  test('keeps one member on same-numbered partitions of several topics, whatever order its userData lists them', async () => {
+    const topics = ['topic-A', 'topic-B', 'topic-C']
+    for (const topic of topics) metadata[topic] = partitions(1)
+
+    const result = await assigner.assign({
+      members: [
+        member('member-1', {
+          topics,
+          owned: [
+            { topic: 'topic-C', partitions: [0] },
+            { topic: 'topic-A', partitions: [0] },
+            { topic: 'topic-B', partitions: [0] },
+          ],
+          generationId: 2,
+        }),
+      ],
+      topics,
+    })
+
+    expect(decodeAssignment(result)).toEqual({
+      'member-1': { 'topic-A': [0], 'topic-B': [0], 'topic-C': [0] },
+    })
+  })
+
   describe('#subscriptionUserData and #onAssignment', () => {
     test('sends the wire NULL until the member has ever been assigned anything', () => {
       expect(assigner.subscriptionUserData()).toBeNull()

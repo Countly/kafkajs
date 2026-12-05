@@ -61,6 +61,42 @@ describe('Producer > the buffer > admission', () => {
     })
   })
 
+  test('refuses at once, taking nothing, when the transaction has already failed', () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    const error = new Error('transaction aborted')
+    const signal = { error, add: jest.fn(), delete: jest.fn() }
+
+    expect(() => admission.acquire(10, noDeadline(), signal)).toThrow(error)
+
+    expect(signal.add).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual({
+      available: 1000,
+      reserved: 0,
+      waitingBytes: 0,
+      debts: 0,
+    })
+  })
+
+  test('rejects a send that would wait when the transaction fails as the wait begins', async () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    admission.acquire(1000, noDeadline())
+    const error = new Error('transaction aborted')
+    let reads = 0
+    const signal = {
+      get error() {
+        reads += 1
+        return reads > 1 ? error : null
+      },
+      add: jest.fn(),
+      delete: jest.fn(),
+    }
+
+    await expect(admission.acquire(10, noDeadline(), signal)).rejects.toBe(error)
+
+    expect(signal.add).not.toHaveBeenCalled()
+    expect(admission.waitingBytes).toBe(0)
+  })
+
   test('grants in arrival order: a small send behind a large waiter waits too', async () => {
     const admission = new Admission({ capacity: 1000, maxBlockMs: 10000 })
     const first = admission.acquire(900, noDeadline())
