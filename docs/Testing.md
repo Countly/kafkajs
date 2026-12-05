@@ -776,7 +776,7 @@ Because the `Fetch` and `ShareFetch` response logs can be extremely large and ho
 KAFKAJS_LOG_LEVEL=debug KAFKAJS_DEBUG_PROTOCOL_BUFFERS=1 KAFKAJS_DEBUG_EXTENDED_PROTOCOL_BUFFERS=1 npx jest --watch
 ```
 
-Setting both flags writes record keys, values and headers to the log, so keep such logs out of shared systems. The responses to `DescribeConfigs`, `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` carry config values, which can be passwords, so their decoded data and raw bytes are never logged, whatever the flags. Application-chosen opaque fields are not filtered: the metadata of a committed offset, the metadata and assignments of group members (including the leader's assignment line) and the `COMMIT_OFFSETS` event's metadata stay visible at the debug level, as in kafkajs 2.2.4.
+Setting both flags writes record keys, values and headers to the log, so keep such logs out of shared systems. The first time a connection is built with both flags set, the library logs one `WARN` entry that names both variables and says so. It is attempted once per loaded copy of the library, and it appears only if that connection's logger shows `WARN`. The responses to `DescribeConfigs`, `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` carry config values, which can be passwords, so their decoded data and raw bytes are never logged, whatever the flags. Application-chosen opaque fields are not filtered: the metadata of a committed offset, the metadata and assignments of group members (including the leader's assignment line) and the `COMMIT_OFFSETS` event's metadata stay visible at the debug level, as in kafkajs 2.2.4.
 
 ## Helpers
 
