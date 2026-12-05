@@ -46,3 +46,23 @@ if echo "$FILES" | grep -E '^package/(scripts/e2e/telemetry/|.*\.jar$|.*\.proto$
   echo "tarball contains telemetry tooling" >&2
   exit 1
 fi
+# Attribution for the code ported from Apache Kafka (Apache-2.0 sections 4(a) and 4(d)).
+for notice in NOTICE LICENSE-APACHE-2.0; do
+  if ! echo "$FILES" | grep -Fxq "package/$notice"; then
+    echo "tarball is missing $notice" >&2
+    exit 1
+  fi
+done
+if ! tar -xOf "$1" package/NOTICE | grep -Fq "AbstractStickyAssignor"; then
+  echo "NOTICE does not name the ported Kafka file" >&2
+  exit 1
+fi
+if ! tar -xOf "$1" package/NOTICE | grep -Fq "The Apache Software Foundation"; then
+  echo "NOTICE does not carry the Apache Software Foundation attribution" >&2
+  exit 1
+fi
+LICENSE_TEXT="$(tar -xOf "$1" package/LICENSE-APACHE-2.0)"
+if ! echo "$LICENSE_TEXT" | grep -Fq "Apache License" || ! echo "$LICENSE_TEXT" | grep -Fq "Version 2.0"; then
+  echo "LICENSE-APACHE-2.0 is not the Apache License 2.0 text" >&2
+  exit 1
+fi
