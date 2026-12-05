@@ -43,6 +43,8 @@ const sdk = new NodeSDK({
     new KafkaJsInstrumentation({
       // producerHook(span, { topic, message }) and consumerHook(span, { topic, message }) can add
       // attributes before a message is sent or processed.
+      // captureMessageKey: true records the record key as messaging.kafka.message.key (off by
+      // default: keys may hold personal data).
     }),
   ],
 })
@@ -87,14 +89,18 @@ documents it.
 | `messaging.client.sent.messages` | messages a producer attempted to send |
 
 Attributes: `messaging.system`, `messaging.destination.name`, `messaging.destination.partition.id`,
-`messaging.operation.type`, `messaging.operation.name`, `messaging.kafka.message.key`,
-`messaging.kafka.message.tombstone`, `messaging.kafka.offset`, `messaging.batch.message_count`,
+`messaging.operation.type`, `messaging.operation.name`, `messaging.kafka.message.key`
+(only with `captureMessageKey: true`), `messaging.kafka.message.tombstone`,
+`messaging.kafka.offset`, `messaging.batch.message_count`,
 `error.type`, `server.address` and `server.port`. The producer writes the span context into each
 message's `headers` (the caller's message object), and the consumer reads it back.
 
 ## Differences from `@opentelemetry/instrumentation-kafkajs` 0.32.0
 
 - ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans.
+- **No `messaging.kafka.message.key` unless `captureMessageKey: true`.** Upstream always sets it;
+  keys may hold personal data, so this package leaves it out by default. The tombstone attribute
+  is unchanged. Set `captureMessageKey: true` to get the upstream behaviour.
 - **No `messaging.kafka.cluster.id`.** Upstream reads it from the client's internal modules
   (`src/producer/index.js`, `src/consumer/index.js`); this package patches the public API only.
 - **Module names and range:** `@countly/kafkajs` and `kafkajs`, both `>=3.0.0-0 <4`, instead of

@@ -47,6 +47,9 @@ export interface KafkaJsInstrumentationConfig extends InstrumentationConfig {
 
   /** hook for adding custom attributes before consumer message is processed */
   consumerHook?: KafkaConsumerCustomAttributeFunction | undefined
+
+  /** record `messaging.kafka.message.key` on spans; default `false`, as keys may hold personal data */
+  captureMessageKey?: boolean | undefined
 }
 
 /** OpenTelemetry instrumentation for `@countly/kafkajs` 3.x. */
