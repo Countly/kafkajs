@@ -1369,7 +1369,7 @@ describe('Consumer > broker outages', () => {
       return { cluster, breaker: outages(cluster), heartbeats }
     }
 
-    it("reaches its coordinator again within about a second of its return, as Java's retry.backoff.max.ms caps the heartbeat backoff", async () => {
+    it("caps every heartbeat backoff at about a second while the coordinator is loading, as Java's retry.backoff.max.ms does", async () => {
       // The schedule itself, with no clock: uncapped it would be 0.3, 0.6, 1.2, 2.4 and 4.8 s
       // (each up to 20% either way), so the fourth step alone would already exceed the cap.
       const schedule = new HeartbeatBackoff(SLOW_RETRY)
