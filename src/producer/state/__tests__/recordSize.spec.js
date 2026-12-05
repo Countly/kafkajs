@@ -461,6 +461,20 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.key.buffer.byteLength).toBe(1 + 2047)
   })
 
+  test('a small view over a large shared store is copied out of it like one over an ordinary store', () => {
+    const shared = new SharedArrayBuffer(32768)
+    const bytes = Buffer.from(shared)
+    bytes.write('shared', 100)
+    const view = Buffer.from(shared, 100, 6)
+
+    const [copied] = snapshotOf([{ value: view }])
+
+    expect(copied.value).not.toBe(view)
+    expect(String(copied.value)).toBe('shared')
+    expect(copied.value.buffer).not.toBe(shared)
+    expect(copied.value.buffer.byteLength).toBe(6)
+  })
+
   test('an owned view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
     const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
     const view = new Uint8Array(store, 20000, 1)
