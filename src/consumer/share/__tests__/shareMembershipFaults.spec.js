@@ -3515,15 +3515,16 @@ class MembershipFaultCase extends FaultCase {
     }
     if (boundary === 'connect') {
       const original = Broker.prototype.shareGroupHeartbeat
-      jest.spyOn(Broker.prototype, 'shareGroupHeartbeat').mockImplementation(async function (
-        request,
-        ...rest
-      ) {
-        if (taken || !(request?.memberEpoch > 0)) return original.call(this, request, ...rest)
-        take()
-        await gate.promise
-        return original.call(this, request, ...rest)
-      })
+      const spy = jest
+        .spyOn(Broker.prototype, 'shareGroupHeartbeat')
+        .mockImplementation(async function (request, ...rest) {
+          if (taken || !(request?.memberEpoch > 0)) return original.call(this, request, ...rest)
+          take()
+          await gate.promise
+          return original.call(this, request, ...rest)
+        })
+      // The spy wraps the fault observer's wrapper, so it must come off before the observer restores.
+      this.removers.push(() => spy.mockRestore())
     } else if (boundary === 'encode') {
       const original = requests.ShareGroupHeartbeat.protocol
       jest.spyOn(requests.ShareGroupHeartbeat, 'protocol').mockImplementation((selection) => {
