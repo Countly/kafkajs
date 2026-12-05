@@ -29,8 +29,9 @@ const ROOT = path.resolve(__dirname, '..', '..')
 const MEASURE_FILE = 'coverage-ratchet.json'
 /** Jest checks the metrics in this order. */
 const METRICS = ['statements', 'branches', 'lines', 'functions']
-/** A Jest skip of a test or suite, on one source line. */
-const SKIP = /\b(?:xit|xtest|xdescribe)\b|\b(?:it|test|describe)(?:\.concurrent)?\.skip\b/
+/** A Jest skip call opening a source line; skip text inside a string or comment does not count. */
+const SKIP =
+  /^\s*(?:x(?:it|test|describe)|(?:it|test|describe)(?:\.concurrent)?\.skip)(?:\.each)?\s*[(`]/
 /** A `require` or `jest.requireActual` of a relative path, including `.` and `..`. */
 const REQUIRE = /\b(?:require|jest\.requireActual)\(\s*(['"])(\.{1,2}(?:\/[^'"]*)?)\1\s*\)/g
 /** The Jest config file: a change to it can change what is collected or run. */

@@ -1042,6 +1042,8 @@
         "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles a changed testHelpers file that cannot be read judges every covered file",
         "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles a changed, renamed or deleted jest.config.js judges every covered file",
         "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles a deleted spec judges every covered file",
+        "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles an added test.skip.each judges every covered file",
+        "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles skip text inside a string on an added line judges only what the spec requires",
         "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles a skip already in the spec, on a line the change does not add, judges only what it requires",
         "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles a spec edit pulls in the src files it requires, resolving .js and index.js",
         "scripts/ci/__tests__/coverageRatchet.spec.js \u203a scripts > ci > coverageRatchet judgedFiles a spec renamed so it is no longer a spec judges every covered file",

@@ -541,6 +541,26 @@ describe('scripts > ci > coverageRatchet', () => {
       })
     })
 
+    test('an added test.skip.each judges every covered file', () => {
+      expect(
+        judgedOf(
+          [{ status: 'M', path: 'src/a.spec.js' }],
+          { 'src/a.spec.js': "require('./b')\n  test.skip.each([1])('x %i', () => {})\n" },
+          new Map([['src/a.spec.js', new Set([2])]])
+        )
+      ).toMatchObject({ reasons: ['src/a.spec.js adds a skip'] })
+    })
+
+    test('skip text inside a string on an added line judges only what the spec requires', () => {
+      expect(
+        judgedOf(
+          [{ status: 'M', path: 'src/a.spec.js' }],
+          { 'src/a.spec.js': "require('./b')\nconst fixture = \"test.skip('x', () => {})\"\n" },
+          new Map([['src/a.spec.js', new Set([2])]])
+        )
+      ).toMatchObject({ files: new Set(['src/b.js']), reasons: [] })
+    })
+
     test('a skip already in the spec, on a line the change does not add, judges only what it requires', () => {
       expect(
         judgedOf(
