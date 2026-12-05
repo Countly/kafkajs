@@ -14,10 +14,10 @@ const {
   KafkaJSProtocolError,
   KafkaJSTransactionAbortableError,
 } = require('../../errors')
-const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { isUsableTopicId, usableTopicIds } = require('../../protocol/requests/topicIds')
 const ProducerStateManager = require('../state')
 const TransactionOffsets = require('../state/transactionOffsets')
+const TransactionCoordinators = require('./transactionCoordinators')
 const { int32, text } = require('../state/offsetFields')
 const { transactionStateFor } = require('../state/errorClassifier')
 const assert = require('assert')
@@ -316,7 +316,11 @@ const captureOffsets = (request) => {
  * Manage behavior for an idempotent producer and transactions: a facade over the producer's
  * `ProducerStateManager`, which owns the producer id and epoch, the sequences, the transaction
  * state and its version. The facade keeps the coordinator lookups and the retries of its own
- * requests.
+ * requests. A transactional manager keeps its transaction coordinator, and the group coordinators
+ * of its 32 most recently used `sendOffsets` groups, on leases of the producer's lifecycle
+ * (`TransactionCoordinators`): a coordinator is looked up again only once its binding is lost, a
+ * request is written only while the binding it was given is current, and the lifecycle's close
+ * releases them.
  *
  * @param {Object} options
  * @param {import('../../../types').Logger} options.logger
@@ -451,34 +455,38 @@ const createEosManager = ({
     generation?.check()
   }
 
+  const coordinators = new TransactionCoordinators({ cluster, transactionalId })
+
   /**
-   * One coordinator lookup under the cluster's own retries. A failure whose discovery ran out is
-   * recorded on a side branch, so the boundary that sees it decides; the caller gets the lookup's
-   * own promise, which keeps its timing.
-   * @param {string} groupId the group, or the transactional id
-   * @param {import('../../protocol/coordinatorTypes').CoordinatorType} coordinatorType
-   * @param {import('../generation')} [generation] the lifecycle the caller captured
-   * @returns {Promise<import('../../../types').Broker>} the coordinator
-   * @throws {Error} the lookup's error, as it is
+   * Records a lookup failure whose discovery ran out on a side branch, so the boundary that sees
+   * it decides; the caller gets the lookup's own promise, which keeps its timing.
+   * @param {Promise<import('./transactionCoordinators').Coordinator>} lookup
+   * @returns {Promise<import('./transactionCoordinators').Coordinator>} the same lookup
    */
-  const findCoordinator = (groupId, coordinatorType, generation) => {
-    const lookup = cluster.findGroupCoordinator({
-      groupId,
-      coordinatorType,
-      ...(generation ? { fence: generation } : {}),
-    })
-    lookup?.catch?.(markLookupFailure)
+  const marked = (lookup) => {
+    lookup.catch(markLookupFailure)
     return lookup
   }
 
   /**
-   * One lookup of this producer's transaction coordinator, as `findCoordinator` makes it.
+   * One lookup of this producer's transaction coordinator, under the cluster's own retries: the
+   * binding its lease holds, or a new discovery when it holds none.
    * @param {import('../generation')} [generation] the lifecycle the caller captured
-   * @returns {Promise<import('../../../types').Broker>} the coordinator
+   * @returns {Promise<import('./transactionCoordinators').Coordinator>} the coordinator
    * @throws {Error} the lookup's error, as it is
    */
-  const findTransactionCoordinator = (generation) =>
-    findCoordinator(transactionalId, COORDINATOR_TYPES.TRANSACTION, generation)
+  const findTransactionCoordinator = (generation) => marked(coordinators.transaction(generation))
+
+  /**
+   * Adapts the transaction coordinator to what an InitProducerId needs: its negotiated versions,
+   * and a request written only while its binding is current.
+   * @param {import('./transactionCoordinators').Coordinator} coordinator
+   * @returns {import('../state/producerIdAndEpoch').InitProducerIdTarget}
+   */
+  const initTarget = (coordinator) => ({
+    negotiatedVersion: (...args) => coordinator.broker.negotiatedVersion(...args),
+    initProducerId: (request) => coordinator.send((broker) => broker.initProducerId(request)),
+  })
 
   /**
    * Carries on a transaction coordinator lookup of a begin or an InitProducerId whose first
@@ -491,7 +499,7 @@ const createEosManager = ({
    * @param {Error} failure what the first attempt rejected with
    * @param {import('../generation')} [generation] the lifecycle the caller captured: its close
    *   ends the retries
-   * @returns {Promise<import('../../../types').Broker>} the coordinator
+   * @returns {Promise<import('./transactionCoordinators').Coordinator>} the coordinator
    * @throws {Error} a failure that is not retriable, as it is - the lookup's own spent retries
    *   and a coordinator that was not found included, so the budgets do not nest; the lifecycle's
    *   close error once it closed; `KafkaJSNumberOfRetriesExceeded` (`cause`: the last error) or
@@ -534,7 +542,7 @@ const createEosManager = ({
    * retriable error before the state manager sees it, so it arms nothing: the producer stays as it
    * was, an owed bump stays owed, and the next call tries again.
    * @param {import('../generation')} [generation] the lifecycle the caller captured
-   * @returns {Promise<import('../../../types').Broker>} the coordinator
+   * @returns {Promise<import('./transactionCoordinators').Coordinator>} the coordinator
    * @throws {KafkaJSError} retriable, `cause` the discovery error, when discovery ran out
    * @throws {import('../../errors').KafkaJSApplicationRecoverableError} on a refused lookup (53)
    * @throws {Error} any other failure, as `retryTransactionCoordinator` does
@@ -570,24 +578,26 @@ const createEosManager = ({
     // any connected broker, and a transactional one to its coordinator.
     findBroker: (generation) =>
       transactional
-        ? lookUpTransactionCoordinator(generation)
+        ? lookUpTransactionCoordinator(generation).then(initTarget)
         : cluster.findConnectedBroker(...(generation ? [{ fence: generation }] : [])),
     // A coordinator that could not be found makes the transaction abort-only, never fatal.
     addPartitionsToTxn: async (topics, generation) => {
-      let broker
+      let coordinator
       try {
-        broker = await findTransactionCoordinator(generation)
+        coordinator = await findTransactionCoordinator(generation)
       } catch (error) {
         throw isDiscoveryExhausted(error) ? abortOnly(error) : error
       }
       generation?.check()
-      await broker.addPartitionsToTxn({
-        transactionalId,
-        producerId: stateManager.producerId,
-        producerEpoch: stateManager.producerEpoch,
-        topics,
-        ...guardOf(generation),
-      })
+      await coordinator.send((broker) =>
+        broker.addPartitionsToTxn({
+          transactionalId,
+          producerId: stateManager.producerId,
+          producerEpoch: stateManager.producerEpoch,
+          topics,
+          ...guardOf(generation),
+        })
+      )
     },
     getGeneration,
   })
@@ -768,9 +778,9 @@ const createEosManager = ({
    * AddPartitionsToTxn or AddOffsetsToTxn went unanswered sends it, since the coordinator may
    * have applied the add. No EndTxn goes out
    * while a batch is in flight, as the Java producer holds it until every batch completed: the
-   * caller waited for the transaction's sends, so only a fault in the send loop leaves one. The
-   * coordinator is looked up again on every attempt, and a lookup whose own retries ran out ends
-   * the attempts with that error as it is.
+   * caller waited for the transaction's sends, so only a fault in the send loop leaves one. Every
+   * attempt goes to the coordinator the transaction lease holds, looked up again once a failure
+   * lost it, and a lookup whose own retries ran out ends the attempts with that error as it is.
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/TransactionManager.java
    * @param {boolean} committed
    * @param {import('../generation')} [generation] the lifecycle the caller captured: its close
@@ -808,15 +818,19 @@ const createEosManager = ({
         generation?.check()
         const coordinator = await findTransactionCoordinator(generation)
         generation?.check()
-        return await coordinator.endTxn({
-          producerId: stateManager.producerId,
-          producerEpoch: stateManager.producerEpoch,
-          transactionalId,
-          transactionResult: committed,
-          transactionVersion,
-          ...guardOf(generation),
-          ...(committed && stateManager.offsets.inputs !== null ? { [ON_WRITE]: sealInputs } : {}),
-        })
+        return await coordinator.send((broker) =>
+          broker.endTxn({
+            producerId: stateManager.producerId,
+            producerEpoch: stateManager.producerEpoch,
+            transactionalId,
+            transactionResult: committed,
+            transactionVersion,
+            ...guardOf(generation),
+            ...(committed && stateManager.offsets.inputs !== null
+              ? { [ON_WRITE]: sealInputs }
+              : {}),
+          })
+        )
       } catch (e) {
         generation?.check()
         stateManager.classify(e, 'txn')
@@ -985,7 +999,7 @@ const createEosManager = ({
         })
       }
       generation?.check()
-      if (stateManager.version.begin(coordinator).bumpRequired) {
+      if (stateManager.version.begin(coordinator.broker).bumpRequired) {
         bumpOwed = true
       }
       if (abortOwed !== null) {
@@ -1366,13 +1380,15 @@ const createEosManager = ({
               const transactionCoordinator = await findTransactionCoordinator(generation)
               generation?.check()
               try {
-                await transactionCoordinator.addOffsetsToTxn({
-                  transactionalId,
-                  producerId: stateManager.producerId,
-                  producerEpoch: stateManager.producerEpoch,
-                  groupId,
-                  ...offsetGuardOf(generation),
-                })
+                await transactionCoordinator.send((broker) =>
+                  broker.addOffsetsToTxn({
+                    transactionalId,
+                    producerId: stateManager.producerId,
+                    producerEpoch: stateManager.producerEpoch,
+                    groupId,
+                    ...offsetGuardOf(generation),
+                  })
+                )
               } catch (e) {
                 generation?.check()
                 stateManager.classify(e, 'txn')
@@ -1393,51 +1409,58 @@ const createEosManager = ({
           generation?.check()
           stateManager.markOffsetsAdded()
 
-          let groupCoordinator = await findCoordinator(groupId, COORDINATOR_TYPES.GROUP, generation)
-          generation?.check()
-          await retrierFor(generation)(async (bail, retryCount, retryTime) => {
-            try {
-              generation?.check()
-              const changed = topicIdRefusal(captured)
-              if (changed) throw changed
-              await groupCoordinator.txnOffsetCommit({
-                transactionalId,
-                producerId: stateManager.producerId,
-                producerEpoch: stateManager.producerEpoch,
-                groupId,
-                topics: snapshot.topics,
-                generationId,
-                memberId,
-                groupInstanceId,
-                transactionVersion,
-                ...(topicIds ? { topicIds, topicIdBinding } : {}),
-                ...offsetGuardOf(generation, captured),
-              })
-            } catch (e) {
-              generation?.check()
-              const { category } = stateManager.classify(e, 'offsets')
-              if (e.retriable) {
-                logger.debug('TxnOffsetCommit failed retriably, retrying', {
-                  error: e.message,
-                  transactionalId,
-                  retryCount,
-                  retryTime,
-                })
-                if (category === 'refreshRetriable' || e.code === 'ECONNREFUSED') {
-                  groupCoordinator = await findCoordinator(
+          const group = coordinators.group(groupId)
+          try {
+            let groupCoordinator = await marked(group.find(generation))
+            generation?.check()
+            await retrierFor(generation)(async (bail, retryCount, retryTime) => {
+              try {
+                generation?.check()
+                const changed = topicIdRefusal(captured)
+                if (changed) throw changed
+                await groupCoordinator.send((broker) =>
+                  broker.txnOffsetCommit({
+                    transactionalId,
+                    producerId: stateManager.producerId,
+                    producerEpoch: stateManager.producerEpoch,
                     groupId,
-                    COORDINATOR_TYPES.GROUP,
-                    generation
-                  )
+                    topics: snapshot.topics,
+                    generationId,
+                    memberId,
+                    groupInstanceId,
+                    transactionVersion,
+                    ...(topicIds ? { topicIds, topicIdBinding } : {}),
+                    ...offsetGuardOf(generation, captured),
+                  })
+                )
+              } catch (e) {
+                generation?.check()
+                const { category } = stateManager.classify(e, 'offsets')
+                if (e.retriable) {
+                  logger.debug('TxnOffsetCommit failed retriably, retrying', {
+                    error: e.message,
+                    transactionalId,
+                    retryCount,
+                    retryTime,
+                  })
+                  if (
+                    category === 'refreshRetriable' ||
+                    e.code === 'ECONNREFUSED' ||
+                    !groupCoordinator.current
+                  ) {
+                    groupCoordinator = await marked(group.find(generation))
+                  }
+                  if (e.type === 'UNKNOWN_TOPIC_ID') {
+                    await refreshWithoutCreating(generation)
+                  }
+                  throw e
                 }
-                if (e.type === 'UNKNOWN_TOPIC_ID') {
-                  await refreshWithoutCreating(generation)
-                }
-                throw e
+                bail(e)
               }
-              bail(e)
-            }
-          })
+            })
+          } finally {
+            group.release()
+          }
           generation?.check()
           stateManager.offsets.stage(snapshot)
         } catch (error) {

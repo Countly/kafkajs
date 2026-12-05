@@ -467,13 +467,13 @@ describeRestart('Producer > transaction recovery (live)', () => {
         kafka.producer({ transactionalId, retry: RETRY, metadataMaxAge: 0 })
       )
       const endsOf = () => ends.filter((end) => end.transactionalId === transactionalId)
-      const { findGroupCoordinator } = Cluster.prototype
+      const { acquireCoordinatorLease } = Cluster.prototype
       let producerCluster = null
       const capture = jest
-        .spyOn(Cluster.prototype, 'findGroupCoordinator')
+        .spyOn(Cluster.prototype, 'acquireCoordinatorLease')
         .mockImplementation(function (request) {
-          if (request.groupId === transactionalId) producerCluster = this
-          return findGroupCoordinator.call(this, request)
+          if (request.key === transactionalId) producerCluster = this
+          return acquireCoordinatorLease.call(this, request)
         })
       let transaction
       try {

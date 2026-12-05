@@ -514,7 +514,18 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     await input.handler.run(() =>
       transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) })
     )
-    const lookup = holdAnswer(input.rig.cluster, 'FindCoordinator')
+    // The kept coordinator connection drops and its redial fails before any EndTxn is written,
+    // so the commit looks its coordinator up again.
+    const { cluster } = input.rig
+    const { node, generation } = cluster
+      .requests()
+      .find(({ api, fields }) => api === 'InitProducerId' && fields.transactionalId)
+    cluster.clientLoss(node, generation)
+    cluster.schedule.once(
+      { api: 'ApiVersions', node },
+      Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+    )
+    const lookup = holdAnswer(cluster, 'FindCoordinator')
     const committed = transaction.commit().catch((e) => e)
     await lookup.arrived
     seekBack(input.consumer)

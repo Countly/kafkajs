@@ -159,7 +159,8 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
 
         expect(error).toBeNull()
         expect(transaction).not.toBeNull()
-        expect(dialsOf(askedSince(cluster, since), 0)).toHaveLength(count + 1)
+        // The kept coordinator connection and the lookup's own connection both dial node 0 again.
+        expect(dialsOf(askedSince(cluster, since), 0)).toHaveLength(count + 2)
         expect(initsOf(cluster)).toHaveLength(1)
         await producer.disconnect()
       }
@@ -188,6 +189,8 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
 
     it('rejects at once, without a retry, when the cluster refuses the lookup', async () => {
       const { cluster, producer } = await rig({ txn: 0 })
+      await loseConnections(cluster, 0)
+      resetDials(cluster, 0, 1)
       cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
         coordinators: coordinatorKeys.map((key) => ({
           key,
@@ -207,7 +210,9 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
       expect(failed.error.cause).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
       expect(failed.error.cause.cause).toMatchObject({ code: 53 })
       expect(recoveryFor(failed.error, { begun: false })).toBe('replace')
-      expect(askedSince(cluster, since)).toEqual(['FindCoordinator@0'])
+      expect(
+        askedSince(cluster, since).filter((asked) => !asked.startsWith('ApiVersions@'))
+      ).toEqual(['FindCoordinator@0'])
       await producer.disconnect()
     })
 
@@ -219,7 +224,9 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
       const { error } = await copyChunk(producer)
 
       expect(error).toBeNull()
-      expect(dialsOf(askedSince(cluster, since), 1)).toHaveLength(2)
+      // Node 1 holds the transaction coordinator, redialled once, the group coordinator and the
+      // partition leader, each on its own connection.
+      expect(dialsOf(askedSince(cluster, since), 1)).toHaveLength(4)
       expect(initsOf(cluster)).toHaveLength(1)
       await producer.disconnect()
     })
