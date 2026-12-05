@@ -9,7 +9,9 @@ describe('Producer > state > offsetFields', () => {
     })
 
     test('converts an object once, truncating toward zero', () => {
-      expect(int32({ valueOf: () => 7.9 })).toBe(7)
+      const valueOf = jest.fn(() => 7.9)
+      expect(int32({ valueOf })).toBe(7)
+      expect(valueOf).toHaveBeenCalledTimes(1)
       expect(int32({ valueOf: () => -7.9 })).toBe(-7)
       expect(int32({ valueOf: () => NaN })).toBe(0)
     })

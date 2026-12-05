@@ -25,7 +25,7 @@ describe('Consumer > groupProtocol > OwnedPartitionClaims', () => {
     expect(() => assertFor(claims, 'b', [{ topic: 't', partitions: [0] }])).not.toThrow()
   })
 
-  test('a member that names one partition twice still owns it once', () => {
+  test('a member that names one partition twice is named once as its claimant', () => {
     const claims = new OwnedPartitionClaims([
       { memberId: 'a', ownedPartitions: [{ topic: 't', partitions: [0, 0] }] },
     ])
