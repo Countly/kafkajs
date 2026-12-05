@@ -1780,11 +1780,21 @@ describe('Producer > send options', () => {
 
     /**
      * Waits turn by turn, without advancing fake time, until the predicate holds. Real codecs and
-     * the zlib pool finish on their own schedule, so no turn count is a safe bound: a predicate
-     * that never holds ends at the test's own timeout.
+     * the zlib pool finish on their own schedule, so no turn count is a safe bound. The wait ends
+     * at a real deadline (`AbortSignal.timeout` is not faked) and throws, so a regression fails
+     * fast and the loop does not keep spinning into later tests.
+     *
+     * @param {() => boolean} predicate
+     * @param {number} [ms] real-time budget, well below the test timeout
+     * @returns {Promise<void>}
+     * @throws {Error} when the predicate is still false after `ms`
      */
-    const waitFor = async (predicate) => {
-      while (!predicate()) await tick()
+    const waitFor = async (predicate, ms = 20000) => {
+      const stop = AbortSignal.timeout(ms)
+      while (!predicate()) {
+        if (stop.aborted) throw new Error(`waitFor: ${predicate} still false after ${ms} ms`)
+        await tick()
+      }
     }
 
     /** Asserts that the admission owner has retired every hold and debit. */
