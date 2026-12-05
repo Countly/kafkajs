@@ -901,11 +901,32 @@ describe('OAuth token cache', () => {
       ]) {
         refused({ extensions }, 'extensions')
       }
-      const extensions = Object.assign(Object.create({ inherited: 'x' }), { a: '', b: 'two' })
+      const extensions = Object.assign(Object.create({ inherited: 'x' }), { a: 'one', b: 'two' })
       const copied = optionsOf({ extensions }).extensions
       extensions.a = 'changed'
-      expect(copied).toEqual({ a: '', b: 'two' })
+      expect(copied).toEqual({ a: 'one', b: 'two' })
       expect(Object.getPrototypeOf(copied)).toBe(Object.prototype)
+    })
+
+    test.each([
+      ['an empty value', { trace: '' }],
+      ['a key with a hyphen', { 'bad-key': 'x' }],
+      ['a key with a digit', { trace1: 'x' }],
+      ['the reserved key auth', { auth: 'Bearer x' }],
+      ['a value with the token separator', { trace: 'a\u0001b' }],
+      ['a value with a non-ASCII character', { trace: 'é' }],
+    ])('refuses at construction extensions the login would refuse: %s', (_, extensions) => {
+      refused({ extensions }, 'extensions')
+    })
+
+    test('refuses an extensions getter that throws, naming only the option', () => {
+      const extensions = {
+        get trace() {
+          throw new Error(MARKER)
+        },
+      }
+      refused({ extensions }, 'extensions')
+      expect(() => optionsOf({ extensions })).not.toThrow(MARKER)
     })
   })
 
@@ -1021,7 +1042,7 @@ describe('OAuth token cache', () => {
       }
       const error = await helper()().catch((caught) => caught)
       expect(error.message).toBe(
-        `SASL OAUTHBEARER helper: status: the token endpoint refused the request (endpoint=${new URL(url).origin}/token status=400 error=invalid_client)`
+        `SASL OAUTHBEARER helper: status: the token endpoint refused the request (endpoint=${new URL(url).origin} status=400 error=invalid_client)`
       )
       expect(textOf(error)).not.toContain(MARKER)
       expect(requests).toHaveLength(1)

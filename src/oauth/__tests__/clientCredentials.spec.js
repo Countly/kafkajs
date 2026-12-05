@@ -308,7 +308,7 @@ describe('OAuth client credentials', () => {
       await jest.advanceTimersByTimeAsync(8000)
       expect(call.error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
       expect(call.error.message).toBe(
-        `SASL OAUTHBEARER helper: status: the token endpoint refused the request (endpoint=https://issuer.example/token status=${status} error=unknown)`
+        `SASL OAUTHBEARER helper: status: the token endpoint refused the request (endpoint=https://issuer.example status=${status} error=unknown)`
       )
       expect(textOf(call.error)).not.toMatch(new RegExp(`${SECRET}|${MARKER}`))
       expect(call.error.cause).toBeUndefined()
@@ -354,7 +354,7 @@ describe('OAuth client credentials', () => {
       (error) => error
     )
     expect(ok.message).toBe(
-      'SASL OAUTHBEARER helper: json: the token response is not JSON (endpoint=https://issuer.example/token status=200)'
+      'SASL OAUTHBEARER helper: json: the token response is not JSON (endpoint=https://issuer.example status=200)'
     )
     expect(refused.message).toContain('status=401 error=unknown')
     expect(textOf(ok) + textOf(refused)).not.toContain(MARKER)
@@ -373,7 +373,7 @@ describe('OAuth client credentials', () => {
     const provider = make({ tokenEndpointUrl: 'https://issuer.example/token', fetch })
     const error = await provider().catch((caught) => caught)
     expect(error.message).toBe(
-      'SASL OAUTHBEARER helper: token: the token response has no access token (endpoint=https://issuer.example/token status=200)'
+      'SASL OAUTHBEARER helper: token: the token response has no access token (endpoint=https://issuer.example status=200)'
     )
     expect(fetch).toHaveBeenCalledTimes(1)
     expect(jest.getTimerCount()).toBe(0)
@@ -425,7 +425,7 @@ describe('OAuth client credentials', () => {
       })
       const error = await make({ tokenEndpointUrl: origin.url })().catch((caught) => caught)
       expect(error.message).toBe(
-        `SASL OAUTHBEARER helper: redirect: the token endpoint answered with a redirect (endpoint=${new URL(origin.url).origin}/token status=${status})`
+        `SASL OAUTHBEARER helper: redirect: the token endpoint answered with a redirect (endpoint=${new URL(origin.url).origin} status=${status})`
       )
       expect(origin.requests).toHaveLength(1)
       expect(target.requests).toHaveLength(0)
@@ -510,7 +510,7 @@ describe('OAuth client credentials', () => {
     await expect(
       make({ tokenEndpointUrl: 'https://issuer.example/token', fetch })()
     ).rejects.toThrow(
-      'json: the token response is not JSON (endpoint=https://issuer.example/token status=204)'
+      'json: the token response is not JSON (endpoint=https://issuer.example status=204)'
     )
   })
 
@@ -541,7 +541,7 @@ describe('OAuth client credentials', () => {
     await jest.advanceTimersByTimeAsync(8000)
     expect(starts).toEqual([0, 100, 300, 700, 1500, 3100, 6300])
     expect(call.error.message).toBe(
-      'SASL OAUTHBEARER helper: transport: a token request could not be completed (endpoint=https://issuer.example/token)'
+      'SASL OAUTHBEARER helper: transport: a token request could not be completed (endpoint=https://issuer.example)'
     )
     expect(textOf(call.error)).not.toContain(MARKER)
   })
@@ -811,30 +811,34 @@ describe('OAuth client credentials', () => {
     ['literally', `https://issuer.example/${SECRET}/token`],
     ['percent encoded', 'https://issuer.example/inert%2Dsecret/token'],
     ['beside a malformed escape', `https://issuer.example/%zz/${SECRET}`],
-  ])('an endpoint path holding the client secret %s is redacted', async (_, tokenEndpointUrl) => {
+    ['in the query', `https://issuer.example/token?key=${SECRET}`],
+  ])('an endpoint path or query holding the client secret %s is never named', async (_, url) => {
     const fetch = async () => json({ error: 'invalid_client' }, 401)
-    const error = await make({ tokenEndpointUrl, fetch })().catch((caught) => caught)
-    expect(error.message).toContain('endpoint=https://issuer.example/[redacted] status=401')
+    const error = await make({ tokenEndpointUrl: url, fetch })().catch((caught) => caught)
+    expect(error.message).toBe(
+      'SASL OAUTHBEARER helper: status: the token endpoint refused the request (endpoint=https://issuer.example status=401 error=invalid_client)'
+    )
     expect(textOf(error)).not.toContain(SECRET)
   })
 
-  test('a secret holding a percent escape is redacted from the literal path', async () => {
+  test('a secret holding a percent escape is never named by the literal path', async () => {
     const fetch = async () => json({ error: 'invalid_client' }, 401)
     const error = await make({
       tokenEndpointUrl: 'https://issuer.example/inert%41secret/token',
       clientSecret: 'inert%41secret',
       fetch,
     })().catch((caught) => caught)
-    expect(error.message).toContain('endpoint=https://issuer.example/[redacted] status=401')
+    expect(error.message).toContain('(endpoint=https://issuer.example status=401 ')
     expect(textOf(error)).not.toMatch(/inert%41secret|inertAsecret/)
   })
 
-  test('an endpoint path with a malformed escape and no secret is named as encoded', async () => {
+  test('an endpoint path with a malformed escape is not named', async () => {
     const fetch = async () => json({}, 500)
     const call = observe(
       make({ tokenEndpointUrl: 'https://issuer.example/%zz/token', fetch, maxRetryTime: 1 })()
     )
     await jest.advanceTimersByTimeAsync(1)
-    expect(call.error.message).toContain('endpoint=https://issuer.example/%zz/token status=500')
+    expect(call.error.message).toContain('(endpoint=https://issuer.example status=500 ')
+    expect(textOf(call.error)).not.toContain('%zz')
   })
 })

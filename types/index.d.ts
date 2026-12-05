@@ -142,7 +142,10 @@ export interface OAuthBearerHelperOptions {
   refreshBuffer?: number
   /** A token counts as expired this many ms before its expiry. Default 30000. */
   clockSkew?: number
-  /** SASL extensions copied into every response. */
+  /**
+   * SASL extensions copied into every response. Checked when the helper is built, with the Java
+   * client's rules: keys match `[A-Za-z]+` (`auth` is reserved) and values `[\x21-\x7E \t\r\n]+`.
+   */
   extensions?: Record<string, string>
   /** Accept an `http:` endpoint on a literal loopback host, for tests only. Default false. */
   allowInsecure?: boolean
@@ -3464,6 +3467,16 @@ export class KafkaJSPartialMessageError extends KafkaJSNonRetriableError {
 
 export class KafkaJSSASLAuthenticationError extends KafkaJSNonRetriableError {
   constructor(e: Error | string, options?: { cause?: Error })
+}
+
+/**
+ * The SASL OAUTHBEARER token provider failed in a way a later attempt may cure. Retried within the
+ * retry budget; never a reason to rebootstrap. Fixed text and no `cause`: nothing the provider
+ * threw is kept, except the diagnostic a shipped helper recorded for its own failure. A failure
+ * retrying cannot cure is a `KafkaJSSASLAuthenticationError`.
+ */
+export class KafkaJSOAuthBearerProviderError extends KafkaJSError {
+  constructor(e: Error | string)
 }
 
 export class KafkaJSGroupCoordinatorNotFound extends KafkaJSNonRetriableError {
