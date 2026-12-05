@@ -115,13 +115,12 @@ module.exports = ({ cluster }) => ({
   async assign({ members, topics, groupTopics, groupTopicMetadata }) {
     const decoded = members.map((member) => {
       const metadata = readCooperativeStickySubscription(member.memberMetadata)
-      const ownedPartitions = metadata.ownedPartitions || []
 
       return {
         memberId: member.memberId,
         groupInstanceId: member.groupInstanceId == null ? null : member.groupInstanceId,
         topics: metadata.topics,
-        ownedPartitions,
+        ownedPartitions: metadata.ownedPartitions,
         generationId: generationOf(metadata),
       }
     })
