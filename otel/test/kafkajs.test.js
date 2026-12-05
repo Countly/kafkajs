@@ -275,6 +275,62 @@ describe('instrumentation-kafkajs', () => {
         assert.strictEqual(spans[0].attributes[ATTR_MESSAGING_KAFKA_MESSAGE_KEY], 'message-key-4')
       })
 
+      it('send records a Buffer key as text when captureMessageKey is true', async () => {
+        captureKeys()
+        initializeProducer([
+          { topicName: 'topic-name-1', partition: 0, errorCode: 0, offset: '1', timestamp: '1' },
+        ])
+        await producer.send({
+          topic: 'topic-name-1',
+          messages: [{ key: Buffer.from('message-key-5'), value: 'v' }],
+        })
+
+        const spans = getTestSpans()
+        assert.strictEqual(spans.length, 1)
+        assert.strictEqual(spans[0].attributes[ATTR_MESSAGING_KAFKA_MESSAGE_KEY], 'message-key-5')
+      })
+
+      for (const value of ['true', 1]) {
+        it(`send does not record the message key when captureMessageKey is ${JSON.stringify(
+          value
+        )}`, async () => {
+          instrumentation.setConfig({ captureMessageKey: value })
+          initializeProducer([
+            { topicName: 'topic-name-1', partition: 0, errorCode: 0, offset: '1', timestamp: '1' },
+          ])
+          await producer.send({
+            topic: 'topic-name-1',
+            messages: [{ key: 'message-key-6', value: 'v' }],
+          })
+
+          const spans = getTestSpans()
+          assert.strictEqual(spans.length, 1)
+          assert.strictEqual(spans[0].attributes[ATTR_MESSAGING_KAFKA_MESSAGE_KEY], undefined)
+        })
+      }
+
+      it('send still produces its span, without the key, when reading the config throws', async () => {
+        initializeProducer([
+          { topicName: 'topic-name-1', partition: 0, errorCode: 0, offset: '1', timestamp: '1' },
+        ])
+        instrumentation.getConfig = () => {
+          throw new Error('config getter failed')
+        }
+        try {
+          const res = await producer.send({
+            topic: 'topic-name-1',
+            messages: [{ key: 'message-key-7', value: 'v' }],
+          })
+
+          assert.strictEqual(res.length, 1)
+          const spans = getTestSpans()
+          assert.strictEqual(spans.length, 1)
+          assert.strictEqual(spans[0].attributes[ATTR_MESSAGING_KAFKA_MESSAGE_KEY], undefined)
+        } finally {
+          delete instrumentation.getConfig
+        }
+      })
+
       it('simple send create span with tombstone attribute', async () => {
         await producer.send({
           topic: 'topic-name-1',
@@ -648,6 +704,25 @@ describe('instrumentation-kafkajs', () => {
             expectKafkaHeadersToMatchSpanContext(messagesSent[i], s)
           })
           assert.ok(haveSameTraceId(spans))
+        })
+
+        it('records the message key of a transactional send only when captureMessageKey is true', async () => {
+          const producer = prepareTestProducer()
+          const tx = await producer.transaction()
+          await tx.send({ topic: 'topic-name-1', messages: [{ key: 'tx-key-off', value: 'a' }] })
+          captureKeys()
+          await tx.send({ topic: 'topic-name-1', messages: [{ key: 'tx-key-on', value: 'b' }] })
+          await tx.sendBatch({
+            topicMessages: [
+              { topic: 'topic-name-1', messages: [{ key: 'tx-key-batch', value: 'c' }] },
+            ],
+          })
+          await tx.commit()
+
+          const keys = getTestSpans()
+            .filter((s) => s.name === 'send topic-name-1')
+            .map((s) => s.attributes[ATTR_MESSAGING_KAFKA_MESSAGE_KEY])
+          assert.deepStrictEqual(keys, [undefined, 'tx-key-on', 'tx-key-batch'])
         })
 
         it('sets transaction span to error on commit rejection, send remains unset', async () => {
