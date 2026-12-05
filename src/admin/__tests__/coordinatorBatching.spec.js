@@ -10,8 +10,11 @@ const {
   KafkaJSConnectionError,
   KafkaJSDeleteGroupsError,
   KafkaJSNumberOfRetriesExceeded,
+  KafkaJSTimeout,
   KafkaJSUnknownOutcomeError,
 } = require('../../errors')
+const { AdminDeadline } = require('../deadline')
+const CoordinatorRoutes = require('../coordinatorRoutes')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const expected = require('../../../testHelpers/wire/expected')
@@ -691,6 +694,54 @@ describe('Admin > coordinator batching', () => {
 
       expect(outcome.error).toBeInstanceOf(KafkaJSUnknownOutcomeError)
       expect(f.sent('DeleteGroups')).toEqual([[9092, G]])
+      expect(f.live()).toEqual({ slots: 0, transports: 0 })
+    })
+  })
+
+  test('a BrokerNotFound raised by a dispatch on a connected coordinator makes the next attempt discover it again', async () => {
+    const f = fixture()
+    Broker.prototype.consumerGroupDescribe.mockImplementationOnce(async () => {
+      throw new KafkaJSBrokerNotFound('Broker 1 not found in the cached metadata')
+    })
+    await run(f, async () => {
+      const result = await f.admin.describeGroups([G])
+      expect(result.groups.map(({ groupId }) => groupId)).toEqual([G])
+      expect(f.sent('FindCoordinator')).toEqual([
+        [9092, G],
+        [9092, G],
+      ])
+      expect(f.sent('ConsumerGroupDescribe')).toEqual([[9092, G]])
+      expect(f.live()).toEqual({ slots: 0, transports: 0 })
+    })
+  })
+
+  test('an expired fenceProducers releases its coordinator leases as its deadline stops, before the call settles', async () => {
+    const f = fixture()
+    let stopping = false
+    const stop = AdminDeadline.prototype.stop
+    jest.spyOn(AdminDeadline.prototype, 'stop').mockImplementation(function (...args) {
+      stopping = true
+      try {
+        return stop.apply(this, args)
+      } finally {
+        stopping = false
+      }
+    })
+    const releasedWhileStopping = []
+    const releaseAll = CoordinatorRoutes.prototype.releaseAll
+    jest.spyOn(CoordinatorRoutes.prototype, 'releaseAll').mockImplementation(function () {
+      releasedWhileStopping.push(stopping)
+      return releaseAll.call(this)
+    })
+    await run(f, async () => {
+      const held = f.schedule.hold({ api: 'InitProducerId', node: 1 })
+      const pending = settle(f.admin.fenceProducers({ transactionalIds: [TG], apiTimeout: 500 }))
+      await Promise.race([held.arrived(), pending])
+      const outcome = await pending
+      held.fail(new Error('late transport refusal'))
+
+      expect(outcome.error).toBeInstanceOf(KafkaJSTimeout)
+      expect(releasedWhileStopping[0]).toBe(true)
       expect(f.live()).toEqual({ slots: 0, transports: 0 })
     })
   })

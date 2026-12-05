@@ -180,22 +180,11 @@ class CoordinatorRoutes {
    */
   releaseAll() {
     this.#found.clear()
-    for (const key of [...this.#leases.keys()]) this.#release(key)
-  }
-
-  /**
-   * Releases one key's lease and forgets its route.
-   * @param {string} key
-   * @returns {void}
-   */
-  #release(key) {
-    this.#found.delete(key)
-    this.#bound.delete(key)
-    this.#stale.delete(key)
-    const lease = this.#leases.get(key)
-    if (!lease) return
-    this.#leases.delete(key)
-    lease.release()
+    this.#bound.clear()
+    this.#stale.clear()
+    const leases = [...this.#leases.values()]
+    this.#leases.clear()
+    for (const lease of leases) lease.release()
   }
 
   /**
