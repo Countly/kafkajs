@@ -240,12 +240,14 @@ describe.each([true, false])(
 
 describe('describeGroup under one operation spanning its stages', () => {
   const operations = []
+  const closes = []
   beforeEach(() => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'queueMicrotask', 'nextTick'] })
   })
-  afterEach(() => {
+  afterEach(async () => {
     operations.splice(0).forEach((operation) => operation.finish())
     jest.useRealTimers()
+    for (const close of closes.splice(0)) await close()
     jest.restoreAllMocks()
   })
 
@@ -256,29 +258,27 @@ describe('describeGroup under one operation spanning its stages', () => {
     ],
   }
   /**
-   * Stubs whose lookups and first describe each spend `stageMs`, falling back to a classic
-   * describe that is held.
+   * A connected cluster whose first coordinator lookup and first describe each spend `stageMs`,
+   * falling back to a classic describe that is held.
    * @param {number} stageMs
-   * @returns {{ cluster: object, coordinator: object, response: ReturnType<typeof gate> }}
+   * @returns {Promise<{ cluster: object, coordinator: object, response: ReturnType<typeof gate>,
+   *   findCoordinatorFrames: () => number }>}
    */
-  const stages = (stageMs) => {
+  const stages = async (stageMs) => {
     const response = gate()
     const coordinator = {
-      nodeId: 0,
       consumerGroupDescribe: jest.fn(async () => {
         await pause(stageMs)
         return unknown
       }),
       describeGroups: jest.fn(() => response.promise),
     }
-    const cluster = descriptionCluster(
-      coordinator,
-      jest.fn(async () => {
-        await pause(stageMs)
-        return coordinator
-      })
-    )
-    return { cluster, coordinator, response }
+    const { cluster, findCoordinatorFrames, close } = descriptionCluster(coordinator, {
+      lookupMs: stageMs,
+    })
+    closes.push(close)
+    await cluster.connect()
+    return { cluster, coordinator, response, findCoordinatorFrames }
   }
   const describer = (cluster) =>
     createGroupDescriptions({
@@ -288,7 +288,7 @@ describe('describeGroup under one operation spanning its stages', () => {
     })
 
   test('expires at the original deadline while the fallback response is held', async () => {
-    const { cluster, coordinator, response } = stages(100)
+    const { cluster, coordinator, response, findCoordinatorFrames } = await stages(100)
     const operation = new ConsumerOperation({ deadlineAt: performance.now() + BOUND_MS })
     operations.push(operation)
     const startedAt = performance.now()
@@ -296,7 +296,7 @@ describe('describeGroup under one operation spanning its stages', () => {
       .describe(['g'], { operation })
       .catch((error) => error)
     await jest.advanceTimersByTimeAsync(200)
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+    expect(findCoordinatorFrames()).toBe(1)
     expect(coordinator.consumerGroupDescribe).toHaveBeenCalledTimes(1)
     expect(coordinator.describeGroups).toHaveBeenCalledTimes(1)
     await expectAtOriginalDeadline(described, startedAt)
@@ -306,7 +306,7 @@ describe('describeGroup under one operation spanning its stages', () => {
   })
 
   test('expiry before the first lookup starts sends no request', async () => {
-    const { cluster, coordinator } = stages(100)
+    const { cluster, coordinator, findCoordinatorFrames } = await stages(100)
     const operation = new ConsumerOperation({ deadlineAt: performance.now() + BOUND_MS })
     operations.push(operation)
     await jest.advanceTimersByTimeAsync(BOUND_MS)
@@ -314,13 +314,13 @@ describe('describeGroup under one operation spanning its stages', () => {
     await expect(describer(cluster).describe(['g'], { operation })).rejects.toBeInstanceOf(
       KafkaJSDeliveryTimeout
     )
-    expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
+    expect(findCoordinatorFrames()).toBe(0)
     expect(coordinator.consumerGroupDescribe).not.toHaveBeenCalled()
     expect(coordinator.describeGroups).not.toHaveBeenCalled()
   })
 
   test('an ordinary admin call waits for the same held response', async () => {
-    const { cluster, coordinator, response } = stages(100)
+    const { cluster, coordinator, response } = await stages(100)
     let settled = false
     const described = describer(cluster)
       .describe(['g'])
