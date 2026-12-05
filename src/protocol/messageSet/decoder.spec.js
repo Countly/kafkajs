@@ -353,6 +353,15 @@ describe('Protocol > MessageSet > decoder', () => {
       }
     )
 
+    test('rethrows an unexpected decode error unchanged instead of reporting corruption', async () => {
+      const unexpected = new RangeError('not a Kafka error')
+      MessageDecoder.mockImplementationOnce(() => {
+        throw unexpected
+      })
+
+      await expect(MessageSetDecoder(setOf(entryOf(10, plain(1, 0))))).rejects.toBe(unexpected)
+    })
+
     test('keeps ignoring a partial tail, whatever its bytes would checksum to', async () => {
       const cut = entryOf(11, plain(1, 1)).subarray(0, 30)
 
