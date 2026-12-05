@@ -25,6 +25,20 @@ const observe = (promise) => {
   )
   return seen
 }
+/**
+ * Advances fake time in small steps, so the real file reads between two backoffs can finish, until
+ * the call has settled.
+ * @param {Promise<*>} promise the call to settle
+ * @returns {Promise<{ value?: *, error?: * }>} what the call resolved or rejected with
+ */
+const settled = async (promise) => {
+  const seen = observe(promise)
+  const done = () => 'value' in seen || 'error' in seen
+  for (let step = 0; step < 100 && !done(); step++) {
+    await jest.advanceTimersByTimeAsync(10)
+  }
+  return seen
+}
 const textOf = (value, seen = new Set()) => {
   if (value === null || value === undefined) return ''
   if (typeof value !== 'object' && typeof value !== 'function') return String(value)
@@ -572,8 +586,8 @@ describe('OAuth JWT bearer and signer', () => {
       const created = provider({ assertion: signAssertion({ privateKey: { file } }), fetch })
       const missing = Object.assign(new Error('gone'), { code: 'ENOENT' })
       jest.spyOn(fs.promises, 'stat').mockRejectedValueOnce(missing)
-      const call = observe(created())
-      await jest.advanceTimersByTimeAsync(300)
+      const call = await settled(created())
+      expect(call.error).toBeUndefined()
       expect(call.value).toEqual({ value: 'opaque-token' })
       expect(fetch).toHaveBeenCalledTimes(1)
     })
@@ -590,8 +604,8 @@ describe('OAuth JWT bearer and signer', () => {
         touch(file, 20)
         return Buffer.from(`half written ${MARKER}`)
       })
-      const call = observe(created())
-      await jest.advanceTimersByTimeAsync(300)
+      const call = await settled(created())
+      expect(call.error).toBeUndefined()
       expect(call.value).toEqual({ value: 'opaque-token' })
       expect(fetch).toHaveBeenCalledTimes(1)
     })

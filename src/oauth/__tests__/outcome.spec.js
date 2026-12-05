@@ -4,11 +4,20 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
-const { Kafka, logLevel, oauthBearer, KafkaJSSASLAuthenticationError } = require('../../..')
+const {
+  Kafka,
+  logLevel,
+  oauthBearer,
+  KafkaJSNumberOfRetriesExceeded,
+  KafkaJSOAuthBearerProviderError,
+  KafkaJSSASLAuthenticationError,
+} = require('../../..')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 
 const MARKER = 'inert-marker'
 const SECRET = 'inert-secret'
+const TERMINAL_TEXT = 'SASL OAUTHBEARER: the OAuth bearer token provider failed'
+const TRANSIENT_TEXT = `${TERMINAL_TEXT} and may be retried`
 const segment = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
 const unsecured = (sub, lifetimeSeconds = 3600) =>
   `${segment({ alg: 'none', typ: 'JWT' })}.${segment({ sub, exp: Math.floor(Date.now() / 1000) + lifetimeSeconds })}.`
@@ -299,7 +308,7 @@ describe('OAuth authentication outcome', () => {
     ])
   })
 
-  test('expired tokens with a dead endpoint fail as sanitized SASL errors', async () => {
+  test('expired tokens with a dead endpoint fail as a sanitized provider error once retries run out', async () => {
     const short = `short-${MARKER}`
     const { url, requests } = await startIssuer(answerWith(short, { expires_in: 1 }))
     await connect(
@@ -321,21 +330,29 @@ describe('OAuth authentication outcome', () => {
     const started = Date.now()
     const error = await admin.listTopics().catch((caught) => caught)
     expect(Date.now() - started).toBeLessThan(5000)
-    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-    expect(error.message).toMatch(/^SASL OAUTHBEARER helper: (status|deadline): /)
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(error.cause).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+    expect(error.cause.cause).toBeUndefined()
+    expect(error.cause.message).toMatch(new RegExp(`^${TRANSIENT_TEXT}: (status|deadline): `))
     expect(sent('SaslAuthenticate')).toHaveLength(1)
     expect(requests.length).toBeGreaterThan(1)
     expect(textOf(error)).not.toMatch(new RegExp(`${MARKER}|${SECRET}`))
     expect(textOf(logs)).not.toMatch(new RegExp(`${MARKER}|${SECRET}`))
   })
 
-  test('a bare callback preserves the exact rejection object', async () => {
+  test('a bare callback failure is replaced by a library error, never the thrown object', async () => {
     const original = new Error('application-owned error')
-    await expect(
-      connect(async () => {
-        throw original
-      })
-    ).rejects.toBe(original)
+    const error = await connect(async () => {
+      throw original
+    }).catch((caught) => caught)
+    expect(error).not.toBe(original)
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(error.cause).not.toBe(original)
+    expect(error.cause).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+    expect(error.cause.message).toBe(TRANSIENT_TEXT)
+    expect(error.cause.cause).toBeUndefined()
+    expect(textOf(error)).not.toContain('application-owned error')
+    expect(textOf(logs)).not.toContain('application-owned error')
   })
 
   test.each([
@@ -347,6 +364,10 @@ describe('OAuth authentication outcome', () => {
           assertion: () => Promise.reject(new Error(MARKER)),
           maxRetryTime: 1,
         }),
+      {
+        retried: true,
+        message: expect.stringMatching(new RegExp(`^${TRANSIENT_TEXT}: (assertion|deadline): `)),
+      },
     ],
     [
       'a token endpoint body',
@@ -358,6 +379,10 @@ describe('OAuth authentication outcome', () => {
           fetch: async () =>
             new Response(JSON.stringify({ error: MARKER, access_token: MARKER }), { status: 400 }),
         }),
+      {
+        retried: false,
+        message: `${TERMINAL_TEXT}: status: the token endpoint refused the request (endpoint=https://issuer.example status=400 error=unknown)`,
+      },
     ],
     [
       'a token file',
@@ -365,6 +390,10 @@ describe('OAuth authentication outcome', () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oauth-outcome-'))
         fs.writeFileSync(path.join(dir, 'access.jwt'), MARKER)
         return oauthBearer.fileToken({ path: path.join(dir, 'access.jwt') })
+      },
+      {
+        retried: false,
+        message: `${TERMINAL_TEXT}: file-token: the token file does not hold one JWT`,
       },
     ],
     [
@@ -380,18 +409,31 @@ describe('OAuth authentication outcome', () => {
         return oauthBearer.jwtBearer({
           tokenEndpointUrl: 'https://issuer.example/token',
           assertion,
-          maxRetryTime: 1,
         })
       },
+      {
+        retried: false,
+        message: `${TERMINAL_TEXT}: key: the signing key file could not be loaded`,
+      },
     ],
-  ])('helper errors contain no supplier body token or key material: %s', async (_, create) => {
-    const error = await connect(create()).catch((caught) => caught)
-    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-    expect(error.message).toMatch(/^SASL OAUTHBEARER helper: /)
-    expect(textOf(error)).not.toMatch(new RegExp(`${MARKER}|${SECRET}`))
-    expect(textOf(logs)).not.toMatch(new RegExp(`${MARKER}|${SECRET}`))
-    expect(textOf(error)).not.toContain('oauth-outcome-')
-  })
+  ])(
+    'helper errors contain no supplier body token or key material: %s',
+    async (_, create, outcome) => {
+      const error = await connect(create()).catch((caught) => caught)
+      const reported = outcome.retried ? error.cause : error
+      expect(error).toBeInstanceOf(
+        outcome.retried ? KafkaJSNumberOfRetriesExceeded : KafkaJSSASLAuthenticationError
+      )
+      expect(reported).toBeInstanceOf(
+        outcome.retried ? KafkaJSOAuthBearerProviderError : KafkaJSSASLAuthenticationError
+      )
+      expect(reported.cause).toBeUndefined()
+      expect(reported.message).toEqual(outcome.message)
+      expect(textOf(error)).not.toMatch(new RegExp(`${MARKER}|${SECRET}`))
+      expect(textOf(logs)).not.toMatch(new RegExp(`${MARKER}|${SECRET}`))
+      expect(textOf(error)).not.toContain('oauth-outcome-')
+    }
+  )
 
   test('extension bytes remain compatible', async () => {
     const token = unsecured('extensions')

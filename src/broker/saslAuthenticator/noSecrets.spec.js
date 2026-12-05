@@ -494,7 +494,7 @@ describe.each([
           },
         },
         'OAUTHBEARER',
-        () => ({ authBytes: new Encoder().writeBytes(Buffer.alloc(0)).buffer })
+        () => ({ authBytes: Buffer.alloc(0) })
       )
 
       const first = await broker.connect().catch((e) => e)
