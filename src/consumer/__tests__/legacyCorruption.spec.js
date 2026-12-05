@@ -3,6 +3,7 @@ const {
   entryOf,
   plain,
   flipped,
+  withMagic,
   innerEntries,
   wrapperEntry,
 } = require('../../protocol/messageSet/fixtures/legacyBytes')
@@ -91,6 +92,39 @@ describe('Consumer > a corrupt legacy message, at the Fetch response', () => {
     expect(offsetsOf(other)).toEqual(['5', '6'])
     expect(other).not.toHaveProperty('corruption')
   })
+
+  test('a legacy message of an unsupported magic halts its partition and not the other one', async () => {
+    const [halted, other] = await fetchWith(
+      Buffer.concat([entryOf(0, plain(1, 0)), entryOf(1, withMagic(plain(1, 1), 3))])
+    )
+
+    expect(offsetsOf(halted)).toEqual(['0'])
+    expect(halted.corruption).toMatchObject({ reason: 'magic', offset: '1' })
+    expect(halted.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
+    expect(offsetsOf(other)).toEqual(['5', '6'])
+    expect(other).not.toHaveProperty('corruption')
+  })
+
+  test.each([
+    ['is cut short', (magic) => innerEntries(magic, 3).subarray(0, -5), 'length'],
+    [
+      'has magic 2',
+      (magic) =>
+        Buffer.concat([entryOf(0, plain(magic, 0)), entryOf(1, withMagic(plain(magic, 1), 2))]),
+      'magic',
+    ],
+  ])(
+    'a legacy wrapper whose last inner message %s halts its partition and not the other one',
+    async (_, innerOf, reason) => {
+      const wrapper = await wrapperEntry({ magic: 1, inner: innerOf(1), offset: '1000' })
+      const [halted, other] = await fetchWith(Buffer.concat([entryOf(0, plain(1, 0)), wrapper]))
+
+      expect(offsetsOf(halted)).toEqual(['0'])
+      expect(halted.corruption).toMatchObject({ reason, offset: '1000' })
+      expect(offsetsOf(other)).toEqual(['5', '6'])
+      expect(other).not.toHaveProperty('corruption')
+    }
+  )
 
   test('a legacy wrapper that does not decompress halts its partition and not the other one', async () => {
     const junk = await wrapperEntry({ magic: 1, value: Buffer.from('this is not a gzip stream') })

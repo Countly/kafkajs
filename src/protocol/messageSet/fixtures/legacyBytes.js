@@ -37,6 +37,18 @@ const flipped = (message) => {
 }
 
 /**
+ * @param {Encoder} message a message from `plain`
+ * @param {number} magic the signed byte to write where the magic byte is, after the CRC
+ * @returns {Buffer} the message's bytes with that magic; the CRC is not recomputed, which a decoder
+ *   that reads the magic before the CRC never notices
+ */
+const withMagic = (message, magic) => {
+  const bytes = Buffer.from(message.buffer)
+  bytes.writeInt8(magic, 4)
+  return bytes
+}
+
+/**
  * @param {0|1} magic
  * @param {number} leaves how many messages
  * @param {number} [corruptAt] the index of one message whose CRC is made wrong
@@ -77,4 +89,4 @@ const wrapperEntry = async ({
   return entryOf(offset, damaged ? flipped(wrapper) : wrapper)
 }
 
-module.exports = { entryOf, plain, flipped, innerEntries, wrapperEntry }
+module.exports = { entryOf, plain, flipped, withMagic, innerEntries, wrapperEntry }

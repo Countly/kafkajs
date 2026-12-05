@@ -1,10 +1,18 @@
 const Long = require('../../utils/long')
 const Decoder = require('../decoder')
 const MessageDecoder = require('../message/decoder')
-const { decompressBounded, lookupCodecByAttributes } = require('../message/compression')
+const {
+  COMPRESSION_CODEC_MASK,
+  decompressBounded,
+  lookupCodecByAttributes,
+} = require('../message/compression')
 const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../constants')
 const { RECORD_CEILING_BYTES } = require('../recordBatch/v0/decoder')
-const { KafkaJSCorruptRecordError, KafkaJSPartialMessageError } = require('../../errors')
+const {
+  KafkaJSCorruptRecordError,
+  KafkaJSPartialMessageError,
+  KafkaJSUnsupportedMagicByteInMessageSet,
+} = require('../../errors')
 
 /**
  * Decodes a legacy message set in wire order. Each message gets its CRC-32 checked before it is
@@ -12,13 +20,15 @@ const { KafkaJSCorruptRecordError, KafkaJSPartialMessageError } = require('../..
  * decoded: the wrapper's CRC, then the output bound, then the record ceiling with the CRC of every
  * inner message as it is decoded. On return, the primary decoder advances past the set.
  *
- * A partial tail ends the set and returns the preceding complete messages. A message that is all
- * here and impossible ends it too, but is not swallowed and does not reject the response: the
- * messages before it are returned with a `corruption` marker naming it, so the valid partitions of
- * the same response are not thrown away with it. A compressed message is all or nothing: when
- * its CRC, its stream, its size or any inner message is bad, none of its messages is returned and
- * the marker carries the wrapper's offset, which is also the offset a corrupt inner message is
- * reported at (magic 1 inner offsets are relative until the whole wrapper is read).
+ * A partial tail ends the set and returns the preceding complete messages, and so does a record
+ * batch (magic 2) after the set. A message that is all here and impossible (a bad CRC, size or
+ * magic) ends it too, but is not swallowed and does not reject the response: the messages before it
+ * are returned with a `corruption` marker naming it, so the valid partitions of the same response
+ * are not thrown away with it. A compressed message is all or nothing: when its CRC, its stream,
+ * its size or any inner message is bad (cut short, of an unsupported magic or compressed itself),
+ * none of its messages is returned and the marker carries the wrapper's offset, which is also the
+ * offset a corrupt inner message is reported at (magic 1 inner offsets are relative until the
+ * whole wrapper is read).
  *
  * MessageSet => [Offset MessageSize Message]
  *  Offset => int64
@@ -121,7 +131,7 @@ const EntriesDecoder = (decoder, compressedMessage, recordLimit, checkCrcs) => {
         { reason: 'count', offset: compressedMessage.offset, limit: recordLimit }
       )
     }
-    messages.push(EntryDecoder(decoder, checkCrcs))
+    messages.push(InnerEntryDecoder(decoder, compressedMessage, checkCrcs))
   }
 
   if (messages.length === 0) {
@@ -144,6 +154,56 @@ const EntriesDecoder = (decoder, compressedMessage, recordLimit, checkCrcs) => {
   return messages
 }
 
+/**
+ * Decodes one message inside a compressed message that has been read whole. Nothing here is a
+ * partial tail or a format change: the compressed message is complete, so a message cut short, one
+ * with a magic other than 0 or 1 and one that is compressed itself are corruption of the compressed
+ * message. Java refuses a compressed inner message; it reads one cut short as the end of the
+ * stream and keeps the messages before it, which this decoder does not: that result would carry
+ * wrong rebased offsets and, for a first message, loop on the same offset.
+ * @param {Decoder} decoder over the decompressed inner messages
+ * @param {object} compressedMessage the wrapper
+ * @param {boolean} checkCrcs verify the CRC-32 of the message
+ * @returns {object} the inner message
+ * @throws {KafkaJSCorruptRecordError} with the wrapper's offset: reason `length` for a message cut
+ *   short, `magic` for a magic other than 0 or 1, `decompression` for a compressed message, and the
+ *   message's own error otherwise
+ */
+const InnerEntryDecoder = (decoder, compressedMessage, checkCrcs) => {
+  const refuse = (message, reason, cause) =>
+    new KafkaJSCorruptRecordError(message, { reason, offset: compressedMessage.offset, cause })
+  let message
+
+  try {
+    message = EntryDecoder(decoder, checkCrcs)
+  } catch (e) {
+    if (e instanceof KafkaJSPartialMessageError) {
+      throw refuse('Compressed message ends inside an inner message', 'length', e)
+    }
+
+    if (e instanceof KafkaJSUnsupportedMagicByteInMessageSet) {
+      throw refuse('Inner message magic 2 is not 0 or 1', 'magic', e)
+    }
+
+    throw e
+  }
+
+  if ((message.attributes & COMPRESSION_CODEC_MASK) !== 0) {
+    throw refuse('Inner messages must not be compressed', 'decompression')
+  }
+
+  return message
+}
+
+/**
+ * Decodes one message set entry: its offset, its size and the message.
+ * @param {Decoder} decoder positioned at the entry's offset
+ * @param {boolean} checkCrcs verify the CRC-32 of the message
+ * @returns {object} the message with its entry `offset`, `size`, `crc` and `magicByte`
+ * @throws {KafkaJSPartialMessageError} when the entry's offset, size or message is cut short
+ * @throws {KafkaJSUnsupportedMagicByteInMessageSet} for magic 2, a record batch
+ * @throws {KafkaJSCorruptRecordError} for a message that is complete and impossible
+ */
 const EntryDecoder = (decoder, checkCrcs) => {
   if (!decoder.canReadInt64()) {
     throw new KafkaJSPartialMessageError(

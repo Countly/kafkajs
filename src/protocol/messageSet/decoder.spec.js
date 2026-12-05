@@ -12,7 +12,14 @@ const crc32 = require('../crc32')
 const gzip = require('../message/compression/gzip')
 const { Types: Compression } = require('../message/compression')
 const { recordsField } = require('../message/compression/fixtures/compressedBatch')
-const { entryOf, plain, flipped, innerEntries, wrapperEntry } = require('./fixtures/legacyBytes')
+const {
+  entryOf,
+  plain,
+  flipped,
+  withMagic,
+  innerEntries,
+  wrapperEntry,
+} = require('./fixtures/legacyBytes')
 const { KafkaJSCorruptRecordError } = require('../../errors')
 
 // eslint-disable-next-line n/no-unsupported-features/node-builtins -- feature detection, not a call
@@ -354,6 +361,139 @@ describe('Protocol > MessageSet > decoder', () => {
 
       expect(offsetsOf(result)).toEqual(['10'])
       expect(result).not.toHaveProperty('corruption')
+    })
+
+    test.each([3, 127, -1])(
+      'refuses a complete message of magic %i as corrupt, keeping the messages before it',
+      async (magic) => {
+        const set = setOf(
+          entryOf(10, plain(1, 0)),
+          entryOf(11, withMagic(plain(1, 1), magic)),
+          entryOf(12, plain(1, 2))
+        )
+
+        const result = await MessageSetDecoder(set)
+
+        expect(offsetsOf(result)).toEqual(['10'])
+        expect(result.corruption).toMatchObject({ reason: 'magic', offset: '11' })
+        expect(result.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
+        expect(result.corruption.error).not.toHaveProperty('nextOffset')
+      }
+    )
+
+    test('refuses a message of an unsupported magic when checkCrcs is false', async () => {
+      const set = setOf(entryOf(10, plain(0, 0)), entryOf(11, withMagic(plain(0, 1), 3)))
+
+      const result = await MessageSetDecoder(set, null, { checkCrcs: false })
+
+      expect(offsetsOf(result)).toEqual(['10'])
+      expect(result.corruption).toMatchObject({ reason: 'magic', offset: '11' })
+    })
+
+    test('ends the set without a marker at a complete message of magic 2', async () => {
+      const set = setOf(entryOf(10, plain(1, 0)), entryOf(11, withMagic(plain(1, 1), 2)))
+
+      const result = await MessageSetDecoder(set)
+
+      expect(offsetsOf(result)).toEqual(['10'])
+      expect(result).not.toHaveProperty('corruption')
+    })
+
+    test('keeps ignoring a partial tail whose magic would be unsupported', async () => {
+      const cut = entryOf(11, withMagic(plain(1, 1), 3)).subarray(0, 30)
+
+      const result = await MessageSetDecoder(setOf(entryOf(10, plain(1, 0)), cut))
+
+      expect(offsetsOf(result)).toEqual(['10'])
+      expect(result).not.toHaveProperty('corruption')
+    })
+
+    describe('a compressed message that is complete', () => {
+      const withInner = async (magic, inner, options) =>
+        MessageSetDecoder(
+          setOf(entryOf(9, plain(magic, 0)), await wrapperEntry({ magic, inner })),
+          null,
+          options
+        )
+
+      test.each([
+        [2, 1],
+        [3, 1],
+        [-1, 1],
+        [2, 0],
+      ])(
+        'is withheld whole when an inner message has magic %i under a magic %i wrapper',
+        async (innerMagic, magic) => {
+          const inner = Buffer.concat([
+            entryOf(0, plain(magic, 0)),
+            entryOf(1, withMagic(plain(magic, 1), innerMagic)),
+            entryOf(2, plain(magic, 2)),
+          ])
+
+          const result = await withInner(magic, inner)
+
+          expect(offsetsOf(result)).toEqual(['9'])
+          expect(result.corruption).toMatchObject({ reason: 'magic', offset: '1000' })
+          expect(result.corruption.error).toMatchObject({ reason: 'magic', offset: '1000' })
+        }
+      )
+
+      test.each([0, 1])(
+        'is withheld whole when its last inner message of magic %i is cut short',
+        async (magic) => {
+          const inner = innerEntries(magic, 3).subarray(0, -5)
+
+          const result = await withInner(magic, inner)
+
+          expect(offsetsOf(result)).toEqual(['9'])
+          expect(result.corruption).toMatchObject({ reason: 'length', offset: '1000' })
+          expect(result.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
+        }
+      )
+
+      test.each([0, 1])(
+        'is withheld whole when a magic %i inner entry is cut inside its header',
+        async (magic) => {
+          const inner = Buffer.concat([
+            innerEntries(magic, 2),
+            entryOf(2, plain(magic, 2)).subarray(0, 5),
+          ])
+
+          const result = await withInner(magic, inner)
+
+          expect(offsetsOf(result)).toEqual(['9'])
+          expect(result.corruption).toMatchObject({ reason: 'length', offset: '1000' })
+        }
+      )
+
+      test.each([0, 1])(
+        'is withheld whole when it holds a compressed magic %i message',
+        async (magic) => {
+          const inner = Buffer.concat([
+            entryOf(0, plain(magic, 0)),
+            await wrapperEntry({ magic, inner: innerEntries(magic, 1), offset: 1 }),
+          ])
+
+          const result = await withInner(magic, inner)
+
+          expect(offsetsOf(result)).toEqual(['9'])
+          expect(result.corruption).toMatchObject({ reason: 'decompression', offset: '1000' })
+        }
+      )
+
+      test('is withheld whole for a bad inner message when checkCrcs is false', async () => {
+        const cut = await withInner(1, innerEntries(1, 3).subarray(0, -5), { checkCrcs: false })
+        const magic = await withInner(
+          1,
+          Buffer.concat([entryOf(0, plain(1, 0)), entryOf(1, withMagic(plain(1, 1), 2))]),
+          { checkCrcs: false }
+        )
+
+        expect(cut.corruption).toMatchObject({ reason: 'length', offset: '1000' })
+        expect(magic.corruption).toMatchObject({ reason: 'magic', offset: '1000' })
+        expect(offsetsOf(cut)).toEqual(['9'])
+        expect(offsetsOf(magic)).toEqual(['9'])
+      })
     })
 
     test('refuses the legacy inner entry that crosses the record ceiling', async () => {

@@ -7,6 +7,7 @@ const {
   entryOf,
   plain,
   flipped,
+  withMagic,
   innerEntries,
   wrapperEntry,
 } = require('../../../messageSet/fixtures/legacyBytes')
@@ -191,6 +192,31 @@ describe('Protocol > Requests > Fetch > v4 > decodeMessages', () => {
       expect(decoded.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
       expect(decoded.corruption.error).not.toHaveProperty('nextOffset')
       expect(decoded).not.toHaveProperty('nextBatchOffset')
+    })
+
+    test.each([3, -1])(
+      'carries a first message of magic %i as a magic marker, whatever follows it',
+      async (magic) => {
+        const decoded = await decodeSet([
+          entryOf(10, withMagic(plain(1, 0), magic)),
+          entryOf(11, plain(1, 1)),
+        ])
+
+        expect(decoded.messages).toEqual([])
+        expect(decoded.corruption).toMatchObject({ reason: 'magic', offset: '10' })
+        expect(decoded.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
+      }
+    )
+
+    test('carries a later message of an unsupported magic as a marker, with the messages before it', async () => {
+      const decoded = await decodeSet([
+        entryOf(10, plain(1, 0)),
+        entryOf(11, withMagic(plain(1, 1), 3)),
+        entryOf(12, plain(1, 2)),
+      ])
+
+      expect(offsetsOf(decoded)).toEqual(['10'])
+      expect(decoded.corruption).toMatchObject({ reason: 'magic', offset: '11' })
     })
 
     test('hands checkCrcs to the message set: a wrong checksum is delivered when it is off', async () => {
