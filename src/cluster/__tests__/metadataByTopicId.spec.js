@@ -123,6 +123,7 @@ describe('Cluster > refreshMetadataForTopicIds', () => {
       respond,
     })
     cluster.brokerPool.withBroker = async (callback) => callback({ broker: harness.broker })
+    cluster.brokerPool.findConnectedBroker = async () => harness.broker
   }
 
   beforeEach(async () => {
@@ -248,19 +249,36 @@ describe('Cluster > refreshMetadataForTopicIds', () => {
     expect(result).toEqual({ resolved: [], unresolved: [TOPIC_ID, SECOND_TOPIC_ID] })
   })
 
-  test('resolves rather than throwing when the pool has no broker', async () => {
-    // `withBroker` throws KafkaJSBrokerNotFound on an empty pool, which is reachable before the
-    // first connect and right after a rebootstrap. This is called from the heartbeat path, where
-    // a throw would take the membership down over a metadata hiccup.
+  test('asks the bootstrap broker while the ordinary broker table is empty', async () => {
+    // An empty table is reachable right after a disconnect or a rebootstrap; coordinator
+    // connections never fill it, so the by-id lookup must not depend on one.
     const { KafkaJSBrokerNotFound } = require('../../errors')
+    expect(cluster.brokerPool.getNodeIds()).toEqual([])
     cluster.brokerPool.withBroker = async () => {
       throw new KafkaJSBrokerNotFound('No brokers in the broker pool')
+    }
+
+    await expect(cluster.refreshMetadataForTopicIds([TOPIC_ID])).resolves.toEqual({
+      resolved: [TOPIC_ID],
+      unresolved: [],
+    })
+    expect(harness.requests).toHaveLength(1)
+    expect(cluster.topicName(TOPIC_ID)).toEqual(TOPIC_NAME)
+  })
+
+  test('resolves rather than throwing when no bootstrap broker is reachable', async () => {
+    // This is called from the heartbeat path, where a throw would take the membership down over a
+    // metadata hiccup.
+    const { KafkaJSConnectionError } = require('../../errors')
+    cluster.brokerPool.findConnectedBroker = async () => {
+      throw new KafkaJSConnectionError('Connection refused')
     }
 
     await expect(cluster.refreshMetadataForTopicIds([TOPIC_ID])).resolves.toEqual({
       resolved: [],
       unresolved: [TOPIC_ID],
     })
+    expect(harness.requests).toHaveLength(0)
   })
 
   test('resolves rather than throwing when the fallback refresh rejects', async () => {

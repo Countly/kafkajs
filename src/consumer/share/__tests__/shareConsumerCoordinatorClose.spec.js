@@ -293,7 +293,8 @@ describe('share disconnect after coordinator transport recovery', () => {
     })
     const stale = await held
     expect(stale).toHaveProperty('code', 16)
-    expect(old.call.answeredOrder).toBeGreaterThan(old.call.order)
+    const oldFrame = h.frames(76).find(({ order }) => order === old.call.order)
+    expect(oldFrame.answeredOrder).toBeGreaterThan(oldFrame.order)
     expect(run.coordinatorLookup.currentBinding).toBe(moved)
     expect(moved.active).toBe(true)
     expect(oldBinding.transport.retired).toBe(true)
@@ -670,8 +671,9 @@ describe('share disconnect after coordinator transport recovery', () => {
         await original.binding.connection.disconnect({ drainTimeout: 0 })
         await expect(original.binding.connection.connect()).rejects.toMatchObject({
           name: 'KafkaJSConnectionError',
-          message: 'Connection closed while connecting',
         })
+        expect(original.binding.binding.active).toBe(false)
+        expect(original.binding.binding.transport.retired).toBe(true)
       }
       leave.release({
         errorCode: 0,

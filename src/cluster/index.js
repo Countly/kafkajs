@@ -712,6 +712,10 @@ module.exports = class Cluster {
    * fan-out never runs), and `unresolved` says only that the cache still cannot name the id - not
    * whether the cluster refused it or the client never managed to ask.
    *
+   * While the ordinary broker table is empty (before the first image, after a disconnect or a
+   * rebootstrap) the request goes to the bootstrap broker, as by-name discovery does; coordinator
+   * connections never fill that table.
+   *
    * @see https://kafka.apache.org/43/design/protocol
    * @see clients/src/main/resources/common/message/MetadataRequest.json
    * @public
@@ -736,7 +740,7 @@ module.exports = class Cluster {
     let fatal = null
 
     try {
-      outcome = await this.brokerPool.withBroker(async ({ broker }) => {
+      const resolve = async ({ broker }) => {
         if (!isCurrent()) return FAILED
         const version = broker.negotiatedVersion(apiKeys.Metadata, requests.Metadata)
 
@@ -756,7 +760,11 @@ module.exports = class Cluster {
           fatal = e
           return FAILED
         }
-      })
+      }
+      outcome =
+        this.brokerPool.getNodeIds().length > 0
+          ? await this.brokerPool.withBroker(resolve)
+          : await resolve({ broker: await this.findConnectedBroker() })
 
       if (outcome === TOO_OLD && isCurrent()) {
         this.logger.debug('Cannot request metadata by topic id; refreshing by name instead', {
@@ -765,9 +773,8 @@ module.exports = class Cluster {
         await this.refreshMetadata()
       }
     } catch (e) {
-      // `withBroker` throws KafkaJSBrokerNotFound on an empty pool (before the first connect, and
-      // after a rebootstrap), and `refreshMetadata` can reject for any transport reason. Both are
-      // reachable from the heartbeat path.
+      // No reachable bootstrap broker, or `refreshMetadata` rejecting for any transport reason:
+      // both are reachable from the heartbeat path.
       this.logger.debug('Could not refresh metadata for topic ids', {
         topicIds: ids,
         error: e.message,

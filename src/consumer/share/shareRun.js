@@ -540,6 +540,8 @@ class ShareRun {
   /**
    * Finds the node's Broker under its own operation, builds its session and loop, and polls
    * until the node ends or loses authority. A failure that still has authority is terminal.
+   * The leader comes from the routing cache, which outlives the broker table (a disconnect or
+   * rebootstrap empties it), so a node the table does not know loads metadata first.
    * @private
    * @param {object} node The node record.
    * @returns {Promise<void>} Never rejects.
@@ -547,10 +549,11 @@ class ShareRun {
   async driveNode(node) {
     const { cluster, retry, logger } = this.options
     try {
-      const broker = await node.operation.retry(
-        () => cluster.findBroker({ nodeId: node.id, fence: node.operation }),
-        retry
-      )
+      const broker = await node.operation.retry(async () => {
+        if (!cluster.hasNode(node.id))
+          await cluster.refreshMetadata({ fence: node.operation, allowLeaderless: true })
+        return cluster.findBroker({ nodeId: node.id, fence: node.operation })
+      }, retry)
       node.operation.check()
       node.session = new ShareSession({
         operation: node.operation,
@@ -1636,10 +1639,11 @@ class ShareRun {
    * Closes, once, every data connection of the episode that carries no confirmed final, so no
    * connection to an unfinished share session stays open. A clean stop keeps the connections of
    * confirmed finals and the coordinator binding; a disconnect, crash or revoked close closes every
-   * episode connection and invalidates the run's coordinator binding. The coordinator socket is
-   * shared with any other key bound to the same coordinator, so it is never closed here: the
-   * registry retires it only when no binding references it. Only the exact frozen generations that
-   * are still current are touched, so a replacement socket is never closed.
+   * episode connection and invalidates the run's coordinator binding. The coordinator socket can
+   * be shared with another key bound to the same coordinator, so it is closed at once only when
+   * that invalidation retired its transport (no binding references it any more); a written,
+   * unanswered leave then cannot keep it open through the drain. Only the exact frozen generations
+   * that are still current are touched, so a replacement socket is never closed.
    * @private
    * @param {ShareCloseEpisode} episode The run's episode.
    * @returns {void}
@@ -1651,11 +1655,11 @@ class ShareRun {
       if (!ShareSession.bindingLost(binding)) episode.closeConnection(connection)
     }
     for (const node of episode.records) node.captured = null
-    if (dirty && this.coordinator?.current())
-      this.coordinatorLookup.invalidate(
-        this.coordinator.binding,
-        new KafkaJSNonRetriableError('Share run closed')
-      )
+    if (dirty && this.coordinator?.current()) {
+      const { binding, connection } = this.coordinator
+      this.coordinatorLookup.invalidate(binding, new KafkaJSNonRetriableError('Share run closed'))
+      if (binding.transport.retired) episode.closeConnection(connection)
+    }
     episode.boundaryOperation?.retire()
   }
 
