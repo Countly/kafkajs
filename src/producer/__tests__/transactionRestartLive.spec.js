@@ -311,18 +311,41 @@ describeRestart('Producer > transaction recovery (live)', () => {
       .sort()
 
   /**
-   * A fresh transactional id whose transaction coordinator listens on `port`.
+   * A fresh transactional id whose transaction coordinator listens on `port`. A broker an earlier
+   * case stopped and restarted leads no transaction log partition again until the controller's
+   * preferred-leader check, every 300 s by default, so each round first asks for a preferred
+   * election across the cluster; its per-partition outcomes are not needed, the lookups are the
+   * verdict. A round tries a few ids, each with about a one in three chance, and an id whose
+   * lookup fails counts as a miss.
+   * @param {import('../../../types').Admin} admin
    * @param {number} port
    * @returns {Promise<string>}
-   * @throws {Error} when none was found in 60 tries; each id has about a one in three chance
+   * @throws {Error} when no round found one within `BROKER_BUDGET`
    */
-  const transactionalIdOn = async (port) => {
-    for (let attempt = 0; attempt < 60; attempt++) {
+  const transactionalIdOn = async (admin, port) => {
+    let found = null
+    const lookup = async () => {
       const transactionalId = `e2e-transaction-restart-coordinator-${secureRandom()}`
-      const coordinator = await coordinatorOf(transactionalId, COORDINATOR_TYPES.TRANSACTION)
-      if (coordinator.port === port) return transactionalId
+      try {
+        const coordinator = await coordinatorOf(transactionalId, COORDINATOR_TYPES.TRANSACTION)
+        return coordinator.port === port ? transactionalId : null
+      } catch (e) {
+        return null
+      }
     }
-    throw new Error(`No transactional id found whose coordinator listens on ${port}`)
+    await waitForCondition(async () => {
+      try {
+        await admin.electLeaders({ electionType: 'preferred', topicPartitions: null })
+      } catch (e) {
+        return false
+      }
+      for (let attempt = 0; attempt < 12 && found === null; attempt++) found = await lookup()
+      return found !== null
+    }, BROKER_BUDGET)
+    if (found === null) {
+      throw new Error(`No transactional id found whose coordinator listens on ${port}`)
+    }
+    return found
   }
 
   test(
@@ -462,18 +485,18 @@ describeRestart('Producer > transaction recovery (live)', () => {
         waitForLeaders: true,
         topics: [{ topic, replicaAssignment: [{ partition: 0, replicas: [1, 2] }] }],
       })
-      const transactionalId = await transactionalIdOn(STOPPED_PORT)
+      const transactionalId = await transactionalIdOn(admin, STOPPED_PORT)
       const producer = await connected(
         kafka.producer({ transactionalId, retry: RETRY, metadataMaxAge: 0 })
       )
       const endsOf = () => ends.filter((end) => end.transactionalId === transactionalId)
-      const { findGroupCoordinator } = Cluster.prototype
+      const { acquireCoordinatorLease } = Cluster.prototype
       let producerCluster = null
       const capture = jest
-        .spyOn(Cluster.prototype, 'findGroupCoordinator')
+        .spyOn(Cluster.prototype, 'acquireCoordinatorLease')
         .mockImplementation(function (request) {
-          if (request.groupId === transactionalId) producerCluster = this
-          return findGroupCoordinator.call(this, request)
+          if (request.key === transactionalId) producerCluster = this
+          return acquireCoordinatorLease.call(this, request)
         })
       let transaction
       try {

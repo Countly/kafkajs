@@ -108,9 +108,9 @@ class ProducerStateManager {
    *   options for the requests this class makes on the send path - AddPartitionsToTxn, and a
    *   producer id lost to the epoch ceiling
    * @param {number} [options.deliveryRetries=retry.retries] how many times a batch is sent again
-   * @param {(lifecycle?: import('../generation')) => Promise<import('../../../types').Broker>} options.findBroker
-   *   the broker an InitProducerId goes to, asked again for every request with the producer
-   *   lifecycle the operation captured
+   * @param {(lifecycle?: import('../generation')) => Promise<import('./producerIdAndEpoch').InitProducerIdTarget>} options.findBroker
+   *   what an InitProducerId goes to, asked again for every request with the producer lifecycle
+   *   the operation captured
    * @param {(topics: { topic: string, partitions: number[] }[], lifecycle?: import('../generation')) => Promise<void>} options.addPartitionsToTxn
    *   sends one AddPartitionsToTxn with the current producer id and epoch
    * @param {() => (import('../generation')|undefined)} [options.getGeneration] the producer's

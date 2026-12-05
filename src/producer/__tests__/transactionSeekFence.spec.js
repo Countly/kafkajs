@@ -11,7 +11,11 @@ const {
   until,
 } = require('../../consumer/__tests__/fixtures/closeRig')
 const TransactionOffsets = require('../state/transactionOffsets')
-const { KafkaJSTransactionAbortableError, KafkaJSCommitFailedError } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSTransactionAbortableError,
+  KafkaJSCommitFailedError,
+} = require('../../errors')
 
 /**
  * Runs work inside one consumer handler's async context: the handler serves queued work until
@@ -510,13 +514,37 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
 
   it('a seek while the commit looks up its coordinator refuses the first EndTxn write', async () => {
     const input = await openInput()
+    let coordinator = null
+    const initProducerId = Broker.prototype.initProducerId
+    jest.spyOn(Broker.prototype, 'initProducerId').mockImplementation(function (request, ...rest) {
+      if (request.transactionalId) coordinator = this
+      return initProducerId.call(this, request, ...rest)
+    })
     const { transaction } = await begin(input)
     await input.handler.run(() =>
       transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) })
     )
-    const lookup = holdAnswer(input.rig.cluster, 'FindCoordinator')
+    // The kept coordinator connection drops and the redial of that very connection fails before
+    // any EndTxn is written, so the commit looks its coordinator up again. Other connections to
+    // the node are untouched.
+    const { cluster } = input.rig
+    const { node, generation } = cluster
+      .requests()
+      .find(({ api, fields }) => api === 'InitProducerId' && fields.transactionalId)
+    const connect = Broker.prototype.connect
+    let redials = 0
+    jest.spyOn(Broker.prototype, 'connect').mockImplementation(function (...args) {
+      if (this !== coordinator) return connect.apply(this, args)
+      redials += 1
+      return Promise.reject(
+        new KafkaJSConnectionError('Connection error: read ECONNRESET', { code: 'ECONNRESET' })
+      )
+    })
+    cluster.clientLoss(node, generation)
+    const lookup = holdAnswer(cluster, 'FindCoordinator')
     const committed = transaction.commit().catch((e) => e)
     await lookup.arrived
+    expect(redials).toBe(1)
     seekBack(input.consumer)
     lookup.release()
 
