@@ -25624,6 +25624,7 @@
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the supervisor ends its evidence in bounded time: a stream close that never settles and a child that outlived its kill are named in a separate incomplete receipt, the child's handles are released, and the run ends with an error",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver a collector failure with a finish that completed still writes the incomplete receipt with what was written, and the run ends with an error",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the supervisor's final sample, taken through its bounded finish, counts the same timers as its baseline",
+        "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the last quiet reading hands its heap snapshots to the hold as work to start, so no child is commanded before the hold is announced",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver a sample counts a timer the code under test armed, but never a wait or bound the harness armed",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the sampling gate reports when every admitted and waiting task has finished",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver a preflight command check is true exactly when the command exits zero",
@@ -28171,7 +28172,8 @@
         "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal heap snapshots a heap snapshot that fails is recorded with its error and the run still ends naturally with no problem of its own",
         "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal heap snapshots every sample is followed by its own heap record of V8 space and code statistics, and the stream stays valid",
         "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal heap snapshots without any opt-in every subject, the seed, the reader and the decoder write a snapshot, and finalize binds their summary, one record per receipt",
-        "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal the warp runs at the real rate while the scheduler holds work: a 300 ms stall inside a hold advances every process run clock by its real length only"
+        "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal the warp runs at the real rate while the scheduler holds work: a 300 ms stall inside a hold advances every process run clock by its real length only",
+        "scripts/soak/__tests__/finalSoakRehearsal.spec.js › final soak rehearsal held work given as a function starts only after the hold ledger holds its begin mark, and the end mark follows its settling"
       ],
       "capMinutes": 50
     },

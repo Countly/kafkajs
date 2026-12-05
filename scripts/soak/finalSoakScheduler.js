@@ -341,10 +341,12 @@ class Scheduler {
   /**
    * Holds work steps and the end of an idle window until `work` settles. Every running quiet sample
    * is held this way, and so is any other measurement whose real cost must not overlap work.
-   * @param {Promise<unknown>} work @returns {void}
+   * Work that must not begin before the hold is announced to every process (one that commands
+   * other processes) is passed as a function, which `hold` calls once the hold is in place.
+   * @param {Promise<unknown>|(() => Promise<unknown>)} work @returns {void}
    */
   hold(work) {
-    const held = Promise.resolve(work)
+    const held = new Promise((resolve) => resolve(typeof work === 'function' ? work() : work))
     this.quieting.add(held)
     const release = () => this.quieting.delete(held)
     held.then(release, release)
