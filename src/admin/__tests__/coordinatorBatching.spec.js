@@ -47,7 +47,17 @@ const KEYS_OF = {
   ShareGroupDescribe: (fields) => fields.groupIds,
   DeleteGroups: (fields) => fields,
   DescribeTransactions: (fields) => fields.transactionalIds,
+  LeaveGroup: (fields) => [fields.groupId],
 }
+
+/** Accepts every member a LeaveGroup names. */
+const leaveAnswer = ({ members }) => ({
+  members: members.map(({ memberId, groupInstanceId }) => ({
+    memberId,
+    groupInstanceId,
+    errorCode: 0,
+  })),
+})
 
 const consumerGroupRow = (groupId, errorCode) => ({
   errorCode,
@@ -257,6 +267,7 @@ const FAMILIES = [
     call: (admin, ids) => admin.describeGroups(ids),
     rows: (result) => result.groups,
     id: (row) => row.groupId,
+    ownMetadata: 0,
   },
   {
     name: 'fetchOffsetsForGroups',
@@ -266,6 +277,7 @@ const FAMILIES = [
     call: (admin, ids) => admin.fetchOffsetsForGroups({ groups: offsetGroups(ids) }),
     rows: (result) => result,
     id: (row) => row.groupId,
+    ownMetadata: 0,
   },
   {
     name: 'describeShareGroups',
@@ -275,6 +287,7 @@ const FAMILIES = [
     call: (admin, ids) => admin.describeShareGroups(ids),
     rows: (result) => result.groups,
     id: (row) => row.groupId,
+    ownMetadata: 0,
   },
   {
     name: 'deleteGroups',
@@ -284,6 +297,8 @@ const FAMILIES = [
     call: (admin, ids) => admin.deleteGroups(ids),
     rows: (result) => result,
     id: (row) => row.groupId,
+    // deleteGroups refreshes Metadata at the start of each of its two attempts.
+    ownMetadata: 2,
   },
   {
     name: 'describeTransactions',
@@ -293,6 +308,7 @@ const FAMILIES = [
     call: (admin, ids) => admin.describeTransactions({ transactionalIds: ids }),
     rows: (result) => result,
     id: (row) => row.transactionalId,
+    ownMetadata: 0,
   },
 ]
 
@@ -302,47 +318,53 @@ describe('Admin > coordinator batching', () => {
     jest.restoreAllMocks()
   })
 
-  test('Group/txn peer fallback writes recovery Metadata and preserves exhausted cause; coordinator setup timeout/refusal/auth blackout spares ordinary; same-ID/different-port admin results reach their own keys', async () => {
-    // Same node id, different listeners: each key gets its own request and its own answer.
-    {
-      const f = fixture({
-        coordinator: (key) => ({ nodeId: 1, port: key.endsWith('G') ? 9093 : 9094 }),
-      })
-      await run(f, async () => {
-        const offsets = await f.admin.fetchOffsetsForGroups({ groups: offsetGroups([G, H]) })
-        expect(f.live()).toEqual({ slots: 0, transports: 0 })
-        const transactions = await f.admin.describeTransactions({ transactionalIds: [TG, TH] })
-        expect(f.live()).toEqual({ slots: 0, transports: 0 })
+  test('same-ID/different-port admin results reach their own keys', async () => {
+    const f = fixture({
+      coordinator: (key) => ({ nodeId: 1, port: key.endsWith('G') ? 9093 : 9094 }),
+    })
+    await run(f, async () => {
+      const offsets = await f.admin.fetchOffsetsForGroups({ groups: offsetGroups([G, H]) })
+      expect(f.live()).toEqual({ slots: 0, transports: 0 })
+      const transactions = await f.admin.describeTransactions({ transactionalIds: [TG, TH] })
+      expect(f.live()).toEqual({ slots: 0, transports: 0 })
 
-        expect(f.sent('OffsetFetch').sort()).toEqual([
-          [9093, G],
-          [9094, H],
-        ])
-        expect(f.sent('DescribeTransactions').sort()).toEqual([
-          [9093, TG],
-          [9094, TH],
-        ])
-        expect(offsets.map((row) => [row.groupId, row.topics[0].partitions[0].offset])).toEqual([
-          [G, '9093'],
-          [H, '9094'],
-        ])
-        expect(transactions.map((row) => [row.transactionalId, row.timeoutMs])).toEqual([
-          [TG, 9093],
-          [TH, 9094],
-        ])
-      })
-    }
+      expect(f.sent('OffsetFetch').sort()).toEqual([
+        [9093, G],
+        [9094, H],
+      ])
+      expect(f.sent('DescribeTransactions').sort()).toEqual([
+        [9093, TG],
+        [9094, TH],
+      ])
+      expect(offsets.map((row) => [row.groupId, row.topics[0].partitions[0].offset])).toEqual([
+        [G, '9093'],
+        [H, '9094'],
+      ])
+      expect(transactions.map((row) => [row.transactionalId, row.timeoutMs])).toEqual([
+        [TG, 9093],
+        [TH, 9094],
+      ])
+    })
+  })
 
-    // Peer fallback: the first peer answers NOT_COORDINATOR, the next names the coordinator. One
-    // discovery frame per peer, no Metadata, and the request reaches the named coordinator.
-    for (const [call, key, api] of [
-      [(admin) => admin.fetchOffsetsForGroups({ groups: offsetGroups([G]) }), G, 'OffsetFetch'],
-      [
-        (admin) => admin.describeTransactions({ transactionalIds: [TG] }),
-        TG,
-        'DescribeTransactions',
-      ],
-    ]) {
+  // The first peer answers NOT_COORDINATOR, the next names the coordinator: one discovery frame
+  // per peer, no Metadata, and the request reaches the named coordinator.
+  test.each([
+    [
+      'fetchOffsetsForGroups',
+      (admin) => admin.fetchOffsetsForGroups({ groups: offsetGroups([G]) }),
+      G,
+      'OffsetFetch',
+    ],
+    [
+      'describeTransactions',
+      (admin) => admin.describeTransactions({ transactionalIds: [TG] }),
+      TG,
+      'DescribeTransactions',
+    ],
+  ])(
+    'group/txn peer fallback reaches the named coordinator without Metadata: %s',
+    async (_name, call, key, api) => {
       mockPeerOrder = (items) => items.slice().sort()
       const f = fixture({
         listed: [1, 2],
@@ -366,10 +388,11 @@ describe('Admin > coordinator batching', () => {
         expect(f.live()).toEqual({ slots: 0, transports: 0 })
       })
     }
+  )
 
-    // Seed-only discovery whose seed connection fails: exactly one recovery Metadata frame, and the
-    // exhausted error keeps the BrokerNotFound and its connection cause.
-    for (const family of [FAMILIES[0], FAMILIES[4]]) {
+  test.each([FAMILIES[0], FAMILIES[4]])(
+    'seed-only discovery whose seed connection fails writes one recovery Metadata and keeps the exhausted cause: $name',
+    async (family) => {
       const f = fixture({ retry: noRetry })
       await run(f, async () => {
         const before = f.scripted.requests().length
@@ -394,11 +417,14 @@ describe('Admin > coordinator batching', () => {
         expect(f.live()).toEqual({ slots: 0, transports: 0 })
       })
     }
+  )
 
-    // The coordinator is node 1 on the ordinary broker's own endpoint. Its dedicated connection is
-    // refused, never connects, or fails authentication; the connected ordinary broker keeps its
-    // socket and serves the next Metadata on it.
-    for (const blackout of ['refusal', 'timeout', 'auth']) {
+  // The coordinator is node 1 on the ordinary broker's own endpoint. Its dedicated connection is
+  // refused, never connects, or fails its SASL handshake; the connected ordinary broker keeps its
+  // socket and serves the next Metadata on it.
+  test.each(['refusal', 'timeout', 'auth'])(
+    'a coordinator setup %s spares the ordinary connection to the same broker',
+    async (blackout) => {
       const state = { blackout: false }
       const f = fixture({
         retry: noRetry,
@@ -420,10 +446,9 @@ describe('Admin > coordinator batching', () => {
         const outcome = await settle(f.admin.fetchOffsetsForGroups({ groups: offsetGroups([G]) }))
         const causes = chain(failureOf(outcome, (rows) => rows))
         if (blackout === 'auth') {
+          // The handshake's own answer, as the broker sent it.
           expect(
-            causes.some(
-              (error) => error.code === 34 || error.name === 'KafkaJSSASLAuthenticationError'
-            )
+            causes.some((error) => error.code === 34 && error.type === 'ILLEGAL_SASL_STATE')
           ).toBe(true)
         } else {
           expect(causes.some((error) => error instanceof KafkaJSConnectionError)).toBe(true)
@@ -442,11 +467,11 @@ describe('Admin > coordinator batching', () => {
         expect(generations.has(metadata[0].generation)).toBe(true)
       })
     }
-  })
+  )
 
   test.each(FAMILIES)(
     'G changes binding after grouping while H remains on original transport: $name',
-    async ({ api, type, keys, call, rows, id, name }) => {
+    async ({ api, type, keys, call, rows, id, name, ownMetadata }) => {
       const [g, h] = keys
       const state = { moved: false }
       const f = fixture({
@@ -493,8 +518,11 @@ describe('Admin > coordinator batching', () => {
         })
 
       const outcome = await run(f, async () => {
+        const metadata = f.metadataCount()
         const settled = await settle(call(f.admin, keys))
         expect(f.live()).toEqual({ slots: 0, transports: 0 })
+        // The moved key's next lookup takes its current binding: no Metadata beyond the call's own.
+        expect(f.metadataCount() - metadata).toBe(ownMetadata)
         return settled
       })
 
@@ -542,6 +570,62 @@ describe('Admin > coordinator batching', () => {
       ])
       expect(f.metadataCount()).toBe(metadata)
       expect(f.live()).toEqual({ slots: 0, transports: 0 })
+    })
+  })
+
+  describe('a removal whose coordinator moves just before its single-key send', () => {
+    /** Moves G's coordinator to 9093 before the first single-key send, as a concurrent owner would. */
+    const moveBeforeFirstSend = (state) => {
+      const sendOne = Cluster.prototype.sendToCoordinator
+      jest.spyOn(Cluster.prototype, 'sendToCoordinator').mockImplementation(async function (
+        ...args
+      ) {
+        if (!state.moved) {
+          state.moved = true
+          await forceMove(this, COORDINATOR_TYPES.GROUP, G)
+        }
+        return sendOne.apply(this, args)
+      })
+    }
+    const remove = (admin) =>
+      admin.removeMembersFromConsumerGroup({ groupId: G, members: [{ groupInstanceId: 'i-1' }] })
+
+    test('is refused unwritten and sent once, to the new listener, without Metadata', async () => {
+      const state = { moved: false }
+      const f = fixture({ coordinator: () => ({ nodeId: 1, port: state.moved ? 9093 : 9092 }) })
+      f.scripted.answer('LeaveGroup', leaveAnswer)
+      moveBeforeFirstSend(state)
+      await run(f, async () => {
+        const metadata = f.metadataCount()
+        const result = await remove(f.admin)
+        expect(result.map((row) => [row.groupInstanceId, row.errorCode])).toEqual([['i-1', 0]])
+        expect(f.sent('LeaveGroup')).toEqual([[9093, G]])
+        expect(f.metadataCount()).toBe(metadata)
+        expect(f.live()).toEqual({ slots: 0, transports: 0 })
+      })
+    })
+
+    test('with no retry left rejects with the registry refusal, never a NOT_COORDINATOR the broker did not send', async () => {
+      const state = { moved: false }
+      const f = fixture({
+        retry: noRetry,
+        coordinator: () => ({ nodeId: 1, port: state.moved ? 9093 : 9092 }),
+      })
+      f.scripted.answer('LeaveGroup', leaveAnswer)
+      moveBeforeFirstSend(state)
+      await run(f, async () => {
+        const outcome = await settle(remove(f.admin))
+        const causes = chain(outcome.error)
+        expect(
+          causes.some(
+            (error) =>
+              error instanceof KafkaJSConnectionError && /is no longer current/.test(error.message)
+          )
+        ).toBe(true)
+        expect(causes.some((error) => error.code === NOT_COORDINATOR)).toBe(false)
+        expect(f.sent('LeaveGroup')).toEqual([])
+        expect(f.live()).toEqual({ slots: 0, transports: 0 })
+      })
     })
   })
 

@@ -2133,7 +2133,7 @@ module.exports = ({
 
         return results
       } catch (e) {
-        if (e.type === 'NOT_CONTROLLER' || isStaleCoordinator(e)) {
+        if (e.type === 'NOT_CONTROLLER' || isStaleCoordinator(e) || routes.bindingMoved(e)) {
           logger.warn('Could not delete groups', { error: e.message, retryCount, retryTime })
           throw e
         }
@@ -2184,8 +2184,9 @@ module.exports = ({
    * request; a group of another protocol type (a Connect group, say) is refused, as Java does.
    * With `members` given, each `{ groupInstanceId }` names a static member; a repeated
    * instance id is sent once. The request goes to the group coordinator. A coordinator lookup that
-   * fails, and a coordinator that answers it is still loading the group, are tried again on the
-   * `retry` budget; any other top-level answer rejects, and a written request with no answer
+   * fails, a coordinator that answers it is still loading the group, and a request not written
+   * because the group's coordinator moved, are tried again on the `retry` budget; any other
+   * top-level answer rejects, and a written request with no answer
    * rejects with `KafkaJSUnknownOutcomeError`. A member that could not be removed is a result, not
    * an error: a group that does not exist answers every member `UNKNOWN_MEMBER_ID`.
    *
@@ -2251,7 +2252,11 @@ module.exports = ({
         return leaving.map((member, index) => toRemoveMemberResult(member, response.members[index]))
       } catch (e) {
         if (endsCall(e) || isAnsweredError(e)) return bail(e)
-        if (isStaleCoordinator(e) || e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE) {
+        if (
+          isStaleCoordinator(e) ||
+          e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE ||
+          routes.bindingMoved(e)
+        ) {
           logger.warn('Could not remove members from the group', {
             error: e.message,
             retryCount,

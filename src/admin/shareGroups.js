@@ -421,15 +421,17 @@ class ShareGroups {
   }
 
   /**
-   * Turns a coordinator-loading or coordinator-moved failure (14/15/16) of a lookup or a request
-   * into retriable local-failure rows for exactly the ids it affected.
+   * Turns a coordinator-loading or coordinator-moved failure (14/15/16) of a lookup or a request,
+   * or a request not written because a group's coordinator moved, into retriable local-failure
+   * rows for exactly the ids it affected.
    * @param {string[]} groupIds ids whose lookup or request failed
    * @param {Error} error what the lookup or request threw
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
    * @returns {object[]} one `errorCode: -1` row per id, carrying `error` and its message
    * @throws {Error} the error itself when it ends the whole call (capability, transport, deadline)
    */
-  #unresolved(groupIds, error) {
-    if (isCallFailure(error)) throw error
+  #unresolved(groupIds, error, routes) {
+    if (isCallFailure(error) && !routes.bindingMoved(error)) throw error
     return groupIds.map((groupId) => ({
       groupId,
       errorCode: -1,
@@ -462,7 +464,7 @@ class ShareGroups {
       try {
         route = await this.#locate(routes, groupId, DESCRIBE_KEY)
       } catch (error) {
-        unresolved.push(...this.#unresolved([groupId], error))
+        unresolved.push(...this.#unresolved([groupId], error, routes))
         continue
       }
       const batch = batches.get(route.target) || { routes: [], groupIds: [] }
@@ -480,7 +482,7 @@ class ShareGroups {
             })
             return this.#correlate(answer, groupIds, { routes, relocated })
           } catch (error) {
-            const rows = this.#unresolved(groupIds, error)
+            const rows = this.#unresolved(groupIds, error, routes)
             if (isMoved(codeOf(error)))
               for (const groupId of groupIds) this.#relocate(groupId, routes, relocated)
             return rows
