@@ -60,9 +60,11 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
         problem = error
       }
     )
-    for (let turn = 0; turn < 2000; turn++) {
+    // Every async advance also waits on a real timer, so a turn costs real time; a 5 ms step keeps
+    // the full duration profile's cost near a fifth while one operation ends within 5 ms of fake time.
+    for (let turn = 0; turn < 400; turn++) {
       if (finished) break
-      await jest.advanceTimersByTimeAsync(1)
+      await jest.advanceTimersByTimeAsync(5)
     }
     if (!finished)
       throw new Error(
