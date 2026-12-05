@@ -73,7 +73,11 @@ const build = (answer, version = 13) => {
     logger: log,
     metadataCache: cache,
     firstAddTopics: new Set(),
-    brokerPool: { metadata: old, withBroker: async (fn) => fn({ broker }) },
+    brokerPool: {
+      metadata: old,
+      getNodeIds: () => ['0'],
+      withBroker: async (fn) => fn({ broker }),
+    },
     refreshMetadata: jest.fn(async () => {}),
     topicName: (id) => cache.topicName(id),
   })

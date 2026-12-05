@@ -979,6 +979,22 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   }
 
   /**
+   * The `messaging.kafka.message.key` value. Keys may hold personal data, so it is set only when
+   * the configuration has `captureMessageKey: true`; a configuration getter that throws is logged
+   * and the key is left out.
+   * @private
+   * @param {{ key?: * } | undefined} message
+   * @returns {string | undefined} the key as text, or `undefined` when it is absent or not captured
+   */
+  _keyAttribute(message) {
+    if (!message?.key) return undefined
+    const capture = contained(this._diag, 'message key config', () => {
+      return this.getConfig().captureMessageKey === true
+    })
+    return capture ? String(message.key) : undefined
+  }
+
+  /**
    * @private
    * @param {object} options
    * @param {string} options.topic
@@ -1011,7 +1027,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           [ATTR_MESSAGING_DESTINATION_NAME]: topic,
           [ATTR_MESSAGING_OPERATION_TYPE]: operationType,
           [ATTR_MESSAGING_OPERATION_NAME]: operationName,
-          [ATTR_MESSAGING_KAFKA_MESSAGE_KEY]: message?.key ? String(message.key) : undefined,
+          [ATTR_MESSAGING_KAFKA_MESSAGE_KEY]: this._keyAttribute(message),
           [ATTR_MESSAGING_KAFKA_MESSAGE_TOMBSTONE]:
             message?.key && message.value === null ? true : undefined,
           [ATTR_MESSAGING_KAFKA_OFFSET]: message?.offset,
@@ -1045,7 +1061,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
       attributes: {
         [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
         [ATTR_MESSAGING_DESTINATION_NAME]: topic,
-        [ATTR_MESSAGING_KAFKA_MESSAGE_KEY]: message.key ? String(message.key) : undefined,
+        [ATTR_MESSAGING_KAFKA_MESSAGE_KEY]: this._keyAttribute(message),
         [ATTR_MESSAGING_KAFKA_MESSAGE_TOMBSTONE]:
           message.key && message.value === null ? true : undefined,
         [ATTR_MESSAGING_DESTINATION_PARTITION_ID]:

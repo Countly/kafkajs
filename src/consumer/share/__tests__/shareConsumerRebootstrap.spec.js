@@ -1,5 +1,6 @@
 const { ShareRun } = require('../shareRun')
 const {
+  A,
   ShareClock,
   fetchAnswer,
   flush,
@@ -200,7 +201,7 @@ describe('share membership across a rebootstrap', () => {
       .filter(([message]) => message === 'Share heartbeat failed')
       .map(([, extra]) => extra)
     expect(failures[0]).toEqual({
-      error: 'This broker connection was replaced',
+      error: 'Coordinator binding for group "group" is no longer current',
       name: 'KafkaJSConnectionError',
       type: undefined,
       code: undefined,
@@ -273,6 +274,78 @@ describe('share node fetch loops across a rebootstrap', () => {
   })
 })
 
+describe('share node loops and the broker table', () => {
+  const LEADER = 1
+  let h
+
+  afterEach(async () => {
+    await h?.close()
+    h = undefined
+    jest.restoreAllMocks()
+  })
+
+  /**
+   * Runs a share consumer whose partition is led by node 1 while node 0 coordinates, records the
+   * leader node's drive and the metadata refreshes and broker lookups it made, and waits for its
+   * first fetch.
+   * @param {boolean} lacksLeader whether node 1 is taken out of the broker table before the run
+   *   starts, while the routing cache still names it as the leader
+   * @returns {Promise<{ known: boolean, refreshes: object[], lookups: object[] }>} whether the
+   *   table had the leader when its drive began, and the calls made under the drive's operation
+   */
+  const driveLeader = async (lacksLeader) => {
+    const drives = []
+    const spies = {}
+    const start = ShareRun.prototype.start
+    jest.spyOn(ShareRun.prototype, 'start').mockImplementation(function () {
+      const { cluster } = this.options
+      spies.refresh ??= jest.spyOn(cluster, 'refreshMetadata')
+      spies.lookup ??= jest.spyOn(cluster, 'findBroker')
+      if (lacksLeader) cluster.removeBroker({ host: `node${LEADER}`, port: 9092 })
+      return start.call(this)
+    })
+    const drive = ShareRun.prototype.driveNode
+    jest.spyOn(ShareRun.prototype, 'driveNode').mockImplementation(function (node) {
+      drives.push({ node, known: this.options.cluster.hasNode(node.id) })
+      return drive.call(this, node)
+    })
+    h = shareClient({
+      nodes: 2,
+      topics: { 'topic-a': { topicId: A, partitions: [{ leader: LEADER, epoch: 1 }] } },
+    })
+    await h.consumer.subscribe({ topics: ['topic-a'] })
+    await h.consumer.run({ eachMessage: async () => {} })
+    await until(
+      () => h.frames(78).some((request) => request.node === LEADER),
+      'a fetch from the leader'
+    )
+    const [{ node, known }] = drives.filter((entry) => entry.node.id === LEADER)
+    const under = (spy) =>
+      spy.mock.calls
+        .map(([args], index) => ({ args, order: spy.mock.invocationCallOrder[index] }))
+        .filter(({ args }) => args?.fence === node.operation)
+    return { known, refreshes: under(spies.refresh), lookups: under(spies.lookup) }
+  }
+
+  test('loads metadata before looking up a leader the broker table lacks, then fetches from it', async () => {
+    const { known, refreshes, lookups } = await driveLeader(true)
+
+    expect(known).toBe(false)
+    expect(refreshes.map(({ args }) => args)).toEqual([
+      { fence: expect.anything(), allowLeaderless: true },
+    ])
+    expect(lookups[0].args).toMatchObject({ nodeId: LEADER })
+    expect(refreshes[0].order).toBeLessThan(lookups[0].order)
+  })
+
+  test('loads no metadata for a leader the broker table already has', async () => {
+    const { known, refreshes } = await driveLeader(false)
+
+    expect(known).toBe(true)
+    expect(refreshes).toEqual([])
+  })
+})
+
 describe('share membership across a coordinator outage longer than one lookup', () => {
   const OUTAGE_MS = 30000
   let h
@@ -307,16 +380,16 @@ describe('share membership across a coordinator outage longer than one lookup', 
     await until(() => h.frames(78).length > 0, 'the first fetch')
 
     const { cluster } = run.options
-    const find = cluster.findGroupCoordinator
+    const resolve = cluster.resolveCoordinator
     const lookups = []
     let inFlight = 0
     let overlapping = 0
-    jest.spyOn(cluster, 'findGroupCoordinator').mockImplementation(async function (args) {
+    jest.spyOn(cluster, 'resolveCoordinator').mockImplementation(async function (...args) {
       const span = { start: performance.now(), end: null }
       lookups.push(span)
       if (++inFlight > 1) overlapping++
       try {
-        return await find.call(this, args)
+        return await resolve.apply(this, args)
       } finally {
         inFlight--
         span.end = performance.now()
