@@ -18,6 +18,7 @@ const {
 } = require('./deadline')
 const { itemRetry } = require('./itemRetry')
 const { WireNames } = require('./wireNames')
+const CoordinatorRoutes = require('./coordinatorRoutes')
 
 /** @see https://github.com/apache/kafka/blob/4.4.0/clients/src/main/java/org/apache/kafka/common/protocol/Errors.java */
 const COORDINATOR_LOAD_IN_PROGRESS = 14
@@ -159,7 +160,7 @@ const causeOf = (error, types) => {
 class ShareGroups {
   /**
    * @param {object} options collaborators
-   * @param {object} options.cluster supplies `findGroupCoordinator` for the GROUP coordinator type
+   * @param {object} options.cluster supplies the GROUP coordinator leases (`CoordinatorRoutes`)
    * @param {object} options.retry retry settings shared with the other admin operations
    */
   constructor({ cluster, retry }) {
@@ -201,13 +202,10 @@ class ShareGroups {
       'includeAuthorizedOperations must be a boolean'
     )
     const names = new WireNames(groupIds)
-    const routes = new Map()
+    const routes = new CoordinatorRoutes(this.cluster)
     const relocated = new Set()
     const operation = currentDeadline()
-    const unown = operation?.own(() => {
-      routes.clear()
-      relocated.clear()
-    })
+    const unown = operation?.own(() => relocated.clear())
     try {
       const rows = await itemRetry(
         {
@@ -235,7 +233,7 @@ class ShareGroups {
       )
     } finally {
       unown?.()
-      routes.clear()
+      routes.releaseAll()
       relocated.clear()
     }
   }
@@ -392,30 +390,34 @@ class ShareGroups {
 
   /**
    * Finds the GROUP coordinator under the call's budget and checks it can run the API.
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
    * @param {string} groupId validated id
    * @param {number} key the API about to be sent
-   * @returns {Promise<object>} the capable coordinator
+   * @returns {Promise<object>} the capable coordinator's route
    * @throws {KafkaJSShareGroupsNotSupportedError} when the coordinator refuses the API
    * @throws {Error} discovery failure or the call's deadline
    */
-  async #locate(groupId, key) {
-    const broker = checked(await waitOf(() => this.cluster.findGroupCoordinator({ groupId })))
-    this.#require(broker, key)
-    return broker
+  async #locate(routes, groupId, key) {
+    const route = checked(await waitOf(() => routes.locate(groupId)))
+    this.#require(route.broker, key)
+    return route
   }
 
   /**
    * Sends through the Broker method with the call's own guard, so the Broker refuses a frame the
    * deadline no longer allows even when transport timeouts are not enforced.
-   * @param {object} broker selected coordinator
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
+   * @param {object[]} sendRoutes routes of the ids in this request, all to one destination
    * @param {string} method Broker method name
    * @param {object} request detached wire fields
    * @returns {Promise<object>} decoded response
-   * @throws {Error} the deadline's refusal or a transport failure
+   * @throws {Error} the deadline's refusal, a moved binding or a transport failure
    */
-  async #send(broker, method, request) {
+  async #send(routes, sendRoutes, method, request) {
     const guard = currentDeadline()?.guard
-    return checked(await waitOf(() => broker[method](request, { guard })))
+    return checked(
+      await waitOf(() => routes.send(sendRoutes, (broker) => broker[method](request, { guard })))
+    )
   }
 
   /**
@@ -446,7 +448,7 @@ class ShareGroups {
    * @param {Array<{groupId: string}>} pending ids not yet settled
    * @param {object} context call-local state
    * @param {boolean} context.includeAuthorizedOperations wire flag
-   * @param {Map<string, object>} context.routes coordinator per id
+   * @param {CoordinatorRoutes} context.routes the call's coordinator routes
    * @param {Set<string>} context.relocated ids that already used their one relocation
    * @returns {Promise<object[]>} one row per pending id
    * @throws {KafkaJSInvariantViolation} for a missing, foreign or duplicate result row
@@ -456,25 +458,23 @@ class ShareGroups {
     const unresolved = []
     const batches = new Map()
     for (const { groupId } of pending) {
-      let broker = routes.get(groupId)
-      if (!broker) {
-        try {
-          broker = await this.#locate(groupId, DESCRIBE_KEY)
-        } catch (error) {
-          unresolved.push(...this.#unresolved([groupId], error))
-          continue
-        }
-        routes.set(groupId, broker)
+      let route
+      try {
+        route = await this.#locate(routes, groupId, DESCRIBE_KEY)
+      } catch (error) {
+        unresolved.push(...this.#unresolved([groupId], error))
+        continue
       }
-      const batch = batches.get(broker.nodeId) || { broker, groupIds: [] }
+      const batch = batches.get(route.target) || { routes: [], groupIds: [] }
+      batch.routes.push(route)
       batch.groupIds.push(groupId)
-      batches.set(broker.nodeId, batch)
+      batches.set(route.target, batch)
     }
     const answers = await waitOf(() =>
       Promise.all(
-        [...batches.values()].map(async ({ broker, groupIds }) => {
+        [...batches.values()].map(async ({ routes: sendRoutes, groupIds }) => {
           try {
-            const answer = await this.#send(broker, 'shareGroupDescribe', {
+            const answer = await this.#send(routes, sendRoutes, 'shareGroupDescribe', {
               groupIds,
               includeAuthorizedOperations,
             })
@@ -492,17 +492,17 @@ class ShareGroups {
   }
 
   /**
-   * Spends an id's one relocation: drops its cached route so the next attempt looks the
-   * coordinator up again. An id that already relocated keeps its route.
+   * Spends an id's one relocation: the next attempt looks the coordinator up again. An id that
+   * already relocated keeps its route.
    * @param {string} groupId id whose coordinator was reported moved
-   * @param {Map<string, object>} routes coordinator per id
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
    * @param {Set<string>} relocated ids that already used their one relocation
    * @returns {boolean} whether the relocation was spent now
    */
   #relocate(groupId, routes, relocated) {
     if (relocated.has(groupId)) return false
     relocated.add(groupId)
-    routes.delete(groupId)
+    routes.relocate(groupId)
     return true
   }
 
@@ -587,13 +587,13 @@ class ShareGroups {
    * @throws {Error} transport failure or the call's deadline
    */
   async #offsets(groupId, key, method, request) {
-    let broker
+    const routes = new CoordinatorRoutes(this.cluster)
     let relocated = false
     try {
       return await retrierOf(this.retry)(async (bail) => {
         try {
-          broker ||= await this.#locate(groupId, key)
-          const answer = await this.#send(broker, method, request)
+          const route = await this.#locate(routes, groupId, key)
+          const answer = await this.#send(routes, [route], method, request)
           const group = this.#groupAnswer(answer, groupId, key)
           this.#refused(key, group.errorCode)
           if (group.errorCode !== 0) {
@@ -605,7 +605,7 @@ class ShareGroups {
               !relocated
             ) {
               relocated = true
-              broker = null
+              routes.relocate(groupId)
               throw error
             }
             return bail(error)
@@ -629,6 +629,8 @@ class ShareGroups {
       currentDeadline()?.check()
       if (endsCall(error) || isAnsweredError(error)) throw error
       throw causeOf(error, [KafkaJSShareGroupsNotSupportedError, KafkaJSProtocolError]) || error
+    } finally {
+      routes.releaseAll()
     }
   }
 

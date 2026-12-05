@@ -6,10 +6,12 @@ const {
 } = require('../errors')
 const { isRetriable } = require('../retry')
 const { AdminDeadline, currentDeadline, endsCall, isAnsweredError } = require('./deadline')
+const CoordinatorRoutes = require('./coordinatorRoutes')
 
 /**
  * Resolves both group description APIs for one call. An id's retrier owns its only outstanding
- * attempt. Attempts that have a node join the next dispatch for that node and API.
+ * attempt. Attempts that have a coordinator route join the next dispatch for that route's physical
+ * destination and API. Each id holds its coordinator lease until the call ends.
  */
 class GroupDescriptionResolver {
   /**
@@ -33,6 +35,7 @@ class GroupDescriptionResolver {
     this.consumer = { ...consumer, ready: new Map() }
     this.classic = { ...classic, ready: new Map() }
     this.flushHandle = null
+    this.routes = new CoordinatorRoutes(cluster, { fence: operation, byNode: true })
     this.scope.own(() => {
       clearImmediate(this.flushHandle)
       this.consumer.ready.clear()
@@ -47,7 +50,7 @@ class GroupDescriptionResolver {
    * @returns {Promise<object[]>} resolved rows in first-requested wire-id order
    */
   async resolve(ids) {
-    const entries = new Map(ids.map((id) => [id, { id, nodeId: null, relocating: false }]))
+    const entries = new Map(ids.map((id) => [id, { id, route: null, relocating: false }]))
     this.batchRequests = entries.size > 1
     const unown = this.parent?.own((error) => this.scope.stop(error))
     try {
@@ -59,6 +62,7 @@ class GroupDescriptionResolver {
     } finally {
       unown?.()
       this.scope.stop(new KafkaJSNonRetriableError('Group descriptions completed'))
+      this.routes.releaseAll()
     }
   }
 
@@ -100,19 +104,14 @@ class GroupDescriptionResolver {
           await this.cluster.refreshMetadata(...(fence ? [{ fence }] : []))
           this.scope.check()
         }
-        if (entry.nodeId === null || entry.relocating) {
-          const broker = await this.cluster.findGroupCoordinator({
-            groupId: entry.id,
-            ...(fence && { fence }),
-          })
-          this.scope.check()
-          entry.nodeId = broker.nodeId
-        }
+        if (entry.relocating) this.routes.relocate(entry.id)
+        entry.route = await this.routes.locate(entry.id)
+        this.scope.check()
         return await this.#enqueue(api, entry)
       } catch (error) {
         if (!this.#stopOnTerminal(error)) {
           if (isStaleCoordinator(error)) entry.relocating = true
-          if (error instanceof KafkaJSBrokerNotFound) entry.nodeId = null
+          if (error instanceof KafkaJSBrokerNotFound) this.routes.relocate(entry.id)
         }
         throw error
       }
@@ -123,18 +122,19 @@ class GroupDescriptionResolver {
    * Queues one located attempt. The next turn batches ready ids without waiting for other
    * discovery or request promises. A call for one id can dispatch right away.
    * @param {object} api owning API
-   * @param {object} entry located id and node
+   * @param {object} entry located id and its route
    * @returns {Promise<object|undefined>} this id's outcome from its batch
    */
   #enqueue(api, entry) {
     return new Promise((resolve, reject) => {
       const unown = this.scope.own(reject)
       if (this.scope.guard()) return
-      const { nodeId } = entry
-      let batch = api.ready.get(nodeId)
-      if (!batch) api.ready.set(nodeId, (batch = new Map()))
+      const { route } = entry
+      let batch = api.ready.get(route.target)
+      if (!batch) api.ready.set(route.target, (batch = new Map()))
       batch.set(entry.id, {
         entry,
+        route,
         resolve: (value) => {
           unown()
           resolve(value)
@@ -160,32 +160,31 @@ class GroupDescriptionResolver {
     this.flushHandle = null
     if (this.scope.guard()) return
     for (const api of [this.consumer, this.classic]) {
-      for (const [nodeId, batch] of api.ready) {
-        api.ready.delete(nodeId)
-        this.#send(api, nodeId, batch)
+      for (const [target, batch] of api.ready) {
+        api.ready.delete(target)
+        this.#send(api, batch)
       }
     }
   }
 
   /**
-   * Dispatches through the pool's current broker and settles only ids carried in this request.
-   * Checks terminal results before releasing any sibling to another attempt or API.
+   * Dispatches one request to the batch's shared coordinator destination, fenced to every id's
+   * binding, and settles only ids carried in this request. Checks terminal results before releasing
+   * any sibling to another attempt or API.
    * @param {object} api owning API
-   * @param {number} nodeId coordinator node id
    * @param {Map<string, object>} batch the in-flight attempts by wire id
    * @returns {Promise<void>}
    */
-  async #send(api, nodeId, batch) {
+  async #send(api, batch) {
     try {
       const ids = [...batch.keys()]
-      const rows = await this.cluster.withCoordinatorBroker(
-        nodeId,
+      const rows = await this.routes.send(
+        [...batch.values()].map(({ route }) => route),
         (broker) => {
           this.scope.check()
           for (const { entry } of batch.values()) entry.relocating = false
           return api.ask(broker, ids)
-        },
-        { fence: this.consumerOperation }
+        }
       )
       this.scope.check()
       const outcomes = api.outcomes(rows, new Set(ids))
