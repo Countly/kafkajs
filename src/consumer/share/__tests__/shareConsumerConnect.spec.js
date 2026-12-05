@@ -354,8 +354,8 @@ describe('public share connection contract', () => {
 
   test('retires a coordinator lookup held across a disconnect and reconnects nothing', async () => {
     const lookups = []
-    const original = Cluster.prototype.findGroupCoordinator
-    jest.spyOn(Cluster.prototype, 'findGroupCoordinator').mockImplementation(function (...args) {
+    const original = Cluster.prototype.resolveCoordinator
+    jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(function (...args) {
       const promise = original.apply(this, args)
       lookups.push(promise)
       return promise

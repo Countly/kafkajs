@@ -6,7 +6,6 @@ const {
   topError,
   until,
 } = require('../../../../testHelpers/shareHarness')
-const ConnectionPool = require('../../../network/connectionPool')
 const Broker = require('../../../broker')
 const { shareFetchV2 } = require('../../../../testHelpers/wire/expected')
 const { requests } = require('../../../protocol/requests')
@@ -2699,7 +2698,7 @@ class MembershipFaultCase extends FaultCase {
   /**
    * Retry and rejoin: the member and run survive, the next frame repeats every field, a coordinator
    * code or a transport failure forgets and looks up the coordinator again, and a fence retires old
-   * ordinary work first.
+   * ordinary work first and keeps the coordinator binding, so it writes no FindCoordinator.
    * @param {boolean} rejoin Whether the fault is a fence code that rejoins at epoch zero.
    * @returns {Promise<void>}
    */
@@ -2718,7 +2717,7 @@ class MembershipFaultCase extends FaultCase {
     if (before || rejoin)
       assert.notEqual(recovered.membership.token, this.faultAuthority.membership)
     else assert.equal(recovered.membership.token, this.faultAuthority.membership)
-    const forgets = [14, 15, 16, 25, 110].includes(this.code) || this.transport !== null
+    const forgets = [14, 15, 16].includes(this.code) || this.transport !== null
     assert.equal(this.lookups(), this.lookupsBefore + (forgets ? 1 : 0), 'coordinator lookups')
     assert.equal(this.seen.crashes.length, 0)
     if (before) {
@@ -3490,6 +3489,9 @@ class MembershipFaultCase extends FaultCase {
   }
 
   /**
+   * Holds the next steady heartbeat at one write stage. `connect` is the point a lease-routed
+   * frame reaches once its coordinator transport is ready: the Broker call, before it builds or
+   * checks anything (a steady frame on a connected coordinator never asks the pool for a socket).
    * @param {'connect'|'encode'|'queue'|'response'} boundary The write stage to hold.
    * @returns {{reached: () => boolean, release: () => void}} The hold.
    */
@@ -3512,19 +3514,17 @@ class MembershipFaultCase extends FaultCase {
       return true
     }
     if (boundary === 'connect') {
-      const original = ConnectionPool.prototype.getConnectionByRequest
-      jest.spyOn(ConnectionPool.prototype, 'getConnectionByRequest').mockImplementation(function (
-        protocolRequest,
-        ...rest
-      ) {
-        const pending = original.call(this, protocolRequest, ...rest)
-        if (protocolRequest?.request?.apiKey !== 76 || taken) return pending
-        return pending.then(async (connection) => {
+      const original = Broker.prototype.shareGroupHeartbeat
+      const spy = jest
+        .spyOn(Broker.prototype, 'shareGroupHeartbeat')
+        .mockImplementation(async function (request, ...rest) {
+          if (taken || !(request?.memberEpoch > 0)) return original.call(this, request, ...rest)
           take()
           await gate.promise
-          return connection
+          return original.call(this, request, ...rest)
         })
-      })
+      // The spy wraps the fault observer's wrapper, so it must come off before the observer restores.
+      this.removers.push(() => spy.mockRestore())
     } else if (boundary === 'encode') {
       const original = requests.ShareGroupHeartbeat.protocol
       jest.spyOn(requests.ShareGroupHeartbeat, 'protocol').mockImplementation((selection) => {
