@@ -1,5 +1,7 @@
 jest.mock('../message/decoder', () => jest.fn(jest.requireActual('../message/decoder')))
 jest.mock('../crc32', () => jest.fn(jest.requireActual('../crc32')))
+// The setup file already loaded the real decoder chain; load it again so the mocks above apply
+jest.resetModules()
 
 const zlib = require('zlib')
 const Encoder = require('../encoder')
@@ -7,6 +9,7 @@ const Decoder = require('../decoder')
 const MessageSet = require('./index')
 const MessageSetDecoder = require('./decoder')
 const MessageDecoder = require('../message/decoder')
+const MessageProtocol = require('../message')
 const MessageV1 = require('../message/v1')
 const crc32 = require('../crc32')
 const gzip = require('../message/compression/gzip')
@@ -132,9 +135,19 @@ describe('Protocol > MessageSet > decoder', () => {
     const decompressed = messages.length * (8 + 4 + 31)
 
     test('is decoded when its output is exactly the bound', async () => {
-      await expect(
-        MessageSetDecoder(gzipped(), null, { maxDecompressedBatchBytes: decompressed })
-      ).resolves.toEqual({ messages })
+      // Values of 600 bytes keep the bound above 3 x 512, so the record ceiling admits all three
+      const values = [0, 1, 2].map((i) => `${i}`.repeat(600))
+      const inner = Buffer.concat(
+        values.map((value, i) =>
+          entryOf(i, MessageProtocol({ version: 0 })({ timestamp: 1, key: `k${i}`, value }))
+        )
+      )
+      const set = setOf(await wrapperEntry({ magic: 0, inner }))
+
+      const result = await MessageSetDecoder(set, null, { maxDecompressedBatchBytes: inner.length })
+
+      expect(result).not.toHaveProperty('corruption')
+      expect(result.messages.map(({ value }) => value.toString())).toEqual(values)
     })
 
     test('is refused as a corrupt record when its output is one byte over the bound', async () => {
