@@ -859,16 +859,20 @@ describe('Consumer > broker outages', () => {
           await heldHandler
         },
       })
-      await until(() => handlerEntered, 'the handler with uncommitted progress')
-      expect(wire(cluster, 'OffsetCommit')).toEqual([])
-      expect(runner.consumerGroup.offsetManager.coordinator.isConnected()).toBe(true)
-
-      const heartbeatApi = groupProtocol === 'classic' ? 'Heartbeat' : 'ConsumerGroupHeartbeat'
-      const heldHeartbeat = cluster.schedule.hold({ api: heartbeatApi })
-      await heldHeartbeat.arrived()
-      const disconnecting = consumer.disconnect()
+      let heldHeartbeat
+      let disconnecting
       let stoppedAt
       try {
+        await until(() => handlerEntered, 'the handler with uncommitted progress')
+        expect(wire(cluster, 'OffsetCommit')).toEqual([])
+        expect(
+          runner.consumerGroup.coordinatorLookup.currentBinding.transport.broker.isConnected()
+        ).toBe(true)
+
+        const heartbeatApi = groupProtocol === 'classic' ? 'Heartbeat' : 'ConsumerGroupHeartbeat'
+        heldHeartbeat = cluster.schedule.hold({ api: heartbeatApi })
+        await heldHeartbeat.arrived()
+        disconnecting = consumer.disconnect()
         await until(() => runner.stopRequested, 'the latched stop')
         stoppedAt = cluster.requests().length
         // The in-flight heartbeat must lose the membership's coordinator as well as the offset
@@ -882,7 +886,7 @@ describe('Consumer > broker outages', () => {
         }, 'the heartbeat that lost the membership coordinator after stop')
         breaker.restore(COORDINATOR)
       } finally {
-        heldHeartbeat.release()
+        heldHeartbeat?.release()
         releaseHandler()
         await disconnecting
       }

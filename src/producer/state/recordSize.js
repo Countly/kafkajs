@@ -1,5 +1,6 @@
-const { KafkaJSRecordTooLargeError } = require('../../errors')
-const { Codecs, Types } = require('../../protocol/message/compression')
+const { types } = require('node:util')
+const { KafkaJSNonRetriableError, KafkaJSRecordTooLargeError } = require('../../errors')
+const { Codecs, BUILT_IN, Types } = require('../../protocol/message/compression')
 const snappy = require('../../protocol/message/compression/snappy')
 
 /**
@@ -29,6 +30,113 @@ const BATCH_DEBIT = 1024
 /** A Buffer is copied when its backing store is larger than this and than 16 times the Buffer. */
 const COPY_STORES_ABOVE = 16384
 const COPY_STORES_TIMES = 16
+/** The intrinsic getters of a typed array, which own properties cannot change. */
+const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
+const lengthOf = Object.getOwnPropertyDescriptor(typedArray, 'length').get
+const bufferOf = Object.getOwnPropertyDescriptor(typedArray, 'buffer').get
+const byteOffsetOf = Object.getOwnPropertyDescriptor(typedArray, 'byteOffset').get
+const atOf = typedArray.at
+const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get
+const sharedBufferLength = Object.getOwnPropertyDescriptor(
+  SharedArrayBuffer.prototype,
+  'byteLength'
+).get
+/** Fixed-length Buffer views created by this module, never rewrapped on a later pass. */
+const OWNED_BUFFERS = new WeakSet()
+
+/**
+ * Whether `value` is a genuine `Buffer` backed by `Uint8Array` internal slots, rather than a
+ * `Proxy` or another typed-array view whose prototype was set to `Buffer.prototype`.
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isGenuineBuffer = (value) => Buffer.isBuffer(value) && types.isUint8Array(value)
+
+/**
+ * @param {ArrayBuffer|SharedArrayBuffer} buffer
+ * @returns {number} the backing store's length, without reading its properties
+ */
+const storeLength = (buffer) =>
+  types.isSharedArrayBuffer(buffer)
+    ? sharedBufferLength.call(buffer)
+    : arrayBufferLength.call(buffer)
+
+/**
+ * Whether `view` can currently be read without throwing: false when its backing store is detached
+ * or shrunk so the view lies out of bounds.
+ * @param {Buffer} view
+ * @returns {boolean}
+ */
+const isReadableView = (view) => {
+  try {
+    atOf.call(view, Infinity)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Wraps a readable Buffer in a fresh fixed-length Buffer view over the same bytes, without reading
+ * own properties of the view or its backing store.
+ * @param {Buffer} view
+ * @returns {Buffer}
+ */
+const fixedView = (view) => {
+  const copy = new Uint8Array(bufferOf.call(view), byteOffsetOf.call(view), lengthOf.call(view))
+  Object.setPrototypeOf(copy, Buffer.prototype)
+  return copy
+}
+
+/**
+ * Creates a permanently detached Buffer view whose backing store can never become readable again.
+ * @returns {Buffer}
+ */
+const detachedBuffer = () => {
+  const store = new ArrayBuffer(1)
+  const view = new Uint8Array(store, 0, 1)
+  Object.setPrototypeOf(view, Buffer.prototype)
+  structuredClone(store, { transfer: [store] })
+  return view
+}
+
+/** Permanently detached sentinel replacing unowned views already unreadable at capture or join. */
+const REVOKED_BUFFER = detachedBuffer()
+OWNED_BUFFERS.add(REVOKED_BUFFER)
+
+/**
+ * Captures the extent of a genuine Buffer in a library-owned fixed view without reading own
+ * properties of the view or its backing store. An already owned view is returned as-is so its
+ * captured extent survives a transient shrink; an object without typed-array internal slots is
+ * returned untouched so intrinsic sizing rejects it before admission; an unowned genuine view
+ * whose store is already detached or out of bounds is replaced with a permanently detached
+ * sentinel so a later regrow cannot expose uncharged bytes.
+ * @param {Buffer} view
+ * @returns {Buffer}
+ */
+const ownedBuffer = (view) => {
+  if (OWNED_BUFFERS.has(view)) {
+    return view
+  }
+  if (!isGenuineBuffer(view)) {
+    return view
+  }
+  if (!isReadableView(view)) {
+    return REVOKED_BUFFER
+  }
+  const copy = fixedView(view)
+  OWNED_BUFFERS.add(copy)
+  return copy
+}
+
+/**
+ * Creates a fresh, unbranded Buffer view over the same bytes for user-facing callbacks such as a
+ * custom partitioner, so no view in `OWNED_BUFFERS` ever escapes the producer. Returns a fresh
+ * detached Buffer when `view` is currently detached or out of bounds.
+ * @param {Buffer} view
+ * @returns {Buffer}
+ */
+const routingBuffer = (view) => (isReadableView(view) ? fixedView(view) : detachedBuffer())
 
 /**
  * Java's `ByteUtils.sizeOfVarint` of a length: the bytes of its zigzag varint.
@@ -40,118 +148,83 @@ const varintSize = (length) =>
   length < 64 ? 1 : length < 8192 ? 2 : length < 1048576 ? 3 : length < 134217728 ? 4 : 5
 
 /**
- * @param {string|Buffer|null|undefined} field
- * @returns {number} its bytes on the wire with their length varint: UTF-8 bytes for a string, 1
- *   for null or absent
+ * @param {string|Buffer|null|undefined} field one the encoder accepts
+ * @param {{ buffer(view: Buffer): void }} tally told about the field when it is a Buffer
+ * @returns {number} its bytes, UTF-8 for a string; -1 for null or absent
+ * @throws {TypeError} when `field` is not null, absent, a string or a genuine Buffer
  */
-const fieldSize = (field) => {
+const bytesOf = (field, tally) => {
   if (field == null) {
-    return 1
+    return -1
   }
-  const length = typeof field === 'string' ? Buffer.byteLength(field) : field.length
-  return varintSize(length) + length
+  if (typeof field === 'string') {
+    return Buffer.byteLength(field)
+  }
+  if (!isGenuineBuffer(field)) {
+    throw new TypeError('Record binary field must be a Buffer')
+  }
+  tally.buffer(field)
+  return lengthOf.call(field)
 }
 
 /**
- * A record's wire size plus `perRecord`, and `perHeader` for each header. Its headers are read as
- * the record encoder writes them: each own key, and an array value as one header per element.
- * @param {object} record
- * @param {number} perRecord
- * @param {number} perHeader
- * @returns {number}
+ * @param {number} bytes a field's bytes; -1 for null or absent
+ * @returns {number} its bytes on the wire with their length varint; 1 for null or absent
  */
-const sizeOf = ({ key, value, headers }, perRecord, perHeader) => {
-  let size = RECORD_OVERHEAD + perRecord + fieldSize(key) + fieldSize(value)
+const sized = (bytes) => (bytes < 0 ? 1 : varintSize(bytes) + bytes)
+
+/**
+ * Reads a record's key, value and headers once, as the record encoder writes them: each own key
+ * of its headers, and an array value as one header per element, a hole none.
+ * @param {object} record one the encoder accepts
+ * @param {{ headers: number, payload: number, buffer(view: Buffer): void }} tally told about each
+ *   Buffer among the fields, in that order, then given the record's header count and the bytes of
+ *   its key and value
+ * @returns {number} its wire size
+ */
+const walk = ({ key, value, headers }, tally) => {
+  const keyBytes = bytesOf(key, tally)
+  const valueBytes = bytesOf(value, tally)
+  let size = RECORD_OVERHEAD + sized(keyBytes) + sized(valueBytes)
   let count = 0
   if (headers != null) {
     for (const name of Object.keys(headers)) {
       const header = headers[name]
-      const nameSize = fieldSize(name)
+      const nameSize = sized(Buffer.byteLength(name))
       if (!Array.isArray(header)) {
         count += 1
-        size += perHeader + nameSize + fieldSize(header)
+        size += nameSize + sized(bytesOf(header, tally))
         continue
       }
       for (let i = 0; i < header.length; i++) {
         if (i in header) {
           count += 1
-          size += perHeader + nameSize + fieldSize(header[i])
+          size += nameSize + sized(bytesOf(header[i], tally))
         }
       }
     }
   }
+  tally.headers = count
+  tally.payload = (keyBytes < 0 ? 0 : keyBytes) + (valueBytes < 0 ? 0 : valueBytes)
   return size + varintSize(count)
 }
+
+/** The tally of `wire` and `held`, which keep only the header count; read right after `walk`. */
+const COUNT = { headers: 0, payload: 0, buffer() {} }
 
 /**
  * The Java client's upper bound of a record's size in a batch (`recordSizeUpperBound`).
  * @param {object} record
  * @returns {number} bytes, at least 24
  */
-const wire = (record) => sizeOf(record, 0, 0)
+const wire = (record) => walk(record, COUNT)
 
 /**
  * What the producer holds for a record: its wire size, 64, and 16 per header.
  * @param {object} record
  * @returns {number} bytes, at least 88
  */
-const held = (record) => sizeOf(record, HELD_RECORD, HELD_HEADER)
-
-/**
- * Adds the Buffers among a record's key, value and header values to `views`, as the encoder
- * writes them: an array header value is one header per element, a hole none.
- * @param {object} record
- * @param {Buffer[]} views
- * @returns {void}
- */
-const collectBuffers = ({ key, value, headers }, views) => {
-  if (Buffer.isBuffer(key)) {
-    views.push(key)
-  }
-  if (Buffer.isBuffer(value)) {
-    views.push(value)
-  }
-  if (headers != null) {
-    for (const name of Object.keys(headers)) {
-      const header = headers[name]
-      if (!Array.isArray(header)) {
-        if (Buffer.isBuffer(header)) {
-          views.push(header)
-        }
-        continue
-      }
-      for (let i = 0; i < header.length; i++) {
-        if (i in header && Buffer.isBuffer(header[i])) {
-          views.push(header[i])
-        }
-      }
-    }
-  }
-}
-
-/**
- * A record's share of its send's charge, released when the batch carrying it retires: its held
- * size without the bytes of its Buffers, which the send's shell pays for (see `chargeOf`).
- * @param {object} record
- * @returns {number}
- */
-const share = (record) => {
-  let size = held(record)
-  if (Buffer.isBuffer(record.key)) {
-    size -= record.key.length
-  }
-  if (Buffer.isBuffer(record.value)) {
-    size -= record.value.length
-  }
-  if (record.headers != null) {
-    const views = []
-    collectBuffers({ headers: record.headers }, views)
-    for (const view of views) {
-      size -= view.length
-    }
-  }
-  return size
-}
+const held = (record) => walk(record, COUNT) + HELD_RECORD + HELD_HEADER * COUNT.headers
 
 /**
  * Adds the bytes from `start` to `end` of a backing store to those this send's earlier views of it
@@ -196,14 +269,80 @@ const cover = (spans, start, end) => {
  * @returns {number}
  */
 const storeCharge = (stores, view) => {
-  const start = view.byteOffset
-  const end = start + view.length
-  const spans = stores.get(view.buffer)
+  const buffer = bufferOf.call(view)
+  const length = lengthOf.call(view)
+  const start = byteOffsetOf.call(view)
+  const end = start + length
+  const spans = stores.get(buffer)
   if (spans === undefined) {
-    stores.set(view.buffer, [start, end])
-    return view.buffer.byteLength - view.length
+    stores.set(buffer, [start, end])
+    return storeLength(buffer) - length
   }
   return -cover(spans, start, end)
+}
+
+/**
+ * A send's charge (see `chargeOf`), added up a record at a time: `add` reads each record once
+ * (`walk`) and leaves that record's wire size, share and key and value bytes on the charge.
+ */
+class SendCharge {
+  /** the charge of the records added so far, with the send's own 1536 */
+  total = SEND_CHARGE
+  /** the wire size of the record last added */
+  wire = 0
+  /** that record's share (see `share`) */
+  share = 0
+  /** the bytes of that record's key and value, which `batchSize` counts */
+  payload = 0
+  /** that record's header count */
+  headers = 0
+  #stores = 0
+  #buffered = 0
+  /** @type {Map<ArrayBufferLike, number[]>|null} by backing store, the bytes the send's views cover */
+  #covered = null
+
+  /** @returns {number} the part no batch releases: 1536, the stores and the bytes of its Buffers */
+  get shell() {
+    return SEND_CHARGE + this.#stores + this.#buffered
+  }
+
+  /**
+   * Adds one record, with its Buffers' backing stores.
+   * @param {object} record one the encoder accepts
+   * @returns {number} its held size (see `held`)
+   */
+  add(record) {
+    const buffered = this.#buffered
+    const stores = this.#stores
+    this.wire = walk(record, this)
+    const size = this.wire + HELD_RECORD + HELD_HEADER * this.headers
+    this.share = size - (this.#buffered - buffered)
+    this.total += size + this.#stores - stores
+    return size
+  }
+
+  /**
+   * Counts one Buffer of the record being added, and the bytes of its store it keeps alive.
+   * @param {Buffer} view
+   * @returns {void}
+   */
+  buffer(view) {
+    this.#covered ??= new Map()
+    this.#stores += storeCharge(this.#covered, view)
+    this.#buffered += lengthOf.call(view)
+  }
+}
+
+/**
+ * A record's share of its send's charge, released when the batch carrying it retires: its held
+ * size without the bytes of its Buffers, which the send's shell pays for (see `chargeOf`).
+ * @param {object} record
+ * @returns {number}
+ */
+const share = (record) => {
+  const charge = new SendCharge()
+  charge.add(record)
+  return charge.share
 }
 
 /**
@@ -225,59 +364,103 @@ const storeCharge = (stores, view) => {
  * @throws {KafkaJSRecordTooLargeError} for a record whose held size alone is above `limit`
  */
 const chargeOf = (topicMessages, limit) => {
-  let total = SEND_CHARGE
-  let stores = 0
-  let buffered = 0
-  /** @type {Map<ArrayBufferLike, number[]>|null} by backing store, the bytes the send's views cover */
-  let covered = null
-  /** @type {Buffer[]} the Buffers of the record being charged */
-  const views = []
+  const charge = new SendCharge()
   for (const { topic, messages } of topicMessages) {
     for (const message of messages) {
-      const size = held(message)
+      const size = charge.add(message)
       if (size > limit) {
         throw new KafkaJSRecordTooLargeError(
           `A record of ${size} bytes for topic "${topic}" can never fit in bufferMemory (${limit} bytes)`,
           { reason: 'bufferMemory', scope: 'record', size, limit, topic }
         )
       }
-      total += size
-      collectBuffers(message, views)
-      for (const view of views) {
-        covered ??= new Map()
-        const charge = storeCharge(covered, view)
-        stores += charge
-        total += charge
-        buffered += view.length
-      }
-      views.length = 0
-      if (total > limit) {
-        return { total, shell: 0 }
+      if (charge.total > limit) {
+        return { total: charge.total, shell: 0 }
       }
     }
   }
-  return { total, shell: SEND_CHARGE + stores + buffered }
+  return { total: charge.total, shell: charge.shell }
 }
 
 /**
- * The Buffer a send keeps for a key, value or header value: the caller's own, as in 2.2.4, so its
- * bytes still reach the wire if the caller changes them, unless it is a small view over a large
- * backing store (above 16 KiB and above 16 times the view), which is copied into a store of its
- * own size so the send does not keep the large one alive. Anything else is returned as it is.
- * @param {*} field
- * @returns {*}
+ * @param {Buffer} view
+ * @returns {boolean} whether it is a small view over a large backing store: one above 16 KiB and
+ *   above 16 times the view, which a send copies so as not to keep the store alive
  */
-const ownedBuffer = (field) => {
-  if (!Buffer.isBuffer(field)) {
-    return field
+const pinsStore = (view) => {
+  const byteLength = storeLength(bufferOf.call(view))
+  return byteLength > COPY_STORES_ABOVE && byteLength > COPY_STORES_TIMES * lengthOf.call(view)
+}
+
+/**
+ * The copy of one send's Buffers that would pin a large store (`pinsStore`). While the send's own
+ * records are built, `note` remembers each such Buffer by the own container and key it was put
+ * at, with its length read once; `copy` then copies them all into one store of the sum of those
+ * lengths and puts each one's slice in its place. Every other Buffer stays the caller's own, as in
+ * 2.2.4, so its bytes still reach the wire if the caller changes them; a send with nothing to copy
+ * allocates no store. The bytes are captured after every record of the send has been read, with
+ * intrinsics only: no method or iterator of the caller runs during the copy.
+ *
+ * The store is held only through the slices in the send's records, which cover it whole, so
+ * `chargeOf` charges it no excess; it may be collected before the send's charge is released when
+ * the records still held carry no slice of it. Keeping any slice (a record kept by a custom
+ * partitioner or from a delivery error, or the slice passed again in another send) keeps the whole
+ * store alive; a later send that carries such a slice unchanged is charged the bytes of the store
+ * it does not show. A send that cannot fit is still refused, but which record the error names and
+ * the size it reports can differ from a copy per view.
+ */
+class SendCopy {
+  /** @type {Array<object|string|number|Buffer>|null} flat slots: container, key, view, length */
+  #slots = null
+  #bytes = 0
+
+  /**
+   * Remembers `container[key]` for the copy when it is a Buffer that pins a large store.
+   * @param {object} container the producer's own record, header object or header-value array
+   * @param {string|number} key
+   * @returns {void}
+   */
+  note(container, key) {
+    const view = container[key]
+    if (!isGenuineBuffer(view)) {
+      return
+    }
+    const owned = ownedBuffer(view)
+    if (!isReadableView(owned) || !pinsStore(owned)) {
+      container[key] = owned
+      return
+    }
+    const length = lengthOf.call(owned)
+    this.#slots ??= []
+    this.#slots.push(container, key, owned, length)
+    this.#bytes += length
   }
-  const { byteLength } = field.buffer
-  if (byteLength <= COPY_STORES_ABOVE || byteLength <= COPY_STORES_TIMES * field.length) {
-    return field
+
+  /**
+   * Copies every remembered Buffer into one store and puts its slice in its place.
+   * @returns {void}
+   * @throws {KafkaJSNonRetriableError} when a Buffer's length changed since it was remembered
+   */
+  copy() {
+    const slots = this.#slots
+    if (slots === null) {
+      return
+    }
+    const store = Buffer.allocUnsafeSlow(this.#bytes)
+    let offset = 0
+    for (let i = 0; i < slots.length; i += 4) {
+      const view = slots[i + 2]
+      const length = slots[i + 3]
+      if (lengthOf.call(view) !== length) {
+        throw new KafkaJSNonRetriableError('A Buffer changed size while its send was being read')
+      }
+      store.set(view, offset)
+      const slice = store.subarray(offset, offset + length)
+      OWNED_BUFFERS.add(slice)
+      slots[i][slots[i + 1]] = slice
+      offset += length
+    }
   }
-  const copy = Buffer.allocUnsafeSlow(field.length)
-  field.copy(copy)
-  return copy
 }
 
 /** `DefaultRecordBatch.RECORD_BATCH_OVERHEAD`: the header of a v2 record batch. */
@@ -286,8 +469,6 @@ const BATCH_OVERHEAD = 61
 const PARTITION_FRAMING = 16
 /** The wire size of a record with no key, an empty value and no header. */
 const EMPTY_RECORD = 24
-/** The codecs this client registers itself; a factory assigned later is the caller's plugin. */
-const BUILT_IN = { ...Codecs }
 
 /**
  * @param {*} text a client id, transactional id or topic name; null and absent count 0
@@ -336,16 +517,18 @@ const batchBytes = (records) => BATCH_OVERHEAD + recordsBytes(records)
 /**
  * The most `n` bytes of records can take once a built-in codec compressed them, from each codec's
  * own worst case; `n` for no compression, and for a codec the caller registered, whose bound is
- * unknown (the write-boundary guard catches what it adds).
+ * unknown (the write-boundary guard catches what it adds). A codec is built in when its factory
+ * is the one this client registered for those attribute bits.
  * @see https://github.com/madler/zlib/blob/v1.3.1/deflate.c (`deflateBound`, gzip wrapper)
  * @see https://github.com/facebook/zstd/blob/dev/lib/zstd.h (`ZSTD_COMPRESSBOUND`)
  * @see https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
  * @param {number} codec the request's `compression`, one of `Types`
  * @param {number} n uncompressed bytes
+ * @param {?Function} [factory] the codec factory a send pinned; absent, the registry's for `codec`
  * @returns {number}
  */
-const encodedBound = (codec, n) => {
-  if (Codecs[codec] === undefined || Codecs[codec] !== BUILT_IN[codec]) {
+const encodedBound = (codec, n, factory = Codecs[codec]) => {
+  if (factory == null || factory !== BUILT_IN[codec]) {
     return n
   }
   switch (codec) {
@@ -408,36 +591,39 @@ class RequestBudget {
   }
 
   /**
-   * @param {{ compression?: number, messages: object[], wire?: number }} batch `wire` is its
-   *   records' wire bytes, computed from `messages` when absent
+   * @param {{ compression?: number, codec?: ?Function, messages: object[], wire?: number }} batch
+   *   `codec` is its pinned codec factory; `wire` is its records' wire bytes, computed from
+   *   `messages` when absent
    * @returns {number} the planned bytes of the batch in a request, its topic's framing apart
    */
-  batchBytes({ compression, messages, wire: bytes = recordsBytes(messages) }) {
-    return PARTITION_FRAMING + BATCH_OVERHEAD + encodedBound(compression, bytes)
+  batchBytes({ compression, codec, messages, wire: bytes = recordsBytes(messages) }) {
+    return PARTITION_FRAMING + BATCH_OVERHEAD + encodedBound(compression, bytes, codec)
   }
 
   /**
    * The most wire bytes of records one batch of `topic` may carry for a request of that batch
    * alone to fit: the largest `R` whose plan, `framing + topicFraming + 16 + 61 +
    * encodedBound(codec, R)`, is at most `maxRequestSize`. Found by bisection over the monotone
-   * bound, and kept per codec and topic name length.
+   * bound, and kept per codec, whether it is built in, and topic name length.
    * @param {string} topic
    * @param {number} [codec]
+   * @param {?Function} [factory] the codec factory a send pinned; absent, the registry's for `codec`
    * @returns {number} Infinity without a limit; -1 when not even an empty batch fits
    */
-  chunkCapacity(topic, codec) {
+  chunkCapacity(topic, codec, factory = Codecs[codec]) {
     if (this.maxRequestSize === Infinity) {
       return Infinity
     }
     const fixed = this.#framing + topicFraming(topic) + PARTITION_FRAMING + BATCH_OVERHEAD
-    const key = `${codec}/${Codecs[codec] === BUILT_IN[codec]}/${fixed}`
+    const builtIn = factory != null && factory === BUILT_IN[codec]
+    const key = `${codec}/${builtIn}/${fixed}`
     let capacity = this.#capacities.get(key)
     if (capacity === undefined) {
       let low = -1
       let high = Math.max(-1, this.maxRequestSize - fixed)
       while (low < high) {
         const middle = Math.ceil((low + high) / 2)
-        if (fixed + encodedBound(codec, middle) <= this.maxRequestSize) {
+        if (fixed + encodedBound(codec, middle, factory) <= this.maxRequestSize) {
           low = middle
         } else {
           high = middle - 1
@@ -455,7 +641,11 @@ module.exports = {
   held,
   share,
   chargeOf,
+  SendCharge,
+  SendCopy,
+  isGenuineBuffer,
   ownedBuffer,
+  routingBuffer,
   varintSize,
   framing,
   topicFraming,

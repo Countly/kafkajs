@@ -11,6 +11,7 @@ const apiKeys = require('../../../protocol/requests/apiKeys')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { parse: parseProduce } = require('../../../protocol/requests/produce/partitionResults')
 const { createFakeCluster } = require('../../__tests__/fixtures/fakeCluster')
+const { batchesOf, sentRecords, takeSent } = require('../../__tests__/fixtures/bufferHarness')
 const { createGroupApiBroker } = require('../../../broker/__tests__/fixtures/groupApiHarness')
 const {
   KafkaJSApplicationRecoverableError,
@@ -115,6 +116,15 @@ const microtasks = async () => {
   }
 }
 
+/** A record's value as a broker reads it, as text; `null` for a null value. */
+const textOf = ({ value }) => (value === null ? null : value.toString())
+
+/** Every hand-off's values, its batches' records in order, as a broker reads them. */
+const valuesOf = async (calls) =>
+  (await Promise.all(calls.map(sentRecords))).map((batches) =>
+    batches.flatMap(({ records }) => records.map(textOf))
+  )
+
 /** `count` one-record messages for `partition`, values `<prefix>-<n>`. */
 const records = (partition, prefix, count = 1) =>
   Array.from({ length: count }, (_, index) => ({ partition, value: `${prefix}-${index}` }))
@@ -147,8 +157,10 @@ const createAccumulator = ({
   deadline,
 } = {}) => {
   const calls = []
+  const taken = []
   const answer = async (request) => {
     calls.push(request)
+    taken.push(takeSent(request))
     return request.batches.map(({ topic, partition: id, settlers }) => {
       const metadata = { topicName: topic, partition: id, errorCode: 0, baseOffset: '100' }
       settlers.forEach((settler) => settler.resolve(metadata))
@@ -165,19 +177,33 @@ const createAccumulator = ({
     leaderOf,
     deadline,
   })
-  /** The values of each call's batches. */
-  const sent = () =>
-    calls.map(({ batches }) =>
-      batches.map(({ topic, partition: id, messages }) => ({
-        [`${topic}/${id}`]: messages.map(({ value }) => value),
+  /** The values of each call's batches, taken at the hand-off, as a broker reads them. */
+  const sent = async () =>
+    (await Promise.all(taken.map(({ read }) => read()))).map((batches) =>
+      batches.map(({ topic, partition: id, records }) => ({
+        [`${topic}/${id}`]: records.map(textOf),
       }))
     )
   return { accumulator, calls, sent, partition }
 }
 
-/** A send of `messages` with the request-level options a `send()` passes. */
-const append = (accumulator, messages, { acks = -1, timeout = 30000, compression = 0 } = {}) =>
-  accumulator.append({ acks, timeout, compression, topicMessages: [{ topic: TOPIC, messages }] })
+/**
+ * A send of `messages` with the request-level options a `send()` passes; `startedAt` is the public
+ * call's time when it is earlier than now.
+ */
+const append = (
+  accumulator,
+  messages,
+  { acks = -1, timeout = 30000, compression = 0, startedAt, abortSignal } = {}
+) =>
+  accumulator.append({
+    acks,
+    timeout,
+    compression,
+    topicMessages: [{ topic: TOPIC, messages }],
+    startedAt,
+    abortSignal,
+  })
 
 /**
  * Runs an accumulator whose send path throws synchronously, in a child process, and reports where
@@ -216,10 +242,10 @@ const whereASendPathFailureGoes = ({ linger, batchSize }) => {
 
 /**
  * A producer over the fake cluster - one broker leading every partition, InitProducerId answered
- * with producer id 1000, transaction version 2 - whose accumulator takes its defaults unless
- * `linger` or `batchSize` is given.
+ * with producer id 1000, transaction version `level` (2 unless given) - whose accumulator lingers
+ * `LINGER` ms unless `linger` is given; `linger: undefined` takes the producer's own default.
  */
-const createLingeringProducer = ({ produce, partitions = 2, ...options } = {}) => {
+const createLingeringProducer = ({ produce, partitions = 2, level = 2, ...options } = {}) => {
   const cluster = createFakeCluster({
     partitions,
     produce: (request) => {
@@ -229,7 +255,7 @@ const createLingeringProducer = ({ produce, partitions = 2, ...options } = {}) =
     },
   })
   Object.assign(cluster.broker, {
-    finalizedFeatures: { 'transaction.version': { minVersionLevel: 0, maxVersionLevel: 2 } },
+    finalizedFeatures: { 'transaction.version': { minVersionLevel: 0, maxVersionLevel: level } },
     finalizedFeaturesEpoch: 1,
   })
   cluster.broker.endTxn.mockImplementation(async ({ producerEpoch }) => ({
@@ -241,23 +267,34 @@ const createLingeringProducer = ({ produce, partitions = 2, ...options } = {}) =
     logger: newLogger(),
     createPartitioner: () => () => 0,
     retry: { retries: 3, initialRetryTime: 10, maxRetryTime: 40, factor: 0 },
+    linger: LINGER,
     ...options,
   })
-  /** What each Produce request carried. */
-  const produced = () =>
+  /** What each Produce request carried, read now, without its records' content. */
+  const requested = () =>
     cluster.broker.produce.mock.calls.map(([request]) => ({
       acks: request.acks,
       compression: request.compression,
       producerId: request.producerId,
-      partitions: request.topicData.flatMap(({ partitions: written }) =>
-        written.map(({ partition, firstSequence, messages }) => ({
-          partition,
-          firstSequence,
-          values: messages.map(({ value }) => value),
-        }))
-      ),
+      partitions: batchesOf(request).map(({ partition, firstSequence }) => ({
+        partition,
+        firstSequence,
+      })),
     }))
-  return { cluster, producer, produced }
+  /** What each Produce request carried, taken now, its values as a broker reads them. */
+  const produced = async () => {
+    const requests = requested()
+    const taken = cluster.broker.produce.mock.calls.map(([request]) => takeSent(request))
+    const read = await Promise.all(taken.map(({ read: decode }) => decode()))
+    return requests.map(({ partitions, ...request }, index) => ({
+      ...request,
+      partitions: partitions.map((entry, at) => ({
+        ...entry,
+        values: read[index][at].records.map(textOf),
+      })),
+    }))
+  }
+  return { cluster, producer, requested, produced }
 }
 
 /**
@@ -323,18 +360,18 @@ describe('Producer > the accumulator', () => {
     })
 
     test('the records of several sends to one partition go out together, in arrival order, once linger has elapsed', async () => {
-      const { accumulator, sent } = createAccumulator()
+      const { accumulator, calls, sent } = createAccumulator()
 
       const first = append(accumulator, records(0, 'a', 2))
       const second = append(accumulator, records(0, 'b'))
       const third = append(accumulator, records(0, 'c'))
       await jest.advanceTimersByTimeAsync(LINGER - 1)
-      expect(sent()).toEqual([])
+      expect(calls).toEqual([])
       expect(jest.getTimerCount()).toBe(1)
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0', 'a-1', 'b-0', 'c-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0', 'a-1', 'b-0', 'c-0'] }]])
       const results = await settledWithin(Promise.all([first, second, third]))
       expect(results.map(([{ baseOffset }]) => baseOffset)).toEqual(['100', '102', '103'])
       expect(jest.getTimerCount()).toBe(0)
@@ -348,7 +385,7 @@ describe('Producer > the accumulator', () => {
       append(accumulator, records(0, 'b'))
       await jest.advanceTimersByTimeAsync(2)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0', 'b-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0', 'b-0'] }]])
     })
 
     test('each partition lingers on its own timer, and none is left once every batch went out', async () => {
@@ -360,11 +397,11 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(0)
       expect(jest.getTimerCount()).toBe(2)
       await jest.advanceTimersByTimeAsync(2)
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
 
       await jest.advanceTimersByTimeAsync(3)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }], [{ [`${TOPIC}/1`]: ['b-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }], [{ [`${TOPIC}/1`]: ['b-0'] }]])
       expect(jest.getTimerCount()).toBe(0)
     })
 
@@ -375,7 +412,7 @@ describe('Producer > the accumulator', () => {
       append(accumulator, [{ partition: 0, value: 'v2-' }])
       await jest.advanceTimersByTimeAsync(0)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['v1', 'v2-'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['v1', 'v2-'] }]])
       expect(jest.getTimerCount()).toBe(0)
     })
 
@@ -385,11 +422,11 @@ describe('Producer > the accumulator', () => {
       append(accumulator, [{ partition: 0, value: 'aaaa' }])
       append(accumulator, [{ partition: 0, value: 'bbbb' }])
       await jest.advanceTimersByTimeAsync(0)
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['aaaa'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['aaaa'] }]])
 
       await jest.advanceTimersByTimeAsync(LINGER)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['aaaa'] }], [{ [`${TOPIC}/0`]: ['bbbb'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['aaaa'] }], [{ [`${TOPIC}/0`]: ['bbbb'] }]])
     })
 
     test('a send larger than batchSize goes out on its own and is never split', async () => {
@@ -399,7 +436,7 @@ describe('Producer > the accumulator', () => {
       append(accumulator, records(0, 'large', 3))
       await jest.advanceTimersByTimeAsync(0)
 
-      expect(sent()).toEqual([
+      expect(await sent()).toEqual([
         [{ [`${TOPIC}/0`]: ['a'] }],
         [{ [`${TOPIC}/0`]: ['large-0', 'large-1', 'large-2'] }],
       ])
@@ -417,11 +454,11 @@ describe('Producer > the accumulator', () => {
         append(accumulator, records(0, 'a'))
         append(accumulator, records(0, 'b'), options)
         await jest.advanceTimersByTimeAsync(0)
-        expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+        expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
 
         await jest.advanceTimersByTimeAsync(LINGER)
 
-        expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }], [{ [`${TOPIC}/0`]: ['b-0'] }]])
+        expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }], [{ [`${TOPIC}/0`]: ['b-0'] }]])
         expect(calls[1]).toEqual(
           expect.objectContaining({ acks: -1, timeout: 30000, compression: 0, ...options })
         )
@@ -490,7 +527,7 @@ describe('Producer > the accumulator', () => {
       ])
       await jest.advanceTimersByTimeAsync(0)
 
-      expect(sent()).toEqual([
+      expect(await sent()).toEqual([
         [{ [`${TOPIC}/0`]: ['a'] }],
         [
           { [`${TOPIC}/0`]: ['bbbbbb'] },
@@ -510,12 +547,12 @@ describe('Producer > the accumulator', () => {
         { partition: 2, value: 'c' },
       ])
       await jest.advanceTimersByTimeAsync(0)
-      expect(sent()).toEqual([[{ [`${TOPIC}/1`]: ['bbbbbb'] }, { [`${TOPIC}/2`]: ['c'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/1`]: ['bbbbbb'] }, { [`${TOPIC}/2`]: ['c'] }]])
       expect(jest.getTimerCount()).toBe(1)
 
       await jest.advanceTimersByTimeAsync(LINGER)
 
-      expect(sent()).toEqual([
+      expect(await sent()).toEqual([
         [{ [`${TOPIC}/1`]: ['bbbbbb'] }, { [`${TOPIC}/2`]: ['c'] }],
         [{ [`${TOPIC}/0`]: ['a'] }],
       ])
@@ -533,7 +570,7 @@ describe('Producer > the accumulator', () => {
         const sending = append(accumulator, records(0, 'a'))
         await microtasks()
 
-        expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+        expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
         expect(jest.getTimerCount()).toBe(0)
         await expect(sending).resolves.toEqual([expect.objectContaining({ baseOffset: '100' })])
       })
@@ -545,7 +582,7 @@ describe('Producer > the accumulator', () => {
         append(accumulator, records(1, 'b'))
         await microtasks()
 
-        expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }]])
+        expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }]])
         expect(jest.getTimerCount()).toBe(0)
       })
 
@@ -566,7 +603,7 @@ describe('Producer > the accumulator', () => {
           all.mockRestore()
         }
         expect(calls).toHaveLength(1)
-        expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }]])
+        expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }]])
       })
 
       test('flush() with nothing pending settles at once and calls the send path never', async () => {
@@ -592,10 +629,7 @@ describe('Producer > the accumulator', () => {
             settlers.forEach((settler) => settler.resolve({ partition, baseOffset: '0' }))
           )
         })
-        const values = () =>
-          calls.map(({ batches }) =>
-            batches.flatMap(({ messages }) => messages.map(({ value }) => value))
-          )
+        const values = () => valuesOf(calls)
         return { answer, sendPartitioned, values }
       }
 
@@ -609,13 +643,13 @@ describe('Producer > the accumulator', () => {
         await jest.advanceTimersByTimeAsync(LINGER * 3)
         append(accumulator, records(0, 'c'))
         await jest.advanceTimersByTimeAsync(0)
-        expect(values()).toEqual([['a-0']])
+        expect(await values()).toEqual([['a-0']])
         expect(jest.getTimerCount()).toBe(0)
 
         answer.resolve()
         await jest.advanceTimersByTimeAsync(0)
 
-        expect(values()).toEqual([['a-0'], ['b-0', 'c-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0', 'c-0']])
       })
 
       test('with linger: 0, the sends behind a partition’s batch in flight merge into one batch, arming no timer', async () => {
@@ -633,13 +667,13 @@ describe('Producer > the accumulator', () => {
         await microtasks()
         append(accumulator, records(0, 'c'))
         await microtasks()
-        expect(values()).toEqual([['a-0']])
+        expect(await values()).toEqual([['a-0']])
         expect(jest.getTimerCount()).toBe(0)
 
         answer.resolve()
         await microtasks()
 
-        expect(values()).toEqual([['a-0'], ['b-0', 'c-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0', 'c-0']])
         expect(jest.getTimerCount()).toBe(0)
       })
 
@@ -658,7 +692,7 @@ describe('Producer > the accumulator', () => {
         append(accumulator, [{ partition: 0, value: 'ccc' }])
         await jest.advanceTimersByTimeAsync(0)
 
-        expect(values()).toEqual([['a'], ['bbb', 'ccc']])
+        expect(await values()).toEqual([['a'], ['bbb', 'ccc']])
       })
 
       test('a partition with no batch in flight is not held', async () => {
@@ -670,7 +704,7 @@ describe('Producer > the accumulator', () => {
         append(accumulator, records(1, 'b'))
         await jest.advanceTimersByTimeAsync(LINGER)
 
-        expect(values()).toEqual([['a-0'], ['b-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0']])
       })
 
       test('a held batch with a delivery deadline goes on at that deadline, its partition’s batch still in flight', async () => {
@@ -685,42 +719,33 @@ describe('Producer > the accumulator', () => {
         await jest.advanceTimersByTimeAsync(LINGER + 1)
         append(accumulator, records(0, 'b'))
         await jest.advanceTimersByTimeAsync(49)
-        expect(values()).toEqual([['a-0']])
+        expect(await values()).toEqual([['a-0']])
 
         await jest.advanceTimersByTimeAsync(1)
 
-        expect(values()).toEqual([['a-0'], ['b-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0']])
         expect(sendPartitioned.mock.calls[1][0].batches[0].createdAt).toBe(LINGER + 1)
         expect(jest.getTimerCount()).toBe(0)
       })
 
       test('a held batch an older send joins goes on at that send’s deadline', async () => {
         const { sendPartitioned, values } = heldFirstCall()
-        const gate = deferred()
-        const partition = jest.fn(async (send) => {
-          if (send.records[0].messages[0].value === 'c-0') {
-            await gate.promise
-          }
-          return byMessage(send)
-        })
         const { accumulator } = createAccumulator({
           sendPartitioned,
-          partition,
           holds: () => true,
           deadline: 50,
         })
 
-        append(accumulator, records(0, 'c'))
         append(accumulator, records(0, 'a'))
         await jest.advanceTimersByTimeAsync(LINGER + 1)
         append(accumulator, records(0, 'b'))
         await jest.advanceTimersByTimeAsync(LINGER + 1)
-        gate.resolve()
+        append(accumulator, records(0, 'c'), { startedAt: 0 })
         await jest.advanceTimersByTimeAsync(37)
-        expect(values()).toEqual([['a-0']])
+        expect(await values()).toEqual([['a-0']])
         await jest.advanceTimersByTimeAsync(1)
 
-        expect(values()).toEqual([['a-0'], ['b-0', 'c-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0', 'c-0']])
         expect(jest.getTimerCount()).toBe(0)
       })
 
@@ -739,10 +764,7 @@ describe('Producer > the accumulator', () => {
             throw new KafkaJSError('after the fact')
           }
         })
-        const values = () =>
-          calls.map(({ batches }) =>
-            batches.flatMap(({ messages }) => messages.map(({ value }) => value))
-          )
+        const values = () => valuesOf(calls)
         const { accumulator } = createAccumulator({
           sendPartitioned,
           holds: () => true,
@@ -755,12 +777,12 @@ describe('Producer > the accumulator', () => {
         await jest.advanceTimersByTimeAsync(LINGER * 2)
         append(accumulator, [{ partition: 0, value: 'cccc' }])
         await jest.advanceTimersByTimeAsync(LINGER * 2)
-        expect(values()).toEqual([['a'], ['bbb']])
+        expect(await values()).toEqual([['a'], ['bbb']])
 
         answer.resolve()
         await jest.advanceTimersByTimeAsync(0)
 
-        expect(values()).toEqual([['a'], ['bbb'], ['cccc']])
+        expect(await values()).toEqual([['a'], ['bbb'], ['cccc']])
       })
 
       test('the partitions one answer releases go out together', async () => {
@@ -771,12 +793,12 @@ describe('Producer > the accumulator', () => {
         await jest.advanceTimersByTimeAsync(LINGER + 1)
         append(accumulator, [...records(0, 'c'), ...records(1, 'd')])
         await jest.advanceTimersByTimeAsync(LINGER * 2)
-        expect(values()).toEqual([['a-0', 'b-0']])
+        expect(await values()).toEqual([['a-0', 'b-0']])
 
         answer.resolve()
         await jest.advanceTimersByTimeAsync(0)
 
-        expect(values()).toEqual([
+        expect(await values()).toEqual([
           ['a-0', 'b-0'],
           ['c-0', 'd-0'],
         ])
@@ -794,10 +816,7 @@ describe('Producer > the accumulator', () => {
             settlers.forEach((settler) => settler.resolve({ partition, baseOffset: '0' }))
           )
         })
-        const values = () =>
-          calls.map(({ batches }) =>
-            batches.flatMap(({ messages }) => messages.map(({ value }) => value))
-          )
+        const values = () => valuesOf(calls)
         const { accumulator } = createAccumulator({ sendPartitioned, holds: () => true })
 
         append(accumulator, records(0, 'a'))
@@ -808,12 +827,12 @@ describe('Producer > the accumulator', () => {
         await jest.advanceTimersByTimeAsync(0)
         append(accumulator, records(0, 'c'))
         await jest.advanceTimersByTimeAsync(LINGER + 1)
-        expect(values()).toEqual([['a-0'], ['b-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0']])
 
         answers[1]()
         await jest.advanceTimersByTimeAsync(0)
 
-        expect(values()).toEqual([['a-0'], ['b-0'], ['c-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0'], ['c-0']])
         answers[2]()
       })
 
@@ -837,7 +856,7 @@ describe('Producer > the accumulator', () => {
         append(accumulator, records(0, 'c'))
         await jest.advanceTimersByTimeAsync(50)
 
-        expect(values()).toEqual([['a-0'], ['b-0'], ['c-0']])
+        expect(await values()).toEqual([['a-0'], ['b-0'], ['c-0']])
       })
     })
 
@@ -870,7 +889,7 @@ describe('Producer > the accumulator', () => {
       append(accumulator, records(1, 'b'))
       await jest.advanceTimersByTimeAsync(0)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/1`]: ['b-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/1`]: ['b-0'] }]])
       expect(jest.getTimerCount()).toBe(1)
     })
 
@@ -921,7 +940,7 @@ describe('Producer > the accumulator', () => {
 
       const flushed = settledFlag(accumulator.flush())
 
-      expect(sent()).toEqual([
+      expect(await sent()).toEqual([
         [{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }],
         [{ [`${OTHER_TOPIC}/0`]: ['c-0'] }],
       ])
@@ -932,20 +951,12 @@ describe('Producer > the accumulator', () => {
     })
 
     test('a batch’s delivery deadline counts from the earliest send in it', async () => {
-      const held = deferred()
-      const partition = jest.fn(async (send) => {
-        if (send.records[0].messages[0].value === 'a-0') {
-          await held.promise
-        }
-        return byMessage(send)
-      })
-      const { accumulator, calls } = createAccumulator({ linger: 10, partition })
+      const { accumulator, calls } = createAccumulator({ linger: 10 })
 
-      append(accumulator, records(0, 'a'))
       await jest.advanceTimersByTimeAsync(2)
       append(accumulator, records(0, 'b'))
       await jest.advanceTimersByTimeAsync(1)
-      held.resolve()
+      append(accumulator, records(0, 'a'), { startedAt: 0 })
       await jest.advanceTimersByTimeAsync(10)
 
       expect(calls).toHaveLength(1)
@@ -961,28 +972,13 @@ describe('Producer > the accumulator', () => {
     })
 
     describe('an older send that joins a lingering batch late', () => {
-      /** A partition callback that waits for `held` before assigning the records of `a-0`. */
-      const lateFirst = (held) =>
-        jest.fn(async (send) => {
-          if (send.records[0].messages[0].value === 'a-0') {
-            await held.promise
-          }
-          return byMessage(send)
-        })
-
       test('brings the batch’s timer forward to its own delivery deadline', async () => {
-        const held = deferred()
-        const { accumulator, calls } = createAccumulator({
-          linger: 100,
-          deadline: 80,
-          partition: lateFirst(held),
-        })
+        const { accumulator, calls } = createAccumulator({ linger: 100, deadline: 80 })
 
-        append(accumulator, records(0, 'a'))
         await jest.advanceTimersByTimeAsync(20)
         append(accumulator, records(0, 'b'))
         await jest.advanceTimersByTimeAsync(30)
-        held.resolve()
+        append(accumulator, records(0, 'a'), { startedAt: 0 })
         await jest.advanceTimersByTimeAsync(29)
         expect(calls).toHaveLength(0)
         await jest.advanceTimersByTimeAsync(1)
@@ -992,18 +988,12 @@ describe('Producer > the accumulator', () => {
       })
 
       test('does not restart the batch’s linger', async () => {
-        const held = deferred()
-        const { accumulator, calls } = createAccumulator({
-          linger: 50,
-          deadline: 1000,
-          partition: lateFirst(held),
-        })
+        const { accumulator, calls } = createAccumulator({ linger: 50, deadline: 1000 })
 
-        append(accumulator, records(0, 'a'))
         await jest.advanceTimersByTimeAsync(20)
         append(accumulator, records(0, 'b'))
         await jest.advanceTimersByTimeAsync(10)
-        held.resolve()
+        append(accumulator, records(0, 'a'), { startedAt: 0 })
         await jest.advanceTimersByTimeAsync(39)
         expect(calls).toHaveLength(0)
         await jest.advanceTimersByTimeAsync(1)
@@ -1044,7 +1034,7 @@ describe('Producer > the accumulator', () => {
       const answer = deferred()
       const calls = []
       const sendPartitioned = jest.fn(async (request) => {
-        calls.push(request)
+        calls.push(takeSent(request))
         if (calls.length === 1) {
           await answer.promise
         }
@@ -1052,13 +1042,15 @@ describe('Producer > the accumulator', () => {
           settlers.forEach((settler) => settler.resolve({ partition, baseOffset: '0' }))
         )
       })
-      const values = () =>
-        calls.map(({ batches }) => batches.map(({ messages }) => messages[0].value))
+      const values = async () =>
+        (await Promise.all(calls.map(({ read }) => read()))).map((batches) =>
+          batches.map(({ records }) => textOf(records[0]))
+        )
       return { answer, sendPartitioned, values }
     }
 
     test('batches of partitions one broker leads, made 1 ms apart, leave in one hand-off and leave no timer', async () => {
-      const { accumulator, sent } = createAccumulator({
+      const { accumulator, calls, sent } = createAccumulator({
         linger: MERGE_LINGER,
         leaderOf: ledByOne({ 0: 1, 1: 1 }),
       })
@@ -1067,11 +1059,11 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(1, 'b'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 2)
-      expect(sent()).toEqual([])
+      expect(calls).toEqual([])
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0'), batchOf(1, 'b-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0'), batchOf(1, 'b-0')]])
       expect(jest.getTimerCount()).toBe(0)
     })
 
@@ -1085,12 +1077,12 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(1, 'b'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(sent()).toEqual([[batchOf(0, 'a-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')]])
       expect(jest.getTimerCount()).toBe(1)
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
     })
 
     test.each([
@@ -1107,11 +1099,11 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(1, 'b'), options)
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(sent()).toEqual([[batchOf(0, 'a-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')]])
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
     })
 
     test('six partitions on three brokers, sent 1 ms apart, leave in three hand-offs', async () => {
@@ -1126,7 +1118,7 @@ describe('Producer > the accumulator', () => {
       }
       await jest.advanceTimersByTimeAsync(MERGE_LINGER)
 
-      expect(sent()).toEqual([
+      expect(await sent()).toEqual([
         [batchOf(0, 'p0-0'), batchOf(3, 'p3-0')],
         [batchOf(1, 'p1-0'), batchOf(4, 'p4-0')],
         [batchOf(2, 'p2-0'), batchOf(5, 'p5-0')],
@@ -1135,7 +1127,7 @@ describe('Producer > the accumulator', () => {
     })
 
     test('a batch whose linger has run out when another expires takes its broker’s waiting batches too', async () => {
-      const { accumulator, sent } = createAccumulator({
+      const { accumulator, calls, sent } = createAccumulator({
         linger: MERGE_LINGER,
         leaderOf: ledByOne({ 0: 1, 1: 2, 2: 2 }),
       })
@@ -1147,11 +1139,11 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(2, 'c'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 2)
-      expect(sent()).toEqual([])
+      expect(calls).toEqual([])
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0'), batchOf(1, 'b-0'), batchOf(2, 'c-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0'), batchOf(1, 'b-0'), batchOf(2, 'c-0')]])
       expect(jest.getTimerCount()).toBe(0)
     })
 
@@ -1166,11 +1158,11 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(2, 'c'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')], [batchOf(2, 'c-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')], [batchOf(2, 'c-0')]])
     })
 
     test('a held batch whose linger has run out when another expires takes no other batch with it', async () => {
@@ -1183,7 +1175,7 @@ describe('Producer > the accumulator', () => {
       })
       append(accumulator, records(1, 'x'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER)
-      expect(values()).toEqual([['x-0']])
+      expect(await values()).toEqual([['x-0']])
 
       // w and y fall due together; y is held behind x, and z, led by y's broker, is not due
       append(accumulator, records(0, 'w'))
@@ -1191,18 +1183,18 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(2, 'z'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(values()).toEqual([['x-0'], ['w-0']])
+      expect(await values()).toEqual([['x-0'], ['w-0']])
 
       await jest.advanceTimersByTimeAsync(1)
-      expect(values()).toEqual([['x-0'], ['w-0'], ['z-0']])
+      expect(await values()).toEqual([['x-0'], ['w-0'], ['z-0']])
 
       answer.resolve()
       await jest.advanceTimersByTimeAsync(0)
-      expect(values()).toEqual([['x-0'], ['w-0'], ['z-0'], ['y-0']])
+      expect(await values()).toEqual([['x-0'], ['w-0'], ['z-0'], ['y-0']])
     })
 
     test('a merged partition starts a fresh batch on its own linger', async () => {
-      const { accumulator, sent } = createAccumulator({
+      const { accumulator, calls, sent } = createAccumulator({
         linger: MERGE_LINGER,
         leaderOf: ledByOne({ 0: 1, 1: 1 }),
       })
@@ -1210,14 +1202,14 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(1, 'b'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(sent()).toHaveLength(1)
+      expect(calls).toHaveLength(1)
 
       append(accumulator, records(1, 'c'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(sent()).toHaveLength(1)
+      expect(calls).toHaveLength(1)
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0'), batchOf(1, 'b-0')], [batchOf(1, 'c-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0'), batchOf(1, 'b-0')], [batchOf(1, 'c-0')]])
     })
 
     test('without a leaderOf, batches never merge', async () => {
@@ -1228,7 +1220,7 @@ describe('Producer > the accumulator', () => {
       append(accumulator, records(1, 'b'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
     })
 
     test('batches of two topics one broker leads leave together, and a batch of another broker stays', async () => {
@@ -1244,7 +1236,7 @@ describe('Producer > the accumulator', () => {
       appendTo(accumulator, TOPIC, 1, 'd')
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 3)
 
-      expect(sent()).toEqual([
+      expect(await sent()).toEqual([
         [batchOf(0, 'a-0'), batchOf(0, 'b-0', OTHER_TOPIC), batchOf(1, 'd-0')],
       ])
       expect(leaderOf.mock.calls).toEqual([
@@ -1256,7 +1248,7 @@ describe('Producer > the accumulator', () => {
 
       await jest.advanceTimersByTimeAsync(2)
 
-      expect(sent()[1]).toEqual([batchOf(1, 'c-0', OTHER_TOPIC)])
+      expect((await sent())[1]).toEqual([batchOf(1, 'c-0', OTHER_TOPIC)])
     })
 
     test('the leader of a waiting batch is read once, when its timer is armed, and the merge goes by that answer', async () => {
@@ -1276,7 +1268,7 @@ describe('Producer > the accumulator', () => {
         [TOPIC, 0],
         [TOPIC, 1],
       ])
-      expect(sent()).toEqual([[batchOf(0, 'a-0'), { [`${TOPIC}/1`]: ['b-0', 'c-0'] }]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0'), { [`${TOPIC}/1`]: ['b-0', 'c-0'] }]])
     })
 
     test.each([
@@ -1290,7 +1282,7 @@ describe('Producer > the accumulator', () => {
       append(accumulator, records(0, 'a'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')]])
       expect(leaderOf).not.toHaveBeenCalled()
     })
 
@@ -1304,7 +1296,7 @@ describe('Producer > the accumulator', () => {
       })
       append(accumulator, records(1, 'x'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER)
-      expect(values()).toEqual([['x-0']])
+      expect(await values()).toEqual([['x-0']])
 
       append(accumulator, records(0, 'a'))
       await jest.advanceTimersByTimeAsync(1)
@@ -1312,13 +1304,13 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
 
       // partition 0's linger ran out: partition 1 is led by the same broker but is held
-      expect(values()).toEqual([['x-0'], ['a-0']])
+      expect(await values()).toEqual([['x-0'], ['a-0']])
       expect(jest.getTimerCount()).toBe(1)
 
       answer.resolve()
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(values()).toEqual([['x-0'], ['a-0'], ['y-0']])
+      expect(await values()).toEqual([['x-0'], ['a-0'], ['y-0']])
     })
 
     test('a held batch whose linger runs out does not send its broker’s other batches early', async () => {
@@ -1337,14 +1329,14 @@ describe('Producer > the accumulator', () => {
 
       // y's linger runs out at 100 while x is still in flight: a muted partition makes nothing ready
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 10 + 5)
-      expect(values()).toEqual([['x-0']])
+      expect(await values()).toEqual([['x-0']])
 
       await jest.advanceTimersByTimeAsync(MERGE_LINGER)
-      expect(values()).toEqual([['x-0'], ['z-0']])
+      expect(await values()).toEqual([['x-0'], ['z-0']])
 
       answer.resolve()
       await jest.advanceTimersByTimeAsync(0)
-      expect(values()).toEqual([['x-0'], ['z-0'], ['y-0']])
+      expect(await values()).toEqual([['x-0'], ['z-0'], ['y-0']])
     })
 
     test.each([
@@ -1369,7 +1361,7 @@ describe('Producer > the accumulator', () => {
 
         await jest.advanceTimersByTimeAsync(MERGE_LINGER - 2)
 
-        expect(values()).toEqual([['x-0'], order.map((name) => `${name}-0`)])
+        expect(await values()).toEqual([['x-0'], order.map((name) => `${name}-0`)])
         answer.resolve()
       }
     )
@@ -1393,11 +1385,11 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(1)
       append(accumulator, records(1, 'b'))
       await jest.advanceTimersByTimeAsync(MERGE_LINGER - 1)
-      expect(sent()).toEqual([[batchOf(0, 'a-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')]])
 
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
+      expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
     })
 
     test.each([
@@ -1420,7 +1412,7 @@ describe('Producer > the accumulator', () => {
         const second = append(accumulator, records(1, 'b'))
         await jest.advanceTimersByTimeAsync(MERGE_LINGER)
 
-        expect(sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
+        expect(await sent()).toEqual([[batchOf(0, 'a-0')], [batchOf(1, 'b-0')]])
         await expect(Promise.all([first, second])).resolves.toHaveLength(2)
       }
     )
@@ -1483,6 +1475,108 @@ describe('Producer > the accumulator', () => {
       later.resolve()
 
       await expect(settledWithin(sent)).rejects.toBe(failures[0])
+    })
+
+    /**
+     * A send path that settles each batch by its partition: `resolve` partitions get metadata
+     * (undefined for `acks: 0`), the others are rejected with `errors[partition]`.
+     */
+    const settleBy =
+      ({ resolve = [], errors = {} }) =>
+      async ({ acks, batches }) => {
+        for (const { partition, settlers } of batches) {
+          const metadata = acks === 0 ? undefined : { partition, baseOffset: '0' }
+          for (const settler of settlers) {
+            if (resolve.includes(partition)) settler.resolve(metadata)
+            else settler.reject(errors[partition])
+          }
+        }
+      }
+
+    test('a send with one acknowledged batch and one never-written batch rejects with outcome unknown and the batch error as cause', async () => {
+      const unsent = new KafkaJSDeliveryTimeout('deadline', { outcome: 'unsent' })
+      const { accumulator } = createAccumulator({
+        sendPartitioned: jest.fn(settleBy({ resolve: [0], errors: { 1: unsent } })),
+      })
+
+      const sent = append(accumulator, [...records(0, 'a'), ...records(1, 'b')])
+      const error = await settledWithin(sent, LINGER).catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+      expect(error).not.toBe(unsent)
+      expect(error).toMatchObject({
+        name: 'KafkaJSDeliveryTimeout',
+        outcome: 'unknown',
+        message: 'Some records of this send may have been written: deadline',
+      })
+      expect(error.cause).toBe(unsent)
+      expect(unsent.outcome).toBe('unsent')
+    })
+
+    test('a send whose every batch failed unsent keeps outcome unsent', async () => {
+      const errors = {
+        0: new KafkaJSDeliveryTimeout('first', { outcome: 'unsent' }),
+        1: new KafkaJSDeliveryTimeout('second', { outcome: 'unsent' }),
+      }
+      const { accumulator } = createAccumulator({ sendPartitioned: jest.fn(settleBy({ errors })) })
+
+      const sent = append(accumulator, [...records(0, 'a'), ...records(1, 'b')])
+
+      await expect(settledWithin(sent, LINGER)).rejects.toBe(errors[0])
+      expect(errors[0].outcome).toBe('unsent')
+    })
+
+    test('two sends sharing a never-written batch: only the one with an acknowledged batch gets a relabelled error, and the batch error is unchanged', async () => {
+      const unsent = new KafkaJSDeliveryTimeout('deadline', { outcome: 'unsent' })
+      const settle = settleBy({ resolve: [1], errors: { 0: unsent } })
+      const shared = []
+      const sendPartitioned = jest.fn((request) => {
+        const batches = request.batches.filter(({ partition }) => partition === 0)
+        shared.push(takeSent({ batches }))
+        return settle(request)
+      })
+      const { accumulator } = createAccumulator({ sendPartitioned })
+
+      const written = append(accumulator, [...records(0, 'a'), ...records(1, 'b')])
+      const unwritten = append(accumulator, records(0, 'c'))
+      const [partly, never] = await settledWithin(
+        Promise.all([written.catch((e) => e), unwritten.catch((e) => e)]),
+        LINGER
+      )
+
+      const read = (await Promise.all(shared.map((sent) => sent.read()))).flat()
+      expect(read.map(({ records }) => records.map(textOf))).toEqual([['a-0', 'c-0']])
+      expect(partly).toBeInstanceOf(KafkaJSDeliveryTimeout)
+      expect(partly).toMatchObject({ outcome: 'unknown' })
+      expect(partly.cause).toBe(unsent)
+      expect(never).toBe(unsent)
+      expect(unsent.outcome).toBe('unsent')
+    })
+
+    test('an acks 0 batch counts as written', async () => {
+      const unsent = new KafkaJSDeliveryTimeout('deadline', { outcome: 'unsent' })
+      const { accumulator } = createAccumulator({
+        sendPartitioned: jest.fn(settleBy({ resolve: [0], errors: { 1: unsent } })),
+      })
+
+      const sent = append(accumulator, [...records(0, 'a'), ...records(1, 'b')], { acks: 0 })
+      const error = await settledWithin(sent, LINGER).catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+      expect(error).toMatchObject({ outcome: 'unknown' })
+      expect(error.cause).toBe(unsent)
+    })
+
+    test('a send whose only failed batch has no relabel rejects with that batch error object itself', async () => {
+      const refused = new KafkaJSNonRetriableError('refused')
+      const { accumulator } = createAccumulator({
+        sendPartitioned: jest.fn(settleBy({ resolve: [0], errors: { 1: refused } })),
+      })
+
+      const sent = append(accumulator, [...records(0, 'a'), ...records(1, 'b')])
+
+      await expect(settledWithin(sent, LINGER)).rejects.toBe(refused)
+      expect('outcome' in refused).toBe(false)
     })
 
     test('a send is settled once, whatever its batch’s settlers are told afterwards', async () => {
@@ -1579,7 +1673,7 @@ describe('Producer > the accumulator', () => {
       })
       await jest.advanceTimersByTimeAsync(LINGER)
 
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
       await expect(sending).resolves.toEqual([expect.objectContaining({ topicName: TOPIC })])
     })
   })
@@ -1624,7 +1718,7 @@ describe('Producer > the accumulator', () => {
       await expect(settledWithin(good)).resolves.toEqual([
         expect.objectContaining({ baseOffset: '100' }),
       ])
-      expect(sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
     })
 
     test('a send whose records are gone by the end of the check resolves [] at once, queueing nothing', async () => {
@@ -1720,32 +1814,40 @@ describe('Producer > the accumulator', () => {
       ['a linger of 0 hands the batch on from a queued microtask', { linger: 0, batchSize: 16384 }],
       ['a send that fills its batch hands it on from its own call', { linger: 5, batchSize: 1 }],
     ])(
-      '%s: the failure is an unhandled rejection, never an uncaught exception or a rejected append',
+      '%s: the failure rejects the append, never an uncaught exception or an unhandled rejection',
       (_, options) => {
-        expect(whereASendPathFailureGoes(options)).toEqual([
-          'unhandledRejection: send path failure',
-        ])
+        expect(whereASendPathFailureGoes(options)).toEqual(['append rejected: send path failure'])
       }
     )
 
     test.each([
-      ['batches that share their options', [{}, {}]],
-      ['batches of different options', [{ timeout: 1 }, { timeout: 2 }]],
-    ])('flush() rejects with that failure, for %s', async (_, optionSets) => {
-      jest.useFakeTimers({ now: 0 })
-      const failure = new Error('send path failure')
-      const { accumulator } = createAccumulator({
-        sendPartitioned: () => {
+      ['batches that share their options', [{}, {}], 1],
+      ['batches of different options', [{ timeout: 1 }, { timeout: 2 }], 2],
+    ])(
+      'flush() resolves and every send it carried rejects with that failure, for %s',
+      async (_, optionSets, handOffs) => {
+        jest.useFakeTimers({ now: 0, doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate'] })
+        const { watch, flushAll } = require('../../__tests__/fixtures/bufferHarness')
+        const failure = new Error('send path failure')
+        const sendPartitioned = jest.fn(() => {
           throw failure
-        },
-      })
-      optionSets.forEach((options, partition) =>
-        append(accumulator, records(partition, 'a'), options)
-      )
-      await jest.advanceTimersByTimeAsync(0)
+        })
+        const { accumulator } = createAccumulator({ sendPartitioned })
+        const sends = optionSets.map((options, partition) =>
+          watch(append(accumulator, records(partition, 'a'), options))
+        )
+        await flushAll()
 
-      await expect(settledWithin(accumulator.flush())).rejects.toBe(failure)
-    })
+        const flushed = watch(accumulator.flush())
+        await flushAll()
+
+        expect(flushed).toEqual({ state: 'fulfilled', value: undefined })
+        expect(sendPartitioned).toHaveBeenCalledTimes(handOffs)
+        expect(sends.map(({ state, value }) => [state, value])).toEqual(
+          optionSets.map(() => ['rejected', failure])
+        )
+      }
+    )
   })
 
   describe('a producer', () => {
@@ -1791,28 +1893,48 @@ describe('Producer > the accumulator', () => {
       ['an idempotent producer', undefined],
       ['an idempotent: false producer', false],
     ])('%s', (_, idempotent) => {
-      test('without linger or batchSize, sends wait 5 ms and go out together, batches up to 16384 bytes', async () => {
-        const { producer, produced } = createLingeringProducer({ idempotent })
+      test('without linger or batchSize, sends made in one turn go out together at once with no timer, batches up to 16384 bytes', async () => {
+        jest.useFakeTimers({ now: 0, doNotFake: ['queueMicrotask'] })
+        const { producer, requested, produced } = createLingeringProducer({
+          idempotent,
+          linger: undefined,
+        })
         await producer.connect()
 
         const sends = ['a', 'b'].map((value) =>
           producer.send({ topic: TOPIC, messages: [{ value }] })
         )
-        await jest.advanceTimersByTimeAsync(4)
-        expect(produced()).toEqual([])
-        await settledWithin(Promise.all(sends), 1)
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a', 'b']])
+        await microtasks()
+        expect(requested()).toHaveLength(1)
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+          ['a', 'b'],
+        ])
+        expect(jest.getTimerCount()).toBe(0)
+        await settledWithin(Promise.all(sends))
 
-        const full = producer.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(16383) }] })
-        await jest.advanceTimersByTimeAsync(0)
-        expect(produced()).toHaveLength(1)
-        producer.send({ topic: TOPIC, messages: [{ value: 'y' }] })
-        await jest.advanceTimersByTimeAsync(0)
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([
+        const full = ['x'.repeat(16383), 'y', 'z'].map((value) =>
+          producer.send({ topic: TOPIC, messages: [{ value }] })
+        )
+        await microtasks()
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
           ['a', 'b'],
           ['x'.repeat(16383), 'y'],
+          ['z'],
         ])
-        await settledWithin(full)
+        await settledWithin(Promise.all(full))
+      })
+
+      test('without linger, a lone send goes out at once and nothing is scheduled', async () => {
+        jest.useFakeTimers({ now: 0, doNotFake: ['queueMicrotask'] })
+        const { producer, produced } = createLingeringProducer({ idempotent, linger: undefined })
+        await producer.connect()
+
+        const sent = producer.send({ topic: TOPIC, messages: [{ value: 'a' }] })
+        await microtasks()
+
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect(jest.getTimerCount()).toBe(0)
+        await expect(sent).resolves.toEqual([expect.objectContaining({ partition: 0 })])
       })
 
       test('with linger: 0, a send goes out at once and nothing is scheduled', async () => {
@@ -1823,7 +1945,7 @@ describe('Producer > the accumulator', () => {
         const sent = producer.send({ topic: TOPIC, messages: [{ value: 'a' }] })
         await microtasks()
 
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
         expect(jest.getTimerCount()).toBe(0)
         await expect(sent).resolves.toEqual([expect.objectContaining({ partition: 0 })])
       })
@@ -1855,7 +1977,7 @@ describe('Producer > the accumulator', () => {
 
           await expect(settledWithin(sent)).resolves.toHaveLength(3)
           expect(
-            produced().map(({ partitions }) => partitions.map(({ partition }) => partition))
+            (await produced()).map(({ partitions }) => partitions.map(({ partition }) => partition))
           ).toEqual([[0, 1, 2]])
         }
       )
@@ -1869,7 +1991,9 @@ describe('Producer > the accumulator', () => {
         )
         const results = await settledWithin(Promise.all(sends), LINGER)
 
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a', 'b', 'c']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+          ['a', 'b', 'c'],
+        ])
         expect(results.map(([{ baseOffset }]) => baseOffset)).toEqual(['0', '1', '2'])
       })
 
@@ -1889,9 +2013,9 @@ describe('Producer > the accumulator', () => {
         const second = producer.send({ topic: TOPIC, messages: [{ partition: 1, value: 'b' }] })
         await settledWithin(Promise.all([first, second]), LINGER)
 
-        expect(produced().map(({ partitions }) => partitions.map(({ values }) => values))).toEqual([
-          [['a'], ['b']],
-        ])
+        expect(
+          (await produced()).map(({ partitions }) => partitions.map(({ values }) => values))
+        ).toEqual([[['a'], ['b']]])
       })
 
       test('partitions led by different brokers go in separate requests, by what the cluster has cached', async () => {
@@ -1911,10 +2035,9 @@ describe('Producer > the accumulator', () => {
         const second = producer.send({ topic: TOPIC, messages: [{ partition: 1, value: 'b' }] })
         await settledWithin(Promise.all([first, second]), LINGER)
 
-        expect(produced().map(({ partitions }) => partitions.map(({ values }) => values))).toEqual([
-          [['a']],
-          [['b']],
-        ])
+        expect(
+          (await produced()).map(({ partitions }) => partitions.map(({ values }) => values))
+        ).toEqual([[['a']], [['b']]])
         expect(cluster.cachedLeader.mock.calls).toEqual([
           [TOPIC, 0],
           [TOPIC, 1],
@@ -1936,7 +2059,9 @@ describe('Producer > the accumulator', () => {
           ])
         )
 
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['ab', 'cd']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+          ['ab', 'cd'],
+        ])
       })
 
       test('a send with a different compression sends the pending batch first and starts a new one', async () => {
@@ -1948,15 +2073,21 @@ describe('Producer > the accumulator', () => {
         producer.send({ topic: TOPIC, messages: [{ value: 'b' }], compression: GZIP })
         await jest.advanceTimersByTimeAsync(0)
         expect(
-          produced().map(({ compression, partitions }) => [compression, partitions[0].values])
-        ).toEqual([[undefined, ['a']]])
+          (await produced()).map(({ compression, partitions }) => [
+            compression,
+            partitions[0].values,
+          ])
+        ).toEqual([[0, ['a']]])
 
         await jest.advanceTimersByTimeAsync(LINGER)
 
         expect(
-          produced().map(({ compression, partitions }) => [compression, partitions[0].values])
+          (await produced()).map(({ compression, partitions }) => [
+            compression,
+            partitions[0].values,
+          ])
         ).toEqual([
-          [undefined, ['a']],
+          [0, ['a']],
           [GZIP, ['b']],
         ])
       })
@@ -1994,7 +2125,7 @@ describe('Producer > the accumulator', () => {
             `The producer is disconnecting; therefore, it can't safely accept messages anymore`
           )
         )
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
         expect(cluster.disconnect).not.toHaveBeenCalled()
         expect(disconnected()).toBe(false)
 
@@ -2038,17 +2169,17 @@ describe('Producer > the accumulator', () => {
       })
 
       test('connect() after disconnect() accumulates and sends again', async () => {
-        const { producer, produced } = createLingeringProducer({ idempotent })
+        const { producer, requested, produced } = createLingeringProducer({ idempotent })
         await producer.connect()
         await settledWithin(producer.disconnect())
         await producer.connect()
 
         const sent = producer.send({ topic: TOPIC, messages: [{ value: 'a' }] })
         await jest.advanceTimersByTimeAsync(0)
-        expect(produced()).toEqual([])
+        expect(requested()).toEqual([])
 
         await expect(settledWithin(sent, LINGER)).resolves.toHaveLength(1)
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
       })
 
       test('a send still being assigned partitions when disconnect() starts is answered before the producer disconnects', async () => {
@@ -2070,7 +2201,7 @@ describe('Producer > the accumulator', () => {
         const disconnected = settledFlag(producer.disconnect())
         held.resolve()
         await jest.advanceTimersByTimeAsync(0)
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
         expect(cluster.disconnect).not.toHaveBeenCalled()
 
         answered.resolve()
@@ -2243,11 +2374,11 @@ describe('Producer > the accumulator', () => {
         }
       }
 
-      const partitionsSent = (produced) =>
-        produced().map(({ partitions }) => partitions.map(({ partition }) => partition))
+      const partitionsSent = (requested) =>
+        requested().map(({ partitions }) => partitions.map(({ partition }) => partition))
 
       test('a partition answered with a non-retriable error rejects only the sends its batch carries', async () => {
-        const { producer, produced } = createLingeringProducer({
+        const { producer, requested } = createLingeringProducer({
           idempotent: false,
           createPartitioner:
             () =>
@@ -2267,11 +2398,11 @@ describe('Producer > the accumulator', () => {
         ])
         expect(await a).toBeInstanceOf(KafkaJSProtocolError)
         expect(await a).toMatchObject({ code: MESSAGE_TOO_LARGE, partition: 0 })
-        expect(partitionsSent(produced)).toEqual([[0, 1]])
+        expect(partitionsSent(requested)).toEqual([[0, 1]])
       })
 
       test('only a partition answered with a retriable error is sent again; one answered OK is written once', async () => {
-        const { producer, produced } = createLingeringProducer({
+        const { producer, requested } = createLingeringProducer({
           idempotent: false,
           createPartitioner:
             () =>
@@ -2291,13 +2422,13 @@ describe('Producer > the accumulator', () => {
           [expect.objectContaining({ partition: 0 })],
           [expect.objectContaining({ partition: 1 })],
         ])
-        expect(partitionsSent(produced)).toEqual([[0, 1], [0], [0]])
+        expect(partitionsSent(requested)).toEqual([[0, 1], [0], [0]])
       })
 
       test('a partition missing from the answer is sent again', async () => {
         const answer = answering(() => 0)
         let count = 0
-        const { producer, produced } = createLingeringProducer({
+        const { producer, requested } = createLingeringProducer({
           idempotent: false,
           createPartitioner:
             () =>
@@ -2322,11 +2453,11 @@ describe('Producer > the accumulator', () => {
           [expect.objectContaining({ partition: 0 })],
           [expect.objectContaining({ partition: 1, baseOffset: '0' })],
         ])
-        expect(partitionsSent(produced)).toEqual([[0, 1], [1]])
+        expect(partitionsSent(requested)).toEqual([[0, 1], [1]])
       })
 
       test('a broker that cannot be reached leaves only its own partitions for the next attempt', async () => {
-        const { cluster, producer, produced } = createLingeringProducer({
+        const { cluster, producer, requested } = createLingeringProducer({
           idempotent: false,
           createPartitioner:
             () =>
@@ -2354,14 +2485,14 @@ describe('Producer > the accumulator', () => {
           expect.objectContaining({ partition: 0 }),
         ])
         expect(await settledWithin(b, 200)).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
-        expect(partitionsSent(produced)).toEqual([[0]])
+        expect(partitionsSent(requested)).toEqual([[0]])
         expect(
           cluster.findBroker.mock.calls.filter(([{ nodeId }]) => Number(nodeId) === 1)
         ).toHaveLength(4)
       })
 
       test('a broker lookup that fails for good rejects only that broker’s partitions, at once, while the others retry', async () => {
-        const { cluster, producer, produced } = createLingeringProducer({
+        const { cluster, producer, requested } = createLingeringProducer({
           idempotent: false,
           partitions: 3,
           createPartitioner:
@@ -2394,12 +2525,12 @@ describe('Producer > the accumulator', () => {
         expect(b).toBe(refused)
         expect(a).toEqual([expect.objectContaining({ partition: 0 })])
         expect(c).toEqual([expect.objectContaining({ partition: 2 })])
-        expect(partitionsSent(produced)).toEqual([[0, 2], [2]])
+        expect(partitionsSent(requested)).toEqual([[0, 2], [2]])
         expect(cluster.findBroker).toHaveBeenCalledTimes(4)
       })
 
       test('a topic that has lost its metadata leaves only its own partitions for the next attempt', async () => {
-        const { cluster, producer, produced } = createLingeringProducer({
+        const { cluster, producer, requested } = createLingeringProducer({
           idempotent: false,
           produce: answering(() => 0),
         })
@@ -2422,7 +2553,7 @@ describe('Producer > the accumulator', () => {
             topicData.map(({ topic }) => topic)
           )
         ).toEqual([[TOPIC], [OTHER_TOPIC]])
-        expect(produced()).toHaveLength(2)
+        expect(requested()).toHaveLength(2)
       })
 
       test('the delivery deadline counts from the send, through the wait for its metadata', async () => {
@@ -2507,14 +2638,14 @@ describe('Producer > the accumulator', () => {
             .send({ topic: TOPIC, messages: [{ partition, value: `p${partition}` }] })
             .catch((e) => e)
 
-        const partitionsSent = (produced) =>
-          produced().map(({ partitions }) => partitions.map(({ partition }) => partition))
+        const partitionsSent = (requested) =>
+          requested().map(({ partitions }) => partitions.map(({ partition }) => partition))
 
         const lateMessage = (partition) =>
           `Gave up on ${TOPIC} partition ${partition} before sending it: its ${DEADLINE} ms delivery deadline passed`
 
         test('a batch pulled in from another partition is sent when only the oldest batch is past its deadline', async () => {
-          const { producer, produced } = agingProducer()
+          const { producer, requested } = agingProducer()
           await producer.connect()
 
           const older = sendTo(producer, 0)
@@ -2529,11 +2660,11 @@ describe('Producer > the accumulator', () => {
           expect(late).toBeInstanceOf(KafkaJSDeliveryTimeout)
           expect(late.message).toEqual(lateMessage(0))
           expect(sent).toEqual([expect.objectContaining({ partition: 1 })])
-          expect(partitionsSent(produced)).toEqual([[1]])
+          expect(partitionsSent(requested)).toEqual([[1]])
         })
 
         test('a batch for another broker is left to its own linger and is sent', async () => {
-          const { producer, produced } = agingProducer({
+          const { producer, requested } = agingProducer({
             cachedLeader: (_, partition) => partition,
           })
           await producer.connect()
@@ -2550,16 +2681,16 @@ describe('Producer > the accumulator', () => {
             expect.objectContaining({ message: lateMessage(0) })
           )
           expect(youngerSettled()).toBe(false)
-          expect(partitionsSent(produced)).toEqual([])
+          expect(partitionsSent(requested)).toEqual([])
 
           expect(await settledWithin(younger, 1)).toEqual([
             expect.objectContaining({ partition: 1 }),
           ])
-          expect(partitionsSent(produced)).toEqual([[1]])
+          expect(partitionsSent(requested)).toEqual([[1]])
         })
 
         test('two batches that are both due go out together when only the older is past its deadline', async () => {
-          const { producer, produced } = agingProducer({
+          const { producer, requested } = agingProducer({
             cachedLeader: (_, partition) => partition,
           })
           await producer.connect()
@@ -2576,7 +2707,7 @@ describe('Producer > the accumulator', () => {
           expect(late).toBeInstanceOf(KafkaJSDeliveryTimeout)
           expect(late.message).toEqual(lateMessage(0))
           expect(sent).toEqual([expect.objectContaining({ partition: 1 })])
-          expect(partitionsSent(produced)).toEqual([[1]])
+          expect(partitionsSent(requested)).toEqual([[1]])
         })
 
         test('the batches that are sent each retry until their own delivery deadline', async () => {
@@ -2612,7 +2743,7 @@ describe('Producer > the accumulator', () => {
       })
 
       test('a partition the metadata does not list yet waits for it within its retries', async () => {
-        const { cluster, producer, produced } = createLingeringProducer({
+        const { cluster, producer, requested } = createLingeringProducer({
           idempotent: false,
           produce: answering(() => 0),
         })
@@ -2626,11 +2757,11 @@ describe('Producer > the accumulator', () => {
 
         await expect(settledWithin(sent, 100)).resolves.toHaveLength(1)
         expect(lookups).toBe(2)
-        expect(produced()).toHaveLength(1)
+        expect(requested()).toHaveLength(1)
       })
 
       test('a hand-off whose topic has lost its metadata waits for it within its retries', async () => {
-        const { cluster, producer, produced } = createLingeringProducer({ idempotent: false })
+        const { cluster, producer, requested } = createLingeringProducer({ idempotent: false })
         const { findTopicPartitionMetadata } = cluster
         let lookups = 0
         cluster.findTopicPartitionMetadata = (topic) =>
@@ -2644,7 +2775,7 @@ describe('Producer > the accumulator', () => {
         ])
         expect(lookups).toBe(3)
         expect(cluster.refreshMetadata).toHaveBeenCalled()
-        expect(produced()).toHaveLength(1)
+        expect(requested()).toHaveLength(1)
       })
 
       test('a send whose records an older batch carries rejects once every partition it wrote to has settled', async () => {
@@ -2680,7 +2811,7 @@ describe('Producer > the accumulator', () => {
 
         expect(await settledWithin(b, 1)).toMatchObject({ code: MESSAGE_TOO_LARGE })
         expect(
-          produced().map(({ partitions }) =>
+          (await produced()).map(({ partitions }) =>
             partitions.map(({ partition, values }) => [partition, values])
           )
         ).toEqual([[[0, ['a', 'b0']]], [[1, ['b1']]]])
@@ -2715,7 +2846,7 @@ describe('Producer > the accumulator', () => {
         expect(await settledWithin(a)).toMatchObject({ code: MESSAGE_TOO_LARGE })
         expect(await settledWithin(b)).toMatchObject({ code: MESSAGE_TOO_LARGE })
         expect(
-          produced().map(({ partitions }) =>
+          (await produced()).map(({ partitions }) =>
             partitions.map(({ partition, values }) => [partition, values])
           )
         ).toEqual([
@@ -2737,9 +2868,10 @@ describe('Producer > the accumulator', () => {
       await settledWithin(Promise.all(sends), LINGER)
 
       expect(cluster.broker.initProducerId).not.toHaveBeenCalled()
-      expect(produced()).toEqual([
+      expect(await produced()).toEqual([
         {
           acks: -1,
+          compression: 0,
           producerId: -1,
           partitions: [{ partition: 0, firstSequence: undefined, values: ['a', 'b'] }],
         },
@@ -2777,15 +2909,15 @@ describe('Producer > the accumulator', () => {
         sends.push(producer.send({ topic: TOPIC, messages: [{ value }] }))
         await jest.advanceTimersByTimeAsync(LINGER + 1)
       }
-      const values = () => produced().map(({ partitions }) => partitions[0].values)
-      expect(values()).toEqual(whileHeld)
+      const values = async () => (await produced()).map(({ partitions }) => partitions[0].values)
+      expect(await values()).toEqual(whileHeld)
 
       answers.splice(0).forEach((answer) => answer())
       await jest.advanceTimersByTimeAsync(0)
       answers.splice(0).forEach((answer) => answer())
 
       await settledWithin(Promise.all(sends))
-      expect(values()).toEqual(expected)
+      expect(await values()).toEqual(expected)
     })
 
     test('a send with a different acks sends the pending batch first and starts a new one', async () => {
@@ -2796,13 +2928,15 @@ describe('Producer > the accumulator', () => {
       await jest.advanceTimersByTimeAsync(0)
       producer.send({ topic: TOPIC, messages: [{ value: 'b' }], acks: -1 })
       await jest.advanceTimersByTimeAsync(0)
-      expect(produced().map(({ acks, partitions }) => [acks, partitions[0].values])).toEqual([
-        [1, ['a']],
-      ])
+      expect(
+        (await produced()).map(({ acks, partitions }) => [acks, partitions[0].values])
+      ).toEqual([[1, ['a']]])
 
       await jest.advanceTimersByTimeAsync(LINGER)
 
-      expect(produced().map(({ acks, partitions }) => [acks, partitions[0].values])).toEqual([
+      expect(
+        (await produced()).map(({ acks, partitions }) => [acks, partitions[0].values])
+      ).toEqual([
         [1, ['a']],
         [-1, ['b']],
       ])
@@ -2817,14 +2951,16 @@ describe('Producer > the accumulator', () => {
       const downgraded = producer.send({ topic: TOPIC, messages: [{ value: 'b' }], acks: 1 })
       await settledWithin(Promise.all([lingering, downgraded]), LINGER)
 
-      expect(produced()).toEqual([
+      expect(await produced()).toEqual([
         {
           acks: -1,
+          compression: 0,
           producerId: '1000',
           partitions: [{ partition: 0, firstSequence: 0, values: ['a'] }],
         },
         {
           acks: 1,
+          compression: 0,
           producerId: -1,
           partitions: [{ partition: 0, firstSequence: undefined, values: ['b'] }],
         },
@@ -2846,14 +2982,14 @@ describe('Producer > the accumulator', () => {
       await settledWithin(Promise.all([late, downgraded]), LINGER)
 
       expect(
-        produced().map(({ acks, producerId, partitions }) => [
+        (await produced()).map(({ acks, producerId, partitions }) => [
           acks,
           producerId,
           partitions[0].values,
         ])
       ).toEqual([
-        [1, -1, ['b']],
         [-1, -1, ['a']],
+        [1, -1, ['b']],
       ])
     })
 
@@ -2875,10 +3011,10 @@ describe('Producer > the accumulator', () => {
       'an on-wire expiry, set by %s, releases a queued batch before its own deadline',
       async (_, deadline) => {
         const answer = deferred()
-        const { producer, produced } = createLingeringProducer({
+        const { cluster, producer, produced } = createLingeringProducer({
           ...deadline,
           produce: async (request) => {
-            if (produced().length === 1) {
+            if (cluster.broker.produce.mock.calls.length === 1) {
               await answer.promise
             }
             return accepted(request)
@@ -2902,7 +3038,10 @@ describe('Producer > the accumulator', () => {
           await jest.advanceTimersByTimeAsync(10)
           expect(Date.now()).toBeLessThan(320)
           expect(await settledWithin(held)).toEqual([expect.objectContaining({ partition: 0 })])
-          expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a'], ['b']])
+          expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+            ['a'],
+            ['b'],
+          ])
         } finally {
           answer.resolve()
           await jest.advanceTimersByTimeAsync(1000)
@@ -2946,7 +3085,7 @@ describe('Producer > the accumulator', () => {
         await settledWithin(transaction.commit())
 
         await expect(sent).resolves.toEqual([expect.objectContaining({ partition: 0 })])
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
         expect(cluster.broker.endTxn).toHaveBeenCalledWith(
           expect.objectContaining({ transactionResult: true })
         )
@@ -2964,19 +3103,29 @@ describe('Producer > the accumulator', () => {
         await settledWithin(transaction.commit())
 
         await expect(Promise.all(sends)).resolves.toHaveLength(2)
-        expect(produced().flatMap(({ partitions }) => partitions[0].values)).toEqual(['a', 'b'])
+        expect((await produced()).flatMap(({ partitions }) => partitions[0].values)).toEqual([
+          'a',
+          'b',
+        ])
         expect(jest.getTimerCount()).toBe(0)
       })
 
-      test('abort() right after a send it did not await waits for no linger', async () => {
-        const { producer } = transactionalProducer()
+      test('abort() right after a send it did not await cancels the send before join and produces nothing', async () => {
+        const { cluster, producer } = transactionalProducer()
         await producer.connect()
         const transaction = await producer.transaction()
 
-        const sent = transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] })
+        const sent = transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e)
         await settledWithin(transaction.abort())
 
-        await expect(sent).resolves.toHaveLength(1)
+        const error = await sent
+        expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(error).toEqual(
+          new KafkaJSTransactionAbortableError(
+            'The transaction was aborted while this batch was waiting to be sent'
+          )
+        )
+        expect(cluster.broker.produce).not.toHaveBeenCalled()
         expect(jest.getTimerCount()).toBe(0)
       })
 
@@ -3028,7 +3177,7 @@ describe('Producer > the accumulator', () => {
           await microtasks()
 
           expect(
-            produced().map(({ partitions }) => partitions.map(({ partition }) => partition))
+            (await produced()).map(({ partitions }) => partitions.map(({ partition }) => partition))
           ).toEqual([[0, 1]])
           const ended = settledFlag(transaction[ending]())
           await jest.advanceTimersByTimeAsync(0)
@@ -3060,7 +3209,7 @@ describe('Producer > the accumulator', () => {
         transaction.send({ topic: TOPIC, messages: [{ value: 'b' }] })
         await settledWithin(transaction.commit())
 
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['b']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['b']])
         expect(cluster.broker.endTxn).toHaveBeenCalledWith(
           expect.objectContaining({ transactionResult: true })
         )
@@ -3086,6 +3235,217 @@ describe('Producer > the accumulator', () => {
         await expect(settledWithin(transaction.commit())).rejects.toBe(error)
       })
 
+      describe('a send the delivery deadline ends before it is partitioned', () => {
+        const RETRY_EVERY_100 = {
+          retries: 100,
+          initialRetryTime: 100,
+          maxRetryTime: 100,
+          factor: 0,
+        }
+        const RETRY_EVERY_10 = { retries: 100, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
+
+        /** A partitioner that throws a retriable error for 'broken-topic' and picks 0 otherwise. */
+        const failingFor =
+          () =>
+          ({ topic }) => {
+            if (topic === 'broken-topic') throw new KafkaJSError('no route yet')
+            return 0
+          }
+
+        /**
+         * Makes the second wait of a send to 'broken-topic' for its topic's metadata never end, until
+         * the returned `release` is called.
+         * @param {object} cluster
+         * @param {number} [hangAt=2] which wait for 'broken-topic' hangs
+         * @returns {{ release: () => void }}
+         */
+        const hangingWait = (cluster, hangAt = 2) => {
+          const hung = deferred()
+          let waits = 0
+          cluster.addMultipleTargetTopics.mockImplementation(async (topics) => {
+            topics.forEach((topic) => cluster.targetTopics.add(topic))
+            if (topics.includes('broken-topic') && (waits += 1) === hangAt) await hung.promise
+          })
+          return { release: hung.resolve }
+        }
+
+        test.each([1, 2])(
+          'a partitioner that keeps failing until the retries reach the deadline leaves the transaction committable at transaction version %i',
+          async (level) => {
+            const { cluster, producer, produced } = transactionalProducer({
+              level,
+              linger: 5,
+              deliveryTimeout: 250,
+              retry: RETRY_EVERY_100,
+              createPartitioner: failingFor,
+            })
+            await producer.connect()
+            const transaction = await producer.transaction()
+
+            const error = await settledWithin(
+              transaction
+                .send({ topic: 'broken-topic', messages: [{ value: 'a' }] })
+                .catch((e) => e),
+              250
+            )
+
+            expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+            expect(error.cause).toBeInstanceOf(KafkaJSError)
+            transaction.send({ topic: TOPIC, messages: [{ value: 'b' }] })
+            await settledWithin(transaction.commit())
+
+            expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+              ['b'],
+            ])
+            expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+              expect.objectContaining({ transactionResult: true })
+            )
+          }
+        )
+
+        /**
+         * Sends to 'broken-topic' with a 300 ms delivery deadline and a fixed 100 ms retry delay:
+         * the partitioner fails at 0, 100 and 200 ms, and at 300 ms the send's deadline, armed
+         * first, comes due together with the next retry. Checks that the deadline, not the retry,
+         * ends the send, as an unsent timeout with no retry error around it.
+         * @param {number} level the transaction version
+         */
+        const expireInBackoff = async (level) => {
+          let failed = 0
+          const { cluster, producer, requested, produced } = transactionalProducer({
+            level,
+            linger: 5,
+            deliveryTimeout: 300,
+            retry: RETRY_EVERY_100,
+            createPartitioner:
+              () =>
+              ({ topic }) => {
+                if (topic !== 'broken-topic') return 0
+                failed += 1
+                throw new KafkaJSError('no route yet')
+              },
+          })
+          await producer.connect()
+          const transaction = await producer.transaction()
+
+          const sent = transaction
+            .send({ topic: 'broken-topic', messages: [{ value: 'a' }] })
+            .catch((e) => e)
+          const settled = settledFlag(sent)
+          await jest.advanceTimersByTimeAsync(299)
+          expect(failed).toBe(3)
+          expect(settled()).toBe(false)
+          const error = await settledWithin(sent, 1)
+          await jest.advanceTimersByTimeAsync(0)
+
+          expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+          expect(error.outcome).toBe('unsent')
+          expect(error.cause).toBeUndefined()
+          expect(failed).toBe(3)
+          expect(requested()).toEqual([])
+          return { cluster, producer, produced, transaction }
+        }
+
+        test.each([1, 2])(
+          'the deadline ending a send in the backoff after its partitioner failed, before the next retry runs, leaves the transaction committable at transaction version %i',
+          async (level) => {
+            const { cluster, produced, transaction } = await expireInBackoff(level)
+
+            transaction.send({ topic: TOPIC, messages: [{ value: 'b' }] })
+            await settledWithin(transaction.commit())
+
+            expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+              ['b'],
+            ])
+            expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+              expect.objectContaining({ transactionResult: true })
+            )
+          }
+        )
+
+        test.each([1, 2])(
+          'the deadline ending a send in the backoff after its partitioner failed leaves the transaction abortable: abort() ends it and the next transaction commits at transaction version %i',
+          async (level) => {
+            const { cluster, producer, produced, transaction } = await expireInBackoff(level)
+
+            await settledWithin(transaction.send({ topic: TOPIC, messages: [{ value: 'b' }] }), 5)
+            await expect(settledWithin(transaction.abort())).resolves.toBeUndefined()
+            const second = await producer.transaction()
+            await settledWithin(second.send({ topic: TOPIC, messages: [{ value: 'c' }] }), 5)
+            await expect(settledWithin(second.commit())).resolves.toBeUndefined()
+
+            expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
+              ['b'],
+              ['c'],
+            ])
+            expect(
+              cluster.broker.endTxn.mock.calls.map(([{ transactionResult }]) => transactionResult)
+            ).toEqual([false, true])
+          }
+        )
+
+        test.each([1, 2])(
+          'the deadline ending a send that waits for its metadata again after its partitioner failed makes the transaction abort-only at transaction version %i',
+          async (level) => {
+            const { cluster, producer } = transactionalProducer({
+              level,
+              linger: 5,
+              deliveryTimeout: 300,
+              retry: RETRY_EVERY_10,
+              createPartitioner: failingFor,
+            })
+            const { release } = hangingWait(cluster)
+            await producer.connect()
+            const transaction = await producer.transaction()
+
+            const error = await settledWithin(
+              transaction
+                .send({ topic: 'broken-topic', messages: [{ value: 'a' }] })
+                .catch((e) => e),
+              300
+            )
+
+            expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+            await expect(settledWithin(transaction.commit())).rejects.toBeInstanceOf(
+              KafkaJSTransactionAbortableError
+            )
+            expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+            release()
+            await jest.advanceTimersByTimeAsync(0)
+          }
+        )
+
+        test.each([1, 2])(
+          'the deadline ending a send that never got its metadata still makes the transaction abort-only at transaction version %i',
+          async (level) => {
+            const { cluster, producer } = transactionalProducer({
+              level,
+              linger: 5,
+              deliveryTimeout: 300,
+              retry: RETRY_EVERY_10,
+            })
+            const { release } = hangingWait(cluster, 1)
+            await producer.connect()
+            const transaction = await producer.transaction()
+
+            const error = await settledWithin(
+              transaction
+                .send({ topic: 'broken-topic', messages: [{ value: 'a' }] })
+                .catch((e) => e),
+              300
+            )
+
+            expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+            await expect(settledWithin(transaction.commit())).rejects.toBeInstanceOf(
+              KafkaJSTransactionAbortableError
+            )
+            expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+            release()
+            await jest.advanceTimersByTimeAsync(0)
+          }
+        )
+      })
+
       test('after a commit settles, the next transaction’s sends linger again', async () => {
         const { producer, produced } = transactionalProducer()
         await producer.connect()
@@ -3096,12 +3456,12 @@ describe('Producer > the accumulator', () => {
         const second = await producer.transaction()
         const lingering = second.send({ topic: TOPIC, messages: [{ value: 'b' }] })
         await jest.advanceTimersByTimeAsync(0)
-        const values = () => produced().map(({ partitions }) => partitions[0].values)
-        expect(values()).toEqual([['a']])
+        const values = async () => (await produced()).map(({ partitions }) => partitions[0].values)
+        expect(await values()).toEqual([['a']])
 
         await settledWithin(second.commit())
         await lingering
-        expect(values()).toEqual([['a'], ['b']])
+        expect(await values()).toEqual([['a'], ['b']])
       })
 
       test('disconnect() also sends the transaction’s lingering batches', async () => {
@@ -3114,7 +3474,7 @@ describe('Producer > the accumulator', () => {
         await settledWithin(producer.disconnect())
 
         await expect(sent).resolves.toEqual([expect.objectContaining({ partition: 0 })])
-        expect(produced().map(({ partitions }) => partitions[0].values)).toEqual([['a']])
+        expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([['a']])
         expect(jest.getTimerCount()).toBe(0)
       })
 
@@ -3149,6 +3509,85 @@ describe('Producer > the accumulator', () => {
         expect(disconnected()).toBe(true)
         expect(cluster.disconnect).toHaveBeenCalledTimes(1)
         expect(jest.getTimerCount()).toBe(0)
+      })
+    })
+
+    describe('a Produce request the connection refused for its SASL session', () => {
+      const SESSION_REFUSAL =
+        'The SASL session was not valid when the request was due to be written; it was not sent'
+
+      /**
+       * Fails every later Produce request as the connection's session refusal does: before the
+       * attempt's guard is called with a frame length, so nothing is recorded as written.
+       * @param {object} cluster
+       * @returns {void}
+       */
+      const refuseForTheSession = (cluster) =>
+        cluster.broker.produce.mockImplementation(async () => {
+          throw new KafkaJSError(SESSION_REFUSAL, { retriable: true })
+        })
+
+      test('with no retries left a session refusal fails the send', async () => {
+        const { cluster, producer } = createLingeringProducer({
+          idempotent: false,
+          retry: { retries: 0 },
+        })
+        refuseForTheSession(cluster)
+        await producer.connect()
+
+        const error = await settledWithin(
+          producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e),
+          100
+        )
+
+        expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+        expect(error.message).toContain(SESSION_REFUSAL)
+        expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+      })
+
+      test('a batch written once and then refused for the session reports unknown', async () => {
+        const { cluster, producer } = createLingeringProducer({
+          idempotent: false,
+          deliveryTimeout: 300,
+          retry: { retries: 100, initialRetryTime: 10, maxRetryTime: 10, factor: 0 },
+          produce: async () => {
+            throw new KafkaJSError('The broker did not answer')
+          },
+        })
+        const writesThenFails = cluster.broker.produce.getMockImplementation()
+        refuseForTheSession(cluster)
+        cluster.broker.produce.mockImplementationOnce(writesThenFails)
+        await producer.connect()
+
+        const error = await settledWithin(
+          producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e),
+          320
+        )
+
+        expect(error).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unknown' })
+        expect(cluster.broker.produce.mock.calls.length).toBeGreaterThan(1)
+      })
+
+      test('inside a transaction a session refusal that exhausts retries arms KafkaJSTransactionAbortableError', async () => {
+        jest.useFakeTimers({ now: 0, doNotFake: ['queueMicrotask'] })
+        const { cluster, producer } = createLingeringProducer({
+          transactionalId: 'transactional-a',
+          linger: 0,
+          retry: { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 },
+        })
+        await producer.connect()
+        const transaction = await producer.transaction()
+        refuseForTheSession(cluster)
+
+        const error = await settledWithin(
+          transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e),
+          100
+        )
+
+        expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(error.cause).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+        expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+        await expect(settledWithin(transaction.commit())).rejects.toBe(error)
       })
     })
   })
@@ -3346,6 +3785,68 @@ describe('Producer > the accumulator > the topics a send holds', () => {
   })
 })
 
+describe('Producer > the accumulator > a send its partitioner refused', () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ now: 0 })
+  })
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  /**
+   * An accumulator with a 1000 ms delivery deadline whose assignment marks each send as refused by
+   * its partitioner, as a failed partitioner call does, and returns only when the case says;
+   * `expired` hands back `armed` for whatever it is given.
+   */
+  const refusing = () => {
+    const assigned = deferred()
+    const armed = new KafkaJSError('armed')
+    const expired = jest.fn(() => armed)
+    const accumulator = new Accumulator({
+      linger: 0,
+      batchSize: BATCH_SIZE,
+      deadline: 1000,
+      expired,
+      partition: (send) => {
+        send.refused = true
+        return assigned.promise
+      },
+      sendPartitioned: async () => [],
+    })
+    return { accumulator, assigned, armed, expired }
+  }
+
+  test('its delivery deadline rejects it with the timeout itself and calls no expired', async () => {
+    const { accumulator, assigned, expired } = refusing()
+    const sent = append(accumulator, records(0, 'a')).catch((e) => e)
+
+    const error = await settledWithin(sent, 1000)
+
+    expect(error).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
+    expect(expired).not.toHaveBeenCalled()
+    assigned.resolve([])
+    await jest.advanceTimersByTimeAsync(0)
+    expect(accumulator.unsettled()).toEqual([])
+  })
+
+  test('a forced close rejects it through expired, as every send waiting for its partitions', async () => {
+    const { accumulator, assigned, armed, expired } = refusing()
+    const sent = append(accumulator, records(0, 'a')).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(0)
+
+    accumulator.forceClose()
+
+    expect(await settledWithin(sent)).toBe(armed)
+    expect(expired).toHaveBeenCalledTimes(1)
+    expect(expired).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'KafkaJSProducerClosedError', outcome: 'unsent' })
+    )
+    assigned.resolve([])
+    await jest.advanceTimersByTimeAsync(0)
+    expect(accumulator.unsettled()).toEqual([])
+  })
+})
+
 describe('Producer > the accumulator > the flush inventory', () => {
   beforeEach(() => {
     jest.useFakeTimers({ now: 0 })
@@ -3508,6 +4009,31 @@ describe('Producer > the accumulator > the flush inventory', () => {
     expect(accumulator.unsettled()).toEqual([])
   })
 
+  test('close settles when the last send waiting for its partitions expires, and its shell is freed once the assignment returns', async () => {
+    const assigned = deferred()
+    const { accumulator, admission } = inventory({
+      deadline: 1000,
+      partition: () => assigned.promise,
+    })
+    const held = append(accumulator, records(0, 'a'))
+    held.catch(() => {})
+    await jest.advanceTimersByTimeAsync(0)
+    const closed = settledFlag(accumulator.close())
+
+    await jest.advanceTimersByTimeAsync(999)
+    expect(closed()).toBe(false)
+    await jest.advanceTimersByTimeAsync(1)
+    await expect(held).rejects.toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
+    expect(closed()).toBe(true)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(admission.reserved).toBeGreaterThan(0)
+
+    assigned.resolve([{ topic: TOPIC, partition: 0, messages: [] }])
+    await jest.advanceTimersByTimeAsync(0)
+    expect(admission.reserved).toBe(0)
+    expect(accumulator.unsettled()).toEqual([])
+  })
+
   test('a send granted room after a wait goes on, and one granted as the producer closes is refused unsent and gives the room back', async () => {
     const generation = new Generation()
     const { accumulator, admission, batches } = inventory({
@@ -3581,5 +4107,2156 @@ describe('Producer > the accumulator > the flush inventory', () => {
     expect(batches).toHaveLength(0)
     expect(admission.reserved).toBe(0)
     expect(accumulator.unsettled()).toEqual([])
+  })
+})
+
+describe('Producer > the accumulator > a join publishes all of a send or nothing', () => {
+  const {
+    watch,
+    flushAll,
+    countersOf,
+    quiescent,
+    bufferedProducer,
+    transactionalProducer,
+  } = require('../../__tests__/fixtures/bufferHarness')
+  const { wire, BATCH_DEBIT } = require('../recordSize')
+  const { KafkaJSProducerClosedError } = require('../../../errors')
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  /** Fakes the clock from 0 for a case that moves or counts timers; microtasks stay real. */
+  const clock = () =>
+    jest.useFakeTimers({ now: 0, doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate'] })
+
+  /**
+   * Runs `body` while every `setTimeout` call first calls `before()`, as a timer's creation can
+   * call an application's hook before it returns; the clock in use stays in use.
+   * @param {() => void} before
+   * @param {() => Promise<void>} body
+   * @returns {Promise<void>}
+   */
+  const onTimerSet = async (before, body) => {
+    const set = global.setTimeout
+    const watched = (...args) => {
+      before()
+      return set(...args)
+    }
+    watched.clock = set.clock
+    global.setTimeout = watched
+    try {
+      await body()
+    } finally {
+      global.setTimeout = set
+    }
+  }
+
+  /** A partitioner that gives every record of value `poisoned` a `value` accessor that throws. */
+  const poisoning = (failure) => async (send) => {
+    const entries = await byMessage(send)
+    for (const { messages } of entries) {
+      for (const message of messages) {
+        if (message.value === 'poisoned') {
+          Object.defineProperty(message, 'value', {
+            get() {
+              throw failure
+            },
+          })
+        }
+      }
+    }
+    return entries
+  }
+
+  /**
+   * An accumulator over a 1 MiB buffer and a lifecycle of its own, whose send path calls `handOff`
+   * with the batches it is given, records their values, answers each at base offset 100 and
+   * retires it.
+   */
+  const joining = ({
+    linger = LINGER,
+    batchSize = BATCH_SIZE,
+    capacity = 1048576,
+    partition = byMessage,
+    lingers,
+    leaderOf,
+    budget,
+    deadline,
+    pinner,
+    getGeneration,
+    handOff = () => {},
+  } = {}) => {
+    const admission = new Admission({ capacity, maxBlockMs: 0 })
+    const generation = new Generation()
+    const requests = []
+    const sendPartitioned = jest.fn(async ({ batches, transfer }) => {
+      transfer?.register()
+      handOff(batches)
+      requests.push(
+        batches.map(({ topic, partition: id, messages }) => ({
+          [`${topic}/${id}`]: messages.map(({ value }) => value),
+        }))
+      )
+      for (const batch of batches) {
+        const metadata = {
+          topicName: batch.topic,
+          partition: batch.partition,
+          errorCode: 0,
+          baseOffset: '100',
+        }
+        batch.settlers.forEach((settler) => settler.resolve(metadata))
+        batch.retire()
+      }
+    })
+    const accumulator = new Accumulator({
+      linger,
+      batchSize,
+      partition,
+      sendPartitioned,
+      lingers,
+      leaderOf,
+      admission,
+      budget,
+      deadline,
+      pinner,
+      getGeneration: getGeneration ?? (() => generation),
+    })
+    return { accumulator, admission, generation, requests, sendPartitioned }
+  }
+
+  /** Closes `fixture`'s lifecycle and forces its accumulator closed, as `disconnect()` may. */
+  const forceClosed = (fixture) => {
+    fixture.generation.close(
+      new KafkaJSProducerClosedError('The producer was closed', { outcome: 'unknown' })
+    )
+    fixture.accumulator.forceClose()
+  }
+
+  /** The error a batch refused by a forced close rejects its sends with. */
+  const refusedUnsent = {
+    name: 'KafkaJSProducerClosedError',
+    message: 'The producer was closed before sending',
+    outcome: 'unsent',
+  }
+
+  /** The metadata a send to partition `partition` of the topic resolves with. */
+  const metadataOf = (partition, baseOffset) => ({
+    topicName: TOPIC,
+    partition,
+    errorCode: 0,
+    baseOffset,
+  })
+
+  test.each([
+    [
+      'lingers() throws for the second partition',
+      (failure) => {
+        let calls = 0
+        return {
+          lingers: () => {
+            calls += 1
+            if (calls === 3) throw failure
+            return true
+          },
+        }
+      },
+    ],
+    [
+      'reading a record of the second partition throws',
+      (failure) => ({ partition: poisoning(failure) }),
+    ],
+  ])(
+    'when %s, the send rejects and every batch, charge and the next send are as they were before it',
+    async (_, failing) => {
+      clock()
+      const failure = new Error('join failure')
+      const { accumulator, admission, requests } = joining(failing(failure))
+      const earlier = watch(append(accumulator, records(0, 'earlier')))
+      await flushAll()
+      const before = countersOf(admission)
+      expect(accumulator.depthOf(TOPIC, 0)).toBe(1)
+
+      const failed = watch(
+        append(accumulator, [...records(0, 'failed'), { partition: 1, value: 'poisoned' }])
+      )
+      await flushAll()
+
+      expect(failed.state).toBe('rejected')
+      expect(failed.value).toBe(failure)
+      expect(countersOf(admission)).toEqual(before)
+      expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)]).toEqual([1, 0])
+      const later = watch(append(accumulator, records(0, 'later')))
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await flushAll()
+
+      expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['earlier-0', 'later-0'] }]])
+      expect(earlier.value).toEqual([metadataOf(0, '100')])
+      expect(later.value).toEqual([metadataOf(0, '101')])
+      const closed = watch(accumulator.close())
+      await flushAll()
+      expect(closed.state).toBe('fulfilled')
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test('a hundred sends refused at their join leave no batch, charge or timer, and the next send goes out', async () => {
+    clock()
+    const failure = new Error('join failure')
+    const { accumulator, admission, requests } = joining({ partition: poisoning(failure) })
+
+    const refused = Array.from({ length: 100 }, () =>
+      watch(append(accumulator, [{ partition: 0, value: 'poisoned' }]))
+    )
+    await flushAll()
+
+    expect(refused.map(({ state, value }) => [state, value])).toEqual(
+      refused.map(() => ['rejected', failure])
+    )
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect(accumulator.depthOf(TOPIC, 0)).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    const later = watch(append(accumulator, records(0, 'later')))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['later-0'] }]])
+    expect(later.value).toEqual([metadataOf(0, '100')])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test.each([
+    ['third', 3],
+    ['fourth', 4],
+  ])(
+    'when the request plan throws at its %s call, the send of two topics rejects and leaves no batch, charge or timer',
+    async (_, failing) => {
+      clock()
+      const failure = new Error('plan failure')
+      let calls = 0
+      const { accumulator, admission, sendPartitioned } = joining({
+        budget: {
+          maxRequestSize: 1000,
+          chunkCapacity: () => {
+            calls += 1
+            if (calls === failing) throw failure
+            return 1000
+          },
+        },
+      })
+
+      const sent = watch(
+        accumulator.append({
+          acks: -1,
+          timeout: 30000,
+          compression: 0,
+          topicMessages: [
+            { topic: TOPIC, messages: records(0, 'a') },
+            { topic: OTHER_TOPIC, messages: records(0, 'b') },
+          ],
+        })
+      )
+      await flushAll()
+
+      expect(calls).toBe(failing)
+      expect(sent.state).toBe('rejected')
+      expect(sent.value).toBe(failure)
+      expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(OTHER_TOPIC, 0)]).toEqual([0, 0])
+      expect(jest.getTimerCount()).toBe(0)
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await flushAll()
+      expect(sendPartitioned).not.toHaveBeenCalled()
+    }
+  )
+
+  test.each([
+    ['a lingers()', 'closes the producer', 'lingers', false],
+    ['a lingers()', 'closes the producer with a fatal error', 'lingers', true],
+    ['a leaderOf()', 'closes the producer', 'leaderOf', false],
+    ['a leaderOf()', 'closes the producer with a fatal error', 'leaderOf', true],
+  ])(
+    '%s that %s while a send joins sees none of it published, and the send is refused with nothing handed on, charged or left to fire',
+    async (_, __, callback, fatal) => {
+      clock()
+      const armed = new KafkaJSApplicationRecoverableError('fenced', {
+        cause: createErrorFromCode(47),
+      })
+      /** Each call's view of the send's two partitions; the first call closes the producer. */
+      const seen = []
+      const close = () => {
+        const { accumulator, generation } = fixture
+        seen.push([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)])
+        if (seen.length > 1) return
+        if (fatal) {
+          generation.close(armed)
+          accumulator.forceClose(armed)
+        } else {
+          generation.close(
+            new KafkaJSProducerClosedError('The producer was closed', { outcome: 'unknown' })
+          )
+          accumulator.forceClose()
+        }
+      }
+      const fixture = joining({
+        lingers:
+          callback === 'lingers'
+            ? () => {
+                close()
+                return true
+              }
+            : undefined,
+        leaderOf:
+          callback === 'leaderOf'
+            ? () => {
+                close()
+                return 1
+              }
+            : undefined,
+      })
+      const { accumulator, admission, sendPartitioned } = fixture
+
+      const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+      await flushAll()
+
+      expect(seen).toEqual([
+        [0, 0],
+        [0, 0],
+      ])
+      expect(sent.state).toBe('rejected')
+      if (fatal) {
+        expect(sent.value).toBe(armed)
+      } else {
+        expect(sent.value).toBeInstanceOf(KafkaJSProducerClosedError)
+        expect(sent.value).toMatchObject({
+          message: 'The producer was closed before the send joined a batch',
+          outcome: 'unsent',
+        })
+      }
+      expect(jest.getTimerCount()).toBe(0)
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await flushAll()
+      expect(sendPartitioned).not.toHaveBeenCalled()
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test('lingers() and leaderOf() run before the lifecycle fence, nothing runs between the fence and the last batch the send links, and no option is converted during the join', async () => {
+    clock()
+    const events = []
+    const lifecycle = {
+      get closed() {
+        events.push('fence')
+        return false
+      },
+      error: null,
+      check() {},
+    }
+    /** An option that records each conversion. */
+    const option = (name, value) => ({
+      valueOf() {
+        events.push(`${name} read`)
+        return value
+      },
+    })
+    const { accumulator, admission } = joining({
+      linger: option('linger', LINGER),
+      batchSize: option('batchSize', BATCH_SIZE),
+      deadline: option('deadline', 60000),
+      lingers: () => {
+        events.push('lingers')
+        return true
+      },
+      leaderOf: (topic, partition) => {
+        events.push(`leaderOf ${partition}`)
+        return 1
+      },
+      getGeneration: () => lifecycle,
+      handOff: () => events.push('hand-off'),
+    })
+    const debit = admission.debit
+    admission.debit = (bytes) => {
+      events.push('link')
+      debit.call(admission, bytes)
+    }
+
+    let sent
+    await onTimerSet(
+      () => events.push('timer'),
+      async () => {
+        sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+        await flushAll()
+      }
+    )
+
+    expect(events).toEqual([
+      'linger read',
+      'batchSize read',
+      'deadline read',
+      'timer',
+      'lingers',
+      'lingers',
+      'leaderOf 0',
+      'leaderOf 1',
+      'fence',
+      'link',
+      'link',
+      'timer',
+      'timer',
+    ])
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(events.slice(13)).toEqual(['hand-off'])
+    expect(sent.value).toEqual([metadataOf(0, '100'), metadataOf(1, '100')])
+  })
+
+  test('closing the producer while the timer of a batch the send formed is set refuses the send unsent and leaves no timer, batch or charge', async () => {
+    clock()
+    let closing = false
+    const fixture = joining({
+      leaderOf: () => {
+        closing = true
+        return 1
+      },
+    })
+    const { accumulator, admission, sendPartitioned } = fixture
+
+    let sent
+    await onTimerSet(
+      () => {
+        if (!closing) return
+        closing = false
+        forceClosed(fixture)
+      },
+      async () => {
+        sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+        await flushAll()
+      }
+    )
+
+    expect(jest.getTimerCount()).toBe(0)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toMatchObject(refusedUnsent)
+    expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)]).toEqual([0, 0])
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  /**
+   * A send of `y` to partition 0 at 100 ms, then an older send, begun at 50 ms, of `x` to partition
+   * 0 and `z` to partition 1: the older send moves the pending batch's timer to its own deadline.
+   * `atTimer` runs at the first timer set after the older send asked for partition 1's leader.
+   */
+  const olderSendJoins = async (atTimer) => {
+    clock()
+    jest.setSystemTime(100)
+    let armed = false
+    const fixture = joining({
+      deadline: 1000,
+      leaderOf: (topic, partition) => {
+        armed ||= partition === 1
+        return 1
+      },
+    })
+    const { accumulator } = fixture
+    const newer = watch(append(accumulator, records(0, 'y')))
+    await flushAll()
+    expect(jest.getTimerCount()).toBe(1)
+
+    let older
+    await onTimerSet(
+      () => {
+        if (!armed) return
+        armed = false
+        atTimer(fixture)
+      },
+      async () => {
+        older = watch(
+          append(accumulator, [...records(0, 'x'), ...records(1, 'z')], { startedAt: 50 })
+        )
+        await flushAll()
+      }
+    )
+    return { ...fixture, newer, older }
+  }
+
+  test('closing the producer while the timer of a batch an older send joined is moved refuses both sends unsent and leaves no timer, batch or charge', async () => {
+    const { accumulator, admission, sendPartitioned, newer, older } =
+      await olderSendJoins(forceClosed)
+
+    expect(older.state).toBe('rejected')
+    expect(older.value).toMatchObject(refusedUnsent)
+    expect(newer.state).toBe('rejected')
+    expect(newer.value).toMatchObject(refusedUnsent)
+    expect(jest.getTimerCount()).toBe(0)
+    expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)]).toEqual([0, 0])
+    await jest.advanceTimersByTimeAsync(1000)
+    await flushAll()
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a flush made while the timer of a batch an older send joined is moved hands on every record and settler of that send, in one request', async () => {
+    const { admission, requests, newer, older } = await olderSendJoins(({ accumulator }) =>
+      accumulator.flush()
+    )
+
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['y-0', 'x-0'] }, { [`${TOPIC}/1`]: ['z-0'] }]])
+    expect(jest.getTimerCount()).toBe(0)
+    expect(older.value).toEqual([metadataOf(0, '101'), metadataOf(1, '100')])
+    expect(newer.value).toEqual([metadataOf(0, '100')])
+    await jest.advanceTimersByTimeAsync(1000)
+    await flushAll()
+    expect(requests).toHaveLength(1)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a batch the send displaces is handed on only after every batch of the send is linked', async () => {
+    clock()
+    /** At each hand-off: its batches' values, then how many batches wait for partitions 0 and 1. */
+    const seen = []
+    const fixture = joining({
+      handOff: (batches) =>
+        seen.push([
+          batches.map(({ messages }) => messages.map(({ value }) => value)),
+          fixture.accumulator.depthOf(TOPIC, 0),
+          fixture.accumulator.depthOf(TOPIC, 1),
+        ]),
+    })
+    const { accumulator, requests } = fixture
+    const earlier = watch(append(accumulator, records(0, 'earlier')))
+    await flushAll()
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')], { acks: 1 }))
+    await flushAll()
+
+    expect(seen).toEqual([[[['earlier-0']], 2, 1]])
+    expect(earlier.value).toEqual([metadataOf(0, '100')])
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(requests).toEqual([
+      [{ [`${TOPIC}/0`]: ['earlier-0'] }],
+      [{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }],
+    ])
+    expect(sent.value).toEqual([metadataOf(0, '100'), metadataOf(1, '100')])
+  })
+
+  test('a hand-off that closes the producer at once finds every batch of the joining send linked, so the send is refused unsent and none of it is handed on', async () => {
+    clock()
+    let closing = true
+    const fixture = joining({
+      handOff: () => {
+        if (!closing) return
+        closing = false
+        fixture.generation.close(
+          new KafkaJSProducerClosedError('The producer was closed', { outcome: 'unknown' })
+        )
+        fixture.accumulator.forceClose()
+      },
+    })
+    const { accumulator, admission, requests } = fixture
+    const earlier = watch(append(accumulator, records(0, 'earlier')))
+    await flushAll()
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')], { acks: 1 }))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toMatchObject({
+      name: 'KafkaJSProducerClosedError',
+      message: 'The producer was closed before sending',
+      outcome: 'unsent',
+    })
+    expect(earlier.value).toEqual([metadataOf(0, '100')])
+    expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)]).toEqual([0, 0])
+    expect(jest.getTimerCount()).toBe(0)
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['earlier-0'] }]])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test("a send path that throws while a displaced batch is handed on rejects that batch's sends, and the joining send goes out on its linger", async () => {
+    clock()
+    const { accumulator, admission, requests, sendPartitioned } = joining()
+    const failure = new Error('send path failure')
+    sendPartitioned.mockImplementationOnce(() => {
+      throw failure
+    })
+    const earlier = watch(append(accumulator, records(0, 'earlier')))
+    await flushAll()
+
+    const joined = watch(append(accumulator, records(0, 'joining'), { acks: 1 }))
+    await flushAll()
+
+    expect(earlier.state).toBe('rejected')
+    expect(earlier.value).toBe(failure)
+    expect(joined.state).toBe('pending')
+    expect(accumulator.depthOf(TOPIC, 0)).toBe(1)
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(sendPartitioned).toHaveBeenCalledTimes(2)
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['joining-0'] }]])
+    expect(joined.value).toEqual([metadataOf(0, '100')])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  /** One record each for partitions 0 and 1, small enough to linger under a `batchSize` of 3. */
+  const seeds = [
+    { partition: 0, value: 'e' },
+    { partition: 1, value: 'f' },
+  ]
+
+  test('a hand-off that closes the producer while further displaced and full batches of the join wait refuses them all unsent and hands none of them on', async () => {
+    clock()
+    let closing = true
+    const fixture = joining({
+      batchSize: 3,
+      handOff: () => {
+        if (!closing) return
+        closing = false
+        forceClosed(fixture)
+      },
+    })
+    const { accumulator, admission, requests, sendPartitioned } = fixture
+    const seeded = watch(append(accumulator, seeds))
+    await flushAll()
+
+    const sent = watch(
+      append(
+        accumulator,
+        [
+          { partition: 0, value: 'a' },
+          { partition: 1, value: 'b' },
+          { partition: 2, value: 'ccc' },
+        ],
+        { acks: 1 }
+      )
+    )
+    await flushAll()
+
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['e'] }]])
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toMatchObject(refusedUnsent)
+    expect(seeded.state).toBe('rejected')
+    expect(seeded.value).toMatchObject({ name: 'KafkaJSProducerClosedError', outcome: 'unknown' })
+    expect(jest.getTimerCount()).toBe(0)
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect([0, 1, 2].map((partition) => accumulator.depthOf(TOPIC, partition))).toEqual([0, 0, 0])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a hand-off that flushes while a further displaced batch of the join waits hands that batch on first, so each partition keeps its order', async () => {
+    clock()
+    /** Each hand-off's batches, as their values. */
+    const handed = []
+    const fixture = joining({
+      handOff: (batches) => {
+        handed.push(batches.map(({ messages }) => messages.map(({ value }) => value)))
+        if (handed.length === 1) fixture.accumulator.flush()
+      },
+    })
+    const { accumulator, admission } = fixture
+    const seeded = watch(append(accumulator, seeds))
+    await flushAll()
+
+    const sent = watch(
+      append(
+        accumulator,
+        [
+          { partition: 0, value: 'a' },
+          { partition: 1, value: 'b' },
+        ],
+        { acks: 1 }
+      )
+    )
+    await flushAll()
+
+    expect(handed).toEqual([[['e']], [['f']], [['a'], ['b']]])
+    expect(jest.getTimerCount()).toBe(0)
+    expect(seeded.value).toEqual([metadataOf(0, '100'), metadataOf(1, '100')])
+    expect(sent.value).toEqual([metadataOf(0, '100'), metadataOf(1, '100')])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  /**
+   * Hands on two batches of different options together, so the send path gets two requests.
+   * `'join'`: a linger-0 send of `a` (acks 1, partition 0) is due when, in the same tick, a send of
+   * `bbb` (acks -1, partition 1) fills its batch (`batchSize: 3`) and takes it along, `bbb` first.
+   * `'flush'`: sends of `a` (acks -1, partition 0) and `b` (acks 1, partition 1) linger and
+   * `flush()` hands them on, `a` first.
+   * @param {'join'|'flush'} route
+   * @param {object} fixture a `joining()` fixture
+   * @returns {Promise<{ first: object, second: object, flushed?: object }>} the sends watched, in
+   *   hand-off order, and the watched `flush()` of the `'flush'` route
+   */
+  const mixedHandOff = async (route, fixture) => {
+    const { accumulator } = fixture
+    if (route === 'join') {
+      const due = watch(append(accumulator, [{ partition: 0, value: 'a' }], { acks: 1 }))
+      const filling = watch(append(accumulator, [{ partition: 1, value: 'bbb' }]))
+      await flushAll()
+      return { first: filling, second: due }
+    }
+    const first = watch(append(accumulator, [{ partition: 0, value: 'a' }]))
+    const second = watch(append(accumulator, [{ partition: 1, value: 'b' }], { acks: 1 }))
+    await flushAll()
+    expect(jest.getTimerCount()).toBe(2)
+    return { first, second, flushed: watch(accumulator.flush()) }
+  }
+
+  test.each([
+    ['a join that fills a batch', 'join', { linger: 0, batchSize: 3 }, ['bbb'], 1],
+    ['flush()', 'flush', {}, ['a'], 0],
+  ])(
+    'a forced close from the first request of %s carrying two sets of options refuses the other set unsent, and the send path never sees it',
+    async (_, route, options, firstValues, firstPartition) => {
+      clock()
+      let closing = true
+      const fixture = joining({
+        ...options,
+        handOff: () => {
+          if (!closing) return
+          closing = false
+          forceClosed(fixture)
+        },
+      })
+      const { accumulator, admission, requests, sendPartitioned } = fixture
+
+      const { first, second, flushed } = await mixedHandOff(route, fixture)
+      await flushAll()
+
+      expect(requests).toEqual([[{ [`${TOPIC}/${firstPartition}`]: firstValues }]])
+      expect(first.value).toEqual([metadataOf(firstPartition, '100')])
+      expect(second.state).toBe('rejected')
+      expect(second.value).toMatchObject(refusedUnsent)
+      if (flushed) expect(flushed.state).toBe('fulfilled')
+      expect(jest.getTimerCount()).toBe(0)
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await flushAll()
+      expect(sendPartitioned).toHaveBeenCalledTimes(1)
+      expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)]).toEqual([0, 0])
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test.each([
+    ['a join that fills a batch', 'join', { linger: 0, batchSize: 3 }, [['bbb'], ['a']]],
+    ['flush()', 'flush', {}, [['a'], ['b']]],
+  ])(
+    'a flush from the first request of %s carrying two sets of options hands the other set on next, and settles only once it has',
+    async (_, route, options, values) => {
+      clock()
+      const answer = deferred()
+      /** Each request's values; the first one flushes again. */
+      const handed = []
+      let nested = null
+      const fixture = joining(options)
+      const { accumulator, admission, sendPartitioned } = fixture
+      sendPartitioned.mockImplementation(async ({ batches, transfer }) => {
+        transfer?.register()
+        handed.push(batches.map(({ messages }) => messages.map(({ value }) => value)))
+        if (handed.length === 1) {
+          nested = watch(accumulator.flush())
+        } else {
+          await answer.promise
+        }
+        for (const batch of batches) {
+          batch.settlers.forEach((settler) => settler.resolve(metadataOf(batch.partition, '100')))
+          batch.retire()
+        }
+      })
+
+      const { first, second } = await mixedHandOff(route, fixture)
+      await flushAll()
+
+      expect(handed).toEqual(values.map((value) => [value]))
+      expect(nested.state).toBe('pending')
+      expect(first.state).toBe('fulfilled')
+      expect(second.state).toBe('pending')
+      answer.resolve()
+      await flushAll()
+      expect(nested.state).toBe('fulfilled')
+      expect(second.state).toBe('fulfilled')
+      expect(sendPartitioned).toHaveBeenCalledTimes(2)
+      expect(jest.getTimerCount()).toBe(0)
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test.each([
+    ['a leaderOf()', 'flushes', 'leaderOf', 'flush'],
+    ['a leaderOf()', 'closes gracefully', 'leaderOf', 'close'],
+    ['a lingers()', 'flushes', 'lingers', 'flush'],
+    ['a lingers()', 'closes gracefully', 'lingers', 'close'],
+  ])(
+    '%s that %s after the join chose a pending batch makes it place the send again: the older send is handed on once, and the joining send goes out at once, whole',
+    async (_, __, callback, action) => {
+      clock()
+      let armed = false
+      let closed = null
+      const act = () => {
+        if (!armed) return
+        armed = false
+        if (action === 'flush') fixture.accumulator.flush()
+        else closed = watch(fixture.accumulator.close())
+      }
+      /** lingers() acts at its second call for the joining send: the one for partition 1. */
+      let lingersCalls = 0
+      const leaderOf = jest.fn(() => {
+        if (callback === 'leaderOf') act()
+        return 1
+      })
+      const fixture = joining({
+        leaderOf,
+        lingers: () => {
+          if (callback === 'lingers' && armed && ++lingersCalls === 2) act()
+          return true
+        },
+      })
+      const { accumulator, admission, requests } = fixture
+      const earlier = watch(append(accumulator, records(0, 'earlier')))
+      await flushAll()
+
+      armed = true
+      const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+      await flushAll()
+
+      expect(requests).toEqual([
+        [{ [`${TOPIC}/0`]: ['earlier-0'] }],
+        [{ [`${TOPIC}/0`]: ['a-0'] }, { [`${TOPIC}/1`]: ['b-0'] }],
+      ])
+      expect(earlier.value).toEqual([metadataOf(0, '100')])
+      expect(sent.value).toEqual([metadataOf(0, '100'), metadataOf(1, '100')])
+      expect(leaderOf.mock.calls).toEqual([
+        [TOPIC, 0],
+        [TOPIC, 1],
+      ])
+      if (action === 'close') expect(closed.state).toBe('fulfilled')
+      expect(jest.getTimerCount()).toBe(0)
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await flushAll()
+      expect(requests).toHaveLength(2)
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test('linger and batchSize are read once, when the accumulator is made, so no join converts them again', async () => {
+    clock()
+    const reads = { linger: 0, batchSize: 0 }
+    /** An option whose first conversion gives `value` and whose later ones throw. */
+    const once = (name, value) => ({
+      valueOf() {
+        reads[name] += 1
+        if (reads[name] > 1) throw new Error(`${name} converted again`)
+        return value
+      },
+    })
+    const { accumulator, admission, requests } = joining({
+      linger: once('linger', LINGER),
+      batchSize: once('batchSize', BATCH_SIZE),
+    })
+
+    const sends = [
+      watch(append(accumulator, records(0, 'a'))),
+      watch(append(accumulator, [...records(0, 'b'), ...records(1, 'c')])),
+    ]
+    await flushAll()
+    expect(requests).toEqual([])
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['a-0', 'b-0'] }, { [`${TOPIC}/1`]: ['c-0'] }]])
+    expect(sends.map(({ state }) => state)).toEqual(['fulfilled', 'fulfilled'])
+    expect(reads).toEqual({ linger: 1, batchSize: 1 })
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a negative linger with no delivery deadline still sets a timer, so the batch goes out without a flush', async () => {
+    clock()
+    const { accumulator, admission, requests } = joining({ linger: -1 })
+
+    const sent = watch(append(accumulator, records(0, 'a')))
+    await flushAll()
+    await jest.advanceTimersByTimeAsync(1)
+    await flushAll()
+
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+    expect(sent.value).toEqual([metadataOf(0, '100')])
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test("a new batch's timer is set from the clock when it is set, so time a leaderOf() takes does not move it past the send's delivery deadline", async () => {
+    clock()
+    const { accumulator, admission, requests } = joining({
+      linger: 100,
+      deadline: 10,
+      leaderOf: () => {
+        jest.setSystemTime(Date.now() + 4)
+        return 1
+      },
+    })
+
+    const sent = watch(append(accumulator, records(0, 'a'), { startedAt: 0 }))
+    await flushAll()
+    expect(Date.now()).toBe(4)
+    await jest.advanceTimersByTimeAsync(5)
+    expect(requests).toEqual([])
+
+    await jest.advanceTimersByTimeAsync(1)
+    await flushAll()
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['a-0'] }]])
+    expect(sent.value).toEqual([metadataOf(0, '100')])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test("a timer an older send moves is set from the clock when it is set, so time a leaderOf() takes does not move it past that send's delivery deadline", async () => {
+    clock()
+    jest.setSystemTime(100)
+    const { accumulator, admission, requests } = joining({
+      linger: 1000,
+      deadline: 50,
+      leaderOf: (topic, partition) => {
+        if (partition === 1) jest.setSystemTime(Date.now() + 4)
+        return 1
+      },
+    })
+    const newer = watch(append(accumulator, records(0, 'y')))
+    await flushAll()
+
+    const older = watch(
+      append(accumulator, [...records(0, 'x'), ...records(1, 'z')], { startedAt: 80 })
+    )
+    await flushAll()
+    expect(Date.now()).toBe(104)
+    await jest.advanceTimersByTimeAsync(25)
+    expect(requests).toEqual([])
+
+    await jest.advanceTimersByTimeAsync(1)
+    await flushAll()
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['y-0', 'x-0'] }, { [`${TOPIC}/1`]: ['z-0'] }]])
+    expect(older.value).toEqual([metadataOf(0, '101'), metadataOf(1, '100')])
+    expect(newer.value).toEqual([metadataOf(0, '100')])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('when lingers() throws for the second partition right after its new batch shell is made, no batch of the first partition is linked, counted or debited', async () => {
+    clock()
+    const failure = new Error('join failure')
+    let calls = 0
+    const { accumulator, admission, requests, sendPartitioned } = joining({
+      lingers: () => {
+        calls += 1
+        if (calls === 2) throw failure
+        return true
+      },
+    })
+
+    const failed = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+    await flushAll()
+
+    expect(calls).toBe(2)
+    expect(failed.state).toBe('rejected')
+    expect(failed.value).toBe(failure)
+    expect([accumulator.depthOf(TOPIC, 0), accumulator.depthOf(TOPIC, 1)]).toEqual([0, 0])
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    const later = watch(append(accumulator, records(0, 'later')))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['later-0'] }]])
+    expect(later.value).toEqual([metadataOf(0, '100')])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a send path failure whose outcome cannot be read still settles the send with it and leaves nothing charged', async () => {
+    clock()
+    const failure = Object.defineProperty({}, 'outcome', {
+      get() {
+        throw new Error('outcome read')
+      },
+    })
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    sendPartitioned.mockImplementationOnce(async ({ batches }) => {
+      for (const batch of batches) {
+        batch.settlers.forEach((settler) => settler.reject(failure))
+        batch.retire()
+      }
+    })
+
+    const sent = watch(append(accumulator, records(0, 'a')))
+    await flushAll()
+
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBe(failure)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test.each([null, undefined, 0, '', false])(
+    "a send path that throws %p at the join's hand-off rejects the send with that value and leaves nothing charged",
+    async (thrown) => {
+      clock()
+      const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+      sendPartitioned.mockImplementationOnce(() => {
+        throw thrown
+      })
+
+      const sent = watch(append(accumulator, records(0, 'a')))
+      await flushAll()
+
+      expect(sendPartitioned).toHaveBeenCalledTimes(1)
+      expect(sent.state).toBe('rejected')
+      expect(sent.value).toBe(thrown)
+      expect(jest.getTimerCount()).toBe(0)
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test.each([null, undefined, 0, '', false])(
+    'a send whose first failed share fails with %p rejects with that value, though a later share fails with an error',
+    async (first) => {
+      clock()
+      const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+      sendPartitioned.mockImplementationOnce(async ({ batches }) => {
+        batches[0].settlers.forEach((settler) => settler.reject(first))
+        batches[1].settlers.forEach((settler) => settler.reject(new Error('later')))
+        batches.forEach((batch) => batch.retire())
+      })
+
+      const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+      await flushAll()
+
+      expect(sendPartitioned.mock.calls[0][0].batches).toHaveLength(2)
+      expect(sent.state).toBe('rejected')
+      expect(sent.value).toBe(first)
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test('a send path that rejects later owns the batches it took: the send rejects with its failure and their charge stays until it retires them', async () => {
+    clock()
+    const failure = new Error('rejected later')
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    let taken = []
+    sendPartitioned.mockImplementationOnce(async ({ batches }) => {
+      taken = batches
+      throw failure
+    })
+
+    const sent = watch(append(accumulator, records(0, 'a')))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBe(failure)
+    expect(taken).toHaveLength(1)
+    expect(admission.debts).toBe(BATCH_DEBIT)
+    taken.forEach((batch) => batch.retire())
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('records keep their order in each partition across sends, through a displaced batch and runs cut at the chunk capacity', async () => {
+    clock()
+    const capacity = 2 * wire({ value: 'a-0' })
+    const { accumulator, admission, requests } = joining({
+      budget: { maxRequestSize: 1000, chunkCapacity: () => capacity },
+    })
+    const first = watch(append(accumulator, records(0, 'e')))
+    await flushAll()
+
+    const second = watch(append(accumulator, records(0, 'r', 3)))
+    await flushAll()
+    expect(requests).toEqual([
+      [{ [`${TOPIC}/0`]: ['e-0'] }],
+      [{ [`${TOPIC}/0`]: ['r-0', 'r-1'] }, { [`${TOPIC}/0`]: ['r-2'] }],
+    ])
+    const third = watch(append(accumulator, [...records(0, 't'), ...records(1, 'u')]))
+    const fourth = watch(append(accumulator, records(0, 'v')))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(requests.slice(2)).toEqual([
+      [{ [`${TOPIC}/0`]: ['t-0', 'v-0'] }, { [`${TOPIC}/1`]: ['u-0'] }],
+    ])
+    expect([first.value, second.value, third.value, fourth.value]).toEqual([
+      [metadataOf(0, '100')],
+      [metadataOf(0, '100')],
+      [metadataOf(0, '100'), metadataOf(1, '100')],
+      [metadataOf(0, '101')],
+    ])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test.each([
+    ["fits the first run's batch", BATCH_SIZE, [[{ [`${TOPIC}/0`]: ['a-0', 'b-0'] }]]],
+    [
+      "does not fit the first run's batch",
+      5,
+      [[{ [`${TOPIC}/0`]: ['a-0'] }], [{ [`${TOPIC}/0`]: ['b-0'] }]],
+    ],
+  ])(
+    'a send with two runs for one partition whose second %s leaves one batch waiting, and reads its leader once',
+    async (_, batchSize, expected) => {
+      clock()
+      const leaderOf = jest.fn(() => 1)
+      const { accumulator, admission, requests } = joining({ batchSize, leaderOf })
+
+      const sent = watch(
+        accumulator.append({
+          acks: -1,
+          timeout: 30000,
+          compression: 0,
+          topicMessages: [
+            { topic: TOPIC, messages: records(0, 'a') },
+            { topic: TOPIC, messages: records(0, 'b') },
+          ],
+        })
+      )
+      await flushAll()
+
+      expect(leaderOf.mock.calls).toEqual([[TOPIC, 0]])
+      expect(jest.getTimerCount()).toBe(1)
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await flushAll()
+      expect(requests).toEqual(expected)
+      expect(sent.state).toBe('fulfilled')
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test('a send that joins a due batch held behind its partition’s batch in flight reads no leader and leaves it held until that batch settles', async () => {
+    clock()
+    const answer = deferred()
+    const handed = []
+    const sendPartitioned = async ({ batches }) => {
+      handed.push(batches.map(({ messages }) => messages.map(({ value }) => value)))
+      if (handed.length === 1) {
+        await answer.promise
+      }
+      batches.forEach(({ partition, settlers }) =>
+        settlers.forEach((settler) => settler.resolve({ partition, baseOffset: '0' }))
+      )
+    }
+    const leaderOf = jest.fn(() => 1)
+    const { accumulator } = createAccumulator({ sendPartitioned, holds: () => true, leaderOf })
+    append(accumulator, records(0, 'x'))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    append(accumulator, records(0, 'y'))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    expect(handed).toEqual([[['x-0']]])
+
+    const joined = watch(append(accumulator, records(0, 'z')))
+    await flushAll()
+
+    expect(leaderOf).toHaveBeenCalledTimes(2)
+    expect(handed).toEqual([[['x-0']]])
+    expect(jest.getTimerCount()).toBe(0)
+    answer.resolve()
+    await flushAll()
+    expect(handed).toEqual([[['x-0']], [['y-0', 'z-0']]])
+    expect(joined.value).toEqual([{ partition: 0, baseOffset: '1' }])
+  })
+
+  /**
+   * An accumulator over two partitions with `batchSize: 1` and topic pin accounting whose
+   * partition step sends `a` to partition 0 and `b` to partition 1, after `change(message,
+   * fixture)` runs on `b` at the join seam.
+   */
+  const changingJoin = (change) => {
+    const pins = new Map()
+    const pinner = {
+      holdTopic: (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1),
+      releaseTopic: (topic) =>
+        pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1),
+    }
+    const fixture = joining({
+      batchSize: 1,
+      pinner,
+      partition: async ({ records: topicMessages }) => {
+        const entries = []
+        for (const { topic, messages } of topicMessages) {
+          for (const message of messages) {
+            const copy = { ...message }
+            const partition = copy.value === 'b' ? 1 : 0
+            if (partition === 1) change(copy, fixture)
+            entries.push({ topic, partition, messages: [copy] })
+          }
+        }
+        return entries
+      },
+    })
+    return { ...fixture, pins }
+  }
+
+  test('at the join seam, a timestamp getter on the second of two partitions that throws rejects the send with its error, writes nothing and leaves nothing charged or pinned', async () => {
+    clock()
+    const failure = new RangeError('timestamp read failed')
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message) =>
+      Object.defineProperty(message, 'timestamp', {
+        get() {
+          throw failure
+        },
+      })
+    )
+
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }]))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBe(failure)
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+  })
+
+  test('at the join seam, a timestamp getter on a record that forces close refuses the send unsent, writes nothing and leaves nothing charged or pinned', async () => {
+    clock()
+    let closed = false
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message, fixture) =>
+      Object.defineProperty(message, 'timestamp', {
+        get() {
+          if (!closed) {
+            closed = true
+            forceClosed(fixture)
+          }
+          return 1
+        },
+      })
+    )
+
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }]))
+    await flushAll()
+
+    expect(closed).toBe(true)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSProducerClosedError)
+    expect(sent.value).toMatchObject({
+      message: 'The producer was closed before the send joined a batch',
+      outcome: 'unsent',
+    })
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+  })
+
+  test('at the join seam, a timestamp accessor that aborts the send refuses it with the abort error, writes nothing and leaves nothing charged or pinned', async () => {
+    clock()
+    const abortError = new KafkaJSTransactionAbortableError(
+      'The transaction was aborted while this batch was waiting to be sent'
+    )
+    const abortSignal = { error: null, add() {}, delete() {} }
+    let aborted = false
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message, fixture) =>
+      Object.defineProperty(message, 'timestamp', {
+        get() {
+          if (!aborted) {
+            aborted = true
+            abortSignal.error = abortError
+            fixture.accumulator.abortJoins(abortError)
+          }
+          return 1
+        },
+      })
+    )
+
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }], { abortSignal }))
+    await flushAll()
+
+    expect(aborted).toBe(true)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBe(abortError)
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+  })
+
+  /**
+   * Runs `body` with an `async_hooks` promise-init hook that invokes `onInit` once, the first time
+   * a Promise is created while `sendPartitioned` is on the call stack (before synchronous
+   * send-path registration). Always disables the hook on exit.
+   * @param {() => void} onInit
+   * @param {() => Promise<void>} body
+   * @returns {Promise<boolean>} whether the hook fired
+   */
+  const onSendPromiseInit = async (onInit, body) => {
+    const asyncHooks = require('async_hooks')
+    let fired = false
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('sendPartitioned')) return
+        fired = true
+        hook.disable()
+        onInit()
+      },
+    })
+    hook.enable()
+    try {
+      await body()
+    } finally {
+      hook.disable()
+    }
+    return fired
+  }
+
+  /**
+   * A cluster with topic pin accounting for real-producer witnesses.
+   * @param {number} [partitions=1]
+   * @returns {{ cluster: object, pins: Map<string, number> }}
+   */
+  const pinnedCluster = (partitions = 1) => {
+    const cluster = createFakeCluster({ partitions })
+    const pins = new Map()
+    cluster.holdTopic = (topic) => pins.set(topic, (pins.get(topic) ?? 0) + 1)
+    cluster.releaseTopic = (topic) =>
+      pins.get(topic) === 1 ? pins.delete(topic) : pins.set(topic, pins.get(topic) - 1)
+    return { cluster, pins }
+  }
+
+  test('a flush from synchronous promise init before enqueue keeps a displaced batch ahead of the newer batch of the same partition', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const captured = []
+    const originalProduce = cluster.broker.produce
+    cluster.broker.produce = jest.fn(async (request) => {
+      captured.push(takeSent(request))
+      return originalProduce(request)
+    })
+    const { producer, admission } = bufferedProducer({
+      cluster,
+      idempotent: true,
+      linger: 60000,
+      batchSize: 3,
+    })
+    await producer.connect()
+
+    const firstPromise = producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'a' }] })
+    const first = watch(firstPromise)
+    await flushAll()
+
+    let nestedFlushPromise = null
+    let nestedFlush = null
+    let secondPromise = null
+    let second = null
+    const fired = await onSendPromiseInit(
+      () => {
+        nestedFlushPromise = producer.flush()
+        nestedFlush = watch(nestedFlushPromise)
+      },
+      async () => {
+        secondPromise = producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'bbb' }] })
+        second = watch(secondPromise)
+        await flushAll()
+      }
+    )
+    await Promise.all([firstPromise, secondPromise, nestedFlushPromise])
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('fulfilled')
+    expect(second.state).toBe('fulfilled')
+    expect(nestedFlush.state).toBe('fulfilled')
+    const wireBatches = (await Promise.all(captured.map((item) => item.read()))).flatMap((list) =>
+      list.map(({ firstSequence, records: batchRecords }) => ({
+        firstSequence,
+        values: batchRecords.map(({ value }) => value.toString()),
+      }))
+    )
+    expect(wireBatches).toEqual([
+      { firstSequence: 0, values: ['a'] },
+      { firstSequence: 1, values: ['bbb'] },
+    ])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test('a transaction abort from synchronous promise init before enqueue cancels the active transfer and writes nothing', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      batchSize: 3,
+    })
+
+    const first = watch(
+      transaction.send({ topic: TOPIC, messages: [{ partition: 0, value: 'a' }] })
+    )
+    await flushAll()
+
+    let abortedPromise = null
+    let second = null
+    const fired = await onSendPromiseInit(
+      () => {
+        abortedPromise = transaction.abort()
+      },
+      async () => {
+        second = watch(
+          transaction.send({ topic: TOPIC, messages: [{ partition: 0, value: 'bbb' }] })
+        )
+        await flushAll()
+      }
+    )
+    await abortedPromise
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(second.state).toBe('rejected')
+    expect(second.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test.each([
+    ['idempotent', true],
+    ['plain', false],
+  ])(
+    'a forced close from synchronous promise init before enqueue on the %s path refuses both batches unsent and writes nothing',
+    async (_, idempotent) => {
+      clock()
+      const { cluster, pins } = pinnedCluster(1)
+      const { producer, admission } = bufferedProducer({
+        cluster,
+        idempotent,
+        linger: 60000,
+        batchSize: 3,
+      })
+      await producer.connect()
+
+      const first = watch(producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'a' }] }))
+      await flushAll()
+
+      let disconnected = null
+      let second = null
+      const fired = await onSendPromiseInit(
+        () => {
+          disconnected = producer.disconnect({ timeout: 0 })
+        },
+        async () => {
+          second = watch(
+            producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'bbb' }] })
+          )
+          await flushAll()
+        }
+      )
+      await disconnected
+      await flushAll()
+
+      expect(fired).toBe(true)
+      expect(first.state).toBe('rejected')
+      expect(first.value).toBeInstanceOf(KafkaJSProducerClosedError)
+      expect(first.value).toMatchObject({ outcome: 'unsent' })
+      expect(second.state).toBe('rejected')
+      expect(second.value).toBeInstanceOf(KafkaJSProducerClosedError)
+      expect(second.value).toMatchObject({ outcome: 'unsent' })
+      expect(cluster.broker.produce).not.toHaveBeenCalled()
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+      expect([...pins]).toEqual([])
+    }
+  )
+
+  test("an initial record getter that aborts the send's own transaction refuses the send with nothing written, charged or pinned", async () => {
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({ cluster })
+
+    let ended = null
+    const record = {}
+    Object.defineProperty(record, 'value', {
+      enumerable: true,
+      get() {
+        ended ??= transaction.abort()
+        return 'a'
+      },
+    })
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [record] }))
+    await flushAll()
+
+    expect(ended).toBeInstanceOf(Promise)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    await ended
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test('a transaction abort during a pre-join metadata wait cancels the accepted send with nothing written, charged or pinned', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({ cluster })
+    const metadataEntered = deferred()
+    const metadataGate = deferred()
+    const originalRefresh = cluster.refreshMetadataIfNecessary.bind(cluster)
+    cluster.refreshMetadataIfNecessary = async (...args) => {
+      metadataEntered.resolve()
+      await metadataGate.promise
+      return originalRefresh(...args)
+    }
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await metadataEntered.promise
+
+    const aborted = transaction.abort()
+    metadataGate.resolve()
+    await aborted
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(sent.value.message).toBe(
+      'The transaction was aborted while this batch was waiting to be sent'
+    )
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction commit during a pre-join metadata wait waits for the accepted send to write and commits it', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction, release } = await transactionalProducer({ cluster })
+    const metadataEntered = deferred()
+    const metadataGate = deferred()
+    const originalRefresh = cluster.refreshMetadataIfNecessary.bind(cluster)
+    let gated = true
+    cluster.refreshMetadataIfNecessary = async (...args) => {
+      if (gated) {
+        gated = false
+        metadataEntered.resolve()
+        await metadataGate.promise
+      }
+      return originalRefresh(...args)
+    }
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await metadataEntered.promise
+
+    const committed = transaction.commit()
+    await flushAll()
+    expect(sent.state).toBe('pending')
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+
+    metadataGate.resolve()
+    await release()
+    await committed
+    await flushAll()
+
+    expect(sent.state).toBe('fulfilled')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn.mock.calls[0][0]).toMatchObject({ transactionResult: true })
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test.each([['abort'], ['commit']])(
+    'a custom partitioner that directly calls transaction %s is refused by the reentry guard',
+    async (method) => {
+      clock()
+      const { cluster, pins } = pinnedCluster(1)
+      let reentry = null
+      const fixture = await transactionalProducer({
+        cluster,
+        createPartitioner: () => () => {
+          reentry ??= watch(fixture.transaction[method]())
+          return 0
+        },
+      })
+      const { producer, admission, transaction, release } = fixture
+
+      const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+      await flushAll()
+
+      expect(reentry).not.toBeNull()
+      expect(reentry.state).toBe('rejected')
+      expect(reentry.value).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(reentry.value.message).toBe(
+        'A custom partitioner or compression codec cannot call its own producer or transaction'
+      )
+      await release()
+      expect(sent.state).toBe('fulfilled')
+      await transaction.commit()
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+      expect([...pins]).toEqual([])
+      await producer.disconnect()
+    }
+  )
+
+  test('a transaction abort cancels an accepted send waiting for buffer space before it acquires memory or writes', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
+    expect(first.state).toBe('pending')
+    expect(waiting.state).toBe('pending')
+
+    await transaction.abort()
+    await flushAll()
+
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    await producer.disconnect()
+  })
+
+  test('a transaction abort during admission promise initialization cancels the send without leaking waiter bytes or timers', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+
+    let fired = false
+    let aborted = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('Admission.acquire')) return
+        fired = true
+        hook.disable()
+        aborted = transaction.abort()
+      },
+    })
+    hook.enable()
+    let waiting
+    try {
+      waiting = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] }))
+      await flushAll()
+    } finally {
+      hook.disable()
+    }
+    await aborted
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction abort during admission timer initialization cancels the send without leaking waiter bytes or timers', async () => {
+    clock()
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+
+    let fired = false
+    let aborted = null
+    let waiting = null
+    await onTimerSet(
+      () => {
+        if (fired) return
+        fired = true
+        aborted = transaction.abort()
+      },
+      async () => {
+        waiting = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] }))
+        await flushAll()
+      }
+    )
+    await aborted
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction abort keeps end ownership when a synchronous promiseResolve hook on a cancelled send calls commit', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 8192,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
+
+    let targetPromiseId = null
+    let armed = false
+    let fired = false
+    let competingCommit = null
+    let timersBefore = null
+    let timersAfter = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(asyncId, type) {
+        if (targetPromiseId !== null || type !== 'PROMISE') return
+        if (!new Error().stack.includes('Admission.acquire')) return
+        targetPromiseId = asyncId
+      },
+      promiseResolve(asyncId) {
+        if (!armed || fired || asyncId !== targetPromiseId) return
+        fired = true
+        hook.disable()
+        timersBefore = jest.getTimerCount()
+        competingCommit = watch(transaction.commit())
+        timersAfter = jest.getTimerCount()
+      },
+    })
+    let queuedBehind
+    let aborted
+    hook.enable()
+    try {
+      queuedBehind = watch(
+        transaction.send({ topic: TOPIC, messages: [{ value: 'z'.repeat(100) }] })
+      )
+      await flushAll()
+      expect(targetPromiseId).not.toBeNull()
+      armed = true
+      aborted = transaction.abort()
+      await aborted
+      await flushAll()
+    } finally {
+      hook.disable()
+    }
+
+    expect(fired).toBe(true)
+    expect(timersBefore).toBe(1)
+    expect(timersAfter).toBe(1)
+    expect(competingCommit).not.toBeNull()
+    expect(competingCommit.state).toBe('rejected')
+    expect(competingCommit.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(queuedBehind.state).toBe('rejected')
+    expect(queuedBehind.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: false })
+    )
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction abort keeps end ownership when a synchronous promise-init hook during endWith calls commit', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+      capacity: 4096,
+      maxBlockMs: 60000,
+    })
+
+    const first = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'x'.repeat(2000) }] }))
+    await flushAll()
+    const waiting = watch(
+      transaction.send({ topic: TOPIC, messages: [{ value: 'y'.repeat(2000) }] })
+    )
+    await flushAll()
+
+    let fired = false
+    let competingCommit = null
+    let timersBefore = null
+    let timersAfter = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('endWith')) return
+        fired = true
+        hook.disable()
+        timersBefore = jest.getTimerCount()
+        competingCommit = watch(transaction.commit())
+        timersAfter = jest.getTimerCount()
+      },
+    })
+    hook.enable()
+    let aborted
+    try {
+      aborted = transaction.abort()
+      await aborted
+      await flushAll()
+    } finally {
+      hook.disable()
+    }
+
+    expect(fired).toBe(true)
+    expect(timersBefore).toBe(2)
+    expect(timersAfter).toBe(2)
+    expect(competingCommit).not.toBeNull()
+    expect(competingCommit.state).toBe('rejected')
+    expect(competingCommit.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(waiting.state).toBe('rejected')
+    expect(waiting.value).toBeInstanceOf(KafkaJSTransactionAbortableError)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: false })
+    )
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a transaction commit shares the same outcome when a synchronous promise-init hook during endWith calls commit again', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { cluster, pins } = pinnedCluster(1)
+    const { producer, admission, transaction, release } = await transactionalProducer({
+      cluster,
+      linger: 60000,
+    })
+
+    const sent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
+    await flushAll()
+
+    let fired = false
+    let reentrantCommit = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('endWith')) return
+        fired = true
+        hook.disable()
+        reentrantCommit = watch(transaction.commit())
+      },
+    })
+    hook.enable()
+    let committed
+    try {
+      committed = watch(transaction.commit())
+    } finally {
+      hook.disable()
+    }
+    await release()
+    await flushAll()
+
+    expect(fired).toBe(true)
+    expect(reentrantCommit).not.toBeNull()
+    expect(sent.state).toBe('fulfilled')
+    expect(committed.state).toBe('fulfilled')
+    expect(reentrantCommit.state).toBe('fulfilled')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: true })
+    )
+    expect(transaction.isActive()).toBe(false)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+    await producer.disconnect()
+  })
+
+  test('a graceful disconnect started from a synchronous promise-init hook during endWith observes a failing commit without unhandled rejection', async () => {
+    clock()
+    const asyncHooks = require('async_hooks')
+    const { createLogger, LEVELS } = require('../../../loggers')
+    const { cluster, pins } = pinnedCluster(1)
+    const warnings = []
+    const logger = createLogger({
+      level: LEVELS.WARN,
+      logCreator: () => (entry) => warnings.push(entry),
+    })
+    const retry = { retries: 2, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
+    const attempts = retry.retries + 1
+    const { producer, admission, transaction, release } = await transactionalProducer({
+      cluster,
+      linger: 0,
+      retry,
+      logger,
+    })
+
+    const txnSent = watch(transaction.send({ topic: TOPIC, messages: [{ value: 'txn' }] }))
+    await flushAll()
+    await release()
+    expect(txnSent.state).toBe('fulfilled')
+
+    const unrelated = watch(producer.send({ topic: TOPIC, messages: [{ value: 'unrelated' }] }))
+    await flushAll()
+    expect(unrelated.state).toBe('pending')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+
+    cluster.broker.endTxn.mockImplementation(async () => {
+      throw new KafkaJSConnectionError('Connection error')
+    })
+
+    const unhandled = []
+    const onUnhandledRejection = (reason) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    let fired = false
+    let disconnecting = null
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('endWith')) return
+        fired = true
+        hook.disable()
+        disconnecting = watch(producer.disconnect())
+      },
+    })
+
+    let committed
+    try {
+      hook.enable()
+      committed = watch(transaction.commit())
+      hook.disable()
+
+      await flushAll()
+      await jest.advanceTimersByTimeAsync(100)
+      await flushAll()
+
+      expect(fired).toBe(true)
+      expect(disconnecting).not.toBeNull()
+      expect(committed.state).toBe('rejected')
+      expect(committed.value).toBeInstanceOf(KafkaJSConnectionError)
+      expect(cluster.broker.endTxn).toHaveBeenCalledTimes(attempts)
+      expect(unrelated.state).toBe('pending')
+      expect(disconnecting.state).toBe('pending')
+      expect(cluster.disconnect).not.toHaveBeenCalled()
+      expect(unhandled).toEqual([])
+
+      await release()
+      await flushAll()
+    } finally {
+      hook.disable()
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+
+    expect(unhandled).toEqual([])
+    expect(unrelated.state).toBe('fulfilled')
+    expect(disconnecting.state).toBe('fulfilled')
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(attempts)
+    expect(cluster.disconnect).toHaveBeenCalledTimes(1)
+    expect(warnings.filter(({ log }) => /commit/.test(log.message))).toHaveLength(1)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a forced close from the first request of a wide mixed-option due sweep refuses a large second group without call-argument spreading', async () => {
+    clock()
+    const WIDE_COUNT = 150000
+    let closing = true
+    const fixture = joining({
+      linger: 0,
+      batchSize: 1024,
+      capacity: 1024 * 1024 * 1024,
+      partition: async ({ records }) =>
+        records.flatMap(({ topic, messages }) =>
+          messages.map((message) => ({ topic, partition: message.partition, messages: [message] }))
+        ),
+      handOff: () => {
+        if (!closing) return
+        closing = false
+        forceClosed(fixture)
+      },
+    })
+    const { accumulator, admission, sendPartitioned } = fixture
+
+    const first = watch(append(accumulator, [{ partition: 0, value: 'a' }], { acks: 1 }))
+    const wide = Array.from({ length: WIDE_COUNT }, (_, index) => ({
+      partition: index + 1,
+      value: '',
+    }))
+    const second = watch(append(accumulator, wide))
+    await flushAll()
+
+    expect(first.state).toBe('fulfilled')
+    expect(first.value).toEqual([metadataOf(0, '100')])
+    expect(second.state).toBe('rejected')
+    expect(second.value).toBeInstanceOf(KafkaJSProducerClosedError)
+    expect(second.value).toMatchObject({ outcome: 'unsent' })
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a partial write whose unsent failure has a throwing message getter rejects with a producer-owned unknown-outcome error keeping it as cause', async () => {
+    clock()
+    const failure = { outcome: 'unsent' }
+    Object.defineProperty(failure, 'message', {
+      get() {
+        throw new Error('message read failed')
+      },
+    })
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(failure))
+      batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+      batches.forEach((batch) => batch.retire())
+    })
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(sent.value.outcome).toBe('unknown')
+    expect(sent.value.cause).toBe(failure)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test.each([
+    ['a Symbol message', () => ({ outcome: 'unsent', message: Symbol('unsent') })],
+    [
+      'an object message whose toString throws',
+      () => ({
+        outcome: 'unsent',
+        message: {
+          toString() {
+            throw new Error('toString failed')
+          },
+        },
+      }),
+    ],
+  ])(
+    'a partial write whose unsent failure has %s rejects with a producer-owned unknown-outcome error keeping it as cause',
+    async (_, makeFailure) => {
+      clock()
+      const failure = makeFailure()
+      const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+      sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+        transfer?.register()
+        batches[0].settlers.forEach((settler) => settler.reject(failure))
+        batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+        batches.forEach((batch) => batch.retire())
+      })
+
+      const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+      const flushed = watch(accumulator.flush())
+      await flushAll()
+
+      expect(sent.state).toBe('rejected')
+      expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(sent.value.outcome).toBe('unknown')
+      expect(sent.value.cause).toBe(failure)
+      expect(flushed.state).toBe('fulfilled')
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+    }
+  )
+
+  test('a partial write whose unsent failure constructor ignores options rejects with a producer-owned unknown-outcome error keeping it as cause', async () => {
+    clock()
+    class IgnoresOptionsError extends Error {
+      constructor(message) {
+        super(message)
+        this.outcome = 'unsent'
+      }
+    }
+    const failure = new IgnoresOptionsError('unsent failure')
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(failure))
+      batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+      batches.forEach((batch) => batch.retire())
+    })
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(sent.value.outcome).toBe('unknown')
+    expect(sent.value.cause).toBe(failure)
+    expect(failure.outcome).toBe('unsent')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+
+    const singleFailure = new IgnoresOptionsError('single unsent')
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(singleFailure))
+      batches[0].retire()
+    })
+    const single = watch(append(accumulator, records(0, 'c')))
+    await flushAll()
+    expect(single.state).toBe('rejected')
+    expect(single.value).toBe(singleFailure)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
   })
 })

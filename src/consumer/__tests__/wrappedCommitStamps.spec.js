@@ -78,6 +78,10 @@ describe('Consumer > an escaping commit error from a generation the member has l
       release()
       await commitGate.arrived()
       join.release({ ...cluster.answerers.get('JoinGroup')(fields), generationId: 2 })
+      await until(
+        () => requests('SyncGroup').length >= 2 && requests('SyncGroup')[1].answeredOrder != null,
+        'the second sync'
+      )
     } else {
       release()
       await commitGate.arrived()

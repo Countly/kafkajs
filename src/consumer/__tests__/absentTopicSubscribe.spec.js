@@ -33,6 +33,7 @@ const fakeCluster = (code) => ({
   refreshMetadataIfNecessary: jest.fn(async () => {}),
   useConsumerMetadataScope: jest.fn(),
   releaseConsumerMetadataScope: jest.fn(),
+  useBrokerRegex: jest.fn(),
   resetTargetTopics: jest.fn(async (_names, { publish } = {}) => publish?.()),
   removeBroker: jest.fn(),
   isConnected: () => true,
@@ -186,6 +187,8 @@ const build = ({ unregisteredTopics, clock }) => {
     isConnected: () => true,
     nodeId: 0,
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       log.push({ kind: 'heartbeat', request })
       return { throttleTime: 0, errorCode: 0, memberId: 'member-1', ...script[index++ % 3] }
     }),
@@ -209,9 +212,10 @@ const build = ({ unregisteredTopics, clock }) => {
         : [],
     findBroker: jest.fn(async () => ({ fetch: async () => ({ responses: [] }) })),
     findGroupCoordinator: jest.fn(async () => coordinator),
-    addMultipleTargetTopics: jest.fn(async (names) => {
+    registerAssignedTopics: jest.fn(async (names) => {
       log.push({ kind: 'target', names })
       for (const name of names) targets.add(name)
+      return names
     }),
   }
   const instrumentationEmitter = new InstrumentationEventEmitter()
@@ -294,7 +298,7 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
 
     await h.trip()
     expect(h.group.assigned()).toEqual([])
-    expect(h.cluster.addMultipleTargetTopics).not.toHaveBeenCalled()
+    expect(h.cluster.registerAssignedTopics).not.toHaveBeenCalled()
 
     h.create()
     await h.trip()
@@ -322,7 +326,7 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
     await h.trip()
     await h.trip()
 
-    expect(h.cluster.addMultipleTargetTopics).toHaveBeenCalledTimes(1)
+    expect(h.cluster.registerAssignedTopics).toHaveBeenCalledTimes(1)
     expect(unregistered.size).toBe(0)
   })
 
@@ -333,6 +337,6 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
     await h.trip()
     await h.trip()
 
-    expect(h.cluster.addMultipleTargetTopics).not.toHaveBeenCalled()
+    expect(h.cluster.registerAssignedTopics).not.toHaveBeenCalled()
   })
 })

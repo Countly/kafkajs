@@ -2,6 +2,7 @@ const { withAdminGuard } = require('../admin/deadline')
 const apiKeys = require('../protocol/requests/apiKeys')
 const Connection = require('./connection')
 const { ConnectionSetupPolicy, NodeSetupStates, SetupAttempt } = require('./connectionSetup')
+const { evaluateGuard, throwIfRefused } = require('./evaluateGuard')
 
 /** Fetch and share data use the second slot; coordinator requests use the first. @type {number} */
 const POOL_SIZE = 2
@@ -12,15 +13,47 @@ const { KafkaJSConnectionError, KafkaJSSASLAuthenticationError } = require('../e
 const MIN_AUTHENTICATION_BLACKOUT_MS = 1000
 
 /**
- * @param {(() => Error|null)|undefined} guard a producer's private pre-write check
- * @returns {void}
- * @throws {Error} the error the guard returned
+ * @param {((frameLength?: number) => Error|null)|null|undefined} outer
+ * @param {((frameLength?: number) => Error|null)|null|undefined} inner
+ * @returns {((frameLength?: number) => Error|null)|null}
  */
-const throwIfRefused = (guard) => {
-  const refusal = guard && guard()
-  if (refusal) {
-    throw refusal
+const composeGuards = (outer, inner) => {
+  if (!outer) return inner || null
+  if (!inner) return outer
+  return (frameLength) => outer(frameLength) || inner(frameLength)
+}
+
+/**
+ * @param {(() => (() => void)|void)|null|undefined} first
+ * @param {(() => (() => void)|void)|null|undefined} second
+ * @returns {(() => (() => void)|void)|null}
+ */
+const composeOnWrite = (first, second) => {
+  if (!first) return second || null
+  if (!second) return first
+  return () => {
+    const afterFirst = first()
+    const afterSecond = second()
+    if (typeof afterFirst !== 'function' && typeof afterSecond !== 'function') return
+    return () => {
+      if (typeof afterFirst === 'function') afterFirst()
+      if (typeof afterSecond === 'function') afterSecond()
+    }
   }
+}
+
+/**
+ * @param {*} first
+ * @param {*} second
+ * @returns {*}
+ */
+const mergeOwners = (first, second) => {
+  if (first == null) return second ?? null
+  if (second == null) return first
+  return [
+    ...(Array.isArray(first) ? first : [first]),
+    ...(Array.isArray(second) ? second : [second]),
+  ]
 }
 
 module.exports = class ConnectionPool {
@@ -30,10 +63,14 @@ module.exports = class ConnectionPool {
    *   setupGuard?: () => Error|null,
    *   authenticationBlackout?: Map<string, { until: number, errorMessage: string }>,
    *   drainTimeout?: number,
-   *   generation?: number
+   *   generation?: number,
+   *   poolSize?: number,
+   *   role?: string
    * }} options `drainTimeout` is how long `destroy()` waits for the requests of each connection
    *   (ms); unbounded when omitted. `generation` is the number the connections of the pool are
-   *   counted on from (0 when omitted), see `continueGenerationFrom`.
+   *   counted on from (0 when omitted), see `continueGenerationFrom`. `poolSize` is the fixed
+   *   connection slot width of this pool instance (2 for ordinary pools, 1 for coordinator,
+   *   bootstrap and private telemetry pools).
    */
   constructor(options) {
     this.logger = options.logger.namespace('ConnectionPool')
@@ -47,6 +84,8 @@ module.exports = class ConnectionPool {
     this.socketFactory = options.socketFactory
     this.authenticationTimeout = options.authenticationTimeout
     this.drainTimeout = options.drainTimeout
+    this.role = options.role || 'ordinary'
+    this.poolSize = options.poolSize ?? POOL_SIZE
     this.retired = false
     this.setupGuard = options.setupGuard || null
     this.generationBase = options.generation ?? 0
@@ -60,7 +99,7 @@ module.exports = class ConnectionPool {
     // (see BrokerPool#buildConnectionPool), so the blackout survives the rebuild.
     this.authenticationBlackout = options.authenticationBlackout || new Map()
 
-    this.pool = new Array(POOL_SIZE).fill().map(
+    this.pool = new Array(this.poolSize).fill().map(
       () =>
         new Connection({
           ...options,
@@ -74,7 +113,9 @@ module.exports = class ConnectionPool {
   /**
    * Called when a Connection reports SASL_AUTHENTICATION_FAILED (code 58). Blacks this
    * broker out for `max(authenticationTimeout, 1000ms)`, so getConnection() refuses to
-   * (re)authenticate immediately and turn a bad credential into a reconnect storm.
+   * (re)authenticate immediately and turn a bad credential into a reconnect storm. Entries of
+   * other addresses whose pause has ended are dropped first, so the shared map holds only live
+   * pauses.
    * @public
    * @param {string} errorMessage A sanitized description of the failure (mechanism, broker,
    *                              stage), surfaced again if a later attempt is refused during
@@ -82,8 +123,12 @@ module.exports = class ConnectionPool {
    */
   recordAuthenticationFailure(errorMessage) {
     const blackoutMs = Math.max(this.authenticationTimeout || 0, MIN_AUTHENTICATION_BLACKOUT_MS)
+    const now = Date.now()
+    for (const [address, entry] of this.authenticationBlackout) {
+      if (entry.until <= now) this.authenticationBlackout.delete(address)
+    }
     this.authenticationBlackout.set(this.brokerAddress, {
-      until: Date.now() + blackoutMs,
+      until: now + blackoutMs,
       errorMessage,
     })
   }
@@ -176,12 +221,13 @@ module.exports = class ConnectionPool {
   }
 
   /**
-   * Selects the slot for routing and generation reads, from constants and without allocating.
+   * Selects the slot for routing and generation reads, using this pool instance's slot width.
    * @param {number} apiKey Request API key.
-   * @returns {0|1} 1 for Fetch, ShareFetch and ShareAcknowledge; 0 for every other key.
+   * @returns {0|1} 1 for Fetch, ShareFetch and ShareAcknowledge when the pool has more than one
+   *   slot; 0 for every other key and for every key on a single-slot pool.
    */
   connectionIndexFor(apiKey) {
-    return POOL_SIZE > 1 &&
+    return this.pool.length > 1 &&
       (apiKey === apiKeys.Fetch ||
         apiKey === apiKeys.ShareFetch ||
         apiKey === apiKeys.ShareAcknowledge)
@@ -226,7 +272,9 @@ module.exports = class ConnectionPool {
    *                                  resolving it again here would be redundant, since it is
    *                                  always the same connection this request would resolve to
    * @param {object} [options]
-   * @param {() => Error|null} [options.guard] a pre-write check, see `Connection#send`
+   * @param {(frameLength?: number) => Error|null} [options.guard] a pre-write check, see `Connection#send`
+   * @param {(() => (() => void)|void)|null} [options.onWrite] private pre-write hook, see `Connection#send`
+   * @param {*|Array<*>|null} [options.owner] internal attempt or binding identity for pending revocation
    * @param {boolean} [established=false] private: the Broker already acquired the final connection
    *   and captured its generation. With a supplied connection, this path has no await before send
    *   and refuses a disconnected socket instead of reconnecting after that snapshot.
@@ -248,16 +296,60 @@ module.exports = class ConnectionPool {
     if (established) {
       resolvedConnection.failIfNotConnected()
     }
-    const guard = options?.guard
+    const composedGuard = composeGuards(options?.guard, protocolRequest.guard)
+    const guard =
+      options?.revalidate && protocolRequest.guard
+        ? (frameLength) =>
+            evaluateGuard(composedGuard, frameLength) || evaluateGuard(options.revalidate)
+        : composedGuard
+    const composedOnWrite = composeOnWrite(options?.onWrite, protocolRequest.onWrite)
+    const onWrite = options?.revalidate
+      ? composedOnWrite
+        ? () => {
+            const afterWrite = composedOnWrite()
+            throwIfRefused(options.revalidate)
+            return afterWrite
+          }
+        : () => {
+            throwIfRefused(options.revalidate)
+          }
+      : composedOnWrite
+    const owner = mergeOwners(options?.owner, protocolRequest.owner)
+    const hasOverrides =
+      guard !== (protocolRequest.guard || null) ||
+      onWrite !== (protocolRequest.onWrite || null) ||
+      owner !== (protocolRequest.owner ?? null) ||
+      Boolean(options?.guard) ||
+      Boolean(options?.revalidate)
     return resolvedConnection.send(
-      guard
+      hasOverrides
         ? {
             ...protocolRequest,
-            guard,
-            responseGuard: withAdminGuard(protocolRequest.responseGuard),
+            ...(guard ? { guard } : {}),
+            ...(onWrite ? { onWrite } : {}),
+            ...(owner != null ? { owner } : {}),
+            ...(options?.guard
+              ? { responseGuard: withAdminGuard(protocolRequest.responseGuard) }
+              : {}),
           }
         : protocolRequest
     )
+  }
+
+  /**
+   * Detaches and rejects every unwritten queued request owned by `owner` across this pool's
+   * connections.
+   * @public
+   * @param {*} owner internal attempt or binding identity
+   * @param {Error} error authoritative unwritten rejection reason
+   * @returns {number} total number of pending requests detached and rejected
+   */
+  revokePending(owner, error) {
+    let revoked = 0
+    for (const connection of this.pool) {
+      revoked += connection.revokePending(owner, error)
+    }
+    return revoked
   }
 
   /**
@@ -270,6 +362,31 @@ module.exports = class ConnectionPool {
   getConnectionByRequest({ request: { apiKey } }, options) {
     const index = this.connectionIndexFor(apiKey)
     return options ? this.getConnection(index, options) : this.getConnection(index)
+  }
+
+  /**
+   * Throws `KafkaJSSASLAuthenticationError` when this address is in SASL authentication blackout
+   * and `connection` would need to connect or (re)authenticate before serving a request.
+   * Already-connected, already-authenticated connections are untouched.
+   * @public
+   * @param {Connection} connection
+   * @returns {void}
+   * @throws {KafkaJSSASLAuthenticationError}
+   */
+  throwIfAuthenticationBlackedOut(connection) {
+    // The blackout only ever needs to gate a (re)authentication attempt: a connection that
+    // is already connected and authenticated keeps working untouched, on this index and on
+    // its sibling, even while another index is blacked out for this same broker.
+    const needsAuthenticationAttempt =
+      !connection.isConnected() || (this.sasl && !connection.isAuthenticated())
+    if (needsAuthenticationAttempt) {
+      const blackout = this.authenticationBlackoutEntry()
+      if (blackout != null) {
+        throw new KafkaJSSASLAuthenticationError(
+          `SASL authentication recently failed for ${this.brokerAddress} (${blackout.errorMessage}); refusing to reconnect for another ${blackout.remainingMs}ms`
+        )
+      }
+    }
   }
 
   /**
@@ -287,19 +404,7 @@ module.exports = class ConnectionPool {
     this.throwIfRetired()
     const connection = this.pool[index]
 
-    // The blackout only ever needs to gate a (re)authentication attempt: a connection that
-    // is already connected and authenticated keeps working untouched, on this index and on
-    // its sibling, even while another index is blacked out for this same broker.
-    const needsAuthenticationAttempt =
-      !connection.isConnected() || (this.sasl && !connection.isAuthenticated())
-    if (needsAuthenticationAttempt) {
-      const blackout = this.authenticationBlackoutEntry()
-      if (blackout != null) {
-        throw new KafkaJSSASLAuthenticationError(
-          `SASL authentication recently failed for ${this.brokerAddress} (${blackout.errorMessage}); refusing to reconnect for another ${blackout.remainingMs}ms`
-        )
-      }
-    }
+    this.throwIfAuthenticationBlackedOut(connection)
 
     if (!connection.isConnected()) {
       throwIfRefused(guard)
@@ -313,13 +418,16 @@ module.exports = class ConnectionPool {
 
   /**
    * Closes every connection, each after its requests finished or `drainTimeout` passed. The pool
-   * stays reusable unless it was retired.
+   * stays reusable unless it was retired. Settles once every connection has; a failure rejects
+   * only then, with the first one.
    * @public
    * @param {object} [options]
    * @param {number} [options.drainTimeout] ms to wait for requests; the pool's own when omitted
    * @returns {Promise<void>}
    */
   async destroy({ drainTimeout = this.drainTimeout } = {}) {
-    await Promise.all(this.map((c) => c.disconnect({ drainTimeout })))
+    const results = await Promise.allSettled(this.map((c) => c.disconnect({ drainTimeout })))
+    const failure = results.find(({ status }) => status === 'rejected')
+    if (failure) throw failure.reason
   }
 }

@@ -1,4 +1,8 @@
+const Broker = require('../../broker')
+const { ON_WRITE, OWNER } = require('../../broker/privateOptions')
+const { KafkaJSConnectionError } = require('../../errors')
 const createConsumer = require('../index')
+const OffsetManager = require('../offsetManager')
 const createProducer = require('../../producer')
 const {
   secureRandom,
@@ -77,6 +81,7 @@ describe('Consumer > coordinator recovery', () => {
   afterEach(async () => {
     consumer && (await consumer.disconnect())
     producer && (await producer.disconnect())
+    jest.restoreAllMocks()
   })
 
   it('re-discovers the group coordinator when the cached one is disconnected', async () => {
@@ -119,32 +124,127 @@ describe('Consumer > coordinator recovery', () => {
     // Quiet the fetch loop so the only remaining network activity is the commit itself.
     consumer.pause([{ topic: topicName }])
 
-    // Simulate the coordinator going away: disconnect the cached broker (via the same cluster
-    // instance the consumer uses, so it is the same broker-pool object the consumer group and
-    // offset manager hold) so isConnected() is false on the next commit.
-    const cachedCoordinator = await cluster.findGroupCoordinator({ groupId })
-    const findGroupCoordinatorSpy = jest.spyOn(cluster, 'findGroupCoordinator')
+    // Simulate the coordinator going away: disconnect its dedicated coordinator transport and fail
+    // the first reconnect attempt on that stale transport so the registry invalidates the dead
+    // binding at the boundary and the retry runs a physical FindCoordinator rediscovery.
+    const slot = cluster.coordinatorRegistry.slots.get(`0:${groupId}`)
+    const cachedBinding = slot?.binding
+    expect(cachedBinding).toBeDefined()
+    const cachedCoordinator = cachedBinding.transport.broker
+
+    const physicalFindWrites = []
+    const commitAdaptedFences = new Set()
+    const attemptToResolve = new Map()
+    let currentCommitFence = null
+    let activeResolve = null
+
+    const originalSendWithLease = OffsetManager.prototype.sendWithCoordinatorLease
+    jest
+      .spyOn(OffsetManager.prototype, 'sendWithCoordinatorLease')
+      .mockImplementation(function (work, options) {
+        const previousCommitFence = currentCommitFence
+        currentCommitFence = options?.fence ?? null
+        try {
+          return originalSendWithLease.call(this, work, options)
+        } finally {
+          currentCommitFence = previousCommitFence
+        }
+      })
+
+    const originalRegistrySend = cluster.coordinatorRegistry.send
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'send')
+      .mockImplementation(function (lease, work, options) {
+        if (currentCommitFence && options?.fence) {
+          commitAdaptedFences.add(options.fence)
+        }
+        return originalRegistrySend.call(this, lease, work, options)
+      })
+
+    const originalResolve = cluster.coordinatorRegistry.resolve
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'resolve')
+      .mockImplementation(function (lease, options) {
+        const previousResolve = activeResolve
+        activeResolve = {
+          lease,
+          fence: options?.fence,
+          guard: options?.guard,
+          commitFence: currentCommitFence,
+        }
+        try {
+          return originalResolve.call(this, lease, options)
+        } finally {
+          activeResolve = previousResolve
+        }
+      })
+
+    const originalRunDiscoveryAttempt = cluster.coordinatorRegistry.runDiscoveryAttempt
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'runDiscoveryAttempt')
+      .mockImplementation(function (attempt) {
+        if (activeResolve) {
+          attemptToResolve.set(attempt, activeResolve)
+        }
+        return originalRunDiscoveryAttempt.call(this, attempt)
+      })
+
+    const originalFindCoordinator = Broker.prototype.findGroupCoordinator
+    jest.spyOn(Broker.prototype, 'findGroupCoordinator').mockImplementation(function (args) {
+      const originalOnWrite = args?.[ON_WRITE]
+      return originalFindCoordinator.call(this, {
+        ...args,
+        [ON_WRITE]: () => {
+          const afterWrite = originalOnWrite?.()
+          return () => {
+            if (typeof afterWrite === 'function') {
+              afterWrite()
+            }
+            physicalFindWrites.push({
+              groupId: args.groupId,
+              coordinatorType: args.coordinatorType,
+              attempt: args[OWNER]?.attempt ?? null,
+            })
+          }
+        },
+      })
+    })
+
     const findBrokerSpy = jest.spyOn(cluster, 'findBroker')
     // A topic created moments ago can still be propagating when the consumer joins, and the
     // resync that causes is not what this spec measures: only a rebalance from here on counts.
     rebalances.length = 0
     await cachedCoordinator.disconnect()
     expect(cachedCoordinator.isConnected()).toBe(false)
+    jest
+      .spyOn(cachedCoordinator, 'connect')
+      .mockRejectedValueOnce(new KafkaJSConnectionError('coordinator moved'))
 
     // A commit must now succeed...
     await expect(
       consumer.commitOffsets([{ topic: topicName, partition: 0, offset: '1' }])
     ).resolves.not.toThrow()
-    expect(cachedCoordinator.isConnected()).toBe(true)
+    expect(slot.binding).not.toBe(cachedBinding)
+    expect(slot.binding?.transport.broker.isConnected()).toBe(true)
 
-    // ...and it must have recovered by re-running FindCoordinator, not by a rejoin (no rebalance
-    // happened) and not by silently reconnecting the same cached broker reference via
-    // findBroker(staleCoordinator), which the old code called directly.
+    // ...and it must have recovered by writing a physical FindCoordinator frame started by a
+    // resolve under the initiating commit's fence, not by a rejoin (no rebalance happened) and
+    // not by silently reconnecting the same cached broker reference via findBroker(staleCoordinator).
     expect(rebalances).toHaveLength(0)
-    expect(findGroupCoordinatorSpy).toHaveBeenCalledWith({
-      groupId,
-      fence: expect.objectContaining({ guard: expect.any(Function) }),
-    })
+    const recoveryWrite = physicalFindWrites.find(
+      ({ groupId: writeGroupId, coordinatorType }) =>
+        writeGroupId === groupId && coordinatorType === 0
+    )
+    expect(recoveryWrite).toBeDefined()
+    expect(recoveryWrite.attempt).toBeDefined()
+    const initiatingResolve = attemptToResolve.get(recoveryWrite.attempt)
+    expect(initiatingResolve).toBeDefined()
+    expect(initiatingResolve.commitFence).toBeDefined()
+    expect(initiatingResolve.fence).toEqual(
+      expect.objectContaining({ guard: expect.any(Function) })
+    )
+    expect(initiatingResolve.guard).toEqual(expect.any(Function))
+    expect(commitAdaptedFences.has(initiatingResolve.fence)).toBe(true)
     expect(findBrokerSpy).not.toHaveBeenCalledWith(cachedCoordinator)
   }, 60000)
 })

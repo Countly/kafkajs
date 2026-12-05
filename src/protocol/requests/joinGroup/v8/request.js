@@ -15,14 +15,19 @@ const { body, schema: schemaV6 } = require('../v6/request')
  *
  * @param {object} options as v6, plus `reason`
  * @param {string|null} [options.reason=null]
- * @returns {object} the protocol request
+ * @returns {object} the protocol request; `encodeSync` encodes the same body synchronously, for a
+ *   frame built at its write
  */
-module.exports = (options) => ({
-  apiKey,
-  apiVersion: 8,
-  apiName: 'JoinGroup',
-  encode: async () => body(options).writeUVarIntString(options.reason).writeTaggedFields(),
-})
+module.exports = (options) => {
+  const encodeSync = () => body(options).writeUVarIntString(options.reason).writeTaggedFields()
+  return {
+    apiKey,
+    apiVersion: 8,
+    apiName: 'JoinGroup',
+    encode: async () => encodeSync(),
+    encodeSync,
+  }
+}
 
 module.exports.schema = {
   ...schemaV6,
