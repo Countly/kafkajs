@@ -13174,6 +13174,8 @@
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer RS512 verifies independently with the required signature encoding",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a change during a key read is seen at the next call",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a hung rotated key cannot escape retrieval close or deadline",
+        "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file that cannot be read is retried within the budget",
+        "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file rewritten during the read is retried within the budget",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file path \"\" is refused",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file path \"a\u0000b\" is refused",
         "src/oauth/__tests__/jwtBearer.spec.js \u203a OAuth JWT bearer and signer the local signer a key file path 5 is refused",

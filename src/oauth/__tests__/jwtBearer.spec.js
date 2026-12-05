@@ -562,8 +562,38 @@ describe('OAuth JWT bearer and signer', () => {
       expect(error.message).toBe(
         'SASL OAUTHBEARER helper: key: the signing key file could not be loaded'
       )
-      expect(stat).toHaveBeenCalledTimes(1)
+      expect(stat).toHaveBeenCalledTimes(2)
       expect(fetch).not.toHaveBeenCalled()
+    })
+
+    test('a key file that cannot be read is retried within the budget', async () => {
+      const file = keyFile(keys.rsa.privateKey)
+      const fetch = jest.fn(async () => json({ access_token: 'opaque-token' }))
+      const created = provider({ assertion: signAssertion({ privateKey: { file } }), fetch })
+      const missing = Object.assign(new Error('gone'), { code: 'ENOENT' })
+      jest.spyOn(fs.promises, 'stat').mockRejectedValueOnce(missing)
+      const call = observe(created())
+      await jest.advanceTimersByTimeAsync(300)
+      expect(call.value).toEqual({ value: 'opaque-token' })
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+
+    test('a key file rewritten during the read is retried within the budget', async () => {
+      const file = keyFile(keys.rsa.privateKey)
+      touch(file, 0)
+      const fetch = jest.fn(async () => json({ access_token: 'opaque-token' }))
+      const created = provider({ assertion: signAssertion({ privateKey: { file } }), fetch })
+      fs.writeFileSync(file, pem(keys.rsaOther.privateKey))
+      touch(file, 10)
+      jest.spyOn(fs.promises, 'readFile').mockImplementationOnce(async () => {
+        fs.writeFileSync(file, pem(keys.rsaThird.privateKey))
+        touch(file, 20)
+        return Buffer.from(`half written ${MARKER}`)
+      })
+      const call = observe(created())
+      await jest.advanceTimersByTimeAsync(300)
+      expect(call.value).toEqual({ value: 'opaque-token' })
+      expect(fetch).toHaveBeenCalledTimes(1)
     })
 
     test('a missing rotated key file fails without a path or cause', async () => {
