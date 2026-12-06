@@ -317,7 +317,7 @@ describe('position and committed inside awaited rebalance callbacks', () => {
     test('is refused once the callback expired', async () => {
       // Fake time: the round budget runs out only when the test advances past it, which it does
       // after the read is held at the broker, so the order never depends on the host's speed.
-      jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
       try {
         const { held, running, read } = await runWithHeldPosition({
           rebalanceTimeout: 10000,
