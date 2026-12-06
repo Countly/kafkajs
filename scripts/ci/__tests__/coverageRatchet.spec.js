@@ -8,9 +8,8 @@ const {
   thresholdFailures,
   changedLines,
   changedPaths,
-  specMatcher,
   coverageMatcher,
-  judgedFiles,
+  changedCoverage,
   uncoveredLines,
   testsPassed,
   pickBase,
@@ -36,7 +35,8 @@ const THRESHOLDS = {
   './src/inner/': { statements: 100, branches: 100, lines: 100, functions: 100 },
 }
 
-const SPEC_REGEX = '(/__tests__/.*\\.spec\\.js|(\\.|/)spec)\\.jsx?$'
+/** The order the ratchet reports a rise by metric. */
+const METRIC_ORDER = ['statements', 'branches', 'lines', 'functions']
 
 const PASSED_REPORT = {
   numTotalTests: 3,
@@ -44,17 +44,6 @@ const PASSED_REPORT = {
   numFailedTestSuites: 0,
   numRuntimeErrorTestSuites: 0,
 }
-
-/**
- * @param {...string} judged the judged files
- * @returns {object} a judged-files result with no reasons, missing files or renames
- */
-const judgedSet = (...judged) => ({
-  files: new Set(judged),
-  reasons: [],
-  missing: [],
-  renamed: new Map(),
-})
 
 /**
  * @param {object} overrides judge input fields to replace
@@ -364,59 +353,31 @@ describe('scripts > ci > coverageRatchet', () => {
     })
   })
 
-  describe('judgedFiles', () => {
-    const files = {
-      'src/a.js': counts(1, 1),
-      'src/b.js': counts(1, 1),
-      'src/dir/index.js': counts(1, 1),
-    }
-    const isSpec = specMatcher(SPEC_REGEX)
+  describe('changedCoverage', () => {
+    const files = { 'src/a.js': counts(1, 1), 'src/b.js': counts(1, 1) }
     const isCovered = coverageMatcher({
       collectCoverageFrom: ['src/**/*.js', '!src/**/__tests__/**', '!src/**/*.spec.js'],
     })
-    const judgedOf = (changes, texts = {}, addedLines = new Map()) =>
-      judgedFiles({
-        changes,
-        addedLines,
-        files,
-        isSpec,
-        isCovered,
-        readFile: (file) => texts[file] ?? null,
-      })
-
-    test('specMatcher refuses a config without testRegex rather than finding no spec', () => {
-      expect(() => specMatcher(undefined)).toThrow(/testRegex/)
-      expect(specMatcher([SPEC_REGEX, '\\.test\\.js$'])('src/x.test.js')).toBe(true)
-    })
-
-    test('takes the covered files the change touches, not deleted or uncovered ones', () => {
-      expect(
-        judgedOf([
-          { status: 'M', path: 'src/a.js' },
-          { status: 'D', path: 'src/gone.js' },
-          { status: 'M', path: 'README.md' },
-        ])
-      ).toMatchObject({ files: new Set(['src/a.js']), reasons: [], missing: [] })
-    })
+    const changedOf = (changes) => changedCoverage({ changes, files, isCovered })
 
     test('lists a changed file Jest should cover that the run has no counts for', () => {
       expect(
-        judgedOf([
+        changedOf([
           { status: 'A', path: 'src/new.js' },
           { status: 'M', path: 'src/a.js' },
           { status: 'D', path: 'src/gone.js' },
           { status: 'M', path: 'src/__tests__/x.js' },
           { status: 'M', path: 'README.md' },
-        ])
-      ).toMatchObject({ files: new Set(['src/a.js']), missing: ['src/new.js'] })
+        ]).missing
+      ).toEqual(['src/new.js'])
     })
 
     test('records the old path of a renamed or copied file', () => {
       expect(
-        judgedOf([
+        changedOf([
           { status: 'R', from: 'src/old.js', path: 'src/a.js' },
           { status: 'C', from: 'src/x.js', path: 'src/b.js' },
-          { status: 'M', path: 'src/dir/index.js' },
+          { status: 'M', path: 'src/a.js' },
         ]).renamed
       ).toEqual(
         new Map([
@@ -426,149 +387,11 @@ describe('scripts > ci > coverageRatchet', () => {
       )
     })
 
-    test('a spec edit pulls in the src files it requires, resolving .js and index.js', () => {
-      const spec = [
-        "const b = require('../b')",
-        "const dir = require('../dir')",
-        "const fs = require('fs')",
-        "const none = require('../missing')",
-      ].join('\n')
-      expect(
-        judgedOf([{ status: 'M', path: 'src/__tests__/b.spec.js' }], {
-          'src/__tests__/b.spec.js': spec,
-        })
-      ).toMatchObject({ files: new Set(['src/b.js', 'src/dir/index.js']), reasons: [] })
-    })
-
-    test('a spec requiring a directory by dot, dot-dot or a trailing slash judges its index.js', () => {
-      const cases = [
-        ['src/dir/a.spec.js', "require('.')"],
-        ['src/dir/a.spec.js', "require('./')"],
-        ['src/dir/__tests__/a.spec.js', "require('..')"],
-        ['src/dir/__tests__/a.spec.js', "require('../')"],
-        ['src/dir/__tests__/a.spec.js', 'require("../index")'],
-      ]
-      for (const [spec, text] of cases)
-        expect(judgedOf([{ status: 'M', path: spec }], { [spec]: text }).files).toEqual(
-          new Set(['src/dir/index.js'])
-        )
-    })
-
-    test('a spec requires a src file with its extension or through jest.requireActual', () => {
-      const spec = "require('../b.js')\njest.requireActual('../dir')\njest.mock('../a')\n"
-      expect(
-        judgedOf([{ status: 'M', path: 'src/__tests__/b.spec.js' }], {
-          'src/__tests__/b.spec.js': spec,
-        }).files
-      ).toEqual(new Set(['src/b.js', 'src/dir/index.js']))
-    })
-
-    test('a changed testHelpers file judges the src files it requires directly', () => {
-      const helper = "require('../src/b')\nrequire('./other')\nrequire('../src/dir')\n"
-      expect(
-        judgedOf([{ status: 'M', path: 'testHelpers/shared.js' }], {
-          'testHelpers/shared.js': helper,
-        })
-      ).toMatchObject({ files: new Set(['src/b.js', 'src/dir/index.js']), reasons: [] })
-    })
-
-    test('a changed testHelpers file that cannot be read judges every covered file', () => {
-      expect(judgedOf([{ status: 'M', path: 'testHelpers/shared.js' }])).toMatchObject({
-        files: new Set(Object.keys(files)),
-        reasons: ['testHelpers/shared.js cannot be read'],
+    test('a renamed file the run has no counts for is missing under its new path', () => {
+      expect(changedOf([{ status: 'R', from: 'src/a.js', path: 'src/moved.js' }])).toEqual({
+        missing: ['src/moved.js'],
+        renamed: new Map([['src/moved.js', 'src/a.js']]),
       })
-    })
-
-    test('a changed, renamed or deleted jest.config.js judges every covered file', () => {
-      for (const change of [
-        { status: 'M', path: 'jest.config.js' },
-        { status: 'D', path: 'jest.config.js' },
-        { status: 'R', from: 'jest.config.js', path: 'jest.config.cjs' },
-      ])
-        expect(judgedOf([change])).toMatchObject({
-          files: new Set(Object.keys(files)),
-          reasons: ['jest.config.js is changed'],
-        })
-    })
-
-    test.each([
-      [
-        'a deleted spec',
-        [{ status: 'D', path: 'src/__tests__/a.spec.js' }],
-        {},
-        new Map(),
-        'src/__tests__/a.spec.js is deleted',
-      ],
-      [
-        'a spec renamed so it is no longer a spec',
-        [{ status: 'R', from: 'src/a.spec.js', path: 'src/a.js.bak' }],
-        {},
-        new Map(),
-        'src/a.spec.js is deleted',
-      ],
-      [
-        'an added skip',
-        [{ status: 'M', path: 'src/a.spec.js' }],
-        { 'src/a.spec.js': "require('./b')\ntest.skip('x', () => {})\n" },
-        new Map([['src/a.spec.js', new Set([2])]]),
-        'src/a.spec.js adds a skip',
-      ],
-      [
-        'an added xit',
-        [{ status: 'A', path: 'src/a.spec.js' }],
-        { 'src/a.spec.js': "xit('x', () => {})\n" },
-        new Map([['src/a.spec.js', new Set([1])]]),
-        'src/a.spec.js adds a skip',
-      ],
-      [
-        'an added test.concurrent.skip',
-        [{ status: 'M', path: 'src/a.spec.js' }],
-        { 'src/a.spec.js': "test.concurrent.skip('x', async () => {})\n" },
-        new Map([['src/a.spec.js', new Set([1])]]),
-        'src/a.spec.js adds a skip',
-      ],
-      [
-        'an added it.concurrent.skip',
-        [{ status: 'M', path: 'src/a.spec.js' }],
-        { 'src/a.spec.js': "it.concurrent.skip('x', async () => {})\n" },
-        new Map([['src/a.spec.js', new Set([1])]]),
-        'src/a.spec.js adds a skip',
-      ],
-    ])('%s judges every covered file', (name, changes, specs, addedLines, reason) => {
-      expect(judgedOf(changes, specs, addedLines)).toMatchObject({
-        files: new Set(Object.keys(files)),
-        reasons: [reason],
-      })
-    })
-
-    test('an added test.skip.each judges every covered file', () => {
-      expect(
-        judgedOf(
-          [{ status: 'M', path: 'src/a.spec.js' }],
-          { 'src/a.spec.js': "require('./b')\n  test.skip.each([1])('x %i', () => {})\n" },
-          new Map([['src/a.spec.js', new Set([2])]])
-        )
-      ).toMatchObject({ reasons: ['src/a.spec.js adds a skip'] })
-    })
-
-    test('skip text inside a string on an added line judges only what the spec requires', () => {
-      expect(
-        judgedOf(
-          [{ status: 'M', path: 'src/a.spec.js' }],
-          { 'src/a.spec.js': "require('./b')\nconst fixture = \"test.skip('x', () => {})\"\n" },
-          new Map([['src/a.spec.js', new Set([2])]])
-        )
-      ).toMatchObject({ files: new Set(['src/b.js']), reasons: [] })
-    })
-
-    test('a skip already in the spec, on a line the change does not add, judges only what it requires', () => {
-      expect(
-        judgedOf(
-          [{ status: 'M', path: 'src/a.spec.js' }],
-          { 'src/a.spec.js': "require('./b')\ntest.skip('x', () => {})\ntest('y', () => {})\n" },
-          new Map([['src/a.spec.js', new Set([3])]])
-        )
-      ).toMatchObject({ files: new Set(['src/b.js']), reasons: [] })
     })
   })
 
@@ -623,21 +446,40 @@ describe('scripts > ci > coverageRatchet', () => {
       })
     })
 
-    test('the ratchet passes an untouched file whose uncovered count rose, and lists it as not judged', () => {
+    test('the ratchet fails an untouched file whose uncovered count rose, naming the file and metric', () => {
       const input = ratchetInput()
       const files = {
         ...input.files,
         'src/inner/b.js': { ...counts(10, 8), branches: { total: 10, covered: 7 } },
       }
       const verdict = judge({ ...input, files })
-      expect(verdict).toMatchObject({ ok: true, decidedBy: 'ratchet', problems: [] })
-      expect(verdict.notJudged).toEqual([
+      expect(verdict).toMatchObject({ ok: false, decidedBy: 'ratchet' })
+      expect(verdict.problems).toEqual([
         './src/inner/ branches: 3 uncovered, base 2',
         'src/inner/b.js branches: 3 uncovered, base 2',
       ])
     })
 
-    test('the ratchet fails a changed file whose uncovered count rose, naming the file and metric', () => {
+    test('the ratchet fails a rise in global alone, when no file rose', () => {
+      const inner = counts(10, 8)
+      const input = ratchetInput({
+        base: {
+          commit: 'base',
+          testsPassed: true,
+          files: { 'src/a.js': counts(10, 9), 'src/inner/old.js': inner, 'src/inner/b.js': inner },
+        },
+        files: { 'src/a.js': counts(10, 9), 'src/moved.js': inner, 'src/inner/b.js': inner },
+        changedFiles: { missing: [], renamed: new Map([['src/moved.js', 'src/inner/old.js']]) },
+      })
+      expect(judge(input).problems).toEqual([
+        'global statements: 3 uncovered, base 1',
+        'global branches: 3 uncovered, base 1',
+        'global lines: 3 uncovered, base 1',
+        'global functions: 3 uncovered, base 1',
+      ])
+    })
+
+    test('the ratchet fails a file whose uncovered count rose even when global is level', () => {
       const inner = counts(10, 8)
       const input = ratchetInput({
         base: {
@@ -650,7 +492,6 @@ describe('scripts > ci > coverageRatchet', () => {
           'src/c.js': { ...counts(10, 5), branches: { total: 10, covered: 6 } },
           'src/inner/b.js': inner,
         },
-        judged: judgedSet('src/a.js'),
       })
       const verdict = judge(input)
       expect(verdict.rows).toContainEqual({
@@ -663,7 +504,7 @@ describe('scripts > ci > coverageRatchet', () => {
       expect(verdict.problems).toEqual(['src/a.js branches: 2 uncovered, base 1'])
     })
 
-    test('the ratchet fails a new changed file with uncovered lines, counting its base as zero', () => {
+    test('the ratchet fails a new file with uncovered lines, counting its base as zero', () => {
       const inner = counts(10, 8)
       const input = ratchetInput({
         base: {
@@ -676,7 +517,6 @@ describe('scripts > ci > coverageRatchet', () => {
           'src/new.js': counts(1, 0),
           'src/inner/b.js': inner,
         },
-        judged: judgedSet('src/new.js'),
       })
       const verdict = judge(input)
       expect(verdict.rows).toContainEqual({ key: 'global', metric: 'lines', uncovered: 1, base: 1 })
@@ -689,14 +529,14 @@ describe('scripts > ci > coverageRatchet', () => {
       ])
     })
 
-    test('the ratchet compares global without the files of path keys', () => {
+    test('the ratchet compares global without the files of path keys, and fails a rise under a path key', () => {
       const input = ratchetInput()
       const files = { ...input.files, 'src/inner/c.js': counts(5, 0) }
       const base = { ...input.base, files: { ...input.base.files, 'src/c.js': counts(5, 0) } }
       const verdict = judge({ ...input, files, base })
       expect(verdict.rows).toContainEqual({ key: 'global', metric: 'lines', uncovered: 1, base: 6 })
-      expect(verdict.ok).toBe(true)
-      expect(verdict.notJudged).toEqual([
+      expect(verdict.ok).toBe(false)
+      expect(verdict.problems).toEqual([
         './src/inner/ statements: 7 uncovered, base 2',
         './src/inner/ branches: 7 uncovered, base 2',
         './src/inner/ lines: 7 uncovered, base 2',
@@ -740,11 +580,10 @@ describe('scripts > ci > coverageRatchet', () => {
       expect(verdict.problems).toEqual(['./src/inner/: no coverage data'])
     })
 
-    test('the ratchet lists a path key the base has no data for as not judged', () => {
+    test('the ratchet judges the files of a path key the base has no data for at zero', () => {
       const input = ratchetInput()
       const base = { ...input.base, files: { 'src/a.js': counts(10, 9) } }
-      const verdict = judge({ ...input, base, judged: judgedSet('src/inner/b.js') })
-      expect(verdict.notJudged).toContain('./src/inner/ lines: no base coverage data to compare')
+      const verdict = judge({ ...input, base })
       expect(verdict.problems).toEqual([
         'src/inner/b.js statements: 2 uncovered, base 0',
         'src/inner/b.js branches: 2 uncovered, base 0',
@@ -755,7 +594,7 @@ describe('scripts > ci > coverageRatchet', () => {
 
     test('the ratchet fails a changed file that has no coverage data in this run', () => {
       const verdict = judge(
-        ratchetInput({ judged: { ...judgedSet('src/a.js'), missing: ['src/lost.js'] } })
+        ratchetInput({ changedFiles: { missing: ['src/lost.js'], renamed: new Map() } })
       )
       expect(verdict.ok).toBe(false)
       expect(verdict.problems).toEqual(['src/lost.js is changed and has no coverage data'])
@@ -784,11 +623,15 @@ describe('scripts > ci > coverageRatchet', () => {
           files: { 'src/old.js': old, 'src/inner/b.js': counts(10, 8) },
         },
         files: { 'src/new.js': old, 'src/inner/b.js': counts(10, 8) },
-        judged: { ...judgedSet('src/new.js'), renamed: new Map([['src/new.js', 'src/old.js']]) },
+        changedFiles: { missing: [], renamed: new Map([['src/new.js', 'src/old.js']]) },
       })
       expect(judge(input)).toMatchObject({ ok: true, problems: [] })
       const risen = { ...input, files: { ...input.files, 'src/new.js': counts(10, 5) } }
       expect(judge(risen).problems).toEqual([
+        'global statements: 5 uncovered, base 2',
+        'global branches: 5 uncovered, base 4',
+        'global lines: 5 uncovered, base 2',
+        'global functions: 5 uncovered, base 2',
         'src/new.js statements: 5 uncovered, base 2',
         'src/new.js branches: 5 uncovered, base 4',
         'src/new.js lines: 5 uncovered, base 2',
@@ -816,7 +659,7 @@ describe('scripts > ci > coverageRatchet', () => {
       git('init', '--quiet')
       write(
         'jest.config.js',
-        `module.exports = { testRegex: ${JSON.stringify(SPEC_REGEX)}, collectCoverageFrom: ['src/**/*.js', '!src/**/__tests__/**'], coverageThreshold: { global: { lines: 100 } } }\n`
+        `module.exports = { collectCoverageFrom:['src/**/*.js', '!src/**/__tests__/**'], coverageThreshold: { global: { lines: 100 } } }\n`
       )
       write('src/a.js', 'a\nb\n')
       git('add', '.')
@@ -945,7 +788,15 @@ describe('scripts > ci > coverageRatchet', () => {
       return { code, verdict }
     }
 
-    test('fails a changed uncovered line and lists an untouched file that rose as not judged', () => {
+    /**
+     * @param {string} metric a coverage metric
+     * @param {number} now uncovered now
+     * @param {number} then uncovered in the base
+     * @returns {string} the problem line for the global key
+     */
+    const globalRise = (metric, now, then) => `global ${metric}: ${now} uncovered, base ${then}`
+
+    test('fails an untouched file that lost coverage, and a changed uncovered line, naming both', () => {
       const { code, verdict } = judgeAgainst(
         git('rev-parse', 'HEAD^').trim(),
         { 'src/a.js': counts(4, 3), 'src/b.js': counts(4, 3) },
@@ -953,27 +804,20 @@ describe('scripts > ci > coverageRatchet', () => {
         'SF:src/a.js\nDA:1,1\nDA:3,0\nend_of_record\n'
       )
       expect(code).toBe(1)
-      expect(verdict.problems).toEqual(['src/a.js:3 is changed and not covered'])
-      expect(verdict.notJudged).toContain('src/b.js lines: 2 uncovered, base 1')
-      expect(verdict.notJudged).toContain('global lines: 3 uncovered, base 2')
+      expect(verdict.problems).toEqual([
+        ...METRIC_ORDER.map((metric) => globalRise(metric, 3, 2)),
+        ...METRIC_ORDER.map((metric) => `src/b.js ${metric}: 2 uncovered, base 1`),
+        'src/a.js:3 is changed and not covered',
+      ])
     })
 
-    test.each([
-      ['edited', "require('../b')\ntest('more', () => {})\n", []],
-      [
-        'given a skip',
-        "test('x', () => {})\ntest.skip('y', () => {})\n",
-        ['src/__tests__/b.spec.js adds a skip'],
-      ],
-      ['deleted', null, ['src/__tests__/b.spec.js is deleted']],
-    ])('judges src/b.js when its spec is %s', (name, after, reasons) => {
+    test('fails the src file a deleted spec covered when it lost coverage', () => {
       write('src/b.js', 'x\n')
       write('src/__tests__/b.spec.js', "require('../b')\ntest('x', () => {})\n")
       git('add', 'src')
       git('commit', '--quiet', '-m', 'spec base')
       const base = git('rev-parse', 'HEAD').trim()
-      if (after === null) fs.rmSync(path.join(root, 'src/__tests__/b.spec.js'))
-      else write('src/__tests__/b.spec.js', after)
+      fs.rmSync(path.join(root, 'src/__tests__/b.spec.js'))
       git('add', '-A', 'src')
       git('commit', '--quiet', '-m', 'spec change')
 
@@ -985,12 +829,20 @@ describe('scripts > ci > coverageRatchet', () => {
       )
       expect(code).toBe(1)
       expect(verdict.problems).toEqual([
-        'src/b.js statements: 2 uncovered, base 1',
-        'src/b.js branches: 2 uncovered, base 1',
-        'src/b.js lines: 2 uncovered, base 1',
-        'src/b.js functions: 2 uncovered, base 1',
+        ...METRIC_ORDER.map((metric) => globalRise(metric, 3, 2)),
+        ...METRIC_ORDER.map((metric) => `src/b.js ${metric}: 2 uncovered, base 1`),
       ])
-      expect(verdict.judged.reasons).toEqual(reasons)
+    })
+
+    test('passes when no file and no key lost coverage', () => {
+      const { code, verdict } = judgeAgainst(
+        git('rev-parse', 'HEAD^').trim(),
+        { 'src/a.js': counts(4, 3), 'src/b.js': counts(4, 3) },
+        { 'src/a.js': counts(4, 3), 'src/b.js': counts(4, 3) },
+        'SF:src/a.js\nDA:1,1\nDA:3,1\nend_of_record\n'
+      )
+      expect(verdict.problems).toEqual([])
+      expect(code).toBe(0)
     })
 
     /**
@@ -1034,6 +886,7 @@ describe('scripts > ci > coverageRatchet', () => {
       )
       expect(code).toBe(1)
       expect(verdict.problems).toEqual([
+        ...METRIC_ORDER.map((metric) => globalRise(metric, 3, 2)),
         'src/new.js statements: 2 uncovered, base 1',
         'src/new.js branches: 2 uncovered, base 1',
         'src/new.js lines: 2 uncovered, base 1',
@@ -1053,26 +906,6 @@ describe('scripts > ci > coverageRatchet', () => {
       )
       expect(code).toBe(1)
       expect(verdict.problems).toEqual(['src/c.js is changed and has no coverage data'])
-    })
-
-    test('judges every file when jest.config.js changes', () => {
-      const base = git('rev-parse', 'HEAD').trim()
-      const config = fs.readFileSync(path.join(root, 'jest.config.js'), 'utf8')
-      commitBase('jest.config.js', `${config}// changed\n`)
-      const { code, verdict } = judgeAgainst(
-        base,
-        { 'src/a.js': counts(4, 3), 'src/b.js': counts(4, 3) },
-        { 'src/a.js': counts(4, 3), 'src/b.js': counts(4, 2) },
-        'SF:src/a.js\nDA:1,1\nend_of_record\n'
-      )
-      expect(code).toBe(1)
-      expect(verdict.judged.reasons).toEqual(['jest.config.js is changed'])
-      expect(verdict.problems).toEqual([
-        'src/b.js statements: 2 uncovered, base 1',
-        'src/b.js branches: 2 uncovered, base 1',
-        'src/b.js lines: 2 uncovered, base 1',
-        'src/b.js functions: 2 uncovered, base 1',
-      ])
     })
 
     test('finds the base measurement in the layout the artifact download leaves', () => {
