@@ -189,7 +189,18 @@ async function that is used to return the OAuth bearer token.
 
 The OAuth bearer token must be an object with properties value and
 (optionally) extensions, that will be sent during the SASL/OAUTHBEARER
-request.
+request. Extension keys must be ASCII letters (`auth` is reserved) and values
+non-empty strings of printable ASCII, space, tab, carriage return and line
+feed; anything else fails the login before it is sent, naming a key only when
+it is made of letters and never a value. The shipped helpers apply the same
+rules when they are built.
+
+A failing provider is reported by the client's own error, never by the error
+the provider threw: a failure retrying cannot cure is a non-retriable
+`KafkaJSSASLAuthenticationError`, any other is a retriable
+`KafkaJSOAuthBearerProviderError`. A failure a shipped helper built adds the
+helper's own diagnostic (stage, status, OAuth error code, endpoint origin) to
+that text. See [OAuth helpers and recipes](OAuth.md).
 
 `authorizationIdentity` (optional) is sent as the SASL authorization identity.
 Apache Kafka accepts it only when it equals the token's principal name.

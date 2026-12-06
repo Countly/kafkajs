@@ -11,8 +11,38 @@
  */
 
 const { request, response } = require('../../protocol/sasl/oauthBearer')
+const { readExtensions, validateExtensions } = require('../../protocol/sasl/oauthBearer/extensions')
 const { KafkaJSSASLAuthenticationError } = require('../../errors')
 const { failureDetail, trustedError } = require('./failure')
+const { providerFailure } = require('./providerFailure')
+
+/** The token separator of the wire message: a token holding it could smuggle in extensions. */
+const SEPARATOR = '\u0001'
+
+/**
+ * Calls the provider and copies what it returned, so nothing of the supplier's objects is used
+ * afterwards. Whatever the provider, or a property of its token, throws or rejects with is replaced
+ * by the library's own error, so no supplied object or text outlives this call.
+ * @param {Function} oauthBearerProvider the application's token provider
+ * @returns {Promise<{ value: string, extensions: Object<string, string> }>} the checked token
+ * @throws {KafkaJSSASLAuthenticationError} for a provider failure retrying cannot cure, a token
+ *   without a usable value, or an extension that breaks the Java client's rules
+ * @throws {KafkaJSOAuthBearerProviderError} for any other provider failure
+ */
+const acquireToken = async (oauthBearerProvider) => {
+  let token
+  try {
+    const returned = await oauthBearerProvider()
+    const value = returned?.value
+    token = value == null ? null : { value, extensions: readExtensions(returned.extensions) }
+  } catch (e) {
+    throw providerFailure(e)
+  }
+  if (token === null || typeof token.value !== 'string' || token.value.includes(SEPARATOR)) {
+    throw new KafkaJSSASLAuthenticationError('SASL OAUTHBEARER: Invalid OAuth bearer token')
+  }
+  return { value: token.value, extensions: validateExtensions(token.extensions) }
+}
 
 /**
  * Built-in SASL OAUTHBEARER mechanism.
@@ -30,8 +60,10 @@ const oauthBearerAuthenticatorProvider =
        * %x01 so the broker ends the exchange with its own rejection, and the login fails whatever
        * that last reply is. The challenge text is never logged or put in the error.
        * @returns {Promise<void>}
-       * @throws {KafkaJSSASLAuthenticationError} for a missing provider or token, a broker
+       * @throws {KafkaJSSASLAuthenticationError} for a missing provider, a token or extension that
+       *   is refused before anything is sent, a provider failure retrying cannot cure, a broker
        *   rejection or an error challenge
+       * @throws {KafkaJSOAuthBearerProviderError} for any other provider failure
        * @throws {Error} the connection's own refusal when it ended the exchange
        */
       authenticate: async () => {
@@ -43,12 +75,7 @@ const oauthBearerAuthenticatorProvider =
           )
         }
 
-        const oauthBearerToken = await oauthBearerProvider()
-
-        if (oauthBearerToken.value == null) {
-          throw new KafkaJSSASLAuthenticationError('SASL OAUTHBEARER: Invalid OAuth bearer token')
-        }
-
+        const oauthBearerToken = await acquireToken(oauthBearerProvider)
         const broker = `${host}:${port}`
 
         try {

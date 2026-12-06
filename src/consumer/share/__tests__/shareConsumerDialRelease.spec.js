@@ -294,18 +294,18 @@ class InitialDialRig extends DialRig {
       runs.push(this)
       return start.call(this)
     })
-    const find = Cluster.prototype.findGroupCoordinator
+    const resolve = Cluster.prototype.resolveCoordinator
     let held = false
-    jest.spyOn(Cluster.prototype, 'findGroupCoordinator').mockImplementation(async function (
+    jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(async function (
       ...args
     ) {
-      const coordinator = await find.apply(this, args)
+      const binding = await resolve.apply(this, args)
       if (!held) {
         await this.findBroker({ nodeId: 1 })
         h.cluster.blackhole(1)
         held = true
       }
-      return coordinator
+      return binding
     })
   }
 

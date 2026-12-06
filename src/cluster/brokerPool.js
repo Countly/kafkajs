@@ -102,16 +102,20 @@ const MAX_CAUSE_CHAIN_DEPTH = 10
 
 /**
  * True when `error`, or anything in its `cause` chain, is a rejected SASL credential
- * (`KafkaJSSASLAuthenticationError`) - matches the `getOriginalCause` idiom `src/consumer/index.js`
- * uses for the same purpose. A bad credential means the broker is fine and reachable; only this
- * client is at fault, which no rebootstrap can fix.
+ * (`KafkaJSSASLAuthenticationError`) or a failed OAUTHBEARER token provider
+ * (`KafkaJSOAuthBearerProviderError`) - matches the `getOriginalCause` idiom `src/consumer/index.js`
+ * uses for the same purpose. A bad credential or an unavailable token source means the broker is
+ * fine and reachable; only this client is at fault, which no rebootstrap can fix.
  * @param {Error|null|undefined} error
  * @returns {boolean}
  */
 const isAuthenticationFailure = (error) => {
   let current = error
   for (let depth = 0; current != null && depth < MAX_CAUSE_CHAIN_DEPTH; depth += 1) {
-    if (current.name === 'KafkaJSSASLAuthenticationError') {
+    if (
+      current.name === 'KafkaJSSASLAuthenticationError' ||
+      current.name === 'KafkaJSOAuthBearerProviderError'
+    ) {
       return true
     }
     current = current.cause

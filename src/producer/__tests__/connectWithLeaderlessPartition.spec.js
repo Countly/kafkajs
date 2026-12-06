@@ -7,6 +7,8 @@ const {
 const { KafkaJSConnectionError, KafkaJSRequestTimeoutError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger, connectionOpts } = require('testHelpers')
+const { Kafka } = require('../../../index')
+const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 
 const LEADER_NOT_AVAILABLE = 5
 const TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53
@@ -171,28 +173,49 @@ describe('Producer > connect while an unrelated partition has no leader', () => 
   )
 
   test('a transactional producer connects, and its transaction initializes at the coordinator', async () => {
-    producer = createProducer({
-      cluster,
-      logger: newLogger(),
-      retry: RETRY,
-      transactionalId: 'txn-a',
-    })
+    const wire = producerScript(
+      createScriptedCluster({
+        nodes: NODES.map(({ nodeId: id, host, port }) => ({ id, host, port })),
+        profile: 'tv1',
+      })
+    )
+      .answer('InitProducerId', () => ({ producerId: '1000', producerEpoch: 0 }))
+      .answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: COORDINATOR.nodeId,
+          host: COORDINATOR.host,
+          port: COORDINATOR.port,
+          errorCode: 0,
+          errorMessage: null,
+        })),
+      }))
+    const transactional = new Kafka(
+      wire.kafkaOptions({ brokers: [addressOf(SEED)], retry: RETRY })
+    ).producer({ transactionalId: 'txn-a' })
+    try {
+      await expect(transactional.connect()).resolves.toBeUndefined()
+      const transaction = await transactional.transaction()
+      await transaction.abort()
 
-    await expect(producer.connect()).resolves.toBeUndefined()
-    const transaction = await producer.transaction()
-    await transaction.abort()
-
-    const coordinatorLookup = {
-      api: 'FindCoordinator',
-      groupId: 'txn-a',
-      coordinatorType: COORDINATOR_TYPES.TRANSACTION,
+      expect(
+        wire
+          .requests()
+          .filter(({ api }) => api !== 'ApiVersions')
+          .map(({ api, node, fields }) => [
+            api,
+            node,
+            api === 'FindCoordinator' ? fields.keyType : fields.transactionalId,
+          ])
+      ).toEqual([
+        ['InitProducerId', SEED.nodeId, null],
+        ['FindCoordinator', SEED.nodeId, COORDINATOR_TYPES.TRANSACTION],
+        ['InitProducerId', COORDINATOR.nodeId, 'txn-a'],
+      ])
+    } finally {
+      await transactional.disconnect()
     }
-    expect(requests).toEqual([
-      { api: 'InitProducerId', address: addressOf(SEED), transactionalId: null },
-      { ...coordinatorLookup, address: addressOf(SEED) },
-      { api: 'InitProducerId', address: addressOf(COORDINATOR), transactionalId: 'txn-a' },
-      { ...coordinatorLookup, address: addressOf(COORDINATOR) },
-    ])
+    wire.assertClean()
   })
 
   test('InitProducerId goes to a connected broker, not to the controller the metadata names', async () => {

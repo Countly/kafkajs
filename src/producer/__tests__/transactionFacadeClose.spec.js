@@ -29,28 +29,24 @@ describe('transaction facade after a forced close', () => {
       let state
       let stateAtClose
       let closing
+      let closeArmed = true
       const transition = ProducerStateManager.prototype.transitionTo
+      // The close lands once the manager is in the transaction but `transaction()` has not resumed
+      // yet: the next continuation after the begin's last transition.
       const observation = jest
         .spyOn(ProducerStateManager.prototype, 'transitionTo')
         .mockImplementation(function (...args) {
           const result = transition.apply(this, args)
           state = this.state()
+          if (closeArmed && state === 'IN_TRANSACTION') {
+            closeArmed = false
+            later(0, () => {
+              stateAtClose = state
+              closing = producer.disconnect({ timeout: 0 })
+            })
+          }
           return result
         })
-
-      // The second lookup is the begin's, after initialization; the close lands once the manager
-      // is in the transaction but `transaction()` has not resumed yet.
-      let lookups = 0
-      cluster.findGroupCoordinator.mockImplementation(async () => {
-        lookups += 1
-        if (lookups === 2) {
-          later(2, () => {
-            stateAtClose = state
-            closing = producer.disconnect({ timeout: 0 })
-          })
-        }
-        return cluster.broker
-      })
 
       try {
         const outcome = await producer.transaction().then(

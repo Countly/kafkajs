@@ -1,5 +1,6 @@
 const zlib = require('zlib')
 const Decoder = require('../../../decoder')
+const crc32 = require('../../../crc32')
 const decodeMessages = require('../v4/decodeMessages')
 const { KafkaJSCorruptRecordError, KafkaJSPartialMessageError } = require('../../../../errors')
 const { fetchResponse } = require('../../../../consumer/__tests__/fixtures/fetchHarness')
@@ -490,8 +491,8 @@ describe('Protocol > Requests > Fetch > record envelope', () => {
 
   describe('a legacy message set', () => {
     /**
-     * A magic 1 message with no key: the CRC (which the decoder does not check), the magic, the
-     * attributes, the timestamp, the key and the value.
+     * A magic 1 message with no key: the CRC-32 of the rest, the magic, the attributes, the
+     * timestamp, the key and the value.
      */
     const legacyMessage = ({ attributes = 0, value = null } = {}) => {
       const head = Buffer.alloc(18)
@@ -500,7 +501,9 @@ describe('Protocol > Requests > Fetch > record envelope', () => {
       head.writeInt32BE(-1, 14)
       const valueSize = Buffer.alloc(4)
       valueSize.writeInt32BE(value === null ? -1 : value.length)
-      return Buffer.concat([head, valueSize, ...(value === null ? [] : [value])])
+      const message = Buffer.concat([head, valueSize, ...(value === null ? [] : [value])])
+      message.writeInt32BE(crc32({ buffer: message.subarray(4) }), 0)
+      return message
     }
 
     /** A message set entry: the offset, the size, the message. */

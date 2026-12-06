@@ -61,6 +61,7 @@ import {
   KafkaJSAggregateError,
   KafkaJSFetcherRebalanceError,
   KafkaJSLockTimeout,
+  KafkaJSOAuthBearerProviderError,
   KafkaJSProtocolError,
   KafkaJSInvalidFrameError,
   KafkaJSCorruptRecordError,
@@ -825,6 +826,9 @@ new Kafka({ brokers: ['localhost:9092'], metadataClusterCheck: 'false' })
 
 // KafkaJSLockTimeout stays exported.
 new KafkaJSLockTimeout('lock')
+
+// The retriable OAUTHBEARER provider failure is a KafkaJSError.
+const oauthProviderError: KafkaJSError = new KafkaJSOAuthBearerProviderError('provider failed')
 
 // The broker surface transactions use.
 const useBroker = async (broker: Broker) => {

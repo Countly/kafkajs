@@ -142,7 +142,10 @@ export interface OAuthBearerHelperOptions {
   refreshBuffer?: number
   /** A token counts as expired this many ms before its expiry. Default 30000. */
   clockSkew?: number
-  /** SASL extensions copied into every response. */
+  /**
+   * SASL extensions copied into every response. Checked when the helper is built, with the Java
+   * client's rules: keys match `[A-Za-z]+` (`auth` is reserved) and values `[\x21-\x7E \t\r\n]+`.
+   */
   extensions?: Record<string, string>
   /** Accept an `http:` endpoint on a literal loopback host, for tests only. Default false. */
   allowInsecure?: boolean
@@ -449,11 +452,13 @@ export interface ConsumerConfig extends ClientTelemetryConfig {
    */
   fetchSessions?: boolean
   /**
-   * Verify the CRC32C checksum of every record batch received (Java's `check.crcs`). Default
-   * `true`. A mismatch halts the partition like any corrupt batch (`consumer.partition_halted`,
-   * reason `checksum`): the records before the batch are delivered, the other partitions keep
-   * delivering, and the partition is not fetched again until `consumer.seek`. A checksum halt has
-   * no `nextOffset`. Set to `false` to skip the check and restore the pre-3.0 behavior.
+   * Verify the CRC32C checksum of every record batch received and the CRC-32 of every message of
+   * an old-format (magic 0 or 1) message set (Java's `check.crcs`). Default `true`. A mismatch
+   * halts the partition like any corrupt batch (`consumer.partition_halted`, reason `checksum`):
+   * the records before the batch or message are delivered, the other partitions keep delivering,
+   * and the partition is not fetched again until `consumer.seek`. A checksum halt has no
+   * `nextOffset`. A compressed old-format message is delivered whole or not at all. Set to `false`
+   * to skip the check and restore the pre-3.0 behavior.
    */
   checkCrcs?: boolean
   /**
@@ -3464,6 +3469,16 @@ export class KafkaJSPartialMessageError extends KafkaJSNonRetriableError {
 
 export class KafkaJSSASLAuthenticationError extends KafkaJSNonRetriableError {
   constructor(e: Error | string, options?: { cause?: Error })
+}
+
+/**
+ * The SASL OAUTHBEARER token provider failed in a way a later attempt may cure. Retried within the
+ * retry budget; never a reason to rebootstrap. Fixed text and no `cause`: nothing the provider
+ * threw is kept, except the diagnostic a shipped helper recorded for its own failure. A failure
+ * retrying cannot cure is a `KafkaJSSASLAuthenticationError`.
+ */
+export class KafkaJSOAuthBearerProviderError extends KafkaJSError {
+  constructor(e: Error | string)
 }
 
 export class KafkaJSGroupCoordinatorNotFound extends KafkaJSNonRetriableError {

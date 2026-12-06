@@ -1190,9 +1190,13 @@ describe('captured share close', () => {
       expect(replacement.destroyed).toBe(true)
     })
 
-    test('keeps a replaced coordinator connection open and carrying traffic when the final is abandoned', async () => {
+    test('keeps a replaced coordinator connection open and carrying another key when the final is abandoned', async () => {
       rig = new CloseRig()
       await rig.begin({ decide: 'accept' })
+      const [client] = rig.clusters
+      const other = client.acquireCoordinatorLease({ key: 'other' })
+      const otherBinding = await client.resolveCoordinator(other)
+      expect(otherBinding.transport).toBe(rig.runs[0].coordinator.binding.transport)
       const cluster = rig.holdClusterDisconnect()
       const final = rig.h.hold({ api: 'ShareAcknowledge' })
       const closing = track(rig.h.consumer.disconnect({ timeout: 400 }))
@@ -1206,15 +1210,19 @@ describe('captured share close', () => {
       expect(replacement).not.toBe(oldCoordinator)
       await rig.advance(100)
       await cluster.arrived()
+      expect(rig.runs[0].coordinatorLookup.lease).toBeNull()
       expect(replacement.destroyed).toBe(false)
       expect(rig.socketOf(rig.finals()[0]).destroyed).toBe(true)
       expect(rig.leaves()).toHaveLength(0)
-      const reply = await sendProbe(connection, 'ShareGroupHeartbeat')
+      const reply = await client.sendToCoordinator(other, (broker) =>
+        broker.shareGroupHeartbeat({ ...PROBE_BEAT, groupId: 'other' })
+      )
       expect(reply.errorCode).toBe(0)
       expect(reply.memberId).toBe('probe')
       const probe = rig.h.frames(76).at(-1)
-      expect(probe.fields.memberId).toBe('probe')
+      expect(probe.fields).toMatchObject({ groupId: 'other', memberId: 'probe' })
       expect(rig.socketOf(probe)).toBe(replacement)
+      other.release()
       cluster.release()
       await until(() => closing.settled, 'the close')
       expect(replacement.destroyed).toBe(true)
@@ -1556,6 +1564,8 @@ describe('captured share close', () => {
       expect(run.closing.run).toBeNull()
       expect(run.closing.nodes.size).toBe(0)
       expect([run.nodes.size, run.waiters.size, run.lookups.size]).toEqual([0, 0, 0])
+      expect(run.coordinatorLookup.released).toBe(true)
+      expect(run.coordinatorLookup.lease).toBeNull()
       expectPoolReleased(run.coordinator.pool)
     }
 
@@ -1573,11 +1583,12 @@ describe('captured share close', () => {
     }
 
     /**
-     * @param {object} pool A real pool retained after its run ended.
-     * @returns {void} Asserts both slots have no requests or pool-drain listeners left.
+     * @param {object} pool A real pool retained after its run ended: two slots for a broker, one
+     *   for a coordinator transport.
+     * @returns {void} Asserts every slot has no requests or pool-drain listeners left.
      */
     const expectPoolReleased = (pool) => {
-      expect(pool.pool).toHaveLength(2)
+      expect(pool.pool).toHaveLength(pool.role === 'coordinator' ? 1 : 2)
       for (const { requestQueue } of pool.pool) {
         expect([requestQueue.pending.length, requestQueue.inflight.size]).toEqual([0, 0])
         expect(requestQueue.eventNames()).toEqual([])
@@ -1646,6 +1657,8 @@ describe('captured share close', () => {
         ...Object.values(cluster.brokerPool.brokers).map((broker) => broker.connectionPool),
       ])
       for (const pool of pools) expectPoolReleased(pool)
+      const { coordinatorRegistry } = cluster
+      expect([coordinatorRegistry.slots.size, coordinatorRegistry.transports.size]).toEqual([0, 0])
       expect(jest.getTimerCount()).toBeLessThanOrEqual(timers)
       const closing = track(rig.h.consumer.disconnect())
       await rig.advanceUntil(() => closing.settled, 'the client-wide disconnect')

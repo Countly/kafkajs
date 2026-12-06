@@ -1044,7 +1044,7 @@ describe('nested topic metadata currentness', () => {
       updateTopicsById: jest.fn(),
       topicName: () => null,
     }
-    cluster.brokerPool = { withBroker: (work) => work({ broker }) }
+    cluster.brokerPool = { getNodeIds: () => ['0'], withBroker: (work) => work({ broker }) }
     return cluster
   }
   test.each([11, 13])('never installs a retired answer on Metadata version %s', async (version) => {
