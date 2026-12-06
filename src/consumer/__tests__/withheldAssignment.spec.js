@@ -1705,14 +1705,37 @@ describe('requests queued before their write across a withhold', () => {
     expect(rig.frames('ConsumerGroupHeartbeat')).toHaveLength(framesBefore)
 
     // 2. Synchronous socket.write throws on the real Connection: no epoch, stays ACKNOWLEDGING, 0 frames written.
-    // Re-resolve the coordinator binding invalidated by the transport failure above so the write
-    // spy intercepts ConsumerGroupHeartbeat directly rather than FindCoordinator.
-    const rebound = await membership.coordinatorLookup.resolve()
-    const reboundConnection = rebound.transport.broker.connectionPool.pool[0]
-    jest.spyOn(reboundConnection.socket, 'write').mockImplementationOnce(() => {
-      throw new Error('sync socket write failure')
-    })
+    // The framing failure above invalidated the coordinator binding, so this heartbeat looks the
+    // coordinator up again and writes on a new transport that does not exist yet. The fault is
+    // therefore armed on the connection the request path selects, once it is connected, and only
+    // the ConsumerGroupHeartbeat frame on it can trip it.
+    const lookup = membership.coordinatorLookup
+    const send = lookup.send.bind(lookup)
+    const armed = new WeakSet()
+    const sendSpy = jest.spyOn(lookup, 'send').mockImplementation((work, options) =>
+      send((broker, binding) => {
+        const { socket } = broker.connectionPool.pool[0]
+        if (!armed.has(socket)) {
+          armed.add(socket)
+          const write = socket.write
+          let fired = false
+          jest.spyOn(socket, 'write').mockImplementation((buffer, ...rest) => {
+            if (
+              !fired &&
+              Buffer.isBuffer(buffer) &&
+              buffer.readInt16BE(4) === apiKeys.ConsumerGroupHeartbeat
+            ) {
+              fired = true
+              throw new Error('sync socket write failure')
+            }
+            return write.call(socket, buffer, ...rest)
+          })
+        }
+        return work(broker, binding)
+      }, options)
+    )
     const writeErr = await membership.sendHeartbeat({ guard: () => null }).catch((error) => error)
+    sendSpy.mockRestore()
     expect(writeErr).toBeInstanceOf(Error)
     expect(writeErr.message).toBe('sync socket write failure')
     expect(sentGeneration(writeErr)).toBeUndefined()
