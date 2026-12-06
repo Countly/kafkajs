@@ -6,15 +6,12 @@
  *
  * The check passes when every test passed and Jest met the coverage thresholds. While the
  * temporary ratchet is switched on (`COVERAGE_RATCHET_UNTIL_GREEN=1`), a run that misses a
- * threshold still passes when no judged file has a higher uncovered count (statements, branches,
- * functions, lines) than the same run on the base commit, and no `src/` line the change adds or
- * edits is uncovered. A renamed or copied file is compared with its old path's base counts. The
- * judged files are the covered files the change touches, plus the `src/` files a changed spec or
- * `testHelpers/` file requires directly; every covered file when the change deletes a spec, adds
- * a skip to one, or changes `jest.config.js`. Rises in other files and in the threshold keys are
- * listed as not judged and do not fail the check. The check fails closed: a missing base
- * measurement, a threshold path key with no coverage data, and a changed file that Jest should
- * cover but the run's summary or lcov report lacks all fail it.
+ * threshold still passes when no file and no threshold key (`global` included) has a higher
+ * uncovered count (statements, branches, functions, lines) than the same run on the base commit,
+ * and no `src/` line the change adds or edits is uncovered. A file the base lacks counts as zero
+ * uncovered there; a renamed or copied file is compared with its old path's base counts. The
+ * check fails closed: a missing base measurement, a threshold path key with no coverage data, and
+ * a changed file that Jest should cover but the run's summary or lcov report lacks all fail it.
  *
  * Usage: node scripts/ci/coverageRatchet.js --report <jest-json> --run-outcome <success|failure>
  *   [--base-dir <dir of downloaded base artifacts>] [--base-commit <sha>]
@@ -29,15 +26,6 @@ const ROOT = path.resolve(__dirname, '..', '..')
 const MEASURE_FILE = 'coverage-ratchet.json'
 /** Jest checks the metrics in this order. */
 const METRICS = ['statements', 'branches', 'lines', 'functions']
-/** A Jest skip call opening a source line; skip text inside a string or comment does not count. */
-const SKIP =
-  /^\s*(?:x(?:it|test|describe)|(?:it|test|describe)(?:\.concurrent)?\.skip)(?:\.each)?\s*[(`]/
-/** A `require` or `jest.requireActual` of a relative path, including `.` and `..`. */
-const REQUIRE = /\b(?:require|jest\.requireActual)\(\s*(['"])(\.{1,2}(?:\/[^'"]*)?)\1\s*\)/g
-/** The Jest config file: a change to it can change what is collected or run. */
-const CONFIG_FILE = 'jest.config.js'
-/** Helper sources the specs share; a change to one reaches the `src/` files it requires. */
-const HELPER = /^testHelpers\/.*\.js$/
 
 /**
  * @typedef {{total: number, covered: number}} Count
@@ -46,9 +34,8 @@ const HELPER = /^testHelpers\/.*\.js$/
  * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>}} Measure
  * @typedef {{status: string, path: string, from?: string}} Change one `git diff --name-status`
  *   entry: its status letter, new path, and old path for a rename or copy
- * @typedef {{files: Set<string>, reasons: string[], missing: string[], renamed: Map<string, string>}}
- *   Judged files the ratchet judges, why every file is judged when it is, the changed files Jest
- *   should cover that the run has no counts for, and the old path of each renamed or copied file
+ * @typedef {{missing: string[], renamed: Map<string, string>}} ChangedCoverage the changed files
+ *   Jest should cover that the run has no counts for, and the old path of each renamed or copied file
  */
 
 /**
@@ -225,34 +212,6 @@ const changedPaths = (text) => {
 }
 
 /**
- * Builds the spec-file test from Jest's `testRegex`, applied to the path as if it were absolute.
- * @param {string|string[]} testRegex Jest `testRegex`
- * @returns {(file: string) => boolean} tells whether a repo-relative path is a spec
- * @throws {Error} when no `testRegex` is set
- */
-const specMatcher = (testRegex) => {
-  const patterns = [].concat(testRegex ?? []).map((pattern) => new RegExp(pattern))
-  if (!patterns.length) throw new Error('jest.config.js sets no testRegex: specs cannot be found')
-  return (file) => patterns.some((pattern) => pattern.test(`/${file}`))
-}
-
-/**
- * Finds the covered files a spec or helper requires directly through a relative `require('...')`,
- * as Node resolves it: the path, then `.js`, then `index.js` (a directory, including `.` and `..`).
- * Requires of requires are not followed.
- * @param {string} from repo-relative path of the requiring file
- * @param {string} text its source
- * @param {Set<string>} known covered repo-relative paths
- * @returns {string[]}
- */
-const requiredSources = (from, text, known) =>
-  [...text.matchAll(REQUIRE)].flatMap(([, , request]) => {
-    const target = path.posix.join(path.posix.dirname(from), request).replace(/\/+$/, '')
-    const hit = [target, `${target}.js`, `${target}/index.js`].find((file) => known.has(file))
-    return hit ? [hit] : []
-  })
-
-/**
  * Turns a `collectCoverageFrom` glob into a regular expression over repo-relative paths.
  * @param {string} glob a glob using only `**`, `*` and `?`
  * @returns {RegExp}
@@ -299,49 +258,23 @@ const coverageMatcher = (config) => {
 }
 
 /**
- * Picks the files the ratchet judges: the covered files the change touches and those a changed
- * spec or `testHelpers/` file requires. A deleted spec (or one renamed so it is no longer a spec),
- * a skip added to a spec, a change to `jest.config.js`, or a spec or helper that cannot be read
- * makes every covered file judged. Also lists the changed files Jest should cover that the run has
- * no counts for, and the old path of each renamed or copied file.
+ * Reads what the ratchet needs from the change's files: the changed files Jest should cover that
+ * the run has no counts for, and the old path of each renamed or copied file. A deleted file is
+ * neither.
  * @param {object} input
  * @param {Change[]} input.changes the change's files from {@link changedPaths}
- * @param {Map<string, Set<number>>} input.addedLines lines the change adds or edits, by path
  * @param {Object<string, FileCounts>} input.files this run's counts by file
- * @param {(file: string) => boolean} input.isSpec from {@link specMatcher}
- * @param {(file: string) => string|null} input.readFile reads a file, null when it cannot
  * @param {(file: string) => boolean} [input.isCovered] from {@link coverageMatcher}
- * @returns {Judged}
+ * @returns {ChangedCoverage}
  */
-const judgedFiles = ({ changes, addedLines, files, isSpec, readFile, isCovered = () => false }) => {
-  const known = new Set(Object.keys(files))
-  const judged = new Set()
+const changedCoverage = ({ changes, files, isCovered = () => false }) => {
   const missing = []
   const renamed = new Map()
-  const reasons = []
   for (const { status, path: file, from } of changes) {
-    const before = from ?? file
     if (from) renamed.set(file, from)
-    if (file === CONFIG_FILE || before === CONFIG_FILE) reasons.push(`${CONFIG_FILE} is changed`)
-    if (status !== 'D' && known.has(file)) judged.add(file)
-    else if (status !== 'D' && isCovered(file)) missing.push(file)
-    if (status !== 'D' && (isSpec(file) || HELPER.test(file))) {
-      const text = readFile(file)
-      if (text === null) {
-        reasons.push(`${file} cannot be read`)
-        continue
-      }
-      const lines = text.split('\n')
-      if (
-        isSpec(file) &&
-        [...(addedLines.get(file) ?? [])].some((at) => SKIP.test(lines[at - 1] ?? ''))
-      )
-        reasons.push(`${file} adds a skip`)
-      for (const source of requiredSources(file, text, known)) judged.add(source)
-    } else if ((status === 'D' || status === 'R') && isSpec(before))
-      reasons.push(`${before} is deleted`)
+    if (status !== 'D' && !Object.hasOwn(files, file) && isCovered(file)) missing.push(file)
   }
-  return { files: reasons.length ? known : judged, reasons, missing, renamed }
+  return { missing, renamed }
 }
 
 /**
@@ -402,11 +335,11 @@ const pickBase = (candidates, commit) =>
  * @param {string[]} [input.unreadable] diff header lines whose file could not be read
  * @param {Map<string, Set<number>>|null} [input.uncovered] lines this run left uncovered; null
  *   when there is no lcov report
- * @param {Judged} [input.judged] files the ratchet judges, from {@link judgedFiles}; a file missing
- *   from the base counts as zero uncovered there, unless it was renamed or copied: it then takes
- *   the counts of its old path
+ * @param {ChangedCoverage} [input.changedFiles] from {@link changedCoverage}; a file missing from
+ *   the base counts as zero uncovered there, unless it was renamed or copied: it then takes the
+ *   counts of its old path
  * @returns {{ok: boolean, decidedBy: 'thresholds'|'ratchet'|null, problems: string[],
- *   thresholdFailures: string[], notJudged: string[], judged: {count: number, reasons: string[]},
+ *   thresholdFailures: string[],
  *   rows: {key: string, metric: string, uncovered: number, base: number|null}[]}}
  */
 const judge = ({
@@ -420,7 +353,7 @@ const judge = ({
   changed = new Map(),
   unreadable = [],
   uncovered = new Map(),
-  judged = { files: new Set(), reasons: [], missing: [], renamed: new Map() },
+  changedFiles = { missing: [], renamed: new Map() },
 }) => {
   const current = groupCounts(files, thresholds)
   const before = base ? groupCounts(base.files, thresholds) : null
@@ -435,13 +368,11 @@ const judge = ({
     }))
   )
   const failures = thresholdFailures(current, thresholds)
-  const verdict = (decidedBy, problems, notJudged = []) => ({
+  const verdict = (decidedBy, problems) => ({
     ok: problems.length === 0,
     decidedBy,
     problems,
     thresholdFailures: failures,
-    notJudged,
-    judged: { count: judged.files.size, reasons: judged.reasons },
     rows,
   })
 
@@ -458,25 +389,20 @@ const judge = ({
     ])
 
   const problems = []
-  const notJudged = rows.flatMap(({ key, metric, uncovered: now, base: then }) => {
-    if (now === null) {
-      problems.push(`${key}: no coverage data`)
-      return []
-    }
-    if (then === null) return [`${key} ${metric}: no base coverage data to compare`]
-    return now > then ? [`${key} ${metric}: ${now} uncovered, base ${then}`] : []
-  })
-  for (const file of judged.missing) problems.push(`${file} is changed and has no coverage data`)
+  for (const { key, metric, uncovered: now, base: then } of rows) {
+    if (now === null) problems.push(`${key}: no coverage data`)
+    else if (then !== null && now > then)
+      problems.push(`${key} ${metric}: ${now} uncovered, base ${then}`)
+  }
+  for (const file of changedFiles.missing)
+    problems.push(`${file} is changed and has no coverage data`)
   const uncoveredCount = (count) => count.total - count.covered
   for (const file of Object.keys(files).sort()) {
-    const before = base.files[judged.renamed.get(file) ?? file]
+    const before = base.files[changedFiles.renamed.get(file) ?? file]
     for (const metric of METRICS) {
       const now = uncoveredCount(files[file][metric])
       const then = before ? uncoveredCount(before[metric]) : 0
-      if (now > then)
-        (judged.files.has(file) ? problems : notJudged).push(
-          `${file} ${metric}: ${now} uncovered, base ${then}`
-        )
+      if (now > then) problems.push(`${file} ${metric}: ${now} uncovered, base ${then}`)
     }
   }
   for (const line of unreadable)
@@ -494,7 +420,7 @@ const judge = ({
     for (const line of [...lines].sort((a, b) => a - b))
       if (uncoveredHere.has(line)) problems.push(`${file}:${line} is changed and not covered`)
   }
-  return verdict('ratchet', [...new Set(problems)], notJudged)
+  return verdict('ratchet', [...new Set(problems)])
 }
 
 /**
@@ -548,16 +474,6 @@ const format = (verdict) =>
     '',
     ...verdict.thresholdFailures.map((line) => `- threshold: ${line}`),
     ...verdict.problems.map((line) => `- problem: ${line}`),
-    ...(verdict.decidedBy === 'ratchet'
-      ? [
-          '',
-          `Judged files: ${verdict.judged.count}`,
-          ...verdict.judged.reasons.map((reason) => `- every file is judged: ${reason}`),
-          '',
-          'Not judged (does not block):',
-          ...(verdict.notJudged.length ? verdict.notJudged.map((line) => `- ${line}`) : ['- none']),
-        ]
-      : []),
   ].join('\n')
 
 /**
@@ -613,8 +529,6 @@ const run = (argv, env = process.env, root = ROOT) => {
     const changes = changedPaths(
       git('diff', '--name-status', '-z', '--no-ext-diff', '--find-renames', baseCommit, 'HEAD')
     )
-    const isSpec = specMatcher(config.testRegex)
-    const specs = changes.filter(({ status, path: file }) => status !== 'D' && isSpec(file))
     const { lines, unreadable } = changedLines(
       git(
         'diff',
@@ -627,20 +541,12 @@ const run = (argv, env = process.env, root = ROOT) => {
         baseCommit,
         'HEAD',
         '--',
-        'src/',
-        ...specs.map(({ path: file }) => `:(literal)${file}`)
+        'src/'
       )
     )
     input.changed = lines
     input.unreadable = unreadable
-    input.judged = judgedFiles({
-      changes,
-      addedLines: lines,
-      files,
-      isSpec,
-      readFile: (file) => readText(path.join(root, file)),
-      isCovered: coverageMatcher(config),
-    })
+    input.changedFiles = changedCoverage({ changes, files, isCovered: coverageMatcher(config) })
     const lcov = readText(path.join(root, 'coverage', 'lcov.info'))
     input.uncovered = lcov === null ? null : uncoveredLines(lcov, root)
   }
@@ -658,9 +564,8 @@ module.exports = {
   thresholdFailures,
   changedLines,
   changedPaths,
-  specMatcher,
   coverageMatcher,
-  judgedFiles,
+  changedCoverage,
   uncoveredLines,
   testsPassed,
   pickBase,

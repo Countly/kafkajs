@@ -48,6 +48,18 @@ const isConnectionLoss = (error) => {
 const isIllegalSaslState = (error) => describeThrown(error, 'type') === 'ILLEGAL_SASL_STATE'
 
 /**
+ * Whether a failed coordinator lookup or setup may succeed when asked again: a retriable error (a
+ * connection refused, reset or closed, a request timeout, ILLEGAL_SASL_STATE after the connection
+ * was dropped) or a raw `ECONNREFUSED`. A discovery that spent its own retries
+ * (`KafkaJSNumberOfRetriesExceeded`) or was refused (`KafkaJSGroupCoordinatorNotFound`) is not
+ * retriable, so a caller's retrier never nests another budget.
+ * @param {*} error what the lookup threw
+ * @returns {boolean}
+ */
+const isRetriableSetupFailure = (error) =>
+  error?.retriable === true || error?.code === 'ECONNREFUSED'
+
+/**
  * The retriable error a setup reports for an ILLEGAL_SASL_STATE answer once it dropped the
  * connection: a fresh connection may authenticate, so the caller's retrier tries again.
  * @param {*} error the original failure, kept as `cause`
@@ -68,5 +80,6 @@ module.exports = {
   isConnectionFailure,
   isConnectionLoss,
   isIllegalSaslState,
+  isRetriableSetupFailure,
   illegalSaslStateFailure,
 }

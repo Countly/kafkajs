@@ -22,7 +22,7 @@ const NODES = [
   { id: 1, host: 'node1', port: 9092 },
 ]
 const RETRY = { retries: 12, initialRetryTime: 5, multiplier: 2, maxRetryTime: 20, factor: 0 }
-/** The client's own retry, which a coordinator lookup and the dial of what it found run under. */
+/** The client's own retry: a lookup's FindCoordinator runs under it, never the dial it leads to. */
 const CLIENT_RETRY = { retries: 2, initialRetryTime: 5, maxRetryTime: 5, factor: 0 }
 const GROUP = {
   consumerGroupMetadata: { groupId: 'g', generationId: 1, memberId: 'm', groupInstanceId: null },
@@ -164,14 +164,15 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
 
         expect(error).toBeNull()
         expect(transaction).not.toBeNull()
-        // The kept coordinator connection and the lookup's own connection both dial node 0 again.
+        // Each reset costs one producer retry of the lookup; then the lookup's own connection and
+        // the coordinator's connection each dial node 0 once more.
         expect(dialsOf(askedSince(cluster, since), 0)).toHaveLength(count + 2)
         expect(initsOf(cluster)).toHaveLength(1)
         await producer.disconnect()
       }
     )
 
-    it('rejects with the spent client retry of the lookup over the reset when the resets outlast it, and the copier begins again', async () => {
+    it("rejects with the producer's spent retry of the lookup over the reset when the resets outlast it, and the copier begins again", async () => {
       // Node 1 holds only the transaction coordinator's own connection, so every reset hits it.
       const { cluster, producer } = await rig({
         txn: 1,
@@ -180,8 +181,9 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
         clientRetry: CLIENT_RETRY,
       })
       await loseConnections(cluster, 1)
-      // The kept connection's redial, then every attempt of one lookup under the client's retry.
-      const dials = 1 + (CLIENT_RETRY.retries + 1)
+      // The dropped connection is not redialled; each lookup makes one setup try, and the
+      // producer's retry, not the client's, decides the next one.
+      const dials = RETRY.retries + 1
       resetDials(cluster, 1, dials)
       const since = cluster.requests().length
 
@@ -189,7 +191,7 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
 
       expect(failed.transaction).toBeNull()
       expect(failed.error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
-      expect(failed.error.retryCount).toBe(CLIENT_RETRY.retries)
+      expect(failed.error.retryCount).toBe(RETRY.retries)
       expect(failed.error.cause).toMatchObject({ code: 'ECONNRESET', retriable: true })
       expect(dialsOf(askedSince(cluster, since), 1)).toHaveLength(dials)
       expect(recoveryFor(failed.error, { begun: false })).toBe('retry')
@@ -224,9 +226,10 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
       expect(failed.error.cause).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
       expect(failed.error.cause.cause).toMatchObject({ code: 53 })
       expect(recoveryFor(failed.error, { begun: false })).toBe('replace')
+      // The lookup's dial of node 0 is reset, so it asks node 1, once.
       expect(
         askedSince(cluster, since).filter((asked) => !asked.startsWith('ApiVersions@'))
-      ).toEqual(['FindCoordinator@0'])
+      ).toEqual(['FindCoordinator@1'])
       await producer.disconnect()
     })
 
@@ -264,9 +267,10 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
   })
 
   it('aborts a chunk whose sendOffsets lost its coordinator lookup, and the same producer commits the next', async () => {
-    // Node 1 holds only the group coordinator's own connection, so every reset hits its dial.
+    // Node 1 holds only the group coordinator's own connection, so every reset hits its dial. Each
+    // lookup makes one setup try; the producer's retry, not the client's, decides the next one.
     const { cluster, producer } = await rig({ group: 1, leader: 0, clientRetry: CLIENT_RETRY })
-    const dials = CLIENT_RETRY.retries + 1
+    const dials = RETRY.retries + 1
     for (let i = 0; i < dials; i++) cluster.schedule.once({ api: 'ApiVersions', node: 1 }, reset())
     const since = cluster.requests().length
 
@@ -274,7 +278,7 @@ describe('Producer > the copier answers a failed chunk as the Java exactly-once 
 
     expect(failed.error).toBeInstanceOf(KafkaJSTransactionAbortableError)
     expect(failed.error.cause).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
-    expect(failed.error.cause.retryCount).toBe(CLIENT_RETRY.retries)
+    expect(failed.error.cause.retryCount).toBe(RETRY.retries)
     expect(failed.error.cause.cause).toMatchObject({ code: 'ECONNRESET', retriable: true })
     expect(askedSince(cluster, since).filter((asked) => asked === 'ApiVersions@1')).toHaveLength(
       dials

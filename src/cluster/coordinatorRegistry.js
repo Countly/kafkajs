@@ -1,9 +1,11 @@
 const Broker = require('../broker')
+const createRetry = require('../retry')
 const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOptions')
 const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/deadline')
 const {
   isConnectionFailure,
   isIllegalSaslState,
+  isRetriableSetupFailure,
   illegalSaslStateFailure,
 } = require('../network/connectionFailure')
 const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
@@ -300,36 +302,52 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
+   * Returns the current binding of `(coordinatorType, key)` without creating a slot or a lease.
+   * @param {object} params
+   * @param {number} [params.coordinatorType=0]
+   * @param {string} params.key
+   * @returns {object|null} the active binding of the current lifecycle, or null
+   */
+  currentBinding({ coordinatorType = COORDINATOR_TYPES.GROUP, key }) {
+    const binding = this.slots.get(`${coordinatorType}:${key}`)?.binding
+    if (!binding || !binding.active || binding.lifecycle !== this.lifecycle) return null
+    return binding
+  }
+
+  /**
    * Resolves a validated, connected coordinator binding for `lease`. Coalesces same-key lookups
    * when `force` is false; when `force` is true, starts a fresh shared discovery attempt that
    * becomes current once its physical `FindCoordinator` frame commits to the socket.
+   *
+   * A kept binding whose connection dropped is not reconnected on its own: the lookup discovers
+   * again, so a coordinator that moved while disconnected is found instead of failing the caller,
+   * and an answer naming the same destination keeps the binding. Discovery makes at most one
+   * transport setup try; a setup failure rejects unchanged so the caller's own retry policy
+   * decides when to try again.
    * @param {object} lease
    * @param {object} [options]
    * @param {boolean} [options.force=false]
    * @param {import('../producer/generation')} [options.fence]
    * @param {() => Error|null} [options.guard]
+   * @param {number} [options.maxRetryTime] caps the discovery backoff of the attempt this call
+   *   starts or joins: a joined attempt's later waits, and a wait already running, end no later
+   *   than this many milliseconds after they began
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
-  async resolve(lease, { force = false, fence, guard } = {}) {
+  async resolve(lease, { force = false, fence, guard, maxRetryTime } = {}) {
     const callerGuard = composeGuards(fenceGuardOf(fence), guard)
     this.assertLeaseActive(lease, { fence, guard: callerGuard })
     const { slot } = lease
 
     if (!force) {
       const existing = slot.binding
-      if (existing && existing.active && !existing.transport.retired) {
-        if (existing.transport.broker.isConnected()) {
-          return existing
-        }
-        await this.waitForShared(this.ensureBindingConnected(slot, existing), {
-          lease,
-          binding: existing,
-          fence,
-          guard: callerGuard,
-        })
-        if (slot.binding === existing && existing.active && !existing.transport.retired) {
-          return existing
-        }
+      if (
+        existing &&
+        existing.active &&
+        !existing.transport.retired &&
+        existing.transport.broker.isConnected()
+      ) {
+        return existing
       }
 
       const inflight = isEligibleAttempt(slot.writtenAttempt)
@@ -338,6 +356,7 @@ module.exports = class CoordinatorRegistry {
           ? slot.pendingAttempt
           : null
       if (inflight) {
+        this.capBackoff(inflight, maxRetryTime)
         return await this.waitForAttempt(inflight, {
           lease,
           fence,
@@ -359,6 +378,9 @@ module.exports = class CoordinatorRegistry {
       supersededBy: null,
       activeProbe: null,
       delayCancelers: new Set(),
+      backoffCap: maxRetryTime ?? Infinity,
+      runningDelays: new Set(),
+      retrier: this.discoveryRetrier(maxRetryTime),
       promise: null,
     }
 
@@ -705,25 +727,38 @@ module.exports = class CoordinatorRegistry {
             return
           }
           let settled = false
-          const cancel = (error) => {
-            if (settled) return
+          let duration = Math.min(ms, attempt.backoffCap)
+          const startedAt = performance.now()
+          const finish = () => {
             settled = true
             clearTimeout(timer)
             attempt.delayCancelers.delete(cancel)
+            attempt.runningDelays.delete(shorten)
+          }
+          const cancel = (error) => {
+            if (settled) return
+            finish()
             reject(error)
           }
-          const timer = setTimeout(() => {
+          const fire = () => {
             if (settled) return
-            settled = true
-            attempt.delayCancelers.delete(cancel)
+            finish()
             resolve()
-          }, ms)
+          }
+          const shorten = (cap) => {
+            if (settled || cap >= duration) return
+            duration = cap
+            clearTimeout(timer)
+            timer = setTimeout(fire, Math.max(0, startedAt + cap - performance.now()))
+          }
+          let timer = setTimeout(fire, duration)
           attempt.delayCancelers.add(cancel)
+          attempt.runningDelays.add(shorten)
         }),
     }
 
     try {
-      return await this.cluster.retryFor()(async (bail, retryCount, retryTime) => {
+      return await attempt.retrier(async (bail, retryCount, retryTime) => {
         if (attempt.supersededBy) {
           return await this.followWinner(attempt)
         }
@@ -767,7 +802,8 @@ module.exports = class CoordinatorRegistry {
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
             }
-            throw setupError
+            // One setup try per caller attempt: the caller's retry policy owns the next one.
+            return bail(setupError)
           }
 
           if (attempt.supersededBy) {
@@ -812,12 +848,7 @@ module.exports = class CoordinatorRegistry {
             throw error
           }
 
-          if (
-            error?.name !== 'KafkaJSGroupCoordinatorNotFound' &&
-            (error?.code === 'ECONNREFUSED' || error?.retriable === true)
-          ) {
-            throw error
-          }
+          if (isRetriableSetupFailure(error)) throw error
 
           return bail(error)
         }
@@ -863,7 +894,7 @@ module.exports = class CoordinatorRegistry {
       if (attempt.supersededBy || attempt.cancelled) {
         return ABORTED
       }
-      return await this.cluster.retryFor()(async (bail, retryCount, retryTime) => {
+      return await attempt.retrier(async (bail, retryCount, retryTime) => {
         try {
           if (attempt.supersededBy || attempt.cancelled) {
             return ABORTED
@@ -1103,8 +1134,72 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
-   * Synchronously acquires or creates a width-1 coordinator physical transport for
-   * `(roleSpace, nodeId, host, port, securityContext)`.
+   * The retrier of one discovery attempt: the client's retry policy, with its backoff capped at
+   * `maxRetryTime` when the starting caller paces its own retries (the consumer-protocol
+   * heartbeat, as Java caps FindCoordinator retries at `retry.backoff.max.ms`). A capped retrier
+   * is built directly, not through the admin `retrierOf`, so it ignores any admin deadline scope:
+   * admin callers must not pass `maxRetryTime`.
+   * @private
+   * @param {number} [maxRetryTime]
+   * @returns {Function} retrier
+   */
+  discoveryRetrier(maxRetryTime) {
+    if (maxRetryTime == null) return this.cluster.retryFor()
+    const options = this.cluster.retryOptions
+    const configured = options.maxRetryTime ?? createRetry.defaults.maxRetryTime
+    const cap = Math.min(configured, maxRetryTime)
+    return createRetry({
+      ...options,
+      maxRetryTime: cap,
+      initialRetryTime: Math.min(
+        options.initialRetryTime ?? createRetry.defaults.initialRetryTime,
+        cap
+      ),
+    })
+  }
+
+  /**
+   * Tightens the backoff of a running discovery attempt for a joining caller that paces its own
+   * retries: later waits are capped at `maxRetryTime`, and a running wait ends no later than
+   * `maxRetryTime` after it began. A looser or absent cap changes nothing.
+   * @private
+   * @param {object} attempt
+   * @param {number} [maxRetryTime]
+   * @returns {void}
+   */
+  capBackoff(attempt, maxRetryTime) {
+    if (maxRetryTime == null || maxRetryTime >= attempt.backoffCap) return
+    attempt.backoffCap = maxRetryTime
+    for (const shorten of attempt.runningDelays) shorten(maxRetryTime)
+  }
+
+  /**
+   * Leases an ordinary-role transport addressed to one broker, for direct calls of a public
+   * coordinator Broker whose destination has no matching ordinary table entry. Overlapping calls
+   * to one destination share it; the last release retires it, and releasing twice counts once.
+   * Never published into ordinary membership, and revoked with the lifecycle on disconnect or
+   * rebootstrap.
+   * @param {{ nodeId: number, host: string, port: number }} destination
+   * @returns {{ broker: Broker, ready: () => Promise<void>, release: () => void }}
+   */
+  acquireDirect({ nodeId, host, port }) {
+    const transport = this.acquireTransport({ roleSpace: 'direct', nodeId, host, port })
+    const ref = {}
+    transport.refs.add(ref)
+    return {
+      broker: transport.broker,
+      ready: () => this.ensureTransportConnected(transport),
+      release: () => {
+        transport.refs.delete(ref)
+        if (transport.refs.size === 0) this.retireTransport(transport)
+      },
+    }
+  }
+
+  /**
+   * Synchronously acquires or creates a physical transport for
+   * `(roleSpace, nodeId, host, port, securityContext)`: width-1 coordinator role for coordinator
+   * role spaces, width-2 ordinary role for the `direct` space.
    * @private
    */
   acquireTransport({ roleSpace, nodeId, host, port }) {
@@ -1114,12 +1209,13 @@ module.exports = class CoordinatorRegistry {
       return existing
     }
 
+    const direct = roleSpace === 'direct'
     const brokerPool = this.cluster.brokerPool
     const pool = this.cluster.connectionPoolBuilder.buildAddressed({
       host,
       port,
-      role: 'coordinator',
-      poolSize: 1,
+      role: direct ? 'ordinary' : 'coordinator',
+      poolSize: direct ? 2 : 1,
       authenticationBlackout: brokerPool.authenticationBlackout,
       authenticationTimeout: brokerPool.authenticationTimeout,
     })
@@ -1228,7 +1324,14 @@ module.exports = class CoordinatorRegistry {
         }
       } catch (error) {
         if (!isIllegalSaslState(error)) throw error
-        await transport.broker.disconnect()
+        try {
+          await transport.broker.disconnect()
+        } catch (closeError) {
+          this.logger.debug('Dropping a coordinator connection after ILLEGAL_SASL_STATE failed', {
+            broker: `${transport.host}:${transport.port}`,
+            error: closeError?.message ?? String(closeError),
+          })
+        }
         throw illegalSaslStateFailure(error)
       } finally {
         if (transport.connectPromise === connectPromise) {

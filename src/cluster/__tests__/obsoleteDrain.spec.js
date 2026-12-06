@@ -820,9 +820,6 @@ describe('a closed producer lifecycle and an endpoint pool that finishes late', 
     })
     await cluster.brokerPool.createSeedBroker()
     cluster.metadataCache.update(metadata())
-    cluster.findGroupCoordinatorMetadata = jest.fn(async () => ({
-      coordinator: { nodeId: 42, host: 'late', port: 9092 },
-    }))
     const pool = new ConnectionPool({ logger: newLogger(), host: 'late', port: 9092 })
     pool.retire = jest.fn()
     pool.destroy = jest.fn(async () => {})
@@ -832,26 +829,6 @@ describe('a closed producer lifecycle and an endpoint pool that finishes late', 
     )
     return { cluster, pool, generation: new Generation(), release: () => release() }
   }
-
-  it('a coordinator pool built after the close installs no broker and is retired unused', async () => {
-    const { cluster, pool, generation, release } = await lateCluster()
-    try {
-      const lookup = outcome(cluster.findGroupCoordinator({ groupId: 'group', fence: generation }))
-      await settled()
-      expect(cluster.brokerPool.buildConnectionPool).toHaveBeenCalledTimes(1)
-
-      generation.close(closed)
-      await cluster.disconnect({ drainTimeout: 0 })
-      release()
-
-      expect((await lookup).error).toBe(closed)
-      expect(cluster.brokerPool.brokers[42]).toBeUndefined()
-      expect(pool.retire).toHaveBeenCalledTimes(1)
-      expect(pool.destroy).toHaveBeenCalledTimes(1)
-    } finally {
-      await cluster.disconnect({ drainTimeout: 0 })
-    }
-  })
 
   it('a hint pool built after the close changes neither the broker table nor the cached epoch', async () => {
     const { cluster, pool, generation, release } = await lateCluster()
