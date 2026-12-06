@@ -4782,4 +4782,55 @@ describe('Cluster > CoordinatorRegistry closing a transport', () => {
     expect(await heartbeat).toBeInstanceOf(KafkaJSConnectionError)
     expect(binding.transport.broker.isConnected()).toBe(false)
   })
+
+  describe('a shorter disconnect bound given after the wait began', () => {
+    const FIRST_BOUND = 30000
+    const LATER_MS = 25000
+
+    afterEach(() => jest.useRealTimers())
+
+    /**
+     * A heartbeat a caller waits for, parked on a transport whose first close, with a bound of
+     * `FIRST_BOUND`, began `LATER_MS` ago.
+     */
+    const parkedFor25s = async () => {
+      const { cluster, schedule, lease, binding } = await connected()
+      const held = schedule.hold({ api: 'Heartbeat' })
+      const heartbeat = cluster.sendToCoordinator(lease, heartbeatOn).catch((error) => error)
+      await held.arrived()
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const first = cluster.disconnect({ drainTimeout: FIRST_BOUND })
+      await jest.advanceTimersByTimeAsync(LATER_MS)
+      expect(await settlesSoon(first)).toBe(false)
+      return { cluster, held, heartbeat, binding, first }
+    }
+
+    test('counts from that disconnect and never ends the wait before the earlier deadline', async () => {
+      const { cluster, held, heartbeat, binding, first } = await parkedFor25s()
+
+      const later = cluster.disconnect({ drainTimeout: 10000 })
+      await jest.advanceTimersByTimeAsync(3000)
+      expect(await settlesSoon(later)).toBe(false)
+      expect(binding.transport.broker.isConnected()).toBe(true)
+
+      held.release()
+      expect(await heartbeat).not.toBeInstanceOf(Error)
+      await Promise.all([first, later])
+      expect(binding.transport.broker.isConnected()).toBe(false)
+    })
+
+    test('closes the transport once it has passed, when that comes before the earlier deadline', async () => {
+      const { cluster, heartbeat, binding, first } = await parkedFor25s()
+
+      const later = cluster.disconnect({ drainTimeout: 3000 })
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(await settlesSoon(later)).toBe(false)
+      expect(binding.transport.broker.isConnected()).toBe(true)
+
+      await jest.advanceTimersByTimeAsync(1100)
+      await Promise.all([first, later])
+      expect(await heartbeat).toBeInstanceOf(KafkaJSConnectionError)
+      expect(binding.transport.broker.isConnected()).toBe(false)
+    })
+  })
 })

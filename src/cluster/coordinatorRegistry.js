@@ -1685,8 +1685,9 @@ module.exports = class CoordinatorRegistry {
 
   /**
    * Waits until no call a caller still waits for is left on `transport`, for at most `bound` ms
-   * from now. A later, shorter bound (a `disconnect()` with a smaller `drainTimeout`) ends the
-   * wait sooner. The one timer is cleared whichever way the wait ends.
+   * from now. A later, shorter bound (a `disconnect()` with a smaller `drainTimeout`) counts from
+   * the moment it is given, not from the start of the wait, and ends the wait sooner only when it
+   * ends before the deadline already set. The one timer is cleared whichever way the wait ends.
    * @private
    * @param {object} transport
    * @param {number} bound ms, Infinity for no bound
@@ -1694,7 +1695,7 @@ module.exports = class CoordinatorRegistry {
    */
   untilIdle(transport, bound) {
     return new Promise((resolve) => {
-      const startedAt = performance.now()
+      let deadline = Infinity
       let timer = null
       const done = () => {
         clearTimeout(timer)
@@ -1702,9 +1703,11 @@ module.exports = class CoordinatorRegistry {
         resolve()
       }
       const shorten = (cap) => {
+        const now = performance.now()
+        deadline = Math.min(deadline, now + cap)
+        if (deadline === Infinity) return
         clearTimeout(timer)
-        if (cap === Infinity) return
-        const left = startedAt + cap - performance.now()
+        const left = deadline - now
         if (left <= 0) return done()
         timer = setTimeout(done, Math.min(left, MAX_DELAY))
       }

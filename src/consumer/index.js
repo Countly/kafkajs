@@ -789,15 +789,22 @@ module.exports = (params) => {
       } else {
         await stopShared(stopOptions)
         if (closing) return closing
+        let spent = false
         if (drainingLookups.size > 0) {
-          await drainLookups()
+          spent = await drainLookups()
           if (closing) return closing
+        }
+        const disconnectOptions = {
+          ...(preserveSetupState ? { preserveSetupState } : {}),
+          ...(spent ? { drainTimeout: 0 } : {}),
         }
         // Published before its diagnostic and transport run, so a close they start joins it.
         const teardown = Promise.resolve().then(async () => {
           logger.debug('consumer has stopped, disconnecting', { groupId })
           if (ownsCluster)
-            await cluster.disconnect(...(preserveSetupState ? [{ preserveSetupState }] : []))
+            await cluster.disconnect(
+              ...(Object.keys(disconnectOptions).length > 0 ? [disconnectOptions] : [])
+            )
         })
         cleanup.teardown = teardown
         await teardown
@@ -859,15 +866,17 @@ module.exports = (params) => {
       await stopShared(stopOptions, operation).catch((error) => {
         if (!forced) throw error
       })
+      let spent = false
       if (!forced && drainingLookups.size > 0) {
-        await operation.wait(drainLookups).catch((error) => {
+        spent = await operation.wait(drainLookups).catch((error) => {
           if (!forced) throw error
+          return false
         })
       }
       logger.debug('consumer has stopped, disconnecting', { groupId })
       const { deadlineAt } = operation
       if (transport.length === 0)
-        disconnectCluster(deadlineAt === Infinity ? undefined : operation.remaining())
+        disconnectCluster(spent ? 0 : deadlineAt === Infinity ? undefined : operation.remaining())
       const results = await Promise.allSettled(transport)
       // Covers the crash cleanup it overlaps, never the crash report, which may await this close.
       await crashCleanup?.promise
@@ -994,9 +1003,10 @@ module.exports = (params) => {
    * still waits for (a commit admitted before the stop), then releases those runs' coordinator
    * leases. A call whose caller has left (a retired round's JoinGroup, a heartbeat after the stop)
    * is not waited for: the cluster disconnect that follows closes its connection at once. When
-   * the bound passes, logs how many waited-for calls are left to that disconnect, which waits for
-   * them for at most its own drain bound.
-   * @returns {Promise<void>} never rejects
+   * the bound passes, logs how many waited-for calls are left behind and reports that the bound
+   * is spent: the cluster disconnect that follows must close at once, not wait for them again.
+   * @returns {Promise<boolean>} whether the bound passed with a waited-for call still in flight;
+   *   never rejects
    */
   const drainLookups = async () => {
     const lookups = [...drainingLookups]
@@ -1013,6 +1023,7 @@ module.exports = (params) => {
         timeout: requestTimeout,
       })
     }
+    return abandoned > 0
   }
 
   /**

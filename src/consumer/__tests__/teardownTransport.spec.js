@@ -8,6 +8,8 @@ const Generation = require('../../producer/generation')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { consumerStoppingError } = require('../rebalanceErrorContract')
 const { newLogger } = require('testHelpers')
+const { LEVELS } = require('../../loggers')
+const { KafkaJSConnectionError } = require('../../errors')
 const { Schedule } = require('../../../testHelpers/schedule')
 const {
   createScriptedCluster,
@@ -23,6 +25,8 @@ const RETRY = { retries: 0, initialRetryTime: 100, maxRetryTime: 200 }
 const ROUND_MS = 60000
 /** Longer than any case runs, so a close that waited for an unanswered request would show. */
 const REQUEST_TIMEOUT = 30000
+/** Room past a deadline for the restart backoff and the 100 ms steps of the fake clock. */
+const RESTART_SLACK_MS = 2000
 
 /**
  * Consumers over a real cluster, registry and connections, on scripted sockets. Requests a case
@@ -163,12 +167,43 @@ describe('Consumer > teardown over real coordinator connections', () => {
     )
     expect(crashes).toHaveLength(1)
     expect(crashes[0].restart).toBe(true)
-    expect(restartedAfter).toBeLessThanOrEqual(ROUND_MS + 5000)
+    expect(restartedAfter).toBeLessThanOrEqual(ROUND_MS + RESTART_SLACK_MS)
 
     const closing = consumer.disconnect()
     expect(await advanceUntil(settled(closing), 5000)).toBeLessThan(5000)
     await closing
     consumer = null
+  })
+
+  test('an untimed disconnect gives up on a commit nobody answers after one requestTimeout, warns once, and the cluster close does not wait for it again', async () => {
+    const lines = []
+    build({
+      consumer: {
+        logger: newLogger({ level: LEVELS.WARN, logCreator: () => (entry) => lines.push(entry) }),
+      },
+    })
+    await runUntilFetching()
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const commit = consumer
+      .commitOffsets([{ topic: TOPIC, partition: 0, offset: '7' }])
+      .catch((error) => error)
+    await advanceUntil(() => held.call !== null, 5000)
+
+    const closing = consumer.disconnect()
+    const closedAfter = await advanceUntil(settled(closing), REQUEST_TIMEOUT + 5000)
+    await closing
+    consumer = null
+
+    expect(closedAfter).toBeGreaterThanOrEqual(REQUEST_TIMEOUT - 100)
+    expect(closedAfter).toBeLessThanOrEqual(REQUEST_TIMEOUT + RESTART_SLACK_MS)
+    expect(await commit).toBeInstanceOf(KafkaJSConnectionError)
+    const warnings = lines.filter(({ log }) => log.message.startsWith('Disconnecting with'))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0].log).toMatchObject({
+      groupId: GROUP,
+      abandoned: 1,
+      timeout: REQUEST_TIMEOUT,
+    })
   })
 
   test('a committedOffsets() read without an operation in flight during the stop gets its answer, and the close waits for it', async () => {
