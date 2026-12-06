@@ -12638,6 +12638,7 @@
         "src/network/__tests__/connectionSetup.spec.js \u203a preserves the connect timeout error with ssl=false and socket expiry",
         "src/network/__tests__/connectionSetup.spec.js \u203a preserves the connect timeout error with ssl=true and setup expiry",
         "src/network/__tests__/connectionSetup.spec.js \u203a preserves the connect timeout error with ssl=true and socket expiry",
+        "src/network/__tests__/connectionSetup.spec.js \u203a re-arms a setup timer that fires before the monotonic deadline and expires once at it",
         "src/network/__tests__/connectionSetup.spec.js \u203a shares the original budget when Broker joins a direct connection dial",
         "src/network/__tests__/connectionSetupEdges.spec.js \u203a connection setup edges an attempt that became ready refuses further work with a generic setup-ended error",
         "src/network/__tests__/connectionSetupEdges.spec.js \u203a connection setup edges arming twice keeps the first budget and its expiry callback",
