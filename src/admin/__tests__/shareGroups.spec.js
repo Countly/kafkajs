@@ -1511,6 +1511,61 @@ describe('share administration', () => {
       }
     )
 
+    test.each(CALLS)(
+      '%s reports both ranges of a runtime 35 through the coordinator lease',
+      async (...call) => {
+        const [method] = call
+        const wire = brokerMethodOf(method)
+        const [, apiName, apiKey] = APIS.find(([name]) => name === wire)
+        const scripted = script(
+          createScriptedCluster({
+            nodes: [{ id: 0, host: 'node0', port: 9092 }],
+            profile: 'share',
+          })
+        )
+        const refused = {
+          ShareGroupDescribe: ({ groupIds }) => ({
+            throttleTime: 0,
+            groups: groupIds.map((id) => group(id, 35)),
+          }),
+          DescribeShareGroupOffsets: () => ({
+            throttleTime: 0,
+            groups: [{ ...expected.describeShareGroupOffsetsV1.response.groups[0], errorCode: 35 }],
+          }),
+          AlterShareGroupOffsets: () => ({
+            ...expected.alterShareGroupOffsetsV0.response,
+            throttleTime: 0,
+            errorCode: 35,
+            responses: [],
+          }),
+          DeleteShareGroupOffsets: () => ({
+            ...expected.deleteShareGroupOffsetsV0.response,
+            throttleTime: 0,
+            errorCode: 35,
+            responses: [],
+          }),
+        }
+        scripted.answer(apiName, refused[apiName])
+        const admin = new Kafka(scripted.kafkaOptions({ retry })).admin()
+        try {
+          await admin.connect()
+          const error = await callWith(admin, call).catch((e) => e)
+          const [advertised] = scripted.apiVersionsTable().filter((row) => row.apiKey === apiKey)
+          const client = requests[apiName].versions.map(Number)
+          expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+          expect(error).toMatchObject({
+            reason: 'refused-by-broker',
+            apiKey,
+            brokerRange: [advertised.minVersion, advertised.maxVersion],
+            clientRange: [Math.min(...client), Math.max(...client)],
+          })
+        } finally {
+          await admin.disconnect()
+          scripted.assertClean()
+        }
+      }
+    )
+
     test('public admin discovers the GROUP coordinator for all four share methods', async () => {
       const scripted = script(
         createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }], profile: 'share' })

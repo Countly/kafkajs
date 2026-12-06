@@ -404,14 +404,22 @@ class ShareGroups {
    * @param {object[]} sendRoutes routes of the ids in this request, all to one destination
    * @param {string} method Broker method name
    * @param {object} request detached wire fields
-   * @returns {Promise<object>} decoded response
+   * @returns {Promise<{answer: object, broker: object}>} the decoded response and the coordinator
+   *   Broker that carried the request, whose cached ApiVersions a runtime refusal reports
    * @throws {Error} the deadline's refusal, a moved binding or a transport failure
    */
   async #send(routes, sendRoutes, method, request) {
     const guard = currentDeadline()?.guard
-    return checked(
-      await waitOf(() => routes.send(sendRoutes, (broker) => broker[method](request, { guard })))
+    let carrier
+    const answer = checked(
+      await waitOf(() =>
+        routes.send(sendRoutes, (broker) => {
+          carrier = broker
+          return broker[method](request, { guard })
+        })
+      )
     )
+    return { answer, broker: carrier }
   }
 
   /**
@@ -470,7 +478,7 @@ class ShareGroups {
       Promise.all(
         [...batches.values()].map(async ({ routes: sendRoutes, groupIds }) => {
           try {
-            const answer = await this.#send(routes, sendRoutes, 'shareGroupDescribe', {
+            const { answer, broker } = await this.#send(routes, sendRoutes, 'shareGroupDescribe', {
               groupIds,
               includeAuthorizedOperations,
             })
@@ -590,7 +598,7 @@ class ShareGroups {
       return await retrierOf(this.retry)(async (bail) => {
         try {
           const route = await this.#locate(routes, groupId, key)
-          const answer = await this.#send(routes, [route], method, request)
+          const { answer, broker } = await this.#send(routes, [route], method, request)
           const group = this.#groupAnswer(answer, groupId, key)
           this.#refused(broker, key, group.errorCode)
           if (group.errorCode !== 0) {
