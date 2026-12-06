@@ -292,27 +292,22 @@ describe('Consumer > coordinator lookup scopes', () => {
     expect(lookup.lease).not.toBeNull()
   })
 
-  test('a call that waits until the stop is failed at once even while its work runs, and leaves the in-flight count', async () => {
+  test('a call that waits until the stop and is already written is still answered, and counts until then', async () => {
     const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => BROKER) })
     const lookup = lookupOver(cluster)
-    const stopping = new Error('the membership is stopping')
-    let written = false
-    const heartbeat = lookup
-      .send(
-        async () => {
-          written = true
-          return new Promise(() => {})
-        },
-        { untilStop: true }
-      )
-      .catch((error) => error)
+    let answer = null
+    const heartbeat = lookup.send(async () => new Promise((resolve) => (answer = resolve)), {
+      untilStop: true,
+    })
     await new Promise(setImmediate)
-    expect(written).toBe(true)
+    expect(answer).not.toBeNull()
+
+    lookup.releaseUnfenced(new Error('the membership is stopping'))
+    await new Promise(setImmediate)
     expect(lookup.hasInFlight).toBe(true)
 
-    lookup.releaseUnfenced(stopping)
-
-    expect(await heartbeat).toBe(stopping)
+    answer('answered')
+    await expect(heartbeat).resolves.toBe('answered')
     expect(lookup.hasInFlight).toBe(false)
   })
 
@@ -358,10 +353,12 @@ describe('Consumer > coordinator lookup scopes', () => {
     afterEach(() => jest.useRealTimers())
 
     /**
-     * A released lookup with three calls written: a JoinGroup under `round` and a heartbeat that
-     * waits until the stop, which are never answered, and a fenced commit that `answer` answers.
+     * A released lookup with three calls written: a JoinGroup under `round`, never answered, a
+     * heartbeat that waits until the stop, which `answerHeartbeat` answers, and a fenced commit,
+     * which `answer` answers.
      * @returns {Promise<{ lookup: CoordinatorLookup, round: Generation, answer: Function,
-     *   commit: Promise<unknown>, join: Promise<unknown>, heartbeat: Promise<unknown> }>}
+     *   answerHeartbeat: Function, commit: Promise<unknown>, join: Promise<unknown>,
+     *   heartbeat: Promise<unknown> }>}
      */
     const inFlight = async () => {
       const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => BROKER) })
@@ -369,12 +366,23 @@ describe('Consumer > coordinator lookup scopes', () => {
       const round = new Generation()
       const written = []
       let answer
-      const never = (name) => async () => {
-        written.push(name)
-        return new Promise(() => {})
-      }
-      const join = lookup.send(never('join'), { fence: round }).catch((error) => error)
-      const heartbeat = lookup.send(never('heartbeat'), { untilStop: true }).catch((error) => error)
+      let answerHeartbeat
+      const join = lookup
+        .send(
+          async () => {
+            written.push('join')
+            return new Promise(() => {})
+          },
+          { fence: round }
+        )
+        .catch((error) => error)
+      const heartbeat = lookup.send(
+        async () => {
+          written.push('heartbeat')
+          return new Promise((resolve) => (answerHeartbeat = resolve))
+        },
+        { untilStop: true }
+      )
       const commit = lookup.send(
         async () => {
           written.push('commit')
@@ -385,17 +393,15 @@ describe('Consumer > coordinator lookup scopes', () => {
       await flush()
       expect(written.sort()).toEqual(['commit', 'heartbeat', 'join'])
       lookup.release()
-      return { lookup, round, answer, commit, join, heartbeat }
+      return { lookup, round, answer, answerHeartbeat, commit, join, heartbeat }
     }
 
-    test('waits for a call its caller still waits for, not for calls whose caller has left', async () => {
-      const { lookup, round, answer, commit, join, heartbeat } = await inFlight()
+    test('waits for the calls a caller still waits for, a written heartbeat among them, not for calls whose caller has left', async () => {
+      const { lookup, round, answer, answerHeartbeat, commit, join, heartbeat } = await inFlight()
       const retired = new Error('the round was retired')
-      const stopping = new Error('the membership is stopping')
       round.close(retired)
-      lookup.releaseUnfenced(stopping)
+      lookup.releaseUnfenced(new Error('the membership is stopping'))
       expect(await join).toBe(retired)
-      expect(await heartbeat).toBe(stopping)
       let drained = null
       lookup.drain(60000).then((pending) => (drained = pending))
       await flush()
@@ -404,6 +410,11 @@ describe('Consumer > coordinator lookup scopes', () => {
       answer('committed')
       await expect(commit).resolves.toBe('committed')
       await flush()
+      expect(drained).toBeNull()
+
+      answerHeartbeat('answered')
+      await expect(heartbeat).resolves.toBe('answered')
+      await flush()
 
       expect(drained).toBe(0)
       expect(lookup.hasInFlight).toBe(false)
@@ -411,10 +422,11 @@ describe('Consumer > coordinator lookup scopes', () => {
     })
 
     test('resolves at once when only calls whose caller has left were in flight', async () => {
-      const { lookup, round, answer } = await inFlight()
+      const { lookup, round, answer, answerHeartbeat } = await inFlight()
       round.close(new Error('the round was retired'))
       lookup.releaseUnfenced(new Error('the membership is stopping'))
       answer('committed')
+      answerHeartbeat('answered')
       await flush()
       let drained = null
       lookup.drain().then((pending) => (drained = pending))

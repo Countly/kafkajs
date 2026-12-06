@@ -4635,12 +4635,9 @@ describe('Cluster > CoordinatorRegistry closing a transport', () => {
     scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
     scripted.answer('OffsetCommit', ({ topics }) => ({
       throttleTime: 0,
-      responses: topics.map(({ name, partitions }) => ({
-        topic: name,
-        partitions: partitions.map(({ partitionIndex }) => ({
-          partition: partitionIndex,
-          errorCode: 0,
-        })),
+      topics: topics.map(({ topic, partitions }) => ({
+        topic,
+        partitions: partitions.map(({ partition }) => ({ partition, errorCode: 0 })),
       })),
     }))
     const cluster = createTestCluster({

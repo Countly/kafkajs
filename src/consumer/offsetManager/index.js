@@ -493,8 +493,7 @@ module.exports = class OffsetManager {
     }
 
     const observed = attempt || onWrite || this.ownership || guard || since !== undefined
-    // A decoded reply is still recorded after the caller's fence closed, so the caller waits for it.
-    const observesReply = Boolean(onAccepted && observed)
+    const decodes = Boolean(onAccepted && observed)
     try {
       let refusal = check() || memberEpochRefusal(this.membershipProtocol, payload)
       if (refusal) throw refusal
@@ -509,7 +508,7 @@ module.exports = class OffsetManager {
           const options = {
             guard: check,
             [ON_WRITE]: onWrite,
-            [ON_DECODED]: observesReply
+            [ON_DECODED]: decodes
               ? (reply) => {
                   decoded = reply
                 }
@@ -519,7 +518,9 @@ module.exports = class OffsetManager {
             ? await coordinator.offsetCommit(request, options)
             : await coordinator.offsetCommit(request)
         },
-        { fence, guard: check, observesReply }
+        // Once written, the answer is read even after the fence closed: its accepted cells are
+        // recorded and an ownership loss it carries is learned, so the caller waits for it.
+        { fence, guard: check, observesReply: true }
       )
       onWrite?.()
       beforeWrite = false

@@ -1758,6 +1758,8 @@ module.exports = class ConsumerGroupProtocol {
    * @returns {Error} the error to raise
    */
   classifyHeartbeatError(error, usedBinding = null) {
+    // The stop's refusal is this member's own, neither an answer nor a lost connection.
+    if (error?.type === 'CONSUMER_STOPPING') return error
     if (obsoleteOwnership(this.ownership, error)) return error
     learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.HEARTBEAT, 'consumer')
     const { code } = error

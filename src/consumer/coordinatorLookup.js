@@ -201,8 +201,10 @@ class CoordinatorLookup {
    * @param {(frameLength?: number) => Error|null} [options.guard]
    * @param {(() => (() => void)|void)|null} [options.onWrite=null]
    * @param {AbortSignal} [options.signal]
-   * @param {boolean} [options.untilStop=false] without `fence`, waits only until the stop
-   *   (`releaseUnfenced`): the heartbeat; otherwise a call without a fence waits until it settles
+   * @param {boolean} [options.untilStop=false] without `fence`, the stop (`releaseUnfenced`)
+   *   refuses the call until its request is written: the heartbeat. A written request is still
+   *   answered and waited for, as in 2.2.4, within the request timeout. Otherwise a call without a
+   *   fence waits until it settles
    * @param {boolean} [options.observesReply=false] the work reads its reply even after its fence
    *   closed (an `ON_DECODED` observer), so the caller waits for it as without a fence
    * @returns {Promise<T>}
@@ -235,7 +237,7 @@ class CoordinatorLookup {
         fence: adapted.fence,
         guard: composedGuard,
         onWrite,
-        ...(observesReply && { observesReply }),
+        ...((observesReply || (untilStop && !fence)) && { observesReply: true }),
       })
     } finally {
       adapted.cleanup()
@@ -284,9 +286,10 @@ class CoordinatorLookup {
 
   /**
    * Waits for the calls in flight whose caller still waits for them, such as a commit admitted
-   * before a graceful stop. A call whose waiter fence has closed (a retired round's JoinGroup or
-   * SyncGroup, a heartbeat after `releaseUnfenced`) has already rejected its caller and is not
-   * waited for: closing its transport rejects its request. Resolves at once when no such call is
+   * before a graceful stop, or a heartbeat already written. A call whose waiter fence has closed
+   * (a retired round's JoinGroup or SyncGroup, a heartbeat `releaseUnfenced` refused before its
+   * write) has already rejected its caller and is not waited for: closing its transport rejects
+   * its request. Resolves at once when no such call is
    * in flight or the lease is already released.
    * @param {number} [timeout=Infinity] ms to wait at most
    * @returns {Promise<number>} how many waited-for calls were still in flight when the wait ended:
@@ -355,9 +358,9 @@ class CoordinatorLookup {
 
   /**
    * Fails the callers that wait only until the stop (`untilStop`: the heartbeat and its
-   * discovery), leaving every other caller and the membership's lease intact, so commits, the
-   * KIP-848 leave heartbeat and `LeaveGroup` finish. A later `untilStop` caller waits on a fresh
-   * scope.
+   * discovery) whose request is not written yet; a written heartbeat is still answered. Leaves
+   * every other caller and the membership's lease intact, so commits, the KIP-848 leave heartbeat
+   * and `LeaveGroup` finish. A later `untilStop` caller waits on a fresh scope.
    * @param {Error} error why those callers stop waiting
    * @returns {void}
    */
