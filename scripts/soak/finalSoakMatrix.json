@@ -166,12 +166,12 @@
       "confirmedCommits": {
         "value": 100,
         "unit": "transactions",
-        "source": "design: confirmed committed transactions"
+        "source": "design: confirmed committed transactions; K7 counts transaction records whose confirmed outcome is committed and scales the floor with the run length; 360 transactions in 12 hours, one in ten aborted, leave 324"
       },
       "confirmedAborts": {
         "value": 10,
         "unit": "transactions",
-        "source": "design: confirmed aborted transactions"
+        "source": "design: confirmed aborted transactions; K7 counts transaction records whose confirmed outcome is aborted and scales the floor with the run length; 360 transactions in 12 hours, one in ten aborted, give 36"
       },
       "visiblePerProducerKind": {
         "value": 5000,
@@ -181,7 +181,7 @@
       "mainPerGroup": {
         "value": 20001,
         "unit": "ids",
-        "source": "design: distinct main ids processed by every ordinary group and accepted by share"
+        "source": "design: distinct main ids processed by every ordinary group and accepted by share; K7 counts the visible main ids each group entered, the share group by its handler entries, and scales the floor with the run length; the share broker's acceptance of each record is the share lock lifecycle row, which the core checker does not judge"
       },
       "transactionsPerGroup": {
         "value": 5000,
@@ -191,7 +191,7 @@
       "auxiliaryPerIncarnation": {
         "value": 10,
         "unit": "ids",
-        "source": "design: probe ids per auxiliary topic incarnation"
+        "source": "design: probe ids per auxiliary topic incarnation; informational for the core checker, which indexes only the main and transactions topics: the auxiliary topic contents are the recreate and regex topic contents row of the consumer-churn lane, listed as not judged"
       },
       "distinctOffsets": {
         "value": 475000,
