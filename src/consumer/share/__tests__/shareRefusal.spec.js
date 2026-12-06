@@ -104,10 +104,10 @@ describe('share runtime refusal', () => {
   })
 
   test.each([
-    ['no ranges are cached', undefined],
-    ['the API is missing from the cached ranges', {}],
-    ['the cached entry has no maximum', { 76: { minVersion: 1 } }],
-  ])('reports no broker range when %s, and still the client range', (_, versions) => {
+    ['no ranges are cached', undefined, 'broker range unknown'],
+    ['the API is missing from the cached ranges', {}, 'broker supports no version'],
+    ['the cached entry has no maximum', { 76: { minVersion: 1 } }, 'broker supports no version'],
+  ])('reports no broker range when %s, and still the client range', (_, versions, wording) => {
     const error = runtimeRefusal(createErrorFromCode(35), {
       apiKey: 76,
       apiName: 'ShareGroupHeartbeat',
@@ -116,7 +116,10 @@ describe('share runtime refusal', () => {
 
     expect(error.brokerRange).toBeNull()
     expect(error.clientRange).toEqual(clientRange)
-    expect(error.message).toContain('broker supports no version')
+    expect(error.message).toBe(
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+        `v${clientRange[0]}-v${clientRange[1]}, ${wording}`
+    )
   })
 
   test('starts a cached range without a minimum at zero', () => {

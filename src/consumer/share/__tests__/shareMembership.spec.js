@@ -354,6 +354,15 @@ describe('share membership', () => {
         `v${advertised.minVersion}-v${advertised.maxVersion}`
     )
   })
+  test('says the coordinator range is unknown when the coordinator lookup itself answers code 35', async () => {
+    f = await fixture()
+    f.cluster.findGroupCoordinator.mockRejectedValueOnce(createErrorFromCode(35))
+    const error = await rejected(f.member.heartbeat())
+    expect(error).toMatchObject({ reason: 'refused-by-broker', apiKey: 76, brokerRange: null })
+    expect(error.message).toContain('broker range unknown')
+    expect(error.message).not.toContain('no version')
+    expect(f.frames()).toHaveLength(0)
+  })
   test.each([
     ['before the join is accepted', false],
     ['for an established member', true],

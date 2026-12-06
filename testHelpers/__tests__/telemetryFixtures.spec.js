@@ -3630,6 +3630,7 @@ describe('required live archive dimensions and semantics', () => {
       'Share groups refused: api-version-range; ShareFetch: client implements v2-v2, broker supports v1-v1; garbage',
       'Share groups refused: api-version-range; ShareGroupHeartbeat: client implements v1-v1, broker supports v1-v1',
       'Share groups refused: api-version-range; ShareFetch: garbage',
+      'Share groups refused: api-version-range; ShareFetch: client implements v2-v2, broker range unknown',
     ]) {
       expect(() =>
         baseOutcomesArchive('4.1.2', {

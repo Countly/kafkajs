@@ -37,13 +37,20 @@ const clientRangeOf = (definition) => {
  * @param {[number, number]|null} refusal.brokerRange Advertised range, if any.
  * @param {[number, number]} refusal.clientRange Implemented range.
  * @param {number|null} [refusal.shareVersion] Finalized `share.version`, named for `feature-disabled`.
+ * @param {boolean} [brokerUnknown=false] True when no ApiVersions were cached for the broker, so a
+ *   missing `brokerRange` means unknown rather than "advertised none".
  * @returns {string} The one message layout of every share refusal.
  */
-const messageOf = ({ reason, apiName, brokerRange, clientRange, shareVersion }) => {
+const messageOf = (
+  { reason, apiName, brokerRange, clientRange, shareVersion },
+  brokerUnknown = false
+) => {
   const level = reason === 'feature-disabled' ? `; share.version level ${shareVersion}` : ''
+  const broker =
+    brokerUnknown && !brokerRange ? 'broker range unknown' : `broker supports ${span(brokerRange)}`
   return (
     `Share groups refused: ${reason}; ${apiName}: client implements ${span(clientRange)}, ` +
-    `broker supports ${span(brokerRange)}${level}`
+    `${broker}${level}`
   )
 }
 
@@ -69,8 +76,10 @@ const capabilityRefusal = (verdict) =>
  * @param {number} refused.apiKey Share API key.
  * @param {string} refused.apiName Protocol name of that API, a key of the implemented requests.
  * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [refused.versions] The
- *   answering broker's cached ApiVersions ranges (`Broker#versions`); the broker range is `null`
- *   when none are cached.
+ *   answering broker's cached ApiVersions ranges (`Broker#versions`). When none are cached (for
+ *   example the coordinator lookup itself answered), the broker range is `null` and the message
+ *   says it is unknown; when they are cached without the API it is `null` and the message says the
+ *   broker advertised no version.
  * @returns {KafkaJSShareGroupsNotSupportedError} Non-retriable error with reason `refused-by-broker`,
  *   `brokerRange`, `clientRange` and the protocol error as `cause`.
  */
@@ -84,7 +93,12 @@ const runtimeRefusal = (cause, { apiKey, apiName, versions }) => {
     cause,
   }
   return new KafkaJSShareGroupsNotSupportedError(
-    { message: messageOf(metadata), type: cause.type, code: cause.code, helpUrl: cause.helpUrl },
+    {
+      message: messageOf(metadata, versions == null),
+      type: cause.type,
+      code: cause.code,
+      helpUrl: cause.helpUrl,
+    },
     metadata
   )
 }
