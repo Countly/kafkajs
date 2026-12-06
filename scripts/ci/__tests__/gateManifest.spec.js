@@ -356,11 +356,11 @@ describe('exit gate manifest', () => {
       const base = steps.find(({ name }) => name === 'Find the coverage base')
       const judge = steps.find(({ name }) => name === 'Judge coverage')
       expect(steps.indexOf(base)).toBeLessThan(steps.indexOf(judge))
-      expect(base.run).toContain('--name gate-evidence-coverage-frozen')
-      expect(base.run).toContain(
-        'select((.event == "push" or .event == "workflow_dispatch") and .head_branch == env.BASE_BRANCH)'
-      )
+      expect(base['continue-on-error']).toBe(true)
+      expect(base.run).toBe('node scripts/ci/findCoverageBase.js')
+      expect(steps.indexOf(steps.find(({ name }) => name === 'Record the job start'))).toBe(0)
       expect(judge.run).toMatch(/^node scripts\/ci\/coverageRatchet\.js /)
+      expect(judge.run).toContain('--base-note "$' + '{COVERAGE_BASE_NOTE:-}"')
       expect(judge.env.RUN_OUTCOME).toBe('$' + '{{ steps.run.outcome }}')
       const upload = steps.find(
         ({ uses, with: options }) =>

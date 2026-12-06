@@ -567,6 +567,15 @@ describe('scripts > ci > coverageRatchet', () => {
       expect(verdict.problems[0]).toMatch(/no coverage-frozen measurement .* abc123/)
     })
 
+    test('the ratchet names the base run that did not finish in time when it has no base measurement', () => {
+      const note = 'the base run 7 did not finish in time; rerun this check once it has'
+      const verdict = judge(ratchetInput({ base: null, baseCommit: 'abc123', baseNote: note }))
+      expect(verdict.ok).toBe(false)
+      expect(verdict.problems).toEqual([
+        `no coverage-frozen measurement with passing tests on the base commit abc123; run coverage-frozen on it; ${note}`,
+      ])
+    })
+
     test('the ratchet fails without an lcov report', () => {
       const verdict = judge(ratchetInput({ uncovered: null }))
       expect(verdict.ok).toBe(false)
@@ -912,6 +921,21 @@ describe('scripts > ci > coverageRatchet', () => {
       )
       expect(measure.verdict.problems).toEqual([
         'no coverage-frozen measurement with passing tests on the base commit (unknown); run coverage-frozen on it',
+      ])
+    })
+
+    test('a base note reaches the recorded verdict when the base commit has no measurement', () => {
+      const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
+      const baseArgs = ['--base-commit', git('rev-parse', 'HEAD^').trim()]
+      const noteArgs = ['--base-note', 'the base run 7 did not finish in time']
+      expect(
+        run([...argv, ...baseArgs, ...noteArgs], { COVERAGE_RATCHET_UNTIL_GREEN: '1' }, root)
+      ).toBe(1)
+      const measure = JSON.parse(
+        fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
+      )
+      expect(measure.verdict.problems).toEqual([
+        expect.stringMatching(/; the base run 7 did not finish in time$/),
       ])
     })
 
