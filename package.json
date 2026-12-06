@@ -14,7 +14,7 @@
     },
     "./package.json": "./package.json"
   },
-  "license": "MIT",
+  "license": "(MIT AND Apache-2.0)",
   "keywords": [
     "kafka",
     "sasl",
