@@ -4,6 +4,7 @@ const Runner = require('../runner')
 const OffsetOperations = require('../offsetManager/offsetOperations')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { CLUSTER_TOPIC_RECREATED } = require('../../cluster/instrumentationEvents')
+const Long = require('../../utils/long')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { createLogger, LEVELS } = require('../../loggers')
 
@@ -101,6 +102,117 @@ describe('Consumer > what a call is refused for before it reaches a broker', () 
       `Invalid offset metadata, expected string or null, received ${metadata}`
     )
     await disposeConsumer(consumer)
+  })
+
+  describe('seek', () => {
+    const NOT_RUNNING = 'Consumer group was not initialized, consumer#run must be called first'
+
+    /**
+     * @param {object} consumer
+     * @param {unknown} offset
+     * @returns {Error|null} what a seek of partition 0 threw, or null when it threw nothing
+     */
+    const seekError = (consumer, offset) => {
+      try {
+        consumer.seek({ topic: TOPIC, partition: 0, offset })
+      } catch (thrown) {
+        return thrown
+      }
+      return null
+    }
+
+    test.each([
+      ['zero', 0],
+      ['a safe integer number', 12],
+      ['the largest safe integer number', Number.MAX_SAFE_INTEGER],
+      ['the latest sentinel as a number', -1],
+      ['the earliest sentinel as a number', -2],
+      ['a bigint', 12n],
+      ['the largest int64 as a bigint', 2n ** 63n - 1n],
+      ['the earliest sentinel as a bigint', -2n],
+      ['a Long', Long.fromValue(12)],
+      ['the latest sentinel as a Long', Long.fromValue(-1)],
+      ['a decimal string', '12'],
+      ['a decimal string with leading zeros', '012'],
+      ['the largest int64 as a string', '9223372036854775807'],
+      ['the latest sentinel as a string', '-1'],
+      ['the earliest sentinel as a string', '-2'],
+      ['negative zero as a number', -0],
+      ['negative zero as a string', '-0'],
+    ])('passes the offset check for %s and stops only at the missing run', async (_, offset) => {
+      const { consumer } = build()
+
+      const error = seekError(consumer, offset)
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe(NOT_RUNNING)
+      await disposeConsumer(consumer)
+    })
+
+    test.each([
+      ['a number above the safe integers', 2 ** 53, '9007199254740992'],
+      ['a fraction', 1.5, '1.5'],
+      ['NaN', NaN, 'NaN'],
+      ['Infinity', Infinity, 'Infinity'],
+      ['negative Infinity', -Infinity, '-Infinity'],
+      ['the string Infinity', 'Infinity', 'Infinity'],
+      ['the string plus Infinity', '+Infinity', '+Infinity'],
+      ['the string negative Infinity', '-Infinity', '-Infinity'],
+      ['a string in exponent form', '1e3', '1e3'],
+      ['a string with a leading space', ' 12', ' 12'],
+      ['a string with a trailing newline', '12\n', '12\n'],
+      ['a hexadecimal string', '0x10', '0x10'],
+      ['a string with a plus sign', '+5', '+5'],
+      ['a string with a fraction', '1.0', '1.0'],
+      ['a string that is not a number', 'ABC', 'ABC'],
+      ['an empty string', '', ''],
+      ['the string NaN', 'NaN', 'NaN'],
+      ['a bigint above int64', 2n ** 63n, '9223372036854775808'],
+      ['a decimal string above int64', '9223372036854775808', '9223372036854775808'],
+      ['a plain object', {}, '[object Object]'],
+      ['an object whose value is a number', { value: 5 }, '[object Object]'],
+      ['an array', [5], '5'],
+      ['a boolean', true, 'true'],
+      ['null', null, 'null'],
+      ['undefined', undefined, 'undefined'],
+    ])('is refused for an offset that is %s', async (_, offset, received) => {
+      const { consumer } = build()
+
+      const error = seekError(consumer, offset)
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe(`Invalid offset, expected a long received ${received}`)
+      await disposeConsumer(consumer)
+    })
+
+    test.each([
+      ['a decimal string', '-32'],
+      ['a number', -32],
+      ['a bigint', -32n],
+      ['a Long', Long.fromValue(-32)],
+      ['a string that is not a sentinel', '-3'],
+      ['a decimal string below int64', '-9223372036854775809'],
+    ])('is refused for a negative non-sentinel offset given as %s', async (_, offset) => {
+      const { consumer } = build()
+
+      const error = seekError(consumer, offset)
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe('Offset must not be a negative number')
+      await disposeConsumer(consumer)
+    })
+
+    test('checks the topic and the partition before the offset', async () => {
+      const { consumer } = build()
+
+      expect(() => consumer.seek({ topic: null, partition: 0, offset: NaN })).toThrow(
+        new KafkaJSNonRetriableError('Invalid topic null')
+      )
+      expect(() => consumer.seek({ topic: TOPIC, partition: '0', offset: NaN })).toThrow(
+        new KafkaJSNonRetriableError('Invalid partition, expected a number received 0')
+      )
+      await disposeConsumer(consumer)
+    })
   })
 
   describe.each(['pause', 'resume'])('%s', (verb) => {
