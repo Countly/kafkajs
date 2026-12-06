@@ -9,6 +9,18 @@ const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const topics = [{ topic: 't', partitions: [0, 1] }]
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
+
+/**
+ * Under fake timers, drains pending continuations one full turn at a time until `ready()` holds,
+ * then asserts it. The bound only guards against a hang.
+ * @param {() => boolean} ready the boundary the test needs
+ * @returns {Promise<void>}
+ */
+const until = async (ready) => {
+  for (let turn = 0; turn < 200 && !ready(); turn++) await jest.advanceTimersByTimeAsync(0)
+  expect(ready()).toBe(true)
+}
+
 describe('delete group offsets', () => {
   it('keeps mixed partition errors as caller-ordered data', async () => {
     const broker = {
@@ -288,7 +300,8 @@ describe('offset invocation ownership', () => {
         (value) => ({ value }),
         (error) => ({ error })
       )
-      for (let i = 0; i < 120; i++) await Promise.resolve()
+      const reached = stage === 'lookup' ? cluster.findGroupCoordinator : send
+      await until(() => reached.mock.calls.length > 0)
       const calls = send.mock.calls.length
       if (withheld) {
         jest.setSystemTime(Date.now() + 11)
@@ -308,7 +321,7 @@ describe('offset invocation ownership', () => {
         message: expect.stringContaining(method),
       })
       expect(outcome.error.message).toContain('outcome is unknown')
-      for (let i = 0; i < 30; i++) await Promise.resolve()
+      await jest.advanceTimersByTimeAsync(0)
       expect(send).toHaveBeenCalledTimes(calls)
       expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       const peer = createAdmin({
@@ -390,7 +403,7 @@ describe('offset queue deadline isolation', () => {
         (error) => ({ error })
       )
       try {
-        for (let i = 0; i < 120; i++) await Promise.resolve()
+        await until(() => queue.pending.length === 2)
         expect(queue.pending).toHaveLength(2)
         if (withheld) {
           now.mockReturnValue(6)

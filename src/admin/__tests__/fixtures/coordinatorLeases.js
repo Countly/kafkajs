@@ -11,7 +11,9 @@ const { KafkaJSConnectionError } = require('../../../errors')
  * - `resolveCoordinator` keeps the slot's binding until it is invalidated or `force` asks for a
  *   new discovery; a discovery, shared by concurrent unforced callers, is one call of the spec's
  *   scripted `cluster.findGroupCoordinator({ groupId, coordinatorType?, fence? })` (the type only
- *   for transactions, as the admin client always asked it), whose broker becomes the binding's
+ *   for transactions, as the admin client always asked it), whose broker becomes the binding's;
+ *   a discovery naming the broker the current binding already uses keeps that binding, as the
+ *   registry does for the same destination
  * - one transport per coordinator broker object, so keys whose discoveries name the same broker
  *   share a request, as keys on one physical destination do
  * - a binding is `active` while it is its slot's; `sendToCoordinator` and `sendCoordinatorBatch`
@@ -44,9 +46,11 @@ const withCoordinatorLeases = (cluster) => {
       ...(slot.coordinatorType !== 0 && { coordinatorType: slot.coordinatorType }),
       ...(fence && { fence }),
     })
+    const transport = transportOf(broker)
+    if (!slot.closed && slot.binding?.transport === transport) return slot.binding
     const binding = {
       slot,
-      transport: transportOf(broker),
+      transport,
       get active() {
         return !slot.closed && slot.binding === binding
       },

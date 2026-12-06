@@ -446,9 +446,9 @@ class ShareGroups {
   /**
    * Runs one describe attempt over the still-pending ids, one request per coordinator node.
    * Rows asking to be retried carry `retryCoordinator`; a first answered 15/16 also drops that id's
-   * route, and a thrown 15/16 drops the route of every id in its request each time. A lookup or request that fails with 14/15/16 leaves only
-   * its own ids unresolved: every other group's row, from any batch, is returned so it is never
-   * resent.
+   * route, and a thrown 15/16 drops the route of every id in its request each time. A lookup or
+   * request that fails with 14/15/16 leaves only its own ids unresolved: every other group's row,
+   * from any batch, is returned so it is never resent.
    * @param {Array<{groupId: string}>} pending ids not yet settled
    * @param {object} context call-local state
    * @param {boolean} context.includeAuthorizedOperations wire flag
@@ -579,8 +579,10 @@ class ShareGroups {
   }
 
   /**
-   * Runs one offset operation on the group's coordinator. Loading (14) is retried in place; a
-   * moved coordinator (15/16) is looked up again once; any other group-level code ends the call.
+   * Runs one offset operation on the group's coordinator. Loading (14) is retried in place; an
+   * answered moved coordinator (15/16) is looked up again once, for the list operation only; any
+   * other group-level code ends the call. A thrown 15/16 is retried under the retry budget, with a
+   * new coordinator lookup before each retry.
    * @param {string} groupId validated id
    * @param {number} key the API to send
    * @param {string} method Broker method name

@@ -3,6 +3,18 @@ const { KafkaJSInvariantViolation, KafkaJSInvalidConfigurationError } = require(
 const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
+
+/**
+ * Under fake timers, drains pending continuations one full turn at a time until `ready()` holds,
+ * then asserts it. The bound only guards against a hang.
+ * @param {() => boolean} ready the boundary the test needs
+ * @returns {Promise<void>}
+ */
+const until = async (ready) => {
+  for (let turn = 0; turn < 200 && !ready(); turn++) await jest.advanceTimersByTimeAsync(0)
+  expect(ready()).toBe(true)
+}
+
 const groups = ['g0', 'g1', 'g2'].map((groupId) => ({
   groupId,
   topics: [{ topic: 't', partitions: [0] }],
@@ -946,19 +958,22 @@ describe('second coordinator deadline', () => {
           (error) => ({ error })
         )
       try {
-        for (let i = 0; i < 120; i++) await Promise.resolve()
+        await until(
+          () => first.offsetFetch.mock.calls.length > 0 && second.offsetFetch.mock.calls.length > 0
+        )
         expect(first.offsetFetch).toHaveBeenCalledTimes(1)
         expect(second.offsetFetch).toHaveBeenCalledTimes(1)
+        let outcome
         if (withheld) {
           const now = jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 6)
           rejectHeld(new Error('late refusal'))
-          for (let i = 0; i < 60; i++) await Promise.resolve()
+          outcome = await result
           now.mockRestore()
         } else {
           await jest.advanceTimersByTimeAsync(5)
           rejectHeld(new Error('late refusal'))
+          outcome = await result
         }
-        const outcome = await result
         expect(outcome.error).toBe(scope.timeout())
         expect(outcome.value).toBeUndefined()
         expect(scope.cleanups.size).toBe(0)
