@@ -42,8 +42,8 @@ const forcedRefreshes = (maxAge, answered) => {
  * @param {object} options producer cache age and measured profile length
  * @param {number} [options.metadataMaxAge] omitted preserves the public default
  * @param {number} [options.duration=0] fake-clock profile length; zero runs one cycle
- * @param {number} [options.idleFor=0] fake milliseconds the connected producer idles, all its
- *   sockets reaped, before the first cycle; counted in the profile's duration
+ * @param {number} [options.idleFor=0] fake milliseconds the producer idles, all its sockets reaped,
+ *   after a first cycle has stamped its metadata cache; counted in the profile's duration
  * @returns {Promise<void>}
  * @throws {Error} an ordinary healthy-success assertion or fixture cleanup failure
  */
@@ -158,6 +158,9 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0, idleFor = 0 } = {}) =
     try {
       const deadline = Date.now() + duration
       if (idleFor) {
+        // Connect fetches no metadata; the first send does. Stamp the cache before idling, or the
+        // expiry would start after the lead-in.
+        await check.cycle()
         await nap(idleFor)
         for (let hop = 0; hop < 200 && !seam.isQuiet(); hop++) {
           await new Promise((resolve) => setImmediate(resolve))
@@ -245,9 +248,10 @@ test('a healthy idle cycle completes when GC enables delayed heap sampling', asy
 
 /**
  * Every cycle ends with its sockets reaped and its queue empty (asserted on each idle reading), and
- * the metadata stamped at connect is the only state that ages, so the cycles before its expiry
- * repeat the single-cycle cases. The producer idles through them and cycles from two cycles (each
- * at least 12000 ms of naps) before the default expiry to the end of the profile.
+ * the metadata stamped by the first send is the only state that ages, so the cycles before its
+ * expiry repeat the single-cycle cases. After that first cycle the producer idles through them and
+ * cycles from two cycles (each at least 12000 ms of naps) before the default expiry to the end of
+ * the profile.
  */
 test('healthy default metadata expiry does not fail a full duration idle profile', async () => {
   expect(PROFILES.idle).toEqual([{ name: 'idle', workload: 'idle', ms: 420000 }])
