@@ -172,7 +172,7 @@ const runConsumer = async () => {
 
   consumer.seek({ topic: 'topic1', partition: 0, offset: 12 })
   consumer.seek({ topic: 'topic1', partition: 0, offset: '12' })
-  consumer.seek({ topic: 'topic1', partition: 0, offset: 12n })
+  consumer.seek({ topic: 'topic1', partition: 0, offset: BigInt(12) })
   // @ts-expect-error a boolean is not an offset
   consumer.seek({ topic: 'topic1', partition: 0, offset: true })
 
