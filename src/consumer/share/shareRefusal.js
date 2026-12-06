@@ -67,8 +67,8 @@ const capabilityRefusal = (verdict) =>
 
 /**
  * Builds the typed refusal for a broker that answered a share request with UNSUPPORTED_VERSION. The
- * answer contradicts what the broker advertised at connect, so both ranges are reported: what the
- * broker advertised (as cached on the connection that carried the request) and what this client
+ * answer contradicts what the broker advertised, so both ranges are reported: what the broker
+ * advertised (its cached versions when the error is built; a reconnect replaces them) and what this client
  * implements.
  * @param {Error} cause The decoded UNSUPPORTED_VERSION protocol error; its `type`, `code` and help URL
  *   are kept on the refusal.

@@ -3416,8 +3416,9 @@ export class KafkaJSShareGroupsNotSupportedError extends KafkaJSServerDoesNotSup
   /** The finalized level of `share.version` when the broker reported one, else `null`. */
   readonly shareVersion: number | null
   /**
-   * The versions the broker advertised for `apiName`, as `[min, max]`: at connect, so for a runtime
-   * answer (`refused-by-broker`) it is the range that answer contradicted. `null` when the broker
+   * The versions the broker advertised for `apiName`, as `[min, max]`, read from its cached versions
+   * when the error is built; for a runtime answer (`refused-by-broker`) it is the range that answer
+   * contradicted. `null` when the broker
    * did not advertise the API or no ranges were cached.
    */
   readonly brokerRange: [number, number] | null
