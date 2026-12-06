@@ -6,7 +6,12 @@ const {
   newLogger,
   secureRandom,
 } = require('testHelpers')
-const { KafkaJSProtocolError, KafkaJSConnectionError } = require('../../errors')
+const {
+  KafkaJSProtocolError,
+  KafkaJSConnectionError,
+  KafkaJSBrokerNotFound,
+} = require('../../errors')
+const Generation = require('../../producer/generation')
 const { createErrorFromCode, errorCodes } = require('../../protocol/error')
 const BrokerPool = require('../brokerPool')
 const Broker = require('../../broker')
@@ -591,5 +596,148 @@ describe('Cluster > BrokerPool > #withBroker', () => {
     expect(error.retriable).toBe(true)
     expect(callback).toHaveBeenCalledTimes(1)
     expect(callback).toHaveBeenCalledWith({ nodeId: '1', broker: brokers[1] })
+  })
+})
+
+describe('Cluster > BrokerPool > #withCoordinatorBroker', () => {
+  let brokerPool, broker
+
+  /**
+   * Builds a broker whose connection state is scripted.
+   * @param {number} nodeId
+   * @param {boolean} connected initial `isConnected` answer
+   * @returns {Broker}
+   */
+  const buildBroker = (nodeId, connected) => {
+    const built = new Broker({
+      nodeId,
+      connectionPool: createConnectionPool(),
+      logger: newLogger(),
+    })
+    jest.spyOn(built, 'isConnected').mockReturnValue(connected)
+    return built
+  }
+
+  beforeEach(() => {
+    brokerPool = new BrokerPool({
+      connectionPoolBuilder: createConnectionBuilder(),
+      logger: newLogger(),
+    })
+    broker = buildBroker(0, true)
+    brokerPool.brokers = { 0: broker }
+  })
+
+  afterEach(async () => {
+    await brokerPool.disconnect()
+    jest.restoreAllMocks()
+  })
+
+  it('returns the work result for a current connected broker', async () => {
+    const work = jest.fn(async () => 'done')
+
+    await expect(brokerPool.withCoordinatorBroker(0, work)).resolves.toBe('done')
+    expect(work).toHaveBeenCalledTimes(1)
+    expect(work).toHaveBeenCalledWith(broker)
+  })
+
+  it('throws KafkaJSBrokerNotFound naming the node when it is not cached', async () => {
+    const work = jest.fn()
+
+    const error = await brokerPool.withCoordinatorBroker(7, work).catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSBrokerNotFound)
+    expect(error.message).toBe('Broker 7 not found in the cached metadata')
+    expect(work).not.toHaveBeenCalled()
+  })
+
+  it('re-reads the table when the broker is replaced while connecting and works on the new one only', async () => {
+    const original = buildBroker(0, false)
+    const replacement = buildBroker(0, true)
+    brokerPool.brokers = { 0: original }
+    jest.spyOn(original, 'connect').mockImplementation(async () => {
+      original.isConnected.mockReturnValue(true)
+      brokerPool.brokers = { 0: replacement }
+    })
+    const work = jest.fn(async (target) => target.nodeId)
+
+    await expect(brokerPool.withCoordinatorBroker(0, work)).resolves.toBe(0)
+
+    expect(original.connect).toHaveBeenCalledTimes(1)
+    expect(work).toHaveBeenCalledTimes(1)
+    expect(work).toHaveBeenCalledWith(replacement)
+  })
+
+  it('re-checks when the connection pool is replaced while connecting and works once', async () => {
+    const original = buildBroker(0, false)
+    brokerPool.brokers = { 0: original }
+    const replacementPool = createConnectionPool()
+    jest.spyOn(original, 'connect').mockImplementation(async () => {
+      original.isConnected.mockReturnValue(true)
+      original.connectionPool = replacementPool
+    })
+    const work = jest.fn(async (target) => target.connectionPool)
+
+    await expect(brokerPool.withCoordinatorBroker(0, work)).resolves.toBe(replacementPool)
+
+    expect(original.connect).toHaveBeenCalledTimes(1)
+    expect(work).toHaveBeenCalledTimes(1)
+    expect(work).toHaveBeenCalledWith(original)
+  })
+
+  it('stops with the fence error before connecting and never runs the work', async () => {
+    const fence = new Generation()
+    const closed = new Error('closed before')
+    fence.close(closed)
+    const work = jest.fn()
+    const connectBroker = jest.spyOn(brokerPool, 'connectBroker')
+
+    await expect(brokerPool.withCoordinatorBroker(0, work, { fence })).rejects.toBe(closed)
+
+    expect(connectBroker).not.toHaveBeenCalled()
+    expect(work).not.toHaveBeenCalled()
+  })
+
+  it('stops with the fence error when the fence closes during connect and never runs the work', async () => {
+    const fence = new Generation()
+    const closed = new Error('closed during')
+    const target = buildBroker(0, false)
+    brokerPool.brokers = { 0: target }
+    jest.spyOn(target, 'connect').mockImplementation(async () => {
+      target.isConnected.mockReturnValue(true)
+      fence.close(closed)
+    })
+    const work = jest.fn()
+
+    await expect(brokerPool.withCoordinatorBroker(0, work, { fence })).rejects.toBe(closed)
+
+    expect(work).not.toHaveBeenCalled()
+  })
+
+  it('fails a retry:false connect once without retrying and never runs the work', async () => {
+    const target = buildBroker(0, false)
+    brokerPool.brokers = { 0: target }
+    const unreachable = new KafkaJSConnectionError('connect ECONNREFUSED')
+    jest.spyOn(target, 'connect').mockRejectedValue(unreachable)
+    jest.spyOn(target, 'disconnect').mockResolvedValue()
+    const work = jest.fn()
+
+    await expect(brokerPool.withCoordinatorBroker(0, work)).rejects.toBe(unreachable)
+
+    expect(target.connect).toHaveBeenCalledTimes(1)
+    expect(target.disconnect).toHaveBeenCalledTimes(1)
+    expect(work).not.toHaveBeenCalled()
+  })
+
+  it('does not retry a retriable connect failure when retry is false', async () => {
+    const target = buildBroker(0, false)
+    brokerPool.brokers = { 0: target }
+    const retriable = createErrorFromCode(15)
+    jest.spyOn(target, 'connect').mockRejectedValue(retriable)
+    const work = jest.fn()
+
+    await expect(brokerPool.withCoordinatorBroker(0, work)).rejects.toBe(retriable)
+
+    expect(target.connect).toHaveBeenCalledTimes(1)
+    expect(work).not.toHaveBeenCalled()
   })
 })

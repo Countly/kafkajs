@@ -1,7 +1,11 @@
 const Broker = require('../broker')
 const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOptions')
 const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/deadline')
-const { isConnectionFailure } = require('../network/connectionFailure')
+const {
+  isConnectionFailure,
+  isIllegalSaslState,
+  illegalSaslStateFailure,
+} = require('../network/connectionFailure')
 const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const {
@@ -1190,8 +1194,12 @@ module.exports = class CoordinatorRegistry {
 
   /**
    * Connects a coordinator transport lazily with coalescing at the physical transport level
-   * (outside any individual caller's lease, binding, fence, guard, or deadline).
+   * (outside any individual caller's lease, binding, fence, guard, or deadline). A setup the
+   * broker refused with ILLEGAL_SASL_STATE drops the connection and rejects with a retriable
+   * error, as an ordinary broker's setup does, so the next setup opens a fresh socket.
    * @private
+   * @param {object} transport
+   * @returns {Promise<void>}
    */
   ensureTransportConnected(transport) {
     if (transport.retired || transport.lifecycle !== this.lifecycle) {
@@ -1218,6 +1226,10 @@ module.exports = class CoordinatorRegistry {
             broker: `${transport.host}:${transport.port}`,
           })
         }
+      } catch (error) {
+        if (!isIllegalSaslState(error)) throw error
+        await transport.broker.disconnect()
+        throw illegalSaslStateFailure(error)
       } finally {
         if (transport.connectPromise === connectPromise) {
           transport.connectPromise = null

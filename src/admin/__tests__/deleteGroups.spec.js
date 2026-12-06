@@ -135,17 +135,10 @@ describe('Admin', () => {
 // "retries if the controller has moved" test) so these don't inherit the live-cluster
 // connect/produce/consume setup above -- only cluster methods are stubbed, no broker required.
 describe('Admin > deleteGroups > stale coordinator recovery', () => {
-  let admin
-
-  afterEach(async () => {
-    admin && (await admin.disconnect())
-  })
-
   test.each([15, 16])(
     'retries the delete when the group coordinator is stale (code %i)',
     async (code) => {
       const groupId = `consumer-group-id-${secureRandom()}`
-      const cluster = createCluster()
       const broker = {
         nodeId: 1,
         deleteGroups: jest.fn(() => ({
@@ -153,15 +146,23 @@ describe('Admin > deleteGroups > stale coordinator recovery', () => {
         })),
       }
 
-      cluster.refreshMetadata = jest.fn()
-      cluster.findGroupCoordinator = jest
-        .fn()
-        .mockImplementationOnce(() => {
-          throw new KafkaJSProtocolError(createErrorFromCode(code))
-        })
-        .mockImplementationOnce(() => broker)
+      // A cluster without the lease API keeps the plain `findGroupCoordinator` route
+      const cluster = {
+        targetTopics: new Set(),
+        refreshMetadata: jest.fn(async () => {}),
+        findGroupCoordinator: jest
+          .fn()
+          .mockImplementationOnce(() => {
+            throw new KafkaJSProtocolError(createErrorFromCode(code))
+          })
+          .mockImplementationOnce(() => broker),
+      }
 
-      admin = createAdmin({ cluster, logger: newLogger() })
+      const admin = createAdmin({
+        cluster,
+        logger: newLogger(),
+        retry: { retries: 1, initialRetryTime: 1, factor: 0 },
+      })
 
       await expect(admin.deleteGroups([groupId])).resolves.toEqual([
         { groupId, errorCode: 0, error: null },

@@ -1,5 +1,6 @@
 const { Kafka } = require('../../../index')
 const Cluster = require('../../cluster')
+const createRetry = require('../../retry')
 const Generation = require('../generation')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { newLogger, connectionOpts } = require('testHelpers')
@@ -314,6 +315,65 @@ describe('Producer > sends on metadata that is only past metadataMaxAge', () => 
       expect(requests()).toBe(total)
     }
     cluster.assertClean()
+  })
+
+  describe('the backoff between failed background refreshes takes an unset retry time from the retrier defaults', () => {
+    const { initialRetryTime: defaultInitial, maxRetryTime: defaultMax } = createRetry.defaults
+
+    /**
+     * @param {number} initial the first backoff
+     * @param {number} cap the largest backoff
+     * @param {number} count how many backoffs
+     * @returns {number[]} `initial`, doubling, none above `cap`
+     */
+    const doubling = (initial, cap, count) =>
+      Array.from({ length: count }, (_, i) => Math.min(initial * 2 ** i, cap))
+
+    it.each([
+      [
+        'neither time is set',
+        {},
+        doubling(defaultInitial, Math.min(defaultInitial * 10, defaultMax), 4),
+      ],
+      [
+        'only initialRetryTime is set',
+        { initialRetryTime: 100 },
+        doubling(100, Math.min(1000, defaultMax), 4),
+      ],
+      [
+        'only maxRetryTime is set',
+        { maxRetryTime: 120 },
+        doubling(defaultInitial, Math.min(defaultInitial * 10, 120), 4),
+      ],
+      ['both times are set', { initialRetryTime: 100, maxRetryTime: 250 }, doubling(100, 250, 4)],
+    ])('when %s', async (_name, times, backoffs) => {
+      const setup = await warmProducer({ retry: { retries: 3, factor: 0, ...times } })
+      producer = setup.producer
+      const { cluster } = setup
+      freeze()
+      const before = cluster.tally('Metadata')
+      cluster.outage('Metadata', { errorCode: 7 })
+      ageMetadata()
+      const requests = () => cluster.tally('Metadata') - before
+      const sendSome = async (count) => {
+        for (let i = 0; i < count; i++) await within(send(producer, i), 'a send on aged metadata')
+        await turns()
+      }
+
+      await sendSome(20)
+      expect(requests()).toBe(1)
+      let total = 1
+      for (const backoff of backoffs) {
+        advance(backoff - 1)
+        await sendSome(10)
+        expect(requests()).toBe(total)
+        advance(1)
+        await sendSome(10)
+        total += 1
+        expect(requests()).toBe(total)
+      }
+      cluster.assertClean()
+    })
   })
 
   it('still waits for the refresh, and fails with its error, when the topic is not in the metadata', async () => {

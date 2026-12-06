@@ -2570,19 +2570,24 @@ describe('Admin > describeGroups > a coordinator node that moved to another addr
     const asked = []
     const metadataSeen = []
     const metadataRequests = () => scripted.requests().filter(({ api }) => api === 'Metadata')
-    const find = Cluster.prototype.findGroupCoordinator
+    const resolve = Cluster.prototype.resolveCoordinator
     const initial = []
-    let initialReady
-    const lookups = jest
-      .spyOn(Cluster.prototype, 'findGroupCoordinator')
-      .mockImplementation(function (request) {
-        const found = find.call(this, request)
-        if (!mixed || state.moved) return found
-        // Release both initial, real discoveries in request order to exercise one mixed batch.
-        const index = initial.push(found) - 1
-        initialReady ??= Promise.resolve().then(() => Promise.all(initial))
-        return initialReady.then((brokers) => brokers[index])
-      })
+    let pairReady
+    const pair = new Promise((ready) => (pairReady = ready))
+    jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(function (...args) {
+      const found = resolve.apply(this, args)
+      // Every retry looks its id up again; only the two first lookups are held.
+      if (!mixed || state.moved || initial.length >= 2) return found
+      // Release both initial, real discoveries together to exercise one mixed batch.
+      const index = initial.push(found) - 1
+      if (initial.length === 2) pairReady(Promise.all(initial))
+      return pair.then((bindings) => bindings[index])
+    })
+    const findCoordinatorKeys = () =>
+      scripted
+        .requests()
+        .filter(({ api }) => api === 'FindCoordinator')
+        .map(({ fields }) => fields.coordinatorKeys[0])
     const refresh = Cluster.prototype.refreshMetadata
     const refreshes = []
     jest.spyOn(Cluster.prototype, 'refreshMetadata').mockImplementation(async function (...args) {
@@ -2624,7 +2629,16 @@ describe('Admin > describeGroups > a coordinator node that moved to another addr
         retry: mixed ? { ...tenMsRetry, retries: 5 } : tenMsRetry,
       })
     ).admin()
-    return { scripted, admin, state, asked, metadataSeen, metadataRequests, refreshes, lookups }
+    return {
+      scripted,
+      admin,
+      state,
+      asked,
+      metadataSeen,
+      metadataRequests,
+      refreshes,
+      findCoordinatorKeys,
+    }
   }
 
   const run = async ({ scripted, admin }, work) => {
@@ -2673,29 +2687,17 @@ describe('Admin > describeGroups > a coordinator node that moved to another addr
     ['consumer', 'a failed refresh', ['load', 'move'], true],
     ['classic', 'a failed refresh', ['load', 'move'], true],
   ])(
-    'uses the current broker for a pending %s sibling after %s',
+    'moves a pending %s sibling only after its own NOT_COORDINATOR, %s',
     async (api, _order, ids, failRefresh) => {
       const row = api === 'consumer' ? consumerGroupRow : classicGroupRow
-      let movedDescribed = false
+      // The old address loads every group until 'move' is asked there; from then on it answers
+      // NOT_COORDINATOR for every group, as a broker that gave up the coordinator does.
       const fixture = movingCluster(
-        (host, groupId, _call, state, groupIds) => {
-          if (host === OLD.host && groupId === 'move') {
-            state.moved = true
-            return [{ ...row(groupId), errorCode: NOT_COORDINATOR, members: [] }]
-          }
-          if (groupId === 'load') {
-            state.loadAtNew = (state.loadAtNew || 0) + Number(host === NEW.host)
-            if (
-              host === OLD.host ||
-              !movedDescribed ||
-              state.loadAtNew === 1 ||
-              groupIds.includes('move')
-            ) {
-              return [{ ...row(groupId), errorCode: COORDINATOR_LOAD_IN_PROGRESS, members: [] }]
-            }
-          }
-          if (groupId === 'move') movedDescribed = true
-          return [row(groupId)]
+        (host, groupId, _call, state) => {
+          if (host === NEW.host) return [row(groupId)]
+          if (groupId === 'move') state.moved = true
+          const errorCode = state.moved ? NOT_COORDINATOR : COORDINATOR_LOAD_IN_PROGRESS
+          return [{ ...row(groupId), errorCode, members: [] }]
         },
         { api, mixed: true, failRefresh }
       )
@@ -2703,15 +2705,23 @@ describe('Admin > describeGroups > a coordinator node that moved to another addr
 
       expect(outcome.error).toBeUndefined()
       expect(fixture.asked[0]).toEqual([OLD.host, ...ids])
-      expect(fixture.asked.filter(([, ...groupIds]) => groupIds.includes('move'))).toEqual([
-        [OLD.host, ...ids],
-        expect.arrayContaining([NEW.host, 'move']),
-      ])
-      const last = fixture.asked[fixture.asked.length - 1]
-      expect(last).toEqual([NEW.host, 'load'])
-      expect(fixture.state.oldRetired).toBe(true)
-      expect(fixture.refreshes).toEqual(failRefresh ? ['failed', 'completed'] : ['completed'])
-      expect(fixture.lookups.mock.calls.map(([{ groupId }]) => groupId)).toEqual([...ids, 'move'])
+      // Each id stays on the old address until that address answers NOT_COORDINATOR for it, then is
+      // asked once at the new address.
+      for (const id of ids) {
+        const hosts = fixture.asked
+          .filter(([, ...groupIds]) => groupIds.includes(id))
+          .map(([host]) => host)
+        const moved = hosts.indexOf(NEW.host)
+        expect(moved).toBeGreaterThan(0)
+        expect(hosts.slice(0, moved).every((host) => host === OLD.host)).toBe(true)
+        expect(hosts.slice(moved)).toEqual([NEW.host])
+      }
+      // One discovery per id, and one more per id after its own NOT_COORDINATOR.
+      expect([...fixture.findCoordinatorKeys()].sort()).toEqual([...ids, ...ids].sort())
+      expect(fixture.refreshes[0]).toBe(failRefresh ? 'failed' : 'completed')
+      expect(fixture.refreshes.filter((refresh) => refresh === 'completed')).toHaveLength(
+        ids.length
+      )
       expect(outcome.value.groups.map(({ groupId }) => groupId)).toEqual(ids)
     }
   )
@@ -2779,30 +2789,39 @@ describe('Admin > describeGroups > coordinator reconnect', () => {
       advertise: { DescribeGroups: [6, 6], ...(native && { ConsumerGroupDescribe: [1, 1] }) },
     })
     const apiTimeout = 200
+    // Coordinator discovery retries its setup on the client's budget, so both budgets match here.
     const admin = new Kafka(
       scripted.kafkaOptions({
         brokers: [`${seed.host}:${seed.port}`],
-        retry: { ...tenMsRetry, retries: 4 },
+        retry: { ...tenMsRetry, retries },
         sasl: { mechanism: 'plain', username: 'user', password: 'password' },
       })
     ).admin({ apiTimeout, retry: { retries } })
-    let broker
+    let firstSocket
     let reconnecting = false
-    const failedPools = []
-    scripted.answer('SaslHandshake', (_fields, { node }) => {
-      if (node !== coordinator.id || !reconnecting) return {}
-      failedPools.push(broker.connectionPool)
+    const failedSockets = []
+    scripted.answer('SaslHandshake', (_fields, { node, generation }) => {
+      if (node !== coordinator.id) return {}
+      if (!reconnecting) {
+        firstSocket ??= generation
+        return {}
+      }
+      failedSockets.push(generation)
       return { errorCode: 34, enabledMechanisms: [] }
     })
 
-    const findGroupCoordinator = Cluster.prototype.findGroupCoordinator
-    jest.spyOn(Cluster.prototype, 'findGroupCoordinator').mockImplementation(async function (args) {
-      broker = await findGroupCoordinator.call(this, args)
-      if (native) {
-        await broker.disconnect()
+    const resolveCoordinator = Cluster.prototype.resolveCoordinator
+    let disconnected = false
+    jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(async function (
+      ...args
+    ) {
+      const binding = await resolveCoordinator.apply(this, args)
+      if (native && !disconnected) {
+        disconnected = true
+        await binding.transport.broker.disconnect()
         reconnecting = true
       }
-      return broker
+      return binding
     })
     const consumerGroupDescribe = Broker.prototype.consumerGroupDescribe
     const askNative = jest.spyOn(Broker.prototype, 'consumerGroupDescribe')
@@ -2828,8 +2847,11 @@ describe('Admin > describeGroups > coordinator reconnect', () => {
       expect(outcome.error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
       expect(outcome.error).toMatchObject({ retryCount: retries, cause: { code: 34 } })
       expect(Date.now() - started).toBeLessThan(apiTimeout)
-      expect(failedPools).toHaveLength(retries + 1)
-      expect(new Set([...failedPools, broker.connectionPool]).size).toBe(retries + 2)
+      // The first failure is the known coordinator's reconnect, which spends one attempt and drops
+      // its binding; the next attempt rediscovers, and that discovery's setup retries spend the
+      // rest of the budget. Every failed setup is a new socket.
+      expect(failedSockets).toHaveLength(retries === 0 ? 1 : retries + 2)
+      expect(new Set([firstSocket, ...failedSockets]).size).toBe(failedSockets.length + 1)
       expect(askNative).toHaveBeenCalledTimes(native ? 0 : 1)
       expect(askClassic).not.toHaveBeenCalled()
       expect(
