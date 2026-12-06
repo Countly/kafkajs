@@ -35,7 +35,7 @@ const MARGIN_MS = 10 * 60 * 1000
 
 /** `gh api --jq` programs that print one tab-separated row per run or job. */
 const RUNS_JQ = String.raw`.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.id)\t\(.head_branch)\t\(.status)"`
-const JOBS_JQ = String.raw`.jobs[] | select(.name == "coverage-frozen" or .name == "plan") | "\(.name)\t\(.status)"`
+const JOBS_JQ = String.raw`.jobs[] | "\(.name)\t\(.status)"`
 
 /**
  * @typedef {object} Deps
@@ -59,6 +59,11 @@ const rows = (text) =>
     .filter(Boolean)
     .map((line) => line.split('\t'))
 
+/**
+ * Resolves the base commit of a gate run and waits for the base run's `coverage-frozen` evidence.
+ * All `git` and `gh` access goes through the injected `exec`, and all waiting through `sleep` and
+ * `now`, so the whole wait runs on a fake clock in tests.
+ */
 class CoverageBaseFinder {
   /** @param {Deps} deps */
   constructor({ exec, sleep, now, env, exportEnv, capMinutes, log = () => {} }) {
@@ -99,10 +104,10 @@ class CoverageBaseFinder {
     if (env.GITHUB_EVENT_NAME === 'pull_request') branch = env.GITHUB_BASE_REF
     else if (env.GITHUB_EVENT_NAME === 'push') branch = env.GITHUB_REF_NAME
     else {
-      const prBase = this.exec('gh', [
+      const prBase = this.gh(
         ...['pr', 'list', '--repo', this.repo, '--head', env.GITHUB_REF_NAME],
-        ...['--state', 'open', '--json', 'baseRefName', '--jq', '.[0].baseRefName // empty'],
-      ]).trim()
+        ...['--state', 'open', '--json', 'baseRefName', '--jq', '.[0].baseRefName // empty']
+      ).trim()
       branch = prBase || env.GITHUB_REF_NAME
     }
     let base = this.git('merge-base', 'HEAD', `origin/${branch}`)
@@ -124,7 +129,9 @@ class CoverageBaseFinder {
 
   /**
    * Tells whether a run may still produce its `coverage-frozen` evidence: it is not completed, and
-   * its `coverage-frozen` job has not finished (or, before the job exists, its plan has not).
+   * its `coverage-frozen` job has not finished. Before that job is listed the run counts as pending
+   * while its plan is unfinished or is the only job listed (the matrix is not created yet); once
+   * other jobs are listed without `coverage-frozen`, the plan chose none and the run is not pending.
    * @param {{id: string, status: string}} run
    * @returns {boolean}
    */
@@ -132,7 +139,30 @@ class CoverageBaseFinder {
     if (status === 'completed') return false
     const endpoint = `repos/${this.repo}/actions/runs/${id}/jobs?per_page=100`
     const jobs = new Map(rows(this.gh('api', '--paginate', endpoint, '--jq', JOBS_JQ)))
-    return (jobs.get(CHECK_ID) ?? jobs.get('plan')) !== 'completed'
+    const coverage = jobs.get(CHECK_ID)
+    if (coverage) return coverage !== 'completed'
+    return jobs.get('plan') !== 'completed' || jobs.size === 1
+  }
+
+  /**
+   * Downloads the evidence of each finished candidate once.
+   * @param {string} base base commit
+   * @param {string} branch base branch
+   * @param {string} dir directory holding one subdirectory per run
+   * @param {Set<string>} fetched ids already downloaded
+   * @returns {string[]} ids of the candidates that are still pending
+   * @throws {Error} when a run or job listing fails
+   */
+  poll(base, branch, dir, fetched) {
+    const pending = []
+    for (const run of this.candidates(base, branch)) {
+      if (this.isPending(run)) pending.push(run.id)
+      else if (!fetched.has(run.id)) {
+        fetched.add(run.id)
+        this.download(run.id, dir)
+      }
+    }
+    return pending
   }
 
   /**
@@ -154,7 +184,8 @@ class CoverageBaseFinder {
    * candidate can still produce one, or once the wait bound passes.
    * @returns {Promise<{base: string, note: string}>} the base commit, and a note naming the
    *   unfinished runs when the wait bound passed (empty otherwise)
-   * @throws {Error} when the base cannot be resolved or the runs cannot be listed
+   * @throws {Error} when the base cannot be resolved, or the runs cannot be listed twice in a row
+   *   (a failed listing is retried once, after the poll interval)
    */
   async find() {
     const { base, branch } = this.resolveBase()
@@ -166,14 +197,18 @@ class CoverageBaseFinder {
       started + this.capMinutes * 60 * 1000 - MARGIN_MS
     )
     const fetched = new Set()
+    let retried = false
     for (;;) {
-      const pending = []
-      for (const run of this.candidates(base, branch)) {
-        if (this.isPending(run)) pending.push(run.id)
-        else if (!fetched.has(run.id)) {
-          fetched.add(run.id)
-          this.download(run.id, dir)
-        }
+      let pending
+      try {
+        pending = this.poll(base, branch, dir, fetched)
+        retried = false
+      } catch (error) {
+        if (retried || deadline - this.now() <= 0) throw error
+        retried = true
+        this.log(`listing the base runs failed (${error.message}); retrying once`)
+        await this.sleep(Math.min(POLL_MS, deadline - this.now()))
+        continue
       }
       if (pickBase(readCandidates(dir), base) || !pending.length) return { base, note: '' }
       const left = deadline - this.now()

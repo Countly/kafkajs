@@ -15,14 +15,17 @@ const CAP_MINUTES = 123
  * A scripted `git` and `gh` on a fake clock. A run is described in minutes after START:
  * `finishesAt` when the whole run completes, `coverageDoneAt` when its coverage-frozen job and
  * artifact are done (the run's completion by default), `evidence` the measurement's `testsPassed`
- * (null: the run uploads none), `jobs` to replace the job list.
+ * (null: the run uploads none), `jobs` to replace the job list, `listedAt` when its matrix jobs
+ * appear (before that only the finished plan is listed). `listFailures` makes the first calls that
+ * list the runs fail.
  */
 class FakeGitHub {
   /**
    * @param {object[]} runs
-   * @param {{mergeBase?: string, failOn?: string}} [options]
+   * @param {{mergeBase?: string, failOn?: string, listFailures?: number}} [options]
    */
-  constructor(runs, { mergeBase = BASE, failOn = '' } = {}) {
+  constructor(runs, { mergeBase = BASE, failOn = '', listFailures = 0 } = {}) {
+    this.listFailures = listFailures
     this.runs = runs.map((run) => {
       const merged = { branch: 'main', finishesAt: 0, evidence: true, ...run }
       return { ...merged, coverageDoneAt: merged.coverageDoneAt ?? merged.finishesAt }
@@ -66,6 +69,7 @@ class FakeGitHub {
     const endpoint = args.find((arg) => arg.startsWith('repos/'))
     const jobs = /\/actions\/runs\/(\d+)\/jobs/.exec(endpoint)
     if (jobs) return this.jobs(this.runs.find(({ id }) => id === jobs[1]))
+    if (this.listFailures-- > 0) throw new Error('gh api failed')
     return this.runs
       .map(
         (run) =>
@@ -81,10 +85,10 @@ class FakeGitHub {
 
   jobs(run) {
     const coverage = this.after(run.coverageDoneAt) ? 'completed' : 'in_progress'
-    const jobs = run.jobs ?? [
-      ['plan', 'completed'],
-      ['coverage-frozen', coverage],
-    ]
+    const listed = run.listedAt === undefined || this.after(run.listedAt)
+    const planned = [['plan', 'completed']]
+    const matrix = listed ? [['coverage-frozen', coverage]] : []
+    const jobs = run.jobs ?? [...planned, ...matrix]
     return jobs.map(([name, status]) => `${name}\t${status}\n`).join('')
   }
 
@@ -196,10 +200,38 @@ describe('scripts > ci > findCoverageBase', () => {
 
   test('a base run whose plan chose no coverage-frozen job is not waited for', async () => {
     const github = new FakeGitHub([
-      { id: '101', finishesAt: Infinity, jobs: [['plan', 'completed']], evidence: null },
+      {
+        id: '101',
+        finishesAt: Infinity,
+        jobs: [
+          ['plan', 'completed'],
+          ['unit', 'in_progress'],
+        ],
+        evidence: null,
+      },
     ])
     expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
     expect(github.sleeps).toEqual([])
+  })
+
+  test('a base run whose plan finished before its matrix jobs are listed is waited for', async () => {
+    const github = new FakeGitHub([{ id: '101', finishesAt: 3, listedAt: 2 }])
+    expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
+    expect(github.sleeps).toEqual([POLL_MS, POLL_MS, POLL_MS])
+    expect(github.downloads).toEqual([{ id: '101', at: START + 3 * MINUTE }])
+  })
+
+  test('a failed listing of the base runs is retried once after the poll interval', async () => {
+    const github = new FakeGitHub([{ id: '101' }], { listFailures: 1 })
+    expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
+    expect(github.sleeps).toEqual([POLL_MS])
+    expect(github.downloads.map(({ id }) => id)).toEqual(['101'])
+  })
+
+  test('a second failed listing in a row fails the wait', async () => {
+    const github = new FakeGitHub([{ id: '101' }], { listFailures: 2 })
+    await expect(finderFor(github).find()).rejects.toThrow('gh api failed')
+    expect(github.sleeps).toEqual([POLL_MS])
   })
 
   test('names the unfinished base run once the wait bound passes', async () => {
