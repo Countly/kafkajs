@@ -1329,7 +1329,7 @@ class Supervisor {
       await this.sampleAll(judged, step)
       this.requireQuiet(step)
       if (step.reading === valueOf(this.matrix.sampling.quietReadings) - 1)
-        this.scheduler.hold(this.snapshotHeaps(step.boundary))
+        this.scheduler.hold(() => this.snapshotHeaps(step.boundary))
       return
     }
     if (step.type === 'seed-start' || step.type === 'seed-clear') return this.send(['p13'], step)

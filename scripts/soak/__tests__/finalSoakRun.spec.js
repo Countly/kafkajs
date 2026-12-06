@@ -1539,7 +1539,7 @@ describe('final soak work admission and quiet samples', () => {
         s.sampleAll = async () => {}
         s.quiesced = 'h00i'
         const held = []
-        s.scheduler = { inflight: new Set(), hold: (work) => held.push(work) }
+        s.scheduler = { inflight: new Set(), hold: (start) => held.push(start()) }
         const step = { id: 'h00q2', type: 'quiet', boundary: 'h00', reading: 2 }
         await s.perform(step)
         expect(held).toHaveLength(1)

@@ -2951,6 +2951,43 @@ describe('final soak driver', () => {
     }
   })
 
+  test('the last quiet reading hands its heap snapshots to the hold as work to start, so no child is commanded before the hold is announced', async () => {
+    const { Supervisor } = require('../finalSoak')
+    const { Scheduler, valueOf } = require('../finalSoakScheduler')
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'final-soak-hold-order-'))
+    try {
+      const supervisor = new Supervisor({
+        mode: 'smoke',
+        matrix: 'scripts/soak/finalSoakMatrix.json',
+        expectSha: TREE,
+        brokers: ['k:1'],
+        out,
+      })
+      const order = []
+      supervisor.requireQuiet = () => {}
+      supervisor.sampleAll = async () => {}
+      supervisor.snapshotHeaps = async (boundary) => {
+        order.push(`snapshots ${boundary}`)
+      }
+      const scheduler = new Scheduler({ clock: null, perform: async () => {} })
+      supervisor.scheduler = scheduler
+      const hold = scheduler.hold
+      scheduler.hold = function (work) {
+        order.push(`hold ${typeof work}`)
+        return hold.call(this, work)
+      }
+      await supervisor.perform({
+        type: 'quiet',
+        reading: valueOf(supervisor.matrix.sampling.quietReadings) - 1,
+        boundary: 'h00',
+      })
+      await scheduler.quietSettled()
+      expect(order).toEqual(['hold function', 'snapshots h00'])
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true })
+    }
+  })
+
   test('a sample counts a timer the code under test armed, but never a wait or bound the harness armed', async () => {
     const { MonotonicClock } = require('../finalSoakScheduler')
     const clock = new MonotonicClock()
