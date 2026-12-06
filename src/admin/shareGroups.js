@@ -8,6 +8,7 @@ const {
   KafkaJSShareGroupsNotSupportedError,
 } = require('../errors')
 const shareCapability = require('../consumer/share/shareCapability')
+const { capabilityRefusal } = require('../consumer/share/shareRefusal')
 const {
   currentDeadline,
   checked,
@@ -362,13 +363,7 @@ class ShareGroups {
       implemented: IMPLEMENTED,
       required: [key],
     })
-    if (result.ok) return
-    throw new KafkaJSShareGroupsNotSupportedError(
-      new Error(
-        `${result.apiName}: ${result.reason}; client ${JSON.stringify(result.clientRange)}; broker ${JSON.stringify(result.brokerRange)}`
-      ),
-      result
-    )
+    if (!result.ok) throw capabilityRefusal(result)
   }
 
   /**

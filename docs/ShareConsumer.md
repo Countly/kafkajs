@@ -16,7 +16,7 @@ await share.run({
 })
 ```
 
-`connect()` checks the advertised API versions and finalized share feature before any share traffic. A cluster with missing APIs, preview-only ShareFetch v1, a finalized disabled share feature or a runtime refusal rejects with `KafkaJSShareGroupsNotSupportedError`. Its `reason`, `apiKey`, `apiName` and range metadata explain the refusal. Kafka 4.0 and 4.1 cannot run this client's share consumer. Feature information with epoch −1 leaves the decision to the runtime response.
+`connect()` checks the advertised API versions and finalized share feature before any share traffic. A cluster with missing APIs, preview-only ShareFetch v1, a finalized disabled share feature or a runtime refusal rejects with `KafkaJSShareGroupsNotSupportedError`. Its `reason`, `apiKey`, `apiName`, `shareVersion`, `brokerRange` (what the broker advertised for that API, or `null`) and `clientRange` (what this client implements) explain the refusal, and its message names the API and both ranges. A runtime refusal (`refused-by-broker`) did not read the advertised ranges, so both ranges are `null`. Kafka 4.0 and 4.1 cannot run this client's share consumer. Feature information with epoch −1 leaves the decision to the runtime response.
 
 `run()` resolves after the first accepted group join. Fatal join errors reject it. Retriable coordinator failures keep it pending until a join or stop. Later terminal failures emit `crash`. Run exactly one `eachMessage` or `eachBatch` handler. Nodes run in parallel; one node invokes one handler at a time and does not prefetch another acquisition while handlers still own its records. There is no ordering guarantee across consumers.
 

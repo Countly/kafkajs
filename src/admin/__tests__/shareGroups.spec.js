@@ -1015,6 +1015,8 @@ describe('share administration', () => {
           reason: 'refused-by-broker',
           retriable: false,
           shareVersion: null,
+          brokerRange: null,
+          clientRange: null,
           apiKey,
           apiName,
         })
@@ -1044,6 +1046,36 @@ describe('share administration', () => {
       )
       expect(broker.describeShareGroupOffsets).not.toHaveBeenCalled()
     })
+
+    test.each([
+      ['missing', 'api-not-advertised', null, 'no version'],
+      ['preview', 'api-version-range', [0, 0], 'v0-v0'],
+      ['feature', 'feature-disabled', [1, 1], 'v1-v1; share.version level 0'],
+    ])(
+      'the %s capability refusal names both version ranges',
+      async (mode, reason, brokerRange, supports) => {
+        const broker = coordinator()
+        if (mode === 'missing') delete broker.versions[90]
+        if (mode === 'preview') broker.versions[90] = { minVersion: 0, maxVersion: 0 }
+        if (mode === 'feature') broker.finalizedFeatures = {}
+        f = fixture([broker])
+        const error = await f.admin
+          .listShareGroupOffsets({ groupId: 'share-group' })
+          .catch((e) => e)
+        expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+        expect(error).toMatchObject({
+          reason,
+          apiKey: 90,
+          apiName: 'DescribeShareGroupOffsets',
+          brokerRange,
+          clientRange: [1, 1],
+        })
+        expect(error.message).toBe(
+          `Share groups refused: ${reason}; DescribeShareGroupOffsets: ` +
+            `client implements v1-v1, broker supports ${supports}`
+        )
+      }
+    )
 
     test.each([
       ['describeShareGroups', 77, 'shareGroupDescribe'],

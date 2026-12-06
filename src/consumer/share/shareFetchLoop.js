@@ -2,15 +2,12 @@ const createRetry = require('../../retry')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const { withConsumerOperation } = require('../../admin/deadline')
-const {
-  KafkaJSInvariantViolation,
-  KafkaJSNonRetriableError,
-  KafkaJSShareGroupsNotSupportedError,
-} = require('../../errors')
+const { KafkaJSInvariantViolation, KafkaJSNonRetriableError } = require('../../errors')
 const { ShareAckLedger, validateAcknowledgements } = require('./shareAckLedger')
 const { ShareRecordWalk } = require('./shareRecordWalk')
 const { ShareSession, ShareSessionStaleError } = require('./shareSession')
 const shareCapability = require('./shareCapability')
+const { capabilityRefusal } = require('./shareRefusal')
 const {
   sessionAction,
   fetchAction,
@@ -623,11 +620,7 @@ class ShareFetchLoop {
       implemented: IMPLEMENTED,
       required: [apiKeys.ShareFetch, apiKeys.ShareAcknowledge],
     })
-    if (verdict.ok) return
-    throw new KafkaJSShareGroupsNotSupportedError(
-      `Share groups refused: ${verdict.reason}`,
-      verdict
-    )
+    if (!verdict.ok) throw capabilityRefusal(verdict)
   }
 
   /**

@@ -880,7 +880,8 @@ const assertShareRefusal = (outcome, line) => {
 
 /**
  * Compares a recorded share refusal exactly; a recorder that keeps the error message must hold
- * the message the client builds from the reason.
+ * a message that opens with the reason, as the client builds it (the rest names the API and the
+ * two version ranges).
  * @param {object} outcome recorded connect outcome
  * @param {{ reason: string, apiKey: number }} expected
  * @throws {Error} when any field differs
@@ -899,7 +900,10 @@ const assertRefusal = (outcome, { reason, apiKey }) => {
     'Share capability refusal differs'
   )
   if (message !== undefined) {
-    assert.equal(message, `Share groups refused: ${reason}`, 'Share capability refusal differs')
+    assert(
+      typeof message === 'string' && message.startsWith(`Share groups refused: ${reason}; `),
+      'Share capability refusal differs'
+    )
   }
 }
 

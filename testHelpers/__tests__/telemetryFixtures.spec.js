@@ -3616,6 +3616,17 @@ describe('required live archive dimensions and semantics', () => {
       )
     }
   )
+  test('telemetry-outcomes accepts a recorded refusal message that names the API and both ranges', () => {
+    const message =
+      'Share groups refused: api-version-range; ShareFetch: client implements v2-v2, broker supports v1-v1'
+    baseOutcomesArchive('4.1.2', { ...refusal('api-version-range', 78), message }).verify()
+    expect(() =>
+      baseOutcomesArchive('4.1.2', {
+        ...refusal('api-version-range', 78),
+        message: 'Share groups refused: api-not-advertised; ShareFetch: client implements v2-v2',
+      }).verify()
+    ).toThrow('Share capability refusal differs')
+  })
   test.each([
     ['carries a share refusal', refusal('api-version-range', 78)],
     ['has a rejected share result without the refusal fields', { status: 'rejected' }],

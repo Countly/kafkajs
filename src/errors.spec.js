@@ -1205,6 +1205,36 @@ describe('share capability errors', () => {
     })
   })
 
+  test('KafkaJSShareGroupsNotSupportedError keeps copies of the broker and client ranges', () => {
+    const brokerRange = [1, 1]
+    const clientRange = [2, 2]
+    const error = new errors.KafkaJSShareGroupsNotSupportedError('unsupported', {
+      apiKey: 78,
+      apiName: 'ShareFetch',
+      reason: 'api-version-range',
+      brokerRange,
+      clientRange,
+    })
+
+    expect(error.brokerRange).toEqual([1, 1])
+    expect(error.clientRange).toEqual([2, 2])
+    brokerRange[0] = 9
+    clientRange[1] = 9
+    expect(error.brokerRange).toEqual([1, 1])
+    expect(error.clientRange).toEqual([2, 2])
+  })
+
+  test('KafkaJSShareGroupsNotSupportedError reports no ranges for a runtime refusal', () => {
+    const error = new errors.KafkaJSShareGroupsNotSupportedError('unsupported', {
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      reason: 'refused-by-broker',
+    })
+
+    expect(error.brokerRange).toBeNull()
+    expect(error.clientRange).toBeNull()
+  })
+
   test('retains null when no feature level was reported', () => {
     expect(
       new errors.KafkaJSShareGroupsNotSupportedError('unsupported', {

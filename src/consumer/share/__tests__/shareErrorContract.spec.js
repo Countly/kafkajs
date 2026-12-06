@@ -144,7 +144,19 @@ describe('share fetch and acknowledgement failure policy', () => {
       apiKey: api,
       apiName: api === 78 ? 'ShareFetch' : 'ShareAcknowledge',
       reason: 'refused-by-broker',
+      brokerRange: null,
+      clientRange: null,
       retriable: false,
+    })
+  })
+
+  test('a runtime 35 on a heartbeat reports no version range, as no advertised range was read', () => {
+    expect(fatalMembershipError(createErrorFromCode(35))).toMatchObject({
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      reason: 'refused-by-broker',
+      brokerRange: null,
+      clientRange: null,
     })
   })
 
