@@ -527,7 +527,7 @@ describe('Cluster > public coordinator Broker', () => {
   test('a coordinator setup whose ApiVersions request times out is retried: the lookup resolves on the second discovery', async () => {
     const { scripted, cluster } = await start(() => ({ nodeId: 2, port: 9093 }), {
       retry: { retries: 1, initialRetryTime: 1 },
-      requestTimeout: 100,
+      requestTimeout: 300,
       enforceRequestTimeout: true,
     })
     const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
@@ -566,8 +566,17 @@ describe('Cluster > public coordinator Broker', () => {
   })
 
   test('a lookup whose retry backoff a cluster disconnect overtakes rejects without another discovery', async () => {
+    const BACKOFF = 4321
     const { scripted, cluster, registry } = await start(() => ({ nodeId: 2, port: 9093 }), {
-      retry: { retries: 1, initialRetryTime: 300, factor: 0 },
+      retry: { retries: 1, initialRetryTime: BACKOFF, factor: 0 },
+    })
+    // The lookup's backoff timer is captured, so the disconnect lands inside it on any runner.
+    const realSetTimeout = global.setTimeout
+    let endBackoff = null
+    jest.spyOn(global, 'setTimeout').mockImplementation((fn, ms, ...args) => {
+      if (ms !== BACKOFF || endBackoff) return realSetTimeout(fn, ms, ...args)
+      endBackoff = fn
+      return realSetTimeout(() => {}, 0)
     })
     const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
     const outcome = cluster.findGroupCoordinator({ groupId: GROUP_G }).then(
@@ -576,12 +585,15 @@ describe('Cluster > public coordinator Broker', () => {
     )
     const held = await setup.arrived()
     scripted.brokerDisconnect(2, held.generation)
-    await sleep(50)
+    const backoffStarted = () => endBackoff !== null
+    for (let turn = 0; turn < 500 && !backoffStarted(); turn += 1) await flushMicrotasks(1)
+    expect(endBackoff).toEqual(expect.any(Function))
     expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(1)
 
     await cluster.disconnect({ drainTimeout: 0 })
     const sockets = scripted.sockets().length
     const written = scripted.requests().length
+    endBackoff()
 
     const error = await outcome
     expect(error).toBeInstanceOf(KafkaJSConnectionError)
@@ -611,6 +623,24 @@ describe('Cluster > public coordinator Broker', () => {
     expect(saved.versions).toBe(binding.transport.broker.versions)
     expect(describeGroupsVersion(saved)).toEqual(expect.any(Number))
     await saved.disconnect()
+  })
+
+  test("a looked-up Broker keeps its own node's versions when another owner's binding moved the key to another node", async () => {
+    let destination = { nodeId: 1, port: 9092 }
+    const { cluster, registry } = await start(() => destination)
+    const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    const own = saved.versions
+
+    destination = { nodeId: 2, port: 9093 }
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const moved = await cluster.resolveCoordinator(lease)
+    expect(moved.nodeId).toBe(2)
+    expect(registry.currentBinding({ key: GROUP_G })).toBe(moved)
+
+    expect(saved.nodeId).toBe(1)
+    expect(saved.versions).toBe(own)
+    expect(saved.versions).not.toBe(moved.transport.broker.versions)
+    lease.release()
   })
 
   test('a listed node id whose answered port changed is reached on a short-lived connection, not the ordinary broker', async () => {

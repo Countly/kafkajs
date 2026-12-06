@@ -120,14 +120,15 @@ class CoordinatorBroker {
 
   /**
    * The ApiVersions ranges by API key, as `Broker#versions`: those the key's current coordinator
-   * connection negotiated, else those of the last binding this facade used (a lookup always
-   * negotiated them), else those the ordinary broker of `nodeId` negotiated. Undefined only when
-   * none of them is known.
+   * connection negotiated when it is to this Broker's `nodeId`, else those of the last binding
+   * this facade used (a lookup always negotiated them), else those the ordinary broker of
+   * `nodeId` negotiated. Undefined only when none of them is known.
    * @returns {object|undefined}
    */
   get versions() {
+    const binding = this.#currentBinding()
     return (
-      this.#currentBinding()?.transport.broker.versions ??
+      (binding?.nodeId === this.nodeId ? binding.transport.broker.versions : undefined) ??
       this.#versions ??
       this.#cluster.brokerPool.brokers[this.nodeId]?.versions
     )
