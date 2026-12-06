@@ -888,7 +888,7 @@ describe('Producer > transaction.sendOffsets over TxnOffsetCommit v6', () => {
     expect(broker.txnOffsetCommit).toHaveBeenCalledTimes(2)
   })
 
-  test('a producer closed while the coordinator is looked up again refreshes nothing and sends nothing more', async () => {
+  test('a producer closed while the coordinator is looked up again refreshes nothing more and sends nothing more', async () => {
     const { cluster, broker, producer, transaction } = await openTransaction()
     const held = deferred()
     broker.txnOffsetCommit.mockImplementation(async () => {
@@ -911,6 +911,8 @@ describe('Producer > transaction.sendOffsets over TxnOffsetCommit v6', () => {
         delay: 5,
       })
     ).resolves.toBe(true)
+    // The refused attempt refreshed once, while the producer was open, before it looked up again.
+    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
     const closing = producer.disconnect({ timeout: 0 })
     held.resolve(broker)
     const error = await sending
@@ -919,7 +921,7 @@ describe('Producer > transaction.sendOffsets over TxnOffsetCommit v6', () => {
     expect(error).toBeInstanceOf(KafkaJSProducerClosedError)
     expect(broker.txnOffsetCommit).toHaveBeenCalledTimes(1)
     expect(cluster.addMultipleTargetTopics).not.toHaveBeenCalled()
-    expect(cluster.refreshMetadata).not.toHaveBeenCalled()
+    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
     expect(published(cluster)).toEqual([])
   })
 

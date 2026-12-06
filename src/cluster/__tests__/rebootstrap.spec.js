@@ -1058,9 +1058,9 @@ describe('Cluster > a failing best-effort metadata refresh never replaces the or
     // on that `cause`, which is exactly what the (buggy) unguarded `await this.refreshMetadata()`
     // would have replaced with "refresh boom" instead of the original KafkaJSBrokerNotFound.
     const { cluster } = createCluster({ retry: { retries: 0 } })
-    cluster.findGroupCoordinatorMetadata = jest.fn(() =>
-      Promise.reject(new KafkaJSBrokerNotFound('not found'))
-    )
+    jest
+      .spyOn(cluster.coordinatorRegistry, 'discoverMetadata')
+      .mockRejectedValue(new KafkaJSBrokerNotFound('not found'))
     cluster.refreshMetadata = jest.fn(() => Promise.reject(new Error('refresh boom')))
 
     await expect(cluster.findGroupCoordinator({ groupId: 'g' })).rejects.toMatchObject({

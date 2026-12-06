@@ -1,21 +1,8 @@
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
-const {
-  KafkaJSConnectionError,
-  KafkaJSRequestTimeoutError,
-  isStaleCoordinator,
-} = require('../../errors')
+const losesCoordinator = require('../../cluster/coordinatorLoss')
 
 /** How many `sendOffsets` group coordinators a transactional producer keeps between calls. */
 const GROUP_CAPACITY = 32
-
-/**
- * @param {Error} error
- * @returns {boolean} whether `error` means the coordinator binding it came from is lost
- */
-const losesCoordinator = (error) =>
-  error instanceof KafkaJSConnectionError ||
-  error instanceof KafkaJSRequestTimeoutError ||
-  isStaleCoordinator(error)
 
 /**
  * The coordinator one lookup found: the broker it negotiated with, for its features and versions,

@@ -615,13 +615,13 @@ describe('Cluster > CoordinatorRegistry', () => {
     ).toHaveLength(1)
 
     // Now simulate coordinator setup failure (node 2 down) — ordinary broker 2 must NOT be removed
-    // or retired, and rebootstrap must NOT fire.
+    // or retired, and rebootstrap must NOT fire. Discovery makes one setup try and rejects with it.
     leaseH.release()
     await flushMicrotasks()
     const recoveriesBefore = cluster.brokerPool.recoveries
     scripted.down(2)
     await expect(cluster.resolveCoordinator(leaseG, { force: true })).rejects.toBeInstanceOf(
-      KafkaJSNumberOfRetriesExceeded
+      KafkaJSConnectionError
     )
     expect(cluster.brokerPool.hasNode(2)).toBe(true)
     expect(ordinaryBroker2.retired).toBe(false)
@@ -1029,6 +1029,7 @@ describe('Cluster > CoordinatorRegistry', () => {
       settled: false,
       supersededBy: null,
       activeProbe: null,
+      retrier: seedClusterRaw.retryFor(),
     }
     const rawPromise = seedClusterRaw.coordinatorRegistry.discoverMetadata(rawAttempt, {
       attemptGuard: () => null,
@@ -2806,6 +2807,7 @@ describe('Cluster > CoordinatorRegistry', () => {
       settled: false,
       supersededBy: null,
       activeProbe: null,
+      retrier: rawCluster.retryFor(),
     }
     const rawErr = await rawCluster.coordinatorRegistry
       .discoverMetadata(rawAttempt, {
@@ -3356,9 +3358,21 @@ describe('Cluster > CoordinatorRegistry', () => {
     leaseSup.release()
     await jest.advanceTimersByTimeAsync(10)
 
-    // 3) Outer retry backoff timer (failed coordinator transport setup) is cancelled immediately on disconnect.
+    // 3) A failed coordinator transport setup schedules no backoff: the attempt rejects at once and
+    //    the caller's retry policy owns the next try.
     scripted.down(101)
     mode = 'down-transport'
+    const leaseSetup = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveSetup = cluster.resolveCoordinator(leaseSetup).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    expect(await resolveSetup).toBeInstanceOf(KafkaJSConnectionError)
+    expect(leaseSetup.slot.activeAttempts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    leaseSetup.release()
+    await jest.advanceTimersByTimeAsync(10)
+
+    // 4) A discovery backoff timer is cancelled immediately on disconnect.
+    mode = 'not-available'
     const leaseOuter = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const resolveOuter = cluster.resolveCoordinator(leaseOuter).catch((e) => e)
     await jest.advanceTimersByTimeAsync(10)
@@ -4388,5 +4402,185 @@ describe('Cluster > CoordinatorRegistry', () => {
     leaseH.release()
     await flushMicrotasks()
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+  })
+
+  test('a discovery started with a capped backoff retries FindCoordinator no more than that cap apart', async () => {
+    jest.useFakeTimers()
+    const scripted = new ScriptedCluster({
+      schedule: new Schedule(),
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    const askedAt = []
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      askedAt.push(Date.now())
+      return coordinatorEntry({
+        key: coordinatorKeys[0],
+        nodeId: 1,
+        port: 9092,
+        errorCode: askedAt.length <= 4 ? GROUP_COORDINATOR_NOT_AVAILABLE : 0,
+      })
+    })
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 6, initialRetryTime: 300, maxRetryTime: 30000, factor: 0, multiplier: 2 },
+    })
+    clusters.push(cluster)
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveP = cluster.resolveCoordinator(lease, { maxRetryTime: 1000 })
+    for (let i = 0; i < 40 && askedAt.length < 5; i += 1) {
+      await jest.advanceTimersByTimeAsync(100)
+    }
+    await jest.advanceTimersByTimeAsync(10)
+    const binding = await resolveP
+
+    expect(binding.nodeId).toBe(1)
+    expect(askedAt).toHaveLength(5)
+    const gaps = askedAt.slice(1).map((at, i) => at - askedAt[i])
+    expect(gaps[0]).toBeGreaterThanOrEqual(300)
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(1000 + 100)
+    expect(Math.max(...gaps)).toBeGreaterThanOrEqual(1000)
+    lease.release()
+  })
+
+  test('a capped caller that joins an uncapped discovery shortens its running wait and caps the later ones', async () => {
+    jest.useFakeTimers()
+    const scripted = new ScriptedCluster({
+      schedule: new Schedule(),
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    const askedAt = []
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      askedAt.push(Date.now())
+      return coordinatorEntry({
+        key: coordinatorKeys[0],
+        nodeId: 1,
+        port: 9092,
+        errorCode: askedAt.length <= 4 ? GROUP_COORDINATOR_NOT_AVAILABLE : 0,
+      })
+    })
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 6, initialRetryTime: 300, maxRetryTime: 30000, factor: 0, multiplier: 2 },
+    })
+    clusters.push(cluster)
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+
+    const uncapped = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const uncappedP = cluster.resolveCoordinator(uncapped)
+    for (let i = 0; i < 100 && askedAt.length < 2; i += 1) {
+      await jest.advanceTimersByTimeAsync(10)
+    }
+    expect(askedAt).toHaveLength(2)
+
+    const capped = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const cappedP = cluster.resolveCoordinator(capped, { maxRetryTime: 250 })
+    for (let i = 0; i < 200 && askedAt.length < 5; i += 1) {
+      await jest.advanceTimersByTimeAsync(10)
+    }
+    await jest.advanceTimersByTimeAsync(10)
+    const [first, second] = await Promise.all([uncappedP, cappedP])
+
+    expect(first).toBe(second)
+    expect(askedAt).toHaveLength(5)
+    const gaps = askedAt.slice(1).map((at, i) => at - askedAt[i])
+    expect(gaps[0]).toBeGreaterThanOrEqual(300)
+    expect(Math.max(...gaps.slice(1))).toBeLessThanOrEqual(250 + 10)
+    uncapped.release()
+    capped.release()
+  })
+
+  test('a caller that joins during a running discovery wait ends it at its cap, and a looser cap leaves the wait alone', async () => {
+    jest.useFakeTimers()
+    const scripted = new ScriptedCluster({
+      schedule: new Schedule(),
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    const askedAt = []
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      askedAt.push(Date.now())
+      return coordinatorEntry({
+        key: coordinatorKeys[0],
+        nodeId: 1,
+        port: 9092,
+        errorCode: askedAt.length <= 4 ? GROUP_COORDINATOR_NOT_AVAILABLE : 0,
+      })
+    })
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 6, initialRetryTime: 300, maxRetryTime: 30000, factor: 0, multiplier: 2 },
+    })
+    clusters.push(cluster)
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+    const advanceUntilAsked = async (count) => {
+      for (let i = 0; i < 200 && askedAt.length < count; i += 1) {
+        await jest.advanceTimersByTimeAsync(10)
+      }
+      expect(askedAt).toHaveLength(count)
+      await jest.advanceTimersByTimeAsync(50)
+    }
+
+    const starter = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const starterP = cluster.resolveCoordinator(starter)
+    await advanceUntilAsked(1)
+
+    const loose = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const looseP = cluster.resolveCoordinator(loose, { maxRetryTime: 1000 })
+    await advanceUntilAsked(2)
+
+    const tight = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const tightP = cluster.resolveCoordinator(tight, { maxRetryTime: 250 })
+    await advanceUntilAsked(5)
+    const [first, second, third] = await Promise.all([starterP, looseP, tightP])
+
+    expect(second).toBe(first)
+    expect(third).toBe(first)
+    const gaps = askedAt.slice(1).map((at, i) => at - askedAt[i])
+    expect(gaps[0]).toBeGreaterThanOrEqual(300)
+    expect(gaps[0]).toBeLessThan(400)
+    for (const gap of gaps.slice(1)) {
+      expect(gap).toBeGreaterThanOrEqual(250)
+      expect(gap).toBeLessThanOrEqual(270)
+    }
+    starter.release()
+    loose.release()
+    tight.release()
   })
 })
