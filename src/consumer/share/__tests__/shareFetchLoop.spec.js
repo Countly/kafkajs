@@ -19,6 +19,7 @@ const {
   until,
 } = require('../../../../testHelpers/shareHarness')
 const { ConsumerOperation } = require('../../groupProtocol/interface')
+const { requests } = require('../../../protocol/requests')
 const {
   KafkaJSError,
   KafkaJSInvariantViolation,
@@ -1563,6 +1564,23 @@ describe('share node socket integration', () => {
       expect(fetchFrames(h)).toHaveLength(1)
     })
 
+    test('runtime 35 reports the leader range and the client range of ShareFetch', async () => {
+      h = await harness()
+      const [m] = h.members
+      m.want = [A0]
+      h.script('ShareFetch', [topError(35)])
+      const failure = (await settled(m.loop.poll())).error
+      const [advertised] = h.cluster.apiVersionsTable().filter(({ apiKey }) => apiKey === 78)
+      const client = requests.ShareFetch.versions.map(Number)
+      expect(failure.brokerRange).toEqual([advertised.minVersion, advertised.maxVersion])
+      expect(failure.clientRange).toEqual([Math.min(...client), Math.max(...client)])
+      expect(failure.message).toBe(
+        'Share groups refused: refused-by-broker; ShareFetch: client implements ' +
+          `v${Math.min(...client)}-v${Math.max(...client)}, broker supports ` +
+          `v${advertised.minVersion}-v${advertised.maxVersion}`
+      )
+    })
+
     test('runtime 30 is a fatal authorization failure', async () => {
       h = await harness()
       const [m] = h.members
@@ -1970,6 +1988,60 @@ describe('share node socket integration', () => {
         expect(okResults(m)).toEqual([])
       }
     )
+
+    describe('a final answered with code 35', () => {
+      /** @returns {object[]} What the harness advertised for ShareAcknowledge and the client implements. */
+      const rangesOfAcknowledge = () => {
+        const [row] = h.cluster.apiVersionsTable().filter(({ apiKey }) => apiKey === 79)
+        const client = requests.ShareAcknowledge.versions.map(Number)
+        return [
+          [row.minVersion, row.maxVersion],
+          [Math.min(...client), Math.max(...client)],
+        ]
+      }
+
+      test('delivers a fatal refusal that carries the leader range and the client range', async () => {
+        h = await harness()
+        const [m] = h.members
+        m.want = [A0]
+        h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a'])])])
+        h.script('ShareAcknowledge', [topError(35)])
+        await m.loop.poll()
+        m.want = []
+        await m.loop.finishNode()
+        const [broker, client] = rangesOfAcknowledge()
+        expect(m.fatals).toHaveLength(1)
+        expect(m.fatals[0]).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+        expect(m.fatals[0]).toMatchObject({
+          reason: 'refused-by-broker',
+          apiKey: 79,
+          brokerRange: broker,
+          clientRange: client,
+        })
+      })
+
+      test('settles its tickets with a refusal that carries the leader range and the client range', async () => {
+        h = await harness()
+        const [m] = h.members
+        m.want = [A0]
+        h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a'])])])
+        h.script('ShareAcknowledge', [topError(35)])
+        await m.loop.poll()
+        const captured = m.loop.captureFinal()
+        expect(captured.prepared).toHaveLength(1)
+        await m.loop.finishNode({ closing: episode(captured) })
+        const [broker, client] = rangesOfAcknowledge()
+        expect(failures(m)).toHaveLength(1)
+        expect(failures(m)[0].error.cause).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+        expect(failures(m)[0].error.cause).toMatchObject({
+          reason: 'refused-by-broker',
+          apiKey: 79,
+          brokerRange: broker,
+          clientRange: client,
+        })
+        expect(m.fatals).toEqual([])
+      })
+    })
 
     test('an idle close waits for a pending renewal before its final', async () => {
       h = await harness()

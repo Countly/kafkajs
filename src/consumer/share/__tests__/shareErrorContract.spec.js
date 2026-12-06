@@ -10,6 +10,7 @@ const {
   acknowledgementAction,
   fatalFetchError,
 } = require('../shareErrorContract')
+const { requests } = require('../../../protocol/requests')
 const {
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSProtocolError,
@@ -136,15 +137,47 @@ describe('share fetch and acknowledgement failure policy', () => {
     expect(fatal.cause).toBe(heartbeat)
   })
 
-  test.each([78, 79])('runtime 35 on API %s names its actual API', (api) => {
-    const policy = sessionAction(api, 35)
+  /** @param {string} name Request name. @returns {[number, number]} Implemented version range. */
+  const implemented = (name) => {
+    const versions = requests[name].versions.map(Number)
+    return [Math.min(...versions), Math.max(...versions)]
+  }
+
+  test.each([78, 79])('runtime 35 on API %s names its actual API and both ranges', (api) => {
+    const policy = sessionAction(api, 35, { [api]: { minVersion: 2, maxVersion: 3 } })
     expect(policy.action).toBe('fatal')
     expect(policy.error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(policy.error).toMatchObject({
       apiKey: api,
       apiName: api === 78 ? 'ShareFetch' : 'ShareAcknowledge',
       reason: 'refused-by-broker',
+      brokerRange: [2, 3],
+      clientRange: implemented(api === 78 ? 'ShareFetch' : 'ShareAcknowledge'),
       retriable: false,
+      code: 35,
+    })
+  })
+
+  test('a runtime 35 on a heartbeat reports the coordinator range and the client range', () => {
+    expect(
+      fatalMembershipError(createErrorFromCode(35), { 76: { minVersion: 1, maxVersion: 1 } })
+    ).toMatchObject({
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      reason: 'refused-by-broker',
+      brokerRange: [1, 1],
+      clientRange: implemented('ShareGroupHeartbeat'),
+    })
+  })
+
+  test('a runtime 35 with no cached ranges still reports the client range', () => {
+    expect(fatalMembershipError(createErrorFromCode(35))).toMatchObject({
+      brokerRange: null,
+      clientRange: implemented('ShareGroupHeartbeat'),
+    })
+    expect(sessionAction(78, 35).error).toMatchObject({
+      brokerRange: null,
+      clientRange: implemented('ShareFetch'),
     })
   })
 

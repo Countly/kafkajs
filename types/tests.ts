@@ -1854,12 +1854,19 @@ import { KafkaJSShareGroupsNotSupportedError, ShareGroupsNotSupportedReason } fr
 {
   const shareUnsupported = new KafkaJSShareGroupsNotSupportedError('ShareFetch requires v2', {
     apiKey: 78, apiName: 'ShareFetch', reason: 'api-version-range', shareVersion: 0,
+    brokerRange: [1, 1], clientRange: [2, 2],
   })
   const base: KafkaJSServerDoesNotSupportApiKey = shareUnsupported
   const reason: ShareGroupsNotSupportedReason = shareUnsupported.reason
   const level: number | null = shareUnsupported.shareVersion
+  const brokerRange: [number, number] | null = shareUnsupported.brokerRange
+  const clientRange: [number, number] | null = shareUnsupported.clientRange
   const retained: KafkaJSServerDoesNotSupportApiKey = new KafkaJSShareGroupsNotSupportedError('absent', { apiKey: 76, apiName: 'ShareGroupHeartbeat', reason: 'api-not-advertised' })
-  void [base, reason, level, retained]
+  void [base, reason, level, brokerRange, clientRange, retained]
+  // @ts-expect-error a range is a [min, max] pair
+  new KafkaJSShareGroupsNotSupportedError('x', { apiKey: 78, apiName: 'ShareFetch', reason: 'api-version-range', brokerRange: [1] })
+  // @ts-expect-error the ranges are read-only
+  shareUnsupported.clientRange = [2, 2]
   // @ts-expect-error the refusal stage is required
   new KafkaJSShareGroupsNotSupportedError('x', { apiKey: 78, apiName: 'ShareFetch' })
   // @ts-expect-error the stage is one of the four refusal stages

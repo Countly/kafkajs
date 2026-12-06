@@ -473,6 +473,18 @@ describe('share disconnect after coordinator transport recovery', () => {
     expect(run.coordinator.current()).toBe(true)
   })
 
+  test("exposes the coordinator broker's cached ApiVersions on the coordinator the membership holds", async () => {
+    await begin(0, true)
+
+    expect(run.membership.coordinator).toBe(run.facade)
+    const [advertised] = h.cluster.apiVersionsTable().filter(({ apiKey }) => apiKey === 76)
+    expect(run.facade.versions).toBe(run.facade.broker.versions)
+    expect(run.facade.versions[76]).toMatchObject({
+      minVersion: advertised.minVersion,
+      maxVersion: advertised.maxVersion,
+    })
+  })
+
   test('reports an expired disconnect without leaving the recovered membership', async () => {
     const original = await begin()
     await recover(original)

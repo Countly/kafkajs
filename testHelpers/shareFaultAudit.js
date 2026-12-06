@@ -6,6 +6,7 @@ const Broker = require('../src/broker')
 const Connection = require('../src/network/connection')
 const RequestQueue = require('../src/network/requestQueue')
 const { ConsumerOperation } = require('../src/consumer/groupProtocol/interface')
+const { requests } = require('../src/protocol/requests')
 const { ShareRun } = require('../src/consumer/share/shareRun')
 const { ShareHandlerCall } = require('../src/consumer/share/shareHandlerCall')
 const { ShareRunner } = require('../src/consumer/share/shareRunner')
@@ -1539,6 +1540,20 @@ class FaultCase {
   }
 
   /**
+   * @returns {string} The literal message of a runtime ShareGroupHeartbeat refusal: the range the
+   *   scripted cluster advertises for API 76 and the range the client implements.
+   */
+  heartbeatRefusalMessage() {
+    const [advertised] = this.cluster.apiVersionsTable().filter(({ apiKey }) => apiKey === 76)
+    const implemented = requests.ShareGroupHeartbeat.versions.map(Number)
+    return (
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+      `v${Math.min(...implemented)}-v${Math.max(...implemented)}, broker supports ` +
+      `v${advertised.minVersion}-v${advertised.maxVersion}`
+    )
+  }
+
+  /**
    * Requires every late rejection to match one literal row declaration or an already-asserted
    * original fatal run error. An unspecified rejection fails; no class/message wildcard exists.
    * @returns {void}
@@ -1552,7 +1567,6 @@ class FaultCase {
     const fatalMessages = {
       29: 'Not authorized to access topics: [Topic authorization failed]',
       30: 'Not authorized to access group: Group authorization failed',
-      35: 'The version of API is not supported',
       42: 'This most likely occurs because of a request being malformed by the client library or the message was sent to an incompatible broker. See the broker logs for more details',
       69: 'The group id was not found',
       81: 'The consumer group has reached its max size. It already has the configured maximum number of members',
@@ -1571,7 +1585,7 @@ class FaultCase {
         const code = this.row.expected.cause
         expected = {
           name: code === 35 ? 'KafkaJSShareGroupsNotSupportedError' : 'KafkaJSNonRetriableError',
-          message: fatalMessages[code],
+          message: code === 35 ? this.heartbeatRefusalMessage() : fatalMessages[code],
         }
         fatalRun = true
       } else if (label === 'renew') {
