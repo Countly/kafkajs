@@ -147,6 +147,9 @@ jobs:
       PARTITION: ${{ matrix.partition }}
       DO_NOT_STOP: '1'
     steps:
+      # coverage-frozen's base lookup bounds its wait by this job's time limit, counted from here.
+      - name: Record the job start
+        run: echo "JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -341,36 +344,19 @@ jobs:
       # The base is the commit this run is measured against: the merge base with the pull
       # request's base branch, or the parent commit when the run is on that branch itself. Every
       # coverage-frozen run of the gate on the base commit, started by a push or a dispatch on the
-      # base branch, is a candidate; the verdict uses the newest whose tests passed.
+      # base branch, is a candidate; the verdict uses the newest whose tests passed. When none has
+      # passed yet but one is still running, the step waits for it (see findCoverageBase.js).
       - name: Find the coverage base
         if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          case "$GITHUB_EVENT_NAME" in
-            pull_request) branch="$GITHUB_BASE_REF" ;;
-            push) branch="$GITHUB_REF_NAME" ;;
-            *)
-              branch="$(gh pr list --repo "$REPO" --head "$GITHUB_REF_NAME" --state open --json baseRefName --jq '.[0].baseRefName // empty')" || exit 1
-              branch="${branch:-$GITHUB_REF_NAME}"
-              ;;
-          esac
-          base="$(git merge-base HEAD "origin/$branch")" || exit 1
-          [ "$base" != "$(git rev-parse HEAD)" ] || base="$(git rev-parse HEAD^1)" || exit 1
-          echo "COVERAGE_BASE=$base" >> "$GITHUB_ENV" || exit 1
-          export BASE_BRANCH="$branch"
-          runs="$(gh api "repos/$REPO/actions/workflows/gate.yml/runs?head_sha=$base&per_page=100" --jq '.workflow_runs[] | select((.event == "push" or .event == "workflow_dispatch") and .head_branch == env.BASE_BRANCH) | .id')" || exit 1
-          for id in $runs; do
-            [ "$id" = "$GITHUB_RUN_ID" ] && continue
-            gh run download "$id" --repo "$REPO" --name gate-evidence-coverage-frozen --dir "$RUNNER_TEMP/coverage-base/$id" || echo "run $id has no coverage-frozen evidence"
-          done
+        run: node scripts/ci/findCoverageBase.js
       - name: Judge coverage
         if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
         env:
           RUN_OUTCOME: ${{ steps.run.outcome }}
-        run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}"
+        run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}" --base-note "${COVERAGE_BASE_NOTE:-}"
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
