@@ -70,6 +70,7 @@ const ratchetInput = (overrides = {}) => {
     ratchet: true,
     base: { commit: 'base', testsPassed: true, files },
     baseCommit: 'base',
+    runnerClass: 'github-hosted',
     changed: new Map(),
     uncovered: new Map(),
     ...overrides,
@@ -279,8 +280,26 @@ describe('scripts > ci > coverageRatchet', () => {
         { runId: 8, measure: measure('other', true, 'other commit') },
         { runId: 7, measure: measure('base', true, 'newest') },
       ]
-      expect(pickBase(candidates, 'base').files.tag).toBe('newest')
-      expect(pickBase(candidates, 'missing')).toBeNull()
+      expect(pickBase(candidates, 'base', 'github-hosted').files.tag).toBe('newest')
+      expect(pickBase(candidates, 'missing', 'github-hosted')).toBeNull()
+    })
+
+    test('takes only a measurement from the same runner class; one with no class is github-hosted', () => {
+      const measure = (runnerClass, tag) => ({
+        commit: 'base',
+        ...(runnerClass === undefined ? {} : { runnerClass }),
+        testsPassed: true,
+        files: { tag },
+      })
+      const candidates = [
+        { runId: 3, measure: measure(undefined, 'unrecorded') },
+        { runId: 4, measure: measure('self-hosted', 'self-hosted') },
+        { runId: 2, measure: measure('github-hosted', 'hosted') },
+      ]
+      expect(pickBase(candidates, 'base', 'github-hosted').files.tag).toBe('unrecorded')
+      expect(pickBase(candidates, 'base', 'self-hosted').files.tag).toBe('self-hosted')
+      expect(pickBase([candidates[0], candidates[2]], 'base', 'self-hosted')).toBeNull()
+      expect(pickBase(candidates, 'base', null)).toBeNull()
     })
   })
 
@@ -725,6 +744,17 @@ describe('scripts > ci > coverageRatchet', () => {
       expect(verdict.problems[0]).toMatch(/no coverage-frozen measurement .* abc123/)
     })
 
+    test('the ratchet names the runner class it found no base for, or that the class is unknown', () => {
+      const missing = (runnerClass) =>
+        judge(ratchetInput({ base: null, baseCommit: 'abc123', runnerClass })).problems
+      expect(missing('self-hosted')).toEqual([
+        'no coverage-frozen measurement with passing tests from a self-hosted runner on the base commit abc123; run coverage-frozen on it on a self-hosted runner',
+      ])
+      expect(missing(null)).toEqual([
+        'the runner class of this run is unknown, so no measurement on the base commit abc123 can be compared; pass --runner-class',
+      ])
+    })
+
     test('the ratchet fails without an lcov report', () => {
       const verdict = judge(ratchetInput({ uncovered: null }))
       expect(verdict.ok).toBe(false)
@@ -840,7 +870,7 @@ describe('scripts > ci > coverageRatchet', () => {
      * @param {string} lcov lcov text of this run
      * @returns {number} exit code of a ratchet run against the parent commit
      */
-    const runRatchet = (lcov) => {
+    const runRatchet = (lcov, runnerClass = 'github-hosted') => {
       const base = git('rev-parse', 'HEAD^').trim()
       write(
         'downloads/41/coverage/coverage-ratchet.json',
@@ -849,7 +879,7 @@ describe('scripts > ci > coverageRatchet', () => {
       write('coverage/lcov.info', lcov)
       const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
       return run(
-        [...argv, '--base-dir', baseDir, '--base-commit', base],
+        [...argv, '--base-dir', baseDir, '--base-commit', base, '--runner-class', runnerClass],
         { COVERAGE_RATCHET_UNTIL_GREEN: '1' },
         root
       )
@@ -862,10 +892,29 @@ describe('scripts > ci > coverageRatchet', () => {
       )
       expect(measure).toMatchObject({
         commit: git('rev-parse', 'HEAD').trim(),
+        runnerClass: 'github-hosted',
         testsPassed: true,
         files: { 'src/a.js': counts(4, 3) },
         verdict: { ok: true, decidedBy: 'ratchet' },
       })
+    })
+
+    test('a self-hosted run does not compare with a github-hosted base and records its class', () => {
+      expect(runRatchet('SF:src/a.js\nDA:1,0\nDA:3,1\nend_of_record\n', 'self-hosted')).toBe(1)
+      const measure = JSON.parse(
+        fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
+      )
+      expect(measure.runnerClass).toBe('self-hosted')
+      expect(measure.verdict.problems).toEqual([
+        expect.stringMatching(/^no coverage-frozen measurement .* from a self-hosted runner/),
+      ])
+    })
+
+    test('an unknown runner class fails before anything is measured', () => {
+      const error = jest.spyOn(console, 'error').mockImplementation(() => {})
+      expect(runRatchet('SF:src/a.js\nDA:1,0\nDA:3,1\nend_of_record\n', 'laptop')).toBe(1)
+      expect(error).toHaveBeenCalledWith('Coverage verdict: FAIL, unknown runner class "laptop"')
+      expect(fs.existsSync(path.join(root, 'coverage/coverage-ratchet.json'))).toBe(false)
     })
 
     test('fails on the ratchet when the line the commit added is uncovered', () => {
@@ -883,12 +932,18 @@ describe('scripts > ci > coverageRatchet', () => {
 
     test('with the switch on and no base commit the check fails and records why', () => {
       const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
-      expect(run(argv, { COVERAGE_RATCHET_UNTIL_GREEN: '1' }, root)).toBe(1)
+      expect(
+        run(
+          [...argv, '--runner-class', 'github-hosted'],
+          { COVERAGE_RATCHET_UNTIL_GREEN: '1' },
+          root
+        )
+      ).toBe(1)
       const measure = JSON.parse(
         fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
       )
       expect(measure.verdict.problems).toEqual([
-        'no coverage-frozen measurement with passing tests on the base commit (unknown); run coverage-frozen on it',
+        'no coverage-frozen measurement with passing tests from a github-hosted runner on the base commit (unknown); run coverage-frozen on it on a github-hosted runner',
       ])
     })
 
@@ -935,7 +990,7 @@ describe('scripts > ci > coverageRatchet', () => {
       write('coverage/lcov.info', lcov)
       const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
       const code = run(
-        [...argv, '--base-dir', baseDir, '--base-commit', base],
+        [...argv, '--base-dir', baseDir, '--base-commit', base, '--runner-class', 'github-hosted'],
         { COVERAGE_RATCHET_UNTIL_GREEN: '1' },
         root
       )
@@ -1084,7 +1139,7 @@ describe('scripts > ci > coverageRatchet', () => {
       write('coverage/lcov.info', 'SF:src/a.js\nDA:1,1\nDA:3,1\nend_of_record\n')
       const argv = ['--report', path.join(root, 'report.json'), '--run-outcome', 'failure']
       const code = run(
-        [...argv, '--base-dir', baseDir, '--base-commit', base],
+        [...argv, '--base-dir', baseDir, '--base-commit', base, '--runner-class', 'github-hosted'],
         { COVERAGE_RATCHET_UNTIL_GREEN: '1' },
         root
       )

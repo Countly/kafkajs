@@ -8,6 +8,11 @@ on:
         description: 'Integration groups, comma-separated (empty runs all; e.g. share-base,admin)'
         required: false
         type: string
+      runner:
+        description: 'auto: unit-heavy uses the self-hosted heavy runner when one is configured; hosted: GitHub-hosted only'
+        type: choice
+        options: [auto, hosted]
+        default: auto
 permissions:
   contents: read
 concurrency:
@@ -39,7 +44,10 @@ jobs:
       - run: npm ci
       - run: npm run test:unit -- --testPathIgnorePatterns 'scripts/soak/__tests__/soak\.spec\.js$'
   unit-heavy:
-    runs-on: ubuntu-latest
+    # Runs on the self-hosted heavy runner named by HEAVY_RUNNER for a push, a dispatch (unless it
+    # asks for hosted) or a same-repository pull request, started by a person; anything else, or an
+    # empty HEAVY_RUNNER, runs on a hosted runner. This only routes: the runner refuses other jobs.
+    runs-on: ${{ vars.HEAVY_RUNNER != '' && inputs.runner != 'hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]') && !endsWith(github.event.pull_request.user.login, '[bot]') && !startsWith(github.head_ref, 'dependabot/') && vars.HEAVY_RUNNER || 'ubuntu-latest' }}
     # The two specs measured about 19 and 3.5 minutes inside the unit job; 50 is twice that plus setup.
     timeout-minutes: 50
     strategy:

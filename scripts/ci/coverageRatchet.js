@@ -16,8 +16,13 @@
  * measurement, a threshold path key with no coverage data, and a changed file that Jest should
  * cover but the run's summary or lcov report lacks all fail it.
  *
+ * Timing-dependent counts differ between runner machines, so a run is compared only with a base
+ * measured on the same runner class (`runner.environment`: `github-hosted` or `self-hosted`). A
+ * measurement that records no class predates the field and came from a GitHub-hosted runner.
+ *
  * Usage: node scripts/ci/coverageRatchet.js --report <jest-json> --run-outcome <success|failure>
- *   [--base-dir <dir of downloaded base artifacts>] [--base-commit <sha>]
+ *   --runner-class <github-hosted|self-hosted> [--base-dir <dir of downloaded base artifacts>]
+ *   [--base-commit <sha>]
  */
 
 const fs = require('fs')
@@ -38,12 +43,17 @@ const REQUIRE = /\b(?:require|jest\.requireActual)\(\s*(['"])(\.{1,2}(?:\/[^'"]*
 const CONFIG_FILE = 'jest.config.js'
 /** Helper sources the specs share; a change to one reaches the `src/` files it requires. */
 const HELPER = /^testHelpers\/.*\.js$/
+/** Values of `runner.environment`. */
+const RUNNER_CLASSES = ['github-hosted', 'self-hosted']
+/** The class of a measurement written before measurements recorded one. */
+const UNRECORDED_CLASS = 'github-hosted'
 
 /**
  * @typedef {{total: number, covered: number}} Count
  * @typedef {{statements: Count, branches: Count, lines: Count, functions: Count}} FileCounts
  * @typedef {FileCounts & {missing: boolean}} KeyCounts
- * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>}} Measure
+ * @typedef {{commit: string, runnerClass?: string|null, testsPassed: boolean,
+ *   files: Object<string, FileCounts>}} Measure
  * @typedef {{status: string, path: string, from?: string}} Change one `git diff --name-status`
  *   entry: its status letter, new path, and old path for a rename or copy
  * @typedef {{files: Set<string>, reasons: string[], missing: string[], renamed: Map<string, string>}}
@@ -378,14 +388,23 @@ const testsPassed = (report) =>
   report.numRuntimeErrorTestSuites === 0
 
 /**
- * Picks the base measurement: the newest one taken on the base commit whose tests all passed.
+ * Picks the base measurement: the newest one taken on the base commit and the same runner class
+ * whose tests all passed.
  * @param {{runId: number, measure: Measure}[]} candidates measurements from base runs
  * @param {string} commit base commit
+ * @param {string|null} runnerClass this run's runner class; null matches no measurement
  * @returns {Measure|null}
  */
-const pickBase = (candidates, commit) =>
+const pickBase = (candidates, commit, runnerClass) =>
   candidates
-    .filter(({ measure }) => measure?.commit === commit && measure.testsPassed && measure.files)
+    .filter(
+      ({ measure }) =>
+        measure?.commit === commit &&
+        measure.testsPassed &&
+        measure.files &&
+        runnerClass !== null &&
+        (measure.runnerClass === undefined ? UNRECORDED_CLASS : measure.runnerClass) === runnerClass
+    )
     .sort((a, b) => b.runId - a.runId)[0]?.measure ?? null
 
 /**
@@ -398,6 +417,7 @@ const pickBase = (candidates, commit) =>
  * @param {boolean} input.ratchet the temporary ratchet is switched on
  * @param {Measure|null} [input.base] base measurement
  * @param {string|null} [input.baseCommit] base commit
+ * @param {string|null} [input.runnerClass] this run's runner class, named when no base is found
  * @param {Map<string, Set<number>>} [input.changed] lines the change adds or edits
  * @param {string[]} [input.unreadable] diff header lines whose file could not be read
  * @param {Map<string, Set<number>>|null} [input.uncovered] lines this run left uncovered; null
@@ -417,6 +437,7 @@ const judge = ({
   ratchet,
   base = null,
   baseCommit = null,
+  runnerClass = null,
   changed = new Map(),
   unreadable = [],
   uncovered = new Map(),
@@ -454,7 +475,9 @@ const judge = ({
   if (!ratchet) return verdict('thresholds', failures)
   if (!base)
     return verdict('ratchet', [
-      `no coverage-frozen measurement with passing tests on the base commit ${baseCommit || '(unknown)'}; run coverage-frozen on it`,
+      runnerClass
+        ? `no coverage-frozen measurement with passing tests from a ${runnerClass} runner on the base commit ${baseCommit || '(unknown)'}; run coverage-frozen on it on a ${runnerClass} runner`
+        : `the runner class of this run is unknown, so no measurement on the base commit ${baseCommit || '(unknown)'} can be compared; pass --runner-class`,
     ])
 
   const problems = []
@@ -578,8 +601,14 @@ const run = (argv, env = process.env, root = ROOT) => {
       'run-outcome': { type: 'string' },
       'base-dir': { type: 'string' },
       'base-commit': { type: 'string' },
+      'runner-class': { type: 'string' },
     },
   })
+  const runnerClass = values['runner-class'] || null
+  if (runnerClass !== null && !RUNNER_CLASSES.includes(runnerClass)) {
+    console.error(`Coverage verdict: FAIL, unknown runner class ${JSON.stringify(runnerClass)}`)
+    return 1
+  }
   const summaryText = readText(path.join(root, 'coverage', 'coverage-summary.json'))
   if (summaryText === null) {
     console.error('Coverage verdict: FAIL, coverage/coverage-summary.json is missing')
@@ -597,7 +626,12 @@ const run = (argv, env = process.env, root = ROOT) => {
 
   const files = filesFromSummary(JSON.parse(summaryText), root)
   const passed = testsPassed(report)
-  const measure = { commit: git('rev-parse', 'HEAD').trim(), testsPassed: passed, files }
+  const measure = {
+    commit: git('rev-parse', 'HEAD').trim(),
+    runnerClass,
+    testsPassed: passed,
+    files,
+  }
   fs.writeFileSync(out, JSON.stringify(measure))
 
   const input = {
@@ -607,9 +641,10 @@ const run = (argv, env = process.env, root = ROOT) => {
     files,
     ratchet,
     baseCommit,
+    runnerClass,
   }
   if (ratchet && baseCommit) {
-    input.base = pickBase(readCandidates(values['base-dir']), baseCommit)
+    input.base = pickBase(readCandidates(values['base-dir']), baseCommit, runnerClass)
     const changes = changedPaths(
       git('diff', '--name-status', '-z', '--no-ext-diff', '--find-renames', baseCommit, 'HEAD')
     )

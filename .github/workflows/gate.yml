@@ -13,6 +13,11 @@ on:
         description: Comma-separated check ids; empty runs all
         required: false
         default: ''
+      runner:
+        description: 'auto: coverage-frozen uses the self-hosted heavy runner when one is configured; hosted: GitHub-hosted only'
+        type: choice
+        options: [auto, hosted]
+        default: auto
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # A push to master runs every check; a push to the integration branch runs coverage-frozen only,
@@ -22,10 +27,10 @@ on:
 permissions:
   contents: read
 # A push to the integration branch has a group per commit, so a later push never cancels a base
-# measurement; master keeps cancel-on-newer. A dispatch is grouped by its selection, so it cannot
-# cancel another selection on the same branch.
+# measurement; master keeps cancel-on-newer. A dispatch is grouped by its selection and runner
+# choice, so it cannot cancel another selection or runner choice on the same branch.
 concurrency:
-  group: gate-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref }}-${{ github.event.pull_request.draft == true }}-${{ inputs.only }}
+  group: gate-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref }}-${{ github.event.pull_request.draft == true }}-${{ inputs.only }}-${{ inputs.runner }}
   cancel-in-progress: true
 env:
   # Temporary: while coverage-frozen misses its thresholds, it passes when no file the change touches
@@ -131,7 +136,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     name: ${{ matrix.id }}
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    # coverage-frozen runs on the self-hosted heavy runner named by DIND_RUNNER for a push, a
+    # dispatch (unless it asks for hosted) or a same-repository pull request, started by a person;
+    # anything else, or an empty DIND_RUNNER, runs on a hosted runner. This only routes: the runner
+    # itself refuses any other job.
+    runs-on: ${{ matrix.id == 'coverage-frozen' && vars.DIND_RUNNER != '' && inputs.runner != 'hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]') && !endsWith(github.event.pull_request.user.login, '[bot]') && !startsWith(github.head_ref, 'dependabot/') && vars.DIND_RUNNER || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.capMinutes }}
     # actions: read lets coverage-frozen download its base commit's measurement; pull-requests: read
     # lets a dispatch find the base branch of its branch's open pull request.
@@ -156,6 +165,29 @@ jobs:
         with:
           node-version: 26
           cache: npm
+      # The stock self-hosted runner image has neither Docker Compose nor the GitHub CLI; this job
+      # gets pinned, checksum-verified copies of the ones it lacks.
+      - name: Provide missing runner tools
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -eo pipefail
+          fetch() { curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 --max-time 120 "$1" -o "$2"; }
+          if ! docker compose version >/dev/null 2>&1; then
+            plugin="$HOME/.docker/cli-plugins/docker-compose"
+            mkdir -p "${plugin%/*}"
+            fetch https://github.com/docker/compose/releases/download/v5.7.2/docker-compose-linux-x86_64 "$plugin"
+            printf '%s  %s\n' e14235d9c622c5bd57eb8adeed4a0f7308c7f3862e6812dd843f6fe27f1307cc "$plugin" | sha256sum --check -
+            chmod +x "$plugin"
+          fi
+          if ! command -v gh >/dev/null; then
+            archive="$RUNNER_TEMP/gh.tar.gz"
+            fetch https://github.com/cli/cli/releases/download/v2.105.0/gh_2.105.0_linux_amd64.tar.gz "$archive"
+            printf '%s  %s\n' 79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f "$archive" | sha256sum --check -
+            mkdir -p "$RUNNER_TEMP/tools"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/tools" --strip-components=2 gh_2.105.0_linux_amd64/bin/gh
+            echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          fi
+          docker compose version
       - run: npm ci --ignore-scripts
       - name: Read check
         id: entry
@@ -371,7 +403,9 @@ jobs:
         if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
         env:
           RUN_OUTCOME: ${{ steps.run.outcome }}
-        run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}"
+          # The ratchet compares only measurements taken on the same runner class.
+          RUNNER_CLASS: ${{ runner.environment }}
+        run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}" --runner-class "$RUNNER_CLASS"
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
