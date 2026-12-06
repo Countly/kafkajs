@@ -7,6 +7,26 @@ const { logLevel } = require('../../../index')
 const DEFAULT_METADATA_MAX_AGE = 300000
 
 /**
+ * Lower bound on metadata refreshes after the first send. The cache refreshes lazily on the first
+ * send that starts after it expired, and a refresh expires at most `maxAge` after the send that
+ * triggered it ended, so a send starting past that point must have refreshed.
+ * @param {{start: number, end: number}[]} sends observed send windows, in call order
+ * @param {number} maxAge metadata cache age in milliseconds
+ * @returns {number} refreshes the producer must have made after its first send
+ */
+const refreshesAfterFirstSend = (sends, maxAge) => {
+  let count = 0
+  let expiry
+  for (const { start, end } of sends) {
+    if (expiry === undefined || start > expiry) {
+      if (expiry !== undefined) count++
+      expiry = end + maxAge
+    }
+  }
+  return count
+}
+
+/**
  * Exercises real producer metadata, sockets and reaping on a fixed valid broker order.
  * @param {object} options producer cache age and measured profile length
  * @param {number} [options.metadataMaxAge] omitted preserves the public default
@@ -45,10 +65,11 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       return row
     },
   }
+  const sends = []
   /** Observes one bounded producer operation and moves fake time only while it waits on a timer.
-   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first and the
-   * clock jumps to the next due timer only once the operation is idle; it never advances while
-   * work is still in flight and costs one real yield per fired timer, not per fake millisecond.
+   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first (up to
+   * 200 turns, a progress bound) and the clock jumps to the next due timer once the operation looks
+   * idle or that bound is spent; it costs one real yield per fired timer, not per fake millisecond.
    * @param {Promise<*>} promise producer work, observed immediately
    * @returns {Promise<*>} result
    * @throws {Error} the operation error or fixture progress failure */
@@ -82,7 +103,16 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
     return result
   }
   const check = new IdleSocketCheck({
-    producer: { send: (...args) => pump(producer.send(...args)) },
+    producer: {
+      send: async (...args) => {
+        const start = Date.now()
+        try {
+          return await pump(producer.send(...args))
+        } finally {
+          sends.push({ start, end: Date.now() })
+        }
+      },
+    },
     probe,
     topic: 'idle-topic',
     record: () => {},
@@ -130,7 +160,7 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       // shows the expansion follows from where the expiry falls in the cycle and is not asserted.
       expect(expansion.length).toBeGreaterThan(0)
       expect(metadataRequests).toBeGreaterThanOrEqual(
-        1 + Math.floor(elapsed / (metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE))
+        1 + refreshesAfterFirstSend(sends, metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE)
       )
     }
     for (let index = 0; index < readings.length; index += 5) {

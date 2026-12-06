@@ -1714,7 +1714,9 @@ describe('requests queued before their write across a withhold', () => {
     const armed = new WeakSet()
     const sendSpy = jest.spyOn(lookup, 'send').mockImplementation((work, options) =>
       send((broker, binding) => {
-        const { socket } = broker.connectionPool.pool[0]
+        const { connectionPool } = broker
+        const { socket } =
+          connectionPool.pool[connectionPool.connectionIndexFor(apiKeys.ConsumerGroupHeartbeat)]
         if (!armed.has(socket)) {
           armed.add(socket)
           const write = socket.write
