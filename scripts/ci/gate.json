@@ -28308,7 +28308,8 @@
         "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal heap snapshots every sample is followed by its own heap record of V8 space and code statistics, and the stream stays valid",
         "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal heap snapshots without any opt-in every subject, the seed, the reader and the decoder write a snapshot, and finalize binds their summary, one record per receipt",
         "scripts/soak/__tests__/finalSoakRehearsal.spec.js \u203a final soak rehearsal the warp runs at the real rate while the scheduler holds work: a 300 ms stall inside a hold advances every process run clock by its real length only",
-        "scripts/soak/__tests__/finalSoakRehearsal.spec.js › final soak rehearsal held work given as a function starts only after the hold ledger holds its begin mark, and the end mark follows its settling"
+        "scripts/soak/__tests__/finalSoakRehearsal.spec.js › final soak rehearsal held work given as a function starts only after the hold ledger holds its begin mark, and the end mark follows its settling",
+        "scripts/soak/__tests__/finalSoakRehearsal.spec.js › final soak rehearsal a process that reads the clock after a hold began but before its mark reached the ledger never reads ahead of the supervisor"
       ],
       "capMinutes": 50
     },

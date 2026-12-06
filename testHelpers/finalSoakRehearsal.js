@@ -355,9 +355,17 @@ if (warp > 1) {
  * Runs the warped clock at the real rate while the scheduler holds work for a measurement (a quiet
  * sample's forced collections, a boundary's heap snapshots): that cost is real CPU and disk time,
  * which no warp shortens, so at the warped rate it would spend sixty times its length of plan time.
- * The supervisor appends each hold's real begin (`b <ns>`) and end (`e <ns>`) to the shared ledger
- * file, and every process's clock reads them, so all processes keep one run clock.
- * @param {string} file the hold ledger, shared by every process of the run
+ * The supervisor appends each hold's marks to the shared ledger file and every process's clock reads
+ * them, so all processes keep one run clock: a provisional begin (`b <ns>`), then the begin it
+ * settles on (`s <ns>`), taken only after `b` is in the file, then the end (`e <ns>`).
+ *
+ * Every process reads the instant first and the ledger second, so a mark it has not seen yet
+ * carries an instant after its reading (`s`) or makes it read more held time than the full ledger
+ * (`b` alone, a missing `e`). Any process's reading is therefore at most the supervisor's own,
+ * whose ledger is always complete, at the same instant: a child's `at` never passes the `t` the
+ * collector stamps after receiving it.
+ * @param {string} file the hold ledger, shared by every process of the run; the supervisor is its
+ *   only writer
  * @returns {void}
  */
 function holdAtRealRate(file) {
@@ -375,11 +383,13 @@ function holdAtRealRate(file) {
       for (const line of lines) {
         const [mark, ns] = line.split(' ')
         if (mark === 'b') holds.push({ from: BigInt(ns), to: null })
+        else if (mark === 's') holds.at(-1).from = BigInt(ns)
         else holds.at(-1).to = BigInt(ns)
       }
     }
   }
   MonotonicClock.raw = () => {
+    // The instant before the ledger: see the invariant above.
     const now = process.hrtime.bigint()
     read()
     let held = 0n
@@ -388,7 +398,6 @@ function holdAtRealRate(file) {
       if (end > from) held += end - from
     }
     const ns = anchor + (now - anchor) * BigInt(rate) - held * BigInt(rate - 1)
-    // A hold's mark lands a moment after its instant, so a reading in between can run ahead.
     last = Math.max(last, Number(ns) / 1e6)
     return last
   }
@@ -396,7 +405,10 @@ function holdAtRealRate(file) {
   const mark = (kind) => fs.appendFileSync(fd, `${kind} ${process.hrtime.bigint()}\n`)
   const hold = Scheduler.prototype.hold
   Scheduler.prototype.hold = function (work) {
-    if (depth++ === 0) mark('b')
+    if (depth++ === 0) {
+      mark('b')
+      mark('s')
+    }
     const release = () => {
       if (--depth === 0) mark('e')
     }
