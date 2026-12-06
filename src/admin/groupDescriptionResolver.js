@@ -35,7 +35,7 @@ class GroupDescriptionResolver {
     this.consumer = { ...consumer, ready: new Map() }
     this.classic = { ...classic, ready: new Map() }
     this.flushHandle = null
-    this.routes = new CoordinatorRoutes(cluster, { fence: operation, byNode: true })
+    this.routes = new CoordinatorRoutes(cluster, { fence: operation })
     this.scope.own(() => {
       clearImmediate(this.flushHandle)
       this.consumer.ready.clear()
@@ -67,7 +67,7 @@ class GroupDescriptionResolver {
   }
 
   /**
-   * Resolves one wire id. A classic fallback starts a fresh budget and retains the route by node id.
+   * Resolves one wire id. A classic fallback starts a fresh budget and keeps the id's coordinator binding.
    * @param {object} entry call-owned state for one wire id
    * @returns {Promise<object|undefined>} the chosen row and its API, if a row was returned
    */

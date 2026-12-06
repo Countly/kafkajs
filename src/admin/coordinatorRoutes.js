@@ -1,44 +1,39 @@
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const CoordinatorLookup = require('../consumer/coordinatorLookup')
-const { KafkaJSConnectionError, KafkaJSRequestTimeoutError } = require('../errors')
+const losesCoordinator = require('../cluster/coordinatorLoss')
+const { KafkaJSConnectionError } = require('../errors')
 
 /**
  * @typedef {object} CoordinatorRoute
  * @property {string} key group id or transactional id
- * @property {object|null} binding the coordinator binding the request is fenced to (lease path)
+ * @property {object} binding the coordinator binding the request is fenced to
  * @property {object} broker the coordinator Broker the request is sent on
- * @property {object|number} target identity of the physical destination; routes with the same
+ * @property {object} target the physical transport behind the binding; routes with the same
  *   target can share one request
  */
 
 /**
  * The coordinator routes of one admin call, for one coordinator type.
  *
- * On a real cluster each key owns one coordinator lease from its first lookup until `releaseAll`,
- * so a group or transaction keeps its binding through every retry of the call. Requests are
- * grouped by the physical transport behind each binding, never by node id, so two keys whose
- * coordinators share an id but listen on different ports get separate requests. Every send is
- * fenced to the binding it was grouped under: when a key moves before the frame is written, the
- * request is refused unwritten with the registry's retriable `KafkaJSConnectionError`, which
- * `bindingMoved` recognizes, and the next lookup returns the key's current binding without asking
- * the cluster. A cluster without the lease API (a test double) keeps the plain
- * `findGroupCoordinator` route.
+ * Each key owns one coordinator lease from its first lookup until `releaseAll`, so a group or
+ * transaction keeps its binding through every retry of the call. Requests are grouped by the
+ * physical transport behind each binding, never by node id, so two keys whose coordinators share
+ * an id but listen on different ports get separate requests. Every send is fenced to the binding
+ * it was grouped under: when a key moves before the frame is written, the request is refused
+ * unwritten with the registry's retriable `KafkaJSConnectionError`, which `bindingMoved`
+ * recognizes, and the next lookup returns the key's current binding without asking the cluster.
  */
 class CoordinatorRoutes {
   #cluster
   #coordinatorType
   #fence
-  #byNode
-  #leased
   /** @type {WeakSet<Error>} connection failures of a request whose binding had moved */
   #moved = new WeakSet()
-  /** @type {Map<string, object>} lease per key (lease path) */
+  /** @type {Map<string, object>} lease per key */
   #leases = new Map()
-  /** @type {Map<string, CoordinatorRoute>} route per key until relocated (plain path) */
-  #found = new Map()
-  /** @type {Map<string, object>} binding each key was last located on (lease path) */
+  /** @type {Map<string, object>} binding each key was last located on */
   #bound = new Map()
-  /** @type {Set<string>} keys whose next lookup must discover again (lease path) */
+  /** @type {Set<string>} keys whose next lookup must discover again */
   #stale = new Set()
 
   /**
@@ -46,39 +41,21 @@ class CoordinatorRoutes {
    * @param {object} [options]
    * @param {number} [options.coordinatorType=0] GROUP (0) or TRANSACTION (1)
    * @param {object} [options.fence] the consumer operation that owns the call, if any
-   * @param {boolean} [options.byNode=false] legacy path only: group by node id and dispatch
-   *   through the pool's current broker for that id
    */
-  constructor(cluster, { coordinatorType = COORDINATOR_TYPES.GROUP, fence, byNode = false } = {}) {
+  constructor(cluster, { coordinatorType = COORDINATOR_TYPES.GROUP, fence } = {}) {
     this.#cluster = cluster
     this.#coordinatorType = coordinatorType
     this.#fence = fence
-    this.#byNode = byNode
-    this.#leased = CoordinatorLookup.hasLeaseApi(cluster)
   }
 
   /**
-   * Finds the key's coordinator: once per call until `relocate`. On the lease path every call
-   * returns the key's current binding, which another owner of the same key may have moved.
+   * Finds the key's coordinator. Every call returns the key's current binding, which another owner
+   * of the same key may have moved.
    * @param {string} key
    * @returns {Promise<CoordinatorRoute>}
    * @throws {Error} discovery failure, the call's deadline or the owning operation's refusal
    */
   async locate(key) {
-    if (!this.#leased) {
-      const found = this.#found.get(key)
-      if (found) return found
-      const broker = await this.#cluster.findGroupCoordinator({
-        groupId: key,
-        ...(this.#coordinatorType !== COORDINATOR_TYPES.GROUP && {
-          coordinatorType: this.#coordinatorType,
-        }),
-        ...(this.#fence && { fence: this.#fence }),
-      })
-      const route = { key, binding: null, broker, target: this.#byNode ? broker.nodeId : broker }
-      this.#found.set(key, route)
-      return route
-    }
     let lease = this.#leases.get(key)
     if (!lease) {
       lease = this.#cluster.acquireCoordinatorLease({
@@ -103,20 +80,18 @@ class CoordinatorRoutes {
    * @returns {void}
    */
   relocate(key) {
-    this.#found.delete(key)
     const lease = this.#leases.get(key)
     if (lease && lease.binding === this.#bound.get(key)) this.#stale.add(key)
   }
 
   /**
-   * Sends one request for routes that share a target. On the lease path the request carries every
-   * route's binding and is refused unwritten when any of them is no longer current. That refusal,
-   * and a connection failure after a key moved, reject unchanged and are recognized by
-   * `bindingMoved`; the next `locate` returns each key's current binding, so no relocation is
-   * needed. Any other connection failure, request timeout or failed setup (the transport is left
-   * unconnected) invalidates the routes' bindings, so the next `locate` discovers the coordinator
-   * again, and rejects unchanged. A written mutation with no answer still rejects with
-   * `KafkaJSUnknownOutcomeError` and is never resent.
+   * Sends one request for routes that share a target. The request carries every route's binding
+   * and is refused unwritten when any of them is no longer current. That refusal, and a connection
+   * failure after a key moved, reject unchanged and are recognized by `bindingMoved`; the next
+   * `locate` returns each key's current binding. Any other error that loses the coordinator (a
+   * connection failure, a request timeout, NOT_COORDINATOR or COORDINATOR_NOT_AVAILABLE) drops the
+   * routes' bindings, so the next `locate` discovers again, and rejects unchanged. A written
+   * mutation with no answer still rejects with `KafkaJSUnknownOutcomeError` and is never resent.
    * @template T
    * @param {CoordinatorRoute[]} routes nonempty, all with the same target
    * @param {(broker: object) => Promise<T>} work the request
@@ -124,13 +99,6 @@ class CoordinatorRoutes {
    * @throws {Error} the request's failure, unchanged
    */
   async send(routes, work) {
-    if (!this.#leased) {
-      const [{ broker, target }] = routes
-      if (this.#byNode) {
-        return this.#cluster.withCoordinatorBroker(target, work, { fence: this.#fence })
-      }
-      return work(broker)
-    }
     const entries = routes.map(({ key, binding }) => ({ lease: this.#leases.get(key), binding }))
     try {
       return await this.#withFence((fence) =>
@@ -147,15 +115,9 @@ class CoordinatorRoutes {
         routes.some(({ binding }) => !binding.active)
       ) {
         this.#moved.add(error)
-        throw error
-      }
-      if (
-        error instanceof KafkaJSConnectionError ||
-        error instanceof KafkaJSRequestTimeoutError ||
-        !routes[0].broker.isConnected()
-      ) {
-        for (const { key, binding } of routes) {
-          this.#cluster.invalidateCoordinatorBinding(this.#leases.get(key), binding, error)
+      } else if (losesCoordinator(error)) {
+        for (const { lease, binding } of entries) {
+          this.#cluster.invalidateCoordinatorBinding(lease, binding, error)
         }
       }
       throw error
@@ -179,7 +141,6 @@ class CoordinatorRoutes {
    * @returns {void}
    */
   releaseAll() {
-    this.#found.clear()
     this.#bound.clear()
     this.#stale.clear()
     const leases = [...this.#leases.values()]

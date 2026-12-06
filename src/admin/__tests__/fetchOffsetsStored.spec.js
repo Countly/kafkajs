@@ -1,5 +1,6 @@
 const createAdmin = require('..')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 const GROUP = 'test-group'
@@ -21,12 +22,12 @@ describe('Admin > fetchOffsets > stored offsets', () => {
         ],
       }),
     }
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: async () => coordinator,
       addTargetTopic: async () => {},
       refreshMetadataIfNecessary: async () => {},
       findTopicPartitionMetadata: () => [{ partitionId: 0 }],
-    }
+    })
     return createAdmin({ cluster, logger: newLogger(), retry: { retries: 0 } })
   }
 

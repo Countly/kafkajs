@@ -9,19 +9,20 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 /** Makes one isolated public admin. @returns {object} fixture @throws {Error} invalid dependencies. */
 const fixture = () => {
   const broker = {
     initProducerId: jest.fn(async () => ({ producerId: '9007199254740993', producerEpoch: 8 })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     addTargetTopic: jest.fn(async () => {}),
     refreshMetadata: jest.fn(async () => {}),
     findLeaderForPartitions: jest.fn((_topic, parts) => ({ 1: parts })),
     findBroker: jest.fn(async () => broker),
     findGroupCoordinator: jest.fn(async () => broker),
-  }
+  })
   const logger = createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} })
   return { broker, cluster, admin: createAdmin({ logger, cluster, retry }) }
 }

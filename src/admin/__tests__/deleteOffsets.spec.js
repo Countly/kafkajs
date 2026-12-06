@@ -5,6 +5,7 @@ const {
   KafkaJSServerDoesNotSupportApiKey,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const topics = [{ topic: 't', partitions: [0, 1] }]
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
@@ -24,7 +25,7 @@ describe('delete group offsets', () => {
         ],
       })),
     }
-    const cluster = { findGroupCoordinator: jest.fn(async () => broker) }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => broker) })
     const result = await createAdmin({ cluster, logger, retry }).deleteOffsets({
       groupId: 'g',
       topics,
@@ -39,7 +40,7 @@ describe('delete group offsets', () => {
   })
   it.each([30, 69, 24, 68])('throws group refusal %i', async (errorCode) => {
     const broker = { offsetDelete: async () => ({ errorCode, topics: [] }) }
-    const cluster = { findGroupCoordinator: async () => broker }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: async () => broker })
     await expect(
       createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId: 'g', topics })
     ).rejects.toMatchObject({ name: 'KafkaJSProtocolError', code: errorCode })
@@ -50,7 +51,7 @@ describe('delete group offsets', () => {
         throw createErrorFromCode(30)
       }),
     }
-    const cluster = { findGroupCoordinator: async () => broker }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: async () => broker })
     await expect(
       createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId: 'g', topics })
     ).rejects.toMatchObject({ name: 'KafkaJSProtocolError', code: 30 })
@@ -63,7 +64,7 @@ describe('delete group offsets', () => {
         throw new KafkaJSError('request failed', { retriable: true, cause: unsupported })
       }),
     }
-    const cluster = { findGroupCoordinator: async () => broker }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: async () => broker })
     await expect(
       createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId: 'g', topics })
     ).rejects.toMatchObject({
@@ -93,9 +94,9 @@ describe('delete group offsets', () => {
         topics: [{ topic: 't', partitions: [{ partition: 1, errorCode: 0 }] }],
       })),
     }
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second),
-    }
+    })
     const result = await createAdmin({ cluster, logger, retry }).deleteOffsets({
       groupId: 'g',
       topics,
@@ -106,7 +107,7 @@ describe('delete group offsets', () => {
     expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
   })
   it.each(['', null, 'bad\0name'])('refuses invalid group %p before discovery', async (groupId) => {
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     await expect(
       createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId, topics })
     ).rejects.toBeInstanceOf(KafkaJSInvalidConfigurationError)
@@ -194,7 +195,7 @@ describe('offset deletion validation and exhaustion', () => {
     })),
     { groupId: 'g', topics: [{ topic: 't', partitions: [0, 0] }] },
   ])('refuses invalid selection %p without discovery', async (options) => {
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     await expect(
       createAdmin({ cluster, logger, retry }).deleteOffsets(options)
     ).rejects.toBeInstanceOf(KafkaJSInvalidConfigurationError)
@@ -218,7 +219,7 @@ describe('offset deletion validation and exhaustion', () => {
     const result = await createAdmin({
       logger,
       retry: { retries: 0 },
-      cluster: { findGroupCoordinator: async () => coordinator },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => coordinator }),
     }).deleteOffsets({ groupId: 'g', topics: [{ topic: 't', partitions: [0, 2147483647] }] })
     expect(result.topics[0].partitions.map((p) => p.errorCode)).toEqual([0, 14])
     expect(coordinator.offsetDelete).toHaveBeenCalledTimes(1)
@@ -271,9 +272,9 @@ describe('offset invocation ownership', () => {
         offsetFetch: send,
         lookupRequestWithMax: () => () => ({ request: { apiVersion: 9 } }),
       }
-      const cluster = {
+      const cluster = withCoordinatorLeases({
         findGroupCoordinator: jest.fn(async () => (stage === 'lookup' ? held : target)),
-      }
+      })
       const admin = createAdmin({
         logger,
         cluster,
@@ -287,7 +288,7 @@ describe('offset invocation ownership', () => {
         (value) => ({ value }),
         (error) => ({ error })
       )
-      for (let i = 0; i < 60; i++) await Promise.resolve()
+      for (let i = 0; i < 120; i++) await Promise.resolve()
       const calls = send.mock.calls.length
       if (withheld) {
         jest.setSystemTime(Date.now() + 11)
@@ -312,13 +313,13 @@ describe('offset invocation ownership', () => {
       expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       const peer = createAdmin({
         logger,
-        cluster: {
+        cluster: withCoordinatorLeases({
           findGroupCoordinator: async () => ({
             ...target,
             offsetDelete: async () => success,
             offsetFetch: async () => success,
           }),
-        },
+        }),
         retry,
       })
       await expect(peer[method](options)).resolves.toBeDefined()
@@ -377,7 +378,7 @@ describe('offset queue deadline isolation', () => {
       }
       const admin = createAdmin({
         logger,
-        cluster: { findGroupCoordinator: async () => target },
+        cluster: withCoordinatorLeases({ findGroupCoordinator: async () => target }),
         retry,
       })
       const options =
@@ -389,7 +390,7 @@ describe('offset queue deadline isolation', () => {
         (error) => ({ error })
       )
       try {
-        for (let i = 0; i < 60; i++) await Promise.resolve()
+        for (let i = 0; i < 120; i++) await Promise.resolve()
         expect(queue.pending).toHaveLength(2)
         if (withheld) {
           now.mockReturnValue(6)

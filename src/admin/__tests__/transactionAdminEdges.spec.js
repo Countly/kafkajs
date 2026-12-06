@@ -6,13 +6,14 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSTimeout,
 } = require('../../errors')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 
 /** Builds a brokerless public admin. @param {object} [overrides] cluster routes @returns {object} fixture */
 const fixture = (overrides = {}) => {
   const broker = { nodeId: 1 }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     addTargetTopic: jest.fn(async () => {}),
     refreshMetadata: jest.fn(async () => {}),
     findBroker: jest.fn(async () => broker),
@@ -20,7 +21,7 @@ const fixture = (overrides = {}) => {
     findGroupCoordinator: jest.fn(async () => broker),
     brokerPool: { brokers: { 1: broker } },
     ...overrides,
-  }
+  })
   const logger = createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} })
   return { broker, cluster, admin: createAdmin({ logger, cluster, retry }) }
 }

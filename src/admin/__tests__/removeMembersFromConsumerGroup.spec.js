@@ -2,6 +2,7 @@ const createAdmin = require('../index')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 
 const GROUP = 'test-group'
 const DEFAULT_REASON = 'member was removed by an admin'
@@ -60,10 +61,9 @@ const build = ({ members, leaveGroup, group, classic, noRows = false } = {}) => 
           ],
     })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => coordinator),
-    withCoordinatorBroker: (_nodeId, work) => work(coordinator),
-  }
+  })
 
   return {
     admin: createAdmin({ logger: newLogger(), retry: RETRY, cluster }),

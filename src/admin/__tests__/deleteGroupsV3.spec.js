@@ -4,6 +4,7 @@ const { KafkaJSDeleteGroupsError, KafkaJSProtocolError, KafkaJSTimeout } = requi
 const { createErrorFromCode } = require('../../protocol/error')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 
 const response = (version, caseId) =>
   require(
@@ -34,11 +35,11 @@ describe('Admin > deleteGroups > the per-group message of DeleteGroups v3', () =
     return createAdmin({
       logger: newLogger(),
       retry,
-      cluster: {
+      cluster: withCoordinatorLeases({
         refreshMetadata: async () => {},
         findGroupCoordinator: async () => harness.broker,
         targetTopics: new Set(),
-      },
+      }),
     })
   }
 
@@ -152,7 +153,11 @@ describe('Admin > deleteGroups > a coordinator retry', () => {
     const admin = createAdmin({
       logger: newLogger(),
       retry,
-      cluster: { refreshMetadata: jest.fn(), findGroupCoordinator, targetTopics: new Set() },
+      cluster: withCoordinatorLeases({
+        refreshMetadata: jest.fn(),
+        findGroupCoordinator,
+        targetTopics: new Set(),
+      }),
     })
     return { admin, routed: () => findGroupCoordinator.mock.calls.map(([{ groupId }]) => groupId) }
   }
@@ -291,13 +296,13 @@ describe('Admin > deleteGroups > a deadline that has passed', () => {
         nodeId: 1,
         deleteGroups: jest.fn(() => (heldCall === 'deleteGroups' ? gate.promise : answer)),
       }
-      const cluster = {
+      const cluster = withCoordinatorLeases({
         refreshMetadata: jest.fn(async () => {}),
         findGroupCoordinator: jest.fn(() =>
           heldCall === 'findGroupCoordinator' ? gate.promise : broker
         ),
         targetTopics: new Set(),
-      }
+      })
       const admin = createAdmin({
         logger,
         cluster,

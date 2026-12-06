@@ -445,8 +445,8 @@ class ShareGroups {
 
   /**
    * Runs one describe attempt over the still-pending ids, one request per coordinator node.
-   * Rows asking to be retried carry `retryCoordinator`; a first 15/16, answered or thrown by a
-   * request, also drops that id's route. A lookup or request that fails with 14/15/16 leaves only
+   * Rows asking to be retried carry `retryCoordinator`; a first answered 15/16 also drops that id's
+   * route, and a thrown 15/16 drops the route of every id in its request each time. A lookup or request that fails with 14/15/16 leaves only
    * its own ids unresolved: every other group's row, from any batch, is returned so it is never
    * resent.
    * @param {Array<{groupId: string}>} pending ids not yet settled
