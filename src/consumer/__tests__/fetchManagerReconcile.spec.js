@@ -31,8 +31,9 @@ class Rig {
   /**
    * @param {number[]} nodeIds the node ids the fake cluster advertises first
    * @param {(batch: object) => Promise<void>} [handler]
+   * @param {(nodeId: number) => void} [onRetire]
    */
-  constructor(nodeIds, handler = async () => {}) {
+  constructor(nodeIds, handler = async () => {}, onRetire) {
     this.nodeIds = nodeIds
     /** @type {object[]} what the manager logged under its namespace */
     this.messages = []
@@ -64,6 +65,7 @@ class Rig {
       logger,
       getNodeIds: () => [...this.nodeIds],
       fetch: (nodeId) => this.fetch(nodeId),
+      onRetire,
       handler,
       concurrency: 1,
     })
@@ -427,6 +429,28 @@ describe('Consumer > FetchManager reconciliation', () => {
     rig.answer(2)
     await settle()
     await expect(rig.running).rejects.toBe(boom)
+  })
+
+  it('retires a node that left while the manager was stopped when it starts again', async () => {
+    const retired = []
+    rig = new Rig([1, 2], undefined, (nodeId) => retired.push(nodeId))
+    await rig.start()
+
+    const stopping = rig.manager.stop()
+    rig.answer(1)
+    rig.answer(2)
+    await stopping
+    await rig.running
+    expect(retired).toEqual([1, 2])
+
+    retired.length = 0
+    rig.nodeIds = [1]
+    await rig.start()
+
+    expect(retired).toEqual([2])
+    expect(rig.logged('Fetcher started')).toEqual([1, 2, 1])
+    expect(rig.manager.getFetchers()).toHaveLength(1)
+    expect(rig.count(2)).toBe(1)
   })
 
   it('rejects at start when the cluster advertises no node', async () => {

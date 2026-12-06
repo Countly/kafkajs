@@ -4135,6 +4135,93 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
 
+  test('follows the superseding winner when the coordinator dial of a superseded attempt fails', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+        { id: 3, host: '127.0.0.1', port: 9094 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+        { nodeId: 3, host: '127.0.0.1', port: 9094, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 3, port: 9094 })
+    )
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    // A learns node 3 and is held while it dials the coordinator.
+    scripted.blackhole(3)
+    mockPeerOrder = () => ['1', '2', '3']
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const { slot } = lease
+    let settledA = false
+    const resolveA = cluster.resolveCoordinator(lease).catch((error) => error)
+    resolveA.then(() => {
+      settledA = true
+    })
+    for (let turn = 0; turn < 50 && scripted.heldDialsTo(3) === 0; turn += 1) {
+      await flushMicrotasks(1)
+    }
+    expect(scripted.heldDialsTo(3)).toBe(1)
+    const attemptA = slot.writtenAttempt
+    expect(attemptA).toBeTruthy()
+
+    // A forced B writes its probe, so A is superseded while A's dial is still held.
+    mockPeerOrder = () => ['2', '1', '3']
+    const gateB = schedule.hold({ api: 'FindCoordinator', node: 2 })
+    const resolveB = cluster.resolveCoordinator(lease, { force: true }).catch((error) => error)
+    await gateB.arrived()
+    const attemptB = slot.writtenAttempt
+    expect(attemptB).not.toBe(attemptA)
+    expect(attemptA.supersededBy).toBe(attemptB)
+
+    // A's dial now fails: A follows B instead of failing with its own setup error.
+    const heldDial = scripted.heldDials.find(
+      ({ node, socket }) => node.id === 3 && !socket.destroyed
+    )
+    expect(heldDial).toBeTruthy()
+    heldDial.socket.emit(
+      'error',
+      Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+    )
+    heldDial.socket.destroy()
+    await flushMicrotasks()
+    expect(settledA).toBe(false)
+
+    gateB.release(coordinatorEntry({ key: GROUP_G, nodeId: 2, port: 9093 }))
+    const [bindingA, bindingB] = await Promise.all([resolveA, resolveB])
+
+    expect(bindingA).toBe(bindingB)
+    expect(bindingA).toMatchObject({ nodeId: 2, host: '127.0.0.1', port: 9093, active: true })
+    expect(lease.binding).toBe(bindingA)
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9094 })).toBe(1)
+    expect(slot.activeAttempts.size).toBe(0)
+
+    lease.release()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+  })
+
   test('revokes only the unwritten probe of an abandoned discovery attempt and leaves a written or finished probe alone', async () => {
     const GROUP_WRITTEN = 'group-written-probe'
     const GROUP_PAST_PROBE = 'group-past-probe'

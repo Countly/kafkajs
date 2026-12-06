@@ -13,6 +13,7 @@ const {
   topError,
 } = require('../../../../testHelpers/shareHarness')
 const { ConsumerOperation } = require('../../groupProtocol/interface')
+const { requests } = require('../../../protocol/requests')
 const { KafkaJSShareAcknowledgementError } = require('../../../errors')
 const { ShareSession } = require('../shareSession')
 
@@ -62,6 +63,25 @@ describe('serialized share session object', () => {
       expect(final.session.refusal(final.session.token)).toBeInstanceOf(Error)
       expect(final.onReset).not.toHaveBeenCalled()
     }
+  })
+
+  test.each([
+    ['an ordinary ShareFetch answer', 78, 'ShareFetch', {}],
+    ['a final ShareAcknowledge answer', 79, 'ShareAcknowledge', { epoch: -1 }],
+  ])('a code 35 on %s carries the ranges of the answering broker', (_, apiKey, name, extra) => {
+    const { session } = unit()
+    const client = requests[name].versions.map(Number)
+    const policy = session.apply(
+      request(session, apiKey, extra),
+      { errorCode: 35 },
+      { [apiKey]: { minVersion: 2, maxVersion: 3 } }
+    )
+    expect(policy.error).toMatchObject({
+      reason: 'refused-by-broker',
+      apiKey,
+      brokerRange: [2, 3],
+      clientRange: [Math.min(...client), Math.max(...client)],
+    })
   })
 
   test('a held answer prevents a second request and builders are lazy', async () => {

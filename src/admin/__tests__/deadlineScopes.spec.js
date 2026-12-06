@@ -8,7 +8,9 @@ const {
   currentDeadline,
   retrierOf,
   waitForOf,
+  waitOf,
   withConsumerOperation,
+  withDiscoveryScope,
   wrapAdmin,
 } = require('../deadline')
 
@@ -214,6 +216,45 @@ describe('admin invocation scopes', () => {
       expect(predicate).toHaveBeenCalledTimes(1)
       gate.resolve()
       await run
+    })
+  })
+
+  describe('withDiscoveryScope', () => {
+    /**
+     * Builds an owner scope whose refusal can be switched on by the test.
+     * @returns {{ scope: object, refuse: (error: Error) => void }} scope and its refusal switch
+     */
+    const ownerOf = () => {
+      let refusal = null
+      return {
+        scope: { guard: () => refusal, own: () => () => {}, delay: () => Promise.resolve() },
+        refuse: (error) => {
+          refusal = error
+        },
+      }
+    }
+
+    test('a failure of the work with no refusal rejects with that same error', async () => {
+      const failure = new Error('work failed')
+      const { scope } = ownerOf()
+
+      const result = withDiscoveryScope(scope, () => waitOf(() => Promise.reject(failure)))
+
+      await expect(result).rejects.toBe(failure)
+    })
+
+    test('a refusal that arrives before the work fails rejects with the refusal instead', async () => {
+      const closed = new Error('owner cancelled')
+      const { scope, refuse } = ownerOf()
+
+      const result = withDiscoveryScope(scope, () =>
+        waitOf(() => {
+          refuse(closed)
+          return Promise.reject(new Error('work failed'))
+        })
+      )
+
+      await expect(result).rejects.toBe(closed)
     })
   })
 

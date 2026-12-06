@@ -16,8 +16,15 @@ const { KafkaJSSASLAuthenticationError } = require('../../errors')
 const { failureDetail, trustedError } = require('./failure')
 const { providerFailure } = require('./providerFailure')
 
-/** The token separator of the wire message: a token holding it could smuggle in extensions. */
-const SEPARATOR = '\u0001'
+/**
+ * The `b64token` grammar of RFC 6750 section 2.1, the form a bearer token must take. The broker
+ * applies the same rule to the `auth` value of the client's first message (`AUTH_PATTERN` in Kafka's
+ * `OAuthBearerClientInitialResponse`) and answers anything else with an opaque failure. The grammar
+ * is ASCII only and excludes the token separator of the wire message, so a token that matches
+ * cannot smuggle in extensions. `$` without the `m` flag matches only at the end of the input, so a
+ * trailing line break is refused.
+ */
+const B64TOKEN = /^[-_~+/.a-zA-Z0-9]+=*$/
 
 /**
  * Calls the provider and copies what it returned, so nothing of the supplier's objects is used
@@ -26,7 +33,8 @@ const SEPARATOR = '\u0001'
  * @param {Function} oauthBearerProvider the application's token provider
  * @returns {Promise<{ value: string, extensions: Object<string, string> }>} the checked token
  * @throws {KafkaJSSASLAuthenticationError} for a provider failure retrying cannot cure, a token
- *   without a usable value, or an extension that breaks the Java client's rules
+ *   without a string value, a value outside the RFC 6750 `b64token` grammar (the text never holds
+ *   the value), or an extension that breaks the Java client's rules
  * @throws {KafkaJSOAuthBearerProviderError} for any other provider failure
  */
 const acquireToken = async (oauthBearerProvider) => {
@@ -38,8 +46,13 @@ const acquireToken = async (oauthBearerProvider) => {
   } catch (e) {
     throw providerFailure(e)
   }
-  if (token === null || typeof token.value !== 'string' || token.value.includes(SEPARATOR)) {
+  if (token === null || typeof token.value !== 'string') {
     throw new KafkaJSSASLAuthenticationError('SASL OAUTHBEARER: Invalid OAuth bearer token')
+  }
+  if (!B64TOKEN.test(token.value)) {
+    throw new KafkaJSSASLAuthenticationError(
+      'SASL OAUTHBEARER: the token value is not an RFC 6750 b64token (letters, digits and -._~+/, then optional =)'
+    )
   }
   return { value: token.value, extensions: validateExtensions(token.extensions) }
 }

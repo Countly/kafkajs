@@ -3423,11 +3423,25 @@ export class KafkaJSShareGroupsNotSupportedError extends KafkaJSServerDoesNotSup
   readonly reason: ShareGroupsNotSupportedReason
   /** The finalized level of `share.version` when the broker reported one, else `null`. */
   readonly shareVersion: number | null
+  /**
+   * The versions the broker advertised for `apiName`, as `[min, max]`, read from its cached versions
+   * when the error is built; for a runtime answer (`refused-by-broker`) it is the range that answer
+   * contradicted. `null` when the broker
+   * did not advertise the API or no ranges were cached.
+   */
+  readonly brokerRange: [number, number] | null
+  /**
+   * The versions this client implements for `apiName`, as `[min, max]`. Set for every refusal the
+   * client raises, a runtime answer included; `null` only for an error built by hand without it.
+   */
+  readonly clientRange: [number, number] | null
   constructor(
     e: Error | string,
     metadata: KafkaJSServerDoesNotSupportApiKeyMetadata & {
       reason: ShareGroupsNotSupportedReason
       shareVersion?: number | null
+      brokerRange?: [number, number] | null
+      clientRange?: [number, number] | null
     }
   )
 }

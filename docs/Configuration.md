@@ -189,7 +189,10 @@ async function that is used to return the OAuth bearer token.
 
 The OAuth bearer token must be an object with properties value and
 (optionally) extensions, that will be sent during the SASL/OAUTHBEARER
-request. Extension keys must be ASCII letters (`auth` is reserved) and values
+request. The value must match the RFC 6750 `b64token` grammar,
+`[-_~+/.a-zA-Z0-9]+=*` (the bare token, without a `Bearer ` prefix); anything
+else fails the login before it is sent with a non-retriable
+`KafkaJSSASLAuthenticationError` that never holds the value. Extension keys must be ASCII letters (`auth` is reserved) and values
 non-empty strings of printable ASCII, space, tab, carriage return and line
 feed; anything else fails the login before it is sent, naming a key only when
 it is made of letters and never a value. The shipped helpers apply the same

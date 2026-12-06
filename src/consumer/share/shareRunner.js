@@ -3,6 +3,7 @@ const { requests } = require('../../protocol/requests')
 const createRetry = require('../../retry')
 const { ConsumerOperation } = require('../groupProtocol/interface')
 const shareCapability = require('./shareCapability')
+const { capabilityRefusal } = require('./shareRefusal')
 const { ShareRun, handlerRunIdentity, outsideHandler } = require('./shareRun')
 const { ShareHandlerCall } = require('./shareHandlerCall')
 const { ShareCloseEpisode } = require('./shareCloseEpisode')
@@ -191,11 +192,7 @@ class ShareRunner {
       implemented: IMPLEMENTED,
       required,
     })
-    if (!verdict.ok)
-      throw new KafkaJSShareGroupsNotSupportedError(
-        `Share groups refused: ${verdict.reason}`,
-        verdict
-      )
+    if (!verdict.ok) throw capabilityRefusal(verdict)
   }
 
   /**

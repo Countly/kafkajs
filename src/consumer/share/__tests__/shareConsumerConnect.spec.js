@@ -1,5 +1,7 @@
 const Cluster = require('../../../cluster')
 const BrokerPool = require('../../../cluster/brokerPool')
+const apiKeys = require('../../../protocol/requests/apiKeys')
+const { requests } = require('../../../protocol/requests')
 const { ShareRun } = require('../shareRun')
 const { TelemetryFactory } = require('../../../telemetry/factory')
 const { LEVELS: logLevel } = require('../../../loggers')
@@ -165,6 +167,62 @@ describe('public share connection contract', () => {
     await expect(open().consumer.connect()).resolves.toBeUndefined()
   })
 
+  test('a connect refusal names the API, both version ranges and its feature level', async () => {
+    const implemented = (name) => {
+      const versions = requests[name].versions.map(Number)
+      return [Math.min(...versions), Math.max(...versions)]
+    }
+    const span = ([min, max]) => `v${min}-v${max}`
+
+    const missing = open({ profile: 'default' })
+    const absent = await missing.consumer.connect().catch((e) => e)
+    expect(absent).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+    expect(absent).toMatchObject({
+      reason: 'api-not-advertised',
+      apiName: 'ShareGroupHeartbeat',
+      brokerRange: null,
+      clientRange: implemented('ShareGroupHeartbeat'),
+    })
+    expect(absent.message).toBe(
+      'Share groups refused: api-not-advertised; ShareGroupHeartbeat: client implements ' +
+        `${span(implemented('ShareGroupHeartbeat'))}, broker supports no version`
+    )
+
+    const preview = open({ advertise: { ShareFetch: [1, 1] } })
+    const outside = await preview.consumer.connect().catch((e) => e)
+    expect(outside).toMatchObject({
+      reason: 'api-version-range',
+      apiName: 'ShareFetch',
+      brokerRange: [1, 1],
+      clientRange: implemented('ShareFetch'),
+    })
+    expect(outside.message).toBe(
+      'Share groups refused: api-version-range; ShareFetch: client implements ' +
+        `${span(implemented('ShareFetch'))}, broker supports v1-v1`
+    )
+
+    const disabled = open()
+    advertise(disabled, {
+      finalizedFeatures: [{ name: 'share.version', minVersionLevel: 0, maxVersionLevel: 0 }],
+    })
+    const [heartbeat] = disabled.cluster
+      .apiVersionsTable()
+      .filter(({ apiKey }) => apiKey === apiKeys.ShareGroupHeartbeat)
+    const off = await disabled.consumer.connect().catch((e) => e)
+    expect(off).toMatchObject({
+      reason: 'feature-disabled',
+      apiName: 'ShareGroupHeartbeat',
+      shareVersion: 0,
+      brokerRange: [heartbeat.minVersion, heartbeat.maxVersion],
+      clientRange: implemented('ShareGroupHeartbeat'),
+    })
+    expect(off.message).toBe(
+      'Share groups refused: feature-disabled; ShareGroupHeartbeat: client implements ' +
+        `${span(implemented('ShareGroupHeartbeat'))}, broker supports ` +
+        `${span([heartbeat.minVersion, heartbeat.maxVersion])}; share.version level 0`
+    )
+  })
+
   test('defers unknown finalized features to the runtime answer', async () => {
     const restartOnFailure = jest.fn(async () => true)
     const h = open({ share: { retry: { restartOnFailure } } })
@@ -175,6 +233,21 @@ describe('public share connection contract', () => {
     const error = await run(h).catch((e) => e)
     expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(error).toMatchObject({ reason: 'refused-by-broker', apiKey: 76 })
+    const advertisedOf = (client, apiKey) => {
+      const [row] = client.cluster.apiVersionsTable().filter((entry) => entry.apiKey === apiKey)
+      return [row.minVersion, row.maxVersion]
+    }
+    const implementedOf = (name) => {
+      const versions = requests[name].versions.map(Number)
+      return [Math.min(...versions), Math.max(...versions)]
+    }
+    expect(error.brokerRange).toEqual(advertisedOf(h, 76))
+    expect(error.clientRange).toEqual(implementedOf('ShareGroupHeartbeat'))
+    expect(error.message).toBe(
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+        `v${implementedOf('ShareGroupHeartbeat').join('-v')}, broker supports ` +
+        `v${advertisedOf(h, 76).join('-v')}`
+    )
     await until(() => seen.crashes.length === 1, 'the crash event')
     expect(seen.crashes[0].error).toBe(error)
     expect(seen.crashes[0].restart).toBe(false)
@@ -190,6 +263,8 @@ describe('public share connection contract', () => {
     await until(() => second.crashes.length === 1, 'the fetch crash event')
     expect(second.crashes[0].error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(second.crashes[0].error).toMatchObject({ reason: 'refused-by-broker', apiKey: 78 })
+    expect(second.crashes[0].error.brokerRange).toEqual(advertisedOf(fetching, 78))
+    expect(second.crashes[0].error.clientRange).toEqual(implementedOf('ShareFetch'))
     expect(second.crashes[0].restart).toBe(false)
   })
 
@@ -238,7 +313,19 @@ describe('public share connection contract', () => {
     await until(() => seen.crashes.length === 1, 'the unsupported leader crash')
     expect(seen.crashes).toHaveLength(1)
     expect(seen.crashes[0].error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
-    expect(seen.crashes[0].error).toMatchObject({ reason: 'api-not-advertised', apiKey: 78 })
+    const fetchVersions = requests.ShareFetch.versions.map(Number)
+    const fetchRange = [Math.min(...fetchVersions), Math.max(...fetchVersions)]
+    expect(seen.crashes[0].error).toMatchObject({
+      reason: 'api-not-advertised',
+      apiKey: 78,
+      apiName: 'ShareFetch',
+      brokerRange: null,
+      clientRange: fetchRange,
+    })
+    expect(seen.crashes[0].error.message).toBe(
+      'Share groups refused: api-not-advertised; ShareFetch: client implements ' +
+        `v${fetchRange[0]}-v${fetchRange[1]}, broker supports no version`
+    )
     expect(seen.crashes[0].restart).toBe(false)
     expect(h.frames(78, 79).filter(({ node }) => node === 1)).toHaveLength(0)
     expect(h.consumer.assignment()).toEqual([])

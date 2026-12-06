@@ -11,6 +11,12 @@
  * at best NOT ACCEPTED; K5 judges a rehearsal's hourly boundaries by the acceptance rule, while a smoke
  * has one boundary and leaves K5 INCONCLUSIVE. Every other contract row is printed as NOT JUDGED with the CI lane that covers it.
  *
+ * Six record-count floors (confirmed committed and aborted transactions, visible records per
+ * producing kind, visible main ids per group, visible transaction ids per group, distinct main
+ * offsets per measured process) are judged against the matrix values scaled to the run's measured
+ * length (`finalSoakFloors.js`): K7 fails a missed traffic floor and K5 cannot pass a missed
+ * offset-volume floor.
+ *
  * Inputs (the runbook's artifact directory): `config.json`, `header.json`, `supervisor.json`,
  * `outer-exit.json`, the archived matrix and `stream.ndjson` (read once, line by line, never held),
  * and the ground truth that Apache's own tools write in the broker container before finalize, under
@@ -21,9 +27,11 @@
  * reads `heap/summary.json` (`scripts/soak/heapSummary.js`, written after the run) and re-derives
  * the totals of every snapshot whose number it judges from the snapshot file itself.
  *
- * Memory: about 86 bytes of typed arrays per offered-id slot (`matrix.traffic.maxOffers`, about
- * 172 MB at 2 million; pages are touched only as ids arrive): the full 32-byte payload digest,
- * offsets, and one 4-byte ownership-interval serial per judged group. Then one id string and Map
+ * Memory: about 87 bytes of typed arrays per offered-id slot (`matrix.traffic.maxOffers`, about
+ * 174 MB at 2 million; pages are touched only as ids arrive): the full 32-byte payload digest,
+ * offsets, the producing kind, and one 4-byte ownership-interval serial per judged group, plus one
+ * byte per offset for each of the four processes whose distinct offsets the volume floor counts
+ * (allocated when a process's counting interval opens). Then one id string and Map
  * entry per offered id; one entry per open ownership interval, per transaction, per id an open
  * interval shares with an overlapping one, per record held for its offer and per acknowledged
  * aborted member's offset, each capped at the same capacity; open membership waves and printed
@@ -38,6 +46,12 @@ const path = require('node:path')
 const schema = require('../soak/finalSoakSchema')
 const heapSummary = require('../soak/heapSummary')
 const { readSnapshot } = require('../e2e/telemetry/retained/heapDiff')
+const {
+  OffsetVolume,
+  measuredProcessesOf,
+  producerKindsOf,
+  scaledFloors,
+} = require('./finalSoakFloors')
 
 const CHECKOUT = path.resolve(__dirname, '../..')
 const REVIEWED_MATRIX = path.join(CHECKOUT, 'scripts/soak/finalSoakMatrix.json')
@@ -68,7 +82,6 @@ const ROW_NAMES = {
 const NOT_JUDGED = Object.freeze([
   { name: 'share lock lifecycle and authority replay', lane: 'share-soak' },
   { name: 'ownership tables', lane: 'consumer-churn' },
-  { name: 'seed offset volume', lane: 'telemetry' },
   { name: 'latency denominators', lane: 'consumer-churn' },
   { name: 'cooperative round counts', lane: 'consumer-churn' },
   { name: 'restart leave mode and stop mode', lane: 'consumer-churn' },
@@ -189,6 +202,15 @@ class Journal {
     this.ids = new Map()
     this.names = []
     this.topic = new Uint8Array(capacity)
+    this.producerKinds = producerKindsOf(matrix, ROLES)
+    this.producer = new Uint8Array(capacity)
+    this.volume = new OffsetVolume({
+      slots: measuredProcessesOf(matrix, config),
+      capacity,
+      readings: this.plan.readings,
+      first: boundaryOf(0),
+      last: boundaryOf(this.plan.hours - 1),
+    })
     this.ack = new Uint8Array(capacity)
     this.offset = new Float64Array(capacity).fill(NaN)
     this.digests = Buffer.alloc(capacity * 32)
@@ -358,6 +380,8 @@ class Journal {
   byId(r) {
     if (!this.topics.has(r.key.topic)) return
     if (r.stage === 'handler-enter' && !this.groupIndex.has(r.group)) return
+    if (r.stage === 'handler-enter' && this.topics.get(r.key.topic) === ROLES.indexOf('main'))
+      this.volume.enter(r.source, r.offset)
     const fact = {
       stage: r.stage,
       id: r.id,
@@ -449,6 +473,8 @@ class Journal {
     this.names.push(r.id)
     this.ids.set(r.id, i)
     this.topic[i] = topic
+    this.producer[i] =
+      this.producerKinds.indexOf(this.clients.get(r.client.split('.')[0])?.clientKind) + 1
     this.digests.write(r.payloadSha256, i * 32, 32, 'hex')
     if (r.transaction !== null) {
       this.txOf[i] = this.transaction(r.transaction)
@@ -652,6 +678,7 @@ class Journal {
         admittedAt: r.admittedAt,
         completedAt: r.completedAt,
       })
+      this.volume.quiet(r.process, r.boundary, r.reading)
     }
   }
 }
@@ -1077,6 +1104,97 @@ function judgeDelivery(k2, journal, dumped, complete) {
       `${invisible.count} records not visible to a read-committed reader entered a handler${first(invisible)}`
     )
   Object.assign(k2.numbers, { visibleRecords: visible, groupsJudged: groups.length })
+}
+
+/**
+ * Fails a row once for the groups whose count is below the floor, counting them and naming the first.
+ * @param {Row} row @param {{ group: string }[]} groups @param {number[]} counts one per group
+ * @param {?number} floor null when the mode does not judge it @param {string} what the counted ids
+ * @returns {void}
+ */
+function shortGroups(row, groups, counts, floor, what) {
+  const first = counts.findIndex((c) => c < floor)
+  if (first < 0) return
+  const short = counts.filter((c) => c < floor).length
+  row.fail(
+    `${short} of ${groups.length} groups entered fewer than ${floor} ${what} for this run length (first ${groups[first].group} with ${counts[first]})`
+  )
+}
+
+/**
+ * The record-count floors, each scaled to the run's measured length (`scaledFloors`), with the
+ * counts behind them printed on K7.
+ *
+ * K7 fails a run with fewer confirmed committed or aborted transactions than their floors, a
+ * producing kind with fewer visible records than its floor, a group that entered fewer visible
+ * main ids (every group of the main topic, the share group by its handler entries: the share
+ * broker's acceptance of each record is the share lock lifecycle row, not judged here) or fewer
+ * visible transaction ids than its floor. The last three need the visible log, so they are judged
+ * only when it is complete (K1 then names what is missing). K5 cannot pass when a
+ * measured process entered fewer distinct main offsets than the volume floor between its first and
+ * its last quiet triplet: too little traffic cannot show that heap stays bounded. A floor of zero
+ * asks for nothing and is not judged.
+ * @param {{ K5: Row, K7: Row }} rows
+ * @param {{ journal: Journal, matrix: object, header: object, mode: string, dumped: Uint8Array,
+ *   complete: boolean }} ctx `dumped` marks the ids a read-committed reader sees
+ * @returns {void}
+ */
+function judgeFloors({ K5, K7 }, { journal, matrix, header, mode, dumped, complete }) {
+  const runMs = header.window.runEndAt - header.window.runStartAt
+  const floors = scaledFloors(matrix, mode, runMs)
+  const numbers = { runMs, floors }
+  K7.numbers.floors = numbers
+  const outcomes = { committed: 0, aborted: 0 }
+  for (const t of journal.txs.values())
+    if (Object.hasOwn(outcomes, t.outcome)) outcomes[t.outcome]++
+  numbers.confirmedCommits = outcomes.committed
+  numbers.confirmedAborts = outcomes.aborted
+  if (outcomes.committed < floors.confirmedCommits)
+    K7.fail(
+      `${outcomes.committed} confirmed committed transactions, below the floor of ${floors.confirmedCommits} for this run length`
+    )
+  if (outcomes.aborted < floors.confirmedAborts)
+    K7.fail(
+      `${outcomes.aborted} confirmed aborted transactions, below the floor of ${floors.confirmedAborts} for this run length`
+    )
+  if (!complete) numbers.skipped = 'the visible log is not complete (see K1)'
+  else {
+    const [main, txn] = [ROLES.indexOf('main'), ROLES.indexOf('transactions')]
+    const kinds = journal.producerKinds
+    const mainGroups = journal.recipients[main]
+    const txnGroups = journal.recipients[txn].filter((r) => !r.share)
+    const [byKind, byMain, byTxn] = [kinds, mainGroups, txnGroups].map((l) => l.map(() => 0))
+    for (let i = 0; i < journal.names.length; i++) {
+      if (!dumped[i]) continue
+      if (journal.producer[i] > 0) byKind[journal.producer[i] - 1]++
+      const [groups, counts] = journal.topic[i] === main ? [mainGroups, byMain] : [txnGroups, byTxn]
+      groups.forEach((g, n) => {
+        if (journal.entered[g.index][i]) counts[n]++
+      })
+    }
+    numbers.visiblePerProducerKind = Object.fromEntries(kinds.map((k, n) => [k, byKind[n]]))
+    numbers.mainPerGroup = Object.fromEntries(mainGroups.map((g, n) => [g.group, byMain[n]]))
+    numbers.transactionsPerGroup = Object.fromEntries(txnGroups.map((g, n) => [g.group, byTxn[n]]))
+    kinds.forEach((kind, n) => {
+      if (byKind[n] < floors.visiblePerProducerKind)
+        K7.fail(
+          `${kind} has ${byKind[n]} visible records, below its floor of ${floors.visiblePerProducerKind} for this run length`
+        )
+    })
+    shortGroups(K7, mainGroups, byMain, floors.mainPerGroup, 'visible main ids')
+    shortGroups(K7, txnGroups, byTxn, floors.transactionsPerGroup, 'visible transaction ids')
+  }
+  if (!(floors.distinctOffsets > 0)) return
+  const counts = journal.volume.counts()
+  numbers.distinctOffsets = Object.fromEntries(counts)
+  for (const [slot, count] of counts) {
+    if (count === null)
+      K5.gap(`${slot} has no interval between its first and last quiet triplet to count offsets in`)
+    else if (count < floors.distinctOffsets)
+      K5.gap(
+        `${slot} entered ${count} distinct main offsets between its first and last quiet triplet, below its floor of ${floors.distinctOffsets} for this run length`
+      )
+  }
 }
 
 /**
@@ -1646,6 +1764,7 @@ async function judge({ dir, matrix, config, mode, header, supervisor, journal, p
           `${partial.count} handler calls were journaled only in part (first: ${partial.first.slice(0, 120)})`
         )
     ctx.heap = judgeHeap(rows.K5, ctx)
+    judgeFloors(rows, { journal, matrix, header, mode, dumped: ctx.dumped, complete })
     judgeResources(rows.K6, ctx)
   }
   const done = Object.values(rows).map((r) => r.done())
@@ -1692,10 +1811,12 @@ function readSide(dir, file, problems) {
  * Reads and validates an artifact directory, streams its journal once and judges it. An artifact
  * whose inputs cannot be read fails K7 and leaves every other row INCONCLUSIVE.
  * @param {string} dir the artifact directory
+ * @param {{ matrixFile?: string }} [options] `matrixFile` is the reviewed matrix the artifact's
+ *   archived copy must equal; the checkout's own matrix by default
  * @returns {Promise<object>} the report
  */
-async function checkArtifact(dir) {
-  const reviewed = fs.readFileSync(REVIEWED_MATRIX)
+async function checkArtifact(dir, { matrixFile = REVIEWED_MATRIX } = {}) {
+  const reviewed = fs.readFileSync(matrixFile)
   const matrix = JSON.parse(reviewed)
   const problems = [...schema.validateMatrix(matrix)]
   const side = Object.fromEntries(
@@ -1829,14 +1950,15 @@ function formatReport(report) {
 /**
  * Command line: `node finalSoakCore.js <artifact dir>`; prints the report.
  * @param {string[]} argv @param {(line: string) => void} [out]
+ * @param {{ matrixFile?: string }} [options] passed to `checkArtifact`
  * @returns {Promise<number>} 0 for ACCEPTED, 1 for any other verdict, 2 for a usage error
  */
-async function main(argv, out = console.log) {
+async function main(argv, out = console.log, options = {}) {
   if (argv.length !== 1) {
     out('usage: node scripts/evidence/finalSoakCore.js <artifact dir>')
     return 2
   }
-  const report = await checkArtifact(argv[0])
+  const report = await checkArtifact(argv[0], options)
   out(formatReport(report))
   return report.overall === 'ACCEPTED' ? 0 : 1
 }

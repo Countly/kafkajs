@@ -1,7 +1,7 @@
 const { createErrorFromCode } = require('../../protocol/error')
+const { runtimeRefusal } = require('./shareRefusal')
 const {
   KafkaJSNonRetriableError,
-  KafkaJSShareGroupsNotSupportedError,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSSASLAuthenticationError,
   KafkaJSInvalidConfigurationError,
@@ -97,17 +97,15 @@ const lookupFailure = (error) => {
 /**
  * Builds the terminal error of a membership, keeping the protocol code and the cause.
  * @param {Error} error Original failure.
+ * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [versions] The coordinator's
+ *   cached ApiVersions ranges (`Broker#versions`), read only for code 35.
  * @returns {Error} A non-retriable failure; code 35 becomes the share capability error naming the
- *   ShareGroupHeartbeat API, every other code a plain non-retriable wrapper.
+ *   ShareGroupHeartbeat API with the coordinator's advertised range and this client's range, every
+ *   other code a plain non-retriable wrapper.
  */
-const fatalMembershipError = (error) =>
+const fatalMembershipError = (error, versions) =>
   error.code === 35
-    ? new KafkaJSShareGroupsNotSupportedError(error, {
-        apiKey: 76,
-        apiName: 'ShareGroupHeartbeat',
-        reason: 'refused-by-broker',
-        cause: error,
-      })
+    ? runtimeRefusal(error, { apiKey: 76, apiName: 'ShareGroupHeartbeat', versions })
     : new KafkaJSNonRetriableError(error, { cause: error })
 
 /**
@@ -115,12 +113,15 @@ const fatalMembershipError = (error) =>
  * ShareFetch session; on ShareAcknowledge it is an ordinary error that still advances the epoch.
  * @param {78|79} apiKey Actual request API.
  * @param {number} code Top-level broker code.
+ * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [versions] The answering
+ *   broker's cached ApiVersions ranges (`Broker#versions`), read only for code 35.
  * @returns {{action: 'ok'|'reset'|'fence'|'fatal'|'retry', backoff: boolean, error: Error|null}}
  *   `reset` reopens at epoch zero and always asks for backoff here (the session decides whether a
  *   first reset is immediate); `fence` is for the membership to judge; `fatal` is terminal and
- *   never retried; `retry` is paced. Every non-reset answer still advances the epoch.
+ *   never retried, and for code 35 carries both version ranges of the refused API; `retry` is
+ *   paced. Every non-reset answer still advances the epoch.
  */
-const sessionAction = (apiKey, code) => {
+const sessionAction = (apiKey, code, versions) => {
   if (code === 0) return { action: 'ok', backoff: false, error: null }
   const error = createErrorFromCode(code)
   if (code === 122 || code === 123 || (code === 133 && apiKey === 78))
@@ -130,11 +131,10 @@ const sessionAction = (apiKey, code) => {
     return {
       action: 'fatal',
       backoff: false,
-      error: new KafkaJSShareGroupsNotSupportedError(error, {
+      error: runtimeRefusal(error, {
         apiKey,
         apiName: apiKey === 78 ? 'ShareFetch' : 'ShareAcknowledge',
-        reason: 'refused-by-broker',
-        cause: error,
+        versions,
       }),
     }
   }
