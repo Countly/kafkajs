@@ -461,7 +461,8 @@ describe('Consumer > a first round that fails after joining', () => {
     })
 
     const running = run(member, { listener: false })
-    await advanceUntilSettled(running, ROUND_MS + 30000)
+    // A cleanup that waited a request timeout (30 s) for the expired round's join would miss this.
+    await advanceUntilSettled(running, ROUND_MS + 5000)
     await running
     await jest.advanceTimersByTimeAsync(5000)
 
@@ -512,7 +513,7 @@ describe('Consumer > teardown with coordinator requests in flight', () => {
     jest.restoreAllMocks()
   })
 
-  test('crash cleanup disconnects without waiting for the unanswered SyncGroup of the round that expired', async () => {
+  test('crash cleanup starts the cluster disconnect without waiting for the unanswered SyncGroup of the round that expired', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] })
     const member = rig({
       maxPollInterval: ROUND_MS,
@@ -525,7 +526,7 @@ describe('Consumer > teardown with coordinator requests in flight', () => {
     })
 
     const running = run(member, { listener: false })
-    await advanceUntilSettled(running, ROUND_MS + 30000)
+    await advanceUntilSettled(running, ROUND_MS + 5000)
     await running
 
     expect(member.cluster.disconnect).toHaveBeenCalledWith({ preserveSetupState: true })
@@ -533,7 +534,7 @@ describe('Consumer > teardown with coordinator requests in flight', () => {
     expect(member.crashes).toHaveLength(1)
   })
 
-  test('an untimed disconnect does not wait for the unanswered JoinGroup of the round it ends', async () => {
+  test('an untimed disconnect starts the cluster disconnect without waiting for the unanswered JoinGroup of the round it ends', async () => {
     const member = rig({
       coordinator: (order) => ({
         joinGroup: jest.fn(() => {

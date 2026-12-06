@@ -492,6 +492,9 @@ module.exports = class OffsetManager {
       }
     }
 
+    const observed = attempt || onWrite || this.ownership || guard || since !== undefined
+    // A decoded reply is still recorded after the caller's fence closed, so the caller waits for it.
+    const observesReply = Boolean(onAccepted && observed)
     try {
       let refusal = check() || memberEpochRefusal(this.membershipProtocol, payload)
       if (refusal) throw refusal
@@ -500,25 +503,23 @@ module.exports = class OffsetManager {
           refusal = check()
           if (refusal) throw refusal
           const request = { ...payload, topics: this.withTopicIds(payload.topics) }
-          const observed = attempt || onWrite || this.ownership || guard || since !== undefined
           // One literal: a closure added to `options` after creation kept this call's scope, and
           // so the caller's guard, reachable for young-generation collections after the commit
           // settled.
           const options = {
             guard: check,
             [ON_WRITE]: onWrite,
-            [ON_DECODED]:
-              onAccepted && observed
-                ? (reply) => {
-                    decoded = reply
-                  }
-                : undefined,
+            [ON_DECODED]: observesReply
+              ? (reply) => {
+                  decoded = reply
+                }
+              : undefined,
           }
           return observed
             ? await coordinator.offsetCommit(request, options)
             : await coordinator.offsetCommit(request)
         },
-        { fence, guard: check }
+        { fence, guard: check, observesReply }
       )
       onWrite?.()
       beforeWrite = false
@@ -620,10 +621,13 @@ module.exports = class OffsetManager {
    * @private
    * @template T
    * @param {(coordinator: import("../../../types").Broker, binding: object) => Promise<T>} work
-   * @param {{ fence?: object, guard?: () => Error|null }} [options]
+   * @param {{ fence?: object, guard?: () => Error|null, observesReply?: boolean }} [options]
+   *   `observesReply`: the work records its reply even after `fence` closed, so the caller waits
+   *   for it and the connection's close waits for it as for any awaited call
    * @returns {Promise<T>}
    */
-  async sendWithCoordinatorLease(work, { fence, guard } = {}) {
+  async sendWithCoordinatorLease(work, { fence, guard, observesReply = false } = {}) {
+    const observing = observesReply ? { observesReply } : null
     if (this.coordinatorLookup) {
       let usedBinding = null
       try {
@@ -632,7 +636,7 @@ module.exports = class OffsetManager {
             usedBinding = binding
             return await work(broker, binding)
           },
-          { fence, guard }
+          { fence, guard, ...observing }
         )
       } catch (error) {
         if (!guard?.() && losesCoordinator(error)) {
@@ -657,7 +661,7 @@ module.exports = class OffsetManager {
           usedBinding = binding
           return await work(broker, binding)
         },
-        { fence: adapted.fence, guard: composedGuard }
+        { fence: adapted.fence, guard: composedGuard, ...observing }
       )
     } catch (error) {
       if (!composedGuard?.() && losesCoordinator(error) && usedBinding) {

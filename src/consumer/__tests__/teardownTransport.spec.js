@@ -1,0 +1,255 @@
+const Cluster = require('../../cluster')
+const Runner = require('../runner')
+const createConsumer = require('../index')
+const CoordinatorLookup = require('../coordinatorLookup')
+const CommittedOffsetReader = require('../committedOffsets')
+const OffsetManager = require('../offsetManager')
+const Generation = require('../../producer/generation')
+const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+const { consumerStoppingError } = require('../rebalanceErrorContract')
+const { newLogger } = require('testHelpers')
+const { Schedule } = require('../../../testHelpers/schedule')
+const {
+  createScriptedCluster,
+  groupScript,
+  consumerProtocolScript,
+} = require('../../../testHelpers/scriptedCluster')
+const { TOPIC, prepareRecordBatches } = require('./fixtures/fetchHarness')
+
+const NODES = [{ id: 0, host: 'node0', port: 9092 }]
+const GROUP = 'teardown-group'
+const RETRY = { retries: 0, initialRetryTime: 100, maxRetryTime: 200 }
+/** The join deadline of a round: the consumer's `maxPollInterval`, also its rebalance timeout. */
+const ROUND_MS = 60000
+/** Longer than any case runs, so a close that waited for an unanswered request would show. */
+const REQUEST_TIMEOUT = 30000
+
+/**
+ * Consumers over a real cluster, registry and connections, on scripted sockets. Requests a case
+ * holds are never answered unless it says so, and the request timeout is not enforced: a close
+ * that waited for such a request would wait for its whole drain bound. All waiting is fake time.
+ */
+describe('Consumer > teardown over real coordinator connections', () => {
+  let schedule
+  let scripted
+  let cluster
+  let consumer
+  let runners
+  let crashes
+
+  beforeAll(prepareRecordBatches)
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    schedule = new Schedule()
+    runners = []
+    crashes = []
+    consumer = null
+    const start = Runner.prototype.start
+    jest.spyOn(Runner.prototype, 'start').mockImplementation(function (...args) {
+      runners.push(this)
+      return start.apply(this, args)
+    })
+  })
+
+  afterEach(async () => {
+    try {
+      if (consumer) await advanceUntil(settled(consumer.disconnect({ timeout: 0 })), 5000)
+      else await cluster?.disconnect({ drainTimeout: 0 })
+    } finally {
+      for (const runner of runners) runner.retire(consumerStoppingError())
+      jest.restoreAllMocks()
+      jest.useRealTimers()
+    }
+  })
+
+  /**
+   * @param {Promise<unknown>} promise
+   * @returns {() => boolean} whether `promise` has settled; its rejection is handled
+   */
+  const settled = (promise) => {
+    let done = false
+    promise.then(
+      () => (done = true),
+      () => (done = true)
+    )
+    return () => done
+  }
+
+  /**
+   * Advances fake time in 100 ms steps, letting socket deliveries run between them.
+   * @param {() => boolean} predicate
+   * @param {number} limitMs
+   * @returns {Promise<number>} the fake ms it took
+   * @throws {Error} when `predicate` is still false after `limitMs`
+   */
+  const advanceUntil = async (predicate, limitMs) => {
+    const from = Date.now()
+    while (!predicate()) {
+      if (Date.now() - from > limitMs) throw new Error(`Not settled within ${limitMs} ms`)
+      await new Promise(setImmediate)
+      await jest.advanceTimersByTimeAsync(100)
+    }
+    return Date.now() - from
+  }
+
+  /**
+   * Builds the cluster and, unless `withConsumer` is false, a consumer that owns it.
+   * @param {object} [options]
+   * @param {'classic'|'consumer'} [options.protocol='classic']
+   * @param {object} [options.consumer] consumer options over the defaults
+   * @param {boolean} [options.withConsumer=true]
+   */
+  const build = ({ protocol = 'classic', consumer: options = {}, withConsumer = true } = {}) => {
+    const script = protocol === 'consumer' ? consumerProtocolScript : groupScript
+    scripted = script(
+      createScriptedCluster({
+        nodes: NODES,
+        schedule,
+        profile: protocol === 'consumer' ? 'consumer' : 'default',
+      }),
+      { batches: 0, committed: { 0: '5' } }
+    )
+    const instrumentationEmitter = new InstrumentationEventEmitter()
+    cluster = new Cluster({
+      ...scripted.kafkaOptions({ requestTimeout: REQUEST_TIMEOUT }),
+      enforceRequestTimeout: false,
+      logger: newLogger(),
+      retry: RETRY,
+      instrumentationEmitter,
+    })
+    if (!withConsumer) return
+    consumer = createConsumer({
+      cluster,
+      groupId: GROUP,
+      maxWaitTimeInMs: 20,
+      logger: newLogger(),
+      retry: RETRY,
+      instrumentationEmitter,
+      ...(protocol === 'consumer' && { groupProtocol: 'consumer' }),
+      ...options,
+    })
+    consumer.on(consumer.events.CRASH, ({ payload }) => crashes.push(payload))
+  }
+
+  const requests = (api) => scripted.requests().filter((record) => record.api === api)
+
+  /** Connects, subscribes and runs, then waits until the run is fetching. */
+  const runUntilFetching = async () => {
+    await advanceUntil(settled(consumer.connect()), 5000)
+    await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
+    await advanceUntil(settled(consumer.run({ eachMessage: async () => {} })), 5000)
+    await advanceUntil(() => requests('Fetch').length > 0, 5000)
+  }
+
+  test('a crash at the join deadline restarts, and an untimed disconnect resolves, without waiting for the JoinGroup the broker never answered', async () => {
+    build({
+      consumer: {
+        maxPollInterval: ROUND_MS,
+        retry: { ...RETRY, restartOnFailure: async () => true },
+      },
+    })
+    schedule.hold({ api: 'JoinGroup' })
+    await advanceUntil(settled(consumer.connect()), 5000)
+    await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
+    // The run settles with its first round, which the held JoinGroup ends at the deadline.
+    const running = consumer.run({ eachMessage: async () => {} })
+    running.catch(() => {})
+    await advanceUntil(() => requests('JoinGroup').length === 1, 5000)
+
+    const restartedAfter = await advanceUntil(
+      () => requests('JoinGroup').length === 2,
+      ROUND_MS + 5000
+    )
+    expect(crashes).toHaveLength(1)
+    expect(crashes[0].restart).toBe(true)
+    expect(restartedAfter).toBeLessThanOrEqual(ROUND_MS + 5000)
+
+    const closing = consumer.disconnect()
+    expect(await advanceUntil(settled(closing), 5000)).toBeLessThan(5000)
+    await closing
+    consumer = null
+  })
+
+  test('a committedOffsets() read without an operation in flight during the stop gets its answer, and the close waits for it', async () => {
+    build()
+    await runUntilFetching()
+    const lookup = runners[0].consumerGroup.coordinatorLookup
+    const held = schedule.hold({ api: 'OffsetFetch' })
+    const reading = new CommittedOffsetReader({
+      cluster,
+      groupId: GROUP,
+      retry: RETRY,
+      coordinatorLookup: lookup,
+    }).read([{ topic: TOPIC, partition: 0 }])
+    const read = settled(reading)
+    await advanceUntil(() => held.call !== null, 5000)
+
+    const closing = consumer.disconnect()
+    const closed = settled(closing)
+    await advanceUntil(() => requests('LeaveGroup').length === 1, 5000)
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(read()).toBe(false)
+    expect(closed()).toBe(false)
+
+    held.release()
+    await expect(reading).resolves.toEqual([
+      { topic: TOPIC, partition: 0, offset: '5', metadata: null },
+    ])
+    await advanceUntil(closed, 5000)
+    await closing
+    consumer = null
+  })
+
+  test('a second stop request during the KIP-848 leave heartbeat still waits for its answer', async () => {
+    build({ protocol: 'consumer' })
+    await runUntilFetching()
+    const leave = schedule.hold({
+      api: 'ConsumerGroupHeartbeat',
+      match: ({ fields }) => fields.memberEpoch < 0,
+    })
+
+    const closing = consumer.disconnect()
+    const closed = settled(closing)
+    await advanceUntil(() => leave.call !== null, 5000)
+    runners[0].consumerGroup.onStopRequested()
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(closed()).toBe(false)
+
+    leave.release()
+    await advanceUntil(closed, 5000)
+    await closing
+    consumer = null
+  })
+
+  test('a commit whose fence closed while it was on the wire still records the offsets the broker accepted', async () => {
+    build({ withConsumer: false })
+    await advanceUntil(settled(cluster.connect()), 5000)
+    const manager = new OffsetManager({
+      cluster,
+      coordinatorLookup: new CoordinatorLookup({ cluster, groupId: GROUP }),
+      memberAssignment: { [TOPIC]: [0] },
+      groupId: GROUP,
+      generationId: 1,
+      memberId: 'member-1',
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+    })
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const fence = new Generation()
+    const commit = manager.commitOffsets(
+      { topics: [{ topic: TOPIC, partitions: [{ partition: '0', offset: '7' }] }] },
+      { guard: () => null, fence }
+    )
+    const committed = settled(commit)
+    await advanceUntil(() => held.call !== null, 5000)
+
+    fence.close(new Error('the close was forced'))
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(committed()).toBe(false)
+
+    held.release()
+    await advanceUntil(committed, 5000)
+    await commit
+    expect(manager.committedOffsets()[TOPIC][0]).toBe('7')
+  })
+})

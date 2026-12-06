@@ -517,7 +517,8 @@ module.exports = class ConsumerGroupProtocol {
    * @param {number} [ownershipToken] the membership the lookup serves, captured before the first
    *   await; defaults to the current one
    * @param {import('../../producer/generation')|import('./interface').ConsumerOperation} [fence]
-   *   the caller's fence; its refusal ends the wait and prevents publication
+   *   the caller's fence; its refusal ends the wait and prevents publication. Without one the
+   *   lookup waits only until the stop, as the heartbeat it serves does
    * @param {() => Error|null} [guard] the originating offset operation's immutable guard,
    *   retained through recovery and checked immediately before publication
    * @returns {Promise<import('../../../types').Broker>} the discovered coordinator, even if the
@@ -531,6 +532,7 @@ module.exports = class ConsumerGroupProtocol {
     const { transport } = await this.coordinatorLookup.resolve({
       fence,
       guard,
+      untilStop: true,
       maxRetryTime: this.backoff.maxRetryTime,
     })
     const coordinator = transport.broker
@@ -1369,10 +1371,10 @@ module.exports = class ConsumerGroupProtocol {
             }
             return await broker.consumerGroupHeartbeat(heartbeatRequest)
           },
-          {
-            ...(leaveEpoch != null && { binding: leaveBinding }),
-            guard: refusal,
-          }
+          // An ordinary heartbeat ends at the stop; the leave is the stop's own and is waited for.
+          leaveEpoch == null
+            ? { guard: refusal, untilStop: true }
+            : { binding: leaveBinding, guard: refusal }
         )
         answered = true
       } catch (error) {

@@ -19,7 +19,9 @@ const { KafkaJSConnectionError } = require('../src/errors')
  *   wait and never fails the callers that joined it
  * - `sendToCoordinator` checks the caller's `fence` and `guard` before the work, and writes only
  *   while the binding it was given is still the slot's, otherwise rejecting with the retriable
- *   `KafkaJSConnectionError` the registry's guard raises
+ *   `KafkaJSConnectionError` the registry's guard raises; a `Generation` fence that closes while
+ *   the work runs rejects the caller at once with its error, as the registry does, unless the
+ *   call `observesReply`
  * - `invalidateCoordinatorBinding` forgets a binding only while it is still the slot's
  *
  * Connections are not modelled: a binding's transport is its broker, and `onWrite` is not called.
@@ -140,7 +142,11 @@ const withCoordinatorLeases = (cluster) => {
     return binding
   }
 
-  cluster.sendToCoordinator = async (lease, work, { binding, force, fence, guard } = {}) => {
+  cluster.sendToCoordinator = async (
+    lease,
+    work,
+    { binding, force, fence, guard, observesReply = false } = {}
+  ) => {
     assertActive(lease, fence, guard)
     const target = binding || (await cluster.resolveCoordinator(lease, { force, fence, guard }))
     if (lease.slot.binding !== target) {
@@ -149,7 +155,8 @@ const withCoordinatorLeases = (cluster) => {
       )
     }
     assertActive(lease, fence, guard)
-    return work(target.transport.broker, target)
+    const sent = work(target.transport.broker, target)
+    return fence instanceof Generation && !observesReply ? fence.wait(sent) : sent
   }
 
   cluster.invalidateCoordinatorBinding = (lease, binding) => {

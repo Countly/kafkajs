@@ -272,12 +272,13 @@ describe('Consumer > coordinator lookup scopes', () => {
     expect(await Promise.all(callers)).toEqual(errors)
   })
 
-  test('releaseUnfenced fails the unfenced waiters and leaves the fenced ones and the lease', async () => {
+  test('releaseUnfenced fails the waiters that wait until the stop and leaves the others and the lease', async () => {
     const { cluster, calls } = waitingCluster()
     const lookup = lookupOver(cluster)
     const stopping = new Error('the membership is stopping')
-    const unfenced = lookup.resolve().catch((error) => error)
+    const untilStop = lookup.resolve({ untilStop: true }).catch((error) => error)
     const fenced = lookup.resolve({ fence: new Generation() })
+    const unfenced = lookup.resolve()
     expect(calls).toHaveLength(1)
 
     lookup.releaseUnfenced(stopping)
@@ -285,9 +286,34 @@ describe('Consumer > coordinator lookup scopes', () => {
     expect(lookup.lease).not.toBeNull()
     calls[0].resolve(BROKER)
 
-    expect(await unfenced).toBe(stopping)
+    expect(await untilStop).toBe(stopping)
     await expect(fenced).resolves.toMatchObject({ transport: { broker: BROKER } })
+    await expect(unfenced).resolves.toMatchObject({ transport: { broker: BROKER } })
     expect(lookup.lease).not.toBeNull()
+  })
+
+  test('a call that waits until the stop is failed at once even while its work runs, and leaves the in-flight count', async () => {
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => BROKER) })
+    const lookup = lookupOver(cluster)
+    const stopping = new Error('the membership is stopping')
+    let written = false
+    const heartbeat = lookup
+      .send(
+        async () => {
+          written = true
+          return new Promise(() => {})
+        },
+        { untilStop: true }
+      )
+      .catch((error) => error)
+    await new Promise(setImmediate)
+    expect(written).toBe(true)
+    expect(lookup.hasInFlight).toBe(true)
+
+    lookup.releaseUnfenced(stopping)
+
+    expect(await heartbeat).toBe(stopping)
+    expect(lookup.hasInFlight).toBe(false)
   })
 
   test('retire fails the waiters, releases the lease at once and starts no work', async () => {
@@ -295,7 +321,7 @@ describe('Consumer > coordinator lookup scopes', () => {
     const lookup = lookupOver(cluster)
     const closing = new Error('the membership was closed')
     const work = jest.fn(async (broker) => broker)
-    const unfenced = lookup.resolve().catch((error) => error)
+    const unfenced = lookup.resolve({ untilStop: true }).catch((error) => error)
     const fenced = lookup.send(work, { fence: new Generation() }).catch((error) => error)
     const { lease } = lookup
     expect(lookup.hasInFlight).toBe(true)
@@ -332,10 +358,10 @@ describe('Consumer > coordinator lookup scopes', () => {
     afterEach(() => jest.useRealTimers())
 
     /**
-     * A released lookup with three calls written: a JoinGroup under `round` and an unfenced
-     * heartbeat, which are never answered, and a fenced commit that `answer` answers.
+     * A released lookup with three calls written: a JoinGroup under `round` and a heartbeat that
+     * waits until the stop, which are never answered, and a fenced commit that `answer` answers.
      * @returns {Promise<{ lookup: CoordinatorLookup, round: Generation, answer: Function,
-     *   commit: Promise<unknown> }>}
+     *   commit: Promise<unknown>, join: Promise<unknown>, heartbeat: Promise<unknown> }>}
      */
     const inFlight = async () => {
       const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => BROKER) })
@@ -347,8 +373,8 @@ describe('Consumer > coordinator lookup scopes', () => {
         written.push(name)
         return new Promise(() => {})
       }
-      lookup.send(never('join'), { fence: round })
-      lookup.send(never('heartbeat'))
+      const join = lookup.send(never('join'), { fence: round }).catch((error) => error)
+      const heartbeat = lookup.send(never('heartbeat'), { untilStop: true }).catch((error) => error)
       const commit = lookup.send(
         async () => {
           written.push('commit')
@@ -359,13 +385,17 @@ describe('Consumer > coordinator lookup scopes', () => {
       await flush()
       expect(written.sort()).toEqual(['commit', 'heartbeat', 'join'])
       lookup.release()
-      return { lookup, round, answer, commit }
+      return { lookup, round, answer, commit, join, heartbeat }
     }
 
     test('waits for a call its caller still waits for, not for calls whose caller has left', async () => {
-      const { lookup, round, answer, commit } = await inFlight()
-      round.close(new Error('the round was retired'))
-      lookup.releaseUnfenced(new Error('the membership is stopping'))
+      const { lookup, round, answer, commit, join, heartbeat } = await inFlight()
+      const retired = new Error('the round was retired')
+      const stopping = new Error('the membership is stopping')
+      round.close(retired)
+      lookup.releaseUnfenced(stopping)
+      expect(await join).toBe(retired)
+      expect(await heartbeat).toBe(stopping)
       let drained = null
       lookup.drain(60000).then((pending) => (drained = pending))
       await flush()
@@ -376,11 +406,11 @@ describe('Consumer > coordinator lookup scopes', () => {
       await flush()
 
       expect(drained).toBe(0)
-      expect(lookup.hasInFlight).toBe(true)
+      expect(lookup.hasInFlight).toBe(false)
       expect(jest.getTimerCount()).toBe(0)
     })
 
-    test('resolves at once when only calls whose caller has left are in flight', async () => {
+    test('resolves at once when only calls whose caller has left were in flight', async () => {
       const { lookup, round, answer } = await inFlight()
       round.close(new Error('the round was retired'))
       lookup.releaseUnfenced(new Error('the membership is stopping'))
@@ -391,7 +421,7 @@ describe('Consumer > coordinator lookup scopes', () => {
       await flush()
 
       expect(drained).toBe(0)
-      expect(lookup.hasInFlight).toBe(true)
+      expect(lookup.hasInFlight).toBe(false)
     })
 
     test('gives up at its timeout and reports the waited-for calls still in flight', async () => {

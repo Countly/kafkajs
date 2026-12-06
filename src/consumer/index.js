@@ -991,15 +991,20 @@ module.exports = (params) => {
 
   /**
    * Waits, for at most `requestTimeout`, for the coordinator calls of stopped runs that a caller
-   * still waits for (a commit admitted before the stop). Calls nobody waits for are not awaited:
-   * the cluster disconnect that follows closes their transport. When the bound passes, logs how
-   * many waited-for calls are abandoned to that disconnect.
+   * still waits for (a commit admitted before the stop), then releases those runs' coordinator
+   * leases. A call whose caller has left (a retired round's JoinGroup, a heartbeat after the stop)
+   * is not waited for: the cluster disconnect that follows closes its connection at once. When
+   * the bound passes, logs how many waited-for calls are left to that disconnect, which waits for
+   * them for at most its own drain bound.
    * @returns {Promise<void>} never rejects
    */
   const drainLookups = async () => {
-    const pending = await Promise.all(
-      [...drainingLookups].map((lookup) => lookup.drain(requestTimeout))
-    )
+    const lookups = [...drainingLookups]
+    const pending = await Promise.all(lookups.map((lookup) => lookup.drain(requestTimeout)))
+    for (const lookup of lookups) {
+      lookup.release(consumerStoppingError(), { immediate: true })
+      drainingLookups.delete(lookup)
+    }
     const abandoned = pending.reduce((sum, count) => sum + count, 0)
     if (abandoned > 0) {
       logger.warn('Disconnecting with coordinator requests still in flight', {
