@@ -25,6 +25,22 @@ const slotId = (prefix, n) => `${prefix}${String(n).padStart(2, '0')}`
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex')
 const copy = (value) => JSON.parse(JSON.stringify(value))
 
+/**
+ * The reviewed matrix with the record-count floors a world of a dozen records can meet: one visible
+ * record per producing kind and one transaction id per group, and no distinct-offset volume. A spec
+ * that judges a floor sets its own value on the world's copy.
+ * @returns {object}
+ */
+function worldMatrix() {
+  const world = copy(matrix)
+  const { floors } = world.traffic
+  floors.visiblePerProducerKind.value = 1
+  floors.transactionsPerGroup.value = 1
+  floors.distinctOffsets.value = 0
+  world.schedule.smoke.floors.visiblePerProducerKind = 1
+  return world
+}
+
 /** @returns {object} a config `validateConfig` accepts, with the driver's topic names */
 function buildConfig() {
   const kindOf = (kind) => matrix.clientKinds[kind]
@@ -138,10 +154,14 @@ const valueOf = (id, transaction) =>
  * Whole log layout: twelve main records, then one committed transaction of four members and one
  * aborted transaction of two (`closed` appends the driver's nontransactional closing record). An
  * entry may be a control `marker`, `invisible` to a read-committed reader, `absent` (its send ended
- * unknown and it never reached the log) or a `duplicate` copy.
+ * unknown and it never reached the log) or a `duplicate` copy. The last main record is offered by
+ * the telemetry producer, every other main record by the idempotent producer.
  */
 function buildLayout() {
-  const main = Array.from({ length: 12 }, (_, i) => ({ id: `c08.${i}` }))
+  const main = Array.from({ length: 12 }, (_, i) => ({
+    id: `c08.${i}`,
+    ...(i === 11 ? { producer: 'c11.0' } : {}),
+  }))
   const members = (from, n, tx, extra) =>
     Array.from({ length: n }, (_, i) => ({ id: `c09.${from + i}`, transaction: tx, ...extra }))
   const transactions = [
@@ -173,15 +193,22 @@ const authority = (client, extra = {}) => ({
 })
 const key = (topic) => ({ topic, topicId: TOPIC_ID, partition: 0 })
 
+/**
+ * @param {string} mode
+ * @returns {number} when the healthy traffic starts: right after the first quiet triplet, so it lies
+ *   in the quiet-bounded interval of an acceptance or rehearsal run; a smoke has no such interval
+ */
+const trafficStart = (mode) => (mode === 'smoke' ? 2000 : START + planOf(mode).quietAt[2] + 100)
+
 /** @returns {object[]} identity and boundary records of the healthy traffic, in time order */
-function trafficRecords(config, layout) {
+function trafficRecords(config, layout, start) {
   const records = []
-  let t = 2000
+  let t = start
   const add = (r) => records.push({ t: t++, ...r })
   const offered = (topic, entries, producer) => {
     placed(entries).forEach((e) => {
       if (e.marker || e.duplicate) return
-      const base = { client: producer, id: e.id, key: key(topic) }
+      const base = { client: e.producer ?? producer, id: e.id, key: key(topic) }
       add({
         kind: 'identity',
         stage: 'offered',
@@ -484,7 +511,7 @@ function healthy({ mode = 'acceptance', withInventory = false } = {}) {
   const plan = planOf(mode)
   const end = START + plan.requestedMs
   const world = {
-    matrix,
+    matrix: worldMatrix(),
     config,
     mode,
     layout,
@@ -549,7 +576,7 @@ function healthy({ mode = 'acceptance', withInventory = false } = {}) {
   world.records = () => [
     ...constructRecords(config),
     ...processRecords(config, mode, withInventory),
-    ...trafficRecords(config, world.layout),
+    ...trafficRecords(config, world.layout, trafficStart(mode)),
     ...world.trafficTail,
   ]
   world.apache = renderApache(world)
@@ -589,6 +616,29 @@ const encode = (records) => {
 }
 
 /**
+ * The world's matrix as the artifact archives it. The schema wants every floor positive, so the
+ * offset-volume floor a spec zeroed to ask for nothing is archived as 1, which the healthy traffic
+ * meets in an acceptance or rehearsal run.
+ * @param {object} world @returns {string}
+ */
+function matrixText(world) {
+  const archived = copy(world.matrix)
+  const floor = archived.traffic.floors.distinctOffsets
+  floor.value = Math.max(1, floor.value)
+  return JSON.stringify(archived)
+}
+
+/**
+ * Writes the world's matrix to a file, the reviewed matrix its artifact's archived copy must equal.
+ * @param {object} world @param {string} dir an existing directory @returns {string} the file
+ */
+function writeMatrix(world, dir) {
+  const file = path.join(dir, 'matrix.json')
+  fs.writeFileSync(file, matrixText(world))
+  return file
+}
+
+/**
  * Writes the world as a complete artifact directory: config, stream, archive and broker files,
  * supervisor receipt, Apache files and a header whose manifest hashes every written file.
  * @returns {string} the directory
@@ -609,9 +659,7 @@ function writeArtifact(world, dir) {
   for (const file of matrix.acceptance.archive)
     put(
       `archive/${file}`,
-      file.endsWith('finalSoakMatrix.json')
-        ? fs.readFileSync(path.join(__dirname, '../../soak/finalSoakMatrix.json'))
-        : `archived ${file}\n`
+      file.endsWith('finalSoakMatrix.json') ? matrixText(world) : `archived ${file}\n`
     )
   for (const f of ['provenance.json', 'capabilities.json', 'compose.yml']) put(`broker/${f}`, f)
   for (const [name, text] of Object.entries(world.apache)) put(`apache/${name}`, text)
@@ -651,6 +699,7 @@ module.exports = {
   describeText,
   putStep,
   writeArtifact,
+  writeMatrix,
   writeHeap,
   key,
   authority,

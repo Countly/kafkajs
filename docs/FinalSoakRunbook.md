@@ -161,8 +161,10 @@ Verdicts: `ACCEPTED` (all seven rows PASS in an acceptance run; a smoke or a reh
   the checker then re-derives the totals of every counted snapshot from the file itself, so no judged number rests on the
   summary alone. Any boundary that does not count, or a file that does not confirm its record, leaves K5 INCONCLUSIVE, never
   PASS. The seed's snapshots are the positive control: unless its judged endpoint exceeds its breach bound (2,097,152 bytes)
-  K5 is INCONCLUSIVE; the seed never fails K5. The whole-process `heapUsed` of the quiet triplets is printed as information
-  only (section 5b).
+  K5 is INCONCLUSIVE; the seed never fails K5. K5 is also INCONCLUSIVE unless each of the eager-dynamic, consumer-dynamic and
+  share processes and the seed entered at least the volume floor of distinct main offsets between its first quiet triplet
+  and its last (section 5c). The whole-process `heapUsed` of the quiet triplets is printed as information only
+  (section 5b).
 - **K6** final resource counts at or below baseline; the baseline must be the process's first sample and the final its last,
   taken after the end of traffic: the supervisor's own `traffic` shape end (written after the final drain), which must lie
   between the run's end and the supervisor's observed end. The supervisor is the config's one `collector` process: the
@@ -170,7 +172,8 @@ Verdicts: `ACCEPTED` (all seven rows PASS in an acceptance run; a smoke or a reh
   outer handover appends from `outer-exit.json`) must be its exit. Any disagreement leaves K6 INCONCLUSIVE and fails K7, so
   a header cannot relabel another process as the supervisor.
 - **K7** exits, run length, every periodic slot admitted inside `[slot − jitter, slot + jitter]`, clean supervisor receipt,
-  outer exit receipt, an attributable supervisor (as in K6), valid and digest-matching stream.
+  outer exit receipt, an attributable supervisor (as in K6), valid and digest-matching stream, and the visible-record
+  floors (section 5c).
 
 ## 5a. Stream order
 
@@ -195,6 +198,28 @@ outcomes whose reason is not null; a null reason is a confirmed accept), and the
 (the endpoint and slope of the median quiet-triplet `heapUsed` of each subject, the measured client and the driver's worker
 together, compilation cache and code included) and `judged heap of harness-only <slot>` (the reader p14 and the decoder p16,
 the same rule as K5 on processes without the measured client). None of them changes a verdict. An acknowledged send with `offset: null` must be in the dump exactly once, at any offset.
+
+## 5c. The record-count floors
+
+The matrix states three floors for its 12-hour acceptance run: visible records per producing kind, visible transaction ids
+per ordinary group of the transactions topic, and distinct main offsets per measured process. The checker owes a run of
+another length the same share, taken from the run window of the header (`runEndAt - runStartAt`), never from a constant:
+the first two scale with the run length, and the offset floor with the number of quiet-bounded intervals (the run's hours
+less one). An acceptance run of exactly the planned length owes the matrix values (5,000, 5,000 and 475,000); a rehearsal
+of three hours owes a quarter of the first two and two elevenths of the third. A smoke judges only its own visible-record
+floor.
+
+- **Visible records per kind (K7).** For each producing kind of the main and transactions topics, the ids offered by that
+  kind that the read-committed dump shows. A kind below its floor fails K7. Aborted and unknown-result ids are not in the
+  dump and do not count.
+- **Visible transaction ids per group (K7).** For each ordinary group reading the transactions topic, the visible
+  transaction ids it entered. Groups below the floor fail K7 as one reason that counts them and names the first.
+- **Distinct offsets per process (K5).** The distinct main offsets entered by the measured process between the last reading
+  of its first quiet triplet and the first reading of its last, counted in the order of that process's own records. A
+  process below the floor, or without such an interval, leaves K5 INCONCLUSIVE.
+
+The visible-record floors need the complete dump: with an incomplete one K1 names what is missing and the floors are not
+judged. K7 prints the run length, the scaled floors and every count under `floors`.
 
 ## 6. After a smoke
 
