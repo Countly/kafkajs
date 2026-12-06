@@ -1,3 +1,4 @@
+const crypto = require('crypto')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
@@ -647,13 +648,21 @@ describe('scripts > ci > coverageRatchet', () => {
         return { ...input, base, ...overrides }
       }
       const at = (statements, branches = []) => ({ statements, branches })
+      const NOTE = 'src/a.js changed in this change; locations not compared'
+      const newlyUncovered = (verdict) =>
+        verdict.problems.filter((line) => line.includes('newly uncovered'))
 
-      test('a rising file names the statements and branches the base covered', () => {
-        const base = { ...risen().base, locations: { 'src/a.js': at(['3:0'], ['9:2#1']) } }
+      test('a rising file with unchanged content names the statements and branches the base covered', () => {
+        const base = {
+          ...risen().base,
+          locations: { 'src/a.js': at(['3:0'], ['9:2#1']) },
+          hashes: { 'src/a.js': 'same' },
+        }
         const verdict = judge(
           risen({
             base,
             locations: { 'src/a.js': at(['3:0', '7:4'], ['9:2#1', '12:0#0']) },
+            hashes: { 'src/a.js': 'same' },
           })
         )
         expect(verdict.problems).toEqual(
@@ -662,6 +671,87 @@ describe('scripts > ci > coverageRatchet', () => {
             'src/a.js branches newly uncovered at 12:0#0',
           ])
         )
+        expect(verdict.problems).not.toContain(NOTE)
+      })
+
+      test('a rising file whose content changed prints one note and no locations', () => {
+        const base = {
+          ...risen().base,
+          locations: { 'src/a.js': at(['3:0']) },
+          hashes: { 'src/a.js': 'before' },
+        }
+        const verdict = judge(
+          risen({
+            base,
+            locations: { 'src/a.js': at(['4:0', '8:4']) },
+            hashes: { 'src/a.js': 'after' },
+          })
+        )
+        expect(newlyUncovered(verdict)).toEqual([])
+        expect(verdict.problems.filter((line) => line === NOTE)).toEqual([NOTE])
+      })
+
+      test('a base without file hashes counts the file as changed', () => {
+        const base = { ...risen().base, locations: { 'src/a.js': at(['3:0']) } }
+        const verdict = judge(
+          risen({
+            base,
+            locations: { 'src/a.js': at(['3:0', '7:4']) },
+            hashes: { 'src/a.js': 'same' },
+          })
+        )
+        expect(newlyUncovered(verdict)).toEqual([])
+        expect(verdict.problems).toContain(NOTE)
+      })
+
+      test('a renamed file is compared by the hash of its old path', () => {
+        const old = counts(10, 10)
+        const input = ratchetInput({
+          base: {
+            commit: 'base',
+            testsPassed: true,
+            files: { 'src/old.js': old, 'src/inner/b.js': counts(10, 8) },
+            locations: { 'src/old.js': at([]) },
+            hashes: { 'src/old.js': 'same' },
+          },
+          files: { 'src/new.js': counts(10, 9), 'src/inner/b.js': counts(10, 8) },
+          changedFiles: { missing: [], renamed: new Map([['src/new.js', 'src/old.js']]) },
+          locations: { 'src/new.js': at(['5:0']) },
+          hashes: { 'src/new.js': 'same' },
+        })
+        expect(newlyUncovered(judge(input))).toEqual([
+          'src/new.js statements newly uncovered at 5:0',
+        ])
+      })
+
+      test('names at most 20 locations per metric, then how many more', () => {
+        const many = Array.from({ length: 25 }, (_, index) => `${index + 1}:0`)
+        const base = {
+          ...risen().base,
+          locations: { 'src/a.js': at([]) },
+          hashes: { 'src/a.js': 'same' },
+        }
+        const verdict = judge(
+          risen({ base, locations: { 'src/a.js': at(many) }, hashes: { 'src/a.js': 'same' } })
+        )
+        expect(newlyUncovered(verdict)).toEqual([
+          `src/a.js statements newly uncovered at ${many.slice(0, 20).join(', ')} and 5 more`,
+        ])
+      })
+
+      test('names all locations when there are exactly 20', () => {
+        const twenty = Array.from({ length: 20 }, (_, index) => `${index + 1}:0`)
+        const base = {
+          ...risen().base,
+          locations: { 'src/a.js': at([]) },
+          hashes: { 'src/a.js': 'same' },
+        }
+        const verdict = judge(
+          risen({ base, locations: { 'src/a.js': at(twenty) }, hashes: { 'src/a.js': 'same' } })
+        )
+        expect(newlyUncovered(verdict)).toEqual([
+          `src/a.js statements newly uncovered at ${twenty.join(', ')}`,
+        ])
       })
 
       test('a file that did not rise prints no locations', () => {
@@ -768,6 +858,37 @@ describe('scripts > ci > coverageRatchet', () => {
         files: { 'src/a.js': counts(4, 3) },
         verdict: { ok: true, decidedBy: 'ratchet' },
       })
+    })
+
+    test('the saved measurement carries uncovered locations and file hashes when coverage-final.json exists', () => {
+      write(
+        'coverage/coverage-final.json',
+        JSON.stringify({
+          [path.join(root, 'src/a.js')]: {
+            statementMap: { 0: { start: { line: 3, column: 0 } } },
+            s: { 0: 0 },
+            branchMap: {},
+            b: {},
+          },
+        })
+      )
+      expect(runRatchet('SF:src/a.js\nDA:1,0\nDA:3,1\nend_of_record\n')).toBe(0)
+      const measure = JSON.parse(
+        fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
+      )
+      expect(measure.locations).toEqual({ 'src/a.js': { statements: ['3:0'], branches: [] } })
+      expect(measure.hashes).toEqual({
+        'src/a.js': crypto.createHash('sha1').update('a\nb\nc\n').digest('hex'),
+      })
+    })
+
+    test('the saved measurement omits locations and hashes when coverage-final.json is missing', () => {
+      expect(runRatchet('SF:src/a.js\nDA:1,0\nDA:3,1\nend_of_record\n')).toBe(0)
+      const measure = JSON.parse(
+        fs.readFileSync(path.join(root, 'coverage/coverage-ratchet.json'), 'utf8')
+      )
+      expect(measure).not.toHaveProperty('locations')
+      expect(measure).not.toHaveProperty('hashes')
     })
 
     test('fails on the ratchet when the line the commit added is uncovered', () => {

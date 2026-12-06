@@ -408,7 +408,6 @@ jobs:
             .tmp/decoder-comparison/raw/
             coverage/coverage-summary.json
             coverage/lcov.info
-            coverage/coverage-final.json
             coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
       - uses: actions/upload-artifact@v4

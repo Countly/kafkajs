@@ -17,6 +17,7 @@
  *   [--base-dir <dir of downloaded base artifacts>] [--base-commit <sha>]
  */
 
+const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const { execFileSync } = require('child_process')
@@ -34,8 +35,8 @@ const METRICS = ['statements', 'branches', 'lines', 'functions']
  * @typedef {{statements: string[], branches: string[]}} Locations uncovered statement and branch
  *   locations of one file
  * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>,
- *   locations?: Object<string, Locations>}} Measure a base measured before locations were kept has
- *   no `locations`
+ *   locations?: Object<string, Locations>, hashes?: Object<string, string>}} Measure `hashes` holds
+ *   each file's content hash; a base measured before locations were kept has neither field
  * @typedef {{status: string, path: string, from?: string}} Change one `git diff --name-status`
  *   entry: its status letter, new path, and old path for a rename or copy
  * @typedef {{missing: string[], renamed: Map<string, string>}} ChangedCoverage the changed files
@@ -98,18 +99,48 @@ const locationsFromFinal = (final, root = ROOT) =>
   )
 
 /**
- * Names what a file left uncovered that its base covered.
+ * Hashes the source of each file a Jest `json` report covers, so a later run can tell whether the
+ * file changed. A file that cannot be read has no hash.
+ * @param {object} final parsed `coverage-final.json`, keyed by absolute file path
+ * @param {string} [root] repo root the paths are made relative to
+ * @returns {Object<string, string>} SHA-1 of the file's bytes keyed by repo-relative path
+ */
+const hashesFromFinal = (final, root = ROOT) =>
+  Object.fromEntries(
+    Object.keys(final).flatMap((file) => {
+      try {
+        const source = fs.readFileSync(path.resolve(root, file))
+        return [[relativeTo(file, root), crypto.createHash('sha1').update(source).digest('hex')]]
+      } catch {
+        return []
+      }
+    })
+  )
+
+/** Most locations printed per file and metric. */
+const MAX_LOCATIONS = 20
+
+/**
+ * Names what a file left uncovered that its base covered. Locations are `line:column`, so they
+ * mean the same thing in both runs only when the file's content did not change; for a changed
+ * file the lines moved and no location is compared.
  * @param {string} file repo-relative path, for the message
  * @param {Locations|undefined} now this run's uncovered locations of the file
  * @param {Locations|undefined} then the base's uncovered locations of the file (undefined: none)
- * @returns {string[]} one line per metric with newly uncovered locations
+ * @param {boolean} unchanged the file's content is the same in the base and this run
+ * @returns {string[]} one line per metric with newly uncovered locations (at most
+ *   {@link MAX_LOCATIONS} each), or one note for a changed file
  */
-const newLocations = (file, now, then) =>
-  ['statements', 'branches'].flatMap((metric) => {
+const newLocations = (file, now, then, unchanged) => {
+  if (!unchanged) return [`${file} changed in this change; locations not compared`]
+  return ['statements', 'branches'].flatMap((metric) => {
     const known = new Set(then?.[metric])
     const added = (now?.[metric] ?? []).filter((location) => !known.has(location))
-    return added.length ? [`${file} ${metric} newly uncovered at ${added.join(', ')}`] : []
+    const shown = added.slice(0, MAX_LOCATIONS).join(', ')
+    const more = added.length > MAX_LOCATIONS ? ` and ${added.length - MAX_LOCATIONS} more` : ''
+    return added.length ? [`${file} ${metric} newly uncovered at ${shown}${more}`] : []
   })
+}
 
 /**
  * Turns a path threshold key into the prefix Jest matches files against: Jest resolves the key
@@ -378,6 +409,8 @@ const pickBase = (candidates, commit) =>
  *   when there is no lcov report
  * @param {Object<string, Locations>|null} [input.locations] this run's uncovered locations; when
  *   both this and the base's are present, a file whose count rose also names its new locations
+ *   if its content hash is the same in both, else a note that they were not compared
+ * @param {Object<string, string>|null} [input.hashes] this run's file content hashes
  * @param {ChangedCoverage} [input.changedFiles] from {@link changedCoverage}; a file missing from
  *   the base counts as zero uncovered there, unless it was renamed or copied: it then takes the
  *   counts of its old path
@@ -397,6 +430,7 @@ const judge = ({
   unreadable = [],
   uncovered = new Map(),
   locations = null,
+  hashes = null,
   changedFiles = { missing: [], renamed: new Map() },
 }) => {
   const current = groupCounts(files, thresholds)
@@ -453,8 +487,11 @@ const judge = ({
         problems.push(`${file} ${metric}: ${now} uncovered, base ${then}`)
       }
     }
-    if (rose && locations && base.locations)
-      problems.push(...newLocations(file, locations[file], base.locations[baseFile]))
+    if (rose && locations && base.locations) {
+      const hash = base.hashes?.[baseFile]
+      const unchanged = hash !== undefined && hash === hashes?.[file]
+      problems.push(...newLocations(file, locations[file], base.locations[baseFile], unchanged))
+    }
   }
   for (const line of unreadable)
     problems.push(
@@ -565,12 +602,14 @@ const run = (argv, env = process.env, root = ROOT) => {
   const files = filesFromSummary(JSON.parse(summaryText), root)
   const passed = testsPassed(report)
   const finalText = readText(path.join(root, 'coverage', 'coverage-final.json'))
-  const locations = finalText === null ? null : locationsFromFinal(JSON.parse(finalText), root)
+  const final = finalText === null ? null : JSON.parse(finalText)
+  const locations = final && locationsFromFinal(final, root)
+  const hashes = final && hashesFromFinal(final, root)
   const measure = {
     commit: git('rev-parse', 'HEAD').trim(),
     testsPassed: passed,
     files,
-    ...(locations && { locations }),
+    ...(final && { locations, hashes }),
   }
   fs.writeFileSync(out, JSON.stringify(measure))
 
@@ -582,6 +621,7 @@ const run = (argv, env = process.env, root = ROOT) => {
     ratchet,
     baseCommit,
     locations,
+    hashes,
   }
   if (ratchet && baseCommit) {
     input.base = pickBase(readCandidates(values['base-dir']), baseCommit)
@@ -620,6 +660,7 @@ const run = (argv, env = process.env, root = ROOT) => {
 module.exports = {
   filesFromSummary,
   locationsFromFinal,
+  hashesFromFinal,
   groupCounts,
   thresholdFailures,
   changedLines,
