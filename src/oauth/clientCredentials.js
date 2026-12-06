@@ -31,18 +31,6 @@ const BODY_LIMIT = 1048576
 const ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
 
 /**
- * @param {string} value
- * @returns {string} the value decoded, or as given when it is not valid percent-encoding
- */
-const decoded = (value) => {
-  try {
-    return decodeURIComponent(value)
-  } catch {
-    return value
-  }
-}
-
-/**
  * @param {URL} url
  * @param {string|undefined} raw the endpoint as configured
  * @param {boolean} allowInsecure
@@ -57,16 +45,15 @@ const permitted = (url, raw, allowInsecure) => {
 }
 
 /**
- * Validates the token endpoint and builds the label errors may name: origin and path, never the
- * query, and the path replaced when it holds the client secret.
+ * Validates the token endpoint and builds the label errors may name: its origin only, since a path
+ * or query can hold other secrets.
  * @param {*} raw the `tokenEndpointUrl` option
  * @param {boolean} allowInsecure
- * @param {string|undefined} secret the client secret, if any
  * @returns {{ href: string, label: string }}
  * @throws {KafkaJSInvalidConfigurationError} on a relative or malformed URL, credentials in it, a
  *   fragment, port 0, or a scheme the rules above refuse
  */
-const endpointOf = (raw, allowInsecure, secret) => {
+const endpointOf = (raw, allowInsecure) => {
   text(raw, 'tokenEndpointUrl')
   let url
   try {
@@ -83,9 +70,7 @@ const endpointOf = (raw, allowInsecure, secret) => {
   ) {
     invalid('tokenEndpointUrl')
   }
-  const { origin, pathname } = url
-  const exposed = secret && (pathname.includes(secret) || decoded(pathname).includes(secret))
-  return { href: url.href, label: `${origin}${exposed ? '/[redacted]' : pathname}` }
+  return { href: url.href, label: url.origin }
 }
 
 /**
@@ -290,13 +275,12 @@ const assertionOf = async (supplier) => {
  * @param {() => Promise<Record<string, string>>} fieldsOf the grant's fields, built inside the
  *   retrieval so that a supplier runs under its budget
  * @param {Record<string, string>} headers request headers beyond the common ones
- * @param {string|undefined} secret the client secret, kept out of error labels
  * @returns {import('../../types').OAuthBearerTokenProvider}
  * @throws {KafkaJSInvalidConfigurationError} on an invalid endpoint or scope
  */
-const tokenRequest = (input, options, fieldsOf, headers, secret) => {
+const tokenRequest = (input, options, fieldsOf, headers) => {
   const scope = input.scope === undefined ? undefined : text(input.scope, 'scope', true)
-  const endpoint = endpointOf(input.tokenEndpointUrl, options.allowInsecure, secret)
+  const endpoint = endpointOf(input.tokenEndpointUrl, options.allowInsecure)
   return providerOf(async (context) => {
     const fields = await fieldsOf()
     context.check()
@@ -338,18 +322,13 @@ const clientCredentials = (input) => {
         client_assertion: await assertionOf(clientAssertion),
         client_id: clientId,
       }),
-      {},
-      undefined
+      {}
     )
   }
   const credentials = `${formEncoded(clientId)}:${formEncoded(text(clientSecret, 'clientSecret'))}`
-  return tokenRequest(
-    input,
-    options,
-    async () => ({ grant_type: 'client_credentials' }),
-    { Authorization: `Basic ${Buffer.from(credentials).toString('base64')}` },
-    clientSecret
-  )
+  return tokenRequest(input, options, async () => ({ grant_type: 'client_credentials' }), {
+    Authorization: `Basic ${Buffer.from(credentials).toString('base64')}`,
+  })
 }
 
 module.exports = { clientCredentials, tokenRequest, assertionOf }

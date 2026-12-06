@@ -11,6 +11,7 @@ const { NETWORK_AUTHENTICATION_FAILURE } = require('../../network/instrumentatio
 const { createLogger, LEVELS } = require('../../loggers')
 const {
   KafkaJSError,
+  KafkaJSOAuthBearerProviderError,
   KafkaJSProtocolError,
   KafkaJSSASLAuthenticationError,
 } = require('../../errors')
@@ -37,6 +38,11 @@ const SECRET = {
   clientSecret: 'client-secret-marker-41b6',
 }
 const BROKER = 'broker:9092'
+
+/** What a failed OAuth bearer token provider is reported as: fixed text, never the failure's. */
+const PROVIDER_TERMINAL_TEXT = 'SASL OAUTHBEARER: the OAuth bearer token provider failed'
+const PROVIDER_TRANSIENT_TEXT =
+  'SASL OAUTHBEARER: the OAuth bearer token provider failed and may be retried'
 
 /** The native stub the optional GSSAPI peer resolves to; each GSSAPI test installs its client. */
 let gssapiClient
@@ -243,8 +249,8 @@ describe.each([
 
       const error = await broker.connect().catch((e) => e)
       expectNoSecret(`${textOf(error)}\n${diagnostics()}`)
-      expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-      expect(error.message).toBe('SASL OAUTHBEARER authentication failed: Error')
+      expect(error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+      expect(error.message).toBe(PROVIDER_TRANSIENT_TEXT)
       expect(events).toEqual([])
       expect(cluster.requests().filter(({ api }) => api === 'SaslAuthenticate')).toEqual([])
     }
@@ -270,7 +276,7 @@ describe.each([
     const error = await broker.connect().catch((e) => e)
     expectNoSecret(`${textOf(error)}\n${diagnostics()}`)
     expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
-    expect(error.message).toBe('SASL OAUTHBEARER authentication failed: Error')
+    expect(error.message).toBe(PROVIDER_TERMINAL_TEXT)
     expect(events).toEqual([])
     expect(cluster.requests().filter(({ api }) => api === 'SaslAuthenticate')).toEqual([])
   })
@@ -316,7 +322,8 @@ describe.each([
 
       const error = await broker.connect().catch((e) => e)
       expect(calls).toEqual([])
-      expect(error.message).toBe('SASL OAUTHBEARER authentication failed: Error')
+      expect(error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+      expect(error.message).toBe(PROVIDER_TRANSIENT_TEXT)
       expectNoSecret(`${textOf(error)}\n${diagnostics()}`)
       expect(events).toEqual([])
       expect(cluster.requests().filter(({ api }) => api === 'SaslAuthenticate')).toEqual([])
@@ -429,6 +436,9 @@ describe.each([
 
       const error = await broker.connect().catch((e) => e)
       expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(error.message).toBe(
+        `${PROVIDER_TERMINAL_TEXT}: status: the token endpoint refused the request (endpoint=http://127.0.0.1:${server.address().port} status=401 error=unknown)`
+      )
       expect(cluster.requests().filter(({ api }) => api === 'SaslAuthenticate')).toEqual([])
       expect(events).toEqual([])
       expectNoSecret(`${textOf(error)}\n${diagnostics()}`)
@@ -450,7 +460,7 @@ describe.each([
       expectNoSecret(`${textOf(error)}\n${diagnostics()}`)
     })
 
-    test('a bare callback keeps its own rejection, and no diagnostic copies it', async () => {
+    test('a bare callback rejection becomes a provider error, and no diagnostic copies it', async () => {
       const original = new Error(`${SECRET.supplier} ${SECRET.token}`)
       arrange(
         {
@@ -463,9 +473,39 @@ describe.each([
         () => ({})
       )
 
-      await expect(broker.connect()).rejects.toBe(original)
+      const error = await broker.connect().catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+      expect(error).not.toBe(original)
+      expect(error.message).toBe(PROVIDER_TRANSIENT_TEXT)
       expect(events).toEqual([])
-      expectNoSecret(diagnostics())
+      expectNoSecret(`${textOf(error)}\n${diagnostics()}`)
+    })
+
+    test('a failing callback is asked again on the next connect and starts no blackout', async () => {
+      let calls = 0
+      arrange(
+        {
+          mechanism: 'oauthbearer',
+          oauthBearerProvider: async () => {
+            calls += 1
+            if (calls === 1) throw new Error(`${SECRET.supplier} ${SECRET.token}`)
+            return { value: 'valid-token' }
+          },
+        },
+        'OAUTHBEARER',
+        () => ({ authBytes: Buffer.alloc(0) })
+      )
+
+      const first = await broker.connect().catch((e) => e)
+
+      expect(first).toBeInstanceOf(KafkaJSOAuthBearerProviderError)
+      expect(first.retriable).toBe(true)
+      expect(blackout.size).toBe(0)
+      await broker.connect()
+      expect(broker.isConnected()).toBe(true)
+      expect(calls).toBe(2)
+      expectNoSecret(`${textOf(first)}\n${diagnostics()}`)
     })
   })
 

@@ -27,6 +27,7 @@ export const {
   KafkaJSConnectionClosedError,
   KafkaJSRequestTimeoutError,
   KafkaJSSASLAuthenticationError,
+  KafkaJSOAuthBearerProviderError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSOffsetOutOfRange,
   KafkaJSMemberIdRequired,
