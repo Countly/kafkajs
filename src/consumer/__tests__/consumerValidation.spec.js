@@ -137,6 +137,8 @@ describe('Consumer > what a call is refused for before it reaches a broker', () 
       ['the largest int64 as a string', '9223372036854775807'],
       ['the latest sentinel as a string', '-1'],
       ['the earliest sentinel as a string', '-2'],
+      ['negative zero as a number', -0],
+      ['negative zero as a string', '-0'],
     ])('passes the offset check for %s and stops only at the missing run', async (_, offset) => {
       const { consumer } = build()
 
@@ -152,6 +154,10 @@ describe('Consumer > what a call is refused for before it reaches a broker', () 
       ['a fraction', 1.5, '1.5'],
       ['NaN', NaN, 'NaN'],
       ['Infinity', Infinity, 'Infinity'],
+      ['negative Infinity', -Infinity, '-Infinity'],
+      ['the string Infinity', 'Infinity', 'Infinity'],
+      ['the string plus Infinity', '+Infinity', '+Infinity'],
+      ['the string negative Infinity', '-Infinity', '-Infinity'],
       ['a string in exponent form', '1e3', '1e3'],
       ['a string with a leading space', ' 12', ' 12'],
       ['a string with a trailing newline', '12\n', '12\n'],
@@ -185,6 +191,7 @@ describe('Consumer > what a call is refused for before it reaches a broker', () 
       ['a bigint', -32n],
       ['a Long', Long.fromValue(-32)],
       ['a string that is not a sentinel', '-3'],
+      ['a decimal string below int64', '-9223372036854775809'],
     ])('is refused for a negative non-sentinel offset given as %s', async (_, offset) => {
       const { consumer } = build()
 

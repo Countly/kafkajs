@@ -170,6 +170,12 @@ const runConsumer = async () => {
   consumer.resume([{ topic: 'topic1' }])
   consumer.resume([{ topic: 'topic1', partitions: [2] }])
 
+  consumer.seek({ topic: 'topic1', partition: 0, offset: 12 })
+  consumer.seek({ topic: 'topic1', partition: 0, offset: '12' })
+  consumer.seek({ topic: 'topic1', partition: 0, offset: 12n })
+  // @ts-expect-error a boolean is not an offset
+  consumer.seek({ topic: 'topic1', partition: 0, offset: true })
+
   consumer.paused()
   consumer.paused().length
   consumer.paused()[0].topic
