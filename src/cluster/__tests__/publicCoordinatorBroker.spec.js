@@ -510,34 +510,35 @@ describe('Cluster > public coordinator Broker', () => {
   })
 
   test('a coordinator setup the broker closes under ApiVersions is retried: the lookup resolves on the second discovery', async () => {
-    const { scripted, cluster } = await start(() => ({ nodeId: 2, port: 9093 }), {
+    // An unlisted coordinator: only the coordinator connection dials it, so the hold is its setup.
+    const { scripted, cluster } = await start(() => ({ nodeId: 101, port: 19092 }), {
       retry: { retries: 1, initialRetryTime: 1 },
     })
-    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
+    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 101 })
 
     const lookup = cluster.findGroupCoordinator({ groupId: GROUP_G })
     const held = await setup.arrived()
-    scripted.brokerDisconnect(2, held.generation)
+    scripted.brokerDisconnect(101, held.generation)
 
-    expect(await lookup).toMatchObject({ nodeId: 2, port: 9093 })
+    expect(await lookup).toMatchObject({ nodeId: 101, port: 19092 })
     expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(2)
-    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(2)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 19092 })).toBe(2)
   })
 
   test('a coordinator setup whose ApiVersions request times out is retried: the lookup resolves on the second discovery', async () => {
-    const { scripted, cluster } = await start(() => ({ nodeId: 2, port: 9093 }), {
+    const { scripted, cluster } = await start(() => ({ nodeId: 101, port: 19092 }), {
       retry: { retries: 1, initialRetryTime: 1 },
       requestTimeout: 300,
       enforceRequestTimeout: true,
     })
-    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
+    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 101 })
 
     const lookup = cluster.findGroupCoordinator({ groupId: GROUP_G })
     await setup.arrived()
 
-    expect(await lookup).toMatchObject({ nodeId: 2, port: 9093 })
+    expect(await lookup).toMatchObject({ nodeId: 101, port: 19092 })
     expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(2)
-    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(2)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 19092 })).toBe(2)
   })
 
   test('a lookup a cluster disconnect cancels rejects once and opens no socket and sends no request afterwards', async () => {
@@ -567,7 +568,7 @@ describe('Cluster > public coordinator Broker', () => {
 
   test('a lookup whose retry backoff a cluster disconnect overtakes rejects without another discovery', async () => {
     const BACKOFF = 4321
-    const { scripted, cluster, registry } = await start(() => ({ nodeId: 2, port: 9093 }), {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 101, port: 19092 }), {
       retry: { retries: 1, initialRetryTime: BACKOFF, factor: 0 },
     })
     // The lookup's backoff timer is captured, so the disconnect lands inside it on any runner.
@@ -578,13 +579,13 @@ describe('Cluster > public coordinator Broker', () => {
       endBackoff = fn
       return realSetTimeout(() => {}, 0)
     })
-    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
+    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 101 })
     const outcome = cluster.findGroupCoordinator({ groupId: GROUP_G }).then(
       () => null,
       (error) => error
     )
     const held = await setup.arrived()
-    scripted.brokerDisconnect(2, held.generation)
+    scripted.brokerDisconnect(101, held.generation)
     const backoffStarted = () => endBackoff !== null
     for (let turn = 0; turn < 500 && !backoffStarted(); turn += 1) await flushMicrotasks(1)
     expect(endBackoff).toEqual(expect.any(Function))
@@ -609,7 +610,7 @@ describe('Cluster > public coordinator Broker', () => {
     const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
     const describeGroupsVersion = (broker) =>
       selectVersion(broker.versions, apiKeys.DescribeGroups, requests.DescribeGroups)
-    expect(saved.versions[apiKeys.FindCoordinator]).toMatchObject({
+    expect(saved.versions[apiKeys.GroupCoordinator]).toMatchObject({
       maxVersion: expect.any(Number),
     })
 
