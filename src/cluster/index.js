@@ -3,11 +3,12 @@ const { checked, waitOf, shareMetadata, retrierOf, sharedSetup } = require('../a
 const describeThrown = require('../network/describeThrown')
 const BrokerPool = require('./brokerPool')
 const CoordinatorRegistry = require('./coordinatorRegistry')
+const CoordinatorBroker = require('./coordinatorBrokerFacade')
 const MetadataCache = require('./metadataCache')
 const { joinDeadlineError, isFatalTopicError } = require('../consumer/rebalanceErrorContract')
 const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
-const { isConnectionFailure } = require('../network/connectionFailure')
+const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
 const createRetry = require('../retry')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
 const BootstrapResolution = require('./bootstrapResolution')
@@ -1737,65 +1738,61 @@ module.exports = class Cluster {
   }
 
   /**
-   * The broker coordinating a group or a transactional id. A coordinator the broker table does
-   * not hold yet is reached at the address FindCoordinator answered with, as the Java client
-   * reaches it, so no Metadata response is needed first. A coordinator the table holds is
-   * reached through its cached broker.
+   * The broker coordinating a group or a transactional id, resolved once FindCoordinator answered
+   * with a valid destination and a connection to it was set up. The coordinator is reached at
+   * the address it was answered with, as the Java client reaches it, and is never added to the
+   * ordinary broker table. A retriable failure (a setup that was refused, reset, closed or timed
+   * out) is retried under the client's retry policy; a discovery that spent its own retries or was
+   * refused is not. A lookup the cluster's disconnect or rebootstrap overtakes rejects at once and
+   * starts no further work.
+   *
+   * The returned Broker belongs to the caller and holds no connection of its own: each group or
+   * transaction request takes the coordinator for its duration (and may discover it again), other
+   * requests go to that broker's ordinary connection, and an explicit `connect()` holds the
+   * coordinator until `disconnect()`. It rejects every request after the cluster disconnects or
+   * rebootstraps.
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/TransactionManager.java
    * @public
    * @param {object} params
    * @param {string} params.groupId
    * @param {import("../protocol/coordinatorTypes").CoordinatorType} [params.coordinatorType=0]
    * @param {import('../producer/generation')} [params.fence] the producer lifecycle asking: its
-   *   close ends the retries, and an answer that arrives after it is neither installed nor used
+   *   close ends the retries, and an answer that arrives after it is not used
    * @returns {Promise<import("../../types").Broker>}
-   * @throws {Error} the lifecycle's close error
+   * @throws {KafkaJSNumberOfRetriesExceeded} when setup kept failing through the retries
+   * @throws {KafkaJSConnectionError} when the cluster disconnected or rebootstrapped meanwhile
+   * @throws {Error} the discovery failure, or the lifecycle's close error
    */
   async findGroupCoordinator({ groupId, coordinatorType = COORDINATOR_TYPES.GROUP, fence }) {
-    return this.retryFor(fence)(async (bail, retryCount, retryTime) => {
-      try {
-        const { coordinator } = await this.findGroupCoordinatorMetadata({
-          groupId,
-          coordinatorType,
-          fence,
-        })
-        fence?.check()
-        checked(null)
-
-        if (!this.brokerPool.hasNode(coordinator.nodeId)) {
-          await this.brokerPool.applyNodeEndpoints(
-            [{ ...coordinator, rack: null }],
-            ...fenceArgs(fence)
+    const registry = this.coordinatorRegistry
+    const lifecycle = registry.lifecycle
+    const ended = () =>
+      registry.lifecycle !== lifecycle
+        ? new KafkaJSConnectionError(
+            `The cluster disconnected while looking up the coordinator of "${groupId}"`
           )
-          fence?.check()
-          checked(null)
-        }
-
-        return await this.findBroker({ nodeId: coordinator.nodeId, fence })
+        : null
+    return this.retryFor(fence)(async (bail) => {
+      const before = ended()
+      if (before) return bail(before)
+      const lease = registry.acquireLease({ coordinatorType, key: groupId })
+      try {
+        const binding = await registry.resolve(lease, { fence })
+        return new CoordinatorBroker({
+          cluster: this,
+          registry,
+          coordinatorType,
+          key: groupId,
+          binding,
+        })
       } catch (e) {
         fence?.check()
         checked(null)
-        // A new broker can join the cluster before we have the chance
-        // to refresh metadata
-        if (e.name === 'KafkaJSBrokerNotFound' || e.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
-          this.logger.debug(`${e.message}, refreshing metadata and trying again...`, {
-            groupId,
-            retryCount,
-            retryTime,
-          })
-
-          await this.refreshMetadataBestEffort(fence)
-          throw e
-        }
-
-        if (e.code === 'ECONNREFUSED') {
-          // During maintenance the current coordinator can go down; findBroker will
-          // refresh metadata and re-throw the error. findGroupCoordinator has to re-throw
-          // the error to go through the retry cycle.
-          throw e
-        }
-
+        if (ended()) return bail(e)
+        if (isRetriableSetupFailure(e)) throw e
         bail(e)
+      } finally {
+        lease.release()
       }
     })
   }

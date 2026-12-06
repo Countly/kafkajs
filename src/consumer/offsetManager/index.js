@@ -12,11 +12,10 @@ const { ResetResolver } = require('../offsetReset')
 const {
   KafkaJSError,
   KafkaJSCommitFailedError,
-  KafkaJSConnectionError,
   KafkaJSNonRetriableError,
-  KafkaJSRequestTimeoutError,
   isStaleCoordinator,
 } = require('../../errors')
+const losesCoordinator = require('../../cluster/coordinatorLoss')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const CoordinatorLookup = require('../coordinatorLookup')
 const { isCallDeadline } = require('../groupProtocol/interface')
@@ -66,11 +65,6 @@ const SEEK_REFUSAL = Symbol('private:OffsetManager:seekRefusal')
  *   release?: () => void}} CommitAttempt
  */
 const UNSTABLE_RETRY_MAX_INTERVAL = 1000
-
-const losesCoordinator = (error) =>
-  error instanceof KafkaJSConnectionError ||
-  error instanceof KafkaJSRequestTimeoutError ||
-  isStaleCoordinator(error)
 
 /**
  * Refuses a consumer-protocol commit built under a member epoch of 0 or below. Such a member is not
