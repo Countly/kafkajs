@@ -21,6 +21,7 @@ const {
   waitForOf: waitFor,
 } = require('./deadline')
 const { createOffsets, OffsetAdmin } = require('./offsets')
+const CoordinatorRoutes = require('./coordinatorRoutes')
 const createLogDirs = require('./logDirs')
 const { ADMIN_MUTATION } = require('../broker/privateOptions')
 const groupBy = require('../utils/groupBy')
@@ -1312,29 +1313,37 @@ module.exports = ({
       throw new KafkaJSNonRetriableError('Expected topics array to be set')
     }
 
-    const coordinator = checked(await waitOf(async () => cluster.findGroupCoordinator({ groupId })))
-    const topicsToFetch = checked(
-      await waitOf(async () =>
-        Promise.all(
-          topics.map(async (topic) => {
-            const partitions = checked(
-              await waitOf(async () => findTopicPartitions(cluster, topic))
-            )
-            const partitionsToFetch = partitions.map((partition) => ({ partition }))
-            return { topic, partitions: partitionsToFetch }
-          })
+    const routes = new CoordinatorRoutes(cluster)
+    let consumerOffsets
+    try {
+      const route = checked(await waitOf(async () => routes.locate(groupId)))
+      const topicsToFetch = checked(
+        await waitOf(async () =>
+          Promise.all(
+            topics.map(async (topic) => {
+              const partitions = checked(
+                await waitOf(async () => findTopicPartitions(cluster, topic))
+              )
+              const partitionsToFetch = partitions.map((partition) => ({ partition }))
+              return { topic, partitions: partitionsToFetch }
+            })
+          )
         )
       )
-    )
-    let { responses: consumerOffsets } = checked(
-      await waitOf(async () =>
-        coordinator.offsetFetch({
-          groupId,
-          topics: topicsToFetch,
-          ...(requireStable ? { requireStable } : {}),
-        })
-      )
-    )
+      ;({ responses: consumerOffsets } = checked(
+        await waitOf(async () =>
+          routes.send([route], (coordinator) =>
+            coordinator.offsetFetch({
+              groupId,
+              topics: topicsToFetch,
+              ...(requireStable ? { requireStable } : {}),
+            })
+          )
+        )
+      ))
+    } finally {
+      routes.releaseAll()
+    }
 
     if (resolveOffsets) {
       consumerOffsets = checked(
@@ -2066,8 +2075,9 @@ module.exports = ({
 
     const retrier = retrierOf(retry)
     const requested = groupIds.slice()
-    const rowsByNode = {}
+    const rowsByTarget = new Map()
     const answered = new Set()
+    const routes = new CoordinatorRoutes(cluster)
 
     return retrier(async (bail, retryCount, retryTime) => {
       try {
@@ -2076,28 +2086,38 @@ module.exports = ({
         if (pending.length > 0) {
           checked(await waitOf(async () => cluster.refreshMetadata()))
 
-          const brokersPerGroups = {}
-          const brokersPerNode = {}
+          const batches = new Map()
           for (const groupId of pending) {
-            const broker = checked(
-              await waitOf(async () => cluster.findGroupCoordinator({ groupId }))
-            )
-            if (brokersPerGroups[broker.nodeId] === undefined) brokersPerGroups[broker.nodeId] = []
-            brokersPerGroups[broker.nodeId].push(groupId)
-            brokersPerNode[broker.nodeId] = broker
+            const route = checked(await waitOf(async () => routes.locate(groupId)))
+            if (!batches.has(route.target)) batches.set(route.target, [])
+            batches.get(route.target).push(route)
           }
 
-          const nodeIds = Object.keys(brokersPerNode)
+          const sent = [...batches]
           checked(
             await waitOf(() =>
               settleMutations(
-                nodeIds.map(async (nodeId) =>
-                  brokersPerNode[nodeId].deleteGroups(brokersPerGroups[nodeId])
-                ),
+                sent.map(async ([, batch]) => {
+                  try {
+                    return await routes.send(batch, (broker) =>
+                      broker.deleteGroups(batch.map(({ key }) => key))
+                    )
+                  } catch (error) {
+                    if (error.type === 'NOT_CONTROLLER' || isStaleCoordinator(error)) {
+                      for (const { key } of batch) routes.relocate(key)
+                    }
+                    throw error
+                  }
+                }),
                 (value, index) => {
-                  const nodeId = nodeIds[index]
-                  rowsByNode[nodeId] = [...(rowsByNode[nodeId] || []), ...value.results]
-                  for (const groupId of brokersPerGroups[nodeId]) answered.add(groupId)
+                  const [target, batch] = sent[index]
+                  const node = rowsByTarget.get(target) || {
+                    nodeId: batch[0].broker.nodeId,
+                    rows: [],
+                  }
+                  node.rows.push(...value.results)
+                  rowsByTarget.set(target, node)
+                  for (const { key } of batch) answered.add(key)
                 }
               )
             )
@@ -2105,7 +2125,9 @@ module.exports = ({
         }
 
         // Rows keep coordinator order, as a single attempt returns them, whichever attempt answered.
-        const results = Object.keys(rowsByNode).flatMap((nodeId) => rowsByNode[nodeId])
+        const results = [...rowsByTarget.values()]
+          .sort((a, b) => a.nodeId - b.nodeId)
+          .flatMap(({ rows }) => rows)
         const errors = results
           .map(({ groupId, errorCode, error, errorMessage }) => ({
             groupId,
@@ -2119,14 +2141,14 @@ module.exports = ({
 
         return results
       } catch (e) {
-        if (e.type === 'NOT_CONTROLLER' || isStaleCoordinator(e)) {
+        if (e.type === 'NOT_CONTROLLER' || isStaleCoordinator(e) || routes.bindingMoved(e)) {
           logger.warn('Could not delete groups', { error: e.message, retryCount, retryTime })
           throw e
         }
 
         bail(e)
       }
-    })
+    }).finally(() => routes.releaseAll())
   }
 
   /**
@@ -2170,8 +2192,9 @@ module.exports = ({
    * request; a group of another protocol type (a Connect group, say) is refused, as Java does.
    * With `members` given, each `{ groupInstanceId }` names a static member; a repeated
    * instance id is sent once. The request goes to the group coordinator. A coordinator lookup that
-   * fails, and a coordinator that answers it is still loading the group, are tried again on the
-   * `retry` budget; any other top-level answer rejects, and a written request with no answer
+   * fails, a coordinator that answers it is still loading the group, and a request not written
+   * because the group's coordinator moved, are tried again on the `retry` budget; any other
+   * top-level answer rejects, and a written request with no answer
    * rejects with `KafkaJSUnknownOutcomeError`. A member that could not be removed is a result, not
    * an error: a group that does not exist answers every member `UNKNOWN_MEMBER_ID`.
    *
@@ -2223,17 +2246,25 @@ module.exports = ({
       [ADMIN_MUTATION]: ADMIN_MUTATION,
     }
 
+    const routes = new CoordinatorRoutes(cluster)
     return retrierOf(retry)(async (bail, retryCount, retryTime) => {
       try {
-        const coordinator = checked(
-          await waitOf(async () => cluster.findGroupCoordinator({ groupId }))
+        if (retryCount > 0) routes.relocate(groupId)
+        const route = checked(await waitOf(async () => routes.locate(groupId)))
+        const response = checked(
+          await waitOf(async () =>
+            routes.send([route], (coordinator) => coordinator.leaveGroup(request))
+          )
         )
-        const response = checked(await waitOf(async () => coordinator.leaveGroup(request)))
 
         return leaving.map((member, index) => toRemoveMemberResult(member, response.members[index]))
       } catch (e) {
         if (endsCall(e) || isAnsweredError(e)) return bail(e)
-        if (isStaleCoordinator(e) || e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE) {
+        if (
+          isStaleCoordinator(e) ||
+          e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE ||
+          routes.bindingMoved(e)
+        ) {
           logger.warn('Could not remove members from the group', {
             error: e.message,
             retryCount,
@@ -2244,7 +2275,7 @@ module.exports = ({
 
         bail(e)
       }
-    })
+    }).finally(() => routes.releaseAll())
   }
 
   /**
