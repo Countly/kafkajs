@@ -3,18 +3,6 @@ const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const { KafkaJSConnectionError } = require('../errors')
 
 /**
- * Returns whether `cluster` exposes the internal lease-backed coordinator registry API.
- * Real `Cluster` instances always expose it; unit-test doubles that stub only
- * `findGroupCoordinator` fall back to the legacy lookup path.
- * @param {object|null|undefined} cluster
- * @returns {boolean}
- */
-const hasCoordinatorLeaseApi = (cluster) =>
-  typeof cluster?.acquireCoordinatorLease === 'function' &&
-  typeof cluster?.resolveCoordinator === 'function' &&
-  typeof cluster?.sendToCoordinator === 'function'
-
-/**
  * Adapts a caller fence (`Generation`, `ConsumerOperation`, or an optional `AbortSignal`) into a
  * `Generation`-compatible wait fence plus a synchronous cleanup function. Cancelling the returned
  * fence rejects only that waiter without releasing the owning membership lease.
@@ -87,18 +75,8 @@ const composeGuards = (first, second) => {
 }
 
 /**
- * @typedef {object} PendingLookup
- * @property {Generation} fence ends the lookup's retries and dials; closed when the membership
- *   retires it or the last caller gives up
- * @property {Generation} unfenced stands in for the callers that bring no fence of their own;
- *   replaced whenever it is closed
- * @property {number} waiters callers still waiting that can keep it alive, unfenced ones included
- * @property {Promise<import('../../types').Broker>} promise
- */
-
-/**
- * Owns the group coordinator lease and single-flight coordinator lookup for one membership
- * lifecycle. The heartbeat, joins, syncs, leaves, and offset operations all borrow guarded
+ * Owns the group coordinator lease for one membership lifecycle; the cluster's coordinator
+ * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs, leaves, and offset operations all borrow guarded
  * coordinator operations from this owner rather than caching unfenced raw transports.
  *
  * Cancelling or aborting an individual waiter rejects only that waiter without releasing the
@@ -106,9 +84,7 @@ const composeGuards = (first, second) => {
  * offset commits). The lease is released only when the membership ends (`release()` / `retire()`).
  */
 class CoordinatorLookup {
-  /** @type {PendingLookup|null} */
-  #pending = null
-  /** @type {object|null} active CoordinatorLease when backed by a real Cluster */
+  /** @type {object|null} the active CoordinatorLease */
   #lease = null
   /** @type {boolean} once released, this membership owner can never open a fresh lease */
   #released = false
@@ -118,7 +94,7 @@ class CoordinatorLookup {
   #inFlight = 0
   /** @type {Set<() => void>} waiters resolved once in-flight lease work drains or the lease is released */
   #drainWaiters = new Set()
-  /** @type {Generation} waiter fence for unfenced callers on the lease path */
+  /** @type {Generation} waiter fence for the callers that bring no fence of their own */
   #unfenced = new Generation()
   #cluster
   #groupId
@@ -131,11 +107,6 @@ class CoordinatorLookup {
   constructor({ cluster, groupId }) {
     this.#cluster = cluster
     this.#groupId = groupId
-  }
-
-  /** @returns {boolean} whether the backing cluster exposes the lease-based coordinator API */
-  get hasLeaseApi() {
-    return hasCoordinatorLeaseApi(this.#cluster)
   }
 
   /** @returns {boolean} whether this membership owner has been terminally released */
@@ -261,7 +232,7 @@ class CoordinatorLookup {
    * @returns {boolean} whether the binding was invalidated
    */
   invalidate(binding, error) {
-    if (!this.hasLeaseApi || !this.#lease?.active || !binding) return false
+    if (!this.#lease?.active || !binding) return false
     return this.#cluster.invalidateCoordinatorBinding(this.#lease, binding, error)
   }
 
@@ -332,77 +303,15 @@ class CoordinatorLookup {
   }
 
   /**
-   * Waits for the membership's coordinator lookup, starting it when none is pending.
-   * @param {import('../producer/generation')|import('./groupProtocol/interface').ConsumerOperation} [fence]
-   *   the caller's own fence and deadline: it ends this caller's wait without releasing the
-   *   membership's lease. Absent, the caller waits under the unfenced waiter scope.
-   * @param {{ force?: boolean, guard?: () => Error|null, signal?: AbortSignal }} [options]
-   * @returns {Promise<import('../../types').Broker>} the coordinator
-   * @throws {Error} the lookup's failure, or the caller's own refusal
-   */
-  find(fence, options) {
-    if (this.hasLeaseApi) {
-      return this.resolve({ fence, ...options }).then((binding) => binding.transport.broker)
-    }
-
-    const refusal = fence?.guard()
-    if (refusal) return Promise.reject(refusal)
-
-    const lookup = this.#start()
-    lookup.waiters += 1
-    const own = fence ?? lookup.unfenced
-
-    return new Promise((resolve, reject) => {
-      let unregister = () => {}
-      unregister = own.register((error) => {
-        lookup.waiters -= 1
-        if (lookup.waiters === 0) this.#abandon(lookup, error)
-        reject(error)
-      })
-      lookup.promise.then(
-        (coordinator) => {
-          unregister()
-          const closed = own.guard()
-          if (closed) reject(closed)
-          else resolve(coordinator)
-        },
-        (error) => {
-          unregister()
-          reject(error)
-        }
-      )
-    })
-  }
-
-  /**
-   * Ends the pending lookup's ownership by its callers' membership without cancelling it: its
-   * waiters still get the answer, and the next caller starts a lookup of its own. On the lease
-   * path the membership retains its lease across assignment applies.
-   * @returns {void}
-   */
-  detach() {
-    this.#pending = null
-  }
-
-  /**
-   * Cancels pending lookups and releases this membership's lease on forced close, failing waiters
-   * with `error`. A graceful stop uses `releaseUnfenced` and releases the lease only after
-   * authorized final work finishes.
+   * Fails the unfenced waiters and releases this membership's lease at once, for a forced close.
+   * A graceful stop uses `releaseUnfenced` and releases the lease only after authorized final work
+   * finishes.
    * @param {Error} error why the membership can no longer wait for the coordinator
    * @returns {void}
    */
   retire(error) {
-    if (this.hasLeaseApi) {
-      const released = this.#unfenced
-      this.#unfenced = new Generation()
-      released.close(error)
-      this.release(error, { immediate: true })
-      return
-    }
-
-    const lookup = this.#pending
-    this.#pending = null
-    lookup?.fence.close(error)
+    this.releaseUnfenced(error)
+    this.release(error, { immediate: true })
   }
 
   /**
@@ -413,52 +322,22 @@ class CoordinatorLookup {
    * @returns {void}
    */
   releaseUnfenced(error) {
-    if (this.hasLeaseApi) {
-      const released = this.#unfenced
-      this.#unfenced = new Generation()
-      released.close(error)
-      return
-    }
-
-    const lookup = this.#pending
-    if (!lookup) return
-    const released = lookup.unfenced
-    lookup.unfenced = new Generation()
+    const released = this.#unfenced
+    this.#unfenced = new Generation()
     released.close(error)
-  }
-
-  /**
-   * @private
-   * @param {PendingLookup} lookup the lookup whose last caller left
-   * @param {Error} error why it left
-   * @returns {void}
-   */
-  #abandon(lookup, error) {
-    if (this.#pending === lookup) this.#pending = null
-    lookup.fence.close(error)
-  }
-
-  /**
-   * @private
-   * @returns {PendingLookup} the pending lookup, started now when there is none
-   */
-  #start() {
-    if (this.#pending) return this.#pending
-    const fence = new Generation()
-    /** @type {PendingLookup} */
-    const lookup = { fence, unfenced: new Generation(), waiters: 0, promise: null }
-    lookup.promise = Promise.resolve(
-      this.#cluster.findGroupCoordinator({ groupId: this.#groupId, fence })
-    ).finally(() => {
-      if (this.#pending === lookup) this.#pending = null
-    })
-    lookup.promise.catch(() => {})
-    this.#pending = lookup
-    return lookup
   }
 }
 
-CoordinatorLookup.hasLeaseApi = hasCoordinatorLeaseApi
+/**
+ * Whether `cluster` exposes the coordinator lease API. Kept only for the admin coordinator route,
+ * the last caller with a fallback for doubles without it.
+ * @param {object|null|undefined} cluster
+ * @returns {boolean}
+ */
+CoordinatorLookup.hasLeaseApi = (cluster) =>
+  typeof cluster?.acquireCoordinatorLease === 'function' &&
+  typeof cluster?.resolveCoordinator === 'function' &&
+  typeof cluster?.sendToCoordinator === 'function'
 CoordinatorLookup.adaptWaiterFence = adaptWaiterFence
 
 module.exports = CoordinatorLookup

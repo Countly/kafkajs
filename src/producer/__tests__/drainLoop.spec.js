@@ -21,7 +21,7 @@ const Encoder = require('../../protocol/encoder')
 const { INT_32_MAX_VALUE } = require('../../constants')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const {
   bufferedProducer,
   owned,

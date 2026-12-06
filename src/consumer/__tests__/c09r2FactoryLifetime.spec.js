@@ -4,6 +4,7 @@ const OffsetOperations = require('../offsetManager/offsetOperations')
 const ResetObligations = require('../offsetManager/resetObligations')
 const { disposeConsumer } = require('../disposal')
 const { newLogger, waitFor } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const { KafkaJSNonRetriableError } = require('../../errors')
 
 /** @returns {{promise: Promise<any>, resolve: Function, reject: Function}} a manually settled promise */
@@ -29,7 +30,7 @@ const fakeCluster = (overrides = {}) => {
   const removes = []
   const operations = new OffsetOperations()
   jest.spyOn(operations, 'touchTopic')
-  return {
+  return withCoordinatorLeases({
     connect: jest.fn(async () => {}),
     disconnect: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -53,7 +54,7 @@ const fakeCluster = (overrides = {}) => {
     removes,
     operations,
     ...overrides,
-  }
+  })
 }
 
 jest.setTimeout(15000)

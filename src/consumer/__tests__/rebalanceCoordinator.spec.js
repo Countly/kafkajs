@@ -27,6 +27,7 @@ const {
 const { createErrorFromCode } = require('../../protocol/error')
 const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
 const { newLogger, waitFor } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const ILLEGAL_GENERATION = 22
 const UNKNOWN_MEMBER_ID = 25
@@ -230,7 +231,7 @@ const createRealGroup = ({
   partitions = 0,
 } = {}) => {
   const committedOffsets = {}
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: async () => {},
     committedOffsets: () => committedOffsets,
@@ -238,7 +239,7 @@ const createRealGroup = ({
       topics.includes(topic)
         ? Array.from({ length: partitions }, (_, partitionId) => ({ partitionId }))
         : [],
-  }
+  })
 
   const group = new ConsumerGroup({
     retry: { retries: 0 },
@@ -276,7 +277,7 @@ const createRealGroup = ({
  * follow-up round converge.
  */
 const createRealRound = ({ mode = EAGER, partitions = 4 } = {}) => {
-  const { group } = createRealGroup({ mode, topics: ['t'], partitions })
+  const { group, cluster } = createRealGroup({ mode, topics: ['t'], partitions })
 
   group.memberId = 'member-1'
   group.generationId = 1
@@ -286,6 +287,7 @@ const createRealRound = ({ mode = EAGER, partitions = 4 } = {}) => {
     offsetFetch: jest.fn(async () => ({ responses: [] })),
     offsetCommit: jest.fn(async () => {}),
   }
+  cluster.findGroupCoordinator = async () => group.coordinator
   group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
 
   const emitted = []

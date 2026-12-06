@@ -6,6 +6,7 @@ const { MemberAssignment } = require('../assignerProtocol')
 const { KafkaJSProtocolError, KafkaJSRebalanceNotConvergedError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP_ID = 'round-limit-group'
 const TOPIC = 'topic-a'
@@ -139,6 +140,7 @@ const build = (
     ),
     retry: {},
   }
+  withCoordinatorLeases(cluster)
   const consumer = createConsumer({
     cluster,
     groupId: GROUP_ID,

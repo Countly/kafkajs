@@ -26,6 +26,10 @@ const {
 } = require('../../errors')
 const { LEVELS } = require('../../loggers')
 const { newLogger } = require('testHelpers')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP_ID = 'classic-answers-group'
 const TOPIC = 'topic-a'
@@ -137,14 +141,16 @@ describe('Consumer > classic group answers no coordinator sends', () => {
     harnesses.push(harness)
     const group = new ConsumerGroup({
       retry: { retries, ...(maxTotalTime === undefined ? {} : { maxTotalTime }) },
-      cluster: {
-        connect: async () => {},
-        refreshMetadata: async () => {},
-        refreshMetadataIfNecessary: async () => {},
-        committedOffsets: () => ({}),
-        findTopicPartitionMetadata: () => [],
-        findGroupCoordinator: async () => harness.broker,
-      },
+      cluster: withGroupCoordinator(
+        {
+          connect: async () => {},
+          refreshMetadata: async () => {},
+          refreshMetadataIfNecessary: async () => {},
+          committedOffsets: () => ({}),
+          findTopicPartitionMetadata: () => [],
+        },
+        harness.broker
+      ),
       groupId: GROUP_ID,
       topics: [TOPIC],
       topicConfigurations: { [TOPIC]: {} },
@@ -632,14 +638,16 @@ describe('Consumer > classic group answers no coordinator sends', () => {
 
     const group = new ConsumerGroup({
       retry: { retries: 2, initialRetryTime: 1, factor: 0 },
-      cluster: {
-        connect: async () => {},
-        refreshMetadata: async () => {},
-        refreshMetadataIfNecessary: async () => {},
-        committedOffsets: () => ({}),
-        findTopicPartitionMetadata: () => [],
-        findGroupCoordinator: async () => harness.broker,
-      },
+      cluster: withGroupCoordinator(
+        {
+          connect: async () => {},
+          refreshMetadata: async () => {},
+          refreshMetadataIfNecessary: async () => {},
+          committedOffsets: () => ({}),
+          findTopicPartitionMetadata: () => [],
+        },
+        harness.broker
+      ),
       groupId: GROUP_ID,
       topics: [TOPIC],
       topicConfigurations: { [TOPIC]: {} },
@@ -983,6 +991,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       ),
       retry: {},
     }
+    withCoordinatorLeases(cluster)
     const consumer = createConsumer({
       cluster,
       groupId: GROUP_ID,

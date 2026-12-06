@@ -9,6 +9,7 @@ const {
   KafkaJSNonRetriableError,
 } = require('../../errors')
 const CommittedOffsetReader = require('../committedOffsets')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const Cluster = require('../../cluster')
 const Long = require('../../utils/long')
 
@@ -749,7 +750,9 @@ describe('CommittedOffsetReader over a stub coordinator', () => {
 
   /** @param {Function} offsetFetch the coordinator answer @returns {object} reader plus its cluster */
   const readerOver = (offsetFetch) => {
-    const cluster = { findGroupCoordinator: jest.fn(async () => ({ offsetFetch })) }
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => ({ offsetFetch })),
+    })
     return { cluster, reader: new CommittedOffsetReader({ cluster, groupId: 'g', retry }) }
   }
   const answerWith = (cell) => async () => ({
@@ -761,7 +764,7 @@ describe('CommittedOffsetReader over a stub coordinator', () => {
     expect(await reader.read(ENTRIES)).toEqual([
       { topic: TOPIC, partition: 0, offset: '5', metadata: 'm' },
     ])
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: 'g' })
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: 'g', coordinatorType: 0 })
   })
 
   test('refuses an answer that omits a requested cell', async () => {

@@ -390,13 +390,12 @@ describe('position over a real offset manager and ledger', () => {
   test('an expired first coordinator lookup sends nothing and changes nothing', async () => {
     const h = positionGroup()
     const lookup = gate()
-    h.coordinator.isConnected = () => false
     h.cluster.findGroupCoordinator = jest.fn(() => lookup.promise)
     const startedAt = performance.now()
     const settled = h.call().catch((error) => error)
     expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
     await expectAtOriginalDeadline(settled, startedAt, POSITION_BOUND_MS)
-    lookup.resolve({ ...h.coordinator, isConnected: () => true })
+    lookup.resolve(h.coordinator)
     await jest.advanceTimersByTimeAsync(0)
     expect(h.coordinator.offsetFetch).not.toHaveBeenCalled()
     expect(h.cluster.fetchTopicsOffset).not.toHaveBeenCalled()
@@ -439,7 +438,6 @@ describe('position over a real offset manager and ledger', () => {
       memberAssignment: { [HARNESS_TOPIC]: [0] },
       generationId: 2,
       memberId: 'member-a',
-      coordinator: h.coordinator,
     })
     h.group.acquired.delete(KEY)
     h.group.acquired.set(KEY, { acquiredAt: 2, changedAt: 2 })

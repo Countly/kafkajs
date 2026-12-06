@@ -8,6 +8,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { KafkaJSProtocolError } = require('../../../errors')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 const GROUP_ID = 'loss-driver-group'
 const FENCED_MEMBER_EPOCH = 110
@@ -142,7 +143,7 @@ const buildConsumer = (options = {}) => {
       return { throttleTime: 0, errorCode: 0, sessionId: 0, responses }
     }),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     instrumentationEmitter: new InstrumentationEventEmitter(),
     connect: jest.fn(async () => {
       log.push({ kind: 'connect', at: Date.now() })
@@ -184,7 +185,7 @@ const buildConsumer = (options = {}) => {
       }))
     ),
     retry: {},
-  }
+  })
   const consumer = createConsumer({
     cluster,
     groupId: GROUP_ID,

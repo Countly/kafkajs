@@ -17,6 +17,7 @@ const { RecordBatch } = require('../../../protocol/recordBatch/v0')
 const RecordEncoder = require('../../../protocol/recordBatch/record/v0')
 const { newLogger, createFakeSocketFactory, readRequestHeader } = require('testHelpers')
 const { encodeResponseFrame } = require('../../../../testHelpers/fakeSocket')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 const NODE_ID = 0
 const TOPIC = 'test-topic'
@@ -1307,13 +1308,12 @@ const createFakeCoordinator = async (answer) => {
 /**
  * Builds a `ConsumerGroup` whose join/sync dance is skipped: `subscriptionState` and
  * `offsetManager` are primed directly, mirroring what a real join would have produced.
- * @param {{ cluster: object, broker: Broker, partitions: number[], checkCrcs: boolean,
+ * @param {{ cluster: object, partitions: number[], checkCrcs: boolean,
  *   maxDecompressedBatchBytes?: number, autoCommit: boolean, retry: object, position: string }} options
  * @returns {ConsumerGroup}
  */
 const buildConsumerGroup = ({
   cluster,
-  broker,
   partitions,
   checkCrcs,
   maxDecompressedBatchBytes,
@@ -1361,7 +1361,6 @@ const buildConsumerGroup = ({
   }
   group.offsetManager = new OffsetManager({
     cluster,
-    coordinator: broker,
     memberAssignment: { [TOPIC]: partitions },
     autoCommit,
     topicConfigurations: { [TOPIC]: {} },
@@ -1711,9 +1710,10 @@ const createFetchGroup = async ({
         assignment: { [TOPIC]: partitions },
       }),
     }),
-    offsetCommit: async () => ({}),
+    // The group's commits are observed on the fetch broker's `offsetCommit` spy below.
+    offsetCommit: (...args) => broker.offsetCommit(...args),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     metadataCache,
     onRoutingChange: (handler) => metadataCache.onRoutingChange(handler),
     refreshMetadataIfNecessary: async () => {},
@@ -1783,11 +1783,10 @@ const createFetchGroup = async ({
     hasNode: jest.fn((nodeId) => knownNodes.includes(Number(nodeId))),
     getNodeIds: () => knownNodes,
     removeBroker: jest.fn(),
-  }
+  })
 
   const group = buildConsumerGroup({
     cluster,
-    broker,
     partitions,
     checkCrcs,
     maxDecompressedBatchBytes,

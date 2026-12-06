@@ -4,7 +4,6 @@ const { pump } = require('./fixtures/lifecycleCase')
 const CoordinatorLookup = require('../coordinatorLookup')
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroupProtocol = require('../groupProtocol/consumer')
-const { ConsumerOperation } = require('../groupProtocol/interface')
 const GroupOwnership = require('../groupOwnership')
 const OffsetManager = require('../offsetManager')
 const Generation = require('../../producer/generation')
@@ -16,8 +15,8 @@ const {
   KafkaJSNonRetriableError,
 } = require('../../errors')
 const { TOPIC_ID } = require('./fixtures/fetchHarness')
-const { createPatternGroup } = require('./fixtures/patternGroup')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const HELD_MS = 1500
 const HEARTBEAT_INTERVAL_MS = 50
@@ -82,198 +81,25 @@ describe('Consumer > coordinator lookups under a lost coordinator', () => {
 })
 
 /**
- * A cluster whose lookups wait for the test, and reject when the fence they were given closes, as
- * the real retrier does.
+ * A leased cluster whose discoveries wait for the test, and reject when the fence they were given
+ * closes, as the real retrier does.
  * @returns {{ cluster: object, calls: {fence: Generation, resolve: Function, reject: Function}[] }}
  */
 const waitingCluster = () => {
   const calls = []
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(
       ({ fence }) =>
         new Promise((resolve, reject) => {
           calls.push({ fence, resolve, reject })
-          fence.register(reject)
+          fence?.register(reject)
         })
     ),
-  }
+  })
   return { cluster, calls }
 }
 
 const BROKER = { nodeId: 1, isConnected: () => true }
-const failure = (message) => new Error(message)
-
-describe('CoordinatorLookup', () => {
-  /** @type {ReturnType<typeof waitingCluster>} */
-  let wire
-  /** @type {CoordinatorLookup} */
-  let lookup
-  beforeEach(() => {
-    wire = waitingCluster()
-    lookup = new CoordinatorLookup({ cluster: wire.cluster, groupId: 'g' })
-  })
-
-  test('callers, fenced or not, wait for one lookup', async () => {
-    const answers = [lookup.find(), lookup.find(new Generation()), lookup.find(new Generation())]
-    expect(wire.calls).toHaveLength(1)
-    expect(wire.cluster.findGroupCoordinator).toHaveBeenCalledWith({
-      groupId: 'g',
-      fence: wire.calls[0].fence,
-    })
-    wire.calls[0].resolve(BROKER)
-    await expect(Promise.all(answers)).resolves.toEqual([BROKER, BROKER, BROKER])
-  })
-
-  test('a caller that gives up leaves the others waiting for the same lookup', async () => {
-    const leaving = new Generation()
-    const gone = lookup.find(leaving).catch((error) => error)
-    const staying = lookup.find(new Generation())
-    leaving.close(failure('closed'))
-
-    expect((await gone).message).toBe('closed')
-    expect(wire.calls[0].fence.closed).toBe(false)
-    wire.calls[0].resolve(BROKER)
-    await expect(staying).resolves.toBe(BROKER)
-    expect(wire.calls).toHaveLength(1)
-  })
-
-  test('the last caller leaving cancels the lookup, so a closed caller never causes a dial', async () => {
-    const first = new Generation()
-    const second = new ConsumerOperation()
-    const answers = [first, second].map((fence) => lookup.find(fence).catch((error) => error))
-    first.close(failure('first closed'))
-    expect(wire.calls[0].fence.closed).toBe(false)
-    second.retire(failure('second closed'))
-
-    expect((await Promise.all(answers)).map(({ message }) => message)).toEqual([
-      'first closed',
-      'second closed',
-    ])
-    expect(wire.calls[0].fence.closed).toBe(true)
-    expect(wire.calls[0].fence.error.message).toBe('second closed')
-  })
-
-  test('an unfenced caller keeps the lookup running when the only fenced caller leaves', async () => {
-    const leaving = new Generation()
-    const unfenced = lookup.find()
-    lookup.find(leaving).catch(() => {})
-    leaving.close(failure('closed'))
-
-    expect(wire.calls[0].fence.closed).toBe(false)
-    wire.calls[0].resolve(BROKER)
-    await expect(unfenced).resolves.toBe(BROKER)
-  })
-
-  test('a caller whose deadline passed before the answer gets its own refusal, not the answer', async () => {
-    let now = 0
-    const operation = new ConsumerOperation({ deadlineAt: 1000, now: () => now })
-    const answer = lookup.find(operation).catch((error) => error)
-    now = 1000
-    wire.calls[0].resolve(BROKER)
-
-    expect(await answer).toBeInstanceOf(KafkaJSDeliveryTimeout)
-    operation.finish()
-  })
-
-  test('a refused caller starts and joins nothing', async () => {
-    const closed = new Generation()
-    closed.close(failure('closed'))
-
-    await expect(lookup.find(closed)).rejects.toThrow('closed')
-    expect(wire.calls).toHaveLength(0)
-  })
-
-  test('retire cancels the lookup, fails its waiters, and the next caller starts a new one', async () => {
-    const waiting = lookup.find().catch((error) => error)
-    lookup.retire(failure('stopping'))
-
-    expect((await waiting).message).toBe('stopping')
-    expect(wire.calls[0].fence.closed).toBe(true)
-    const next = lookup.find()
-    expect(wire.calls).toHaveLength(2)
-    wire.calls[1].resolve(BROKER)
-    await expect(next).resolves.toBe(BROKER)
-  })
-
-  test('releaseUnfenced fails the unfenced callers and leaves the fenced ones their own lookup', async () => {
-    const unfenced = lookup.find().catch((error) => error)
-    const fenced = lookup.find(new Generation())
-    lookup.releaseUnfenced(failure('stopping'))
-
-    expect((await unfenced).message).toBe('stopping')
-    expect(wire.calls[0].fence.closed).toBe(false)
-    const later = lookup.find()
-    expect(wire.calls).toHaveLength(1)
-    wire.calls[0].resolve(BROKER)
-    await expect(Promise.all([fenced, later])).resolves.toEqual([BROKER, BROKER])
-  })
-
-  test('releasing the only callers ends the lookup, and the next caller starts a new one', async () => {
-    const unfenced = lookup.find().catch((error) => error)
-    lookup.releaseUnfenced(failure('stopping'))
-
-    expect((await unfenced).message).toBe('stopping')
-    expect(wire.calls[0].fence.error.message).toBe('stopping')
-    lookup.find().catch(() => {})
-    expect(wire.calls).toHaveLength(2)
-  })
-
-  test('a lookup that ignores its fence is no longer shared once its last caller has left', async () => {
-    const calls = []
-    const stubborn = new CoordinatorLookup({
-      cluster: {
-        findGroupCoordinator: jest.fn(() => new Promise((resolve) => calls.push(resolve))),
-      },
-      groupId: 'g',
-    })
-    const gone = stubborn.find().catch((error) => error)
-    stubborn.releaseUnfenced(failure('stopping'))
-    await gone
-    stubborn.find().catch(() => {})
-
-    expect(calls).toHaveLength(2)
-  })
-
-  test('detach lets the waiters finish and gives the next caller a lookup of its own', async () => {
-    const old = lookup.find()
-    lookup.detach()
-    const replacement = lookup.find()
-
-    expect(wire.calls).toHaveLength(2)
-    expect(wire.calls[0].fence.closed).toBe(false)
-    wire.calls[0].resolve({ nodeId: 'old' })
-    wire.calls[1].resolve({ nodeId: 'new' })
-    await expect(old).resolves.toEqual({ nodeId: 'old' })
-    await expect(replacement).resolves.toEqual({ nodeId: 'new' })
-  })
-
-  test('a lookup that settles late does not clear the newer one', async () => {
-    const old = lookup.find()
-    lookup.detach()
-    const newer = lookup.find()
-    wire.calls[0].resolve(BROKER)
-    await old
-    const sharing = lookup.find()
-
-    expect(wire.calls).toHaveLength(2)
-    wire.calls[1].resolve({ nodeId: 'new' })
-    await expect(Promise.all([newer, sharing])).resolves.toEqual([
-      { nodeId: 'new' },
-      { nodeId: 'new' },
-    ])
-  })
-
-  test('a failed lookup fails every waiter and the next caller starts again', async () => {
-    const waiting = [lookup.find(), lookup.find(new Generation())].map((answer) =>
-      answer.catch((error) => error.message)
-    )
-    wire.calls[0].reject(failure('unreachable'))
-
-    await expect(Promise.all(waiting)).resolves.toEqual(['unreachable', 'unreachable'])
-    lookup.find().catch(() => {})
-    expect(wire.calls).toHaveLength(2)
-  })
-})
 
 describe('Consumer > one coordinator lookup per membership, by protocol', () => {
   const OPTIONS = {
@@ -300,7 +126,7 @@ describe('Consumer > one coordinator lookup per membership, by protocol', () => 
       const { protocol, wire } = classic()
       protocol.coordinatorUnknown = true
       const answers = [
-        protocol.liveCoordinator(),
+        protocol.coordinatorLookup.resolve(),
         protocol.connect({ fence: new Generation() }),
         protocol.connect({ fence: new Generation() }),
         protocol.connect(),
@@ -313,18 +139,16 @@ describe('Consumer > one coordinator lookup per membership, by protocol', () => 
       expect(protocol.coordinatorUnknown).toBe(false)
     })
 
-    test('a lookup of a retired membership installs nothing and its replacement looks up for itself', async () => {
+    test('a lookup shared across a retired membership is refused by the retired join and installed by its replacement', async () => {
       const { protocol, wire } = classic()
       const retired = protocol.connect().catch((error) => error)
       protocol.forgetMemberId()
       const replacement = protocol.connect()
 
-      expect(wire.calls).toHaveLength(2)
-      wire.calls[0].resolve({ nodeId: 'old' })
+      expect(wire.calls).toHaveLength(1)
+      wire.calls[0].resolve(BROKER)
       expect((await retired).type).toBe('JOIN_DEADLINE_EXCEEDED')
-      expect(protocol.coordinator).toBeNull()
-      wire.calls[1].resolve(BROKER)
-      await replacement
+      await expect(replacement).resolves.toBe(BROKER)
       expect(protocol.coordinator).toBe(BROKER)
     })
   })
@@ -334,10 +158,11 @@ describe('Consumer > one coordinator lookup per membership, by protocol', () => 
       const wire = waitingCluster()
       const ownership = new GroupOwnership()
       const protocol = new ConsumerGroupProtocol({ ...OPTIONS, cluster: wire.cluster, ownership })
+      const brokerOf = (resolving) => resolving.then(({ transport }) => transport.broker)
       const answers = [
         protocol.connect(),
-        protocol.coordinatorLookup.find(new Generation()),
-        protocol.coordinatorLookup.find(new Generation()),
+        brokerOf(protocol.coordinatorLookup.resolve({ fence: new Generation() })),
+        brokerOf(protocol.coordinatorLookup.resolve({ fence: new Generation() })),
       ]
       ownership.renew()
 
@@ -351,21 +176,25 @@ describe('Consumer > one coordinator lookup per membership, by protocol', () => 
   describe('the offset manager', () => {
     test('concurrent commits wait for the membership lookup instead of asking the cluster', async () => {
       const wire = waitingCluster()
+      wire.cluster.committedOffsets = () => ({})
+      const leases = jest.spyOn(wire.cluster, 'acquireCoordinatorLease')
       const shared = new CoordinatorLookup({ cluster: wire.cluster, groupId: 'g' })
       const manager = new OffsetManager({
-        cluster: { ...wire.cluster, committedOffsets: () => ({}) },
-        coordinator: { isConnected: () => false },
+        cluster: wire.cluster,
+        coordinatorLookup: shared,
         memberAssignment: { topic1: [0] },
         groupId: 'g',
         generationId: 1,
         memberId: 'member-1',
         instrumentationEmitter: new InstrumentationEventEmitter(),
-        findCoordinator: (fence) => shared.find(fence),
       })
       const fences = [new Generation(), new Generation(), new Generation()]
-      const answers = fences.map((fence) => manager.getCoordinator({ guard: () => null, fence }))
-      const heartbeat = shared.find()
+      const answers = fences.map((fence) =>
+        manager.sendWithCoordinatorLease(async (broker) => broker, { guard: () => null, fence })
+      )
+      const heartbeat = shared.resolve().then(({ transport }) => transport.broker)
 
+      expect(leases).toHaveBeenCalledTimes(1)
       expect(wire.calls).toHaveLength(1)
       wire.calls[0].resolve(BROKER)
       await expect(Promise.all([...answers, heartbeat])).resolves.toEqual([
@@ -375,29 +204,6 @@ describe('Consumer > one coordinator lookup per membership, by protocol', () => 
         BROKER,
       ])
     })
-  })
-})
-
-describe('Consumer > an applied assignment ends its membership lookup', () => {
-  test('the caller after an apply starts a lookup of its own, and the one before still finishes', async () => {
-    const harness = createPatternGroup({ catalog: { 'orders-a': 'a-id' } })
-    const { group, cluster } = harness
-    const old = gate()
-    const answers = [{ nodeId: 'old' }, { nodeId: 'new' }]
-    cluster.findGroupCoordinator.mockImplementationOnce(() => old.promise)
-    cluster.findGroupCoordinator.mockImplementationOnce(async () => answers[1])
-    const before = group.coordinatorLookup.find()
-    const renew = jest.spyOn(group.ownership, 'renew')
-    const detach = jest.spyOn(group.coordinatorLookup, 'detach')
-
-    await harness.round()
-    const after = group.coordinatorLookup.find()
-
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
-    expect(detach).toHaveBeenCalledTimes(1)
-    expect(detach.mock.invocationCallOrder[0]).toBeGreaterThan(renew.mock.invocationCallOrder[0])
-    old.resolve(answers[0])
-    await expect(Promise.all([before, after])).resolves.toEqual(answers)
   })
 })
 

@@ -10,6 +10,7 @@ const { createGroupApiBroker } = require('../../../broker/__tests__/fixtures/gro
 const { createErrorFromCode } = require('../../../protocol/error')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const commitVector = require('../../../protocol/requests/offsetCommit/fixtures/java/offsetCommitRequest-v10-byTopicId.json')
 const fetchVector = require('../../../protocol/requests/offsetFetch/fixtures/java/offsetFetchRequest-v10-byTopicId.json')
@@ -134,16 +135,18 @@ describe('Consumer > OffsetManager > topic ids', () => {
       offsetCommit: offsetCommit || jest.fn(async () => {}),
       offsetFetch: jest.fn(async () => ({ responses: [] })),
     }
-    const cluster = {
-      committedOffsets: () => ({}),
-      topicId: jest.fn((topic) => ids[topic]),
-      refreshMetadata: refreshMetadata || jest.fn(async () => {}),
-      fetchTopicsOffset: jest.fn(async () => []),
-    }
+    const cluster = withGroupCoordinator(
+      {
+        committedOffsets: () => ({}),
+        topicId: jest.fn((topic) => ids[topic]),
+        refreshMetadata: refreshMetadata || jest.fn(async () => {}),
+        fetchTopicsOffset: jest.fn(async () => []),
+      },
+      coordinator
+    )
     const emitter = new InstrumentationEventEmitter()
     const manager = new OffsetManager({
       cluster,
-      coordinator,
       memberAssignment: { [TOPIC]: [0], other: [0] },
       autoCommit: true,
       autoCommitInterval: null,
@@ -420,9 +423,9 @@ describe('Consumer > OffsetManager > resolveOffsets across a topic recreation', 
           requests.push({ topicId, answer })
         }),
     }
+    withGroupCoordinator(cluster, coordinator)
     const options = {
       cluster,
-      coordinator,
       memberAssignment: { [TOPIC]: [0] },
       autoCommit,
       autoCommitInterval: null,
@@ -1016,8 +1019,7 @@ describe('ConsumerGroup#fetch > a topic id learned during the first OffsetFetch'
     })
     group.subscriptionState.assign([{ topic: TOPIC, partitions: [0] }])
     group.offsetManager = new OffsetManager({
-      cluster,
-      coordinator: {
+      cluster: withGroupCoordinator(cluster, {
         isConnected: () => true,
         offsetFetch: async () => {
           state.id = TOPIC_ID
@@ -1038,7 +1040,7 @@ describe('ConsumerGroup#fetch > a topic id learned during the first OffsetFetch'
             ],
           }
         },
-      },
+      }),
       memberAssignment: { [TOPIC]: [0] },
       autoCommit: false,
       topicConfigurations,

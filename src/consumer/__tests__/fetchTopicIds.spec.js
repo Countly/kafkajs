@@ -143,7 +143,6 @@ const createGroup = async ({
   group.subscriptionState.assign(topics.map((topic) => ({ topic, partitions })))
   group.offsetManager = new OffsetManager({
     cluster,
-    coordinator: broker,
     memberAssignment,
     autoCommit: false,
     topicConfigurations,

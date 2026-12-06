@@ -2,6 +2,7 @@ const OffsetManager = require('../index')
 const OffsetOperations = require('../offsetOperations')
 const dictionary = require('../../../utils/dictionary')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 const EARLIEST = { kind: 'earliest' }
@@ -42,14 +43,16 @@ const createMember = ({ cache, operations }, policy) => {
       })),
     })),
   }
-  const cluster = {
-    committedOffsets: () => cache,
-    topicId: () => undefined,
-    fetchTopicsOffset: jest.fn(() => listOffsets),
-  }
+  const cluster = withGroupCoordinator(
+    {
+      committedOffsets: () => cache,
+      topicId: () => undefined,
+      fetchTopicsOffset: jest.fn(() => listOffsets),
+    },
+    coordinator
+  )
   const manager = new OffsetManager({
     cluster,
-    coordinator,
     memberAssignment: { [TOPIC]: [0] },
     autoCommit: false,
     autoCommitInterval: null,

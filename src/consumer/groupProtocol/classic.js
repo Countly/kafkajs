@@ -312,27 +312,20 @@ module.exports = class ClassicGroupProtocol {
 
         let usedBinding = null
         try {
-          if (this.coordinatorLookup?.hasLeaseApi) {
-            await this.coordinatorLookup.send(
-              async (broker, binding) => {
-                usedBinding = binding
-                this.coordinator = broker
-                this.coordinatorUnknown = false
-                const refusal = guard?.()
-                if (refusal) throw refusal
-                await broker.heartbeat(guard ? { ...payload, guard } : payload)
-              },
-              {
-                force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
-                guard,
-              }
-            )
-          } else {
-            const coordinator = await this.liveCoordinator()
-            const refusal = guard?.()
-            if (refusal) throw refusal
-            await coordinator.heartbeat(guard ? { ...payload, guard } : payload)
-          }
+          await this.coordinatorLookup.send(
+            async (broker, binding) => {
+              usedBinding = binding
+              this.coordinator = broker
+              this.coordinatorUnknown = false
+              const refusal = guard?.()
+              if (refusal) throw refusal
+              await broker.heartbeat(guard ? { ...payload, guard } : payload)
+            },
+            {
+              force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
+              guard,
+            }
+          )
         } catch (e) {
           // A refusal, also the one this write was refused with, is the caller's, not the broker's.
           const late = guard?.()
@@ -467,7 +460,6 @@ module.exports = class ClassicGroupProtocol {
       if (memberId === null) {
         this.pendingMemberId = null
         this.membershipRevision += 1
-        this.coordinatorLookup.detach()
       }
     }
     if (pendingMemberId !== undefined) this.pendingMemberId = pendingMemberId
@@ -511,11 +503,6 @@ module.exports = class ClassicGroupProtocol {
    * @returns {boolean} whether the current coordinator binding was invalidated
    */
   invalidateCoordinatorBinding(binding, error) {
-    if (!this.coordinatorLookup?.hasLeaseApi) {
-      this.coordinatorUnknown = true
-      return true
-    }
-
     if (binding) {
       if (this.coordinatorLookup.invalidate(binding, error)) {
         this.coordinatorUnknown = true
@@ -540,9 +527,9 @@ module.exports = class ClassicGroupProtocol {
   }
 
   /**
-   * Resolves the group coordinator. Re-run on every join, so a coordinator that moved is
-   * re-discovered rather than reused, but it waits for the membership's pending lookup when there
-   * is one instead of starting another. With a round, its fence ends this caller's wait, and the
+   * Resolves the group coordinator on the membership's lease. Re-run on every join: the lease's
+   * binding is reused while its connection is up, found again when the last request lost it, and
+   * the membership's pending lookup is joined when there is one instead of starting another. With a round, its fence ends this caller's wait, and the
    * lookup itself when no other caller is left. Offset-manager discovery uses the same path so
    * a commit restores the coordinator known to membership, including for a later leave.
    * @param {{ fence?: import('../../producer/generation')|import('./interface').ConsumerOperation,
@@ -556,15 +543,12 @@ module.exports = class ClassicGroupProtocol {
   async connect(round) {
     const { membershipRevision } = this
     const ownershipToken = this.ownership?.token()
-    const coordinator = this.coordinatorLookup?.hasLeaseApi
-      ? (
-          await this.coordinatorLookup.resolve({
-            force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
-            fence: round?.fence,
-            guard: round?.guard,
-          })
-        ).transport.broker
-      : await this.coordinatorLookup.find(round?.fence)
+    const { transport } = await this.coordinatorLookup.resolve({
+      force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
+      fence: round?.fence,
+      guard: round?.guard,
+    })
+    const coordinator = transport.broker
     round?.fence?.check()
     const refusal = round?.guard?.()
     if (refusal) throw refusal
@@ -577,32 +561,6 @@ module.exports = class ClassicGroupProtocol {
     this.coordinator = coordinator
     this.coordinatorUnknown = false
     return coordinator
-  }
-
-  /**
-   * The cached coordinator, found again first when it was retired since, the last heartbeat lost
-   * it, or its connection is no longer open: a retired broker refuses every request, a dead or
-   * moved coordinator answers nothing useful, and a broker another user of the cluster disconnected
-   * would reconnect outside the cluster's broker pool, where no later disconnect closes it. Between
-   * joins offset operations can also rediscover it through `connect()`. Otherwise it is returned
-   * untouched. The Java client checks the connection the same way (`checkAndGetCoordinator`).
-   * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
-   * @private
-   * @param {import('./interface').ConsumerOperation} [operation] a caller operation whose close ends
-   *   the lookup's retries and dials; absent for the ordinary lookup
-   * @returns {Promise<import('../../../types').Broker>}
-   */
-  async liveCoordinator(operation) {
-    if (
-      this.coordinatorUnknown ||
-      !this.coordinator ||
-      this.coordinator.retired === true ||
-      !this.coordinator.isConnected()
-    ) {
-      await this.connect(operation && { fence: operation })
-    }
-
-    return this.coordinator
   }
 
   /**
@@ -729,17 +687,15 @@ module.exports = class ClassicGroupProtocol {
         selectGroupProtocols: () => this.selectSubscriptions(attempt, joinToken),
       }
       try {
-        groupData = this.coordinatorLookup?.hasLeaseApi
-          ? await this.coordinatorLookup.send(
-              async (broker, binding) => {
-                usedBinding = binding
-                this.coordinator = broker
-                this.coordinatorUnknown = false
-                return await broker.joinGroup(joinRequest, joinOptions)
-              },
-              { fence: round?.fence, guard: joinRefusal }
-            )
-          : await this.coordinator.joinGroup(joinRequest, joinOptions)
+        groupData = await this.coordinatorLookup.send(
+          async (broker, binding) => {
+            usedBinding = binding
+            this.coordinator = broker
+            this.coordinatorUnknown = false
+            return await broker.joinGroup(joinRequest, joinOptions)
+          },
+          { fence: round?.fence, guard: joinRefusal }
+        )
         onJoinAnswer?.(null)
       } catch (joinError) {
         if (isMalformedGroupAnswer(joinError)) {
@@ -764,7 +720,7 @@ module.exports = class ClassicGroupProtocol {
       // per-entry in `members`, populated for the leader. `this.groupInstanceId` is the value the
       // caller configured and must not be overwritten with undefined here.
     } catch (error) {
-      if (this.coordinatorLookup?.hasLeaseApi && !joinRefusal() && losesCoordinator(error)) {
+      if (!joinRefusal() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       if (error.type === 'INVALID_SESSION_TIMEOUT' && error.code === 26) {
@@ -1172,7 +1128,6 @@ module.exports = class ClassicGroupProtocol {
       members,
       groupProtocol,
       protocolType,
-      coordinator,
       sessionTimeout,
       rebalanceTimeout,
       groupInstanceId,
@@ -1256,20 +1211,18 @@ module.exports = class ClassicGroupProtocol {
     let memberAssignment
     try {
       ;({ memberAssignment } = await round.wait(() =>
-        this.coordinatorLookup?.hasLeaseApi
-          ? this.coordinatorLookup.send(
-              async (broker, binding) => {
-                usedBinding = binding
-                this.coordinator = broker
-                this.coordinatorUnknown = false
-                return await broker.syncGroup(syncPayload, { guard: round.guard })
-              },
-              { fence: round.fence, guard: round.guard }
-            )
-          : coordinator.syncGroup(syncPayload, { guard: round.guard })
+        this.coordinatorLookup.send(
+          async (broker, binding) => {
+            usedBinding = binding
+            this.coordinator = broker
+            this.coordinatorUnknown = false
+            return await broker.syncGroup(syncPayload, { guard: round.guard })
+          },
+          { fence: round.fence, guard: round.guard }
+        )
       ))
     } catch (error) {
-      if (this.coordinatorLookup?.hasLeaseApi && !round.guard() && losesCoordinator(error)) {
+      if (!round.guard() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       throw error
@@ -1295,7 +1248,6 @@ module.exports = class ClassicGroupProtocol {
       memberId,
       groupProtocol,
       protocolType,
-      coordinator,
       sessionTimeout,
       rebalanceTimeout,
       groupInstanceId,
@@ -1315,20 +1267,18 @@ module.exports = class ClassicGroupProtocol {
     let memberAssignment
     try {
       ;({ memberAssignment } = await round.wait(() =>
-        this.coordinatorLookup?.hasLeaseApi
-          ? this.coordinatorLookup.send(
-              async (broker, binding) => {
-                usedBinding = binding
-                this.coordinator = broker
-                this.coordinatorUnknown = false
-                return await broker.syncGroup(syncPayload, { guard: round.guard })
-              },
-              { fence: round.fence, guard: round.guard }
-            )
-          : coordinator.syncGroup(syncPayload, { guard: round.guard })
+        this.coordinatorLookup.send(
+          async (broker, binding) => {
+            usedBinding = binding
+            this.coordinator = broker
+            this.coordinatorUnknown = false
+            return await broker.syncGroup(syncPayload, { guard: round.guard })
+          },
+          { fence: round.fence, guard: round.guard }
+        )
       ))
     } catch (error) {
-      if (this.coordinatorLookup?.hasLeaseApi && !round.guard() && losesCoordinator(error)) {
+      if (!round.guard() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       throw error
@@ -1540,8 +1490,7 @@ module.exports = class ClassicGroupProtocol {
    *
    * The request is skipped while the last heartbeat left the coordinator unknown, as in the Java
    * client: looking for one would hold up a stop, and an unsent leave costs only the session
-   * timeout. Otherwise it goes to the cached coordinator, found again first if it was retired or
-   * its connection is closed.
+   * timeout. Otherwise it goes through the membership's coordinator lease.
    * The member id, joined or pending, is forgotten whether the request succeeds, fails or is not
    * sent, unless a newer membership replaced it while the request was in flight.
    * @param {{ leaveGroup?: boolean, operation?: import('./interface').ConsumerOperation,
@@ -1561,12 +1510,9 @@ module.exports = class ClassicGroupProtocol {
     let usedBinding = null
     try {
       if (memberId && leaveGroup !== false) {
-        const hasKnownCoordinator = this.coordinatorLookup?.hasLeaseApi
-          ? Boolean(this.coordinatorLookup.currentBinding)
-          : !this.coordinatorUnknown
-        if (!hasKnownCoordinator) {
+        if (!this.coordinatorLookup.currentBinding) {
           this.logger.debug('Leaving without a LeaveGroup: no coordinator is known', { groupId })
-        } else if (this.coordinatorLookup?.hasLeaseApi) {
+        } else {
           await this.coordinatorLookup.send(
             async (broker, binding) => {
               usedBinding = binding
@@ -1582,20 +1528,10 @@ module.exports = class ClassicGroupProtocol {
             },
             { fence: operation, guard: operation?.guard }
           )
-        } else {
-          const coordinator = await this.liveCoordinator(operation)
-          operation?.check()
-          await coordinator.leaveGroup({
-            groupId,
-            memberId,
-            groupInstanceId,
-            reason: LEAVE_REASON,
-            ...(operation && { guard: operation.guard }),
-          })
         }
       }
     } catch (error) {
-      if (this.coordinatorLookup?.hasLeaseApi && !operation?.guard() && losesCoordinator(error)) {
+      if (!operation?.guard() && losesCoordinator(error)) {
         this.invalidateCoordinatorBinding(usedBinding, error)
       }
       throw error

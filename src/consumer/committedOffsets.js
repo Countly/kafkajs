@@ -60,7 +60,6 @@ class CommittedOffsetReader {
       partitions.push({ partition })
     }
 
-    const hasLeaseApi = CoordinatorLookup.hasLeaseApi(this.cluster)
     let standaloneLease = null
     const ensureStandaloneLease = () => {
       if (!standaloneLease) {
@@ -78,7 +77,7 @@ class CommittedOffsetReader {
         let usedBinding = null
         let usedSharedLookup = false
         try {
-          if (this.coordinatorLookup?.hasLeaseApi && !this.coordinatorLookup.released) {
+          if (this.coordinatorLookup && !this.coordinatorLookup.released) {
             usedSharedLookup = true
             return await this.coordinatorLookup.send(
               async (coordinator, binding) => {
@@ -97,44 +96,28 @@ class CommittedOffsetReader {
             )
           }
 
-          if (hasLeaseApi) {
-            const lease = ensureStandaloneLease()
-            const adapted = CoordinatorLookup.adaptWaiterFence(operation)
-            try {
-              return await this.cluster.sendToCoordinator(
-                lease,
-                async (coordinator, binding) => {
-                  usedBinding = binding
-                  operation?.check()
-                  return await coordinator.offsetFetch({
-                    groupId: this.groupId,
-                    topics,
-                    memberId: null,
-                    memberEpoch: -1,
-                    requireStable: true,
-                    ...(operation && { guard: operation.guard }),
-                  })
-                },
-                { fence: adapted.fence, guard: operation?.guard }
-              )
-            } finally {
-              adapted.cleanup()
-            }
+          const lease = ensureStandaloneLease()
+          const adapted = CoordinatorLookup.adaptWaiterFence(operation)
+          try {
+            return await this.cluster.sendToCoordinator(
+              lease,
+              async (coordinator, binding) => {
+                usedBinding = binding
+                operation?.check()
+                return await coordinator.offsetFetch({
+                  groupId: this.groupId,
+                  topics,
+                  memberId: null,
+                  memberEpoch: -1,
+                  requireStable: true,
+                  ...(operation && { guard: operation.guard }),
+                })
+              },
+              { fence: adapted.fence, guard: operation?.guard }
+            )
+          } finally {
+            adapted.cleanup()
           }
-
-          const coordinator = await this.cluster.findGroupCoordinator({
-            groupId: this.groupId,
-            ...(operation && { fence: operation }),
-          })
-          operation?.check()
-          return await coordinator.offsetFetch({
-            groupId: this.groupId,
-            topics,
-            memberId: null,
-            memberEpoch: -1,
-            requireStable: true,
-            ...(operation && { guard: operation.guard }),
-          })
         } catch (error) {
           if (!operation?.guard() && losesCoordinator(error) && usedBinding) {
             if (usedSharedLookup) {

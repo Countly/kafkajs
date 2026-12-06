@@ -4,6 +4,7 @@ const ClassicGroupProtocol = require('../../consumer/groupProtocol/classic')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 const answer = (name) =>
   require(`../../protocol/requests/leaveGroup/fixtures/java/leaveGroupResponse-${name}.json`)
@@ -110,7 +111,7 @@ describe('Broker > leaveGroup', () => {
     const leave = async (maxVersion) => {
       const broker = brokerAt(maxVersion, answer(`v${maxVersion}-ok`))
       const protocol = new ClassicGroupProtocol({
-        cluster: { findGroupCoordinator: async () => broker },
+        cluster: withGroupCoordinator({}, broker),
         groupId: 'test-group',
         sessionTimeout: 30000,
         rebalanceTimeout: 60000,
@@ -118,7 +119,7 @@ describe('Broker > leaveGroup', () => {
         instrumentationEmitter: new InstrumentationEventEmitter(),
         logger: newLogger(),
       })
-      protocol.coordinator = broker
+      await protocol.connect()
       protocol.memberId = 'test-member'
       await protocol.leave()
       const [{ apiVersion, body }] = harness.requests

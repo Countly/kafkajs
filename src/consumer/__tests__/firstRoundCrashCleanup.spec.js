@@ -6,6 +6,7 @@ const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { events } = require('../instrumentationEvents')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP_ID = 'first-round-crash'
 const TOPIC = 'topic-a'
@@ -153,7 +154,7 @@ const rig = ({
     }),
     ...replacement?.(order),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     connect: jest.fn(async () => {}),
     disconnect: jest.fn(async () => {}),
     isConnected: () => true,
@@ -172,7 +173,7 @@ const rig = ({
       knownPartitions.map((partitionId) => ({ partitionId, leader: 0 })),
     findGroupCoordinator: findGroupCoordinator ?? jest.fn(async () => coordinator),
     retry: {},
-  }
+  })
   const runnerStart = jest.spyOn(Runner.prototype, 'start')
   const consumer = createConsumer({
     cluster,

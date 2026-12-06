@@ -6,6 +6,7 @@ const { KafkaJSProtocolError } = require('../../../errors')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { requests } = require('../../../protocol/requests')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 const UNSTABLE_OFFSET_COMMIT = 88
 const STALE_MEMBER_EPOCH = 113
@@ -35,16 +36,15 @@ const build = ({
     isConnected: () => true,
     offsetFetch: offsetFetch || jest.fn(async () => ({ responses: [] })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     committedOffsets: () => ({}),
     findGroupCoordinator: jest.fn(async () => coordinator),
     fetchTopicsOffset: jest.fn(async () => []),
     topicId: () => undefined,
-  }
+  })
 
   const manager = new OffsetManager({
     cluster,
-    coordinator,
     memberAssignment: { [TOPIC]: [0, 1] },
     autoCommit: true,
     autoCommitInterval: null,
@@ -491,14 +491,17 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
     return gate
   }
 
-  /** A manager whose coordinator is disconnected and whose rediscovery is held open. */
+  /** A manager whose coordinator discovery is held open; `started` settles when it begins. */
   const rediscovering = () => {
     const { manager, coordinator } = build()
     const discovery = held()
-    const stale = { isConnected: () => false }
-    manager.coordinator = stale
-    manager.cluster.findGroupCoordinator = jest.fn(() => discovery.promise)
-    return { manager, coordinator, discovery, stale }
+    let begin
+    const started = new Promise((resolve) => (begin = resolve))
+    manager.cluster.findGroupCoordinator = jest.fn(() => {
+      begin()
+      return discovery.promise
+    })
+    return { manager, coordinator, discovery, started }
   }
 
   test.each([
@@ -512,10 +515,10 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
     'coordinator discovery while %s is bound to the round and publishes nothing after it',
     async (_, run, request) => {
       const prepared = preparation()
-      const { manager, coordinator, discovery, stale } = rediscovering()
+      const { manager, coordinator, discovery, started } = rediscovering()
       coordinator.offsetCommit = jest.fn(async () => ({}))
       const pending = run(manager, prepared).catch((error) => error)
-      await Promise.resolve()
+      await started
       expect(manager.cluster.findGroupCoordinator).toHaveBeenCalledWith(
         expect.objectContaining({ groupId: GROUP_ID, fence: prepared.fence })
       )
@@ -524,7 +527,6 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
       prepared.close(stopping)
       discovery.release(coordinator)
       expect(await pending).toBe(stopping)
-      expect(manager.coordinator).toBe(stale)
       expect(coordinator[request]).not.toHaveBeenCalled()
     }
   )
@@ -547,11 +549,13 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
     coordinator.offsetCommit = jest.fn(async () => {
       throw protocolError(100)
     })
-    manager.coordinator = { isConnected: () => false }
     manager.cluster.findGroupCoordinator = jest.fn(async () => coordinator)
     manager.cluster.refreshMetadata = jest.fn(async () => {})
     await expect(manager.seek({ topic: TOPIC, partition: 0, offset: '5' })).rejects.toBeDefined()
-    expect(manager.cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: GROUP_ID })
+    expect(manager.cluster.findGroupCoordinator).toHaveBeenCalledWith({
+      groupId: GROUP_ID,
+      coordinatorType: 0,
+    })
     expect(manager.cluster.refreshMetadata).toHaveBeenCalledWith()
   })
 

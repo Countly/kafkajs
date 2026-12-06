@@ -20,7 +20,7 @@ const {
 } = require('../../errors')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { createErrorFromCode } = require('../../protocol/error')
-const { withCoordinatorLeases } = require('../__tests__/fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 describe('Producer > eosManager', () => {
   const topic = 'topic-name'

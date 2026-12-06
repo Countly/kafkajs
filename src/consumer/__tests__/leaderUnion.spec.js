@@ -2,6 +2,8 @@ const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroup = require('../consumerGroup')
 const GroupOwnership = require('../groupOwnership')
 const { MemberMetadata } = require('../assignerProtocol')
+const CoordinatorLookup = require('../coordinatorLookup')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 beforeEach(() => {
   expect(typeof ClassicGroupProtocol.prototype.leaderMetadata).toBe('function')
@@ -168,6 +170,24 @@ describe('round deadline ownership', () => {
 const leader = (assign) => {
   const protocol = Object.create(ClassicGroupProtocol.prototype)
   const assigners = [{ name: 'custom', assign }]
+  const coordinator = {
+    syncGroup: jest.fn(async () => ({
+      memberAssignment: require('../assignerProtocol').MemberAssignment.encode({
+        version: 0,
+        assignment: { A: [0] },
+      }),
+    })),
+  }
+  const cluster = withGroupCoordinator(
+    {
+      refreshMetadata: jest.fn(async () => {}),
+      findTopicPartitionMetadata: () => [{ partitionId: 0 }],
+      groupMetadata: jest.fn(async () => ({
+        topicMetadata: [{ topic: 'B', topicErrorCode: 0, partitionMetadata: [{ partitionId: 1 }] }],
+      })),
+    },
+    coordinator
+  )
   Object.assign(protocol, {
     groupId: 'group',
     memberId: 'a',
@@ -183,21 +203,9 @@ const leader = (assign) => {
     ],
     assigners,
     logger: { debug() {}, warn() {} },
-    cluster: {
-      refreshMetadata: jest.fn(async () => {}),
-      findTopicPartitionMetadata: () => [{ partitionId: 0 }],
-      groupMetadata: jest.fn(async () => ({
-        topicMetadata: [{ topic: 'B', topicErrorCode: 0, partitionMetadata: [{ partitionId: 1 }] }],
-      })),
-    },
-    coordinator: {
-      syncGroup: jest.fn(async () => ({
-        memberAssignment: require('../assignerProtocol').MemberAssignment.encode({
-          version: 0,
-          assignment: { A: [0] },
-        }),
-      })),
-    },
+    cluster,
+    coordinator,
+    coordinatorLookup: new CoordinatorLookup({ cluster, groupId: 'group' }),
   })
   return protocol
 }

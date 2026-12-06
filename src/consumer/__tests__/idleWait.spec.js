@@ -955,12 +955,14 @@ describe('bounded fetch preparation', () => {
     h = await createFetchGroup({ partitions: [0], partitionLeaders: { 0: 0 } })
     fakeTimers()
     h.group.maxWaitTime = 5000
-    h.offsetManager.coordinator = {
+    const coordinator = {
       isConnected: () => true,
       offsetFetch: async () => ({
         responses: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '7' }] }],
       }),
     }
+    h.cluster.findGroupCoordinator = async () => coordinator
+    h.cluster.dropCoordinatorBindings()
     let replacing = true
     const counts = { validations: 0 }
     const events = instrument(h, {
@@ -1006,10 +1008,12 @@ describe('stop during an unresolved preparation', () => {
       hold: () => {
         h.offsetManager.committedOffsets()[TOPIC][0] = '-1'
         const gates = [gate(), gate()]
-        h.offsetManager.coordinator = {
+        const coordinator = {
           isConnected: () => true,
           offsetFetch: jest.fn(() => gates.shift().promise),
         }
+        h.cluster.findGroupCoordinator = async () => coordinator
+        h.cluster.dropCoordinatorBindings()
         return {
           late: { responses: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '9' }] }] },
           current: () => ({ gates: [] }),
@@ -1548,8 +1552,8 @@ describe('terminal run cancellation of work started by a run', () => {
     h = await createFetchGroup({ autoCommit: true })
     fakeTimers()
     const discovery = gate()
-    h.offsetManager.coordinator = { isConnected: () => false }
     h.cluster.findGroupCoordinator = jest.fn(() => discovery.promise)
+    h.cluster.dropCoordinatorBindings()
     h.broker.fetch = jest.fn(async () => {
       throw Object.assign(new Error('out of range'), {
         name: 'KafkaJSOffsetOutOfRange',
@@ -1571,8 +1575,8 @@ describe('terminal run cancellation of work started by a run', () => {
     h = await createFetchGroup({ autoCommit: true })
     fakeTimers()
     const discovery = gate()
-    h.offsetManager.coordinator = { isConnected: () => false }
     h.cluster.findGroupCoordinator = jest.fn(() => discovery.promise)
+    h.cluster.dropCoordinatorBindings()
     h.setResponse(fetchResponse([{ partition: 0, errorCode: 1 }]))
     const pending = h.group.fetch(0)
     await drain()
@@ -1583,7 +1587,6 @@ describe('terminal run cancellation of work started by a run', () => {
     await expect(finish(pending)).resolves.toEqual([])
     expect(h.offsetCommit).not.toHaveBeenCalled()
     expect(h.offsetManager.committedOffsets()[TOPIC][0]).toBe('0')
-    expect(h.offsetManager.coordinator.isConnected()).toBe(false)
   })
 
   it('a run retired as the metadata wait settles starts no preparation', async () => {

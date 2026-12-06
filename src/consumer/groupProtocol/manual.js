@@ -133,31 +133,6 @@ class ManualGroupProtocol {
   }
 
   /**
-   * Resolves an offset coordinator, checking the captured run before publication.
-   * @param {import('./interface').ConsumerOperation} [operation] optional operation fence
-   * @returns {Promise<object>} connected coordinator
-   * @throws {KafkaJSNonRetriableError} without group ID
-   * @throws {Error} on discovery failure or retirement
-   */
-  async liveCoordinator(operation) {
-    this.assertCurrent()
-    if (this.groupId === undefined) {
-      throw new KafkaJSNonRetriableError('Consumer groupId must be a non-empty string.')
-    }
-    if (this.coordinatorLookup?.hasLeaseApi) {
-      const binding = await this.coordinatorLookup.resolve({ fence: operation })
-      this.assertCurrent()
-      this.coordinator = binding.transport.broker
-      return this.coordinator
-    }
-    if (this.coordinator?.isConnected()) return this.coordinator
-    const coordinator = await this.cluster.findGroupCoordinator({ groupId: this.groupId })
-    this.assertCurrent()
-    this.coordinator = coordinator
-    return coordinator
-  }
-
-  /**
    * Returns a local application result; the caller bypasses membership rounds and events.
    * @returns {Promise<{assignment: object, userData: null}>} copied assignment dictionary
    * @throws {Error} on retirement

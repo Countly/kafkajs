@@ -28,6 +28,7 @@ const {
   events: { COMMIT_OFFSETS },
 } = require('../instrumentationEvents')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 const {
   NODE_ID,
   TOPIC,
@@ -1257,8 +1258,8 @@ describe('seeks across a withhold', () => {
   test('a seek whose commit waits for its coordinator when withheld is never written (withhold driven directly)', async () => {
     h = await opened({ partitions: [0], autoCommit: true })
     const discovery = gate()
-    h.offsetManager.coordinator = { isConnected: () => false }
     h.cluster.findGroupCoordinator = jest.fn(() => discovery.promise)
+    h.cluster.dropCoordinatorBindings()
     h.group.seek({ topic: TOPIC, partition: 0, offset: '9' })
     const pending = h.group.fetch(NODE_ID)
     await until(() => h.cluster.findGroupCoordinator.mock.calls.length === 1)
@@ -1308,8 +1309,10 @@ const commitSetup = () => {
   emitter.addListener(COMMIT_OFFSETS, (event) => events.push(event))
   const lost = []
   const manager = new OffsetManager({
-    cluster: { committedOffsets: () => committed, topicId: () => undefined },
-    coordinator,
+    cluster: withGroupCoordinator(
+      { committedOffsets: () => committed, topicId: () => undefined },
+      coordinator
+    ),
     memberAssignment: { t: [0] },
     autoCommit: true,
     topicConfigurations: { t: {} },
@@ -1361,10 +1364,9 @@ describe('commits across a withhold', () => {
   test('a commit whose coordinator lookup is pending at the withhold is never written (withhold driven directly)', async () => {
     const c = commitSetup()
     const discovery = gate()
-    c.manager.coordinator = { isConnected: () => false }
-    c.manager.findCoordinator = jest.fn(() => discovery.promise)
+    c.manager.cluster.findGroupCoordinator = jest.fn(() => discovery.promise)
     const sending = c.manager.commitOffsets(OFFSETS).catch((error) => error)
-    await until(() => c.manager.findCoordinator.mock.calls.length === 1)
+    await until(() => c.manager.cluster.findGroupCoordinator.mock.calls.length === 1)
     c.ownership.withhold(refusal())
     discovery.release(c.coordinator)
     expect(await sending).toMatchObject({ reason: 'assignment-refused' })

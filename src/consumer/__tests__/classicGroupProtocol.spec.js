@@ -28,6 +28,10 @@ const {
   events: { GROUP_JOIN, PARTITIONS_REVOKED },
 } = require('../instrumentationEvents')
 const { newLogger } = require('testHelpers')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
 const Generation = require('../../producer/generation')
 const GroupOwnership = require('../groupOwnership')
 const {
@@ -163,11 +167,10 @@ const recordFrames = async () => {
   }
 
   const protocol = new ClassicGroupProtocol({
-    cluster: {
-      findGroupCoordinator: async () => broker,
-      refreshMetadata: async () => {},
-      findTopicPartitionMetadata: () => [],
-    },
+    cluster: withGroupCoordinator(
+      { refreshMetadata: async () => {}, findTopicPartitionMetadata: () => [] },
+      broker
+    ),
     groupId: GROUP_ID,
     groupInstanceId: GROUP_INSTANCE_ID,
     sessionTimeout: SESSION_TIMEOUT,
@@ -200,7 +203,7 @@ const recordFrames = async () => {
  */
 const buildProtocol = (overrides = {}) =>
   new ClassicGroupProtocol({
-    cluster: {},
+    cluster: withCoordinatorLeases({}),
     groupId: 'seam-group',
     groupInstanceId: null,
     sessionTimeout: SESSION_TIMEOUT,
@@ -489,11 +492,11 @@ describe('Consumer > classic group protocol > the leader round guards', () => {
 
   const leader = (overrides = {}) => {
     const protocol = buildProtocol({
-      cluster: {
+      cluster: withCoordinatorLeases({
         findTopicPartitionMetadata: () => [],
         refreshMetadata: async () => {},
         groupMetadata: async () => ({ topicMetadata: [], brokers: [] }),
-      },
+      }),
       logger: newLogger(),
       ...overrides,
     })
@@ -659,7 +662,7 @@ describe('Consumer > classic group protocol > the leader round guards', () => {
     const syncGroup = jest.fn()
     const beforeSync = jest.fn()
     const protocol = leader({ assigners: [{ name: 'custom', assign: async () => [] }] })
-    protocol.coordinator = { syncGroup }
+    protocol.cluster.findGroupCoordinator = async () => ({ syncGroup })
     await expect(
       protocol.sync({ topics: ['a'], topicsSubscribed: ['a'], beforeSync, round: fakeRound(3) })
     ).rejects.toBe(refusal)
@@ -701,7 +704,7 @@ describe('Consumer > classic group protocol > the leader round guards', () => {
         },
       ],
     })
-    protocol.coordinator = { syncGroup }
+    protocol.cluster.findGroupCoordinator = async () => ({ syncGroup })
 
     const failure = await protocol
       .sync({ topics: ['a'], topicsSubscribed: ['a'], beforeSync: jest.fn(), round: fakeRound() })
@@ -774,7 +777,7 @@ describe('Consumer > classic group protocol > the leader round guards', () => {
       { memberId: 'm3', memberMetadata: subscription([]) },
     ]
     const syncGroup = jest.fn(async () => ({ memberAssignment: Buffer.alloc(0) }))
-    protocol.coordinator = { syncGroup }
+    protocol.cluster.findGroupCoordinator = async () => ({ syncGroup })
     return { protocol, syncGroup }
   }
 
@@ -843,38 +846,46 @@ describe('Consumer > classic group protocol > coordinator publication', () => {
     const ownership = new GroupOwnership()
     const protocol = buildProtocol({
       ownership,
-      cluster: { findGroupCoordinator: ({ fence }) => fence.wait(answer) },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: ({ fence }) => fence.wait(answer) }),
     })
     protocol.coordinatorUnknown = true
     return { protocol, ownership, resolve }
   }
 
-  it.each(['caller fence', 'lookup retirement'])(
-    'publishes no coordinator after %s refuses a pending lookup',
-    async (reason) => {
-      const { protocol, resolve } = heldLookup()
-      const fence = new Generation()
-      const refusal = new Error('lookup refused')
-      const pending = protocol.connect({ fence }).catch((error) => error)
-      if (reason === 'caller fence') fence.close(refusal)
-      else protocol.coordinatorLookup.retire(refusal)
-      resolve({ nodeId: 'obsolete' })
+  it('publishes no coordinator after caller fence refuses a pending lookup', async () => {
+    const { protocol, resolve } = heldLookup()
+    const fence = new Generation()
+    const refusal = new Error('lookup refused')
+    const pending = protocol.connect({ fence }).catch((error) => error)
+    fence.close(refusal)
+    resolve({ nodeId: 'obsolete' })
 
-      expect(await pending).toBe(refusal)
-      expect(protocol.coordinator).toBeNull()
-      expect(protocol.coordinatorUnknown).toBe(true)
-    }
-  )
+    expect(await pending).toBe(refusal)
+    expect(protocol.coordinator).toBeNull()
+    expect(protocol.coordinatorUnknown).toBe(true)
+  })
+
+  it('publishes no coordinator after lookup retirement refuses a pending lookup', async () => {
+    const { protocol, resolve } = heldLookup()
+    const pending = protocol.connect({ fence: new Generation() }).catch((error) => error)
+    protocol.coordinatorLookup.retire(new Error('lookup refused'))
+    resolve({ nodeId: 'obsolete' })
+
+    // The retired lease refuses the answer as the registry's guard does.
+    expect(await pending).toMatchObject({ name: 'KafkaJSConnectionError' })
+    expect(protocol.coordinator).toBeNull()
+    expect(protocol.coordinatorUnknown).toBe(true)
+  })
 
   it('checks the caller fence again after the lookup resolves before publishing', async () => {
     const { protocol, resolve } = heldLookup()
     const fence = new Generation()
     const refusal = new Error('caller retired before publication')
-    const find = protocol.coordinatorLookup.find.bind(protocol.coordinatorLookup)
-    jest.spyOn(protocol.coordinatorLookup, 'find').mockImplementation(async (caller) => {
-      const coordinator = await find(caller)
+    const resolveCoordinator = protocol.cluster.resolveCoordinator
+    jest.spyOn(protocol.cluster, 'resolveCoordinator').mockImplementation(async (...args) => {
+      const binding = await resolveCoordinator(...args)
       fence.close(refusal)
-      return coordinator
+      return binding
     })
     const pending = protocol.connect({ fence }).catch((error) => error)
     resolve({ nodeId: 'obsolete' })
@@ -922,7 +933,9 @@ describe('Consumer > classic group protocol > a heartbeat that loses its coordin
     }
     const current = { heartbeat: jest.fn(async () => {}), isConnected: () => true }
     const found = [old, current]
-    const cluster = { findGroupCoordinator: jest.fn(async () => found.shift() ?? current) }
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => found.shift() ?? current),
+    })
     const protocol = buildProtocol({ cluster })
     await protocol.connect()
     Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
@@ -968,7 +981,9 @@ describe('Consumer > classic group protocol > a heartbeat that loses its coordin
     const old = { heartbeat: jest.fn(async () => {}), isConnected: () => connected }
     const current = { heartbeat: jest.fn(async () => {}), isConnected: () => true }
     const found = [old, current]
-    const cluster = { findGroupCoordinator: jest.fn(async () => found.shift() ?? current) }
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => found.shift() ?? current),
+    })
     const protocol = buildProtocol({ cluster })
     await protocol.connect()
     Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
@@ -1003,7 +1018,9 @@ describe('Consumer > classic group protocol > a heartbeat that loses its coordin
     const old = { retired: true, leaveGroup: jest.fn(async () => {}), isConnected: () => true }
     const current = { leaveGroup: jest.fn(async () => {}), isConnected: () => true }
     const found = [old, current]
-    const cluster = { findGroupCoordinator: jest.fn(async () => found.shift()) }
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => found.shift()),
+    })
     const protocol = buildProtocol({ cluster })
     await protocol.connect()
     protocol.memberId = 'seam-member'
@@ -1050,7 +1067,7 @@ describe('Consumer > classic group protocol > a heartbeat answered after its cal
     const events = jest.fn()
     instrumentationEmitter.addListener(HEARTBEAT, events)
     const protocol = buildProtocol({
-      cluster: { findGroupCoordinator: jest.fn(async () => coordinator) },
+      cluster: withGroupCoordinator({}, coordinator),
       instrumentationEmitter,
     })
     await protocol.connect()
@@ -1106,8 +1123,7 @@ describe('Consumer > classic group protocol > the idle heartbeat probe', () => {
   /** A connected protocol whose coordinator answers every heartbeat with `answer()`. */
   const joinedProtocol = (answer = async () => {}) => {
     const coordinator = { heartbeat: jest.fn(answer), isConnected: () => true }
-    const protocol = buildProtocol()
-    protocol.coordinator = coordinator
+    const protocol = buildProtocol({ cluster: withGroupCoordinator({}, coordinator) })
     Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
     protocol.lastRequest = Date.now()
     return { protocol, coordinator }
@@ -1239,7 +1255,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
     )
     prepare(broker)
     const protocol = new ClassicGroupProtocol({
-      cluster: {
+      cluster: withCoordinatorLeases({
         findGroupCoordinator: async () => broker,
         refreshMetadata: async () => {},
         groupMetadata: async ({ topics }) => ({
@@ -1260,7 +1276,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             leader: 0,
             replicas: [0],
           })),
-      },
+      }),
       groupId: GROUP_ID,
       groupInstanceId: null,
       sessionTimeout: SESSION_TIMEOUT,
@@ -2349,7 +2365,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
               const revokedEvents = []
               emitter.addListener(PARTITIONS_REVOKED, (event) => revokedEvents.push(event))
               const logger = newLogger()
-              const cluster = {
+              const cluster = withCoordinatorLeases({
                 findGroupCoordinator: async () => broker,
                 refreshMetadata: async () => {},
                 refreshMetadataIfNecessary: async () => {},
@@ -2357,7 +2373,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
                 topicId: () => undefined,
                 findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
                 allowAutoTopicCreation: false,
-              }
+              })
               const group = new ConsumerGroup({
                 cluster,
                 groupId: GROUP_ID,
@@ -2995,7 +3011,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
               ]),
             }
             const protocol = new ClassicGroupProtocol({
-              cluster: {
+              cluster: withCoordinatorLeases({
                 findGroupCoordinator: async () => handle.broker,
                 refreshMetadata: async () => {},
                 groupMetadata: async ({ topics }) => ({
@@ -3007,7 +3023,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
                   })),
                 }),
                 findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
-              },
+              }),
               groupId: GROUP_ID,
               groupInstanceId: null,
               sessionTimeout: SESSION_TIMEOUT,
@@ -3432,12 +3448,12 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             .writeArray([TOPIC])
             .writeBytes(Buffer.alloc(0)).buffer
 
-          const cluster = {
+          const cluster = withCoordinatorLeases({
             findGroupCoordinator: async () => leaderConn.broker,
             refreshMetadata: async () => {},
             findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0, replicas: [0] }],
             allowAutoTopicCreation: false,
-          }
+          })
           const protocol = new ClassicGroupProtocol({
             cluster,
             groupId: GROUP_ID,

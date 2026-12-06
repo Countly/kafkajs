@@ -195,7 +195,6 @@ const createConsumerGroup = (broker, { checkCrcs }) => {
   }
   consumerGroup.offsetManager = new OffsetManager({
     cluster,
-    coordinator: broker,
     memberAssignment: { [TOPIC]: [0] },
     autoCommit: false,
     topicConfigurations: { [TOPIC]: {} },

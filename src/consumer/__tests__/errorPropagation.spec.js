@@ -1,5 +1,6 @@
 const ConsumerGroup = require('../consumerGroup')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { createErrorFromCode } = require('../../protocol/error')
 
@@ -12,12 +13,12 @@ const createGroup = (joinImpl) => {
     topics: ['t'],
     topicConfigurations: {},
     retry: { retries: 0 },
-    cluster: {
+    cluster: withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async () => ({ joinGroup: joinImpl })),
       refreshMetadata: jest.fn(async () => {}),
       isConnected: () => true,
       getNodeIds: () => [],
-    },
+    }),
     groupId: 'g',
     assigners: [{ name: 'a', protocol: () => ({ name: 'a', metadata: Buffer.alloc(0) }) }],
     instrumentationEmitter: new InstrumentationEventEmitter(),

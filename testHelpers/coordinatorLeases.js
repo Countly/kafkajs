@@ -1,4 +1,4 @@
-const { KafkaJSConnectionError } = require('../../../errors')
+const { KafkaJSConnectionError } = require('../src/errors')
 
 /**
  * Gives a fake cluster the coordinator lease API a real `Cluster` has - `acquireCoordinatorLease`,
@@ -7,24 +7,35 @@ const { KafkaJSConnectionError } = require('../../../errors')
  *
  * - leases of one coordinator type and key share a slot; releasing the last one drops the slot
  *   and its binding, and a released lease refuses every later call
- * - `resolveCoordinator` keeps the slot's binding until it is invalidated; without one it runs
- *   one discovery, shared by concurrent callers: a call of the spec's scripted
+ * - `resolveCoordinator` keeps the slot's binding while it is not invalidated and its broker is
+ *   not retired and is connected (a broker without `isConnected` counts as connected); otherwise,
+ *   or with `force`,
+ *   it runs one discovery, shared by concurrent unforced callers: a call of the spec's scripted
  *   `cluster.findGroupCoordinator({ groupId, coordinatorType, fence? })`, whose broker becomes
  *   the binding's
- * - `sendToCoordinator` writes only while the binding it was given is still the slot's, and
- *   otherwise rejects with the retriable `KafkaJSConnectionError` the registry's guard raises
+ * - `sendToCoordinator` checks the caller's `fence` and `guard` before the work, and writes only
+ *   while the binding it was given is still the slot's, otherwise rejecting with the retriable
+ *   `KafkaJSConnectionError` the registry's guard raises
  * - `invalidateCoordinatorBinding` forgets a binding only while it is still the slot's
  *
- * Connections are not modelled: a binding's transport is its broker.
+ * Connections are not modelled: a binding's transport is its broker, and `onWrite` is not called.
  * @param {object} cluster a fake cluster with `findGroupCoordinator`
  * @returns {object} `cluster`, with the lease API added
  */
 const withCoordinatorLeases = (cluster) => {
   const slots = new Map()
 
-  const assertActive = (lease, fence) => {
-    fence?.check()
+  const assertActive = (lease, fence, guard) => {
+    fence?.check?.()
+    const refusal = fence?.guard?.() || guard?.()
+    if (refusal) throw refusal
     if (!lease?.active) throw new KafkaJSConnectionError('Coordinator lease is no longer active')
+  }
+
+  const usable = (binding) => {
+    const { broker } = binding.transport
+    if (broker?.retired) return false
+    return typeof broker?.isConnected !== 'function' || broker.isConnected()
   }
 
   const discover = async (slot, fence) => {
@@ -66,28 +77,33 @@ const withCoordinatorLeases = (cluster) => {
     return lease
   }
 
-  cluster.resolveCoordinator = async (lease, { fence } = {}) => {
-    assertActive(lease, fence)
+  cluster.resolveCoordinator = async (lease, { force = false, fence, guard } = {}) => {
+    assertActive(lease, fence, guard)
     const { slot } = lease
-    if (slot.binding) return slot.binding
-    if (!slot.pending) {
-      slot.pending = discover(slot, fence).finally(() => {
-        slot.pending = null
+    if (!force && slot.binding && usable(slot.binding)) return slot.binding
+    let pending
+    if (force || !slot.pending) {
+      pending = discover(slot, fence).finally(() => {
+        if (slot.pending === pending) slot.pending = null
       })
+      slot.pending = pending
+    } else {
+      pending = slot.pending
     }
-    const binding = await slot.pending
-    assertActive(lease, fence)
+    const binding = await pending
+    assertActive(lease, fence, guard)
     return binding
   }
 
-  cluster.sendToCoordinator = async (lease, work, { binding, fence } = {}) => {
-    assertActive(lease, fence)
-    const target = binding || (await cluster.resolveCoordinator(lease, { fence }))
+  cluster.sendToCoordinator = async (lease, work, { binding, force, fence, guard } = {}) => {
+    assertActive(lease, fence, guard)
+    const target = binding || (await cluster.resolveCoordinator(lease, { force, fence, guard }))
     if (lease.slot.binding !== target) {
       throw new KafkaJSConnectionError(
         `Coordinator binding for "${lease.slot.key}" is no longer current`
       )
     }
+    assertActive(lease, fence, guard)
     return work(target.transport.broker, target)
   }
 
@@ -98,7 +114,7 @@ const withCoordinatorLeases = (cluster) => {
   }
 
   /**
-   * Test control, never called by the producer: forgets every slot's binding, as losing every
+   * Test control, never called by product code: forgets every slot's binding, as losing every
    * coordinator connection would, so each lease's next use runs a discovery.
    * @returns {void}
    */
@@ -109,4 +125,16 @@ const withCoordinatorLeases = (cluster) => {
   return cluster
 }
 
-module.exports = { withCoordinatorLeases }
+/**
+ * `withCoordinatorLeases` over a fake cluster whose every group coordinator discovery finds
+ * `coordinator`.
+ * @param {object} cluster a fake cluster, without `findGroupCoordinator`
+ * @param {object} coordinator the broker each discovery returns
+ * @returns {object} `cluster`, with `findGroupCoordinator` and the lease API added
+ */
+const withGroupCoordinator = (cluster, coordinator) => {
+  cluster.findGroupCoordinator = async () => coordinator
+  return withCoordinatorLeases(cluster)
+}
+
+module.exports = { withCoordinatorLeases, withGroupCoordinator }
