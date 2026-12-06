@@ -311,6 +311,20 @@ const createProducer = ({
   const instrumentationEmitter = rootInstrumentationEmitter || new InstrumentationEventEmitter()
 
   /**
+   * Ends one producer lifecycle: closes it with `error`, then releases the coordinator leases it
+   * held. Every close of a producer lifecycle goes through here.
+   * @param {Generation} lifecycle
+   * @param {Error} error
+   * @returns {void}
+   */
+  const endLifecycle = (lifecycle, error) => {
+    lifecycle.close(error)
+    for (const manager of [idempotentEosManager, transactionalEosManager]) {
+      manager?.releaseCoordinators()
+    }
+  }
+
+  /**
    * Makes a fenced initial `InitProducerId` fatal for the whole producer, as Java's one
    * `TransactionManager` is: both identities are armed with the same error, the lifecycle is
    * revoked with it, so every retry, continuation and initialization waiting on it ends with that
@@ -325,7 +339,7 @@ const createProducer = ({
     for (const manager of [idempotentEosManager, transactionalEosManager]) {
       manager?.stateManager.arm(armed)
     }
-    generation.close(armed)
+    endLifecycle(generation, armed)
     admission.cancel(armed)
     ownMessageProducer.forceClose(armed)
     transactionalMessageProducer?.forceClose(armed)
@@ -1126,7 +1140,8 @@ const createProducer = ({
     const force = () => {
       if (forced) return
       forced = true
-      lifecycle.close(
+      endLifecycle(
+        lifecycle,
         new KafkaJSProducerClosedError('The producer was closed', { outcome: 'unknown' })
       )
       admission.cancel(
@@ -1153,7 +1168,8 @@ const createProducer = ({
     } finally {
       clearTimeout(timer)
       if (finalTelemetry) await finalTelemetry
-      lifecycle.close(
+      endLifecycle(
+        lifecycle,
         new KafkaJSProducerClosedError('The producer was disconnected', { outcome: 'unknown' })
       )
       connectionStatus = CONNECTION_STATUS.DISCONNECTED

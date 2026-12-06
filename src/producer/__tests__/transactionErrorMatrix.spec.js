@@ -432,18 +432,30 @@ describe('a coordinator lookup refused by an ACL', () => {
     await expect(producer.transaction()).rejects.toBe(error)
   }
 
-  it('commit() after a successful send, every FindCoordinator answered 53: rejects with KafkaJSApplicationRecoverableError whose chain holds 53, FATAL_ERROR armed, no EndTxn', async () => {
+  /**
+   * Answers the next `api` request NOT_COORDINATOR, so the coordinator it went to is lost and the
+   * next request looks it up again.
+   * @param {object} cluster scripted broker
+   * @param {string} api
+   * @returns {void}
+   */
+  const moveCoordinatorAt = (cluster, api) => {
+    cluster.schedule.once({ api }, () => ({ errorCode: 16 }))
+  }
+
+  it('commit() after a successful send whose coordinator moved, every later FindCoordinator answered 53: rejects with KafkaJSApplicationRecoverableError whose chain holds 53, FATAL_ERROR armed, no second EndTxn', async () => {
     for (const profile of ['tv1', 'tv2']) {
       await withProducer(profile, async (cluster, producer) => {
         const transaction = await producer.transaction()
         await transaction.send({ topic: TOPIC, messages: [{ value: 'sent' }] })
+        moveCoordinatorAt(cluster, 'EndTxn')
         answerLookups(cluster, () => 53)
 
         const error = await transaction.commit().catch((failure) => failure)
 
         await expectFatal(error, producer)
         await expect(transaction.abort()).rejects.toBe(error)
-        expect(framesOf(cluster, 'EndTxn')).toBe(0)
+        expect(framesOf(cluster, 'EndTxn')).toBe(1)
       })
     }
   })
@@ -459,14 +471,17 @@ describe('a coordinator lookup refused by an ACL', () => {
     })
   })
 
-  it("a later transaction()'s begin lookup answered 53 fails fatally", async () => {
+  it("a reconnected producer's begin lookup answered 53 fails fatally", async () => {
     await withProducer('tv1', async (cluster, producer) => {
       await (await producer.transaction()).abort()
+      await producer.disconnect()
+      await producer.connect()
       answerLookups(cluster, () => 53)
 
       const error = await producer.transaction().catch((failure) => failure)
 
       await expectFatal(error, producer)
+      expect(framesOf(cluster, 'InitProducerId', true)).toBe(1)
     })
   })
 
@@ -491,17 +506,18 @@ describe('a coordinator lookup refused by an ACL', () => {
     })
   })
 
-  it('TV1 sendOffsets whose transaction coordinator lookup is answered 53 arms FATAL_ERROR', async () => {
+  it('TV1 sendOffsets whose transaction coordinator moved and whose new lookup is answered 53 arms FATAL_ERROR', async () => {
     await withProducer('tv1', async (cluster, producer) => {
       const transaction = await producer.transaction()
       await transaction.send({ topic: TOPIC, messages: [{ value: 'sent' }] })
+      moveCoordinatorAt(cluster, 'AddOffsetsToTxn')
       answerLookups(cluster, (keyType) => (keyType === TRANSACTION_KEY ? 53 : 0))
 
       const error = await transaction.sendOffsets(offsets).catch((failure) => failure)
 
       await expectFatal(error, producer)
       await expect(transaction.commit()).rejects.toBe(error)
-      expect(framesOf(cluster, 'AddOffsetsToTxn')).toBe(0)
+      expect(framesOf(cluster, 'AddOffsetsToTxn')).toBe(1)
     })
   })
 
@@ -527,23 +543,25 @@ describe('a coordinator lookup refused by an ACL', () => {
     })
   })
 
-  it('abort() whose lookup is answered 53 throws the armed FATAL error', async () => {
+  it('abort() whose coordinator moved and whose new lookup is answered 53 throws the armed FATAL error', async () => {
     await withProducer('tv1', async (cluster, producer) => {
       const transaction = await producer.transaction()
       await transaction.send({ topic: TOPIC, messages: [{ value: 'sent' }] })
+      moveCoordinatorAt(cluster, 'EndTxn')
       answerLookups(cluster, () => 53)
 
       const error = await transaction.abort().catch((failure) => failure)
 
       await expectFatal(error, producer)
-      expect(framesOf(cluster, 'EndTxn')).toBe(0)
+      expect(framesOf(cluster, 'EndTxn')).toBe(1)
     })
   })
 
-  it('a coordinator that is truly unavailable still leaves a pending commit', async () => {
+  it('a coordinator that moved and is then truly unavailable still leaves a pending commit', async () => {
     await withProducer('tv1', async (cluster, producer) => {
       const transaction = await producer.transaction()
       await transaction.send({ topic: TOPIC, messages: [{ value: 'sent' }] })
+      moveCoordinatorAt(cluster, 'EndTxn')
       answerLookups(cluster, () => 15)
 
       const error = await transaction.commit().catch((failure) => failure)
@@ -555,7 +573,7 @@ describe('a coordinator lookup refused by an ACL', () => {
       })
       answerLookups(cluster, () => 0)
       await expect(transaction.commit()).resolves.toBeUndefined()
-      expect(framesOf(cluster, 'EndTxn')).toBe(1)
+      expect(framesOf(cluster, 'EndTxn')).toBe(2)
     })
   })
 })

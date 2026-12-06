@@ -309,6 +309,7 @@ describe('Producer > transaction version lifecycle', () => {
         await connectedWithProducerId({ level: 1, fencesOpenTransaction: true })
       // Until the first caller has its handle, a second begin lookup is held and then answers as a
       // coordinator that has moved to version 2. The first caller's lookup answers at once.
+      cluster.dropCoordinatorBindings()
       const moved = Object.assign(Object.create(broker), features(2, 2))
       const held = deferred()
       let lookups = 0
@@ -330,8 +331,9 @@ describe('Producer > transaction version lifecycle', () => {
       expect(Array.isArray(records)).toBe(true)
       expect(refusal).toBeInstanceOf(KafkaJSNonRetriableError)
       expect(refusal.message).toMatch(ONGOING)
-      // The first caller's begin, its AddPartitionsToTxn and its EndTxn: nothing for the second.
-      expect(lookups).toBe(3)
+      // The first caller's begin; its AddPartitionsToTxn and EndTxn reuse that binding. Nothing for
+      // the second.
+      expect(lookups).toBe(1)
       expect(transactionalInits()).toHaveLength(1)
       expect(produced()).toEqual([{ producerEpoch: 0, transactionVersion: 1, firstSequence: 0 }])
       expect(broker.produce.mock.calls.map(([{ producerId }]) => producerId)).toEqual(['1000'])
@@ -352,6 +354,7 @@ describe('Producer > transaction version lifecycle', () => {
       const failure = new KafkaJSNonRetriableError('the coordinator lookup failed')
       const held = deferred()
       let lookups = 0
+      cluster.dropCoordinatorBindings()
       cluster.findGroupCoordinator.mockImplementation(() =>
         ++lookups === 1 ? held.promise : Promise.resolve(broker)
       )
@@ -398,6 +401,7 @@ describe('Producer > transaction version lifecycle', () => {
       const { cluster, broker, producer, transactionalInits, produced } =
         await connectedWithProducerId({ level: 1 })
       const failure = new KafkaJSNonRetriableError('the coordinator lookup failed')
+      cluster.dropCoordinatorBindings()
       cluster.findGroupCoordinator.mockImplementationOnce(async () => {
         throw failure
       })
@@ -486,6 +490,7 @@ describe('Producer > transaction version lifecycle', () => {
       })
       const held = deferred()
       let lookups = 0
+      cluster.dropCoordinatorBindings()
       cluster.findGroupCoordinator.mockImplementation(() =>
         ++lookups === 1 ? held.promise : Promise.resolve(broker)
       )

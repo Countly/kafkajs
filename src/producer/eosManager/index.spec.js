@@ -20,6 +20,7 @@ const {
 } = require('../../errors')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { createErrorFromCode } = require('../../protocol/error')
+const { withCoordinatorLeases } = require('../__tests__/fixtures/coordinatorLeases')
 
 describe('Producer > eosManager', () => {
   const topic = 'topic-name'
@@ -40,7 +41,7 @@ describe('Producer > eosManager', () => {
       addOffsetsToTxn: jest.fn(),
       txnOffsetCommit: jest.fn(),
     }
-    cluster = {
+    cluster = withCoordinatorLeases({
       offsetOperations: () => new OffsetOperations(),
       markOffsetAsCommitted: jest.fn(),
       refreshMetadataIfNecessary: jest.fn(),
@@ -48,7 +49,7 @@ describe('Producer > eosManager', () => {
       findGroupCoordinator: jest.fn().mockReturnValue(broker),
       findControllerBroker: jest.fn().mockReturnValue(broker),
       findConnectedBroker: jest.fn().mockReturnValue(broker),
-    }
+    })
   })
 
   test('initializing the producer id and epoch', async () => {
@@ -252,10 +253,8 @@ describe('Producer > eosManager', () => {
       cluster.findGroupCoordinator.mockClear()
       await eosManager.addPartitionsToTransaction(topicData)
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: transactionalId,
-        coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-      })
+      // The transaction coordinator lease still holds the binding InitProducerId found.
+      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
       expect(broker.addPartitionsToTxn).toHaveBeenCalledTimes(1)
       expect(broker.addPartitionsToTxn).toHaveBeenCalledWith({
         transactionalId,
@@ -329,10 +328,7 @@ describe('Producer > eosManager', () => {
       await eosManager.addPartitionsToTransaction(topics)
       await eosManager.commit()
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: transactionalId,
-        coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-      })
+      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
         producerEpoch,
@@ -349,10 +345,9 @@ describe('Producer > eosManager', () => {
       await eosManager.sendOffsets({ consumerGroupId, topics })
       await eosManager.commit()
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: transactionalId,
-        coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-      })
+      expect(cluster.findGroupCoordinator.mock.calls).toEqual([
+        [{ groupId: consumerGroupId, coordinatorType: COORDINATOR_TYPES.GROUP }],
+      ])
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
         producerEpoch,
@@ -390,10 +385,7 @@ describe('Producer > eosManager', () => {
       await eosManager.addPartitionsToTransaction(topics)
       await eosManager.abort()
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: transactionalId,
-        coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-      })
+      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
         producerEpoch,
@@ -410,10 +402,9 @@ describe('Producer > eosManager', () => {
       await eosManager.sendOffsets({ consumerGroupId, topics })
       await eosManager.abort()
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: transactionalId,
-        coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-      })
+      expect(cluster.findGroupCoordinator.mock.calls).toEqual([
+        [{ groupId: consumerGroupId, coordinatorType: COORDINATOR_TYPES.GROUP }],
+      ])
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
         producerEpoch,
@@ -1302,6 +1293,8 @@ describe('The transaction coordinator lookup of a begin and of InitProducerId', 
       ...options,
     })
     if (begun) await manager.initProducerId()
+    // The coordinator is lost, so the call under test looks it up again.
+    cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockClear()
     broker.initProducerId.mockClear()
     return { manager, cluster, broker }
@@ -1475,7 +1468,7 @@ describe('The transaction coordinator lookup of a begin and of InitProducerId', 
     expect(manager.stateManager.state()).toBe('FATAL_ERROR')
   })
 
-  test('the lookup of an owed epoch bump rides a reset too', async () => {
+  test('a begin that owes an epoch bump rides a lookup reset and bumps on the coordinator it found', async () => {
     const { manager, cluster, broker } = await build({ begun: true })
     broker.negotiatedVersion = () => 5
     broker.initProducerId.mockImplementation(async ({ producerEpoch }) => ({
@@ -1485,15 +1478,18 @@ describe('The transaction coordinator lookup of a begin and of InitProducerId', 
     await manager.beginTransaction()
     broker.initProducerId.mockRejectedValueOnce(createErrorFromCode(7))
     await manager.abort({ droppedSequences: true })
+    const epoch = manager.getProducerEpoch()
+    cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockClear()
-    cluster.findGroupCoordinator
-      .mockResolvedValueOnce(broker)
-      .mockRejectedValueOnce(reset())
-      .mockResolvedValueOnce(broker)
+    broker.initProducerId.mockClear()
+    cluster.findGroupCoordinator.mockRejectedValueOnce(reset())
 
     await expect(manager.beginTransaction()).resolves.toBeUndefined()
 
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(3)
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(broker.initProducerId.mock.calls.map(([{ producerEpoch }]) => producerEpoch)).toEqual([
+      epoch,
+    ])
     expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
   })
 })
@@ -1546,6 +1542,8 @@ describe('Transaction coordinator discovery that runs out', () => {
       await manager.initProducerId()
       await manager.beginTransaction()
     }
+    // The coordinator is lost, so the call under test looks it up again.
+    cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockClear()
     broker.initProducerId.mockClear()
     return { manager, cluster, broker }
@@ -1684,6 +1682,7 @@ describe('Transaction coordinator discovery that runs out', () => {
       broker.endTxn.mockRejectedValueOnce(createErrorFromCode(7))
       await expect(manager.commit()).rejects.toMatchObject({ code: 7, retriable: true })
       expect(manager.stateManager.transaction.commitPending()).toBe(true)
+      cluster.dropCoordinatorBindings()
       cluster.findGroupCoordinator.mockRejectedValueOnce(notFound())
 
       await expect(manager.commit()).rejects.toMatchObject({ message: PENDING, retriable: true })
@@ -1760,7 +1759,7 @@ describe('Transaction coordinator discovery that runs out', () => {
       cluster.findGroupCoordinator.mockRejectedValueOnce(notFound())
       await manager.abort()
       const lost = spent()
-      cluster.findGroupCoordinator.mockResolvedValueOnce(broker).mockRejectedValueOnce(lost)
+      cluster.findGroupCoordinator.mockRejectedValueOnce(lost)
 
       const error = await manager.beginTransaction().catch((e) => e)
 
@@ -1779,11 +1778,14 @@ describe('Transaction coordinator discovery that runs out', () => {
     test('a fatal error armed while the owed EndTxn looked for the coordinator rejects the start with it', async () => {
       const { manager, cluster, broker } = await build({ level })
       manager.stateManager.markOffsetsAdded()
+      const epoch = manager.getProducerEpoch()
       cluster.findGroupCoordinator.mockRejectedValueOnce(notFound())
       await manager.abort()
       const fenced = new KafkaJSApplicationRecoverableError('fenced', {
         cause: createErrorFromCode(90),
       })
+      // The begin finds the coordinator; the owed EndTxn loses it and looks it up again.
+      broker.endTxn.mockRejectedValueOnce(createErrorFromCode(16))
       cluster.findGroupCoordinator
         .mockResolvedValueOnce(broker)
         .mockImplementationOnce(async () => {
@@ -1793,7 +1795,8 @@ describe('Transaction coordinator discovery that runs out', () => {
 
       await expect(manager.beginTransaction()).rejects.toBe(fenced)
       expect(manager.stateManager.state()).toBe('FATAL_ERROR')
-      expect(pairsSent(broker)).toEqual({ endTxn: [], initProducerId: [] })
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(3)
+      expect(pairsSent(broker)).toEqual({ endTxn: [['1000', epoch, false]], initProducerId: [] })
     })
 
     test('a TxnOffsetCommit retry whose group lookup fails arms ABORTABLE_ERROR', async () => {

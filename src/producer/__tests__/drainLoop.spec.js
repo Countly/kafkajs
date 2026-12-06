@@ -21,6 +21,7 @@ const Encoder = require('../../protocol/encoder')
 const { INT_32_MAX_VALUE } = require('../../constants')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
+const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
 const {
   bufferedProducer,
   owned,
@@ -484,7 +485,7 @@ const createHarness = ({
     return brokers.get(id)
   }
   const leaderOf = (topic, partition) => (layout[topic] || {})[partition]
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     targetTopics: new Set(),
     addMultipleTargetTopics: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -509,7 +510,7 @@ const createHarness = ({
     topicId: () => undefined,
     removeBroker: jest.fn(),
     applyLeaderHint: jest.fn(async () => true),
-  }
+  })
   const eosManager = createEosManager({
     logger,
     cluster,

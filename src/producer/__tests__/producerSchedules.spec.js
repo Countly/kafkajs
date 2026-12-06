@@ -175,6 +175,8 @@ it('enumerates every event order for both queue shapes', () => {
 })
 
 const NODES = [{ id: 0, host: 'node0', port: 9092 }]
+/** The coordinators' own listener, so the leader's connections keep their generations. */
+const COORDINATOR = { id: 1, host: 'node0', port: 19092 }
 /** Fake milliseconds per pump step: every timer of a row falls on a multiple of it. */
 const STEP = 50
 const BACKOFF = 100
@@ -382,9 +384,20 @@ class ProducerScheduleCase {
     this.holds = new Map()
     this.noops = []
     this.watched = new Map()
-    this.cluster = producerScript(createScriptedCluster({ nodes: NODES, profile: row.profile }), {
-      partitions: 2,
-    })
+    this.cluster = producerScript(
+      createScriptedCluster({ nodes: [...NODES, COORDINATOR], profile: row.profile }),
+      { partitions: 2 }
+    )
+    this.cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: COORDINATOR.id,
+        host: COORDINATOR.host,
+        port: COORDINATOR.port,
+        errorCode: 0,
+        errorMessage: null,
+      })),
+    }))
     this.cluster.answer('InitProducerId', (fields, record) =>
       this.answered('InitProducerId', record, {
         producerId: '1000',
@@ -410,9 +423,11 @@ class ProducerScheduleCase {
       )
     })
     const metadata = this.cluster.answerers.get('Metadata')
-    this.cluster.answer('Metadata', (fields, record) =>
-      this.answered('Metadata', record, metadata(fields, record))
-    )
+    this.cluster.answer('Metadata', (fields, record) => {
+      const answer = metadata(fields, record)
+      const brokers = answer.brokers.filter(({ nodeId }) => nodeId !== COORDINATOR.id)
+      return this.answered('Metadata', record, { ...answer, brokers })
+    })
   }
 
   /**
@@ -505,7 +520,11 @@ class ProducerScheduleCase {
       initialize: jest.spyOn(ProducerStateManager.prototype, 'initialize'),
     }
     this.producer = new Kafka(
-      this.cluster.kafkaOptions({ requestTimeout: 1000, enforceRequestTimeout: false })
+      this.cluster.kafkaOptions({
+        brokers: NODES.map(({ host, port }) => `${host}:${port}`),
+        requestTimeout: 1000,
+        enforceRequestTimeout: false,
+      })
     ).producer({
       idempotent: true,
       linger: 0,
@@ -2859,7 +2878,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [1, 1],
+    expectedSockets: [2, 2],
   },
   {
     name: 'before write under tv2',
@@ -2883,7 +2902,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [1, 1],
+    expectedSockets: [2, 2],
   },
   {
     name: 'during encoder await under default',
@@ -2931,7 +2950,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [1, 1],
+    expectedSockets: [2, 2],
   },
   {
     name: 'during encoder await under tv2',
@@ -2955,7 +2974,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [1, 1],
+    expectedSockets: [2, 2],
   },
   {
     name: 'after write before answer under default',
@@ -3354,7 +3373,7 @@ const FAULT_ROWS = [
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
     expectedBrokerOffsets: { 'input/0': '1' },
-    expectedSockets: [1, 1],
+    expectedSockets: [3, 3],
   },
   {
     name: 'unknown commit under tv2',
@@ -3384,7 +3403,7 @@ const FAULT_ROWS = [
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
     expectedBrokerOffsets: { 'input/0': '1' },
-    expectedSockets: [1, 1],
+    expectedSockets: [3, 3],
   },
 ]
 
@@ -3470,7 +3489,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [1, 2],
+    expectedSockets: [2, 4],
   },
   {
     name: 'a late 90 after the replacement connected under tv1',
@@ -3499,7 +3518,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [1, 2],
+    expectedSockets: [2, 4],
   },
   {
     name: 'a late 47 after the replacement connected under tv2',
@@ -3528,7 +3547,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [1, 2],
+    expectedSockets: [2, 4],
   },
   {
     name: 'a late 90 after the replacement connected under tv2',
@@ -3557,7 +3576,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [1, 2],
+    expectedSockets: [2, 4],
   },
 ]
 

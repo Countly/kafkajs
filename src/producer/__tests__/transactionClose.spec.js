@@ -127,14 +127,34 @@ const afterTurns = (turns, callback) =>
   queueMicrotask(() => (turns === 0 ? callback() : afterTurns(turns - 1, callback)))
 
 /**
+ * Runs `callback` on the first microtask turn at which `manager` is in `state`, or after `budget`
+ * turns when it never gets there, so a commit that never finishes fails its assertion instead of
+ * starving the event loop.
+ * @param {ProducerStateManager} manager
+ * @param {string} state
+ * @param {() => void} callback
+ * @param {number} [budget]
+ * @returns {void}
+ */
+const afterState = (manager, state, callback, budget = 1000) =>
+  queueMicrotask(() =>
+    manager.state() === state || budget === 0
+      ? callback()
+      : afterState(manager, state, callback, budget - 1)
+  )
+
+/**
  * Commits a transaction with staged offsets whose EndTxn answers at once, and forces a close
- * `turns` microtask turns after that answer left the fake broker.
+ * after that answer left the fake broker: a fixed number of microtask turns later, or once the
+ * commit has finished. A turn count depends on how many turns the answer takes to reach the
+ * manager, so only the early landing uses one.
  * @param {number} version transaction version of the coordinator
- * @param {number} turns microtask turns between the EndTxn answer and the forced close
+ * @param {number|'finished'} landing microtask turns between the EndTxn answer and the forced
+ *   close, or `'finished'` for the first turn at which the manager is `READY` again
  * @returns {Promise<object>} the commit's outcome, the manager's state when the close began and
  *   after it, whether the commit is held, and the fixture
  */
-const commitForcedAfter = async (version, turns) => {
+const commitForcedAfter = async (version, landing) => {
   const fixture = await build(version)
   const { producer, cluster, transaction } = fixture
   await transaction.sendOffsets({
@@ -149,10 +169,12 @@ const commitForcedAfter = async (version, turns) => {
   })
   let stateAtClose, closing
   cluster.broker.endTxn.mockImplementation(async () => {
-    afterTurns(turns, () => {
+    const close = () => {
       stateAtClose = manager.state()
       closing = producer.disconnect({ timeout: 0 })
-    })
+    }
+    if (landing === 'finished') afterState(manager, 'READY', close)
+    else afterTurns(landing, close)
     return { producerId: '1000', producerEpoch: 3 }
   })
   const committing = watch(transaction.commit())
@@ -193,7 +215,10 @@ describe('a commit answered just before a forced close', () => {
   test.each([1, 2])(
     'a close that lands after the commit finished leaves it fulfilled: version %s',
     async (version) => {
-      const { committing, stateAtClose, state, held, cluster } = await commitForcedAfter(version, 8)
+      const { committing, stateAtClose, state, held, cluster } = await commitForcedAfter(
+        version,
+        'finished'
+      )
 
       expect(stateAtClose).toBe('READY')
       expect(committing.state).toBe('fulfilled')
@@ -293,6 +318,7 @@ const HELD_STEPS = [
       const transaction = await producer.transaction()
       await sendOne(transaction)
       const held = deferred()
+      cluster.dropCoordinatorBindings()
       cluster.findGroupCoordinator.mockImplementation(async () => held.promise)
       return { held, caller: watch(transaction.commit()) }
     },
