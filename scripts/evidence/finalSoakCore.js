@@ -11,10 +11,11 @@
  * at best NOT ACCEPTED; K5 judges a rehearsal's hourly boundaries by the acceptance rule, while a smoke
  * has one boundary and leaves K5 INCONCLUSIVE. Every other contract row is printed as NOT JUDGED with the CI lane that covers it.
  *
- * Three record-count floors (visible records per producing kind, visible transaction ids per
- * group, distinct main offsets per measured process) are judged against the matrix values scaled to
- * the run's measured length (`finalSoakFloors.js`): K7 fails a missed traffic floor and K5 cannot
- * pass a missed offset-volume floor.
+ * Six record-count floors (confirmed committed and aborted transactions, visible records per
+ * producing kind, visible main ids per group, visible transaction ids per group, distinct main
+ * offsets per measured process) are judged against the matrix values scaled to the run's measured
+ * length (`finalSoakFloors.js`): K7 fails a missed traffic floor and K5 cannot pass a missed
+ * offset-volume floor.
  *
  * Inputs (the runbook's artifact directory): `config.json`, `header.json`, `supervisor.json`,
  * `outer-exit.json`, the archived matrix and `stream.ndjson` (read once, line by line, never held),
@@ -1106,12 +1107,30 @@ function judgeDelivery(k2, journal, dumped, complete) {
 }
 
 /**
+ * Fails a row once for the groups whose count is below the floor, counting them and naming the first.
+ * @param {Row} row @param {{ group: string }[]} groups @param {number[]} counts one per group
+ * @param {?number} floor null when the mode does not judge it @param {string} what the counted ids
+ * @returns {void}
+ */
+function shortGroups(row, groups, counts, floor, what) {
+  const first = counts.findIndex((c) => c < floor)
+  if (first < 0) return
+  const short = counts.filter((c) => c < floor).length
+  row.fail(
+    `${short} of ${groups.length} groups entered fewer than ${floor} ${what} for this run length (first ${groups[first].group} with ${counts[first]})`
+  )
+}
+
+/**
  * The record-count floors, each scaled to the run's measured length (`scaledFloors`), with the
  * counts behind them printed on K7.
  *
- * K7 fails a producing kind with fewer visible records than its floor, and a transaction-reading
- * group that entered fewer visible transaction ids than its floor; both need the visible log, so
- * they are judged only when it is complete (K1 then names what is missing). K5 cannot pass when a
+ * K7 fails a run with fewer confirmed committed or aborted transactions than their floors, a
+ * producing kind with fewer visible records than its floor, a group that entered fewer visible
+ * main ids (every group of the main topic, the share group by its handler entries: the share
+ * broker's acceptance of each record is the share lock lifecycle row, not judged here) or fewer
+ * visible transaction ids than its floor. The last three need the visible log, so they are judged
+ * only when it is complete (K1 then names what is missing). K5 cannot pass when a
  * measured process entered fewer distinct main offsets than the volume floor between its first and
  * its last quiet triplet: too little traffic cannot show that heap stays bounded. A floor of zero
  * asks for nothing and is not judged.
@@ -1125,34 +1144,45 @@ function judgeFloors({ K5, K7 }, { journal, matrix, header, mode, dumped, comple
   const floors = scaledFloors(matrix, mode, runMs)
   const numbers = { runMs, floors }
   K7.numbers.floors = numbers
+  const outcomes = { committed: 0, aborted: 0 }
+  for (const t of journal.txs.values())
+    if (Object.hasOwn(outcomes, t.outcome)) outcomes[t.outcome]++
+  numbers.confirmedCommits = outcomes.committed
+  numbers.confirmedAborts = outcomes.aborted
+  if (outcomes.committed < floors.confirmedCommits)
+    K7.fail(
+      `${outcomes.committed} confirmed committed transactions, below the floor of ${floors.confirmedCommits} for this run length`
+    )
+  if (outcomes.aborted < floors.confirmedAborts)
+    K7.fail(
+      `${outcomes.aborted} confirmed aborted transactions, below the floor of ${floors.confirmedAborts} for this run length`
+    )
   if (!complete) numbers.skipped = 'the visible log is not complete (see K1)'
   else {
+    const [main, txn] = [ROLES.indexOf('main'), ROLES.indexOf('transactions')]
     const kinds = journal.producerKinds
-    const groups = journal.recipients[ROLES.indexOf('transactions')].filter((r) => !r.share)
-    const [byKind, byGroup] = [kinds.map(() => 0), groups.map(() => 0)]
+    const mainGroups = journal.recipients[main]
+    const txnGroups = journal.recipients[txn].filter((r) => !r.share)
+    const [byKind, byMain, byTxn] = [kinds, mainGroups, txnGroups].map((l) => l.map(() => 0))
     for (let i = 0; i < journal.names.length; i++) {
       if (!dumped[i]) continue
       if (journal.producer[i] > 0) byKind[journal.producer[i] - 1]++
-      if (journal.topic[i] === ROLES.indexOf('transactions'))
-        groups.forEach((g, n) => {
-          if (journal.entered[g.index][i]) byGroup[n]++
-        })
+      const [groups, counts] = journal.topic[i] === main ? [mainGroups, byMain] : [txnGroups, byTxn]
+      groups.forEach((g, n) => {
+        if (journal.entered[g.index][i]) counts[n]++
+      })
     }
     numbers.visiblePerProducerKind = Object.fromEntries(kinds.map((k, n) => [k, byKind[n]]))
-    numbers.transactionsPerGroup = Object.fromEntries(groups.map((g, n) => [g.group, byGroup[n]]))
+    numbers.mainPerGroup = Object.fromEntries(mainGroups.map((g, n) => [g.group, byMain[n]]))
+    numbers.transactionsPerGroup = Object.fromEntries(txnGroups.map((g, n) => [g.group, byTxn[n]]))
     kinds.forEach((kind, n) => {
       if (byKind[n] < floors.visiblePerProducerKind)
         K7.fail(
           `${kind} has ${byKind[n]} visible records, below its floor of ${floors.visiblePerProducerKind} for this run length`
         )
     })
-    const short = groups.filter((_, n) => byGroup[n] < (floors.transactionsPerGroup ?? 0))
-    if (short.length > 0) {
-      const n = groups.indexOf(short[0])
-      K7.fail(
-        `${short.length} of ${groups.length} groups entered fewer than ${floors.transactionsPerGroup} visible transaction ids for this run length (first ${short[0].group} with ${byGroup[n]})`
-      )
-    }
+    shortGroups(K7, mainGroups, byMain, floors.mainPerGroup, 'visible main ids')
+    shortGroups(K7, txnGroups, byTxn, floors.transactionsPerGroup, 'visible transaction ids')
   }
   if (!(floors.distinctOffsets > 0)) return
   const counts = journal.volume.counts()

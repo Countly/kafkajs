@@ -37,18 +37,29 @@ function measuredProcessesOf(matrix, config) {
   return [...new Set([...subjects.map((c) => c.process), ...seeds.map((p) => p.slot)])]
 }
 
+/** The floors that follow the run length; the matrix also gives a smoke its own value for some. */
+const TRAFFIC_FLOORS = Object.freeze([
+  'visiblePerProducerKind',
+  'mainPerGroup',
+  'transactionsPerGroup',
+  'confirmedCommits',
+  'confirmedAborts',
+])
+
 /**
  * The floors owed by a run of the measured length. A floor the mode does not judge is null: a
- * smoke judges only its own visible-record floor and has no quiet-bounded interval.
+ * smoke judges only the floors the matrix gives it and has no quiet-bounded interval.
  * @param {object} matrix the reviewed matrix @param {string} mode `smoke`, `rehearsal` or `acceptance`
  * @param {number} measuredMs the run's length, from the evidence record's run window
- * @returns {{ visiblePerProducerKind: ?number, transactionsPerGroup: ?number, distinctOffsets: ?number }}
+ * @returns {{ visiblePerProducerKind: ?number, mainPerGroup: ?number, transactionsPerGroup: ?number,
+ *   confirmedCommits: ?number, confirmedAborts: ?number, distinctOffsets: ?number }}
  */
 function scaledFloors(matrix, mode, measuredMs) {
   if (mode === 'smoke')
     return {
-      visiblePerProducerKind: matrix.schedule.smoke.floors.visiblePerProducerKind,
-      transactionsPerGroup: null,
+      ...Object.fromEntries(
+        TRAFFIC_FLOORS.map((name) => [name, matrix.schedule.smoke.floors[name] ?? null])
+      ),
       distinctOffsets: null,
     }
   const { floors } = matrix.traffic
@@ -58,8 +69,7 @@ function scaledFloors(matrix, mode, measuredMs) {
   const perInterval = (name) =>
     Math.ceil((floors[name].value * Math.max(0, measuredMs - hourMs)) / (referenceMs - hourMs))
   return {
-    visiblePerProducerKind: perRun('visiblePerProducerKind'),
-    transactionsPerGroup: perRun('transactionsPerGroup'),
+    ...Object.fromEntries(TRAFFIC_FLOORS.map((name) => [name, perRun(name)])),
     distinctOffsets: perInterval('distinctOffsets'),
   }
 }

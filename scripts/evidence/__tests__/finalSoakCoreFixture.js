@@ -27,17 +27,27 @@ const copy = (value) => JSON.parse(JSON.stringify(value))
 
 /**
  * The reviewed matrix with the record-count floors a world of a dozen records can meet: one visible
- * record per producing kind and one transaction id per group, and no distinct-offset volume. A spec
+ * record per producing kind, one main and one transaction id per group, one committed and one
+ * aborted transaction, and no distinct-offset volume. A spec
  * that judges a floor sets its own value on the world's copy.
  * @returns {object}
  */
 function worldMatrix() {
   const world = copy(matrix)
   const { floors } = world.traffic
-  floors.visiblePerProducerKind.value = 1
-  floors.transactionsPerGroup.value = 1
+  for (const name of [
+    'visiblePerProducerKind',
+    'mainPerGroup',
+    'transactionsPerGroup',
+    'confirmedCommits',
+    'confirmedAborts',
+  ])
+    floors[name].value = 1
   floors.distinctOffsets.value = 0
-  world.schedule.smoke.floors.visiblePerProducerKind = 1
+  Object.assign(world.schedule.smoke.floors, {
+    visiblePerProducerKind: 1,
+    mainPerGroup: 1,
+  })
   return world
 }
 

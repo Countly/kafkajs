@@ -2667,7 +2667,10 @@ describe('scripts/evidence/finalSoakCore', () => {
       it('owes the matrix floors to a run of the planned length', () => {
         expect(owed('acceptance', 12)).toEqual({
           visiblePerProducerKind: 5000,
+          mainPerGroup: 20001,
           transactionsPerGroup: 5000,
+          confirmedCommits: 100,
+          confirmedAborts: 10,
           distinctOffsets: 475000,
         })
       })
@@ -2675,12 +2678,18 @@ describe('scripts/evidence/finalSoakCore', () => {
       it('scales the traffic floors with the run length and the offset floor with its quiet-bounded intervals', () => {
         expect(owed('rehearsal', 3)).toEqual({
           visiblePerProducerKind: 1250,
+          mainPerGroup: 5001,
           transactionsPerGroup: 1250,
+          confirmedCommits: 25,
+          confirmedAborts: 3,
           distinctOffsets: 86364,
         })
         expect(owed('acceptance', 6)).toEqual({
           visiblePerProducerKind: 2500,
+          mainPerGroup: 10001,
           transactionsPerGroup: 2500,
+          confirmedCommits: 50,
+          confirmedAborts: 5,
           distinctOffsets: 215910,
         })
       })
@@ -2692,10 +2701,14 @@ describe('scripts/evidence/finalSoakCore', () => {
         }
       )
 
-      it('owes a smoke only its own visible-record floor', () => {
+      it('owes a smoke only the floors the matrix gives it', () => {
+        const { floors } = fx.matrix.schedule.smoke
         expect(owed('smoke', 0.5)).toEqual({
-          visiblePerProducerKind: fx.matrix.schedule.smoke.floors.visiblePerProducerKind,
+          visiblePerProducerKind: floors.visiblePerProducerKind,
+          mainPerGroup: floors.mainPerGroup,
           transactionsPerGroup: null,
+          confirmedCommits: floors.confirmedCommits,
+          confirmedAborts: floors.confirmedAborts,
           distinctOffsets: null,
         })
       })
@@ -2883,6 +2896,166 @@ describe('scripts/evidence/finalSoakCore', () => {
         expectRow(report, 'K1', 'INCONCLUSIVE')
         expect(reasons(report, 'K7')).not.toMatch(/below its floor/)
         expect(row(report, 'K7').numbers.floors.skipped).toMatch(/visible log is not complete/)
+      })
+    })
+
+    describe('visible main ids per group (K7)', () => {
+      const shortOf = (floor) =>
+        new RegExp(
+          `(\\d+) of \\1 groups entered fewer than ${floor} visible main ids for this run length \\(first \\S+ with 12\\)`
+        )
+
+      it('passes at the floor and prints the count of every group, the share group included', async () => {
+        const report = await check(owing({ mainPerGroup: 12 }))
+        expectRow(report, 'K7', 'PASS')
+        const { mainPerGroup, floors } = row(report, 'K7').numbers.floors
+        expect(floors.mainPerGroup).toBe(12)
+        expect(mainPerGroup[groupOf('c13')]).toBe(12)
+        expect(Object.values(mainPerGroup).every((n) => n === 12)).toBe(true)
+      })
+
+      it('fails every group that entered fewer visible main ids than the floor, counting them and naming the first', async () => {
+        const report = await check(owing({ mainPerGroup: 13 }))
+        expectRow(report, 'K7', 'FAIL', shortOf(13))
+        expect(report.overall).toBe('REJECTED')
+      })
+
+      it('fails the share group that missed one main id the others entered', async () => {
+        const report = await check(owing({ mainPerGroup: 12 }), {
+          edit: without(isEntry(groupOf('c13'), 'c08.9')),
+        })
+        expectRow(
+          report,
+          'K7',
+          'FAIL',
+          new RegExp(
+            `1 of \\d+ groups entered fewer than 12 visible main ids.*${groupOf('c13')} with 11`
+          )
+        )
+        expect(row(report, 'K7').numbers.floors.mainPerGroup[groupOf('c13')]).toBe(11)
+      })
+
+      it('owes the same floor in proportion to the run length: a three-hour rehearsal owes a quarter of what twelve hours owe', async () => {
+        expectRow(await check(owing({ mainPerGroup: 48 }, 'rehearsal')), 'K7', 'PASS')
+        expectRow(await check(owing({ mainPerGroup: 49 }, 'rehearsal')), 'K7', 'FAIL', shortOf(13))
+        expectRow(await check(owing({ mainPerGroup: 49 })), 'K7', 'FAIL', shortOf(49))
+      })
+
+      it('takes the run length from the header window, not from the mode', async () => {
+        const report = await check(owing({ mainPerGroup: 25 }), {
+          header: (h) => ({
+            ...h,
+            window: { ...h.window, runEndAt: h.window.runStartAt + 6 * HOUR },
+          }),
+        })
+        expectRow(report, 'K7', 'FAIL', shortOf(13))
+        expect(reasons(report, 'K7')).not.toMatch(/fewer than 25 /)
+      })
+
+      it('judges a smoke only by its own main-id floor', async () => {
+        const world = fx.healthy({ mode: 'smoke' })
+        world.matrix.schedule.smoke.floors.mainPerGroup = 13
+        world.matrix.traffic.floors.mainPerGroup.value = 100000
+        const report = await check(world)
+        expectRow(report, 'K7', 'FAIL', shortOf(13))
+        expect(row(report, 'K7').numbers.floors.floors.mainPerGroup).toBe(13)
+      })
+
+      it('leaves the floor to K1 when the visible log is not complete, and says so', async () => {
+        const world = owing({ mainPerGroup: 100000 })
+        fx.redump(world, 'main', dumpOf(world, 'main').slice(0, 9))
+        const report = await check(world)
+        expectRow(report, 'K1', 'INCONCLUSIVE')
+        expect(reasons(report, 'K7')).not.toMatch(/visible main ids/)
+      })
+    })
+
+    describe('confirmed committed and aborted transactions (K7)', () => {
+      it('passes at the floors and prints the confirmed counts', async () => {
+        const report = await check(owing({ confirmedCommits: 1, confirmedAborts: 1 }))
+        expectRow(report, 'K7', 'PASS')
+        expect(row(report, 'K7').numbers.floors).toMatchObject({
+          confirmedCommits: 1,
+          confirmedAborts: 1,
+          floors: { confirmedCommits: 1, confirmedAborts: 1 },
+        })
+      })
+
+      it('fails fewer confirmed committed transactions than the floor and leaves the aborts alone', async () => {
+        const report = await check(owing({ confirmedCommits: 2 }))
+        expectRow(
+          report,
+          'K7',
+          'FAIL',
+          /1 confirmed committed transactions, below the floor of 2 for this run length/
+        )
+        expect(reasons(report, 'K7')).not.toMatch(/confirmed aborted/)
+        expect(report.overall).toBe('REJECTED')
+      })
+
+      it('fails fewer confirmed aborted transactions than the floor and leaves the commits alone', async () => {
+        const report = await check(owing({ confirmedAborts: 2 }))
+        expectRow(
+          report,
+          'K7',
+          'FAIL',
+          /1 confirmed aborted transactions, below the floor of 2 for this run length/
+        )
+        expect(reasons(report, 'K7')).not.toMatch(/confirmed committed/)
+      })
+
+      it('owes the same floor in proportion to the run length: a three-hour rehearsal owes a quarter of what twelve hours owe', async () => {
+        expectRow(await check(owing({ confirmedCommits: 4 }, 'rehearsal')), 'K7', 'PASS')
+        expectRow(
+          await check(owing({ confirmedCommits: 5 }, 'rehearsal')),
+          'K7',
+          'FAIL',
+          /below the floor of 2 /
+        )
+        expectRow(
+          await check(owing({ confirmedCommits: 5 })),
+          'K7',
+          'FAIL',
+          /below the floor of 5 /
+        )
+      })
+
+      it('takes the run length from the header window, not from the mode', async () => {
+        const report = await check(owing({ confirmedAborts: 3 }), {
+          header: (h) => ({
+            ...h,
+            window: { ...h.window, runEndAt: h.window.runStartAt + 6 * HOUR },
+          }),
+        })
+        expectRow(report, 'K7', 'FAIL', /confirmed aborted transactions, below the floor of 2 /)
+        expect(reasons(report, 'K7')).not.toMatch(/floor of 3 /)
+      })
+
+      it('does not count a transaction whose outcome a second record contradicts', async () => {
+        const edit = (records) => {
+          const x1 = records.find((r) => r.stage === 'transaction' && r.transaction === 'c09.0.x1')
+          const abort = { decision: 'abort', outcome: 'aborted', call: 'c09.0.x1.abort' }
+          return [...records, { ...x1, t: 9e7, ...abort }]
+        }
+        const report = await check(owing({ confirmedCommits: 1 }), { edit })
+        expectRow(report, 'K7', 'FAIL', /0 confirmed committed transactions, below the floor of 1 /)
+      })
+
+      it('judges a smoke only by its own floors', async () => {
+        const world = fx.healthy({ mode: 'smoke' })
+        world.matrix.schedule.smoke.floors.confirmedCommits = 2
+        world.matrix.traffic.floors.confirmedAborts.value = 100000
+        const report = await check(world)
+        expectRow(report, 'K7', 'FAIL', /1 confirmed committed transactions, below the floor of 2 /)
+        expect(reasons(report, 'K7')).not.toMatch(/confirmed aborted/)
+      })
+
+      it('is judged from the transaction records even when the visible log is not complete', async () => {
+        const world = owing({ confirmedCommits: 2 })
+        fx.redump(world, 'main', dumpOf(world, 'main').slice(0, 9))
+        const report = await check(world)
+        expectRow(report, 'K1', 'INCONCLUSIVE')
+        expectRow(report, 'K7', 'FAIL', /1 confirmed committed transactions/)
       })
     })
 
