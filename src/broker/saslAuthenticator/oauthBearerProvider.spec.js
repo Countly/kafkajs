@@ -18,6 +18,8 @@ const SECRET = 'provider-secret-marker-8c1d'
 const TERMINAL_TEXT = 'SASL OAUTHBEARER: the OAuth bearer token provider failed'
 const TRANSIENT_TEXT = 'SASL OAUTHBEARER: the OAuth bearer token provider failed and may be retried'
 const INVALID_TOKEN_TEXT = 'SASL OAUTHBEARER: Invalid OAuth bearer token'
+const NOT_B64TOKEN_TEXT =
+  'SASL OAUTHBEARER: the token value is not an RFC 6750 b64token (letters, digits and -._~+/, then optional =)'
 
 /**
  * Every string a value exposes: own properties, the stack and the cause chain.
@@ -323,7 +325,6 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       ['an empty object', {}],
       ['a null value', { value: null }],
       ['a number as the value', { value: 5 }],
-      ['a value holding the token separator', { value: 'a\u0001b' }],
       ['a string instead of an object', 'token'],
     ])('%s ends the login before anything is sent', async (_, token) => {
       const result = await authenticate(async () => token)
@@ -333,6 +334,48 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       expect(result.error.message).toBe(INVALID_TOKEN_TEXT)
       expect(result.saslAuthenticate).not.toHaveBeenCalled()
     })
+  })
+
+  describe('the token value against the RFC 6750 b64token grammar', () => {
+    test.each([
+      ['letters and digits', 'abc123'],
+      ['every punctuation mark the grammar allows', '-_~+/.aZ09'],
+      ['one padding character', 'abc='],
+      ['two padding characters', 'abc=='],
+      ['an unsecured JWT, which ends in a dot', 'eyJhbGciOiJub25lIn0.e30.'],
+    ])('%s is sent as it is', async (_, value) => {
+      const result = await authenticate(async () => ({ value }))
+
+      expect(result.error).toBeNull()
+      expect(result.messages).toEqual([`n,,\u0001auth=Bearer ${value}\u0001\u0001`])
+    })
+
+    test.each([
+      ['a space', `${SECRET} tail`],
+      ['the scheme in front of the token', `Bearer ${SECRET}`],
+      ['a comma', `${SECRET},tail`],
+      ['a double quote', `"${SECRET}"`],
+      ['a letter outside ASCII', `${SECRET}é`],
+      ['a trailing line break', `${SECRET}\n`],
+      ['the token separator', `${SECRET}\u0001auth=x`],
+      ['an equals sign in the middle', `${SECRET}=tail`],
+      ['padding followed by more token', `${SECRET}==tail`],
+      ['no characters at all', ''],
+      ['padding only', '=='],
+    ])(
+      'a value with %s ends the login before anything is sent and names no part of it',
+      async (_, value) => {
+        const result = await authenticate(async () => ({ value }))
+
+        expect(result.error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+        expect(result.error.retriable).toBe(false)
+        expect(result.error.message).toBe(NOT_B64TOKEN_TEXT)
+        expect(result.saslAuthenticate).not.toHaveBeenCalled()
+        expect(result.messages).toEqual([])
+        expect(result.entries).toEqual([])
+        expect(textOf([result.error, result.entries])).not.toContain(SECRET)
+      }
+    )
   })
 
   describe('extensions', () => {
