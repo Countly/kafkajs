@@ -575,6 +575,8 @@ Upon seeking to an offset, any messages in active batches are marked as stale an
 
 The partition must be a number: any other value, such as the string `'0'`, throws `KafkaJSNonRetriableError` before any state changes, also for a manual assignment before `run`.
 
+The offset must be a safe-integer number, a `bigint`, a `Long` (an object whose `value` is a `bigint`) or a string of an optional minus sign and digits, from 0 to 9223372036854775807, or the sentinel `-1` (latest) or `-2` (earliest). Use a string or a `bigint` for offsets above `Number.MAX_SAFE_INTEGER` (9007199254740991): a number above it is refused, because it may already have been rounded. Any other value, such as `NaN`, a fraction, `'1e3'`, `' 12'`, `'0x10'`, `'+5'`, a boolean, an array, `null` or a value above the int64 range, throws `KafkaJSNonRetriableError` (`Invalid offset, expected a long received …`) before any state changes, also for a manual assignment before `run`; any other negative offset throws `Offset must not be a negative number`.
+
 For a concrete offset, the consumer commits the sought offset by default; set [`autoCommit`](#auto-commit) to `false` to disable that commit. A sentinel seek to `'-2'` (earliest) or `'-1'` (latest) instead requests that partition's exact boundary through ListOffsets on the next resolution, independently of `fromBeginning` and `autoCommit`. The following fetch starts at the returned concrete offset. A sentinel seek never commits the negative sentinel. Pending sentinel intent is discarded if ownership is lost or the consumer stops. If the consumer stops before a sentinel's boundary arrives, a pending topic-recreation reset stays owed and the next run applies it.
 
 ```javascript

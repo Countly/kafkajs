@@ -2504,7 +2504,15 @@ export type Consumer = ClientTelemetry & {
    */
   groupMetadata(): ConsumerGroupMetadata
   commitOffsets(topicPartitions: Array<TopicPartitionOffsetAndMetadata>): Promise<void>
-  seek(topicPartitionOffset: TopicPartitionOffset): void
+  /**
+   * Moves the position of one partition. `offset` is a decimal integer string, a safe-integer
+   * `number`, a `bigint` or a `Long` (an object whose `value` is a `bigint`), from 0 to
+   * 9223372036854775807, or `-1` (latest) or `-2` (earliest). Anything else (`NaN`, a fraction, a
+   * number above `Number.MAX_SAFE_INTEGER`, `'1e3'`, `' 12'`, `'0x10'`, a boolean, an array, `null`)
+   * throws `KafkaJSNonRetriableError`: `Invalid offset, expected a long received …`.
+   * @throws KafkaJSNonRetriableError for an invalid topic, partition or offset
+   */
+  seek(topicPartitionOffset: TopicPartition & { offset: string | number | bigint }): void
   describeGroup(): Promise<GroupDescription>
   pause(topics: Array<{ topic: string; partitions?: number[] }>): void
   paused(): TopicPartitions[]
