@@ -47,22 +47,28 @@ const build = (socketFactory, options = {}) =>
 
 describe('Connection > events from an attempt that is no longer current', () => {
   it('ignores a connect that completes after a disconnect and a new attempt replaced its attempt', async () => {
-    const { factory, sockets } = createFactory()
-    const connection = build(factory)
-    const first = connection.connect()
-    const firstError = first.catch((e) => e)
-    await connection.disconnect()
-    const second = connection.connect()
+    // Fake time: the connect budget must not run out on a stalled worker; nothing here waits on it.
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+    try {
+      const { factory, sockets } = createFactory()
+      const connection = build(factory)
+      const first = connection.connect()
+      const firstError = first.catch((e) => e)
+      await connection.disconnect()
+      const second = connection.connect()
 
-    sockets[0].onConnect()
+      sockets[0].onConnect()
 
-    expect(connection.isConnected()).toBe(false)
-    expect(connection.generation).toBe(0)
-    sockets[1].onConnect()
-    await expect(second).resolves.toBe(true)
-    expect((await firstError).message).toMatch('Connection closed while connecting')
-    expect(connection.generation).toBe(1)
-    await connection.disconnect()
+      expect(connection.isConnected()).toBe(false)
+      expect(connection.generation).toBe(0)
+      sockets[1].onConnect()
+      await expect(second).resolves.toBe(true)
+      expect((await firstError).message).toMatch('Connection closed while connecting')
+      expect(connection.generation).toBe(1)
+      await connection.disconnect()
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   describe('after a socket the broker already destroyed was replaced', () => {

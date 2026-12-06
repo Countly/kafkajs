@@ -3,6 +3,9 @@ const { instrument, IdleSocketCheck, PROFILES } = require('../soak')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { logLevel } = require('../../../index')
 
+/** The public `metadataMaxAge` default, in milliseconds. */
+const DEFAULT_METADATA_MAX_AGE = 300000
+
 /**
  * Exercises real producer metadata, sockets and reaping on a fixed valid broker order.
  * @param {object} options producer cache age and measured profile length
@@ -42,7 +45,10 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       return row
     },
   }
-  /** Observes and advances one bounded producer operation.
+  /** Observes one bounded producer operation and moves fake time only while it waits on a timer.
+   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first and the
+   * clock jumps to the next due timer only once the operation is idle; it never advances while
+   * work is still in flight and costs one real yield per fired timer, not per fake millisecond.
    * @param {Promise<*>} promise producer work, observed immediately
    * @returns {Promise<*>} result
    * @throws {Error} the operation error or fixture progress failure */
@@ -60,9 +66,13 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
         problem = error
       }
     )
-    for (let turn = 0; turn < 2000; turn++) {
+    for (let jump = 0; jump < 400; jump++) {
+      for (let hop = 0; hop < 200; hop++) {
+        if (finished) break
+        await new Promise((resolve) => setImmediate(resolve))
+      }
       if (finished) break
-      await jest.advanceTimersByTimeAsync(1)
+      await jest.advanceTimersToNextTimerAsync()
     }
     if (!finished)
       throw new Error(
@@ -94,25 +104,34 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
     } catch (error) {
       outcome = error
     }
+    const elapsed = Date.now() - startedAt
+    // After the cold first reading only a metadata refresh, which uses the bootstrap node, can
+    // leave a second socket open next to the leader's.
+    const expansion = readings
+      .map(({ sockets }, index) => ({ index, sockets }))
+      .filter(({ index, sockets }) => index > 0 && sockets.open === 2)
+    const metadataRequests = seam.requests().filter(({ api }) => api === 'Metadata').length
     process.stdout.write(
       JSON.stringify({
         metadataMaxAge: metadataMaxAge ?? 'default',
-        elapsed: Date.now() - startedAt,
+        elapsed,
         readingCount: readings.length,
-        expansion: readings
-          .filter((row, index) => index % 5 === 4 && row.sockets.open === 2)
-          .slice(0, 1)
-          .map(({ sockets }) => sockets),
+        metadataRequests,
+        expansion: expansion.slice(0, 1),
         readings: readings.slice(-5).map(({ sockets }) => sockets),
         outcome: outcome?.message,
       }) + '\n'
     )
     expect(outcome).toBeUndefined()
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(duration)
-    if (duration) expect(Date.now() - startedAt).toBeLessThan(duration + 13000)
+    expect(elapsed).toBeGreaterThanOrEqual(duration)
+    if (duration) expect(elapsed).toBeLessThan(duration + 13000)
     if (duration || metadataMaxAge === 9000) {
-      expect(readings.some((row, index) => index % 5 === 4 && row.sockets.open === 2)).toBe(true)
-      expect(seam.requests().filter(({ api }) => api === 'Metadata').length).toBeGreaterThan(1)
+      // Metadata is refreshed lazily by the first send after expiry, so which reading of a cycle
+      // shows the expansion follows from where the expiry falls in the cycle and is not asserted.
+      expect(expansion.length).toBeGreaterThan(0)
+      expect(metadataRequests).toBeGreaterThanOrEqual(
+        1 + Math.floor(elapsed / (metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE))
+      )
     }
     for (let index = 0; index < readings.length; index += 5) {
       const [warmup, warmIdle, before, idle, reopened] = readings.slice(index, index + 5)
