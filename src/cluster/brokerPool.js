@@ -553,8 +553,8 @@ module.exports = class BrokerPool {
    *
    * An unknown node id at the seed broker's address adopts the seed, as `refreshMetadata`'s reduce
    * does, so the seed's address is not connected twice; a seed the table already holds under
-   * another id is never adopted again. `Cluster#findGroupCoordinator` adds a coordinator it
-   * reached through FindCoordinator this way too.
+   * another id is never adopted again. Coordinators are never added here: they live on their
+   * own coordinator transports.
    *
    * Three cases never build a bare replacement:
    * - **The seed broker.** `refreshMetadata` can adopt `this.seedBroker` into `this.brokers` under
@@ -2054,7 +2054,15 @@ module.exports = class BrokerPool {
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
         if (isConnectionFailure(e) || isIllegalSaslState(e)) {
-          await broker.disconnect()
+          try {
+            await broker.disconnect()
+          } catch (closeError) {
+            // The setup failure stays the outcome; a failed close must not replace it.
+            this.logger.debug('Dropping a failed broker connection failed', {
+              nodeId: broker.nodeId,
+              error: describeThrown(closeError),
+            })
+          }
         }
 
         // To avoid reconnecting to an unavailable host, we bail on connection errors

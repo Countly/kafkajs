@@ -532,8 +532,16 @@ module.exports = class ConsumerGroupProtocol {
    *   membership
    */
   async connect(ownershipToken = this.ownership?.token(), fence, guard) {
+    // Discovery backs off no longer than the heartbeat does, as Java caps FindCoordinator retries
+    // at retry.backoff.max.ms.
     const coordinator = this.coordinatorLookup.hasLeaseApi
-      ? (await this.coordinatorLookup.resolve({ fence, guard })).transport.broker
+      ? (
+          await this.coordinatorLookup.resolve({
+            fence,
+            guard,
+            maxRetryTime: this.backoff.maxRetryTime,
+          })
+        ).transport.broker
       : await this.coordinatorLookup.find(fence)
     fence?.check()
     const refusal = guard?.()

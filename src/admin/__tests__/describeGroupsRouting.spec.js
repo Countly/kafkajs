@@ -2848,9 +2848,9 @@ describe('Admin > describeGroups > coordinator reconnect', () => {
       expect(outcome.error).toMatchObject({ retryCount: retries, cause: { code: 34 } })
       expect(Date.now() - started).toBeLessThan(apiTimeout)
       // The first failure is the known coordinator's reconnect, which spends one attempt and drops
-      // its binding; the next attempt rediscovers, and that discovery's setup retries spend the
-      // rest of the budget. Every failed setup is a new socket.
-      expect(failedSockets).toHaveLength(retries === 0 ? 1 : retries + 2)
+      // its binding; every later attempt rediscovers and makes exactly one setup try. Every failed
+      // setup is a new socket.
+      expect(failedSockets).toHaveLength(retries + 1)
       expect(new Set([firstSocket, ...failedSockets]).size).toBe(failedSockets.length + 1)
       expect(askNative).toHaveBeenCalledTimes(native ? 0 : 1)
       expect(askClassic).not.toHaveBeenCalled()

@@ -147,30 +147,16 @@ describe('Cluster > findGroupCoordinator under a lifecycle fence', () => {
   const found = (coordinator) => ({ host: coordinator.host, coordinator })
   const NODE_ONE = { nodeId: 1, host: 'kafka1', port: 9092 }
 
-  test('sends the lifecycle guard to the broker it asks', async () => {
+  test('a lifecycle that already closed asks no broker', async () => {
     const { cluster, broker } = createFencedCluster(NODE_ONE, found)
     const fence = new Generation()
+    const closed = new Error('lifecycle closed')
+    fence.close(closed)
 
-    await expect(cluster.findGroupCoordinator({ groupId: GROUP, fence })).resolves.toBe(
-      cluster.brokerPool.brokers[1]
-    )
+    await expect(cluster.findGroupCoordinator({ groupId: GROUP, fence })).rejects.toBe(closed)
 
-    expect(broker.findGroupCoordinator).toHaveBeenCalledTimes(1)
-    expect(broker.findGroupCoordinator).toHaveBeenCalledWith({
-      groupId: GROUP,
-      coordinatorType: COORDINATOR_TYPES.GROUP,
-      guard: fence.guard,
-    })
-  })
-
-  test('sends no guard at all when no lifecycle asks', async () => {
-    const { cluster, broker } = createFencedCluster(NODE_ONE, found)
-
-    await cluster.findGroupCoordinator({ groupId: GROUP })
-
-    const [request] = broker.findGroupCoordinator.mock.calls[0]
-    expect(request).toEqual({ groupId: GROUP, coordinatorType: COORDINATOR_TYPES.GROUP })
-    expect(Object.keys(request)).not.toContain('guard')
+    expect(broker.findGroupCoordinator).not.toHaveBeenCalled()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
   })
 
   test('an answer that arrives after the lifecycle closed is neither installed nor used', async () => {

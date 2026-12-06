@@ -1,4 +1,5 @@
 const Broker = require('../broker')
+const createRetry = require('../retry')
 const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOptions')
 const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/deadline')
 const {
@@ -300,36 +301,51 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
+   * Returns the current binding of `(coordinatorType, key)` without creating a slot or a lease.
+   * @param {object} params
+   * @param {number} [params.coordinatorType=0]
+   * @param {string} params.key
+   * @returns {object|null} the active binding of the current lifecycle, or null
+   */
+  currentBinding({ coordinatorType = COORDINATOR_TYPES.GROUP, key }) {
+    const binding = this.slots.get(`${coordinatorType}:${key}`)?.binding
+    if (!binding || !binding.active || binding.lifecycle !== this.lifecycle) return null
+    return binding
+  }
+
+  /**
    * Resolves a validated, connected coordinator binding for `lease`. Coalesces same-key lookups
    * when `force` is false; when `force` is true, starts a fresh shared discovery attempt that
    * becomes current once its physical `FindCoordinator` frame commits to the socket.
+   *
+   * A kept binding whose connection dropped is not reconnected on its own: the lookup discovers
+   * again, so a coordinator that moved while disconnected is found instead of failing the caller,
+   * and an answer naming the same destination keeps the binding. Discovery makes at most one
+   * transport setup try; a setup failure rejects unchanged so the caller's own retry policy
+   * decides when to try again.
    * @param {object} lease
    * @param {object} [options]
    * @param {boolean} [options.force=false]
    * @param {import('../producer/generation')} [options.fence]
    * @param {() => Error|null} [options.guard]
+   * @param {number} [options.maxRetryTime] caps the discovery backoff of an attempt this call
+   *   starts (a call that joins a running attempt keeps that attempt's pacing)
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
-  async resolve(lease, { force = false, fence, guard } = {}) {
+  async resolve(lease, { force = false, fence, guard, maxRetryTime } = {}) {
     const callerGuard = composeGuards(fenceGuardOf(fence), guard)
     this.assertLeaseActive(lease, { fence, guard: callerGuard })
     const { slot } = lease
 
     if (!force) {
       const existing = slot.binding
-      if (existing && existing.active && !existing.transport.retired) {
-        if (existing.transport.broker.isConnected()) {
-          return existing
-        }
-        await this.waitForShared(this.ensureBindingConnected(slot, existing), {
-          lease,
-          binding: existing,
-          fence,
-          guard: callerGuard,
-        })
-        if (slot.binding === existing && existing.active && !existing.transport.retired) {
-          return existing
-        }
+      if (
+        existing &&
+        existing.active &&
+        !existing.transport.retired &&
+        existing.transport.broker.isConnected()
+      ) {
+        return existing
       }
 
       const inflight = isEligibleAttempt(slot.writtenAttempt)
@@ -359,6 +375,7 @@ module.exports = class CoordinatorRegistry {
       supersededBy: null,
       activeProbe: null,
       delayCancelers: new Set(),
+      retrier: this.discoveryRetrier(maxRetryTime),
       promise: null,
     }
 
@@ -723,7 +740,7 @@ module.exports = class CoordinatorRegistry {
     }
 
     try {
-      return await this.cluster.retryFor()(async (bail, retryCount, retryTime) => {
+      return await attempt.retrier(async (bail, retryCount, retryTime) => {
         if (attempt.supersededBy) {
           return await this.followWinner(attempt)
         }
@@ -767,7 +784,8 @@ module.exports = class CoordinatorRegistry {
             if (attempt.supersededBy) {
               return await this.followWinner(attempt)
             }
-            throw setupError
+            // One setup try per caller attempt: the caller's retry policy owns the next one.
+            return bail(setupError)
           }
 
           if (attempt.supersededBy) {
@@ -863,7 +881,7 @@ module.exports = class CoordinatorRegistry {
       if (attempt.supersededBy || attempt.cancelled) {
         return ABORTED
       }
-      return await this.cluster.retryFor()(async (bail, retryCount, retryTime) => {
+      return await attempt.retrier(async (bail, retryCount, retryTime) => {
         try {
           if (attempt.supersededBy || attempt.cancelled) {
             return ABORTED
@@ -1103,8 +1121,57 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
-   * Synchronously acquires or creates a width-1 coordinator physical transport for
-   * `(roleSpace, nodeId, host, port, securityContext)`.
+   * The retrier of one discovery attempt: the client's retry policy, with its backoff capped at
+   * `maxRetryTime` when the starting caller paces its own retries (the consumer-protocol
+   * heartbeat, as Java caps FindCoordinator retries at `retry.backoff.max.ms`).
+   * @private
+   * @param {number} [maxRetryTime]
+   * @returns {Function} retrier
+   */
+  discoveryRetrier(maxRetryTime) {
+    if (maxRetryTime == null) return this.cluster.retryFor()
+    const options = this.cluster.retryOptions ?? {}
+    const configured = options.maxRetryTime ?? createRetry.defaults.maxRetryTime
+    const cap = Math.min(configured, maxRetryTime)
+    return createRetry({
+      ...options,
+      maxRetryTime: cap,
+      initialRetryTime: Math.min(
+        options.initialRetryTime ?? createRetry.defaults.initialRetryTime,
+        cap
+      ),
+    })
+  }
+
+  /**
+   * Leases an ordinary-role transport addressed to one broker, for direct calls of a public
+   * coordinator Broker whose destination has no matching ordinary table entry. Overlapping calls
+   * to one destination share it; the last release retires it. Never published into ordinary
+   * membership, and revoked with the lifecycle on disconnect or rebootstrap.
+   * @param {{ nodeId: number, host: string, port: number }} destination
+   * @returns {{ broker: Broker, ready: () => Promise<void>, release: () => void }}
+   */
+  acquireDirect({ nodeId, host, port }) {
+    const transport = this.acquireTransport({ roleSpace: 'direct', nodeId, host, port })
+    const ref = {}
+    transport.refs.add(ref)
+    let released = false
+    return {
+      broker: transport.broker,
+      ready: () => this.ensureTransportConnected(transport),
+      release: () => {
+        if (released) return
+        released = true
+        transport.refs.delete(ref)
+        if (transport.refs.size === 0) this.retireTransport(transport)
+      },
+    }
+  }
+
+  /**
+   * Synchronously acquires or creates a physical transport for
+   * `(roleSpace, nodeId, host, port, securityContext)`: width-1 coordinator role for coordinator
+   * role spaces, width-2 ordinary role for the `direct` space.
    * @private
    */
   acquireTransport({ roleSpace, nodeId, host, port }) {
@@ -1114,12 +1181,13 @@ module.exports = class CoordinatorRegistry {
       return existing
     }
 
+    const direct = roleSpace === 'direct'
     const brokerPool = this.cluster.brokerPool
     const pool = this.cluster.connectionPoolBuilder.buildAddressed({
       host,
       port,
-      role: 'coordinator',
-      poolSize: 1,
+      role: direct ? 'ordinary' : 'coordinator',
+      poolSize: direct ? 2 : 1,
       authenticationBlackout: brokerPool.authenticationBlackout,
       authenticationTimeout: brokerPool.authenticationTimeout,
     })
@@ -1228,7 +1296,14 @@ module.exports = class CoordinatorRegistry {
         }
       } catch (error) {
         if (!isIllegalSaslState(error)) throw error
-        await transport.broker.disconnect()
+        try {
+          await transport.broker.disconnect()
+        } catch (closeError) {
+          this.logger.debug('Dropping a coordinator connection after ILLEGAL_SASL_STATE failed', {
+            broker: `${transport.host}:${transport.port}`,
+            error: closeError?.message ?? String(closeError),
+          })
+        }
         throw illegalSaslStateFailure(error)
       } finally {
         if (transport.connectPromise === connectPromise) {

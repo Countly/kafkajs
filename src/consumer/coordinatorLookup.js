@@ -185,9 +185,10 @@ class CoordinatorLookup {
    * @param {import('../producer/generation')|import('./groupProtocol/interface').ConsumerOperation} [options.fence]
    * @param {() => Error|null} [options.guard]
    * @param {AbortSignal} [options.signal]
+   * @param {number} [options.maxRetryTime] caps the backoff of a discovery this call starts
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
-  async resolve({ force = false, fence, guard, signal } = {}) {
+  async resolve({ force = false, fence, guard, signal, maxRetryTime } = {}) {
     const baseFence = fence ?? this.#unfenced
     const adapted = adaptWaiterFence(baseFence, signal)
     const composedGuard = composeGuards(adapted.guard, guard)
@@ -202,6 +203,7 @@ class CoordinatorLookup {
         force,
         fence: adapted.fence,
         guard: composedGuard,
+        ...(maxRetryTime != null && { maxRetryTime }),
       })
     } finally {
       adapted.cleanup()
