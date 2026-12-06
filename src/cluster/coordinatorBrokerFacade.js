@@ -85,6 +85,8 @@ class CoordinatorBroker {
   #lifecycle
   /** @type {object|null} the lease an explicit `connect()` holds */
   #lease = null
+  /** @type {object|undefined} the ApiVersions ranges of the last binding this facade used */
+  #versions
 
   /**
    * @param {object} options
@@ -112,12 +114,23 @@ class CoordinatorBroker {
    * @returns {boolean}
    */
   isConnected() {
-    if (this.#registry.lifecycle !== this.#lifecycle) return false
-    const binding = this.#registry.currentBinding({
-      coordinatorType: this.#coordinatorType,
-      key: this.#key,
-    })
+    const binding = this.#currentBinding()
     return Boolean(binding && !binding.transport.retired && binding.transport.broker.isConnected())
+  }
+
+  /**
+   * The ApiVersions ranges by API key, as `Broker#versions`: those the key's current coordinator
+   * connection negotiated, else those of the last binding this facade used (a lookup always
+   * negotiated them), else those the ordinary broker of `nodeId` negotiated. Undefined only when
+   * none of them is known.
+   * @returns {object|undefined}
+   */
+  get versions() {
+    return (
+      this.#currentBinding()?.transport.broker.versions ??
+      this.#versions ??
+      this.#cluster.brokerPool.brokers[this.nodeId]?.versions
+    )
   }
 
   /**
@@ -213,6 +226,15 @@ class CoordinatorBroker {
     }
   }
 
+  /** @returns {object|null} the key's binding in the lookup's lifecycle, or null */
+  #currentBinding() {
+    if (this.#registry.lifecycle !== this.#lifecycle) return null
+    return this.#registry.currentBinding({
+      coordinatorType: this.#coordinatorType,
+      key: this.#key,
+    })
+  }
+
   /** @returns {void} */
   #assertCurrent() {
     if (this.#registry.lifecycle !== this.#lifecycle) {
@@ -232,7 +254,8 @@ class CoordinatorBroker {
     this.nodeId = binding.nodeId
     this.host = binding.host
     this.port = binding.port
-    const { finalizedFeatures, finalizedFeaturesEpoch } = binding.transport.broker
+    const { versions, finalizedFeatures, finalizedFeaturesEpoch } = binding.transport.broker
+    this.#versions = versions ?? this.#versions
     this.finalizedFeatures = { ...finalizedFeatures }
     this.finalizedFeaturesEpoch = finalizedFeaturesEpoch
   }

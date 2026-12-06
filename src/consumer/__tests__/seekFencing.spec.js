@@ -2434,9 +2434,10 @@ describe.each(['classic', 'consumer'])('a seek, %s protocol', (protocol) => {
       { onWrite }
     )
 
-    // The coordinator connection installs its own internal write hook, never the string-keyed one.
+    // The connection installs its own write-time framing hook, never the string-keyed one.
     const commits = write.mock.calls.filter(([request]) => request.entry.apiName === 'OffsetCommit')
     expect(commits).toHaveLength(1)
+    expect(typeof commits[0][0].onWrite).toBe('function')
     expect(commits[0][0].onWrite).not.toBe(onWrite)
     expect(onWrite).not.toHaveBeenCalled()
     expect(scenario.committed[0]).toBe('3')

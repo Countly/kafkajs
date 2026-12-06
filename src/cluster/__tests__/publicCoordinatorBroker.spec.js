@@ -2,6 +2,8 @@ const Cluster = require('../index')
 const Broker = require('../../broker')
 const CoordinatorBroker = require('../coordinatorBrokerFacade')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const apiKeys = require('../../protocol/requests/apiKeys')
+const { requests, selectVersion } = require('../../protocol/requests')
 const { KafkaJSConnectionError, KafkaJSGroupCoordinatorNotFound } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -107,6 +109,8 @@ const COORDINATOR_ROUTED = [
   'describeTransactions',
 ]
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 const flushMicrotasks = async (turns = 6) => {
   for (let i = 0; i < turns; i += 1) {
     await new Promise((resolve) => setImmediate(resolve))
@@ -156,7 +160,7 @@ const createScripted = (route) => {
   return scripted
 }
 
-const createTestCluster = (scripted) =>
+const createTestCluster = (scripted, options = {}) =>
   new Cluster({
     brokers: [`${HOST}:9092`],
     clientId: 'public-coordinator-broker-test',
@@ -174,6 +178,7 @@ const createTestCluster = (scripted) =>
     sasl: null,
     ssl: null,
     instrumentationEmitter: null,
+    ...options,
   })
 
 const heartbeatOf = (scripted, groupId) =>
@@ -187,9 +192,9 @@ const requestsOf = (scripted, name) => scripted.requests().filter(({ api }) => a
 describe('Cluster > public coordinator Broker', () => {
   const clusters = []
 
-  const start = async (route) => {
+  const start = async (route, options) => {
     const scripted = createScripted(route)
-    const cluster = createTestCluster(scripted)
+    const cluster = createTestCluster(scripted, options)
     clusters.push(cluster)
     await cluster.connect()
     await cluster.refreshMetadata()
@@ -502,6 +507,110 @@ describe('Cluster > public coordinator Broker', () => {
     expect(saved.isConnected()).toBe(false)
     await expect(saved.disconnect()).resolves.toBeUndefined()
     expect(scripted.requests()).toHaveLength(written)
+  })
+
+  test('a coordinator setup the broker closes under ApiVersions is retried: the lookup resolves on the second discovery', async () => {
+    const { scripted, cluster } = await start(() => ({ nodeId: 2, port: 9093 }), {
+      retry: { retries: 1, initialRetryTime: 1 },
+    })
+    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
+
+    const lookup = cluster.findGroupCoordinator({ groupId: GROUP_G })
+    const held = await setup.arrived()
+    scripted.brokerDisconnect(2, held.generation)
+
+    expect(await lookup).toMatchObject({ nodeId: 2, port: 9093 })
+    expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(2)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(2)
+  })
+
+  test('a coordinator setup whose ApiVersions request times out is retried: the lookup resolves on the second discovery', async () => {
+    const { scripted, cluster } = await start(() => ({ nodeId: 2, port: 9093 }), {
+      retry: { retries: 1, initialRetryTime: 1 },
+      requestTimeout: 100,
+      enforceRequestTimeout: true,
+    })
+    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
+
+    const lookup = cluster.findGroupCoordinator({ groupId: GROUP_G })
+    await setup.arrived()
+
+    expect(await lookup).toMatchObject({ nodeId: 2, port: 9093 })
+    expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(2)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(2)
+  })
+
+  test('a lookup a cluster disconnect cancels rejects once and opens no socket and sends no request afterwards', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }), {
+      retry: { retries: 1, initialRetryTime: 1 },
+    })
+    const gate = scripted.schedule.hold({ api: 'FindCoordinator' })
+    const outcome = cluster.findGroupCoordinator({ groupId: GROUP_G }).then(
+      () => null,
+      (error) => error
+    )
+    await gate.arrived()
+
+    await cluster.disconnect({ drainTimeout: 0 })
+    const sockets = scripted.sockets().length
+    const written = scripted.requests().length
+    gate.release()
+
+    expect(await outcome).toBeInstanceOf(KafkaJSConnectionError)
+    await sleep(50)
+    await flushMicrotasks()
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(scripted.requests()).toHaveLength(written)
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+  })
+
+  test('a lookup whose retry backoff a cluster disconnect overtakes rejects without another discovery', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 2, port: 9093 }), {
+      retry: { retries: 1, initialRetryTime: 300, factor: 0 },
+    })
+    const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 2 })
+    const outcome = cluster.findGroupCoordinator({ groupId: GROUP_G }).then(
+      () => null,
+      (error) => error
+    )
+    const held = await setup.arrived()
+    scripted.brokerDisconnect(2, held.generation)
+    await sleep(50)
+    expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(1)
+
+    await cluster.disconnect({ drainTimeout: 0 })
+    const sockets = scripted.sockets().length
+    const written = scripted.requests().length
+
+    const error = await outcome
+    expect(error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(error.message).toMatch(/disconnected while looking up the coordinator of "group-G"/)
+    await flushMicrotasks()
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(scripted.requests()).toHaveLength(written)
+    expect(registry.slots.size).toBe(0)
+  })
+
+  test('a looked-up Broker reports the versions its coordinator connection negotiated, after a request and after connect()', async () => {
+    const { cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    const describeGroupsVersion = (broker) =>
+      selectVersion(broker.versions, apiKeys.DescribeGroups, requests.DescribeGroups)
+    expect(saved.versions[apiKeys.FindCoordinator]).toMatchObject({
+      maxVersion: expect.any(Number),
+    })
+
+    await saved.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'g' })
+    expect(registry.currentBinding({ key: GROUP_G })).toBeNull()
+    expect(saved.versions[apiKeys.Heartbeat]).toMatchObject({ maxVersion: expect.any(Number) })
+    expect(describeGroupsVersion(saved)).toEqual(expect.any(Number))
+
+    await saved.connect()
+    const binding = registry.currentBinding({ key: GROUP_G })
+    expect(saved.versions).toBe(binding.transport.broker.versions)
+    expect(describeGroupsVersion(saved)).toEqual(expect.any(Number))
+    await saved.disconnect()
   })
 
   test('a listed node id whose answered port changed is reached on a short-lived connection, not the ordinary broker', async () => {

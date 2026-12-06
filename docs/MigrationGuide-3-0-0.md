@@ -1808,9 +1808,13 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   2.2.4 it returned the broker table's own, connected `Broker` for the coordinator's node id and
   added that node to the table. In 3.0.0 (for a custom partition assigner, or any code that
   reaches the `Cluster`) it returns a coordinator Broker that belongs to the caller. It has every
-  Broker request method, `nodeId`, `host`, `port`, `finalizedFeatures`, `connect()`,
-  `disconnect()` and `isConnected()`, but it is not `instanceof Broker` and has no `versions` or
-  `brokerAddress`. Group, share-group and transaction requests (`heartbeat`, `joinGroup`,
+  Broker request method, `nodeId`, `host`, `port`, `versions` (the API version ranges the
+  coordinator connection negotiated), `finalizedFeatures`, `connect()`, `disconnect()` and
+  `isConnected()`, but it is not `instanceof Broker` and has no `brokerAddress`. `isConnected()`
+  is true while the key's coordinator connection is up, whoever holds it (the consumer, a
+  transactional producer, or this Broker after `connect()`). The lookup retries a retriable
+  failure (a connection refused, reset, closed or timed out during setup) under the client's
+  `retry` settings, and rejects at once when the cluster disconnects meanwhile. Group, share-group and transaction requests (`heartbeat`, `joinGroup`,
   `offsetCommit`, `offsetFetch`, `describeGroups`, `endTxn` and the rest) go to the key's
   current coordinator. When nothing else in the client holds a connection to it, each such request
   costs one `FindCoordinator` and one connection that is opened, set up (ApiVersions, SASL) and

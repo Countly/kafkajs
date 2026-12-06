@@ -8,7 +8,7 @@ const MetadataCache = require('./metadataCache')
 const { joinDeadlineError, isFatalTopicError } = require('../consumer/rebalanceErrorContract')
 const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
-const { isConnectionFailure, isIllegalSaslState } = require('../network/connectionFailure')
+const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
 const createRetry = require('../retry')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
 const BootstrapResolution = require('./bootstrapResolution')
@@ -1741,7 +1741,10 @@ module.exports = class Cluster {
    * The broker coordinating a group or a transactional id, resolved once FindCoordinator answered
    * with a valid destination and a connection to it was set up. The coordinator is reached at
    * the address it was answered with, as the Java client reaches it, and is never added to the
-   * ordinary broker table. A failed setup is retried under the client's retry policy.
+   * ordinary broker table. A retriable failure (a setup that was refused, reset, closed or timed
+   * out) is retried under the client's retry policy; a discovery that spent its own retries or was
+   * refused is not. A lookup the cluster's disconnect or rebootstrap overtakes rejects at once and
+   * starts no further work.
    *
    * The returned Broker belongs to the caller and holds no connection of its own: each group or
    * transaction request takes the coordinator for its duration (and may discover it again), other
@@ -1757,11 +1760,21 @@ module.exports = class Cluster {
    *   close ends the retries, and an answer that arrives after it is not used
    * @returns {Promise<import("../../types").Broker>}
    * @throws {KafkaJSNumberOfRetriesExceeded} when setup kept failing through the retries
+   * @throws {KafkaJSConnectionError} when the cluster disconnected or rebootstrapped meanwhile
    * @throws {Error} the discovery failure, or the lifecycle's close error
    */
   async findGroupCoordinator({ groupId, coordinatorType = COORDINATOR_TYPES.GROUP, fence }) {
     const registry = this.coordinatorRegistry
+    const lifecycle = registry.lifecycle
+    const ended = () =>
+      registry.lifecycle !== lifecycle
+        ? new KafkaJSConnectionError(
+            `The cluster disconnected while looking up the coordinator of "${groupId}"`
+          )
+        : null
     return this.retryFor(fence)(async (bail) => {
+      const before = ended()
+      if (before) return bail(before)
       const lease = registry.acquireLease({ coordinatorType, key: groupId })
       try {
         const binding = await registry.resolve(lease, { fence })
@@ -1775,7 +1788,8 @@ module.exports = class Cluster {
       } catch (e) {
         fence?.check()
         checked(null)
-        if (isConnectionFailure(e) || isIllegalSaslState(e) || e.code === 'ECONNREFUSED') throw e
+        if (ended()) return bail(e)
+        if (isRetriableSetupFailure(e)) throw e
         bail(e)
       } finally {
         lease.release()

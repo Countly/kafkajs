@@ -1,6 +1,7 @@
 const createRetry = require('../../retry')
 const handlerContext = require('../../consumer/handlerContext')
 const { ON_WRITE } = require('../../broker/privateOptions')
+const { isRetriableSetupFailure } = require('../../network/connectionFailure')
 const {
   KafkaJSBrokerNotFound,
   KafkaJSCommitFailedError,
@@ -1431,7 +1432,7 @@ const createEosManager = ({
                   groupCoordinator = await marked(group.find(generation))
                 } catch (e) {
                   generation?.check()
-                  if (e.retriable) throw e
+                  if (isRetriableSetupFailure(e)) throw e
                   return bail(e)
                 }
               }

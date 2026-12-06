@@ -5,6 +5,7 @@ const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/d
 const {
   isConnectionFailure,
   isIllegalSaslState,
+  isRetriableSetupFailure,
   illegalSaslStateFailure,
 } = require('../network/connectionFailure')
 const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
@@ -847,12 +848,7 @@ module.exports = class CoordinatorRegistry {
             throw error
           }
 
-          if (
-            error?.name !== 'KafkaJSGroupCoordinatorNotFound' &&
-            (error?.code === 'ECONNREFUSED' || error?.retriable === true)
-          ) {
-            throw error
-          }
+          if (isRetriableSetupFailure(error)) throw error
 
           return bail(error)
         }
