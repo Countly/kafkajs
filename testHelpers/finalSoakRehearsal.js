@@ -400,8 +400,13 @@ function holdAtRealRate(file) {
     const release = () => {
       if (--depth === 0) mark('e')
     }
-    Promise.resolve(work).then(release, release)
-    return hold.call(this, work)
+    // Work given as a function starts only after the begin mark has landed, so no process it
+    // commands can read the clock before it knows of the hold.
+    return hold.call(this, () => {
+      const running = new Promise((resolve) => resolve(typeof work === 'function' ? work() : work))
+      running.then(release, release)
+      return running
+    })
   }
 }
 const {

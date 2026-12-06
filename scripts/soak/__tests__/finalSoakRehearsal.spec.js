@@ -375,6 +375,44 @@ describe('final soak rehearsal', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }, 30000)
+
+  test('held work given as a function starts only after the hold ledger holds its begin mark, and the end mark follows its settling', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'final-soak-hold-order-'))
+    const ledger = path.join(dir, 'holds')
+    const script = `
+      const fs = require('node:fs')
+      const { Scheduler } = require('./scripts/soak/finalSoakScheduler')
+      const marks = () => fs.readFileSync(${JSON.stringify(ledger)}, 'utf8').split('\\n').filter(Boolean).map((l) => l[0])
+      ;(async () => {
+        const scheduler = new Scheduler({ clock: null, perform: async () => {} })
+        let atStart = null
+        scheduler.hold(async () => { atStart = marks() })
+        await scheduler.quietSettled()
+        await new Promise((resolve) => setImmediate(resolve))
+        process.stdout.write(JSON.stringify({ atStart, end: marks() }))
+      })().catch((e) => { process.stdout.write(JSON.stringify({ error: e.message })) })
+    `
+    try {
+      const run = spawnSync(process.execPath, ['-e', script], {
+        cwd: ROOT,
+        env: {
+          PATH: process.env.PATH,
+          KAFKA_BROKERS: BROKERS,
+          NODE_OPTIONS: `--require ${PRELOAD}`,
+          FINAL_SOAK_REHEARSAL_WARP: String(WARP),
+          FINAL_SOAK_REHEARSAL_ANCHOR: String(process.hrtime.bigint()),
+          FINAL_SOAK_REHEARSAL_HOLDS: ledger,
+        },
+        encoding: 'utf8',
+      })
+      expect([run.stderr, JSON.parse(run.stdout)]).toEqual([
+        '',
+        { atStart: ['b'], end: ['b', 'e'] },
+      ])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30000)
 })
 
 describe('final soak rehearsal heap snapshots', () => {

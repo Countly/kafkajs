@@ -30,20 +30,14 @@ const Encoder = require('../../encoder')
 
 const SEPARATOR = '\u0001' // SOH - Start Of Header ASCII
 
+/**
+ * @param {Object<string, string>|null|undefined} extensions already-validated extensions
+ * @returns {string} the own entries as `key=value`, separated by SOH
+ */
 function formatExtensions(extensions) {
-  let msg = ''
-
-  if (extensions == null) {
-    return msg
-  }
-
-  let prefix = ''
-  for (const k in extensions) {
-    msg += `${prefix}${k}=${extensions[k]}`
-    prefix = SEPARATOR
-  }
-
-  return msg
+  return Object.entries(extensions ?? {})
+    .map(([key, value]) => `${key}=${value}`)
+    .join(SEPARATOR)
 }
 
 /**
