@@ -216,7 +216,7 @@ describe('Consumer > teardown over real coordinator connections', () => {
 
     expect(closedAfter).toBeGreaterThanOrEqual(REQUEST_TIMEOUT - 100)
     expect(closedAfter).toBeLessThanOrEqual(REQUEST_TIMEOUT + RESTART_SLACK_MS)
-    expect(await commit).toBeInstanceOf(KafkaJSConnectionError)
+    expect(await commit).toMatchObject({ type: 'CONSUMER_STOPPING', retriable: false })
     const warnings = lines.filter(({ log }) => log.message.startsWith('Disconnecting with'))
     expect(warnings).toHaveLength(1)
     expect(warnings[0].log).toMatchObject({
