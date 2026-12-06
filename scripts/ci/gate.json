@@ -3440,6 +3440,8 @@
         "src/admin/__tests__/deadlineScopes.spec.js \u203a admin invocation scopes waitForOf rejects with the timeout message without polling when the first poll is due only at maxWait",
         "src/admin/__tests__/deadlineScopes.spec.js \u203a admin invocation scopes waitForOf without an invocation it polls with the plain waiter",
         "src/admin/__tests__/deadlineScopes.spec.js \u203a admin invocation scopes withConsumerOperation routes the scope sleep and counted retry to the consumer operation",
+        "src/admin/__tests__/deadlineScopes.spec.js › admin invocation scopes withDiscoveryScope a failure of the work with no refusal rejects with that same error",
+        "src/admin/__tests__/deadlineScopes.spec.js › admin invocation scopes withDiscoveryScope a refusal that arrives before the work fails rejects with the refusal instead",
         "src/admin/__tests__/deadlineScopes.spec.js \u203a admin invocation scopes wrapAdmin refuses a surface that lacks a declared operation",
         "src/admin/__tests__/deadlineScopes.spec.js \u203a admin invocation scopes wrapAdmin without a lifecycle it runs each call under its own budget",
         "src/admin/__tests__/delegationTokenEdges.spec.js \u203a delegation token edges a retriable failure to reach a broker is retried",
