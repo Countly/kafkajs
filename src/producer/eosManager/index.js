@@ -1421,9 +1421,20 @@ const createEosManager = ({
 
           const group = coordinators.group(groupId)
           try {
-            let groupCoordinator = await marked(group.find(generation))
-            generation?.check()
+            let groupCoordinator = null
             await retrierFor(generation)(async (bail, retryCount, retryTime) => {
+              generation?.check()
+              if (!groupCoordinator?.current) {
+                // A retriable lookup failure (a reset coordinator setup) takes this retry; a
+                // spent or refused discovery rejects as it is, so the budgets do not nest.
+                try {
+                  groupCoordinator = await marked(group.find(generation))
+                } catch (e) {
+                  generation?.check()
+                  if (e.retriable) throw e
+                  return bail(e)
+                }
+              }
               try {
                 generation?.check()
                 const changed = topicIdRefusal(captured)
@@ -1453,12 +1464,8 @@ const createEosManager = ({
                     retryCount,
                     retryTime,
                   })
-                  if (
-                    category === 'refreshRetriable' ||
-                    e.code === 'ECONNREFUSED' ||
-                    !groupCoordinator.current
-                  ) {
-                    groupCoordinator = await marked(group.find(generation))
+                  if (category === 'refreshRetriable' || e.code === 'ECONNREFUSED') {
+                    groupCoordinator = null
                   }
                   if (e.type === 'UNKNOWN_TOPIC_ID') {
                     await refreshWithoutCreating(generation)

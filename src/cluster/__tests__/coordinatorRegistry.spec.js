@@ -615,13 +615,13 @@ describe('Cluster > CoordinatorRegistry', () => {
     ).toHaveLength(1)
 
     // Now simulate coordinator setup failure (node 2 down) — ordinary broker 2 must NOT be removed
-    // or retired, and rebootstrap must NOT fire.
+    // or retired, and rebootstrap must NOT fire. Discovery makes one setup try and rejects with it.
     leaseH.release()
     await flushMicrotasks()
     const recoveriesBefore = cluster.brokerPool.recoveries
     scripted.down(2)
     await expect(cluster.resolveCoordinator(leaseG, { force: true })).rejects.toBeInstanceOf(
-      KafkaJSNumberOfRetriesExceeded
+      KafkaJSConnectionError
     )
     expect(cluster.brokerPool.hasNode(2)).toBe(true)
     expect(ordinaryBroker2.retired).toBe(false)
@@ -1029,6 +1029,7 @@ describe('Cluster > CoordinatorRegistry', () => {
       settled: false,
       supersededBy: null,
       activeProbe: null,
+      retrier: seedClusterRaw.retryFor(),
     }
     const rawPromise = seedClusterRaw.coordinatorRegistry.discoverMetadata(rawAttempt, {
       attemptGuard: () => null,
@@ -2806,6 +2807,7 @@ describe('Cluster > CoordinatorRegistry', () => {
       settled: false,
       supersededBy: null,
       activeProbe: null,
+      retrier: rawCluster.retryFor(),
     }
     const rawErr = await rawCluster.coordinatorRegistry
       .discoverMetadata(rawAttempt, {
@@ -3356,9 +3358,21 @@ describe('Cluster > CoordinatorRegistry', () => {
     leaseSup.release()
     await jest.advanceTimersByTimeAsync(10)
 
-    // 3) Outer retry backoff timer (failed coordinator transport setup) is cancelled immediately on disconnect.
+    // 3) A failed coordinator transport setup schedules no backoff: the attempt rejects at once and
+    //    the caller's retry policy owns the next try.
     scripted.down(101)
     mode = 'down-transport'
+    const leaseSetup = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const resolveSetup = cluster.resolveCoordinator(leaseSetup).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    expect(await resolveSetup).toBeInstanceOf(KafkaJSConnectionError)
+    expect(leaseSetup.slot.activeAttempts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    leaseSetup.release()
+    await jest.advanceTimersByTimeAsync(10)
+
+    // 4) A discovery backoff timer is cancelled immediately on disconnect.
+    mode = 'not-available'
     const leaseOuter = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const resolveOuter = cluster.resolveCoordinator(leaseOuter).catch((e) => e)
     await jest.advanceTimersByTimeAsync(10)

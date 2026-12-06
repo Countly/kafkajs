@@ -1068,7 +1068,7 @@ describe('Consumer > coordinator membership lease', () => {
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
 
-  test('Rediscovers a moved coordinator after a failed reconnect without a prior NOT_COORDINATOR', async () => {
+  test('Rediscovers a moved coordinator after its connection dropped, without a reconnect to the old port or a NOT_COORDINATOR', async () => {
     enableFakeTimers()
     const scripted = groupScript(createScriptedCluster({ nodes: NODES }), {
       coordinator: 1,
@@ -1121,16 +1121,13 @@ describe('Consumer > coordinator membership lease', () => {
     scripted.down(1)
     destination = { nodeId: 1, host: '127.0.0.1', port: 19092 }
 
-    // First heartbeat fails to reconnect to the dead old port and invalidates that exact binding.
-    await jest.advanceTimersByTimeAsync(100)
-    await expect(
-      drive(protocol.heartbeat({ interval: 50 }), 'failed reconnect on dead port 9092')
-    ).rejects.toThrow()
-    expect(lookup.currentBinding).toBeNull()
-
-    // Next heartbeat rediscovers port 19092 via node 2 and succeeds without ever seeing NOT_COORDINATOR.
+    // The dropped binding is not redialled: the next heartbeat looks the coordinator up again and
+    // succeeds on port 19092 without ever seeing NOT_COORDINATOR.
+    const dialsToOldPort = scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })
     await jest.advanceTimersByTimeAsync(100)
     await drive(protocol.heartbeat({ interval: 50 }), 'heartbeat on rediscovered port 19092')
+    expect(scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })).toBe(dialsToOldPort)
+    expect(oldBinding.active).toBe(false)
     expect(lookup.currentBinding?.port).toBe(19092)
     expect(
       scripted.requests().filter(({ api, node }) => api === 'Heartbeat' && node === 101)

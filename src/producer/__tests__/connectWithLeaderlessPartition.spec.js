@@ -1,6 +1,7 @@
 const createProducer = require('../index')
 const Cluster = require('../../cluster')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const {
   requests: { Metadata },
 } = require('../../protocol/requests')
@@ -119,13 +120,15 @@ const createCluster = () => {
         return this.disconnect()
       },
       metadata: (topics = []) => answer('Metadata', { topics }, () => answerMetadata(topics)),
-      findGroupCoordinator: ({ groupId, coordinatorType }) =>
+      findGroupCoordinator: ({ groupId, coordinatorType, [ON_WRITE]: onWrite }) =>
         answer('FindCoordinator', { groupId, coordinatorType }, () => {
           if (failure() && failure().times > 0) {
             failure().times -= 1
             throw failure().error
           }
 
+          // Like Broker: the write hook runs before the frame is written, its commit after.
+          onWrite?.()?.()
           const { nodeId, host, port } = control.coordinator
           return { coordinator: { nodeId, host, port } }
         }),

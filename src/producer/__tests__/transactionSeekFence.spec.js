@@ -11,11 +11,7 @@ const {
   until,
 } = require('../../consumer/__tests__/fixtures/closeRig')
 const TransactionOffsets = require('../state/transactionOffsets')
-const {
-  KafkaJSConnectionError,
-  KafkaJSTransactionAbortableError,
-  KafkaJSCommitFailedError,
-} = require('../../errors')
+const { KafkaJSTransactionAbortableError, KafkaJSCommitFailedError } = require('../../errors')
 
 /**
  * Runs work inside one consumer handler's async context: the handler serves queued work until
@@ -524,9 +520,8 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     await input.handler.run(() =>
       transaction.sendOffsets({ consumerGroupId: GROUP, topics: offsetsOf([0, '1']) })
     )
-    // The kept coordinator connection drops and the redial of that very connection fails before
-    // any EndTxn is written, so the commit looks its coordinator up again. Other connections to
-    // the node are untouched.
+    // The kept coordinator connection drops before any EndTxn is written, so the commit looks its
+    // coordinator up again without first redialling the dropped connection.
     const { cluster } = input.rig
     const { node, generation } = cluster
       .requests()
@@ -534,17 +529,14 @@ describe.each(['tv1', 'tv2'])('Producer > transactional seek fence (%s)', (profi
     const connect = Broker.prototype.connect
     let redials = 0
     jest.spyOn(Broker.prototype, 'connect').mockImplementation(function (...args) {
-      if (this !== coordinator) return connect.apply(this, args)
-      redials += 1
-      return Promise.reject(
-        new KafkaJSConnectionError('Connection error: read ECONNRESET', { code: 'ECONNRESET' })
-      )
+      if (this === coordinator) redials += 1
+      return connect.apply(this, args)
     })
     cluster.clientLoss(node, generation)
     const lookup = holdAnswer(cluster, 'FindCoordinator')
     const committed = transaction.commit().catch((e) => e)
     await lookup.arrived
-    expect(redials).toBe(1)
+    expect(redials).toBe(0)
     seekBack(input.consumer)
     lookup.release()
 

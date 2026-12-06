@@ -128,14 +128,17 @@ describe('Cluster > findGroupCoordinator', () => {
     expect(cluster.brokerPool.getNodeIds().sort()).toEqual(['1', '2'])
   })
 
+  // The coordinator is a node Metadata does not list, so its port counts only coordinator setup
+  // dials, never an ordinary FindCoordinator peer.
   test('retries a refused coordinator setup under the client retry policy, one setup try per attempt', async () => {
+    destination = { nodeId: 101, port: 19092 }
     const cluster = await start({ retries: 1 })
-    const dialsBefore = scripted.socketsOpenedTo({ host: HOST, port: 9093 })
-    scripted.down(2)
+    const dialsBefore = scripted.socketsOpenedTo({ host: HOST, port: 19092 })
+    scripted.down(101)
     let answers = 0
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
       answers += 1
-      if (answers === 2) scripted.up(2)
+      if (answers === 2) scripted.up(101)
       return {
         throttleTime: 0,
         coordinators: [
@@ -146,22 +149,23 @@ describe('Cluster > findGroupCoordinator', () => {
 
     const broker = await cluster.findGroupCoordinator({ groupId: GROUP })
 
-    expect(broker).toMatchObject({ nodeId: 2, port: 9093 })
+    expect(broker).toMatchObject({ nodeId: 101, port: 19092 })
     expect(findCoordinatorRequests()).toHaveLength(2)
-    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(dialsBefore + 2)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 19092 })).toBe(dialsBefore + 2)
   })
 
   test('a coordinator that stays refused spends the retries with one FindCoordinator and one setup try each', async () => {
+    destination = { nodeId: 101, port: 19092 }
     const cluster = await start({ retries: 2 })
-    const dialsBefore = scripted.socketsOpenedTo({ host: HOST, port: 9093 })
-    scripted.down(2)
+    const dialsBefore = scripted.socketsOpenedTo({ host: HOST, port: 19092 })
+    scripted.down(101)
 
     const error = await cluster.findGroupCoordinator({ groupId: GROUP }).catch((e) => e)
 
     expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
     expect(error.retryCount).toBe(2)
     expect(findCoordinatorRequests()).toHaveLength(3)
-    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(dialsBefore + 3)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 19092 })).toBe(dialsBefore + 3)
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })

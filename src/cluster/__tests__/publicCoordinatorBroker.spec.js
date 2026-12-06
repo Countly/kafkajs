@@ -485,6 +485,8 @@ describe('Cluster > public coordinator Broker', () => {
       topicIds,
     })
     await flushMicrotasks()
+    expect(dials()).toBe(dialsBefore + 1)
+    expect(registry.transports.size).toBe(0)
     const fetched = await unlisted.fetch({
       maxWaitTime: 100,
       minBytes: 1,
@@ -498,7 +500,8 @@ describe('Cluster > public coordinator Broker', () => {
     expect(requestsOf(scripted, 'Fetch').pop()).toMatchObject({ node: 101 })
     expect(produced).toBeDefined()
     expect(fetched.responses[0].topicName).toBe(TOPIC)
-    expect(dials()).toBe(dialsBefore + 2)
+    // Like an ordinary broker, the short-lived connection keeps Fetch on its own second socket.
+    expect(dials()).toBe(dialsBefore + 3)
     expect(registry.transports.size).toBe(0)
     expect(registry.draining.size).toBe(0)
     expect(cluster.brokerPool.hasNode(101)).toBe(false)
