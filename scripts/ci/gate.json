@@ -6882,8 +6882,6 @@
         "src/consumer/__tests__/consumerProtocolFaults.spec.js \u203a Consumer > stale member epoch commits through the real sender skips a stale-epoch automatic commit",
         "src/consumer/__tests__/consumerProtocolFaults.spec.js \u203a Consumer > stale member epoch commits through the real sender waits for a newer epoch before pre-release commit",
         "src/consumer/__tests__/consumerProtocolFaults.spec.js \u203a Consumer > malformed heartbeat answers through the real decoder an assignment with a partition twice is refused: the target is unchanged, the heartbeat backs off, and the next valid answer is adopted",
-        "src/consumer/share/__tests__/shareMembership.spec.js › share membership reports the coordinator range and the client range when the broker answers code 35 at runtime",
-        "src/consumer/share/__tests__/shareMembership.spec.js › share membership says the coordinator range is unknown when the coordinator lookup itself answers code 35",
         "src/consumer/__tests__/consumerProtocolFaults.spec.js \u203a Consumer > malformed heartbeat answers through the real decoder a null Partitions array is refused as a malformed answer, not a TypeError, and leaves the target",
         "src/consumer/__tests__/consumerProtocolFaults.spec.js \u203a Consumer > malformed heartbeat answers through the real decoder a dynamic leave answered code 0 with its own negative epoch and interval 0 ends as before, with no warning",
         "src/consumer/__tests__/consumerProtocolFaults.spec.js \u203a Consumer > malformed heartbeat answers through the real decoder a static leave answered code 0 with its own negative epoch and interval 0 ends as before, with no warning",
