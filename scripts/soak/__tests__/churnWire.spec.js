@@ -72,6 +72,18 @@ describe('Producer churn > a real producer on a scripted cluster', () => {
     }
     const log = new FakeLog()
     const reader = new FakeReader({ log })
+    // The load runs on a virtual clock that only its pacing waits move, so the phase offers a
+    // fixed number of sends on any runner. The reader's polling waits (`POLL_MS`) and every
+    // wait of the quiet point only yield to the scripted sockets, which answer on `setImmediate`.
+    const RATE = 200
+    const PHASE_MS = 300
+    const POLL_MS = 7
+    let virtualNow = 0
+    const clock = { now: () => virtualNow }
+    const sleep = async (ms) => {
+      if (ms !== POLL_MS) virtualNow += ms
+      await new Promise((resolve) => setImmediate(resolve))
+    }
     const closingProbe = new ClosingProbe({
       brokers: ['node0:9092'],
       clientId: 'soak',
@@ -94,25 +106,29 @@ describe('Producer churn > a real producer on a scripted cluster', () => {
       brokers: ['node0:9092'],
       topic: 'churn',
       record: () => {},
-      phases: [{ name: 'steady', workload: 'producerSteady', ms: 300 }],
+      phases: [{ name: 'steady', workload: 'producerSteady', ms: PHASE_MS }],
+      clock,
+      sleep,
       bouncer: new FakeBouncer({ sleep: async () => {} }),
       reader,
       admissionProbe: closingProbe,
       faults: { delayWrites() {}, clear() {} },
       journal: new MemoryJournal(),
       rawLog: { endOffsets: async () => new Map(), readLog: async () => new Map() },
-      settings: { rate: 200, pollMs: 5, latencySampleEvery: 1 },
+      settings: { rate: RATE, pollMs: POLL_MS, latencySampleEvery: 1 },
     })
 
     try {
       await churn.prepare()
-      await churn.runPhase('steady', 300)
+      await churn.runPhase('steady', PHASE_MS)
     } finally {
       await churn.close()
     }
 
     const steady = churn.phaseResults.steady
-    expect(steady.offered).toBeGreaterThanOrEqual(30)
+    // One send per tick for the whole phase, plus the first send the closing probe captures.
+    expect(steady.offered).toBe((RATE * PHASE_MS) / 1000 + 1)
+    expect(steady.backpressure).toBe(0)
     expect(steady.ack).toBe(steady.offered)
     expect(steady.unexpected).toBe(0)
     expect(steady.probeError).toBeNull()
