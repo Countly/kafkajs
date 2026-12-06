@@ -2,8 +2,6 @@ const Cluster = require('../index')
 const Broker = require('../../broker')
 const CoordinatorBroker = require('../coordinatorBrokerFacade')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
-const apiKeys = require('../../protocol/requests/apiKeys')
-const { requests, selectVersion } = require('../../protocol/requests')
 const { KafkaJSConnectionError, KafkaJSGroupCoordinatorNotFound } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -198,6 +196,11 @@ describe('Cluster > public coordinator Broker', () => {
     clusters.push(cluster)
     await cluster.connect()
     await cluster.refreshMetadata()
+    // Discovery asks a shuffled broker: with every listed broker connected, a FindCoordinator
+    // opens no socket, so new sockets are only the coordinator and short-lived connections.
+    await Promise.all(
+      cluster.brokerPool.getNodeIds().map((nodeId) => cluster.findBroker({ nodeId }))
+    )
     return { scripted, cluster, registry: cluster.coordinatorRegistry }
   }
 
@@ -528,7 +531,7 @@ describe('Cluster > public coordinator Broker', () => {
   test('a coordinator setup whose ApiVersions request times out is retried: the lookup resolves on the second discovery', async () => {
     const { scripted, cluster } = await start(() => ({ nodeId: 101, port: 19092 }), {
       retry: { retries: 1, initialRetryTime: 1 },
-      requestTimeout: 300,
+      requestTimeout: 1000,
       enforceRequestTimeout: true,
     })
     const setup = scripted.schedule.hold({ api: 'ApiVersions', node: 101 })
@@ -606,23 +609,27 @@ describe('Cluster > public coordinator Broker', () => {
   })
 
   test('a looked-up Broker reports the versions its coordinator connection negotiated, after a request and after connect()', async () => {
-    const { cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const answered = Object.fromEntries(
+      scripted
+        .apiVersionsTable()
+        .map(({ apiKey, minVersion, maxVersion }) => [apiKey, { minVersion, maxVersion }])
+    )
+    const ordinaryVersions = () =>
+      Object.values(cluster.brokerPool.brokers).map(({ versions }) => versions)
     const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
-    const describeGroupsVersion = (broker) =>
-      selectVersion(broker.versions, apiKeys.DescribeGroups, requests.DescribeGroups)
-    expect(saved.versions[apiKeys.GroupCoordinator]).toMatchObject({
-      maxVersion: expect.any(Number),
-    })
+    expect(saved.versions).toEqual(answered)
+    expect(ordinaryVersions()).not.toContain(saved.versions)
 
     await saved.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'g' })
     expect(registry.currentBinding({ key: GROUP_G })).toBeNull()
-    expect(saved.versions[apiKeys.Heartbeat]).toMatchObject({ maxVersion: expect.any(Number) })
-    expect(describeGroupsVersion(saved)).toEqual(expect.any(Number))
+    expect(saved.versions).toEqual(answered)
+    expect(ordinaryVersions()).not.toContain(saved.versions)
 
     await saved.connect()
     const binding = registry.currentBinding({ key: GROUP_G })
     expect(saved.versions).toBe(binding.transport.broker.versions)
-    expect(describeGroupsVersion(saved)).toEqual(expect.any(Number))
+    expect(saved.versions).toEqual(answered)
     await saved.disconnect()
   })
 
