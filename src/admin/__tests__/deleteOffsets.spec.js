@@ -1,5 +1,10 @@
 const createAdmin = require('..')
-const { KafkaJSInvalidConfigurationError } = require('../../errors')
+const {
+  KafkaJSError,
+  KafkaJSInvalidConfigurationError,
+  KafkaJSServerDoesNotSupportApiKey,
+} = require('../../errors')
+const { createErrorFromCode } = require('../../protocol/error')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const topics = [{ topic: 't', partitions: [0, 1] }]
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
@@ -39,7 +44,35 @@ describe('delete group offsets', () => {
       createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId: 'g', topics })
     ).rejects.toMatchObject({ name: 'KafkaJSProtocolError', code: errorCode })
   })
-  it('relocates only the unresolved partition and preserves completed data', async () => {
+  it('rethrows a group refusal the coordinator raised without answering it, and does not retry', async () => {
+    const broker = {
+      offsetDelete: jest.fn(async () => {
+        throw createErrorFromCode(30)
+      }),
+    }
+    const cluster = { findGroupCoordinator: async () => broker }
+    await expect(
+      createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId: 'g', topics })
+    ).rejects.toMatchObject({ name: 'KafkaJSProtocolError', code: 30 })
+    expect(broker.offsetDelete).toHaveBeenCalledTimes(1)
+  })
+  it('rethrows the original capability refusal carried by a retriable wrapper', async () => {
+    const unsupported = new KafkaJSServerDoesNotSupportApiKey('OffsetDelete is not supported')
+    const broker = {
+      offsetDelete: jest.fn(async () => {
+        throw new KafkaJSError('request failed', { retriable: true, cause: unsupported })
+      }),
+    }
+    const cluster = { findGroupCoordinator: async () => broker }
+    await expect(
+      createAdmin({ cluster, logger, retry }).deleteOffsets({ groupId: 'g', topics })
+    ).rejects.toMatchObject({
+      name: 'KafkaJSServerDoesNotSupportApiKey',
+      message: 'OffsetDelete is not supported',
+    })
+    expect(broker.offsetDelete).toHaveBeenCalledTimes(1)
+  })
+  it('keeps a coordinator error with the completed partition in one answer', async () => {
     const first = {
       offsetDelete: jest.fn(async () => ({
         errorCode: 0,
@@ -67,12 +100,10 @@ describe('delete group offsets', () => {
       groupId: 'g',
       topics,
     })
-    expect(result.topics[0].partitions.map((p) => p.errorCode)).toEqual([0, 0])
-    expect(second.offsetDelete).toHaveBeenCalledWith({
-      groupId: 'g',
-      topics: [{ topic: 't', partitions: [{ partition: 1 }] }],
-    })
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(result.topics[0].partitions.map((p) => p.errorCode)).toEqual([0, 16])
+    expect(first.offsetDelete).toHaveBeenCalledTimes(1)
+    expect(second.offsetDelete).not.toHaveBeenCalled()
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
   })
   it.each(['', null, 'bad\0name'])('refuses invalid group %p before discovery', async (groupId) => {
     const cluster = { findGroupCoordinator: jest.fn() }

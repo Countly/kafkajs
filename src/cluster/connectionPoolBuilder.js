@@ -1,30 +1,47 @@
 const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../errors')
+const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const ConnectionPool = require('../network/connectionPool')
 
 /** `[host]:port` or `host:port`, the host holding no colon and no bracket in the second form. */
 const BROKER_ADDRESS = /^(?:\[([^\]]+)\]|([^:[\]]+)):(\d+)$/
 
+/** Characters of a host: letters, digits, `.`, `_`, `-` and `%`; inside brackets also `:`. */
+const HOST_CHARACTERS = /^[A-Za-z0-9._%-]+$/
+const BRACKETED_HOST_CHARACTERS = /^[A-Za-z0-9._%:-]+$/
+
 /**
  * Splits a bootstrap address into its host and port. An IPv6 literal must be bracketed
- * (`[::1]:9092`); the brackets are not part of the host handed to the socket factory.
+ * (`[::1]:9092`); the brackets are not part of the host handed to the socket factory. The host
+ * may use letters, digits, `.`, `_`, `-` and `%` (and `:` inside brackets), so user info or a URL
+ * is refused. Errors name the position in the list, never the address text.
  * @param {string} text the address as configured
+ * @param {number} index position of the address in the configured list
  * @returns {{ host: string, port: number }}
- * @throws {KafkaJSNonRetriableError} for an unbracketed IPv6 literal, or a port that is missing,
- *   not an integer, or outside 1 to 65535
+ * @throws {KafkaJSNonRetriableError} for an unbracketed IPv6 literal, a port that is missing,
+ *   not an integer, or outside 1 to 65535, or a host with a character outside the accepted set
  */
-const parseBroker = (text) => {
+const parseBroker = (text, index) => {
   const match = BROKER_ADDRESS.exec(text)
   const port = match ? Number(match[3]) : NaN
+  const host = match?.[1] ?? match?.[2]
+  let reason = null
 
   if (!match || port < 1 || port > 65535) {
-    const reason =
+    reason =
       !text.startsWith('[') && text.split(':').length > 2
         ? 'an IPv6 host must be written [::1]:9092'
         : 'expected host:port with a port from 1 to 65535'
-    throw new KafkaJSNonRetriableError(`Failed to connect: invalid broker "${text}", ${reason}`)
+  } else if (!(match[1] === undefined ? HOST_CHARACTERS : BRACKETED_HOST_CHARACTERS).test(host)) {
+    reason = "the host may use letters, digits, '.', '_', '-' and '%' (and ':' inside brackets)"
   }
 
-  return { host: match[1] ?? match[2], port }
+  if (reason) {
+    throw new KafkaJSNonRetriableError(
+      `Failed to connect: invalid broker at index ${index}, ${reason}`
+    )
+  }
+
+  return { host, port }
 }
 
 /**
@@ -103,18 +120,20 @@ module.exports = ({
             `Failed to connect: broker at index ${index} is invalid "${typeof broker}"`
           )
         }
-        parseBroker(broker)
+        parseBroker(broker, index)
       })
     }
   }
 
-  const getBrokers = async () => {
+  const getBrokers = async (guard) => {
     let list
 
     if (typeof brokers === 'function') {
       try {
         list = await brokers()
       } catch (e) {
+        const refusal = evaluateGuard(guard)
+        if (refusal) throw refusal
         const wrappedError = new KafkaJSConnectionError(
           `Failed to connect: "config.brokers" threw: ${e.message}`
         )
@@ -125,11 +144,13 @@ module.exports = ({
       list = brokers
     }
 
+    throwIfRefused(guard)
     validateBrokers(list)
+    throwIfRefused(guard)
 
     bootstrapEndpoints = new Set(
-      list.map((text) => {
-        const { host, port } = parseBroker(text)
+      list.map((text, at) => {
+        const { host, port } = parseBroker(text, at)
         return `${host}:${port}`
       })
     )
@@ -149,6 +170,72 @@ module.exports = ({
     warn() {},
     /** @returns {void} machine owns fixed bounded diagnostics */
     error() {},
+  }
+
+  /**
+   * Synchronously constructs a fixed-endpoint `ConnectionPool` without connecting or reading
+   * configured bootstrap seeds. Ordinary pools use width 2; coordinator, bootstrap and private
+   * telemetry pools use width 1 unless overridden.
+   * @param {object} destination
+   * @param {string} destination.host
+   * @param {number} destination.port
+   * @param {string} [destination.rack]
+   * @param {string} [destination.role='ordinary']
+   * @param {number} [destination.poolSize]
+   * @param {import('../network/connectionSetup').NodeSetupStates} [destination.setupStates]
+   * @param {Map<string, { until: number, errorMessage: string }>} [destination.authenticationBlackout]
+   * @param {number} [destination.authenticationTimeout]
+   * @param {() => Error|null} [destination.setupGuard]
+   * @returns {ConnectionPool}
+   */
+  const buildAddressed = ({
+    host,
+    port,
+    rack,
+    role = 'ordinary',
+    poolSize,
+    setupStates,
+    authenticationBlackout,
+    authenticationTimeout: overrideAuthTimeout,
+    setupGuard,
+  }) => {
+    const resolvedPoolSize =
+      poolSize ?? (role === 'coordinator' || role === 'bootstrap' || role === 'telemetry' ? 1 : 2)
+    const pool = new ConnectionPool({
+      host,
+      port,
+      rack,
+      role,
+      poolSize: resolvedPoolSize,
+      sasl,
+      ssl,
+      clientId,
+      socketFactory,
+      connectionTimeout,
+      connectionTimeoutMax,
+      reconnectBackoff,
+      reconnectBackoffMax,
+      setupPolicy,
+      setupStates,
+      authenticationBlackout,
+      authenticationTimeout: overrideAuthTimeout ?? authenticationTimeout,
+      setupGuard,
+      connectionsMaxIdle,
+      requestTimeout,
+      drainTimeout,
+      enforceRequestTimeout,
+      maxInFlightRequests,
+      maxResponseSize,
+      instrumentationEmitter,
+      logger,
+      reauthenticationThreshold,
+    })
+    if (telemetryMetrics) {
+      for (const connection of pool.pool) {
+        connection.setTelemetryObserver(telemetryMetrics, null, pool)
+      }
+    }
+    return pool
   }
 
   return {
@@ -193,6 +280,7 @@ module.exports = ({
       })
       return pool
     },
+    buildAddressed,
     /** @returns {Set<string>} copy of the complete latest validated bootstrap endpoints */
     get bootstrapEndpoints() {
       return new Set(bootstrapEndpoints)
@@ -208,48 +296,22 @@ module.exports = ({
       const read = ++gatedReads
       const list = await getBrokers()
       if (read === gatedReads) gatedList = list
-      return [...new Set(list.map((text) => parseBroker(text).host))]
+      return [...new Set(list.map((text, at) => parseBroker(text, at).host))]
     },
-    build: async ({ host, port, rack } = {}) => {
+    build: async ({ host, port, rack, role, poolSize } = {}, { guard } = {}) => {
+      throwIfRefused(guard)
       if (!host) {
-        const list = gatedList ?? (await getBrokers())
+        const list = gatedList ?? (await getBrokers(guard))
+        throwIfRefused(guard)
         gatedList = null
 
-        const seed = parseBroker(list[index++ % list.length])
+        const at = index++ % list.length
+        const seed = parseBroker(list[at], at)
         host = seed.host
         port = seed.port
       }
 
-      const pool = new ConnectionPool({
-        host,
-        port,
-        rack,
-        sasl,
-        ssl,
-        clientId,
-        socketFactory,
-        connectionTimeout,
-        connectionTimeoutMax,
-        reconnectBackoff,
-        reconnectBackoffMax,
-        setupPolicy,
-        authenticationTimeout,
-        connectionsMaxIdle,
-        requestTimeout,
-        drainTimeout,
-        enforceRequestTimeout,
-        maxInFlightRequests,
-        maxResponseSize,
-        instrumentationEmitter,
-        logger,
-        reauthenticationThreshold,
-      })
-      if (telemetryMetrics) {
-        for (const connection of pool.pool) {
-          connection.setTelemetryObserver(telemetryMetrics, null, pool)
-        }
-      }
-      return pool
+      return buildAddressed({ host, port, rack, role, poolSize })
     },
   }
 }

@@ -5,6 +5,7 @@ const {
   COMPRESSORS,
   compressedBatch,
 } = require('../../../message/compression/fixtures/compressedBatch')
+const legacy = require('../../../messageSet/fixtures/legacyBytes')
 const { KafkaJSCorruptRecordError } = require('../../../../errors')
 const codec = require('./response')
 const vector = require('../fixtures/java/shareFetchResponse-v2-recordsAndErrors.json')
@@ -57,7 +58,8 @@ const envelope = (...batches) => {
  * sent: the response fields, that partition's acquired ranges and leader, the whole second
  * partition and the node endpoints.
  * @param {object} decoded the decoded response
- * @returns {{ messages: object[], corruption?: object }} the first partition's Records result
+ * @returns {{ messages: object[], corruption?: object, nextBatchOffset?: string,
+ *   nextBatchLeaderEpoch?: number }} the first partition's Records result
  */
 const restOf = (decoded) => {
   const { responses, nodeEndpoints, ...scalars } = decoded
@@ -68,12 +70,13 @@ const restOf = (decoded) => {
   expect(responses[0].topicId).toBe(javaResponses[0].topicId)
   expect(responses[0].partitions).toHaveLength(2)
 
-  const [{ messages, corruption, ...first }, second] = responses[0].partitions
+  const [{ messages, corruption, nextBatchOffset, nextBatchLeaderEpoch, ...first }, second] =
+    responses[0].partitions
   const javaFirst = { ...javaResponses[0].partitions[0] }
   delete javaFirst.messages
   expect(first).toEqual(javaFirst)
   expect(plain(second)).toEqual(javaResponses[0].partitions[1])
-  return { messages, corruption }
+  return { messages, corruption, nextBatchOffset, nextBatchLeaderEpoch }
 }
 
 /** The marker of a halted partition: its reason and first offset, and nothing the codec invented. */
@@ -136,6 +139,46 @@ describe('ShareFetch v2 Records boundaries', () => {
           expect(corruption.error).toMatchObject({ codec: name, limit: BOUND })
         })
       })
+    })
+  })
+
+  describe('a legacy message set', () => {
+    const set = (...entries) => Buffer.concat(entries)
+
+    test.each([
+      ['a wrong checksum', 'checksum', () => legacy.flipped(legacy.plain(1, 1))],
+      ['an unsupported magic', 'magic', () => legacy.withMagic(legacy.plain(1, 1), 3)],
+    ])(
+      'with %s halts its partition after the messages before it and keeps every other field',
+      async (_, reason, bad) => {
+        const { messages, corruption } = restOf(
+          await codec.decode(
+            envelope(
+              set(
+                legacy.entryOf(10, legacy.plain(1, 0)),
+                legacy.entryOf(11, bad()),
+                legacy.entryOf(12, legacy.plain(1, 2))
+              )
+            )
+          )
+        )
+
+        expect(messages.map((m) => m.offset)).toEqual(['10'])
+        expect(corruption).toMatchObject({ reason, offset: '11' })
+        expect(corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
+        expect(corruption.error).not.toHaveProperty('nextOffset')
+      }
+    )
+
+    test('delivers a wrong checksum when checkCrcs is false and keeps every other field', async () => {
+      const { messages, corruption } = restOf(
+        await codec.decode(envelope(set(legacy.entryOf(10, legacy.flipped(legacy.plain(1, 0))))), {
+          checkCrcs: false,
+        })
+      )
+
+      expect(messages.map((m) => m.offset)).toEqual(['10'])
+      expect(corruption).toBeUndefined()
     })
   })
 

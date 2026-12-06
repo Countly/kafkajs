@@ -219,6 +219,45 @@ describe('share capability', () => {
     })
   })
 
+  test('an unadvertised API reports the client range and no broker range', () => {
+    const versions = { ...all }
+    delete versions[78]
+    expect(shareCapability(input({ versions }))).toMatchObject({
+      reason: 'api-not-advertised',
+      apiKey: 78,
+      brokerRange: null,
+      clientRange: [2, 2],
+    })
+  })
+
+  test('a disabled feature reports the ranges of the first required API', () => {
+    expect(
+      shareCapability(
+        input({
+          versions: { ...all, 76: { minVersion: 0, maxVersion: 1 } },
+          finalizedFeatures: {},
+        })
+      )
+    ).toMatchObject({
+      reason: 'feature-disabled',
+      apiKey: 76,
+      shareVersion: 0,
+      brokerRange: [0, 1],
+      clientRange: [1, 1],
+    })
+  })
+
+  test('an advertised range without a minimum starts at zero', () => {
+    expect(
+      shareCapability(
+        input({
+          versions: { ...all, 76: { maxVersion: 1 } },
+          finalizedFeatures: {},
+        })
+      )
+    ).toMatchObject({ reason: 'feature-disabled', apiKey: 76, brokerRange: [0, 1] })
+  })
+
   test('uses the inherited selector and reports both non-overlapping ranges', () => {
     expect(
       shareCapability(input({ versions: { ...all, 78: { minVersion: 3, maxVersion: 4 } } }))

@@ -1,8 +1,17 @@
-const { KafkaJSInvalidConfigurationError, KafkaJSInvariantViolation } = require('../errors')
-const { createErrorFromCode } = require('../protocol/error')
-const { itemRetry } = require('./itemRetry')
-const { checked, waitOf, currentDeadline } = require('./deadline')
+const {
+  KafkaJSAggregateError,
+  KafkaJSError,
+  KafkaJSInvalidConfigurationError,
+  KafkaJSInvariantViolation,
+  KafkaJSProtocolError,
+} = require('../errors')
+const { createErrorFromCode, failure } = require('../protocol/error')
+const { ON_DECODED, UNCHECKED_ROWS } = require('../broker/privateOptions')
+const { itemRetry, isLocal } = require('./itemRetry')
+const { checked, waitOf, currentDeadline, endsCall, isAnsweredError } = require('./deadline')
+const CoordinatorRoutes = require('./coordinatorRoutes')
 const { exact, validateTopics } = require('../protocol/requests/offsetFetch/responseIdentity')
+const Encoder = require('../protocol/encoder')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { requests } = require('../protocol/requests')
 
@@ -121,6 +130,65 @@ const resultOf = (row) => ({
   errorMessage: row.errorMessage ?? null,
 })
 
+/** Gives a group's result back under the id the caller gave, not the name the request wrote.
+ * @param {object|undefined} value result carrying the written `groupId`
+ * @param {string} groupId the id the caller gave
+ * @returns {object|undefined} `value`, or a copy under `groupId` when the two differ
+ */
+const asCaller = (value, groupId) =>
+  value === undefined || value.groupId === groupId ? value : { ...value, groupId }
+
+/** OffsetCommit codes sent again, as the Java admin's `AlterConsumerGroupOffsetsHandler` does. */
+const COMMIT_RETRIES = [14, 15, 16, 27]
+/** OffsetCommit codes after which the coordinator is looked up again. */
+const COORDINATOR_MOVED = [15, 16]
+
+/** Whether an OffsetCommit rejection is the parser's throw for the first failed partition of the
+ * reply it decoded, rather than a transport, deadline or decode failure. Matched by topic and
+ * partition, since a code this client does not know is thrown under another code.
+ * @param {Error} error what the request rejected with
+ * @param {{responses: object[]}|null} decoded the reply this attempt decoded, if any
+ * @returns {boolean}
+ */
+const isFirstFailedPartition = (error, decoded) => {
+  if (!decoded || !(error instanceof KafkaJSProtocolError)) return false
+  for (const { topic, partitions } of decoded.responses) {
+    const failed = partitions.find((partition) => failure(partition.errorCode))
+    if (failed) return error.topic === topic && error.partition === failed.partition
+  }
+  return false
+}
+
+/** Rejects unless every committed row was accepted.
+ * @param {object[]} rows itemRetry results: errorCode 0, a broker code, or a local failure row
+ * @returns {void}
+ * @throws {Error} the local failure itself when no partition was confirmed or answered with a code;
+ *   otherwise a `KafkaJSAggregateError` with one child per partition not committed
+ */
+const assertCommitted = (rows) => {
+  const failed = rows.filter((row) => row.errorCode !== 0)
+  if (failed.length === 0) return
+  if (failed.length === rows.length && failed.every(isLocal)) throw failed[0].error
+  const children = failed.map((row) => {
+    const child = isLocal(row)
+      ? new KafkaJSError(`Offset not confirmed: ${row.error.message}`, {
+          retriable: row.error.retriable !== false,
+          cause: row.error,
+        })
+      : row.error
+    return Object.assign(child, { topic: row.topic, partition: row.partition })
+  })
+  const causes = failed.map((row) =>
+    isLocal(row)
+      ? `${row.partition} (not confirmed: ${row.error.name})`
+      : `${row.partition} (${row.error.type})`
+  )
+  throw new KafkaJSAggregateError(
+    `Offsets not committed for ${failed.length} of ${rows.length} partitions: ${causes.join(', ')}`,
+    children
+  )
+}
+
 /** Implements coordinator-routed offset calls under the enclosing admin invocation budget. */
 class OffsetAdmin {
   /**
@@ -132,7 +200,8 @@ class OffsetAdmin {
     this.retry = retry
   }
 
-  /** Deletes offsets with per-partition results and retries only unresolved cells.
+  /** Deletes offsets with per-partition results. A coordinator still loading the group (a
+   * whole-response 14) is asked again within the retry budget; every other answer is final.
    * @param {object} options groupId, topics and inherited apiTimeout
    * @returns {Promise<{topics:object[]}>} caller-ordered partition outcomes
    * @throws {Error} invalid input, API deadline, group refusal or before-work capability/auth
@@ -145,15 +214,16 @@ class OffsetAdmin {
     const items = topics.flatMap(({ topic, partitions }) =>
       partitions.map((p) => ({ topic, ...p }))
     )
-    let coordinator
+    const routes = new CoordinatorRoutes(this.cluster)
     let worked = false
     let groupFailure
+    const loading = new WeakSet()
     const rows = await itemRetry(
       {
         items,
         keyOf: cellKey,
         retry: this.retry,
-        retryable: (row) => [14, 15, 16].includes(row.errorCode),
+        retryable: (row) => loading.has(row),
         callFailure: (error) =>
           [30, 69, 24, 68].includes(error?.code) ||
           (!worked && callFailure(error)) ||
@@ -161,9 +231,13 @@ class OffsetAdmin {
         sanitize: (message) => message,
       },
       async (pending) => {
-        coordinator ||= checked(await waitOf(() => this.cluster.findGroupCoordinator({ groupId })))
+        const route = checked(await waitOf(() => routes.locate(groupId)))
         const response = checked(
-          await waitOf(() => coordinator.offsetDelete({ groupId, topics: byTopic(pending) }))
+          await waitOf(() =>
+            routes.send([route], (coordinator) =>
+              coordinator.offsetDelete({ groupId, topics: byTopic(pending) })
+            )
+          )
         )
         worked = true
         if ([30, 69, 24, 68].includes(response.errorCode)) {
@@ -171,21 +245,100 @@ class OffsetAdmin {
           throw groupFailure
         }
         if (response.errorCode !== 0) {
-          if ([15, 16].includes(response.errorCode)) coordinator = null
-          return pending.map((item) => ({ ...item, errorCode: response.errorCode }))
+          if ([15, 16].includes(response.errorCode)) routes.relocate(groupId)
+          const rows = pending.map((item) => ({ ...item, errorCode: response.errorCode }))
+          if (response.errorCode === 14) for (const row of rows) loading.add(row)
+          return rows
         }
         validateTopics({ errorCode: 0, topics: response.topics }, byTopic(pending))
         const rows = response.topics.flatMap(({ topic, partitions }) =>
           partitions.map((p) => ({ topic, ...p }))
         )
-        if (rows.some((p) => [15, 16].includes(p.errorCode))) coordinator = null
+        if (rows.some((p) => [15, 16].includes(p.errorCode))) routes.relocate(groupId)
         return rows
       }
-    ).catch((error) => {
-      if (groupFailure && error.code === groupFailure.code) throw groupFailure
-      throw failureOf(error) ?? error
-    })
+    )
+      .catch((error) => {
+        checked(null)
+        if (endsCall(error) || isAnsweredError(error)) throw error
+        if (groupFailure && error.code === groupFailure.code) throw groupFailure
+        throw failureOf(error) ?? error
+      })
+      .finally(() => routes.releaseAll())
     return { topics: byTopic(rows) }
+  }
+
+  /**
+   * Commits offsets of one topic as the group's, with one OffsetCommit that carries no member id,
+   * generation -1 and no instance id, as the Java admin's `alterConsumerGroupOffsets` does. The
+   * coordinator accepts it only while the group has no members (otherwise `UNKNOWN_MEMBER_ID`), and
+   * creates a missing group. Partitions answered 14, 15, 16 or 27 are sent again within the retry
+   * budget, alone, after a new coordinator lookup on 15 or 16; a request that got no answer is sent
+   * again after a new lookup. A confirmed partition is never sent again by this call. Every other
+   * code is final. Each cell carries only its partition and offset, so the commit stores null
+   * metadata and leader epoch -1.
+   * @param {object} options
+   * @param {string} options.groupId
+   * @param {string} options.topic
+   * @param {Array<{partition: number, offset: string}>} options.cells one per partition
+   * @returns {Promise<void>} once the coordinator accepted every cell
+   * @throws {KafkaJSAggregateError} one child per partition not committed: the coordinator's
+   *   `KafkaJSProtocolError` with `topic` and `partition`, or, for a partition whose last attempt
+   *   got no answer, a `KafkaJSError` carrying that failure as `cause`. Partitions not listed were
+   *   committed.
+   * @throws {Error} the request's own failure (a timeout, say) when no partition got a code
+   * @throws {KafkaJSInvariantViolation} for a reply that leaves out, repeats or adds a partition
+   * @throws {KafkaJSTimeout} once the API deadline passed; earlier attempts may have been applied
+   */
+  async commitOffsets({ groupId, topic, cells }) {
+    const routes = new CoordinatorRoutes(this.cluster)
+    let worked = false
+    const rows = await itemRetry(
+      {
+        items: cells.map(({ partition, offset }) => ({ topic, partition, offset })),
+        keyOf: cellKey,
+        retry: this.retry,
+        retryable: (row) => COMMIT_RETRIES.includes(row.errorCode),
+        callFailure: (error) => !worked && callFailure(error),
+        sanitize: (message) => message,
+      },
+      async (pending) => {
+        const route = checked(await waitOf(() => routes.locate(groupId)))
+        let decoded = null
+        // `itemRetry` refuses a missing, repeated or foreign row itself, as an invariant violation.
+        const options = { [ON_DECODED]: (reply) => (decoded = reply), [UNCHECKED_ROWS]: true }
+        const request = {
+          groupId,
+          groupGenerationId: -1,
+          memberId: '',
+          groupInstanceId: null,
+          topics: byTopic(pending),
+        }
+        try {
+          checked(
+            await waitOf(() =>
+              routes.send([route], (coordinator) => coordinator.offsetCommit(request, options))
+            )
+          )
+        } catch (error) {
+          if (!isFirstFailedPartition(error, decoded)) {
+            if (!decoded) routes.relocate(groupId)
+            throw error
+          }
+        }
+        worked = true
+        const rows = (decoded?.responses ?? []).flatMap(({ topic, partitions }) =>
+          partitions.map(({ partition, errorCode }) => ({ topic, partition, errorCode }))
+        )
+        if (rows.some((row) => COORDINATOR_MOVED.includes(row.errorCode))) routes.relocate(groupId)
+        return rows
+      }
+    )
+      .catch((error) => {
+        throw failureOf(error) ?? error
+      })
+      .finally(() => routes.releaseAll())
+    assertCommitted(rows)
   }
 
   /** Resolves explicitly named topics with omitted partition filters before OffsetFetch.
@@ -230,18 +383,25 @@ class OffsetAdmin {
 
   /** Fetches multiple groups with one batched request per coordinator when v8+ is supported.
    * Successful and terminal partitions are retained locally, never re-sent on stable retries.
-   * @param {object} options unique groups, optional requireStable and inherited apiTimeout
-   * @returns {Promise<object[]>} one data-result entry per group in caller order
+   * @param {object} options unique groups (ids written as the same bytes, as lone surrogates are,
+   *   count as one), optional requireStable and inherited apiTimeout
+   * @returns {Promise<object[]>} one data-result entry per group in caller order, each under the
+   *   id the caller gave
    * @throws {Error} input/identity/deadline failure or before-work capability/auth
    */
   async fetchOffsetsForGroups(options) {
     object(options)
     const { groups, requireStable = false } = options
     requireInput(typeof requireStable === 'boolean', 'requireStable')
-    unique(groups, (g) => (g && name(g.groupId) ? g.groupId : undefined), 'groups')
+    unique(
+      groups,
+      (g) => (g && name(g.groupId) ? Encoder.sentForm(g.groupId) : undefined),
+      'groups'
+    )
     requireInput(groups.length > 0, 'groups')
+    const callerIds = groups.map((g) => g.groupId)
     const normalized = groups.map((g) => ({
-      groupId: g.groupId,
+      groupId: Encoder.sentForm(g.groupId),
       topics: selection(g.topics, false),
     }))
     const resolved = checked(
@@ -250,17 +410,18 @@ class OffsetAdmin {
       )
     )
     const states = new Map(
-      resolved.map((g) => [
-        g.groupId,
-        { ...g, original: g.topics, coordinator: null, cells: new Map(), last: null },
-      ])
+      resolved.map((g) => [g.groupId, { ...g, original: g.topics, cells: new Map(), last: null }])
     )
     const empty = new Map(
       resolved
         .filter((g) => g.topics?.length === 0)
         .map((g) => [g.groupId, { ...resultOf({ groupId: g.groupId, errorCode: 0 }), topics: [] }])
     )
-    const unown = currentDeadline()?.own(() => states.clear())
+    const routes = new CoordinatorRoutes(this.cluster)
+    const unown = currentDeadline()?.own(() => {
+      states.clear()
+      routes.releaseAll()
+    })
     try {
       checked(null)
       let worked = false
@@ -279,25 +440,26 @@ class OffsetAdmin {
           const batches = new Map()
           for (const group of pending) {
             const state = states.get(group.groupId)
+            let route
             try {
-              state.coordinator ||= checked(
-                await waitOf(() => this.cluster.findGroupCoordinator({ groupId: group.groupId }))
-              )
+              route = checked(await waitOf(() => routes.locate(group.groupId)))
             } catch (error) {
               checked(null)
               batches.set(group, { groups: [group], error })
               continue
             }
-            const key = state.coordinator.nodeId ?? state.coordinator
-            if (!batches.has(key)) batches.set(key, { broker: state.coordinator, groups: [] })
-            batches.get(key).groups.push({ groupId: group.groupId, topics: state.topics })
+            if (!batches.has(route.target)) batches.set(route.target, { routes: [], groups: [] })
+            const batch = batches.get(route.target)
+            batch.routes.push(route)
+            batch.groups.push({ groupId: group.groupId, topics: state.topics })
           }
           const batchList = [...batches.values()]
           const outcomes = checked(
             await waitOf(() =>
               Promise.allSettled(
-                batchList.map(async ({ broker, groups: batch, error }) => {
+                batchList.map(async ({ routes: batchRoutes, groups: batch, error }) => {
                   if (error) throw error
+                  const broker = batchRoutes[0].broker
                   const version = broker.lookupRequestWithMax(
                     apiKeys.OffsetFetch,
                     requests.OffsetFetch,
@@ -307,10 +469,16 @@ class OffsetAdmin {
                     const single = checked(
                       await waitOf(() =>
                         Promise.allSettled(
-                          batch.map(async (g) => {
+                          batch.map(async (g, index) => {
                             const response = checked(
                               await waitOf(() =>
-                                broker.offsetFetch({ ...g, requireStable, returnErrors: true })
+                                routes.send([batchRoutes[index]], (coordinator) =>
+                                  coordinator.offsetFetch({
+                                    ...g,
+                                    requireStable,
+                                    returnErrors: true,
+                                  })
+                                )
                               )
                             )
                             return {
@@ -341,7 +509,11 @@ class OffsetAdmin {
                     })
                   }
                   const response = checked(
-                    await waitOf(() => broker.offsetFetch({ groups: batch, requireStable }))
+                    await waitOf(() =>
+                      routes.send(batchRoutes, (coordinator) =>
+                        coordinator.offsetFetch({ groups: batch, requireStable })
+                      )
+                    )
                   )
                   exact(response.groups, batch, 'groupId', 'OffsetFetch group')
                   return response.groups
@@ -370,7 +542,7 @@ class OffsetAdmin {
             const state = states.get(group.groupId)
             if (!state) throw new KafkaJSInvariantViolation('Unrequested OffsetFetch group')
             if (group.errorCode !== 0) {
-              if ([15, 16].includes(group.errorCode)) state.coordinator = null
+              if ([15, 16].includes(group.errorCode)) routes.relocate(group.groupId)
               const value = {
                 ...resultOf(group),
                 ...(group.localError
@@ -432,11 +604,14 @@ class OffsetAdmin {
           return [row.groupId, row.value]
         })
       )
-      return groups.map((g) => empty.get(g.groupId) ?? done.get(g.groupId))
+      return normalized.map(({ groupId }, index) =>
+        asCaller(empty.get(groupId) ?? done.get(groupId), callerIds[index])
+      )
     } catch (error) {
       throw failureOf(error) ?? error
     } finally {
       unown?.()
+      routes.releaseAll()
       states.clear()
       empty.clear()
     }
@@ -454,4 +629,4 @@ const createOffsets = (options) => {
     fetchOffsetsForGroups: (options) => family.fetchOffsetsForGroups(options),
   }
 }
-module.exports = { createOffsets }
+module.exports = { createOffsets, OffsetAdmin }

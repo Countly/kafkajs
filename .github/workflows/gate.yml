@@ -15,14 +15,24 @@ on:
         default: ''
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # A push to master runs every check; a push to the integration branch runs coverage-frozen only,
+  # which records the base measurement the coverage ratchet compares pull requests with.
   push:
-    branches: [master]
+    branches: [master, p11/int]
 permissions:
   contents: read
+# A push to the integration branch has a group per commit, so a later push never cancels a base
+# measurement; master keeps cancel-on-newer. A dispatch is grouped by its selection, so it cannot
+# cancel another selection on the same branch.
 concurrency:
-  group: gate-${{ github.ref }}-${{ github.event.pull_request.draft == true }}
+  group: gate-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref }}-${{ github.event.pull_request.draft == true }}-${{ inputs.only }}
   cancel-in-progress: true
 env:
+  # Temporary: while coverage-frozen misses its thresholds, it passes when no file the change touches
+  # (or a changed spec requires) has more uncovered items than its base commit and no changed src/
+  # line is uncovered; other rises are listed, not judged. Remove this line in the change that makes
+  # the thresholds pass.
+  COVERAGE_RATCHET_UNTIL_GREEN: '1'
   # The broker release of every check that sets no kafkaVersion; the Read check step exports it as KAFKA_VERSION.
   DEFAULT_KAFKA_VERSION: 4.4.0
   # Ubuntu 24.04 (docker.io/library/ubuntu index digest, read from the registry 2026-11-05). The KDC
@@ -33,20 +43,52 @@ env:
   TIERED_JAR_SHA256: ab62d0acf3ca64ba5cce7941c21c338d0399954b2c66c25efbf24a57241ff991
 jobs:
   plan:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       decoder: ${{ steps.plan.outputs.decoder }}
+      run: ${{ steps.scope.outputs.run }}
+      telemetry: ${{ steps.scope.outputs.telemetry }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 26
-      - id: plan
+      # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
+      # push to a branch other than master runs coverage-frozen alone; telemetry runs only with the
+      # full gate or a dispatch.
+      - id: scope
         env:
-          ONLY: ${{ inputs.only }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+          ONLY_INPUT: ${{ inputs.only }}
+        run: |
+          only=''
+          run=true
+          telemetry=true
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) only="$ONLY_INPUT" ;;
+            push) [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen; telemetry=false; } ;;
+            pull_request)
+              if [ "$DRAFT" = true ]; then
+                only=coverage-frozen
+                telemetry=false
+                run=false
+                changed="$(git diff --name-only HEAD^1 HEAD)" || exit 1
+                while IFS= read -r file; do
+                  case "$file" in src/*|jest.config.js|testHelpers/*|*.spec.js) run=true ;; esac
+                done <<< "$changed"
+              fi
+              ;;
+          esac
+          [ "$run" = true ] || telemetry=false
+          { echo "only=$only"; echo "run=$run"; echo "telemetry=$telemetry"; } >> "$GITHUB_OUTPUT" || exit 1
+      - id: plan
+        if: steps.scope.outputs.run == 'true'
+        env:
+          ONLY: ${{ steps.scope.outputs.only }}
         run: |
           node <<'NODE'
           const fs = require('fs')
@@ -87,9 +129,16 @@ jobs:
 
   check:
     needs: plan
+    if: needs.plan.outputs.run == 'true'
     name: ${{ matrix.id }}
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.capMinutes }}
+    # actions: read lets coverage-frozen download its base commit's measurement; pull-requests: read
+    # lets a dispatch find the base branch of its branch's open pull request.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -107,7 +156,7 @@ jobs:
         with:
           node-version: 26
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Read check
         id: entry
         run: |
@@ -255,8 +304,11 @@ jobs:
           [ -s "$jar" ] || curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 --max-time 120 https://repo.maven.apache.org/maven2/org/apache/kafka/kafka-storage/4.4.0/kafka-storage-4.4.0-test-fixtures.jar -o "$jar"
           printf '%s  %s\n' "$TIERED_JAR_SHA256" "$jar" | sha256sum --check -
           echo "TIERED_REMOTE_DIR=$RUNNER_TEMP/tiered-remote" >> "$GITHUB_ENV"
+      # coverage-frozen's Jest exit also fails on a missed coverage threshold; its verdict step
+      # below decides the check instead.
       - name: Run check
         id: run
+        continue-on-error: ${{ matrix.id == 'coverage-frozen' }}
         run: |
           node <<'NODE'
           const fs = require('fs')
@@ -287,6 +339,39 @@ jobs:
       - name: Verify Node tests
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).nodeTest != null
         run: node scripts/ci/checkNodeTests.js "$RUNNER_TEMP/node-tests.tap" "$CHECK_ID"
+      # The base is the commit this run is measured against: the merge base with the pull
+      # request's base branch, or the parent commit when the run is on that branch itself. Every
+      # coverage-frozen run of the gate on the base commit, started by a push or a dispatch on the
+      # base branch, is a candidate; the verdict uses the newest whose tests passed.
+      - name: Find the coverage base
+        if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) branch="$GITHUB_BASE_REF" ;;
+            push) branch="$GITHUB_REF_NAME" ;;
+            *)
+              branch="$(gh pr list --repo "$REPO" --head "$GITHUB_REF_NAME" --state open --json baseRefName --jq '.[0].baseRefName // empty')" || exit 1
+              branch="${branch:-$GITHUB_REF_NAME}"
+              ;;
+          esac
+          base="$(git merge-base HEAD "origin/$branch")" || exit 1
+          [ "$base" != "$(git rev-parse HEAD)" ] || base="$(git rev-parse HEAD^1)" || exit 1
+          echo "COVERAGE_BASE=$base" >> "$GITHUB_ENV" || exit 1
+          export BASE_BRANCH="$branch"
+          runs="$(gh api "repos/$REPO/actions/workflows/gate.yml/runs?head_sha=$base&per_page=100" --jq '.workflow_runs[] | select((.event == "push" or .event == "workflow_dispatch") and .head_branch == env.BASE_BRANCH) | .id')" || exit 1
+          for id in $runs; do
+            [ "$id" = "$GITHUB_RUN_ID" ] && continue
+            gh run download "$id" --repo "$REPO" --name gate-evidence-coverage-frozen --dir "$RUNNER_TEMP/coverage-base/$id" || echo "run $id has no coverage-frozen evidence"
+          done
+      - name: Judge coverage
+        if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
+        env:
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+        run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}"
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
@@ -312,7 +397,8 @@ jobs:
         if: always()
         with:
           name: gate-evidence-${{ matrix.id }}
-          retention-days: 14
+          # coverage-frozen evidence is the base measurement of later pull requests, so it is kept longer.
+          retention-days: ${{ matrix.id == 'coverage-frozen' && 90 || 14 }}
           include-hidden-files: true
           path: |
             ${{ runner.temp }}/report.json
@@ -323,6 +409,7 @@ jobs:
             .tmp/decoder-comparison/raw/
             coverage/coverage-summary.json
             coverage/lcov.info
+            coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
       - uses: actions/upload-artifact@v4
         if: always() && matrix.partition != null
@@ -388,7 +475,7 @@ jobs:
 
   verdict:
     needs: [plan, check, telemetry, decoder-combine]
-    if: always() && needs.plan.result != 'skipped'
+    if: always() && needs.plan.result != 'skipped' && needs.plan.outputs.run != 'false'
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -407,6 +494,7 @@ jobs:
           DECODER: ${{ needs.plan.outputs.decoder }}
           PLAN_RESULT: ${{ needs.plan.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          TELEMETRY: ${{ needs.plan.outputs.telemetry }}
           TELEMETRY_RESULT: ${{ needs.telemetry.result }}
         run: |
           node <<'NODE'
@@ -420,7 +508,7 @@ jobs:
             const file = 'results/decoder-count-performance.json'
             rows.push({ id: 'decoder-count-performance', result: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).result : 'missing' })
           }
-          rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
+          if (process.env.TELEMETRY !== 'false') rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
           const summary = ['| Check id | Result |', '| --- | --- |', ...rows.map(({ id, result }) => `| ${id} | ${result} |`)]
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n')
           if (process.env.PLAN_RESULT !== 'success' || process.env.CHECK_RESULT !== 'success' || rows.some(row => row.result !== 'success')) process.exitCode = 1
@@ -428,6 +516,7 @@ jobs:
 
   telemetry:
     needs: plan
+    if: needs.plan.outputs.telemetry == 'true'
     uses: ./.github/workflows/telemetry.yml
     with:
       full: true

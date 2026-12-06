@@ -2,6 +2,7 @@ const createProducer = require('../../producer')
 const createAdmin = require('../../admin')
 const createConsumer = require('../../consumer')
 const Runner = require('../../consumer/runner')
+const GroupOwnership = require('../../consumer/groupOwnership')
 const ClassicGroupProtocol = require('../../consumer/groupProtocol/classic')
 const Batch = require('../../consumer/batch')
 const OffsetManager = require('../../consumer/offsetManager')
@@ -14,7 +15,8 @@ const { newLogger, waitFor } = require('testHelpers')
 
 /**
  * An emitter that records what the code under test emits, under the internal name it emits it
- * with, and delivers it to nobody.
+ * with, and delivers it to nobody. It reports a listener for every event, so code that skips an
+ * unobserved event still emits to it.
  */
 const createRecorder = () => {
   const events = []
@@ -22,6 +24,7 @@ const createRecorder = () => {
     events,
     emit: (name, payload) => events.push({ name, payload }),
     addListener: () => () => {},
+    hasListeners: () => true,
   }
 }
 
@@ -295,10 +298,12 @@ describe('Instrumentation > where the events are emitted', () => {
         isLeader: jest.fn(() => true),
         isPaused: jest.fn().mockReturnValue(false),
         kind: 'classic',
+        ownership: new GroupOwnership(),
         heartbeatInterval: jest.fn(() => 3000),
         onStopRequested: jest.fn(),
         startIdleWait: jest.fn(() => ({})),
         beginRebalanceRound: jest.fn(() => ({
+          withholdSeq: consumerGroup.ownership.withholdSeq,
           guard: () => null,
           wait: (work) => work(),
           retire: jest.fn(),

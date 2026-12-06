@@ -147,7 +147,9 @@ describe('OAuth documentation recipes', () => {
       'A token callback slower than `authenticationTimeout` needs a larger value; the helpers refresh ahead of time.',
       'An arbitrary application promise cannot be physically canceled by the library.',
       'They omit credentials, assertions, access tokens, response bodies and raw causes.',
-      'The library does not wrap that callback merely because helpers are available.',
+      'A failure retrying cannot cure ends the login with a non-retriable `KafkaJSSASLAuthenticationError`.',
+      'is a retriable `KafkaJSOAuthBearerProviderError`.',
+      'that names a key only when it is made of letters, and never a value.',
     ]) {
       expect(markdown).toContain(sentence)
     }

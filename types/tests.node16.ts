@@ -312,7 +312,9 @@ import {
   const base: KafkaJSServerDoesNotSupportApiKey = shareUnsupported
   const reason: ShareGroupsNotSupportedReason = shareUnsupported.reason
   const level: number | null = shareUnsupported.shareVersion
-  void [base, reason, level]
+  const brokerRange: [number, number] | null = shareUnsupported.brokerRange
+  const clientRange: [number, number] | null = shareUnsupported.clientRange
+  void [base, reason, level, brokerRange, clientRange]
   // @ts-expect-error the refusal stage is required
   new KafkaJSShareGroupsNotSupportedError('x', { apiKey: 78, apiName: 'ShareFetch' })
 }
@@ -489,3 +491,19 @@ telemetryShare.registerMetricForSubscription({ name: 'com.example.share', type: 
 // @ts-expect-error the ID getter does not accept signal strings
 telemetryShare.clientInstanceId('SIGTERM')
 void [telemetryShareSurface, telemetryShareId, telemetryShareDisconnect]
+
+// A recreated topic stops the consumer's run with this error.
+const topicRecreated = new kafkajs.KafkaJSTopicRecreatedError('topic orders was recreated', {
+  topic: 'orders',
+  previousTopicId: 'old-id',
+  topicId: 'new-id',
+  groupId: null,
+})
+const topicRecreatedBase: kafkajs.KafkaJSNonRetriableError = topicRecreated
+const topicRecreatedFields: [string, string, string, string | null] = [
+  topicRecreated.topic,
+  topicRecreated.previousTopicId,
+  topicRecreated.topicId,
+  topicRecreated.groupId,
+]
+void [topicRecreatedBase, topicRecreatedFields]

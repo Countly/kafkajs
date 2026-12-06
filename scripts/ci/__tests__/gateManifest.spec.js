@@ -36,6 +36,27 @@ const patternsOf = (check) => {
   return patterns
 }
 
+/** The two slow tooling specs that run one at a time in their own job, never in the whole-suite unit run. */
+const HEAVY = [
+  'scripts/soak/__tests__/finalSoakRehearsal.spec.js',
+  'scripts/soak/__tests__/originalSharePriming.spec.js',
+]
+
+/**
+ * @param {string} command a package script
+ * @param {string} flag a Jest array option
+ * @returns {RegExp[]} the quoted or bare values that follow the flag, up to the next option
+ */
+const valuesOf = (command, flag) => {
+  const words = command.match(/'[^']*'|\S+/g).map((word) => word.replace(/^'|'$/g, ''))
+  const from = words.indexOf(flag)
+  if (from < 0) return []
+  const values = []
+  for (let at = from + 1; at < words.length && !words[at].startsWith('--'); at++)
+    values.push(new RegExp(words[at]))
+  return values
+}
+
 describe('exit gate manifest', () => {
   test('decoder performance uses three parallel capped partitions and a combined check with the original id', () => {
     const yaml = require('js-yaml')
@@ -46,7 +67,7 @@ describe('exit gate manifest', () => {
     expect(check.command).toContain('--partition "$PARTITION"')
     expect(check.command).toMatch(/\|\| exit 1$/)
     const planStep = jobs.plan.steps.find(({ id }) => id === 'plan')
-    expect(planStep.env.ONLY).toBe('$' + '{{ inputs.only }}')
+    expect(planStep.env.ONLY).toBe('$' + '{{ steps.scope.outputs.only }}')
     const plan = planStep.run
     expect(plan).toContain('process.env.ONLY')
     expect(jobs.check.env).toMatchObject({
@@ -64,6 +85,7 @@ describe('exit gate manifest', () => {
       DECODER: '$' + '{{ needs.plan.outputs.decoder }}',
       PLAN_RESULT: '$' + '{{ needs.plan.result }}',
       CHECK_RESULT: '$' + '{{ needs.check.result }}',
+      TELEMETRY: '$' + '{{ needs.plan.outputs.telemetry }}',
       TELEMETRY_RESULT: '$' + '{{ needs.telemetry.result }}',
     })
     const vm = require('vm')
@@ -151,6 +173,205 @@ describe('exit gate manifest', () => {
   test('the KDC image builds on the host network so its package fetch uses the runner DNS', () => {
     const build = workflow.split('\n').find((line) => /docker build .*gate-kdc:local/.test(line))
     expect(build).toMatch(/docker build --network=host /)
+  })
+
+  test('the heavy tooling specs run in their own check, and the whole-suite runs leave them out', () => {
+    const { scripts } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+    const byId = (wanted) => gate.checks.find(({ id }) => id === wanted)
+    const filesOf = (check) => [...new Set(check.titles.map((title) => title.split(' › ')[0]))]
+    const heavy = byId('unit-heavy')
+    expect(heavy.jestScript).toBe('test:unit:heavy')
+    expect(scripts['test:unit:heavy']).toMatch(/^jest --runInBand /)
+    expect(filesOf(heavy).sort()).toEqual(HEAVY)
+    const selected = valuesOf(scripts['test:unit:heavy'], '--testPathPatterns')
+    for (const file of [
+      ...HEAVY,
+      'scripts/soak/__tests__/soak.spec.js',
+      'scripts/soak/__tests__/sharePriming.spec.js',
+    ])
+      expect([file, selected.some((pattern) => pattern.test(file))]).toEqual([
+        file,
+        HEAVY.includes(file),
+      ])
+
+    const unit = byId('unit')
+    const ignored = valuesOf(scripts[unit.jestScript], '--testPathIgnorePatterns')
+    expect(HEAVY.filter((file) => !ignored.some((pattern) => pattern.test(file)))).toEqual([])
+    expect(ignored.some((pattern) => pattern.test('scripts/soak/__tests__/soak.spec.js'))).toBe(
+      false
+    )
+    expect(filesOf(unit).filter((file) => HEAVY.includes(file))).toEqual([])
+
+    const frozen = byId('coverage-frozen')
+    const skipped = frozen.jest
+      .slice(frozen.jest.indexOf('--testPathIgnorePatterns') + 1)
+      .map((pattern) => new RegExp(pattern))
+    expect(skipped.some((pattern) => pattern.test(HEAVY[0]))).toBe(true)
+    expect(skipped.some((pattern) => pattern.test(HEAVY[1]))).toBe(false)
+    expect(filesOf(frozen)).not.toContain(HEAVY[0])
+  })
+
+  describe('coverage-frozen scheduling', () => {
+    const yaml = require('js-yaml')
+    const os = require('os')
+    const { execFileSync } = require('child_process')
+    const jobs = yaml.load(workflow).jobs
+    let repo
+
+    afterEach(() => {
+      if (repo) fs.rmSync(repo, { recursive: true, force: true })
+      repo = null
+    })
+
+    /**
+     * Runs the plan job's scope step in a repository whose last commit changes `files`.
+     * @param {object} env event variables
+     * @param {string[]} files paths the last commit adds
+     * @returns {object} the step outputs
+     */
+    const scope = (env, files) => {
+      repo = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-scope-'))
+      const git = (...args) =>
+        execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+          cwd: repo,
+        })
+      const add = (file) => {
+        fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true })
+        fs.writeFileSync(path.join(repo, file), file)
+      }
+      git('init', '--quiet')
+      add('README.md')
+      git('add', '.')
+      git('commit', '--quiet', '-m', 'base')
+      files.forEach(add)
+      git('add', '.')
+      git('commit', '--quiet', '-m', 'change')
+      const output = path.join(repo, 'output')
+      const step = jobs.plan.steps.find(({ id }) => id === 'scope')
+      execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
+        cwd: repo,
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          GITHUB_OUTPUT: output,
+          DRAFT: 'false',
+          ONLY_INPUT: '',
+          ...env,
+        },
+      })
+      return Object.fromEntries(
+        fs
+          .readFileSync(output, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => line.split('='))
+      )
+    }
+
+    test.each([
+      ['src/a.js'],
+      ['jest.config.js'],
+      ['testHelpers/x.js'],
+      ['scripts/ci/__tests__/x.spec.js'],
+    ])('a draft pull request that changes %s runs coverage-frozen alone', (file) => {
+      expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, [file])).toEqual({
+        only: 'coverage-frozen',
+        run: 'true',
+        telemetry: 'false',
+      })
+    })
+
+    test('a draft pull request that changes neither code nor tests runs nothing', () => {
+      const files = ['docs/Testing.md', 'scripts/ci/x.js']
+      expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, files)).toEqual({
+        only: 'coverage-frozen',
+        run: 'false',
+        telemetry: 'false',
+      })
+    })
+
+    test('a ready pull request and a push to master run every check, a push elsewhere coverage-frozen alone', () => {
+      const full = { only: '', run: 'true', telemetry: 'true' }
+      expect(scope({ GITHUB_EVENT_NAME: 'pull_request' }, ['docs/x.md'])).toEqual(full)
+      expect(
+        scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'master' }, ['docs/x.md'])
+      ).toEqual(full)
+      expect(scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'next' }, ['docs/x.md'])).toEqual({
+        only: 'coverage-frozen',
+        run: 'true',
+        telemetry: 'false',
+      })
+      expect(
+        scope({ GITHUB_EVENT_NAME: 'workflow_dispatch', ONLY_INPUT: 'unit' }, ['docs/x.md'])
+      ).toEqual({ only: 'unit', run: 'true', telemetry: 'true' })
+    })
+
+    test('the jobs follow the scope, and a run without telemetry does not wait for it', () => {
+      expect(jobs.plan.if).toBeUndefined()
+      expect(jobs.plan.steps.find(({ id }) => id === 'plan').if).toBe(
+        "steps.scope.outputs.run == 'true'"
+      )
+      expect(jobs.check.if).toBe("needs.plan.outputs.run == 'true'")
+      expect(jobs.telemetry.if).toBe("needs.plan.outputs.telemetry == 'true'")
+      expect(jobs.verdict.if).toContain("needs.plan.outputs.run != 'false'")
+      const vm = require('vm')
+      const summary = jobs.verdict.steps.find(({ name }) => name === 'Summarize results')
+      const source = summary.run.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1]
+      const verdict = (telemetry) => {
+        const process = {
+          env: {
+            MATRIX: '{"include":[]}',
+            PLAN_RESULT: 'success',
+            CHECK_RESULT: 'success',
+            TELEMETRY: telemetry,
+            TELEMETRY_RESULT: 'skipped',
+          },
+        }
+        vm.runInNewContext(source, { process, require: () => ({ appendFileSync: () => {} }) })
+        return process.exitCode
+      }
+      expect(verdict('false')).toBeUndefined()
+      expect(verdict('true')).toBe(1)
+    })
+
+    test('only a push to the integration branch is grouped by its commit, so master keeps cancel-on-newer', () => {
+      const { group, 'cancel-in-progress': cancel } = yaml.load(workflow).concurrency
+      expect(cancel).toBe(true)
+      expect(group).toContain(
+        "github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref"
+      )
+      expect(group).toContain('github.event_name')
+      expect(group).toContain('inputs.only')
+    })
+
+    test('coverage-frozen is decided by its verdict, which can read the base run and is kept for later runs', () => {
+      const steps = jobs.check.steps
+      const run = steps.find(({ id }) => id === 'run')
+      expect(run['continue-on-error']).toBe('$' + "{{ matrix.id == 'coverage-frozen' }}")
+      expect(jobs.check.permissions).toEqual({
+        contents: 'read',
+        actions: 'read',
+        'pull-requests': 'read',
+      })
+      const base = steps.find(({ name }) => name === 'Find the coverage base')
+      const judge = steps.find(({ name }) => name === 'Judge coverage')
+      expect(steps.indexOf(base)).toBeLessThan(steps.indexOf(judge))
+      expect(base.run).toContain('--name gate-evidence-coverage-frozen')
+      expect(base.run).toContain(
+        'select((.event == "push" or .event == "workflow_dispatch") and .head_branch == env.BASE_BRANCH)'
+      )
+      expect(judge.run).toMatch(/^node scripts\/ci\/coverageRatchet\.js /)
+      expect(judge.env.RUN_OUTCOME).toBe('$' + '{{ steps.run.outcome }}')
+      const upload = steps.find(
+        ({ uses, with: options }) =>
+          uses?.startsWith('actions/upload-artifact') && options.name.startsWith('gate-evidence-')
+      )
+      expect(steps.indexOf(judge)).toBeLessThan(steps.indexOf(upload))
+      expect(upload.with.path).toContain('coverage/coverage-ratchet.json')
+      expect(upload.with['retention-days']).toBe(
+        '$' + "{{ matrix.id == 'coverage-frozen' && 90 || 14 }}"
+      )
+    })
   })
 
   test('every expected title names an existing spec that its check selects', () => {

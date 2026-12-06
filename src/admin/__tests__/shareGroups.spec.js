@@ -5,6 +5,7 @@ const Broker = require('../../broker')
 const ConnectionPool = require('../../network/connectionPool')
 const Encoder = require('../../protocol/encoder')
 const { createErrorFromCode } = require('../../protocol/error')
+const { requests } = require('../../protocol/requests')
 const { Kafka } = require('../../../index')
 const { newLogger, readRequestHeader } = require('testHelpers')
 const { createScriptedCluster, shareScript } = require('../../../testHelpers/scriptedCluster')
@@ -23,6 +24,9 @@ const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupA
 jest.setTimeout(3000)
 
 const retry = { retries: 2, initialRetryTime: 1, maxRetryTime: 1, multiplier: 1, factor: 0 }
+
+/** The string a broker reads back from the bytes a request carried for `id`. */
+const echoOf = (id) => Buffer.from(id, 'utf8').toString('utf8')
 
 /** Broker method, API name, API key and the one released version of every share API. */
 const APIS = [
@@ -595,6 +599,74 @@ describe('share administration', () => {
         KafkaJSInvariantViolation
       )
     })
+
+    // A lone surrogate is written as U+FFFD, so a broker echoes that and not the string that was asked.
+    describe('a group id with a lone surrogate', () => {
+      /** @returns {{broker: object, asked: string[]}} a coordinator that echoes the bytes it was sent */
+      const echoing = (errorCode = 0) => {
+        const asked = []
+        const broker = coordinator()
+        broker.shareGroupDescribe.mockImplementation(async ({ groupIds }) => {
+          asked.push(...groupIds)
+          return { groups: groupIds.map((id) => group(echoOf(id), errorCode)) }
+        })
+        return { broker, asked }
+      }
+
+      test('is answered under the id the caller gave when the broker echoes the bytes sent', async () => {
+        const { broker, asked } = echoing()
+        f = fixture([broker])
+        const result = await f.admin.describeShareGroups(['team-\uD800', 'plain'])
+        expect(result.groups.map((r) => [r.groupId, r.errorCode])).toEqual([
+          ['team-\uD800', 0],
+          ['plain', 0],
+        ])
+        expect(asked.map(echoOf)).toEqual(['team-�', 'plain'])
+        expect(broker.shareGroupDescribe).toHaveBeenCalledTimes(1)
+      })
+
+      test('keeps its own error row as data under the id the caller gave', async () => {
+        const { broker } = echoing(30)
+        f = fixture([broker])
+        const result = await f.admin.describeShareGroups(['team-\uD800'])
+        expect(result.groups.map((r) => [r.groupId, r.errorCode])).toEqual([['team-\uD800', 30]])
+        expect(broker.shareGroupDescribe).toHaveBeenCalledTimes(1)
+      })
+
+      test('is sent once for two spellings of the same bytes and answered under each spelling', async () => {
+        const { broker, asked } = echoing()
+        f = fixture([broker])
+        const result = await f.admin.describeShareGroups(['a\uD800', 'a\uD801'])
+        expect(result.groups.map((r) => r.groupId)).toEqual(['a\uD800', 'a\uD801'])
+        expect(asked.map(echoOf)).toEqual(['a�'])
+      })
+
+      test.each([['team-other'], ['team-��']])(
+        'is still refused an answer row for %s',
+        async (answered) => {
+          const broker = coordinator()
+          broker.shareGroupDescribe.mockResolvedValueOnce({ groups: [group(answered)] })
+          f = fixture([broker])
+          await expect(f.admin.describeShareGroups(['team-\uD800'])).rejects.toBeInstanceOf(
+            KafkaJSInvariantViolation
+          )
+        }
+      )
+    })
+
+    test('sends and answers an ordinary Unicode group id unchanged', async () => {
+      const id = 'über-\u{1F600}'
+      const asked = []
+      const broker = coordinator()
+      broker.shareGroupDescribe.mockImplementation(async ({ groupIds }) => {
+        asked.push(...groupIds)
+        return { groups: groupIds.map((groupId) => group(echoOf(groupId))) }
+      })
+      f = fixture([broker])
+      const result = await f.admin.describeShareGroups([id])
+      expect(asked).toEqual([id])
+      expect(result.groups.map((r) => r.groupId)).toEqual([id])
+    })
   })
 
   describe('offset operations', () => {
@@ -737,6 +809,69 @@ describe('share administration', () => {
       }
     )
 
+    // A lone surrogate is written as U+FFFD, so a broker echoes that and not the string that was asked.
+    describe('a group id with a lone surrogate', () => {
+      const listRow = expected.describeShareGroupOffsetsV1.response.groups[0]
+      /** @returns {object} a coordinator answering the list with `row`, named as the bytes it read */
+      const echoing = (row) => {
+        const broker = coordinator()
+        broker.describeShareGroupOffsets.mockImplementation(async ({ groups }) => ({
+          groups: [{ ...row, groupId: echoOf(groups[0].groupId) }],
+        }))
+        return broker
+      }
+
+      test('is listed when the broker echoes the bytes sent', async () => {
+        f = fixture([echoing(listRow)])
+        const [topic] = await f.admin.listShareGroupOffsets({ groupId: 'team-\uD800' })
+        expect(topic.topic).toBe('alpha')
+        expect(topic.partitions[0].startOffset).toBe('9007199254740993')
+      })
+
+      test('throws the group error the broker answered rather than a foreign-group refusal', async () => {
+        f = fixture([echoing({ ...listRow, errorCode: 30, topics: [] })])
+        const error = await f.admin
+          .listShareGroupOffsets({ groupId: 'team-\uD800' })
+          .catch((e) => e)
+        expect(error).toBeInstanceOf(KafkaJSProtocolError)
+        expect(error.code).toBe(30)
+      })
+
+      test.each([['team-other'], ['team-��']])(
+        'is still refused an answer for %s',
+        async (answered) => {
+          const broker = coordinator()
+          broker.describeShareGroupOffsets.mockResolvedValue({
+            groups: [{ ...listRow, groupId: answered }],
+          })
+          f = fixture([broker])
+          const error = await f.admin
+            .listShareGroupOffsets({ groupId: 'team-\uD800' })
+            .catch((e) => e)
+          expect([error, error.cause].some((e) => e instanceof KafkaJSInvariantViolation)).toBe(
+            true
+          )
+          expect(broker.describeShareGroupOffsets).toHaveBeenCalledTimes(1)
+        }
+      )
+    })
+
+    test('lists an ordinary Unicode group id unchanged', async () => {
+      const id = 'über-\u{1F600}'
+      const asked = []
+      const broker = coordinator()
+      broker.describeShareGroupOffsets.mockImplementation(async ({ groups }) => {
+        asked.push(groups[0].groupId)
+        return {
+          groups: [{ ...expected.describeShareGroupOffsetsV1.response.groups[0], groupId: id }],
+        }
+      })
+      f = fixture([broker])
+      const [topic] = await f.admin.listShareGroupOffsets({ groupId: id })
+      expect(topic.topic).toBe('alpha')
+      expect(asked).toEqual([id])
+    })
+
     test.each(OFFSET_CALLS)(
       '%s rethrows a Broker-rejected protocol error as the same object after one attempt',
       async (method, options) => {
@@ -750,22 +885,27 @@ describe('share administration', () => {
       }
     )
 
-    test.each(OFFSET_CALLS)('%s relocates once to the new coordinator', async (method, options) => {
-      const first = coordinator(0)
-      const second = coordinator(1)
-      const wire = brokerMethodOf(method)
-      first[wire].mockResolvedValueOnce(
-        method === 'listShareGroupOffsets'
-          ? { groups: [{ groupId: 'share-group', errorCode: 16, topics: [] }] }
-          : { errorCode: 16, responses: [] }
-      )
-      f = fixture([first, second])
-      f.cluster.findGroupCoordinator.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
-      await f.admin[method](options)
-      expect(first[wire]).toHaveBeenCalledTimes(1)
-      expect(second[wire]).toHaveBeenCalledTimes(1)
-      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
-    })
+    test.each(OFFSET_CALLS)(
+      '%s keeps a coordinator error for mutations and relocates for reads',
+      async (method, options) => {
+        const first = coordinator(0)
+        const second = coordinator(1)
+        const wire = brokerMethodOf(method)
+        first[wire].mockResolvedValueOnce(
+          method === 'listShareGroupOffsets'
+            ? { groups: [{ groupId: 'share-group', errorCode: 16, topics: [] }] }
+            : { errorCode: 16, responses: [] }
+        )
+        f = fixture([first, second])
+        f.cluster.findGroupCoordinator.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+        const reading = method === 'listShareGroupOffsets'
+        if (reading) await f.admin[method](options)
+        else await expect(f.admin[method](options)).rejects.toMatchObject({ code: 16 })
+        expect(first[wire]).toHaveBeenCalledTimes(1)
+        expect(second[wire]).toHaveBeenCalledTimes(reading ? 1 : 0)
+        expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(reading ? 2 : 1)
+      }
+    )
 
     test.each([14, 16])(
       'offset group error %s remains a protocol error after bounded retry',
@@ -820,7 +960,31 @@ describe('share administration', () => {
         apiKey,
         apiName,
       })
+      expect(error.cause).toBeInstanceOf(KafkaJSProtocolError)
+      expect(error.cause).toMatchObject({ type: 'UNSUPPORTED_VERSION', code: 35 })
       expect(broker[wire]).toHaveBeenCalledTimes(1)
+    })
+
+    test.each(CALLS)('%s reports both ranges of a runtime 35', async (...call) => {
+      const [method] = call
+      const broker = coordinator()
+      const wire = brokerMethodOf(method)
+      const [, apiName, apiKey] = APIS.find(([name]) => name === wire)
+      broker[wire].mockResolvedValueOnce(
+        method === 'describeShareGroups' || method === 'listShareGroupOffsets'
+          ? { groups: [{ ...group('share-group'), errorCode: 35 }] }
+          : { errorCode: 35, responses: [] }
+      )
+      f = fixture([broker])
+      const error = await callWith(f.admin, call).catch((e) => e)
+      const client = requests[apiName].versions.map(Number)
+      const { minVersion, maxVersion } = broker.versions[apiKey]
+      expect(error.brokerRange).toEqual([minVersion, maxVersion])
+      expect(error.clientRange).toEqual([Math.min(...client), Math.max(...client)])
+      expect(error.message).toBe(
+        `Share groups refused: refused-by-broker; ${apiName}: client implements ` +
+          `v${Math.min(...client)}-v${Math.max(...client)}, broker supports v${minVersion}-v${maxVersion}`
+      )
     })
 
     /** Answers whose group envelope is fine but whose last partition or topic row says UNSUPPORTED_VERSION. */
@@ -868,15 +1032,21 @@ describe('share administration', () => {
         broker[wire].mockResolvedValueOnce(itemRefusals()[method])
         f = fixture([broker])
         const error = await f.admin[method](options).catch((e) => e)
+        const client = requests[apiName].versions.map(Number)
+        const { minVersion, maxVersion } = broker.versions[apiKey]
         expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
         expect(error).toMatchObject({
           name: 'KafkaJSShareGroupsNotSupportedError',
           reason: 'refused-by-broker',
           retriable: false,
           shareVersion: null,
+          brokerRange: [minVersion, maxVersion],
+          clientRange: [Math.min(...client), Math.max(...client)],
           apiKey,
           apiName,
         })
+        expect(error.cause).toBeInstanceOf(KafkaJSProtocolError)
+        expect(error.cause).toMatchObject({ type: 'UNSUPPORTED_VERSION', code: 35 })
         expect(broker[wire]).toHaveBeenCalledTimes(1)
         expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       }
@@ -901,6 +1071,36 @@ describe('share administration', () => {
       )
       expect(broker.describeShareGroupOffsets).not.toHaveBeenCalled()
     })
+
+    test.each([
+      ['missing', 'api-not-advertised', null, 'no version'],
+      ['preview', 'api-version-range', [0, 0], 'v0-v0'],
+      ['feature', 'feature-disabled', [1, 1], 'v1-v1; share.version level 0'],
+    ])(
+      'the %s capability refusal names both version ranges',
+      async (mode, reason, brokerRange, supports) => {
+        const broker = coordinator()
+        if (mode === 'missing') delete broker.versions[90]
+        if (mode === 'preview') broker.versions[90] = { minVersion: 0, maxVersion: 0 }
+        if (mode === 'feature') broker.finalizedFeatures = {}
+        f = fixture([broker])
+        const error = await f.admin
+          .listShareGroupOffsets({ groupId: 'share-group' })
+          .catch((e) => e)
+        expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+        expect(error).toMatchObject({
+          reason,
+          apiKey: 90,
+          apiName: 'DescribeShareGroupOffsets',
+          brokerRange,
+          clientRange: [1, 1],
+        })
+        expect(error.message).toBe(
+          `Share groups refused: ${reason}; DescribeShareGroupOffsets: ` +
+            `client implements v1-v1, broker supports ${supports}`
+        )
+      }
+    )
 
     test.each([
       ['describeShareGroups', 77, 'shareGroupDescribe'],
@@ -1308,6 +1508,61 @@ describe('share administration', () => {
           )
         )
         expect(f.pools[0].generationFor(key)).toBeGreaterThan(0)
+      }
+    )
+
+    test.each(CALLS)(
+      '%s reports both ranges of a runtime 35 through the coordinator lease',
+      async (...call) => {
+        const [method] = call
+        const wire = brokerMethodOf(method)
+        const [, apiName, apiKey] = APIS.find(([name]) => name === wire)
+        const scripted = script(
+          createScriptedCluster({
+            nodes: [{ id: 0, host: 'node0', port: 9092 }],
+            profile: 'share',
+          })
+        )
+        const refused = {
+          ShareGroupDescribe: ({ groupIds }) => ({
+            throttleTime: 0,
+            groups: groupIds.map((id) => group(id, 35)),
+          }),
+          DescribeShareGroupOffsets: () => ({
+            throttleTime: 0,
+            groups: [{ ...expected.describeShareGroupOffsetsV1.response.groups[0], errorCode: 35 }],
+          }),
+          AlterShareGroupOffsets: () => ({
+            ...expected.alterShareGroupOffsetsV0.response,
+            throttleTime: 0,
+            errorCode: 35,
+            responses: [],
+          }),
+          DeleteShareGroupOffsets: () => ({
+            ...expected.deleteShareGroupOffsetsV0.response,
+            throttleTime: 0,
+            errorCode: 35,
+            responses: [],
+          }),
+        }
+        scripted.answer(apiName, refused[apiName])
+        const admin = new Kafka(scripted.kafkaOptions({ retry })).admin()
+        try {
+          await admin.connect()
+          const error = await callWith(admin, call).catch((e) => e)
+          const [advertised] = scripted.apiVersionsTable().filter((row) => row.apiKey === apiKey)
+          const client = requests[apiName].versions.map(Number)
+          expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+          expect(error).toMatchObject({
+            reason: 'refused-by-broker',
+            apiKey,
+            brokerRange: [advertised.minVersion, advertised.maxVersion],
+            clientRange: [Math.min(...client), Math.max(...client)],
+          })
+        } finally {
+          await admin.disconnect()
+          scripted.assertClean()
+        }
       }
     )
 

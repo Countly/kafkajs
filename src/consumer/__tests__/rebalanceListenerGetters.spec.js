@@ -30,6 +30,21 @@ const until = async (predicate, label) => {
   }
 }
 
+/**
+ * Advances fake time in steps until the predicate holds.
+ * @param {() => boolean} predicate
+ * @param {string} label names the awaited boundary in the failure
+ * @param {{ stepMs?: number, limitMs?: number }} [options] step size and the most fake time to spend
+ * @returns {Promise<void>}
+ * @throws {Error} when the predicate still fails after `limitMs`
+ */
+const advanceUntil = async (predicate, label, { stepMs = 1, limitMs = 5000 } = {}) => {
+  for (let spent = 0; !predicate(); spent += stepMs) {
+    if (spent > limitMs) throw new Error(`Did not happen in fake time: ${label}`)
+    await jest.advanceTimersByTimeAsync(stepMs)
+  }
+}
+
 /** @param {object} cluster @param {string} api @returns {object[]} the frames of one API */
 const frames = (cluster, api) => cluster.requests().filter((request) => request.api === api)
 
@@ -300,14 +315,40 @@ describe('position and committed inside awaited rebalance callbacks', () => {
     })
 
     test('is refused once the callback expired', async () => {
-      const { held, running, read } = await runWithHeldPosition({
-        rebalanceTimeout: 100,
-        afterArrival: () => new Promise((resolve) => setTimeout(resolve, 300)),
-      })
-      await running
-      held.release()
-      const result = await read()
-      expect(result.error).toBeInstanceOf(Error)
+      // Fake time: the round budget runs out only when the test advances past it, which it does
+      // after the read is held at the broker, so the order never depends on the host's speed.
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      try {
+        const { held, running, read } = await runWithHeldPosition({
+          rebalanceTimeout: 10000,
+          afterArrival: () => new Promise(() => {}),
+        })
+        let ended = false
+        running.then(() => {
+          ended = true
+        })
+        await advanceUntil(() => held.call !== null, 'the position read at the broker')
+        expect(ended).toBe(false)
+
+        await advanceUntil(() => ended, 'the callback to expire', { stepMs: 100, limitMs: 30000 })
+        held.release()
+        let result
+        read().then((outcome) => {
+          result = outcome
+        })
+        await advanceUntil(() => result !== undefined, 'the late read to settle')
+        expect(result.error).toBeInstanceOf(Error)
+        expect(result.value).toBeUndefined()
+
+        let closed = false
+        const closing = consumer.disconnect().finally(() => {
+          closed = true
+        })
+        await advanceUntil(() => closed, 'the consumer to close', { stepMs: 10, limitMs: 60000 })
+        await closing
+      } finally {
+        jest.useRealTimers()
+      }
     })
 
     test('a read answered inside its own callback resolves', async () => {

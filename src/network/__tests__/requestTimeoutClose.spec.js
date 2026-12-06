@@ -314,6 +314,64 @@ describe('Network > a request timeout fails its generation', () => {
     )
   })
 
+  describe('when detaching the socket listeners throws', () => {
+    const DEADLINE = 10000
+
+    afterEach(() => jest.useRealTimers())
+
+    it('a timeout during a bounded drain closes the socket once, emits one timeout event, rejects the other held request with a close and releases the drain at once', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+      const entries = []
+      const logger = createLogger({
+        level: LEVELS.ERROR,
+        logCreator: () => (entry) => entries.push(entry),
+      })
+      const cluster = createScriptedCluster({ nodes: NODES })
+      const instrumentationEmitter = new InstrumentationEventEmitter()
+      const timeouts = []
+      instrumentationEmitter.addListener(NETWORK_REQUEST_TIMEOUT, (event) => timeouts.push(event))
+      const broker = open(cluster, { instrumentationEmitter, logger, maxInFlightRequests: 2 })
+      await broker.connect()
+      const connection = await broker.connectionPool.getConnection(0)
+      const firstGate = cluster.schedule.hold({ api: 'Metadata' })
+      const secondGate = cluster.schedule.hold({ api: 'Metadata' })
+      const timedOut = settle(broker.metadata([]))
+      await firstGate.arrived()
+      const peer = settle(broker.metadata([]))
+      await secondGate.arrived()
+      expect(cluster.sockets()).toHaveLength(1)
+
+      const [socket] = cluster.sockets()
+      const destroy = socket.destroy
+      socket.destroy = jest.fn((...args) => destroy(...args))
+      let closes = 0
+      socket.on('close', () => closes++)
+      const detachFailure = new Error('listener removal failed')
+      socket.on('removeListener', (event) => {
+        if (event === 'data') throw detachFailure
+      })
+      let drained = null
+      connection.disconnect({ drainTimeout: DEADLINE }).then(
+        (value) => (drained = { value }),
+        (error) => (drained = { error })
+      )
+      await jest.advanceTimersByTimeAsync(150)
+      await new Promise(setImmediate)
+
+      expect(drained).toEqual({ value: true })
+      expect(timeouts).toHaveLength(1)
+      expect(socket.destroy).toHaveBeenCalledTimes(1)
+      expect(socket.destroyed).toBe(true)
+      expect(closes).toBe(1)
+      expect((await timedOut).error).toBeInstanceOf(KafkaJSRequestTimeoutError)
+      expect((await peer).error).toBeInstanceOf(KafkaJSConnectionClosedError)
+      expect(connection.requestQueue.inflight.size).toBe(0)
+      expect(entries.map(({ log }) => log.message)).toContain(
+        'Failed to close the timed-out connection'
+      )
+    })
+  })
+
   describe('Connection#failGeneration', () => {
     const closed = (connection) =>
       new KafkaJSConnectionClosedError('Closed connection', { host: 'node0', port: 9092 })
@@ -627,7 +685,6 @@ describe('Failure removal across delayed reactions', () => {
           errorMessage: null,
         })),
       }))
-      const find = jest.spyOn(h.cluster, 'findGroupCoordinator')
       const protocol = new ClassicGroupProtocol({
         cluster: h.cluster,
         groupId: 'coordinator-refind',
@@ -637,29 +694,64 @@ describe('Failure removal across delayed reactions', () => {
         instrumentationEmitter: new InstrumentationEventEmitter(),
         logger: newLogger(),
       })
+      const findRequests = () =>
+        h.seam.requests().filter((request) => request.api === 'FindCoordinator')
+      const rpcRequests = () => h.seam.requests().filter((request) => request.api === api)
       try {
         await protocol.connect()
         Object.assign(protocol, { memberId: 'member-1', generationId: 3 })
         await send(protocol)
-        expect(protocol.coordinator).toBe(h.old)
-        expect(find).toHaveBeenCalledTimes(1)
+        const firstBinding = protocol.coordinatorLookup.currentBinding
+        const firstCoordinator = protocol.coordinator
+        expect(firstBinding).not.toBeNull()
+        expect(firstBinding).toMatchObject({ nodeId: 1, host: 'old', port: 9093 })
+        expect(firstCoordinator).toBe(firstBinding.transport.broker)
+        expect(firstCoordinator).not.toBe(h.old)
+        expect(firstCoordinator.isConnected()).toBe(true)
+        expect(findRequests()).toHaveLength(1)
+        const [firstRpc] = rpcRequests()
+        expect(firstRpc).toBeDefined()
+        expect(firstRpc.node).toBe(1)
         // A leave forgets the member id; the second send needs it again.
         protocol.memberId = 'member-1'
 
+        // Removing the ordinary broker node leaves the dedicated coordinator route intact.
         h.cluster.removeBroker({
           host: 'old',
           port: 9093,
           source: { broker: h.old, generation: h.old.connectionPool.generation },
         })
         expect(h.old.retired).toBe(true)
+        expect(protocol.coordinatorLookup.currentBinding).toBe(firstBinding)
+        expect(firstBinding.active).toBe(true)
+        expect(firstBinding.transport.retired).toBe(false)
+        expect(firstCoordinator.retired).toBe(false)
+        expect(firstCoordinator.isConnected()).toBe(true)
+
+        // Retiring the dedicated coordinator transport triggers rediscovery and a fresh socket.
+        h.cluster.coordinatorRegistry.retireTransport(firstBinding.transport, { drainTimeout: 0 })
+        expect(firstBinding.transport.retired).toBe(true)
+        expect(firstCoordinator.retired).toBe(true)
 
         await expect(send(protocol)).resolves.toBeUndefined()
-        expect(find).toHaveBeenCalledTimes(2)
-        expect(protocol.coordinator).toBe(h.cluster.brokerPool.brokers[1])
+        expect(findRequests()).toHaveLength(2)
+        const secondBinding = protocol.coordinatorLookup.currentBinding
+        expect(secondBinding).not.toBeNull()
+        expect(secondBinding).not.toBe(firstBinding)
+        expect(secondBinding).toMatchObject({ nodeId: 1, host: 'old', port: 9093 })
+        expect(secondBinding.transport).not.toBe(firstBinding.transport)
+        expect(protocol.coordinator).toBe(secondBinding.transport.broker)
+        expect(protocol.coordinator).not.toBe(firstCoordinator)
         expect(protocol.coordinator).not.toBe(h.old)
         expect(protocol.coordinator.isConnected()).toBe(true)
-        expect(h.seam.requests().filter((request) => request.api === api)).toHaveLength(2)
+
+        const rpcs = rpcRequests()
+        expect(rpcs).toHaveLength(2)
+        expect(rpcs[0].node).toBe(1)
+        expect(rpcs[1].node).toBe(1)
+        expect(rpcs[1].generation).toBeGreaterThan(rpcs[0].generation)
       } finally {
+        protocol.coordinatorLookup.release()
         jest.restoreAllMocks()
         await h.close()
       }

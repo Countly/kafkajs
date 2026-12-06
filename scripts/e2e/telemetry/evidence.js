@@ -878,9 +878,14 @@ const assertShareRefusal = (outcome, line) => {
   assertRefusal(outcome, { reason, apiKey: line === '4.0.2' ? 76 : 78 })
 }
 
+/** Protocol names of the two APIs a refused share connect can name. */
+const SHARE_REFUSAL_APIS = { 76: 'ShareGroupHeartbeat', 78: 'ShareFetch' }
+const SHARE_REFUSAL_RANGES = /^client implements v\d+-v\d+, broker supports (v\d+-v\d+|no version)$/
+
 /**
  * Compares a recorded share refusal exactly; a recorder that keeps the error message must hold
- * the message the client builds from the reason.
+ * the message layout the client builds: the reason, the refused API's name, then both version
+ * ranges.
  * @param {object} outcome recorded connect outcome
  * @param {{ reason: string, apiKey: number }} expected
  * @throws {Error} when any field differs
@@ -899,7 +904,13 @@ const assertRefusal = (outcome, { reason, apiKey }) => {
     'Share capability refusal differs'
   )
   if (message !== undefined) {
-    assert.equal(message, `Share groups refused: ${reason}`, 'Share capability refusal differs')
+    const opening = `Share groups refused: ${reason}; ${SHARE_REFUSAL_APIS[apiKey]}: `
+    assert(
+      typeof message === 'string' &&
+        message.startsWith(opening) &&
+        SHARE_REFUSAL_RANGES.test(message.slice(opening.length)),
+      'Share capability refusal differs'
+    )
   }
 }
 
@@ -3045,8 +3056,8 @@ const verifyChurnSegments = (record, directory, manifest, archive) => {
 }
 
 /**
- * The complete-stream accounting of the churn segments: F08's request, error and cancellation
- * predicate over every segment with allowances fixed by the catalogue and the schedule, never by
+ * The complete-stream accounting of the churn segments: every telemetry request, error and
+ * cancellation accounted for over every segment with allowances fixed by the catalogue and the schedule, never by
  * the transcript itself (error 42 only, and faults exactly on the sockets the segment's scheduled
  * retirements faulted); no Get error at all; and the final of each segment's one close. Under a
  * nonempty selection in force when the close began, the close owes exactly one final, written

@@ -40,9 +40,6 @@ describe('hook quiescence and captured reentry', () => {
   })
   it('times out a held handler without false quiescence', async () => {
     jest.useFakeTimers()
-    jest
-      .spyOn(require('node:perf_hooks').performance, 'now')
-      .mockImplementation(() => performance.now())
     const baseline = jest.getTimerCount()
     const runner = makeRunner()
     const r = round()
@@ -194,6 +191,7 @@ describe('hook quiescence and captured reentry', () => {
           `
 const Runner = require(process.argv[1])
 const ConsumerGroup = require(process.argv[2])
+const GroupOwnership = require(process.argv[4])
 const { performance } = require('node:perf_hooks')
 let now = 0
 Object.defineProperty(performance, 'now', { value: () => now })
@@ -209,6 +207,7 @@ global.clearTimeout = (timer) => { timers.delete(timer); return cancel(timer) }
 const unhandled = []
 process.on('unhandledRejection', error => unhandled.push(error.name))
 const group = Object.assign(Object.create(ConsumerGroup.prototype), {
+  ownership: new GroupOwnership(),
   idleWait: { disposed: false }, rebalanceTimeout: 20,
   cluster: { brokerPool: { allowAutoTopicCreation: false } },
   isStopping: () => false,
@@ -252,6 +251,7 @@ const observe = runner.waitForPartitions([{ topic: 'orders', partitions: [0] }],
           require.resolve('../runner'),
           require.resolve('../consumerGroup'),
           boundary,
+          require.resolve('../groupOwnership'),
         ],
         { encoding: 'utf8', timeout: 5000, env: process.env }
       )
@@ -315,6 +315,9 @@ describe('public re-entry from a rebalance callback', () => {
   const exercise = async (hook, mode) => {
     rig = createPublicRig({ cooperative: mode === 'cooperative' })
     rig.joins.push({ assignment: { [TOPIC]: [0, 1] }, generationId: 2 })
+    // A close-time callback's detached calls can outlive this test: they must reach this
+    // consumer, never the next test's.
+    const { consumer } = rig
     const inside = {}
     const after = {}
     const detached = []
@@ -322,19 +325,19 @@ describe('public re-entry from a rebalance callback', () => {
       [hook]: async () => {
         for (const [name, call] of Object.entries(attempts)) {
           if (LIFECYCLE.includes(name) || READS.includes(name)) continue
-          inside[name] = await outcome(() => call(rig.consumer))
+          inside[name] = await outcome(() => call(consumer))
         }
         detached.push(
           new Promise((resolve) => setTimeout(resolve, 5)).then(async () => {
             for (const [name, call] of Object.entries(attempts)) {
-              after[name] = await outcome(() => call(rig.consumer))
+              after[name] = await outcome(() => call(consumer))
             }
           })
         )
       },
     }
-    await rig.consumer.subscribe({ topic: TOPIC })
-    await rig.consumer.run({ eachMessage: () => {}, rebalanceListener: listener })
+    await consumer.subscribe({ topic: TOPIC })
+    await consumer.run({ eachMessage: () => {}, rebalanceListener: listener })
     await Promise.all(detached)
     return { inside, after }
   }

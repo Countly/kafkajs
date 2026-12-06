@@ -43,6 +43,8 @@ const { encodeName, encodeTopicPartitions } = require('../encodeFields')
  * @param {string|null} [options.serverAssignor=null]
  * @param {{topicId: string, partitions: number[]}[]|null} [options.topicPartitions=null] the
  *   partitions this member currently owns, null when unchanged
+ * @returns {object} the protocol request; `encodeSync` encodes the same body synchronously, for a
+ *   frame built at its write
  */
 module.exports = ({
   groupId,
@@ -55,11 +57,8 @@ module.exports = ({
   subscribedTopicRegex = null,
   serverAssignor = null,
   topicPartitions = null,
-}) => ({
-  apiKey,
-  apiVersion: 1,
-  apiName: 'ConsumerGroupHeartbeat',
-  encode: async () =>
+}) => {
+  const encodeSync = () =>
     new Encoder()
       .writeUVarIntString(groupId)
       .writeUVarIntString(memberId)
@@ -73,8 +72,15 @@ module.exports = ({
       .writeUVarIntArray(
         topicPartitions == null ? null : topicPartitions.map(encodeTopicPartitions)
       )
-      .writeTaggedFields(),
-})
+      .writeTaggedFields()
+  return {
+    apiKey,
+    apiVersion: 1,
+    apiName: 'ConsumerGroupHeartbeat',
+    encode: async () => encodeSync(),
+    encodeSync,
+  }
+}
 
 module.exports.schema = {
   api: 'ConsumerGroupHeartbeat',

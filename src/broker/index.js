@@ -1,18 +1,44 @@
-const { currentDeadline, checked, withAdminGuard, sharedSetup } = require('../admin/deadline')
+const {
+  currentDeadline,
+  currentMutation,
+  checked,
+  withAdminGuard,
+  sharedSetup,
+} = require('../admin/deadline')
 const Lock = require('../utils/lock')
 const describeThrown = require('../network/describeThrown')
+const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const { Types: Compression } = require('../protocol/message/compression')
+const Encoder = require('../protocol/encoder')
 const { requests, lookup, selectVersion } = require('../protocol/requests')
 const { partitionResults } = require('../protocol/requests/produce/partitionResults')
+const { captureEntries, RecordEntries, OWNED_RECORDS } = require('../protocol/recordBatch/entries')
+const { requireCoverage } = require('../protocol/requests/responseCoverage')
+const { validateTopics } = require('../protocol/requests/offsetFetch/responseIdentity')
 const { NO_TOPIC_ID, usableTopicIds } = require('../protocol/requests/topicIds')
-const { assertSameProtocol } = require('../protocol/requests/groupProtocolCheck')
+const { assertSameProtocol, assertJoinAnswer } = require('../protocol/requests/groupProtocolCheck')
 const {
+  KafkaJSCommitFailedError,
   KafkaJSConnectionClosedError,
+  KafkaJSError,
   KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
+  KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
+  KafkaJSTransactionAbortableError,
 } = require('../errors')
 const { attachFailureSource } = require('./failureSource')
+const {
+  ADMIN_MUTATION,
+  ON_WRITE,
+  OWNER,
+  ON_DECODED,
+  UNCHECKED_ROWS,
+  currentRequestAuthority,
+} = require('./privateOptions')
+const {
+  readResults: readGroupDescriptionResults,
+} = require('../protocol/requests/describeGroups/responseRows')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { GROUP_STATES, GROUP_TYPES, toDisplayName } = require('../protocol/groupTypes')
 const shuffle = require('../utils/shuffle')
@@ -21,6 +47,28 @@ const shuffle = require('../utils/shuffle')
 // above it, whatever the broker advertises.
 // @see clients/src/main/resources/common/message/FetchRequest.json (Apache Kafka 4.3.1)
 const FETCH_TOPIC_NAMES_MAX_VERSION = 12
+
+// How a full Fetch answer is held to its request: a pair may be missing (a broker may leave a
+// partition out), never unrequested, and never answered more often than the request named it. A
+// request repeats a pair only through a custom assigner that assigns a partition twice or a direct
+// broker call. Keyed by id, an entry whose id the request did not carry has a null name and is
+// left to the caller. Built once: the check runs on every full answer, and an answer in request
+// order costs no allocation.
+const BY_NAME = Object.freeze({ rowTopic: 'topicName', missing: 'allow' })
+const BY_ID = Object.freeze({ ...BY_NAME, skipUnnamed: true })
+
+/**
+ * Whether a Fetch answer's session id can answer a session request (KIP-227): a full one (epoch 0)
+ * opens a session or none, so the id is never negative; an incremental one keeps its session or
+ * ends it with 0. An answer below v7 carries no id.
+ * @param {number|undefined} answered the answer's session id
+ * @param {number} sessionId the request's session id
+ * @param {number} sessionEpoch the request's epoch, 0 or above
+ * @returns {boolean}
+ */
+const answersSession = (answered, sessionId, sessionEpoch) =>
+  answered === undefined ||
+  (sessionEpoch === 0 ? answered >= 0 : answered === 0 || answered === sessionId)
 
 // The last OffsetCommit and OffsetFetch version keyed by topic name. A request that carries no
 // topic ids cannot be sent above it, whatever the broker advertises.
@@ -59,9 +107,9 @@ const offsetsTopicIds = (topics) => {
 // @see clients/src/main/java/org/apache/kafka/common/requests/SyncGroupRequest.java (Apache Kafka 4.3.1, areMandatoryProtocolTypeAndNamePresent)
 const SYNC_GROUP_NO_PROTOCOL_MAX_VERSION = 4
 
-// The last Produce version keyed by topic name. A request that supplies no topic ids cannot be
-// sent above it, whatever the broker advertises.
-// @see clients/src/main/resources/common/message/ProduceRequest.json (Apache Kafka 4.3.1)
+// v11 is the retained ceiling for a request that carries no topic ids (safe for transaction
+// version 1); v12 is still name-keyed, v13+ uses TopicId.
+// @see clients/src/main/resources/common/message/ProduceRequest.json (Apache Kafka 4.4.0)
 const PRODUCE_TOPIC_NAMES_MAX_VERSION = 11
 
 // The last Produce, EndTxn and TxnOffsetCommit versions a transaction may use while its
@@ -132,6 +180,60 @@ const produceCeiling = ({ transactionalId, transactionVersion, topicIds }) => {
   }
 
   return topicIds == null ? PRODUCE_TOPIC_NAMES_MAX_VERSION : undefined
+}
+
+/**
+ * The library's own copy of a Produce request's `topicData`, read once by index: each topic's
+ * name and partitions, each partition's index and first sequence, and its records taken over as
+ * owned entries (`captureEntries`), the ones without a timestamp at `now`. A partition the
+ * producer already took over carries its entries under `OWNED_RECORDS`, and they are used as they
+ * are. Nothing the caller passed is read again.
+ * @param {{ topic: string, partitions: { partition: number, firstSequence?: number,
+ *   messages: object[] }[] }[]} topicData
+ * @param {number} now
+ * @returns {{ topic: string, partitions: { partition: number, firstSequence?: number,
+ *   messages: import('../protocol/recordBatch/entries').RecordEntries }[] }[]}
+ * @throws {import('../errors').KafkaJSInvalidConfigurationError} (a `KafkaJSNonRetriableError`) for
+ *   a partition's `messages` that is not an array, a record that is missing or not an object, a
+ *   record field that cannot be written, or a Buffer detached or out of bounds while it is read
+ */
+const captureTopicData = (topicData, now) => {
+  const topics = []
+  for (let t = 0, count = topicData.length; t < count; t++) {
+    const { topic, partitions: sent } = topicData[t]
+    const partitions = []
+    for (let p = 0, length = sent.length; p < length; p++) {
+      const {
+        partition,
+        firstSequence,
+        compressionCodec,
+        messages,
+        [OWNED_RECORDS]: owned,
+      } = sent[p]
+      partitions.push({
+        partition,
+        firstSequence,
+        compressionCodec,
+        messages: RecordEntries.is(owned) ? owned : captureEntries(messages, { now }),
+      })
+    }
+    topics.push({ topic, partitions })
+  }
+  return topics
+}
+
+/**
+ * Drops the records of a captured `topicData`, keeping each topic and partition its answer is
+ * checked against.
+ * @param {ReturnType<typeof captureTopicData>} topics
+ * @returns {void}
+ */
+const releaseRecords = (topics) => {
+  for (const { partitions } of topics) {
+    for (const partition of partitions) {
+      partition.messages = null
+    }
+  }
 }
 
 const PRIVATE = {
@@ -403,15 +505,20 @@ module.exports = class Broker {
    * @throws {KafkaJSConnectionClosedError} when its pool was replaced while connecting
    * @throws {Error} the error the guard returned
    */
-  async connect({ guard } = {}) {
+  async connect({ guard, preDialGuard, preDialCancel } = {}) {
     const operation = currentDeadline()
-    if (operation) return operation.wait(() => sharedSetup(() => this.connect({ guard })))
+    if (operation)
+      return operation.wait(() =>
+        sharedSetup(() => this.connect({ guard, preDialGuard, preDialCancel }))
+      )
     this.throwIfRetired()
     this.throwIfRefused(guard)
+    this.throwIfRefused(preDialGuard)
     await this.lock.acquire()
     try {
       this.throwIfRetired()
       this.throwIfRefused(guard)
+      this.throwIfRefused(preDialGuard)
       if (this.isConnected()) {
         return
       }
@@ -442,8 +549,8 @@ module.exports = class Broker {
         }
         return
       }
-      const attempt =
-        connection.setupAttempt?.status === 'active' ? connection.setupAttempt : pool.beginSetup()
+      const existingAttempt = connection.setupAttempt?.status === 'active'
+      const attempt = existingAttempt ? connection.setupAttempt : pool.beginSetup()
       attempt.brokerManaged = true
       let setupGeneration = pool.generation
       const originalPool = () => {
@@ -453,7 +560,10 @@ module.exports = class Broker {
         this.throwIfReplaced(pool)
       }
       try {
-        await connection.connect({ attempt })
+        await connection.connect({
+          attempt,
+          ...(existingAttempt ? null : { preDialGuard, preDialCancel }),
+        })
         originalPool()
 
         // Read once: this is the generation the negotiated table below is learned at, not
@@ -516,16 +626,29 @@ module.exports = class Broker {
    * Retires a broker that was replaced: its pool opens nothing again, so an operation that held a
    * reference across an await fails with a retriable `KafkaJSConnectionError` (from `connect()`,
    * `getConnection()` or `send()`) and looks the broker up again, and its connections drain for at
-   * most `drainTimeout`. A retired broker stays retired.
+   * most `drainTimeout`. A retired broker stays retired. The connections are closed even when
+   * fencing the pool throws; the first failure rejects once they are.
    * @private
    * @param {object} [options]
    * @param {number} [options.drainTimeout] ms to wait for requests; the pool's own when omitted
-   * @returns {Promise} settles when the connections are closed; callers do not wait for it
+   * @returns {Promise<void>} settles when the connections are closed
+   * @throws {Error} the fencing failure, else the close failure
    */
-  retire(options) {
+  async retire(options) {
     this.retired = true
-    this.connectionPool.retire()
-    return this.disconnect(options)
+    // Boxed, so a falsy reason still counts as a failure.
+    let failure = null
+    try {
+      this.connectionPool.retire()
+    } catch (reason) {
+      failure = { reason }
+    }
+    try {
+      await this.disconnect(options)
+    } catch (reason) {
+      failure ??= { reason }
+    }
+    if (failure) throw failure.reason
   }
 
   /**
@@ -656,7 +779,7 @@ module.exports = class Broker {
    * `lookupRequest`, with an optional per-request ceiling.
    *
    * A capped builder is memoised per `(apiKey, maxVersion)` because the cap is a hot-path
-   * decision — a fetch downgraded to v12 while a topic id is unknown, a produce held at v11 or
+   * decision — a fetch keyed by name capped at v12, a produce held at v11 or
    * v12 by its transaction version — and rebuilding the selector per request would allocate on
    * it. The map holds one entry per cap a caller uses, a handful per `Broker` instance. It is
    * cleared wherever `lookupRequest` or `versionsGeneration` is assigned, so it can never outlive
@@ -792,6 +915,9 @@ module.exports = class Broker {
    * @param {boolean} [options.lenient=false] retains per-topic/partition errors in data
    * @param {boolean} [options.allowLeaderless=false] keeps a partition without a leader in data;
    *   other errors still throw
+   * @param {boolean} [options.retainTopicErrors=false] keeps every topic and partition error in
+   *   data for the caller to judge, topics first (see the Metadata `checkPartitions`); only a
+   *   top-level error throws
    * @returns {Promise<object>} decoded response; no cache installation
    * @throws {Error} original transport/auth/parse failure or guard refusal
    */
@@ -800,6 +926,7 @@ module.exports = class Broker {
       guard,
       lenient = false,
       allowLeaderless = false,
+      retainTopicErrors = false,
       includeTopicAuthorizedOperations = false,
       includeClusterAuthorizedOperations = false,
       allowAutoTopicCreation = this.allowAutoTopicCreation,
@@ -819,6 +946,7 @@ module.exports = class Broker {
         allowAutoTopicCreation,
         lenient,
         allowLeaderless,
+        retainTopicErrors,
         includeTopicAuthorizedOperations,
         includeClusterAuthorizedOperations,
       }),
@@ -856,6 +984,9 @@ module.exports = class Broker {
   }
 
   /**
+   * Sends one Produce request. `topicData` is read once, during this call and before it first
+   * waits: each record becomes bytes the library owns, and a record without a timestamp takes the
+   * time of this call. Changing a record, a Buffer or the arrays afterwards changes nothing sent.
    * @public
    * @param {Object} request
    * @param {Array} request.topicData An array of messages per topic and per partition, example:
@@ -903,6 +1034,9 @@ module.exports = class Broker {
    * @param {number} [request.producerEpoch=0] Broker assigned producerEpoch
    * @param {import("../../types").CompressionTypes} [request.compression=CompressionTypes.None] Compression codec
    * @param {number} [request.compressionLevel] optional level for the selected codec
+   * @param {?Function} [request.compressionCodec] the codec factory a producer send pinned at its
+   *   call, used instead of the registry; absent, the registry's factory for `compression` at
+   *   encode. Internal: serves the producer's send path; not typed.
    * @param {Map<string, string>} [request.topicIds] topic name to topic id. When every topic in
    *   this request has one, the request can be negotiated at v13, which keys topics by id
    *   (KIP-516); the inverse map is derived here and bound onto the response codec so the decoded
@@ -914,10 +1048,14 @@ module.exports = class Broker {
    *   v13. Ignored without a `transactionalId`.
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check;
    *   the complete encoded frame length is supplied only at transmission
+   * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
    * @param {boolean} [request.perPartitionResults=false] resolve every partition's outcome, a
    *   failing one included, instead of throwing the first failing partition's error. With
-   *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way.
-   *   Internal: serves the producer's send path; not typed.
+   *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way. An
+   *   answer with a duplicate row, or a row the request did not carry, rejects with a retriable
+   *   `KafkaJSError`; a row that is missing is not an error here, and the caller retries the
+   *   batch it belonged to. A request without this option keeps its existing parse and is not
+   *   checked. Internal: serves the producer's send path; not typed.
    * @returns {Promise<object|import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined>}
    *   the decoded response, or with `perPartitionResults` one `PartitionResult` per partition;
    *   `undefined` with `acks: 0`
@@ -936,10 +1074,12 @@ module.exports = class Broker {
     timeout = 30000,
     compression = Compression.None,
     compressionLevel,
+    compressionCodec,
     maxVersion,
     transactionVersion = 1,
     perPartitionResults = false,
     guard,
+    [OWNER]: owner,
   }) {
     this.throwIfRefused(guard)
     // The ceiling is permanent, not scaffolding: `Broker` is a public type and
@@ -987,18 +1127,31 @@ module.exports = class Broker {
       }
     }
 
+    // Taken over before the first await: what the caller changes later never reaches the wire.
+    const captured = captureTopicData(topicData, Date.now())
     const protocolRequest = produce({
       acks,
       timeout,
       compression,
       compressionLevel,
-      topicData,
+      compressionCodec,
+      topicData: captured,
       topicIds,
       topicNames,
       transactionalId,
       producerId,
       producerEpoch,
     })
+    if (owner != null) protocolRequest.owner = owner
+    // The request lives until its answer arrives; its records are not needed after the encoding.
+    const { encode } = protocolRequest.request
+    protocolRequest.request.encode = async () => {
+      try {
+        return await encode()
+      } finally {
+        releaseRecords(captured)
+      }
+    }
 
     if (!perPartitionResults) {
       return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
@@ -1009,7 +1162,14 @@ module.exports = class Broker {
         ...protocolRequest,
         response: {
           decode: protocolRequest.response.decode,
-          parse: partitionResults,
+          parse: (data) => {
+            requireCoverage('Produce', captured, data.topics, {
+              rowTopic: 'topicName',
+              repeats: 'refuse',
+              missing: 'allow',
+            })
+            return partitionResults(data)
+          },
         },
       },
       guard
@@ -1043,12 +1203,15 @@ module.exports = class Broker {
    * @param {string} [request.rackId=''] A rack identifier for this client. This can be any string value which indicates where this
    *                           client is physically located. It corresponds with the broker config `broker.rack`.
    * @param {boolean} [request.checkCrcs=true] Verify the CRC32C checksum of every record batch in the response
-   *                           (Java's `check.crcs`). A mismatch is a corrupt batch (`KafkaJSCorruptRecordError`,
-   *                           reason `checksum`) that ends its partition's records in the response.
-   * @param {number} [request.maxDecompressedBatchBytes=1073741824] The most a record batch may decompress
-   *                           to, in bytes, for every codec. It also sets the record ceiling,
-   *                           `max(1, floor(bytes / 512))` records per batch. A batch past either is a corrupt
-   *                           batch (`KafkaJSCorruptRecordError`) that ends its partition's records in the response.
+   *                           and the CRC-32 of every message of an old-format (magic 0 or 1) message set
+   *                           (Java's `check.crcs`). A mismatch is a corrupt batch or message
+   *                           (`KafkaJSCorruptRecordError`, reason `checksum`) that ends its partition's records
+   *                           in the response.
+   * @param {number} [request.maxDecompressedBatchBytes=1073741824] The most a record batch or compressed
+   *                           message may decompress to, in bytes, for every codec. It also sets the record
+   *                           ceiling, `max(1, floor(bytes / 512))` records per batch or compressed message. One
+   *                           past either is a corrupt batch or message (`KafkaJSCorruptRecordError`) that ends its
+   *                           partition's records in the response.
    * @param {Map<string, string>} [request.topicIds] topic name -> topic id, for every topic in
    *   this request. A request that supplies none is capped at the last version keyed by name, so a
    *   caller that knows nothing about topic ids keeps working unchanged.
@@ -1065,6 +1228,14 @@ module.exports = class Broker {
    *   id this request did not ask for (a broker bug) comes back as `topicName: null` with its
    *   `topicId` intact; deciding what to do about that belongs to the caller, which is why nothing
    *   is logged here.
+   * @throws {import('../errors').KafkaJSError} retriable, when the answer to a full request
+   *   (`sessionEpoch` -1 or 0) names a partition or topic the request did not carry, or names a
+   *   partition more often than the request named it (a request repeats a pair only through a
+   *   custom assigner that assigns a partition twice or a direct broker call); partitions it leaves
+   *   out are allowed. An answer in request order is checked without allocating.
+   *   Also retriable, when the answer to a session request (`sessionEpoch` 0 or above) and without
+   *   a top-level error carries a session id that cannot answer it: negative on a full request, or
+   *   on an incremental one neither the request's id nor 0.
    */
   async fetch({
     replicaId,
@@ -1084,7 +1255,6 @@ module.exports = class Broker {
     guard,
   }) {
     this.throwIfRefused(guard)
-    // TODO: validate topics not null/empty
     // Ids are what v13+ is keyed by, so a request without them cannot be sent above v12. A caller
     // may still ask for something lower.
     const cap =
@@ -1143,7 +1313,22 @@ module.exports = class Broker {
 
     // `lookupRequest` returns a builder, so the negotiated version is only observable on the
     // request it built. Below v13 the response is already keyed by name and nothing is allocated.
+    // A full answer is checked against what was sent; an incremental one carries only what
+    // changed, and its session checks it. A session id that cannot answer a session request fails
+    // it here, like a mismatched answer, so the caller's retry budget bounds a broker that repeats it.
+    if (
+      sessionEpoch >= 0 &&
+      !response.errorCode &&
+      !answersSession(response.sessionId, sessionId, sessionEpoch)
+    ) {
+      throw new KafkaJSError(
+        `Fetch response carries session id ${response.sessionId}, which cannot answer session ${sessionId} at epoch ${sessionEpoch}`,
+        { retriable: true }
+      )
+    }
+    const full = sessionEpoch <= 0
     if (topicIds == null || built.request.apiVersion <= FETCH_TOPIC_NAMES_MAX_VERSION) {
+      if (full) requireCoverage('Fetch', consolidatedTopicPartitions, response.responses, BY_NAME)
       return response
     }
 
@@ -1168,6 +1353,7 @@ module.exports = class Broker {
       delete entry.topicId
     }
 
+    if (full) requireCoverage('Fetch', consolidatedTopicPartitions, response.responses, BY_ID)
     return response
   }
 
@@ -1343,7 +1529,13 @@ module.exports = class Broker {
    * @param {string|null} [request.serverAssignor=null]
    * @param {{topicId: string, partitions: number[]}[]|null} [request.topicPartitions=null]
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
-   *   caller's operation; it never reaches the request
+   *   caller's operation; it never reaches the request. It must not depend on the frame length,
+   *   which a frame built at its write does not have when the check runs
+   * @param {() => object} [request.prepareAtWrite] private: returns the fields of this request as
+   *   they are at the instant of its write, synchronously; the frame is then built from them, at
+   *   the version negotiated now, instead of from the fields above
+   * @param {() => void} [request.onSent] private: called synchronously right after `socket.write`
+   *   accepts the built frame, never on pre-write or synchronous socket failure
    * @returns {Promise<object>} the decoded response, including a nullable `assignment`
    * @throws {KafkaJSNonRetriableError} when a regex is given and the broker only offers v0
    * @throws {KafkaJSServerDoesNotSupportApiKey} when the broker does not offer the API
@@ -1361,6 +1553,8 @@ module.exports = class Broker {
     serverAssignor = null,
     topicPartitions = null,
     guard,
+    prepareAtWrite,
+    onSent,
   }) {
     this.throwIfRefused(guard)
     // Only a regex needs the version up front, and this method runs once per heartbeat interval:
@@ -1385,19 +1579,26 @@ module.exports = class Broker {
       requests.ConsumerGroupHeartbeat
     )
 
+    const protocolRequest = consumerGroupHeartbeat({
+      groupId,
+      memberId,
+      memberEpoch,
+      instanceId,
+      rackId,
+      rebalanceTimeoutMs,
+      subscribedTopicNames,
+      subscribedTopicRegex,
+      serverAssignor,
+      topicPartitions,
+    })
     return await this[PRIVATE.SEND_REQUEST](
-      consumerGroupHeartbeat({
-        groupId,
-        memberId,
-        memberEpoch,
-        instanceId,
-        rackId,
-        rebalanceTimeoutMs,
-        subscribedTopicNames,
-        subscribedTopicRegex,
-        serverAssignor,
-        topicPartitions,
-      }),
+      prepareAtWrite
+        ? {
+            ...protocolRequest,
+            prepareAtWrite: () => consumerGroupHeartbeat(prepareAtWrite()).request,
+            ...(onSent && { onSent }),
+          }
+        : protocolRequest,
       guard
     )
   }
@@ -1409,13 +1610,47 @@ module.exports = class Broker {
    * @param {import("../protocol/coordinatorTypes").CoordinatorType} request.coordinatorType The type of coordinator to find
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
-   * @returns {Promise}
+   * @param {() => (() => void)|void} [request[ON_WRITE]] private hook called once immediately before
+   *   physical transmission; an optional returned commit callback runs after a successful
+   *   synchronous socket write and in-flight registration
+   * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
+   * @returns {Promise<{ coordinator: { nodeId: number, host: string, port: number } }>} an answer
+   *   with an error code is thrown as that error before the node is looked at
+   * @throws {import('../errors').KafkaJSError} retriable, when a v4 or later answer is for another
+   *   key, or a success names a node id below 0, no host or a port outside 1-65535: a broker names
+   *   no node only with an error. The cluster then asks the next broker.
    */
-  async findGroupCoordinator({ groupId, coordinatorType, guard }) {
-    // TODO: validate groupId, mandatory
+  async findGroupCoordinator({
+    groupId,
+    coordinatorType,
+    guard,
+    [ON_WRITE]: onWrite,
+    [OWNER]: owner,
+  }) {
     this.throwIfRefused(guard)
     const findCoordinator = this.lookupRequest(apiKeys.GroupCoordinator, requests.GroupCoordinator)
-    return await this[PRIVATE.SEND_REQUEST](findCoordinator({ groupId, coordinatorType }), guard)
+    const request = findCoordinator({ groupId, coordinatorType })
+    if (onWrite) request.onWrite = onWrite
+    if (owner != null) request.owner = owner
+    const answer = await this[PRIVATE.SEND_REQUEST](request, guard)
+
+    const { nodeId, host, port } = answer.coordinator
+    if (
+      !Number.isInteger(nodeId) ||
+      nodeId < 0 ||
+      typeof host !== 'string' ||
+      host === '' ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      throw new KafkaJSError(
+        `FindCoordinator response names an unusable coordinator: node ${nodeId} at ${host}:${port}`,
+        { retriable: true }
+      )
+    }
+
+    return answer
   }
 
   /**
@@ -1436,11 +1671,20 @@ module.exports = class Broker {
    * @returns {Promise}
    * @throws {KafkaJSProtocolError} INCONSISTENT_GROUP_PROTOCOL when the coordinator reports a
    *   protocol type (JoinGroup v7 and later) other than `protocolType`; a null report is accepted
+   * @throws {KafkaJSError} retriable, type `MALFORMED_GROUP_ANSWER`, for a success no coordinator
+   *   sends: no member id, a negative generation, a protocol not in `groupProtocols`, or a leader's
+   *   member list with an id missing, repeated or without the leader (`assertJoinAnswer`)
    * @param {object} [options] private request scope
    * @param {() => Error|null} [options.guard] checked through both member-ID handshake sends
    * @param {(memberId: string) => void} [options.onMemberIdRequired] called synchronously with the
    *   id a MEMBER_ID_REQUIRED answer assigns, before the second send, so the caller keeps it
    *   whether or not that send succeeds
+   * @param {(refusal: Error|null) => void} [options.onResponse] called only when an actual
+   *   JoinGroup response frame is decoded or validated: with the refusal error for a malformed
+   *   JoinGroup answer, or null for a valid response or JoinGroup protocol error
+   * @param {() => Array} [options.selectGroupProtocols] private: returns, synchronously at each
+   *   send's write, the protocols that send carries instead of `groupProtocols`; it must run no
+   *   user code. The guard must then not depend on the frame length
    */
   async joinGroup(
     {
@@ -1452,23 +1696,60 @@ module.exports = class Broker {
       protocolType = 'consumer',
       groupProtocols,
     },
-    { guard, onMemberIdRequired } = {}
+    { guard, onMemberIdRequired, onResponse, selectGroupProtocols } = {}
   ) {
     this.throwIfRefused(guard)
     const joinGroup = this.lookupRequest(apiKeys.JoinGroup, requests.JoinGroup)
-    const makeRequest = (assignedMemberId = memberId) =>
-      this[PRIVATE.SEND_REQUEST](
-        joinGroup({
-          groupId,
-          sessionTimeout,
-          rebalanceTimeout,
-          memberId: assignedMemberId,
-          groupInstanceId,
-          protocolType,
-          groupProtocols,
-        }),
-        guard
-      )
+    const fields = (assignedMemberId, protocols) => ({
+      groupId,
+      sessionTimeout,
+      rebalanceTimeout,
+      memberId: assignedMemberId,
+      groupInstanceId,
+      protocolType,
+      groupProtocols: protocols,
+    })
+    let offeredProtocols = groupProtocols
+    const makeRequest = (assignedMemberId = memberId) => {
+      offeredProtocols = groupProtocols
+      const protocolRequest = joinGroup(fields(assignedMemberId, groupProtocols))
+      const request = selectGroupProtocols
+        ? {
+            ...protocolRequest,
+            prepareAtWrite: () => {
+              const selected = selectGroupProtocols()
+              const prepared = joinGroup(fields(assignedMemberId, selected)).request
+              offeredProtocols = selected
+              return prepared
+            },
+          }
+        : protocolRequest
+      const observed = onResponse
+        ? {
+            ...request,
+            response: {
+              ...request.response,
+              decode: async (rawData) => {
+                try {
+                  return await request.response.decode(rawData)
+                } catch (error) {
+                  if (error instanceof KafkaJSProtocolError) onResponse(null)
+                  throw error
+                }
+              },
+              parse: async (data) => {
+                try {
+                  return await request.response.parse(data)
+                } catch (error) {
+                  if (error instanceof KafkaJSProtocolError) onResponse(null)
+                  throw error
+                }
+              },
+            },
+          }
+        : request
+      return this[PRIVATE.SEND_REQUEST](observed, guard)
+    }
 
     let response
     try {
@@ -1482,7 +1763,14 @@ module.exports = class Broker {
       response = await makeRequest(error.memberId)
     }
 
-    assertSameProtocol(response.protocolType, protocolType)
+    try {
+      assertSameProtocol(response.protocolType, protocolType)
+      assertJoinAnswer(response, offeredProtocols)
+    } catch (error) {
+      onResponse?.(error)
+      throw error
+    }
+    onResponse?.(null)
     return response
   }
 
@@ -1513,11 +1801,19 @@ module.exports = class Broker {
    *   decoded answer at v3 and later (v0 to v2 answer `{ throttleTime, errorCode }`)
    * @throws {KafkaJSProtocolError} the first member's error (single form), or any top-level error
    */
-  async leaveGroup({ groupId, memberId, groupInstanceId, reason, members, guard }) {
+  async leaveGroup({
+    groupId,
+    memberId,
+    groupInstanceId,
+    reason,
+    members,
+    guard,
+    [ADMIN_MUTATION]: ownership,
+  }) {
     this.throwIfRefused(guard)
     const leaveGroup = this.lookupRequest(apiKeys.LeaveGroup, requests.LeaveGroup)
     return await this[PRIVATE.SEND_REQUEST](
-      leaveGroup({ groupId, memberId, groupInstanceId, reason, members }),
+      leaveGroup({ groupId, memberId, groupInstanceId, reason, members }, ownership),
       guard
     )
   }
@@ -1606,6 +1902,10 @@ module.exports = class Broker {
    * @param {number} [request.maxVersion=9] explicit opt-in ceiling; ordinary reads retain v9
    * @param {number} [request.timeout] remote-read broker timeout on v10+
    * @returns {Promise}
+   * @throws {import('../errors').KafkaJSError} retriable, when the answer leaves out a requested
+   *   partition, names a topic or partition that was not requested, names one twice, or gives an
+   *   offset below -1 (-1 is a lookup that found no record). A partition error the broker reports
+   *   is thrown as that error instead
    */
   async listOffsets({
     replicaId,
@@ -1643,6 +1943,18 @@ module.exports = class Broker {
       response.partitions = response.partitions.map(({ offsets, ...partitionData }) => {
         return offsets ? { ...partitionData, offset: offsets.pop() } : partitionData
       })
+    }
+
+    requireCoverage('ListOffsets', topics, result.responses)
+    for (const { topic, partitions } of result.responses) {
+      for (const { partition, offset } of partitions) {
+        if (offset !== '-1' && offset[0] === '-') {
+          throw new KafkaJSError(
+            `ListOffsets response gives partition ${partition} of topic ${topic} the offset ${offset}, which is below -1`,
+            { retriable: true }
+          )
+        }
+      }
     }
 
     return result
@@ -1704,7 +2016,21 @@ module.exports = class Broker {
    *   connection was acquired and connected, after the request was authenticated and encoded, and
    *   at the instant of transmission; an error it returns rejects this one request, which is then
    *   written nowhere, takes no in-flight slot and leaves the connection open.
+   * @param {() => (() => void)|void} [options[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   immediately before the request is written to the socket, so a caller can tell a request
+   *   refused before its write from one that may have reached the broker. A synchronous failure
+   *   of the write after it counts as possibly written; an optional returned commit callback runs
+   *   only after a successful synchronous write and in-flight registration
+   * @param {(decoded: object) => void} [options[ON_DECODED]] internal (`./privateOptions`): called
+   *   once with the decoded reply, before a caller refusal, the throttle or parse can end the
+   *   request. A reply that does not cover the request never reaches it (see `@throws`)
+   * @param {boolean} [options[UNCHECKED_ROWS]] internal (`./privateOptions`): the caller checks
+   *   every row of the answer itself, so the reply is not held to the request
    * @returns {Promise}
+   * @throws {import('../errors').KafkaJSError} retriable, when the answer leaves out a partition of
+   *   the request, names one it did not carry, or names a partition more often than the request
+   *   did. Raised in decode, before the decoded-reply hook, the throttle and parse, so nothing in
+   *   such an answer is taken as committed
    */
   async offsetCommit(
     { groupId, groupGenerationId, memberId, groupInstanceId, retentionTime, topics },
@@ -1718,18 +2044,29 @@ module.exports = class Broker {
       requests.OffsetCommit,
       topicIds === undefined ? OFFSETS_TOPIC_NAMES_MAX_VERSION : undefined
     )
-    return await this[PRIVATE.SEND_REQUEST](
-      offsetCommit({
-        groupId,
-        groupGenerationId,
-        memberId,
-        groupInstanceId,
-        retentionTime,
-        topics,
-        topicIds,
-      }),
-      guard
-    )
+    const protocolRequest = offsetCommit({
+      groupId,
+      groupGenerationId,
+      memberId,
+      groupInstanceId,
+      retentionTime,
+      topics,
+      topicIds,
+    })
+    if (options?.[ON_WRITE]) protocolRequest.onWrite = options[ON_WRITE]
+    if (options?.[ON_DECODED]) protocolRequest.onDecoded = options[ON_DECODED]
+    if (!options?.[UNCHECKED_ROWS]) {
+      const own = protocolRequest.response
+      protocolRequest.response = {
+        ...own,
+        decode: async (rawData) => {
+          const decoded = await own.decode(rawData)
+          requireCoverage('OffsetCommit', topics, decoded.responses)
+          return decoded
+        },
+      }
+    }
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**
@@ -1762,6 +2099,12 @@ module.exports = class Broker {
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   consumer's preparation round; an error it returns rejects this one request before it is written
    * @returns {Promise}
+   * @throws {import('../errors').KafkaJSInvariantViolation} when the answer is for another group
+   *   (v8 and up), or an answer to an all-topic read repeats a topic or partition
+   * @throws {import('../errors').KafkaJSError} retriable, when an answer to a topic selection
+   *   leaves out a requested partition, names a topic or partition that was not requested, or names
+   *   one twice. A group or partition error the broker reports is thrown as that error instead.
+   *   A `returnErrors` read keeps its own identity check and `groups` are checked by the decoder
    */
   async offsetFetch({
     groupId,
@@ -1801,29 +2144,42 @@ module.exports = class Broker {
         { apiKey: apiKeys.OffsetFetch, apiName: 'OffsetFetch' }
       )
     }
-    if (groups === undefined && apiVersion <= 9) {
+    if (groups === undefined) {
       const response = protocolRequest.response
+      const allTopics = topics == null || (topics.length === 0 && apiVersion >= 6)
       protocolRequest.response = {
         ...response,
         /**
-         * Refuses a foreign group's answer before ordinary protocol error parsing.
+         * Refuses a foreign group's answer before ordinary protocol error parsing, and an answer
+         * whose rows do not match the request after it, so a broker's own error is never replaced
+         * by a coverage error.
          * @param {object} data decoded response retaining its single group identity
          * @returns {Promise<object>} the ordinary parsed response
-         * @throws {KafkaJSInvariantViolation} when requested and returned identities differ
+         * @throws {KafkaJSInvariantViolation} when requested and returned identities differ, or
+         *   an all-topic answer repeats a topic or partition
+         * @throws {KafkaJSError} retriable, when an answer to a topic selection leaves out a
+         *   requested partition, names one that was not requested, names one twice, or spreads a
+         *   topic over more entries than the request had for it (a broker answers one entry per
+         *   requested entry, so the offset reads, which keep one entry per topic, never lose one)
          * @throws {Error} for an ordinary matching-group protocol failure
          */
         parse: async (data) => {
-          if (apiVersion >= 8 && data.groupId !== groupId) {
+          if (apiVersion >= 8 && !Encoder.isEchoOf(data.groupId, groupId)) {
             throw new KafkaJSInvariantViolation(
               `OffsetFetch requested group "${groupId}" but received group "${data.groupId}"`
             )
           }
-          if (returnErrors)
-            require('../protocol/requests/offsetFetch/responseIdentity').validateTopics(
+          if (returnErrors) {
+            validateTopics(
               { errorCode: data.errorCode ?? 0, topics: data.responses },
               topics?.length ? topics : null
             )
-          return returnErrors ? data : response.parse(data)
+            return data
+          }
+          const parsed = await response.parse(data)
+          if (allTopics) validateTopics({ errorCode: 0, topics: data.responses }, null)
+          else requireCoverage('OffsetFetch', topics, data.responses, { topicEntries: 'asSent' })
+          return parsed
         },
       }
     }
@@ -1863,17 +2219,27 @@ module.exports = class Broker {
    * @param {boolean} [request.includeAuthorizedOperations=false] requires v3+; ignored below it
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   caller's operation; it never reaches the request
+   * @param {object} [options]
+   * @param {boolean} [options[UNCHECKED_ROWS]] internal (`./privateOptions`): the caller reads every
+   *   row itself, so no row's code fails the request. Each row is checked alone by this version's
+   *   own rule instead, and a row that rule refuses comes back with the error it would have thrown
+   *   as `error` (a copy of the row; the others are returned as decoded)
    * @returns {Promise<object>} the decoded response
-   * @throws {KafkaJSProtocolError} on any group-level error code other than `GROUP_ID_NOT_FOUND`
+   * @throws {KafkaJSProtocolError} without `UNCHECKED_ROWS`, on any group-level error code other
+   *   than `GROUP_ID_NOT_FOUND` from v6, or any group-level error code below v6
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-1043%3A+Administration+of+groups
    */
-  async describeGroups({ groupIds, includeAuthorizedOperations = false, guard }) {
+  async describeGroups({ groupIds, includeAuthorizedOperations = false, guard }, options = null) {
     this.throwIfRefused(guard)
     const describeGroups = this.lookupRequest(apiKeys.DescribeGroups, requests.DescribeGroups)
-    return await this[PRIVATE.SEND_REQUEST](
-      describeGroups({ groupIds, includeAuthorizedOperations }),
-      guard
-    )
+    const protocolRequest = describeGroups({ groupIds, includeAuthorizedOperations })
+    if (options?.[UNCHECKED_ROWS]) {
+      protocolRequest.response = {
+        ...protocolRequest.response,
+        parse: readGroupDescriptionResults(protocolRequest.request.apiVersion, groupIds),
+      }
+    }
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**
@@ -2235,16 +2601,12 @@ module.exports = class Broker {
     producerId = -1,
     producerEpoch = -1,
     guard,
+    [ADMIN_MUTATION]: ownership,
   }) {
     this.throwIfRefused(guard)
     const initProducerId = this.lookupRequest(apiKeys.InitProducerId, requests.InitProducerId)
     return await this[PRIVATE.SEND_REQUEST](
-      initProducerId({
-        transactionalId,
-        transactionTimeout,
-        producerId,
-        producerEpoch,
-      }),
+      initProducerId({ transactionalId, transactionTimeout, producerId, producerEpoch }, ownership),
       guard
     )
   }
@@ -2334,6 +2696,11 @@ module.exports = class Broker {
    *   that offers v5 at most, it is keyed by name. The ids are read once, so the answer is
    *   bound to the topics this request named even if the cluster's metadata changes meanwhile;
    *   it is never given to a caller.
+   * @param {{ keyedBy: 'id'|'name'|null }} [request.topicIdBinding] private: shared by every
+   *   attempt of one `sendOffsets` call, and set by the first attempt built. After one keyed by
+   *   name, every attempt is built keyed by name (v5 or below); after one keyed by id, an attempt
+   *   that would be built keyed by name (a coordinator offering v5 at most) is refused before it
+   *   is written
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
    *
@@ -2349,6 +2716,8 @@ module.exports = class Broker {
    * @property {string} [metadata]
    *
    * @returns {Promise}
+   * @throws {KafkaJSTransactionAbortableError} `cause` a `KafkaJSCommitFailedError`
+   *   (`stale-assignment`), when `topicIdBinding` refuses the attempt; nothing is written
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics
    */
   async txnOffsetCommit({
@@ -2362,32 +2731,50 @@ module.exports = class Broker {
     groupInstanceId = null,
     transactionVersion = 1,
     topicIds,
+    topicIdBinding,
     guard,
   }) {
     this.throwIfRefused(guard)
-    const idsOf = usableTopicIds(
-      topics.map(({ topic }) => topic),
-      (name) => topicIds?.get(name)
-    )
+    const idsOf =
+      topicIdBinding?.keyedBy === 'name'
+        ? undefined
+        : usableTopicIds(
+            topics.map(({ topic }) => topic),
+            (name) => topicIds?.get(name)
+          )
     const txnOffsetCommit = this.lookupRequestWithMax(
       apiKeys.TxnOffsetCommit,
       requests.TxnOffsetCommit,
       txnOffsetCommitCeiling(transactionVersion, idsOf)
     )
-    return await this[PRIVATE.SEND_REQUEST](
-      txnOffsetCommit({
-        transactionalId,
-        groupId,
-        producerId,
-        producerEpoch,
-        topics,
-        generationId,
-        memberId,
-        groupInstanceId,
-        topicIds: idsOf,
-      }),
-      guard
-    )
+    const protocolRequest = txnOffsetCommit({
+      transactionalId,
+      groupId,
+      producerId,
+      producerEpoch,
+      topics,
+      generationId,
+      memberId,
+      groupInstanceId,
+      topicIds: idsOf,
+    })
+    if (topicIdBinding) {
+      const { apiVersion } = protocolRequest.request
+      const keyedBy = apiVersion > TXN_OFFSET_COMMIT_TOPIC_NAMES_MAX_VERSION ? 'id' : 'name'
+      if (topicIdBinding.keyedBy === 'id' && keyedBy === 'name') {
+        throw new KafkaJSTransactionAbortableError(
+          `TxnOffsetCommit would be retried at v${apiVersion}, keyed by topic name, after an attempt keyed by topic id; call abort() on the transaction and process the records again in a new one`,
+          {
+            cause: new KafkaJSCommitFailedError(
+              'The group coordinator no longer takes transactional offsets keyed by topic id',
+              { reason: 'stale-assignment' }
+            ),
+          }
+        )
+      }
+      topicIdBinding.keyedBy = keyedBy
+    }
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**
@@ -2405,6 +2792,10 @@ module.exports = class Broker {
    *   producer id and epoch the coordinator bumped to (KIP-890)
    * @param {(frameLength?: number) => Error|null} [request.guard] a producer's private pre-write
    *   check; it never reaches the request
+   * @param {() => (() => void)|void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   immediately before the request is written to the socket; a throw rejects the request
+   *   unwritten, and an optional returned commit callback runs after a successful synchronous
+   *   write and in-flight registration
    * @returns {Promise}
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense
    */
@@ -2415,6 +2806,7 @@ module.exports = class Broker {
     transactionResult,
     transactionVersion = 1,
     guard,
+    [ON_WRITE]: onWrite,
   }) {
     this.throwIfRefused(guard)
     const endTxn = this.lookupRequestWithMax(
@@ -2422,10 +2814,14 @@ module.exports = class Broker {
       requests.EndTxn,
       transactionVersionCap(apiKeys.EndTxn, transactionVersion)
     )
-    return await this[PRIVATE.SEND_REQUEST](
-      endTxn({ transactionalId, producerId, producerEpoch, transactionResult }),
-      guard
-    )
+    const protocolRequest = endTxn({
+      transactionalId,
+      producerId,
+      producerEpoch,
+      transactionResult,
+    })
+    if (onWrite) protocolRequest.onWrite = onWrite
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**
@@ -2863,6 +3259,32 @@ module.exports = class Broker {
   }
 
   /**
+   * Refuses a pre-built request unwritten when renegotiation produced a version table that does
+   * not advertise the request's `{ apiKey, apiVersion }`.
+   * @private
+   * @param {{ request: { apiKey: number, apiVersion?: number } }} protocolRequest
+   * @returns {void}
+   * @throws {KafkaJSError} retriable, so the caller can rebuild against the renegotiated table
+   */
+  assertVersionSupportedAfterNegotiation(protocolRequest) {
+    const { apiKey, apiVersion } = protocolRequest.request
+    if (typeof apiVersion !== 'number' || !this.versions) return
+    const range = this.versions[apiKey]
+    const minVersion = range?.minVersion == null ? 0 : range.minVersion
+    if (
+      !range ||
+      range.maxVersion == null ||
+      apiVersion < minVersion ||
+      apiVersion > range.maxVersion
+    ) {
+      throw new KafkaJSError(
+        `Renegotiated API versions for ${this.connectionPool.brokerAddress} no longer support API key ${apiKey} v${apiVersion}`,
+        { retriable: true }
+      )
+    }
+  }
+
+  /**
    * Dispatches one built request over the pool.
    *
    * The connection is obtained **before** dispatching so a socket the pool has just
@@ -2900,46 +3322,111 @@ module.exports = class Broker {
    * @throws {Error} the error of the failed request, or the one the guard returned
    */
   async [PRIVATE.SEND_REQUEST](protocolRequest, guard) {
+    const authority = currentRequestAuthority()
+    const scopedAuthority = authority && authority.broker === this ? authority : null
+    if (scopedAuthority?.guard) {
+      const outerGuard = scopedAuthority.guard
+      const innerGuard = guard
+      const revalidate = scopedAuthority.revalidate
+      guard = innerGuard
+        ? (frameLength) =>
+            evaluateGuard(outerGuard, frameLength) ||
+            evaluateGuard(innerGuard, frameLength) ||
+            (revalidate ? evaluateGuard(revalidate) : null)
+        : outerGuard
+    }
     const setupGuard = guard
-    guard = withAdminGuard(guard)
-    currentDeadline()?.check()
+    const deadline = currentDeadline()
+    guard = withAdminGuard(guard, deadline ?? null)
+    let latch
+    if (deadline) {
+      deadline.check()
+      if (Object.hasOwn(protocolRequest, 'args')) {
+        latch = currentMutation()?.latch(protocolRequest, this.nodeId)
+        if (latch) protocolRequest = latch.request
+      }
+    }
     const pool = this.connectionPool
     let generation = pool.generation
     try {
-      const connection = await (guard
-        ? pool.getConnectionByRequest(protocolRequest, { guard })
-        : pool.getConnectionByRequest(protocolRequest))
-      this.throwIfReplaced(pool)
-      currentDeadline()?.check()
-
-      if (
-        protocolRequest.request.apiKey !== apiKeys.ApiVersions &&
-        this.versionsGeneration !== pool.generation
-      ) {
-        await (setupGuard ? this.connect({ guard: setupGuard }) : this.connect())
-        this.throwIfReplaced(pool)
-        currentDeadline()?.check()
-      }
-
-      if (!connection.isConnected()) {
-        await (guard
+      let connection
+      if (scopedAuthority?.ensureReady && protocolRequest.request.apiKey !== apiKeys.ApiVersions) {
+        const index = pool.connectionIndexFor(protocolRequest.request.apiKey)
+        connection = pool.pool[index]
+        if (!connection.isConnected() || this.versionsGeneration !== pool.generation) {
+          this.throwIfRefused(guard)
+          await scopedAuthority.ensureReady()
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+          this.assertVersionSupportedAfterNegotiation(protocolRequest)
+          connection = pool.pool[index]
+        }
+        pool.throwIfRetired()
+        pool.throwIfAuthenticationBlackedOut(connection)
+      } else {
+        connection = await (guard
           ? pool.getConnectionByRequest(protocolRequest, { guard })
           : pool.getConnectionByRequest(protocolRequest))
         this.throwIfReplaced(pool)
         currentDeadline()?.check()
+
+        if (
+          protocolRequest.request.apiKey !== apiKeys.ApiVersions &&
+          this.versionsGeneration !== pool.generation
+        ) {
+          await (setupGuard ? this.connect({ guard: setupGuard }) : this.connect())
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+        }
+
+        if (!connection.isConnected()) {
+          await (guard
+            ? pool.getConnectionByRequest(protocolRequest, { guard })
+            : pool.getConnectionByRequest(protocolRequest))
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+        }
       }
 
       this.throwIfRefused(guard)
       generation = pool.generation
-      return checked(await pool.send(protocolRequest, connection, guard ? { guard } : null, true))
+      const sendOptions =
+        scopedAuthority?.owner != null || scopedAuthority?.onWrite || scopedAuthority?.revalidate
+          ? {
+              ...(guard ? { guard } : null),
+              ...(scopedAuthority.owner != null ? { owner: scopedAuthority.owner } : null),
+              ...(scopedAuthority.onWrite ? { onWrite: scopedAuthority.onWrite } : null),
+              ...(scopedAuthority.revalidate ? { revalidate: scopedAuthority.revalidate } : null),
+            }
+          : null
+      return checked(
+        await pool.send(
+          protocolRequest,
+          connection,
+          sendOptions || (guard ? { guard } : null),
+          true
+        )
+      )
     } catch (e) {
       currentDeadline()?.check()
       attachFailureSource(e, { broker: this, generation })
       if (protocolRequest.request.apiKey !== apiKeys.ShareGroupHeartbeat)
         this.retireSibling(e, generation, pool)
 
-      throw e
+      throw latch ? latch.failed(e) : e
     }
+  }
+
+  /**
+   * Detaches and rejects every unwritten queued request owned by `owner` on this broker's
+   * connection pool.
+   * @public
+   * @param {*} owner internal attempt or binding identity
+   * @param {Error} error authoritative unwritten rejection reason
+   * @returns {number} total number of pending requests detached and rejected
+   */
+  revokePending(owner, error) {
+    return this.connectionPool.revokePending(owner, error)
   }
 
   /**
@@ -2965,10 +3452,7 @@ module.exports = class Broker {
    * @throws {Error} the error the guard returns
    */
   throwIfRefused(guard) {
-    const refusal = guard && guard()
-    if (refusal) {
-      throw refusal
-    }
+    throwIfRefused(guard)
   }
 
   /**
@@ -2986,6 +3470,7 @@ module.exports = class Broker {
    */
   retireSibling(error, generation, pool = this.connectionPool) {
     if (
+      pool.poolSize === 1 ||
       describeThrown(error, 'name') !== 'KafkaJSConnectionClosedError' ||
       this.connectionPool !== pool ||
       pool.generation !== generation

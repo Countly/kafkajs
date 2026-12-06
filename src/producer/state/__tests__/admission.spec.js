@@ -61,6 +61,42 @@ describe('Producer > the buffer > admission', () => {
     })
   })
 
+  test('refuses at once, taking nothing, when the transaction has already failed', () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    const error = new Error('transaction aborted')
+    const signal = { error, add: jest.fn(), delete: jest.fn() }
+
+    expect(() => admission.acquire(10, noDeadline(), signal)).toThrow(error)
+
+    expect(signal.add).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual({
+      available: 1000,
+      reserved: 0,
+      waitingBytes: 0,
+      debts: 0,
+    })
+  })
+
+  test('rejects a send that would wait when the transaction fails as the wait begins', async () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    admission.acquire(1000, noDeadline())
+    const error = new Error('transaction aborted')
+    let reads = 0
+    const signal = {
+      get error() {
+        reads += 1
+        return reads > 1 ? error : null
+      },
+      add: jest.fn(),
+      delete: jest.fn(),
+    }
+
+    await expect(admission.acquire(10, noDeadline(), signal)).rejects.toBe(error)
+
+    expect(signal.add).not.toHaveBeenCalled()
+    expect(admission.waitingBytes).toBe(0)
+  })
+
   test('grants in arrival order: a small send behind a large waiter waits too', async () => {
     const admission = new Admission({ capacity: 1000, maxBlockMs: 10000 })
     const first = admission.acquire(900, noDeadline())
@@ -564,6 +600,8 @@ describe('Producer > the buffer > through the producer', () => {
     }
   )
 
+  const valueGetterError = new Error('the value cannot be read')
+
   test.each([
     [
       'an unencodable record',
@@ -577,17 +615,23 @@ describe('Producer > the buffer > through the producer', () => {
         const timestamp = Long.fromValue(5n)
         Object.defineProperty(timestamp, 'value', {
           get: () => {
-            throw new Error('the value cannot be read')
+            throw valueGetterError
           },
         })
         return { messages: [{ value: 'v', timestamp }] }
       },
-      KafkaJSInvalidConfigurationError,
+      valueGetterError,
       null,
     ],
     [
       'a timestamp that only claims to be a Date',
       () => ({ messages: [{ value: 'v', timestamp: Object.create(Date.prototype) }] }),
+      KafkaJSInvalidConfigurationError,
+      null,
+    ],
+    [
+      'a timestamp that converts to no primitive',
+      () => ({ messages: [{ value: 'v', timestamp: Object.create(null) }] }),
       KafkaJSInvalidConfigurationError,
       null,
     ],
@@ -601,7 +645,7 @@ describe('Producer > the buffer > through the producer', () => {
     ],
   ])(
     'inside a transaction, %s leaves the transaction unarmed',
-    async (_, send, ErrorClass, createPartitioner) => {
+    async (_, send, expected, createPartitioner) => {
       const { producer, transaction, admission, release } = await transactional({
         capacity: 1048576,
         ...(createPartitioner ? { createPartitioner: createPartitioner() } : {}),
@@ -609,7 +653,8 @@ describe('Producer > the buffer > through the producer', () => {
 
       const error = await transaction.send({ topic: TOPIC, ...send() }).catch((e) => e)
 
-      expect(error).toBeInstanceOf(ErrorClass)
+      if (expected instanceof Error) expect(error).toBe(expected)
+      else expect(error).toBeInstanceOf(expected)
       expect(error).not.toBeInstanceOf(KafkaJSTransactionAbortableError)
       expect(countersOf(admission)).toEqual(quiescent(admission))
       await release()

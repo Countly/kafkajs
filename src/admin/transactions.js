@@ -7,11 +7,14 @@ const {
   KafkaJSProtocolError,
 } = require('../errors')
 const { createErrorFromCode } = require('../protocol/error')
+const Encoder = require('../protocol/encoder')
 const apiKeys = require('../protocol/requests/apiKeys')
+const { ADMIN_MUTATION } = require('../broker/privateOptions')
 const { responseSourceOf } = require('../broker/failureSource')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const { itemRetry } = require('./itemRetry')
-const { checked, waitOf, retrierOf, currentDeadline } = require('./deadline')
+const { checked, waitOf, retrierOf, currentDeadline, endsCall } = require('./deadline')
+const CoordinatorRoutes = require('./coordinatorRoutes')
 
 /** Transaction administration, independent of producer state and retry generations. */
 class TransactionAdmin {
@@ -142,7 +145,7 @@ class TransactionAdmin {
    */
   failed(item, error, reply = false) {
     checked(null)
-    if (this.callFailure(error)) throw error
+    if (endsCall(error) || this.callFailure(error)) throw error
     return {
       ...item,
       errorCode: reply ? error.code : -1,
@@ -184,24 +187,28 @@ class TransactionAdmin {
 
   /** Finds only pending routes. Per-item lookup failures do not discard another route's rows.
    * @param {object[]} items pending cells @param {Function} locate lazy route lookup
-   * @param {Function} send one route's RPC and correlation
+   * @param {Function} send one destination's RPC and correlation, given the located values of its
+   *   cells and the cells
+   * @param {Function} [targetOf] destination identity of a located value; equal ones share a batch
    * @returns {Promise<object[]>} complete attempted rows @throws {Error} whole-call failures
    */
-  async batches(items, locate, send) {
+  async batches(items, locate, send, targetOf = (located) => located) {
     const batches = new Map()
     const rows = []
     for (const item of items) {
       try {
-        const broker = checked(await waitOf(() => locate(item)))
-        if (!batches.has(broker)) batches.set(broker, [])
-        batches.get(broker).push(item)
+        const located = checked(await waitOf(() => locate(item)))
+        const target = targetOf(located)
+        if (!batches.has(target)) batches.set(target, { located: [], cells: [] })
+        batches.get(target).located.push(located)
+        batches.get(target).cells.push(item)
       } catch (error) {
         rows.push(this.failed(item, error))
       }
     }
-    for (const [broker, cells] of batches) {
+    for (const { located, cells } of batches.values()) {
       try {
-        const response = checked(await waitOf(() => send(broker, cells)))
+        const response = checked(await waitOf(() => send(located, cells)))
         rows.push(...this.exact(cells, response))
       } catch (error) {
         rows.push(...cells.map((cell) => this.failed(cell, error)))
@@ -230,24 +237,11 @@ class TransactionAdmin {
     )
   }
 
-  /** Finds one id's transaction coordinator once per call, until the id is relocated.
-   * @param {string} transactionalId id @param {Map<string, object>} routes call-local routes
-   * @returns {Promise<object>} coordinator broker @throws {Error} lookup or deadline failure
+  /** The call's transaction coordinator routes: one lookup per id until it is relocated.
+   * @returns {CoordinatorRoutes} released by the caller when the call ends
    */
-  async coordinator(transactionalId, routes) {
-    if (!routes.has(transactionalId))
-      routes.set(
-        transactionalId,
-        checked(
-          await waitOf(() =>
-            this.cluster.findGroupCoordinator({
-              groupId: transactionalId,
-              coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-            })
-          )
-        )
-      )
-    return routes.get(transactionalId)
+  coordinators() {
+    return new CoordinatorRoutes(this.cluster, { coordinatorType: COORDINATOR_TYPES.TRANSACTION })
   }
 
   /** Routes one partition to its leader or an explicitly requested replica.
@@ -296,7 +290,7 @@ class TransactionAdmin {
         return this.batches(
           pending,
           (item) => this.partitionBroker(item, brokerId),
-          async (broker, cells) => {
+          async ([broker], cells) => {
             const result = checked(
               await waitOf(() => broker.describeProducers({ topics: this.topics(cells) }))
             )
@@ -327,14 +321,21 @@ class TransactionAdmin {
     return [...result.values()]
   }
 
-  /** Describes transactions, batching only ids with the same coordinator.
+  /** Describes transactions, batching only ids with the same coordinator. An id is sent and matched
+   * by the name the request writes (each lone surrogate is written as U+FFFD), so two ids written
+   * as the same bytes are a duplicate; each result carries the id the caller gave.
    * @param {object} options nonempty unique transactionalIds
    * @returns {Promise<object[]>} per-id results; broker sentinel fields retained on errors
    * @throws {Error} invalid input, capability, identity or deadline failure
    */
   async describeTransactions(options) {
     const { transactionalIds } = this.options(options)
-    const items = this.unique(transactionalIds, (id) => this.text(id)).map((transactionalId) => ({
+    const callerIds = new Map()
+    const items = this.unique(transactionalIds, (id) => {
+      const sent = Encoder.sentForm(this.text(id))
+      callerIds.set(sent, id)
+      return sent
+    }).map((transactionalId) => ({
       transactionalId,
       state: 'Unknown',
       timeoutMs: 0,
@@ -343,32 +344,41 @@ class TransactionAdmin {
       producerEpoch: -1,
       topics: [],
     }))
-    const routes = new Map()
-    const unown = currentDeadline()?.own(() => routes.clear())
+    const routes = this.coordinators()
+    const unown = currentDeadline()?.own(() => routes.releaseAll())
     try {
-      return await this.items(
+      const rows = await this.items(
         items,
         (row) => {
-          if (row.errorCode === 15 || row.errorCode === 16) routes.delete(row.transactionalId)
+          if (row.errorCode === 15 || row.errorCode === 16) routes.relocate(row.transactionalId)
           return [14, 15, 16].includes(row.errorCode)
         },
         (pending) =>
           this.batches(
             pending,
-            ({ transactionalId }) => this.coordinator(transactionalId, routes),
-            async (broker, cells) =>
+            ({ transactionalId }) => routes.locate(transactionalId),
+            async (located, cells) =>
               checked(
                 await waitOf(() =>
-                  broker.describeTransactions({
-                    transactionalIds: cells.map((cell) => cell.transactionalId),
-                  })
+                  routes.send(located, (broker) =>
+                    broker.describeTransactions({
+                      transactionalIds: cells.map((cell) => cell.transactionalId),
+                    })
+                  )
                 )
-              ).transactions
+              ).transactions,
+            (route) => route.target
           )
       )
+      return rows.map((row) => {
+        const transactionalId = callerIds.get(row.transactionalId)
+        return transactionalId === undefined || transactionalId === row.transactionalId
+          ? row
+          : { ...row, transactionalId }
+      })
     } finally {
       unown?.()
-      routes.clear()
+      routes.releaseAll()
     }
   }
 
@@ -472,7 +482,7 @@ class TransactionAdmin {
         const code = response.markers[0].topics[0].partitions[0].errorCode
         if (!Number.isInteger(code))
           throw new KafkaJSInvariantViolation('Invalid abort marker error code')
-        if (code !== 0) throw createErrorFromCode(code)
+        if (code !== 0) return bail(createErrorFromCode(code))
       } catch (error) {
         checked(null)
         if (error.code === 6) {
@@ -499,21 +509,18 @@ class TransactionAdmin {
       input.transactionTimeout === undefined
         ? 60000
         : this.integer(input.transactionTimeout, 2147483647, 'transactionTimeout', 1)
-    const routes = new Map()
-    const unown = currentDeadline()?.own(() => routes.clear())
+    const routes = this.coordinators()
+    const unown = currentDeadline()?.own(() => routes.releaseAll())
     try {
       return await this.items(
         items,
-        (row) => {
-          if (row.errorCode === 15 || row.errorCode === 16) routes.delete(row.transactionalId)
-          return [14, 15, 16, 51].includes(row.errorCode)
-        },
+        () => false,
         async (pending) => {
           const rows = []
           for (const item of pending) {
-            let broker
+            let route
             try {
-              broker = await this.coordinator(item.transactionalId, routes)
+              route = checked(await waitOf(() => routes.locate(item.transactionalId)))
             } catch (error) {
               rows.push(this.failed(item, error))
               continue
@@ -521,10 +528,13 @@ class TransactionAdmin {
             try {
               const result = checked(
                 await waitOf(() =>
-                  broker.initProducerId({
-                    transactionalId: item.transactionalId,
-                    transactionTimeout,
-                  })
+                  routes.send([route], (broker) =>
+                    broker.initProducerId({
+                      transactionalId: item.transactionalId,
+                      transactionTimeout,
+                      [ADMIN_MUTATION]: ADMIN_MUTATION,
+                    })
+                  )
                 )
               )
               rows.push({
@@ -545,7 +555,7 @@ class TransactionAdmin {
       )
     } finally {
       unown?.()
-      routes.clear()
+      routes.releaseAll()
     }
   }
 }

@@ -1,4 +1,5 @@
 const { requests } = require('../protocol/requests')
+const Encoder = require('../protocol/encoder')
 const { createErrorFromCode } = require('../protocol/error')
 const {
   KafkaJSInvalidConfigurationError,
@@ -7,8 +8,18 @@ const {
   KafkaJSShareGroupsNotSupportedError,
 } = require('../errors')
 const shareCapability = require('../consumer/share/shareCapability')
-const { currentDeadline, checked, waitOf, retrierOf } = require('./deadline')
+const { capabilityRefusal, runtimeRefusal } = require('../consumer/share/shareRefusal')
+const {
+  currentDeadline,
+  checked,
+  waitOf,
+  retrierOf,
+  endsCall,
+  isAnsweredError,
+} = require('./deadline')
 const { itemRetry } = require('./itemRetry')
+const { WireNames } = require('./wireNames')
+const CoordinatorRoutes = require('./coordinatorRoutes')
 
 /** @see https://github.com/apache/kafka/blob/4.4.0/clients/src/main/java/org/apache/kafka/common/protocol/Errors.java */
 const COORDINATOR_LOAD_IN_PROGRESS = 14
@@ -150,7 +161,7 @@ const causeOf = (error, types) => {
 class ShareGroups {
   /**
    * @param {object} options collaborators
-   * @param {object} options.cluster supplies `findGroupCoordinator` for the GROUP coordinator type
+   * @param {object} options.cluster supplies the GROUP coordinator leases (`CoordinatorRoutes`)
    * @param {object} options.retry retry settings shared with the other admin operations
    */
   constructor({ cluster, retry }) {
@@ -161,7 +172,9 @@ class ShareGroups {
   /**
    * Describes share groups, one request per coordinator, and returns rows in caller order.
    * Groups are looked up and batched by coordinator node. A repeated id shares one lookup and one
-   * relocation allowance and comes back as a fresh row per repetition. Loading (14) is retried in
+   * relocation allowance and comes back as a fresh row per repetition; so do ids that are written
+   * as the same bytes (each lone surrogate is written as U+FFFD), and every row carries the id the
+   * caller gave. Loading (14) is retried in
    * place under the retry budget; a moved coordinator (15/16), answered or thrown by a request, is
    * looked up again once per id, after which the broker's code stays on that group's row (a thrown
    * one is retried on the same route under the budget). Settled rows are never resent. A lookup or
@@ -189,18 +202,15 @@ class ShareGroups {
       typeof includeAuthorizedOperations === 'boolean',
       'includeAuthorizedOperations must be a boolean'
     )
-    const ids = groupIds.slice()
-    const routes = new Map()
+    const names = new WireNames(groupIds)
+    const routes = new CoordinatorRoutes(this.cluster)
     const relocated = new Set()
     const operation = currentDeadline()
-    const unown = operation?.own(() => {
-      routes.clear()
-      relocated.clear()
-    })
+    const unown = operation?.own(() => relocated.clear())
     try {
       const rows = await itemRetry(
         {
-          items: [...new Set(ids)].map((groupId) => ({ groupId })),
+          items: names.ids.map((groupId) => ({ groupId })),
           keyOf: (row) => row.groupId,
           retry: this.retry,
           retryable: (row) => row.retryCoordinator,
@@ -213,7 +223,9 @@ class ShareGroups {
       checked(rows)
       const results = new Map(rows.map((row) => [row.groupId, row]))
       return {
-        groups: ids.map((id) => this.#description(results.get(id), includeAuthorizedOperations)),
+        groups: names.names.map((id, index) =>
+          this.#description(results.get(names.wire[index]), includeAuthorizedOperations, id)
+        ),
       }
     } catch (error) {
       currentDeadline()?.check()
@@ -222,7 +234,7 @@ class ShareGroups {
       )
     } finally {
       unown?.()
-      routes.clear()
+      routes.releaseAll()
       relocated.clear()
     }
   }
@@ -349,70 +361,79 @@ class ShareGroups {
       implemented: IMPLEMENTED,
       required: [key],
     })
-    if (result.ok) return
-    throw new KafkaJSShareGroupsNotSupportedError(
-      new Error(
-        `${result.apiName}: ${result.reason}; client ${JSON.stringify(result.clientRange)}; broker ${JSON.stringify(result.brokerRange)}`
-      ),
-      result
-    )
+    if (!result.ok) throw capabilityRefusal(result)
   }
 
   /**
    * Converts a runtime UNSUPPORTED_VERSION answer into the typed refusal; other codes pass.
+   * @param {object} broker the coordinator that answered, with its advertised snapshot
    * @param {number} key the API that answered
    * @param {number} code protocol code on the envelope or item
    * @returns {void}
-   * @throws {KafkaJSShareGroupsNotSupportedError} reason `refused-by-broker` for code 35
+   * @throws {KafkaJSShareGroupsNotSupportedError} reason `refused-by-broker` for code 35, carrying
+   *   the coordinator's advertised range and this client's range of the API
    */
-  #refused(key, code) {
+  #refused(broker, key, code) {
     if (code !== UNSUPPORTED_VERSION) return
-    throw new KafkaJSShareGroupsNotSupportedError(createErrorFromCode(code), {
+    throw runtimeRefusal(createErrorFromCode(code), {
       apiKey: key,
       apiName: APIS[key],
-      reason: 'refused-by-broker',
-      shareVersion: null,
+      versions: broker.versions,
     })
   }
 
   /**
    * Finds the GROUP coordinator under the call's budget and checks it can run the API.
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
    * @param {string} groupId validated id
    * @param {number} key the API about to be sent
-   * @returns {Promise<object>} the capable coordinator
+   * @returns {Promise<object>} the capable coordinator's route
    * @throws {KafkaJSShareGroupsNotSupportedError} when the coordinator refuses the API
    * @throws {Error} discovery failure or the call's deadline
    */
-  async #locate(groupId, key) {
-    const broker = checked(await waitOf(() => this.cluster.findGroupCoordinator({ groupId })))
-    this.#require(broker, key)
-    return broker
+  async #locate(routes, groupId, key) {
+    const route = checked(await waitOf(() => routes.locate(groupId)))
+    this.#require(route.broker, key)
+    return route
   }
 
   /**
    * Sends through the Broker method with the call's own guard, so the Broker refuses a frame the
    * deadline no longer allows even when transport timeouts are not enforced.
-   * @param {object} broker selected coordinator
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
+   * @param {object[]} sendRoutes routes of the ids in this request, all to one destination
    * @param {string} method Broker method name
    * @param {object} request detached wire fields
-   * @returns {Promise<object>} decoded response
-   * @throws {Error} the deadline's refusal or a transport failure
+   * @returns {Promise<{answer: object, broker: object}>} the decoded response and the coordinator
+   *   Broker that carried the request, whose cached ApiVersions a runtime refusal reports
+   * @throws {Error} the deadline's refusal, a moved binding or a transport failure
    */
-  async #send(broker, method, request) {
+  async #send(routes, sendRoutes, method, request) {
     const guard = currentDeadline()?.guard
-    return checked(await waitOf(() => broker[method](request, { guard })))
+    let carrier
+    const answer = checked(
+      await waitOf(() =>
+        routes.send(sendRoutes, (broker) => {
+          carrier = broker
+          return broker[method](request, { guard })
+        })
+      )
+    )
+    return { answer, broker: carrier }
   }
 
   /**
-   * Turns a coordinator-loading or coordinator-moved failure (14/15/16) of a lookup or a request
-   * into retriable local-failure rows for exactly the ids it affected.
+   * Turns a coordinator-loading or coordinator-moved failure (14/15/16) of a lookup or a request,
+   * or a request not written because a group's coordinator moved, into retriable local-failure
+   * rows for exactly the ids it affected.
    * @param {string[]} groupIds ids whose lookup or request failed
    * @param {Error} error what the lookup or request threw
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
    * @returns {object[]} one `errorCode: -1` row per id, carrying `error` and its message
    * @throws {Error} the error itself when it ends the whole call (capability, transport, deadline)
    */
-  #unresolved(groupIds, error) {
-    if (isCallFailure(error)) throw error
+  #unresolved(groupIds, error, routes) {
+    if (isCallFailure(error) && !routes.bindingMoved(error)) throw error
     return groupIds.map((groupId) => ({
       groupId,
       errorCode: -1,
@@ -431,7 +452,7 @@ class ShareGroups {
    * @param {Array<{groupId: string}>} pending ids not yet settled
    * @param {object} context call-local state
    * @param {boolean} context.includeAuthorizedOperations wire flag
-   * @param {Map<string, object>} context.routes coordinator per id
+   * @param {CoordinatorRoutes} context.routes the call's coordinator routes
    * @param {Set<string>} context.relocated ids that already used their one relocation
    * @returns {Promise<object[]>} one row per pending id
    * @throws {KafkaJSInvariantViolation} for a missing, foreign or duplicate result row
@@ -441,31 +462,29 @@ class ShareGroups {
     const unresolved = []
     const batches = new Map()
     for (const { groupId } of pending) {
-      let broker = routes.get(groupId)
-      if (!broker) {
-        try {
-          broker = await this.#locate(groupId, DESCRIBE_KEY)
-        } catch (error) {
-          unresolved.push(...this.#unresolved([groupId], error))
-          continue
-        }
-        routes.set(groupId, broker)
+      let route
+      try {
+        route = await this.#locate(routes, groupId, DESCRIBE_KEY)
+      } catch (error) {
+        unresolved.push(...this.#unresolved([groupId], error, routes))
+        continue
       }
-      const batch = batches.get(broker.nodeId) || { broker, groupIds: [] }
+      const batch = batches.get(route.target) || { routes: [], groupIds: [] }
+      batch.routes.push(route)
       batch.groupIds.push(groupId)
-      batches.set(broker.nodeId, batch)
+      batches.set(route.target, batch)
     }
     const answers = await waitOf(() =>
       Promise.all(
-        [...batches.values()].map(async ({ broker, groupIds }) => {
+        [...batches.values()].map(async ({ routes: sendRoutes, groupIds }) => {
           try {
-            const answer = await this.#send(broker, 'shareGroupDescribe', {
+            const { answer, broker } = await this.#send(routes, sendRoutes, 'shareGroupDescribe', {
               groupIds,
               includeAuthorizedOperations,
             })
-            return this.#correlate(answer, groupIds, { routes, relocated })
+            return this.#correlate(broker, answer, groupIds, { routes, relocated })
           } catch (error) {
-            const rows = this.#unresolved(groupIds, error)
+            const rows = this.#unresolved(groupIds, error, routes)
             if (isMoved(codeOf(error)))
               for (const groupId of groupIds) this.#relocate(groupId, routes, relocated)
             return rows
@@ -477,22 +496,23 @@ class ShareGroups {
   }
 
   /**
-   * Spends an id's one relocation: drops its cached route so the next attempt looks the
-   * coordinator up again. An id that already relocated keeps its route.
+   * Spends an id's one relocation: the next attempt looks the coordinator up again. An id that
+   * already relocated keeps its route.
    * @param {string} groupId id whose coordinator was reported moved
-   * @param {Map<string, object>} routes coordinator per id
+   * @param {CoordinatorRoutes} routes the call's coordinator routes
    * @param {Set<string>} relocated ids that already used their one relocation
    * @returns {boolean} whether the relocation was spent now
    */
   #relocate(groupId, routes, relocated) {
     if (relocated.has(groupId)) return false
     relocated.add(groupId)
-    routes.delete(groupId)
+    routes.relocate(groupId)
     return true
   }
 
   /**
    * Matches one coordinator's answer to the ids it was asked about.
+   * @param {object} broker the coordinator that answered
    * @param {object} answer decoded ShareGroupDescribe response
    * @param {string[]} groupIds ids sent in that request
    * @param {object} state call-local routes and relocation set
@@ -500,7 +520,7 @@ class ShareGroups {
    * @throws {KafkaJSInvariantViolation} for a missing, foreign or duplicate row
    * @throws {KafkaJSShareGroupsNotSupportedError} for a row answered with code 35
    */
-  #correlate(answer, groupIds, { routes, relocated }) {
+  #correlate(broker, answer, groupIds, { routes, relocated }) {
     if (!Array.isArray(answer.groups))
       throw new KafkaJSInvariantViolation('Missing share group results')
     const wanted = new Set(groupIds)
@@ -509,7 +529,7 @@ class ShareGroups {
       if (!wanted.has(row.groupId) || seen.has(row.groupId))
         throw new KafkaJSInvariantViolation('Invalid share group result identity')
       seen.add(row.groupId)
-      this.#refused(DESCRIBE_KEY, row.errorCode)
+      this.#refused(broker, DESCRIBE_KEY, row.errorCode)
       const retryCoordinator =
         row.errorCode === COORDINATOR_LOAD_IN_PROGRESS ||
         (isMoved(row.errorCode) && this.#relocate(row.groupId, routes, relocated))
@@ -525,11 +545,12 @@ class ShareGroups {
    * `null`. A row that never reached a broker (an unresolved coordinator) keeps only its error.
    * @param {object} row correlated row, or a local-failure row with `errorCode: -1`
    * @param {boolean} includeAuthorizedOperations whether the mask was requested
+   * @param {string} groupId the id the caller gave, which the row names as the broker read it
    * @returns {object} the public group description
    */
-  #description(row, includeAuthorizedOperations) {
+  #description(row, includeAuthorizedOperations, groupId) {
     return {
-      groupId: row.groupId,
+      groupId,
       state: row.groupState ?? '',
       groupEpoch: row.groupEpoch ?? 0,
       assignmentEpoch: row.assignmentEpoch ?? 0,
@@ -571,32 +592,35 @@ class ShareGroups {
    * @throws {Error} transport failure or the call's deadline
    */
   async #offsets(groupId, key, method, request) {
-    let broker
+    const routes = new CoordinatorRoutes(this.cluster)
     let relocated = false
     try {
       return await retrierOf(this.retry)(async (bail) => {
         try {
-          broker ||= await this.#locate(groupId, key)
-          const answer = await this.#send(broker, method, request)
+          const route = await this.#locate(routes, groupId, key)
+          const { answer, broker } = await this.#send(routes, [route], method, request)
           const group = this.#groupAnswer(answer, groupId, key)
-          this.#refused(key, group.errorCode)
+          this.#refused(broker, key, group.errorCode)
           if (group.errorCode !== 0) {
             const error = createErrorFromCode(group.errorCode)
+            if (key !== LIST_OFFSETS_KEY) return bail(error)
             if (group.errorCode === COORDINATOR_LOAD_IN_PROGRESS) throw error
             if (
               [COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR].includes(group.errorCode) &&
               !relocated
             ) {
               relocated = true
-              broker = null
+              routes.relocate(groupId)
               throw error
             }
             return bail(error)
           }
           const topics = key === LIST_OFFSETS_KEY ? group.topics : group.responses
           for (const topic of topics) {
-            if (key === DELETE_OFFSETS_KEY) this.#refused(key, topic.errorCode)
-            else for (const partition of topic.partitions) this.#refused(key, partition.errorCode)
+            if (key === DELETE_OFFSETS_KEY) this.#refused(broker, key, topic.errorCode)
+            else
+              for (const partition of topic.partitions)
+                this.#refused(broker, key, partition.errorCode)
           }
           return checked(topics)
         } catch (error) {
@@ -610,7 +634,10 @@ class ShareGroups {
       })
     } catch (error) {
       currentDeadline()?.check()
-      throw causeOf(error, [KafkaJSProtocolError]) || error
+      if (endsCall(error) || isAnsweredError(error)) throw error
+      throw causeOf(error, [KafkaJSShareGroupsNotSupportedError, KafkaJSProtocolError]) || error
+    } finally {
+      routes.releaseAll()
     }
   }
 
@@ -627,7 +654,7 @@ class ShareGroups {
     if (
       !Array.isArray(answer.groups) ||
       answer.groups.length !== 1 ||
-      answer.groups[0].groupId !== groupId
+      !Encoder.isEchoOf(answer.groups[0].groupId, groupId)
     )
       throw new KafkaJSInvariantViolation('Invalid share offset group result identity')
     return answer.groups[0]
