@@ -186,8 +186,9 @@ class ShareRun {
    * classifying it.
    * @private
    * @param {string} groupId Share group id; the run's lease is keyed by the same id.
-   * @returns {Promise<{broker: object, binding: object, shareGroupHeartbeat: Function}>} The
-   *   cached facade of the current binding.
+   * @returns {Promise<{broker: object, binding: object, versions: object|null, shareGroupHeartbeat: Function}>}
+   *   The cached facade of the current binding. `versions` reads the coordinator broker's cached
+   *   ApiVersions as they are now, which the membership reports on a runtime UNSUPPORTED_VERSION.
    * @throws {Error} The refusal of the retired lookup, the lookup's failure, or the capability
    *   error of the coordinator.
    */
@@ -210,6 +211,9 @@ class ShareRun {
         this.facade = {
           broker,
           binding,
+          get versions() {
+            return broker.versions
+          },
           shareGroupHeartbeat: (request, options) => this.transmit(binding, request, options),
         }
       }

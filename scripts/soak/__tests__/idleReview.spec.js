@@ -85,9 +85,10 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
         .length
   )
   /** Observes one bounded producer operation and moves fake time only while it waits on a timer.
-   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first (up to
-   * 200 turns, a progress bound) and the clock jumps to the next due timer once the operation looks
-   * idle or that bound is spent; it costs one real yield per fired timer, not per fake millisecond.
+   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first, until the
+   * seam reports two quiet turns in a row (nothing unanswered, no dial pending) or 200 turns are
+   * spent as a progress bound; then the clock jumps to the next due timer. It costs a few real
+   * yields per fired timer, not per fake millisecond.
    * @param {Promise<*>} promise producer work, observed immediately
    * @returns {Promise<*>} result
    * @throws {Error} the operation error or fixture progress failure */
@@ -106,9 +107,11 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       }
     )
     for (let jump = 0; jump < 400; jump++) {
-      for (let hop = 0; hop < 200; hop++) {
+      let quiet = 0
+      for (let hop = 0; hop < 200 && quiet < 2; hop++) {
         if (finished) break
         await new Promise((resolve) => setImmediate(resolve))
+        quiet = seam.isQuiet() ? quiet + 1 : 0
       }
       if (finished) break
       await jest.advanceTimersToNextTimerAsync()

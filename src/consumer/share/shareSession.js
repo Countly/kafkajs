@@ -191,16 +191,18 @@ class ShareSession {
    * @param {{token: symbol, apiKey: 78|79, epoch: number, topics: object[], forgottenTopicsData?: object[]}} request
    *   The descriptor captured when the request was built.
    * @param {{errorCode: number}} response Decoded top-level answer.
+   * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [versions] The answering
+   *   broker's cached ApiVersions ranges (`Broker#versions`), reported by a code 35 refusal.
    * @returns {{action: string, backoff: boolean, error: Error|null}} The classified policy. A
    *   reset runs `onReset` synchronously, and the first consecutive 122/123 is immediate while
    *   every later reset and every 133 asks for backoff.
    * @throws {Error} The refusal of a stale answer; callers discard it before any other effect.
    */
-  apply(request, response) {
+  apply(request, response, versions) {
     const refused = this.refusal(request.token)
     if (refused) throw refused
-    if (request.epoch === -1) return this.applyFinal(request, response)
-    const policy = sessionAction(request.apiKey, response.errorCode)
+    if (request.epoch === -1) return this.applyFinal(request, response, versions)
+    const policy = sessionAction(request.apiKey, response.errorCode, versions)
     if (policy.action === 'reset') {
       const backoff = response.errorCode === 133 || this.resetStreak > 0
       this.resetStreak += 1
@@ -227,11 +229,13 @@ class ShareSession {
    * ends the session the same way.
    * @param {{apiKey: 78|79}} request The final's descriptor.
    * @param {{errorCode: number}} response Decoded top-level answer.
+   * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [versions] The answering
+   *   broker's cached ApiVersions ranges (`Broker#versions`), reported by a code 35 refusal.
    * @returns {{action: 'closed', backoff: false, error: Error|null}} The original failure, if any.
    *   No reset, replacement open or backoff follows, and the model is cleared for good.
    */
-  applyFinal(request, response) {
-    const policy = sessionAction(request.apiKey, response.errorCode)
+  applyFinal(request, response, versions) {
+    const policy = sessionAction(request.apiKey, response.errorCode, versions)
     const { binding } = this
     if (policy.error === null && binding && this.openBindings.get(binding.connection) === binding)
       this.openBindings.delete(binding.connection)

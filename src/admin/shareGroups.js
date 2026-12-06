@@ -8,6 +8,7 @@ const {
   KafkaJSShareGroupsNotSupportedError,
 } = require('../errors')
 const shareCapability = require('../consumer/share/shareCapability')
+const { capabilityRefusal, runtimeRefusal } = require('../consumer/share/shareRefusal')
 const {
   currentDeadline,
   checked,
@@ -360,31 +361,24 @@ class ShareGroups {
       implemented: IMPLEMENTED,
       required: [key],
     })
-    if (result.ok) return
-    throw new KafkaJSShareGroupsNotSupportedError(
-      new Error(
-        `${result.apiName}: ${result.reason}; client ${JSON.stringify(result.clientRange)}; broker ${JSON.stringify(result.brokerRange)}`
-      ),
-      result
-    )
+    if (!result.ok) throw capabilityRefusal(result)
   }
 
   /**
    * Converts a runtime UNSUPPORTED_VERSION answer into the typed refusal; other codes pass.
+   * @param {object} broker the coordinator that answered, with its advertised snapshot
    * @param {number} key the API that answered
    * @param {number} code protocol code on the envelope or item
    * @returns {void}
-   * @throws {KafkaJSShareGroupsNotSupportedError} reason `refused-by-broker` for code 35
+   * @throws {KafkaJSShareGroupsNotSupportedError} reason `refused-by-broker` for code 35, carrying
+   *   the coordinator's advertised range and this client's range of the API
    */
-  #refused(key, code) {
+  #refused(broker, key, code) {
     if (code !== UNSUPPORTED_VERSION) return
-    const cause = createErrorFromCode(code)
-    throw new KafkaJSShareGroupsNotSupportedError(cause, {
+    throw runtimeRefusal(createErrorFromCode(code), {
       apiKey: key,
       apiName: APIS[key],
-      reason: 'refused-by-broker',
-      shareVersion: null,
-      cause,
+      versions: broker.versions,
     })
   }
 
@@ -410,14 +404,22 @@ class ShareGroups {
    * @param {object[]} sendRoutes routes of the ids in this request, all to one destination
    * @param {string} method Broker method name
    * @param {object} request detached wire fields
-   * @returns {Promise<object>} decoded response
+   * @returns {Promise<{answer: object, broker: object}>} the decoded response and the coordinator
+   *   Broker that carried the request, whose cached ApiVersions a runtime refusal reports
    * @throws {Error} the deadline's refusal, a moved binding or a transport failure
    */
   async #send(routes, sendRoutes, method, request) {
     const guard = currentDeadline()?.guard
-    return checked(
-      await waitOf(() => routes.send(sendRoutes, (broker) => broker[method](request, { guard })))
+    let carrier
+    const answer = checked(
+      await waitOf(() =>
+        routes.send(sendRoutes, (broker) => {
+          carrier = broker
+          return broker[method](request, { guard })
+        })
+      )
     )
+    return { answer, broker: carrier }
   }
 
   /**
@@ -476,11 +478,11 @@ class ShareGroups {
       Promise.all(
         [...batches.values()].map(async ({ routes: sendRoutes, groupIds }) => {
           try {
-            const answer = await this.#send(routes, sendRoutes, 'shareGroupDescribe', {
+            const { answer, broker } = await this.#send(routes, sendRoutes, 'shareGroupDescribe', {
               groupIds,
               includeAuthorizedOperations,
             })
-            return this.#correlate(answer, groupIds, { routes, relocated })
+            return this.#correlate(broker, answer, groupIds, { routes, relocated })
           } catch (error) {
             const rows = this.#unresolved(groupIds, error, routes)
             if (isMoved(codeOf(error)))
@@ -510,6 +512,7 @@ class ShareGroups {
 
   /**
    * Matches one coordinator's answer to the ids it was asked about.
+   * @param {object} broker the coordinator that answered
    * @param {object} answer decoded ShareGroupDescribe response
    * @param {string[]} groupIds ids sent in that request
    * @param {object} state call-local routes and relocation set
@@ -517,7 +520,7 @@ class ShareGroups {
    * @throws {KafkaJSInvariantViolation} for a missing, foreign or duplicate row
    * @throws {KafkaJSShareGroupsNotSupportedError} for a row answered with code 35
    */
-  #correlate(answer, groupIds, { routes, relocated }) {
+  #correlate(broker, answer, groupIds, { routes, relocated }) {
     if (!Array.isArray(answer.groups))
       throw new KafkaJSInvariantViolation('Missing share group results')
     const wanted = new Set(groupIds)
@@ -526,7 +529,7 @@ class ShareGroups {
       if (!wanted.has(row.groupId) || seen.has(row.groupId))
         throw new KafkaJSInvariantViolation('Invalid share group result identity')
       seen.add(row.groupId)
-      this.#refused(DESCRIBE_KEY, row.errorCode)
+      this.#refused(broker, DESCRIBE_KEY, row.errorCode)
       const retryCoordinator =
         row.errorCode === COORDINATOR_LOAD_IN_PROGRESS ||
         (isMoved(row.errorCode) && this.#relocate(row.groupId, routes, relocated))
@@ -595,9 +598,9 @@ class ShareGroups {
       return await retrierOf(this.retry)(async (bail) => {
         try {
           const route = await this.#locate(routes, groupId, key)
-          const answer = await this.#send(routes, [route], method, request)
+          const { answer, broker } = await this.#send(routes, [route], method, request)
           const group = this.#groupAnswer(answer, groupId, key)
-          this.#refused(key, group.errorCode)
+          this.#refused(broker, key, group.errorCode)
           if (group.errorCode !== 0) {
             const error = createErrorFromCode(group.errorCode)
             if (key !== LIST_OFFSETS_KEY) return bail(error)
@@ -614,8 +617,10 @@ class ShareGroups {
           }
           const topics = key === LIST_OFFSETS_KEY ? group.topics : group.responses
           for (const topic of topics) {
-            if (key === DELETE_OFFSETS_KEY) this.#refused(key, topic.errorCode)
-            else for (const partition of topic.partitions) this.#refused(key, partition.errorCode)
+            if (key === DELETE_OFFSETS_KEY) this.#refused(broker, key, topic.errorCode)
+            else
+              for (const partition of topic.partitions)
+                this.#refused(broker, key, partition.errorCode)
           }
           return checked(topics)
         } catch (error) {

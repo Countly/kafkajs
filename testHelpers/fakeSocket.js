@@ -18,6 +18,7 @@ const { requestHeaderVersion, REQUEST_HEADER_V2 } = require('../src/protocol/hea
  *
  * Scalar counters are kept in both modes: `state.issued`, `state.closed`, `state.writeCount`,
  * `state.writeBytes`, `state.writesAfterClose` and the per-endpoint `state.issuedByEndpoint`.
+ * `state.connecting` counts sockets whose `onConnect` is still queued.
  *
  * With `bounded`, the factory keeps no history of completed objects: `state.sockets` holds only
  * sockets whose close has not been emitted, `state.writes` and `socket.writes` stay empty, and a
@@ -43,6 +44,7 @@ const createFakeSocketFactory = ({ bounded = null } = {}) => {
     writeBytes: 0,
     writesAfterClose: 0,
     issuedByEndpoint: new Map(),
+    connecting: 0,
     bounded: bounded !== null,
   }
   const maxLive = bounded?.maxLiveSockets ?? 16
@@ -113,6 +115,7 @@ const createFakeSocketFactory = ({ bounded = null } = {}) => {
         if (connecting) {
           clearImmediate(connecting)
           connecting = null
+          state.connecting -= 1
         }
         for (const callback of destroyCallbacks) callback()
         destroyCallbacks.clear()
@@ -133,8 +136,10 @@ const createFakeSocketFactory = ({ bounded = null } = {}) => {
     state.socket = socket
     state.sockets.push(socket)
     // Held only until it runs: an Immediate keeps the async context it was created in.
+    state.connecting += 1
     connecting = setImmediate(() => {
       connecting = null
+      state.connecting -= 1
       onConnect()
     })
     return socket

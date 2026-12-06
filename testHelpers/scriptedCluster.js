@@ -405,6 +405,8 @@ class ScriptedCluster {
     this.profile = profile
     this.fake = createFakeSocketFactory()
     this.log = []
+    /** @type {Set<RequestRecord>} requests written and not yet answered or cancelled */
+    this.inFlight = new Set()
     /** @type {Map<string, number>} sockets opened to a node when the socket last negotiated, by socket */
     this.negotiatedAt = new Map()
     /** @type {Set<string>} sockets that have sent a request, as `node/generation` */
@@ -500,6 +502,15 @@ class ScriptedCluster {
   }
 
   /**
+   * @returns {boolean} true when no request waits for its answer and no dial waits to connect, so
+   *   the scripted sockets have nothing queued on `setImmediate`; a written request whose reply is
+   *   kept by a hold counts as waiting
+   */
+  isQuiet() {
+    return this.inFlight.size === 0 && this.fake.state.connecting === 0
+  }
+
+  /**
    * @returns {number} every request written so far that `requests()` lists in a cluster that keeps
    *   its whole history, from the counters and so also in a bounded one
    */
@@ -527,6 +538,7 @@ class ScriptedCluster {
    * @returns {void}
    */
   settle(record, outcome) {
+    this.inFlight.delete(record)
     this.count(record, outcome)
     this.notify(outcome, record)
     if (this.limits) {
@@ -1089,6 +1101,7 @@ class ScriptedCluster {
     }
     this.seenSockets.add(`${node.id}/${generation}`)
     this.log.push(record)
+    this.inFlight.add(record)
     this.count(record, 'requested')
 
     try {
