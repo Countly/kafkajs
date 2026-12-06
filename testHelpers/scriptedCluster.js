@@ -503,8 +503,8 @@ class ScriptedCluster {
 
   /**
    * @returns {boolean} true when no request waits for its answer and no dial waits to connect, so
-   *   the scripted sockets have nothing queued on `setImmediate`; a held (blackholed) dial or a
-   *   reply kept by a hold counts as waiting once its request was written
+   *   the scripted sockets have nothing queued on `setImmediate`; a written request whose reply is
+   *   kept by a hold counts as waiting
    */
   isQuiet() {
     return this.inFlight.size === 0 && this.fake.state.connecting === 0
