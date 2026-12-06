@@ -40,6 +40,16 @@ const flushMicrotasks = async (turns = 6) => {
   }
 }
 
+/**
+ * @param {import('../../broker')} broker
+ * @returns {number} requests queued on `broker`'s connections that are not yet written
+ */
+const queuedRequests = (broker) =>
+  broker.connectionPool.pool.reduce(
+    (total, connection) => total + connection.requestQueue.pending.length,
+    0
+  )
+
 const coordinatorEntry = ({
   key,
   nodeId,
@@ -4123,5 +4133,173 @@ describe('Cluster > CoordinatorRegistry', () => {
     lease.release()
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
+  })
+
+  test('revokes only the unwritten probe of an abandoned discovery attempt and leaves a written or finished probe alone', async () => {
+    const GROUP_WRITTEN = 'group-written-probe'
+    const GROUP_PAST_PROBE = 'group-past-probe'
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+        { id: 3, host: '127.0.0.1', port: 9094 },
+      ],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092, rack: null },
+        { nodeId: 2, host: '127.0.0.1', port: 9093, rack: null },
+      ],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      const key = coordinatorKeys[0]
+      return key === GROUP_PAST_PROBE
+        ? coordinatorEntry({ key, nodeId: 3, port: 9094 })
+        : coordinatorEntry({ key, nodeId: 2, port: 9093 })
+    })
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 1,
+    })
+    clusters.push(cluster)
+
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    // The real revokePending runs; the spy only records which owners were revoked, on which broker.
+    const revokePending = jest.spyOn(Broker.prototype, 'revokePending')
+    const revokesOf = (matches) => revokePending.mock.calls.filter(([owner]) => matches(owner))
+
+    // 1. Unwritten probe: an in-flight FindCoordinator for H holds peer 1's single slot, so G's
+    //    probe is created and queued behind it but cannot reach the socket until H is answered.
+    const leaseH = cluster.acquireCoordinatorLease({ key: GROUP_H })
+    const holdBlocker = schedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === GROUP_H,
+    })
+    const blocker = cluster.resolveCoordinator(leaseH)
+    await holdBlocker.arrived()
+
+    const leaseG = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const fenceG = new Generation()
+    const resolveG = cluster.resolveCoordinator(leaseG, { fence: fenceG }).catch((error) => error)
+    await flushMicrotasks()
+
+    const { slot: slotG } = leaseG
+    const [attemptG] = [...slotG.activeAttempts]
+    const probeG = attemptG.activeProbe
+    expect(probeG.attempt).toBe(attemptG)
+    expect(probeG.written).toBe(false)
+    expect(attemptG.written).toBe(false)
+    expect(slotG.pendingAttempt).toBe(attemptG)
+    expect(queuedRequests(probeG.broker)).toBe(1)
+    expect(revokesOf((owner) => owner === probeG)).toHaveLength(0)
+
+    // G's only caller leaves: the attempt loses its last waiter and is abandoned.
+    const abort = new Error('caller aborted')
+    fenceG.close(abort)
+    expect(await resolveG).toBe(abort)
+
+    const revokesG = revokesOf((owner) => owner === probeG)
+    expect(revokesG).toHaveLength(1)
+    expect(revokePending.mock.instances[revokePending.mock.calls.indexOf(revokesG[0])]).toBe(
+      probeG.broker
+    )
+    const [, reasonG] = revokesG[0]
+    expect(reasonG).toBeInstanceOf(KafkaJSConnectionError)
+    expect(reasonG.message).toBe(
+      `Coordinator discovery for ${slotG.roleSpace} "${GROUP_G}" was abandoned`
+    )
+    expect(queuedRequests(probeG.broker)).toBe(0)
+    expect(attemptG.cancelled).toBe(true)
+    expect(slotG.pendingAttempt).toBeNull()
+    expect(slotG.writtenAttempt).toBeNull()
+    await expect(attemptG.promise).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    // Once H is answered, G's revoked probe never reaches the wire.
+    holdBlocker.release(coordinatorEntry({ key: GROUP_H, nodeId: 2, port: 9093 }))
+    await blocker
+    await flushMicrotasks()
+    expect(
+      scripted
+        .requests()
+        .filter(
+          ({ api, fields }) => api === 'FindCoordinator' && fields.coordinatorKeys[0] === GROUP_G
+        )
+    ).toHaveLength(0)
+
+    // 2. Written probe: the FindCoordinator is on the wire (held for its reply), so abandoning the
+    //    attempt cancels it but has no unwritten probe to revoke.
+    const leaseWritten = cluster.acquireCoordinatorLease({ key: GROUP_WRITTEN })
+    const holdWritten = schedule.hold({
+      api: 'FindCoordinator',
+      node: 1,
+      match: ({ fields }) => fields.coordinatorKeys[0] === GROUP_WRITTEN,
+    })
+    const fenceWritten = new Generation()
+    const resolveWritten = cluster
+      .resolveCoordinator(leaseWritten, { fence: fenceWritten })
+      .catch((error) => error)
+    await holdWritten.arrived()
+
+    const { slot: slotWritten } = leaseWritten
+    const [attemptWritten] = [...slotWritten.activeAttempts]
+    const probeWritten = attemptWritten.activeProbe
+    expect(probeWritten.written).toBe(true)
+    expect(slotWritten.writtenAttempt).toBe(attemptWritten)
+
+    const abortWritten = new Error('written caller aborted')
+    fenceWritten.close(abortWritten)
+    expect(await resolveWritten).toBe(abortWritten)
+
+    expect(attemptWritten.cancelled).toBe(true)
+    expect(slotWritten.writtenAttempt).toBeNull()
+    expect(revokesOf((owner) => owner === probeWritten)).toHaveLength(0)
+
+    holdWritten.release(coordinatorEntry({ key: GROUP_WRITTEN, nodeId: 2, port: 9093 }))
+    await expect(attemptWritten.promise).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    // 3. Finished probe: the coordinator answered and transport setup (ApiVersions on node 3) is
+    //    held, so the attempt has no probe left when it is abandoned and nothing is revoked.
+    const leasePast = cluster.acquireCoordinatorLease({ key: GROUP_PAST_PROBE })
+    const holdSetup = schedule.hold({ api: 'ApiVersions', node: 3 })
+    const fencePast = new Generation()
+    const resolvePast = cluster
+      .resolveCoordinator(leasePast, { fence: fencePast })
+      .catch((error) => error)
+    await holdSetup.arrived()
+
+    const { slot: slotPast } = leasePast
+    const [attemptPast] = [...slotPast.activeAttempts]
+    expect(attemptPast.written).toBe(true)
+    expect(attemptPast.activeProbe).toBeNull()
+
+    const abortPast = new Error('past-probe caller aborted')
+    fencePast.close(abortPast)
+    expect(await resolvePast).toBe(abortPast)
+
+    expect(attemptPast.cancelled).toBe(true)
+    expect(slotPast.writtenAttempt).toBeNull()
+    expect(revokesOf((owner) => owner?.attempt === attemptPast)).toHaveLength(0)
+
+    holdSetup.release()
+    await expect(attemptPast.promise).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    leasePast.release()
+    leaseWritten.release()
+    leaseG.release()
+    leaseH.release()
+    await flushMicrotasks()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
   })
 })
