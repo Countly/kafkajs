@@ -157,7 +157,12 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0, idleFor = 0 } = {}) =
     let outcome
     try {
       const deadline = Date.now() + duration
-      if (idleFor) await nap(idleFor)
+      if (idleFor) {
+        await nap(idleFor)
+        for (let hop = 0; hop < 200 && !seam.isQuiet(); hop++) {
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+      }
       do {
         await check.cycle()
       } while (Date.now() < deadline)
@@ -190,7 +195,7 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0, idleFor = 0 } = {}) =
       // shows the expansion follows from where the expiry falls in the cycle and is not asserted.
       expect(expansion.length).toBeGreaterThan(0)
       // An idle lead-in must still leave a whole steady cycle before the expiry.
-      if (idleFor) expect(expansion[0].index).toBeGreaterThanOrEqual(5)
+      if (idleFor) expect(expansion[0].index).toBeGreaterThanOrEqual(10)
       // The expansion needs a refresh after the cold start, so at least two requests were written.
       expect(metadataRequests).toBeGreaterThanOrEqual(Math.max(2, 1 + refreshes.forced()))
     }
@@ -248,7 +253,8 @@ test('healthy default metadata expiry does not fail a full duration idle profile
   expect(PROFILES.idle).toEqual([{ name: 'idle', workload: 'idle', ms: 420000 }])
   const duration = PROFILES.idle[0].ms
   const idleFor = DEFAULT_METADATA_MAX_AGE - 30000
-  expect(duration - DEFAULT_METADATA_MAX_AGE).toBeGreaterThan(2 * 12000)
+  const cycleMs = 2 * 6000 // the two naps of IdleSocketCheck.cycle
+  expect(duration - DEFAULT_METADATA_MAX_AGE).toBeGreaterThan(2 * cycleMs)
   await healthyIdle({ duration, idleFor })
 }, 300000)
 
