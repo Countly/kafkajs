@@ -4,7 +4,8 @@ const OffsetOperations = require('../offsetManager/offsetOperations')
 const { MemberAssignment } = require('../assignerProtocol')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { events } = require('../instrumentationEvents')
-const { KafkaJSNonRetriableError } = require('../../errors')
+const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../../errors')
+const { LEVELS } = require('../../loggers')
 const { newLogger } = require('testHelpers')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
@@ -53,6 +54,22 @@ const recordClear = (assignment, order) => {
 
 /** Every consumer a case builds, disconnected after it so no timer outlives the case. */
 const built = []
+
+/** @type {Function[]} the rejections of the requests the coordinator double never answers */
+const unanswered = []
+
+/** @returns {Promise<never>} a request no answer ever comes for, until its connection closes */
+const unansweredRequest = () => new Promise((_, reject) => unanswered.push(reject))
+
+/**
+ * Fails every unanswered request, as closing its connection does. A crash's shutdown waits for
+ * the requests still on the wire before it closes the cluster, so the connections close when the
+ * crash is logged.
+ * @returns {void}
+ */
+const closeConnections = () => {
+  for (const reject of unanswered.splice(0)) reject(new KafkaJSConnectionError('Connection closed'))
+}
 
 /** The join deadline of a round: the consumer's `maxPollInterval`, which is also its rebalance timeout. */
 const ROUND_MS = 60000
@@ -179,7 +196,14 @@ const rig = ({
     cluster,
     groupId: GROUP_ID,
     groupInstanceId,
-    logger: newLogger(),
+    logger: newLogger({
+      level: LEVELS.ERROR,
+      logCreator:
+        () =>
+        ({ log }) => {
+          if (log.message.startsWith('Crash:')) closeConnections()
+        },
+    }),
     retry: { retries: 0, restartOnFailure },
     maxPollInterval,
     ...(protocol === 'consumer'
@@ -242,6 +266,7 @@ const run = async (member, { listener = true } = {}) => {
 
 describe('Consumer > a first round that fails after joining', () => {
   beforeEach(() => {
+    unanswered.length = 0
     jest.spyOn(Runner.prototype, 'scheduleFetchManager').mockImplementation(() => {})
   })
 
@@ -455,7 +480,7 @@ describe('Consumer > a first round that fails after joining', () => {
           // MEMBER_ID_REQUIRED: the broker assigned the member id, which the membership keeps as
           // its pending id; the follow-up join then never answers.
           options?.onMemberIdRequired?.(MEMBER_ID)
-          return new Promise(() => {})
+          return unansweredRequest()
         }),
       }),
     })

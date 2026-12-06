@@ -1710,8 +1710,10 @@ const createFetchGroup = async ({
         assignment: { [TOPIC]: partitions },
       }),
     }),
-    // The group's commits are observed on the fetch broker's `offsetCommit` spy below.
+    // The group's commits and committed-offset reads go through the fetch broker, where specs
+    // observe and script them.
     offsetCommit: (...args) => broker.offsetCommit(...args),
+    offsetFetch: (...args) => broker.offsetFetch(...args),
   }
   const cluster = withCoordinatorLeases({
     metadataCache,

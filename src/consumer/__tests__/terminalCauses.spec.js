@@ -3121,14 +3121,10 @@ describe('Consumer > how a classic run ends', () => {
       [
         'stop()',
         'before',
-        [
-          'POLL_INTERVAL_EXCEEDED',
-          'final commit',
-          'leave member-1 null',
-          'STOP',
-          'leave member-1 null',
-        ],
-        2,
+        // The expiry leave never reached the lease: stop's own leave had already left the group
+        // and released it, so the parked call is refused instead of leaving a second time.
+        ['POLL_INTERVAL_EXCEEDED', 'final commit', 'leave member-1 null', 'STOP'],
+        1,
       ],
       [
         'disconnect({ timeout: 500 })',

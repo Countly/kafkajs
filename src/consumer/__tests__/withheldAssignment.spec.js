@@ -1591,6 +1591,19 @@ describe('requests queued before their write across a withhold', () => {
     return { release: () => blocker.release(), settled }
   }
 
+  /**
+   * Makes the membership's coordinator lookup answer from the binding it holds, as a connected
+   * lease does, so a join waits on no request before its JoinGroup is queued.
+   * @param {{ coordinatorLookup: object }} membership the running member's group protocol
+   * @returns {void}
+   */
+  const answerLookupLocally = ({ coordinatorLookup }) => {
+    const resolve = coordinatorLookup.resolve.bind(coordinatorLookup)
+    jest
+      .spyOn(coordinatorLookup, 'resolve')
+      .mockImplementation(async (options) => coordinatorLookup.currentBinding ?? resolve(options))
+  }
+
   test.each([
     ['is refused unwritten when a withhold comes first', true],
     ['is written when no withhold comes first', false],
@@ -1797,7 +1810,7 @@ describe('requests queued before their write across a withhold', () => {
     const membership = group.groupMembership
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
     // The join looks its coordinator up first; answered locally, so the JoinGroup itself queues.
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
     const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
     const before = rig.frames('JoinGroup').length
     const joining = membership.join({ topicsSubscribed: [TOPIC] }).then(
@@ -1842,7 +1855,7 @@ describe('requests queued before their write across a withhold', () => {
     const { group } = await running({ consumer: { partitionAssigners: [reentrantAssigner] } })
     groupRef = group
     const membership = group.groupMembership
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
     const before = rig.frames('JoinGroup').length
 
     // First join() sees ownership change during protocol() and throws retriable without writing.
@@ -1924,7 +1937,7 @@ describe('requests queued before their write across a withhold', () => {
 
     // Mutating the buffer returned by protocol() after preparation does not affect wire bytes,
     // and withdrawing after the write while awaiting the JoinGroup response does not call protocol().
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
     const holdJoin1 = rig.hold('JoinGroup')
     const blocker1 = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
     const before1 = rig.frames('JoinGroup').length
@@ -2016,7 +2029,7 @@ describe('requests queued before their write across a withhold', () => {
     const { group } = await running({ consumer: { partitionAssigners: [shiftingAssigner] } })
     const membership = group.groupMembership
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
 
     const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
     const beforeJoin = rig.frames('JoinGroup').length
@@ -2089,7 +2102,7 @@ describe('requests queued before their write across a withhold', () => {
     })
     const membership = group.groupMembership
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
 
     collideOnEmpty = true
     const blocker = await occupy('Heartbeat', () => group.heartbeat({ interval: 0 }))
@@ -2109,7 +2122,7 @@ describe('requests queued before their write across a withhold', () => {
     const { group } = await running({ consumer: { partitionAssigners: [cooperativeSticky] } })
     const membership = group.groupMembership
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
 
     // First JoinGroup answers MEMBER_ID_REQUIRED (code 79) with a new member id.
     let joinHits = 0
@@ -2186,7 +2199,7 @@ describe('requests queued before their write across a withhold', () => {
     const membership = group.groupMembership
     const heartbeatManager = group.rebalanceCoordinator.heartbeatManager
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
 
     // Hold JoinGroup #1 and #2 so we can verify suspension ownership and slot protection across
     // both the retired code 79 settlement and the younger join completion.
@@ -2307,7 +2320,7 @@ describe('requests queued before their write across a withhold', () => {
     const membership = group.groupMembership
     const heartbeatManager = group.rebalanceCoordinator.heartbeatManager
     expect(membership.owned()).toEqual([{ topic: TOPIC, partitions: [0] }])
-    jest.spyOn(membership.coordinatorLookup, 'find').mockResolvedValue(membership.coordinator)
+    answerLookupLocally(membership)
 
     // Part 1: a retired queued slot must not invoke assigners on withdrawal before a newer join
     // replaces the active invocation token.

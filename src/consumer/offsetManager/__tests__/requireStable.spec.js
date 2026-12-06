@@ -603,7 +603,7 @@ describe('late commit rejection', () => {
     const pending = manager
       .sendOffsetCommit({ groupGenerationId: 3, topics: [] }, { fence, guard: fence.guard })
       .catch((e) => e)
-    for (let n = 0; n < 5; n++) await Promise.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
     expect(coordinator.offsetCommit).toHaveBeenCalledTimes(1)
     fence.close(new Error('run stopped'))
     rejectCommit(protocolError(25))

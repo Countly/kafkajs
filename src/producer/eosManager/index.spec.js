@@ -213,10 +213,12 @@ describe('Producer > eosManager', () => {
 
       expect(cluster.refreshMetadataIfNecessary).not.toHaveBeenCalled()
       expect(cluster.findConnectedBroker).not.toHaveBeenCalled()
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: transactionalId,
-        coordinatorType: COORDINATOR_TYPES.TRANSACTION,
-      })
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith(
+        expect.objectContaining({
+          groupId: transactionalId,
+          coordinatorType: COORDINATOR_TYPES.TRANSACTION,
+        })
+      )
       expect(broker.initProducerId).toHaveBeenCalledWith({
         transactionalId,
         transactionTimeout: 30000,
@@ -346,7 +348,12 @@ describe('Producer > eosManager', () => {
       await eosManager.commit()
 
       expect(cluster.findGroupCoordinator.mock.calls).toEqual([
-        [{ groupId: consumerGroupId, coordinatorType: COORDINATOR_TYPES.GROUP }],
+        [
+          expect.objectContaining({
+            groupId: consumerGroupId,
+            coordinatorType: COORDINATOR_TYPES.GROUP,
+          }),
+        ],
       ])
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
@@ -403,7 +410,12 @@ describe('Producer > eosManager', () => {
       await eosManager.abort()
 
       expect(cluster.findGroupCoordinator.mock.calls).toEqual([
-        [{ groupId: consumerGroupId, coordinatorType: COORDINATOR_TYPES.GROUP }],
+        [
+          expect.objectContaining({
+            groupId: consumerGroupId,
+            coordinatorType: COORDINATOR_TYPES.GROUP,
+          }),
+        ],
       ])
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
@@ -442,10 +454,12 @@ describe('Producer > eosManager', () => {
 
       await eosManager.sendOffsets({ consumerGroupId, topics })
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
-        groupId: consumerGroupId,
-        coordinatorType: COORDINATOR_TYPES.GROUP,
-      })
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith(
+        expect.objectContaining({
+          groupId: consumerGroupId,
+          coordinatorType: COORDINATOR_TYPES.GROUP,
+        })
+      )
       expect(broker.addOffsetsToTxn).toHaveBeenCalledWith({
         producerId,
         producerEpoch,
@@ -560,10 +574,12 @@ describe('Producer > eosManager', () => {
           expect(broker.txnOffsetCommit).toHaveBeenCalledTimes(2)
           // Initial lookup from sendOffsets itself, plus one re-discovery after the error.
           expect(groupCoordinatorLookups()).toBe(2)
-          expect(cluster.findGroupCoordinator).toHaveBeenLastCalledWith({
-            groupId: consumerGroupId,
-            coordinatorType: COORDINATOR_TYPES.GROUP,
-          })
+          expect(cluster.findGroupCoordinator).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              groupId: consumerGroupId,
+              coordinatorType: COORDINATOR_TYPES.GROUP,
+            })
+          )
         }
       )
     })

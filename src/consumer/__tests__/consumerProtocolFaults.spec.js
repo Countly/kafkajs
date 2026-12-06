@@ -167,6 +167,8 @@ describe('Consumer > heartbeat answered after the member began joining anew', ()
         })
     )
     const heartbeat = h.p.sendHeartbeat({ sendAllFields: true })
+    await new Promise(setImmediate)
+    expect(answer).toEqual(expect.any(Function))
     h.p.onMembershipError(failure(25))
     const joining = h.p.rebalance({ beforeSync() {} })
     expect(h.p.state).toBe('JOINING')
@@ -1614,6 +1616,8 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
         'PREPARE_LEAVING'
       )
       h.p.groupInstanceId = groupInstanceId
+      // A leave is sent only to a coordinator the membership already holds.
+      await h.p.coordinatorLookup.resolve()
 
       await h.p.sendLeaveHeartbeat()
 

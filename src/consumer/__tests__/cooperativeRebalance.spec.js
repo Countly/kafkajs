@@ -292,7 +292,7 @@ describe('Consumer > cooperative rebalance apply', () => {
       expect(first.offsetCommit).not.toHaveBeenCalled()
       expect(moved.offsetCommit).toHaveBeenCalledTimes(1)
       expect(moved.offsetCommit).toHaveBeenCalledWith(
-        expect.objectContaining({ generationId: 2, memberId: 'member-1-b' }),
+        expect.objectContaining({ groupGenerationId: 2, memberId: 'member-1-b' }),
         expect.anything()
       )
       expect(group.offsetManager.generationId).toEqual(2)
@@ -1285,11 +1285,13 @@ describe('Consumer > cooperative rebalance apply', () => {
 
     const encodeAssignment = (assignment) => MemberAssignment.encode({ version: 1, assignment })
 
+    /** The SyncGroup mock of the coordinator the protocol most recently built here discovers. */
+    let syncGroup
+
     const buildProtocol = ({ mode, groupProtocol, assignment }) => {
       const assigner = { name: groupProtocol, assign: jest.fn(async () => assignment) }
-      const coordinator = {
-        syncGroup: jest.fn(async () => ({ memberAssignment: encodeAssignment({}) })),
-      }
+      syncGroup = jest.fn(async () => ({ memberAssignment: encodeAssignment({}) }))
+      const coordinator = { syncGroup }
       const protocol = new ClassicGroupProtocol({
         cluster: withGroupCoordinator(
           {
@@ -1347,7 +1349,7 @@ describe('Consumer > cooperative rebalance apply', () => {
         })
       ).rejects.toThrow(/topic-a-1.*member-1.*member-2|topic-a-1/)
 
-      expect(protocol.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(syncGroup).not.toHaveBeenCalled()
     })
 
     it('names the topic, the partition and both member ids', async () => {
@@ -1388,7 +1390,7 @@ describe('Consumer > cooperative rebalance apply', () => {
           round: realRound(),
         })
       ).rejects.toThrow(/topic-a-1.*member-1/)
-      expect(protocol.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(syncGroup).not.toHaveBeenCalled()
     })
 
     it('checks an assignment returned as a string by the bytes the encoder writes for it', async () => {
@@ -1408,7 +1410,7 @@ describe('Consumer > cooperative rebalance apply', () => {
           round: realRound(),
         })
       ).rejects.toThrow(`${TOPIC_A}-1 to member-1 while member-2 still owns it`)
-      expect(protocol.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(syncGroup).not.toHaveBeenCalled()
     })
 
     it('does not check under eager, where every member revoked everything first', async () => {

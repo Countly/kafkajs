@@ -10,7 +10,10 @@ describe('Consumer > OffsetMananger > seek', () => {
     }
 
     coordinator = { offsetCommit: jest.fn() }
-    cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => coordinator) })
+    cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => coordinator),
+      committedOffsets: () => ({}),
+    })
     offsetManager = new OffsetManager({ cluster, memberAssignment, groupId: 'group' })
   })
 
