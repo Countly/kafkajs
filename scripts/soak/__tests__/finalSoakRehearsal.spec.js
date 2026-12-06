@@ -407,8 +407,56 @@ describe('final soak rehearsal', () => {
       })
       expect([run.stderr, JSON.parse(run.stdout)]).toEqual([
         '',
-        { atStart: ['b'], end: ['b', 'e'] },
+        { atStart: ['b', 's'], end: ['b', 's', 'e'] },
       ])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  test('a process that reads the clock after a hold began but before its mark reached the ledger never reads ahead of the supervisor', () => {
+    const script = `
+      const fs = require('node:fs')
+      const { execFileSync } = require('node:child_process')
+      const { MonotonicClock, Scheduler } = require('./scripts/soak/finalSoakScheduler')
+      const stall = (ms) => { const end = performance.now() + ms; while (performance.now() < end); }
+      const append = fs.appendFileSync
+      let child = null
+      fs.appendFileSync = (...args) => {
+        // The supervisor has taken the begin instant and is held up before its write lands, while
+        // another process reads its clock.
+        if (child === null && String(args[1]).startsWith('b ')) {
+          stall(100)
+          child = Number(execFileSync(process.execPath, ['-e',
+            'process.stdout.write(String(require("./scripts/soak/finalSoakScheduler").MonotonicClock.raw()))']))
+        }
+        return append(...args)
+      }
+      ;(async () => {
+        const scheduler = new Scheduler({ clock: null, perform: async () => {} })
+        let settle
+        scheduler.hold(new Promise((resolve) => (settle = resolve)))
+        const supervisor = MonotonicClock.raw()
+        settle()
+        await scheduler.quietSettled()
+        process.stdout.write(JSON.stringify(child !== null && child <= supervisor ? 'never ahead' : { child, supervisor }))
+      })().catch((e) => { process.stdout.write(JSON.stringify({ error: e.message })) })
+    `
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'final-soak-hold-lag-'))
+    try {
+      const run = spawnSync(process.execPath, ['-e', script], {
+        cwd: ROOT,
+        env: {
+          PATH: process.env.PATH,
+          KAFKA_BROKERS: BROKERS,
+          NODE_OPTIONS: `--require ${PRELOAD}`,
+          FINAL_SOAK_REHEARSAL_WARP: String(WARP),
+          FINAL_SOAK_REHEARSAL_ANCHOR: String(process.hrtime.bigint()),
+          FINAL_SOAK_REHEARSAL_HOLDS: path.join(dir, 'holds'),
+        },
+        encoding: 'utf8',
+      })
+      expect([run.stderr, JSON.parse(run.stdout)]).toEqual(['', 'never ahead'])
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
