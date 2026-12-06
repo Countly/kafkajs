@@ -4,8 +4,7 @@ const OffsetOperations = require('../offsetManager/offsetOperations')
 const { MemberAssignment } = require('../assignerProtocol')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { events } = require('../instrumentationEvents')
-const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../../errors')
-const { LEVELS } = require('../../loggers')
+const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
@@ -54,22 +53,6 @@ const recordClear = (assignment, order) => {
 
 /** Every consumer a case builds, disconnected after it so no timer outlives the case. */
 const built = []
-
-/** @type {Function[]} the rejections of the requests the coordinator double never answers */
-const unanswered = []
-
-/** @returns {Promise<never>} a request no answer ever comes for, until its connection closes */
-const unansweredRequest = () => new Promise((_, reject) => unanswered.push(reject))
-
-/**
- * Fails every unanswered request, as closing its connection does. A crash's shutdown waits for
- * the requests still on the wire before it closes the cluster, so the connections close when the
- * crash is logged.
- * @returns {void}
- */
-const closeConnections = () => {
-  for (const reject of unanswered.splice(0)) reject(new KafkaJSConnectionError('Connection closed'))
-}
 
 /** The join deadline of a round: the consumer's `maxPollInterval`, which is also its rebalance timeout. */
 const ROUND_MS = 60000
@@ -196,14 +179,7 @@ const rig = ({
     cluster,
     groupId: GROUP_ID,
     groupInstanceId,
-    logger: newLogger({
-      level: LEVELS.ERROR,
-      logCreator:
-        () =>
-        ({ log }) => {
-          if (log.message.startsWith('Crash:')) closeConnections()
-        },
-    }),
+    logger: newLogger(),
     retry: { retries: 0, restartOnFailure },
     maxPollInterval,
     ...(protocol === 'consumer'
@@ -266,7 +242,6 @@ const run = async (member, { listener = true } = {}) => {
 
 describe('Consumer > a first round that fails after joining', () => {
   beforeEach(() => {
-    unanswered.length = 0
     jest.spyOn(Runner.prototype, 'scheduleFetchManager').mockImplementation(() => {})
   })
 
@@ -480,7 +455,7 @@ describe('Consumer > a first round that fails after joining', () => {
           // MEMBER_ID_REQUIRED: the broker assigned the member id, which the membership keeps as
           // its pending id; the follow-up join then never answers.
           options?.onMemberIdRequired?.(MEMBER_ID)
-          return unansweredRequest()
+          return new Promise(() => {})
         }),
       }),
     })
@@ -494,11 +469,11 @@ describe('Consumer > a first round that fails after joining', () => {
       true
     )
     expect(member.crashes[0].restart).toBe(true)
-    expect(member.order.filter((entry) => entry === 'join' || entry === 'leave')).toEqual([
-      'join',
-      'leave',
-      'join',
-    ])
+    // The unanswered join belongs to the expired round: the cleanup does not wait for it.
+    expect(member.cluster.disconnect).toHaveBeenCalledWith({ preserveSetupState: true })
+    expect(
+      member.order.filter((entry) => ['join', 'leave', 'disconnect', 'crash'].includes(entry))
+    ).toEqual(['join', 'leave', 'disconnect', 'crash', 'join'])
     expect(member.leaves).toHaveLength(1)
     expect(member.leaves[0]).toMatchObject({ memberId: MEMBER_ID })
     expect(member.coordinator.joinGroup.mock.calls.map(([request]) => request.memberId)).toEqual([
@@ -521,5 +496,90 @@ describe('Consumer > a first round that fails after joining', () => {
     expect(leaving).toBe(true)
     expect(member.leaves).toHaveLength(1)
     expect(member.crashes).toHaveLength(1)
+  })
+})
+
+describe('Consumer > teardown with coordinator requests in flight', () => {
+  beforeEach(() => {
+    jest.spyOn(Runner.prototype, 'scheduleFetchManager').mockImplementation(() => {})
+  })
+
+  afterEach(async () => {
+    jest.useRealTimers()
+    for (const consumer of built.splice(0)) {
+      await consumer.disconnect().catch(() => {})
+    }
+    jest.restoreAllMocks()
+  })
+
+  test('crash cleanup disconnects without waiting for the unanswered SyncGroup of the round that expired', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] })
+    const member = rig({
+      maxPollInterval: ROUND_MS,
+      coordinator: (order) => ({
+        syncGroup: jest.fn(() => {
+          order.push('sync')
+          return new Promise(() => {})
+        }),
+      }),
+    })
+
+    const running = run(member, { listener: false })
+    await advanceUntilSettled(running, ROUND_MS + 30000)
+    await running
+
+    expect(member.cluster.disconnect).toHaveBeenCalledWith({ preserveSetupState: true })
+    expect(member.order).toEqual(['join', 'sync', 'leave', 'disconnect', 'crash'])
+    expect(member.crashes).toHaveLength(1)
+  })
+
+  test('an untimed disconnect does not wait for the unanswered JoinGroup of the round it ends', async () => {
+    const member = rig({
+      coordinator: (order) => ({
+        joinGroup: jest.fn(() => {
+          order.push('join')
+          return new Promise(() => {})
+        }),
+      }),
+    })
+
+    const running = run(member, { listener: false })
+    expect(await settles(() => member.order.includes('join'))).toBe(true)
+    const closing = member.consumer.disconnect()
+
+    expect(await settles(() => member.order.includes('disconnect'))).toBe(true)
+    await Promise.all([closing, running])
+    expect(member.cluster.disconnect).toHaveBeenCalledTimes(1)
+    expect(member.cluster.disconnect).toHaveBeenCalledWith()
+    expect(member.order).toEqual(['join', 'disconnect'])
+    expect(member.crashes).toEqual([])
+  })
+
+  test('an untimed disconnect waits for a commit its caller still waits for before it closes the cluster', async () => {
+    let answer = null
+    const member = rig({
+      coordinator: (order) => ({
+        offsetCommit: jest.fn(async () => {
+          if (answer) return
+          order.push('commit')
+          await new Promise((resolve) => (answer = resolve))
+          order.push('commit answered')
+        }),
+      }),
+    })
+    await run(member, { listener: false })
+    const commit = member.consumer.commitOffsets([{ topic: TOPIC, partition: 0, offset: '3' }])
+    commit.catch(() => {})
+    expect(await settles(() => member.order.includes('commit'))).toBe(true)
+
+    const closing = member.consumer.disconnect()
+    expect(await settles(() => member.order.includes('leave'))).toBe(true)
+    // The stop has left the group; only the commit in flight holds the close now.
+    expect(await settles(() => member.cluster.disconnect.mock.calls.length > 0)).toBe(false)
+
+    answer()
+    await closing
+    expect(member.order).toEqual(['join', 'commit', 'leave', 'commit answered', 'disconnect'])
+    expect(member.cluster.disconnect).toHaveBeenCalledTimes(1)
   })
 })

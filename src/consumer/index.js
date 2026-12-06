@@ -790,7 +790,7 @@ module.exports = (params) => {
         await stopShared(stopOptions)
         if (closing) return closing
         if (drainingLookups.size > 0) {
-          await Promise.all([...drainingLookups].map((lookup) => lookup.drain()))
+          await drainLookups()
           if (closing) return closing
         }
         // Published before its diagnostic and transport run, so a close they start joins it.
@@ -860,11 +860,9 @@ module.exports = (params) => {
         if (!forced) throw error
       })
       if (!forced && drainingLookups.size > 0) {
-        await operation
-          .wait(() => Promise.all([...drainingLookups].map((lookup) => lookup.drain())))
-          .catch((error) => {
-            if (!forced) throw error
-          })
+        await operation.wait(drainLookups).catch((error) => {
+          if (!forced) throw error
+        })
       }
       logger.debug('consumer has stopped, disconnecting', { groupId })
       const { deadlineAt } = operation
@@ -985,11 +983,32 @@ module.exports = (params) => {
 
   /**
    * Membership coordinator lookups whose graceful stop deferred physical lease release while
-   * already-admitted calls remain in flight; awaited before cluster disconnect and retired on
+   * already-admitted calls remain in flight; drained before cluster disconnect and retired on
    * forced close.
    * @type {Set<import('./coordinatorLookup')>}
    */
   const drainingLookups = new Set()
+
+  /**
+   * Waits, for at most `requestTimeout`, for the coordinator calls of stopped runs that a caller
+   * still waits for (a commit admitted before the stop). Calls nobody waits for are not awaited:
+   * the cluster disconnect that follows closes their transport. When the bound passes, logs how
+   * many waited-for calls are abandoned to that disconnect.
+   * @returns {Promise<void>} never rejects
+   */
+  const drainLookups = async () => {
+    const pending = await Promise.all(
+      [...drainingLookups].map((lookup) => lookup.drain(requestTimeout))
+    )
+    const abandoned = pending.reduce((sum, count) => sum + count, 0)
+    if (abandoned > 0) {
+      logger.warn('Disconnecting with coordinator requests still in flight', {
+        groupId,
+        abandoned,
+        timeout: requestTimeout,
+      })
+    }
+  }
 
   /**
    * Tracks a stopped run's coordinator lookup until its deferred in-flight lease work drains.

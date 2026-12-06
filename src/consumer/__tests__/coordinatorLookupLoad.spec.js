@@ -322,6 +322,93 @@ describe('Consumer > coordinator lookup scopes', () => {
     await expect(lookup.resolve()).rejects.toBe(closing)
     expect(acquired).not.toHaveBeenCalled()
   })
+
+  describe('drain', () => {
+    const flush = () => new Promise(setImmediate)
+
+    beforeEach(() =>
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+    )
+    afterEach(() => jest.useRealTimers())
+
+    /**
+     * A released lookup with three calls written: a JoinGroup under `round` and an unfenced
+     * heartbeat, which are never answered, and a fenced commit that `answer` answers.
+     * @returns {Promise<{ lookup: CoordinatorLookup, round: Generation, answer: Function,
+     *   commit: Promise<unknown> }>}
+     */
+    const inFlight = async () => {
+      const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => BROKER) })
+      const lookup = lookupOver(cluster)
+      const round = new Generation()
+      const written = []
+      let answer
+      const never = (name) => async () => {
+        written.push(name)
+        return new Promise(() => {})
+      }
+      lookup.send(never('join'), { fence: round })
+      lookup.send(never('heartbeat'))
+      const commit = lookup.send(
+        async () => {
+          written.push('commit')
+          return new Promise((resolve) => (answer = resolve))
+        },
+        { fence: new Generation() }
+      )
+      await flush()
+      expect(written.sort()).toEqual(['commit', 'heartbeat', 'join'])
+      lookup.release()
+      return { lookup, round, answer, commit }
+    }
+
+    test('waits for a call its caller still waits for, not for calls whose caller has left', async () => {
+      const { lookup, round, answer, commit } = await inFlight()
+      round.close(new Error('the round was retired'))
+      lookup.releaseUnfenced(new Error('the membership is stopping'))
+      let drained = null
+      lookup.drain(60000).then((pending) => (drained = pending))
+      await flush()
+      expect(drained).toBeNull()
+
+      answer('committed')
+      await expect(commit).resolves.toBe('committed')
+      await flush()
+
+      expect(drained).toBe(0)
+      expect(lookup.hasInFlight).toBe(true)
+      expect(jest.getTimerCount()).toBe(0)
+    })
+
+    test('resolves at once when only calls whose caller has left are in flight', async () => {
+      const { lookup, round, answer } = await inFlight()
+      round.close(new Error('the round was retired'))
+      lookup.releaseUnfenced(new Error('the membership is stopping'))
+      answer('committed')
+      await flush()
+      let drained = null
+      lookup.drain().then((pending) => (drained = pending))
+      await flush()
+
+      expect(drained).toBe(0)
+      expect(lookup.hasInFlight).toBe(true)
+    })
+
+    test('gives up at its timeout and reports the waited-for calls still in flight', async () => {
+      const { lookup } = await inFlight()
+      let drained = null
+      lookup.drain(1000).then((pending) => (drained = pending))
+
+      jest.advanceTimersByTime(999)
+      await flush()
+      expect(drained).toBeNull()
+      jest.advanceTimersByTime(1)
+      await flush()
+
+      expect(drained).toBe(3)
+      expect(jest.getTimerCount()).toBe(0)
+    })
+  })
 })
 
 jest.setTimeout(30000)

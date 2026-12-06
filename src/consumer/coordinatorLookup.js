@@ -91,9 +91,13 @@ class CoordinatorLookup {
   #released = false
   /** @type {Error|null} reason recorded when this membership owner was released */
   #releaseError = null
-  /** @type {number} active lease-backed resolve/send calls that entered before release */
-  #inFlight = 0
-  /** @type {Set<() => void>} waiters resolved once in-flight lease work drains or the lease is released */
+  /**
+   * Lease-backed resolve/send calls in flight, one record each, with the waiter fence of its
+   * caller; a call whose fence has closed has no caller left.
+   * @type {Set<{ fence: Generation, unregister: () => void }>}
+   */
+  #calls = new Set()
+  /** @type {Set<{ resolve: (pending: number) => void, timer: NodeJS.Timeout|null }>} */
   #drainWaiters = new Set()
   /** @type {Generation} waiter fence for the callers that bring no fence of their own */
   #unfenced = new Generation()
@@ -117,7 +121,7 @@ class CoordinatorLookup {
 
   /** @returns {boolean} whether lease-backed calls admitted before release remain in flight */
   get hasInFlight() {
-    return this.#inFlight > 0
+    return this.#calls.size > 0
   }
 
   /** @returns {object|null} the currently active lease, if any */
@@ -165,13 +169,12 @@ class CoordinatorLookup {
     const baseFence = fence ?? this.#unfenced
     const adapted = adaptWaiterFence(baseFence, signal)
     const composedGuard = composeGuards(adapted.guard, guard)
-    let tracked = false
+    let call = null
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       const lease = this.ensureLease()
-      this.#inFlight += 1
-      tracked = true
+      call = this.#admit(adapted.fence)
       return await this.#cluster.resolveCoordinator(lease, {
         force,
         fence: adapted.fence,
@@ -180,7 +183,7 @@ class CoordinatorLookup {
       })
     } finally {
       adapted.cleanup()
-      if (tracked) this.#finishInFlight()
+      if (call) this.#finishInFlight(call)
     }
   }
 
@@ -204,13 +207,12 @@ class CoordinatorLookup {
     const baseFence = fence ?? this.#unfenced
     const adapted = adaptWaiterFence(baseFence, signal)
     const composedGuard = composeGuards(adapted.guard, guard)
-    let tracked = false
+    let call = null
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       const lease = this.ensureLease()
-      this.#inFlight += 1
-      tracked = true
+      call = this.#admit(adapted.fence)
       return await this.#cluster.sendToCoordinator(lease, work, {
         binding,
         force,
@@ -220,7 +222,7 @@ class CoordinatorLookup {
       })
     } finally {
       adapted.cleanup()
-      if (tracked) this.#finishInFlight()
+      if (call) this.#finishInFlight(call)
     }
   }
 
@@ -254,53 +256,96 @@ class CoordinatorLookup {
         error ||
         new KafkaJSConnectionError(`Coordinator lease for group "${this.#groupId}" was released`)
     }
-    if (!immediate && this.#inFlight > 0) {
+    if (!immediate && this.#calls.size > 0) {
       return
     }
     const lease = this.#lease
     this.#lease = null
     lease?.release()
-    this.#notifyDrained()
+    this.#settleDrains()
   }
 
   /**
-   * Resolves once no lease-backed call remains in flight, or immediately when none is in flight or
-   * the physical lease has already been released.
-   * @returns {Promise<void>}
+   * Waits for the calls in flight whose caller still waits for them, such as a commit admitted
+   * before a graceful stop. A call whose waiter fence has closed (a retired round's JoinGroup or
+   * SyncGroup, a heartbeat after `releaseUnfenced`) is not waited for: closing the transport
+   * rejects it. Resolves at once when no such call is in flight or the lease is already released.
+   * @param {number} [timeout=Infinity] ms to wait at most
+   * @returns {Promise<number>} how many waited-for calls were still in flight when the wait ended:
+   *   0 once they settled, more when `timeout` passed first
    */
-  drain() {
-    if (!this.#lease || this.#inFlight === 0) {
-      return Promise.resolve()
+  drain(timeout = Infinity) {
+    if (!this.#lease || this.#awaitedCount() === 0) {
+      return Promise.resolve(0)
     }
     return new Promise((resolve) => {
-      this.#drainWaiters.add(resolve)
+      const waiter = { resolve, timer: null }
+      if (timeout !== Infinity) {
+        waiter.timer = setTimeout(
+          () => {
+            this.#drainWaiters.delete(waiter)
+            resolve(this.#awaitedCount())
+          },
+          Math.min(timeout, 2147483647)
+        )
+      }
+      this.#drainWaiters.add(waiter)
     })
   }
 
   /**
+   * Records a call admitted on the lease; its fence closing may end a drain.
    * @private
-   * @returns {void}
+   * @param {Generation} fence the call's waiter fence
+   * @returns {{ fence: Generation, unregister: () => void }}
    */
-  #finishInFlight() {
-    this.#inFlight -= 1
-    if (this.#inFlight !== 0) return
-    if (this.#released) {
-      const lease = this.#lease
-      this.#lease = null
-      lease?.release()
-    }
-    this.#notifyDrained()
+  #admit(fence) {
+    const call = { fence, unregister: () => {} }
+    this.#calls.add(call)
+    call.unregister = fence.register(() => this.#settleDrains())
+    return call
   }
 
   /**
    * @private
+   * @param {{ fence: Generation, unregister: () => void }} call
    * @returns {void}
    */
-  #notifyDrained() {
+  #finishInFlight(call) {
+    call.unregister()
+    this.#calls.delete(call)
+    if (this.#calls.size === 0 && this.#released) {
+      const lease = this.#lease
+      this.#lease = null
+      lease?.release()
+    }
+    this.#settleDrains()
+  }
+
+  /**
+   * @private
+   * @returns {number} the calls in flight whose waiter fence is still open
+   */
+  #awaitedCount() {
+    let count = 0
+    for (const { fence } of this.#calls) if (!fence.closed) count += 1
+    return count
+  }
+
+  /**
+   * Resolves every drain once no waited-for call remains or the lease is gone.
+   * @private
+   * @returns {void}
+   */
+  #settleDrains() {
     if (this.#drainWaiters.size === 0) return
+    if (this.#lease && this.#awaitedCount() > 0) return
     const waiters = [...this.#drainWaiters]
     this.#drainWaiters.clear()
-    for (const resolve of waiters) resolve()
+    for (const { resolve, timer } of waiters) {
+      clearTimeout(timer)
+      resolve(0)
+    }
   }
 
   /**

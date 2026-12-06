@@ -713,10 +713,9 @@ describe('Consumer > classic group answers refused over a run', () => {
   const consumers = []
   let currentGroup = null
 
-  beforeEach(() => {
-    unanswered.length = 0
+  beforeEach(() =>
     jest.useFakeTimers({ now: 0, doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
-  })
+  )
   afterEach(async () => {
     const group = currentGroup
     currentGroup = null
@@ -786,24 +785,6 @@ describe('Consumer > classic group answers refused over a run', () => {
     let resolve
     const promise = new Promise((answer) => (resolve = answer))
     return { promise, resolve }
-  }
-
-  /** @type {Function[]} the rejections of the requests the scripted broker never answers */
-  const unanswered = []
-
-  /** @returns {Promise<never>} a request no answer ever comes for, until its connection closes */
-  const unansweredRequest = () => new Promise((_, reject) => unanswered.push(reject))
-
-  /**
-   * Fails every unanswered request, as closing its connection does. A crash's shutdown waits for
-   * the requests still on the wire before it closes the cluster, so a case that leaves one
-   * unanswered closes the connections when the crash is logged.
-   * @returns {void}
-   */
-  const closeConnections = () => {
-    for (const reject of unanswered.splice(0)) {
-      reject(new KafkaJSConnectionError('Connection closed'))
-    }
   }
 
   /**
@@ -1020,7 +1001,6 @@ describe('Consumer > classic group answers refused over a run', () => {
           () =>
           ({ log }) => {
             note(log.message)
-            if (log.message.startsWith('Crash:')) closeConnections()
             if (log.message.startsWith('Refused a group answer')) refused.push(log.error)
             if (log.message.startsWith('Refused an assignment')) {
               refusals.push({ at: Date.now(), generationId: log.generationId, error: log.error })
@@ -1459,7 +1439,7 @@ describe('Consumer > classic group answers refused over a run', () => {
         syncCount += 1
         if (syncCount === 1) return baseSync(request)
         if (syncCount === 2) return { memberAssignment: INVALID }
-        return Promise.race([withheld.promise, unansweredRequest()])
+        return withheld.promise
       })
 
       await settle('member run', start(member), 5000)
@@ -1514,7 +1494,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       member.coordinator.joinGroup.mockImplementation(async (request, options) => {
         joinCalls += 1
         if (joinCalls === 1) return baseJoin(request, options)
-        return unansweredRequest()
+        return new Promise(() => {})
       })
 
       await settle('member run', start(member), 5000)
@@ -2505,7 +2485,7 @@ describe('Consumer > classic group answers refused over a run', () => {
             code: 'ECONNRESET',
           })
         }
-        return unansweredRequest()
+        return new Promise(() => {})
       })
 
       await settle('refused run and crash cleanup', start(refused), 5000)
@@ -2549,7 +2529,7 @@ describe('Consumer > classic group answers refused over a run', () => {
           options?.onResponse?.(null)
           throw new KafkaJSProtocolError(createErrorFromCode(14))
         }
-        return unansweredRequest()
+        return new Promise(() => {})
       })
 
       await settle('deadline crash after cleared refusal', start(refused), 5000)
@@ -2579,10 +2559,12 @@ describe('Consumer > classic group answers refused over a run', () => {
         rebalanceTimeout: 500,
         retry: { initialRetryTime: 1000, retries: 2, factor: 0 },
       })
-      slow.coordinator.joinGroup.mockImplementation(unansweredRequest)
+      slow.coordinator.joinGroup.mockImplementation(() => new Promise(() => {}))
 
       await settle('slow join crash', start(slow), 5000)
 
+      // The unanswered JoinGroup belongs to the expired round: crash cleanup does not wait for it.
+      expect(slow.cluster.disconnect).toHaveBeenCalledWith({ preserveSetupState: true })
       expect(slow.crashes).toHaveLength(1)
       const [{ error, groupId, restart }] = slow.crashes
       expect({
