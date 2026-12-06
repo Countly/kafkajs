@@ -4,6 +4,7 @@ const Cluster = require('../index')
 const { KafkaJSGroupCoordinatorNotFound } = require('../../errors')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const Generation = require('../../producer/generation')
 const findCoordinatorV6 = require('../../../testHelpers/wire/findCoordinatorV6')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { newLogger, connectionOpts } = require('testHelpers')
@@ -118,5 +119,89 @@ describe('Cluster > a coordinator lookup answered with a coordinator no broker w
 
     expect(found.coordinator).toEqual({ nodeId: 1, host: 'kafka1', port: 9092 })
     expect(asked()).toEqual([1, 0])
+  })
+})
+
+describe('Cluster > findGroupCoordinator under a lifecycle fence', () => {
+  /**
+   * @param {object} coordinator the coordinator the one cached broker answers with
+   * @param {Function} answer what the broker's FindCoordinator call returns
+   * @returns {{ cluster: Cluster, broker: { findGroupCoordinator: jest.Mock } }} a real cluster whose
+   *   broker table holds one connected stand-in broker (node 1)
+   */
+  const createFencedCluster = (coordinator, answer) => {
+    const cluster = new Cluster({
+      ...connectionOpts(),
+      logger: newLogger(),
+      retry: { retries: 0 },
+    })
+    const broker = {
+      nodeId: 1,
+      isConnected: () => true,
+      findGroupCoordinator: jest.fn(async () => answer(coordinator)),
+    }
+    cluster.brokerPool.connectBroker = async () => {}
+    cluster.brokerPool.brokers = { 1: broker }
+    return { cluster, broker }
+  }
+  const found = (coordinator) => ({ host: coordinator.host, coordinator })
+  const NODE_ONE = { nodeId: 1, host: 'kafka1', port: 9092 }
+
+  test('sends the lifecycle guard to the broker it asks', async () => {
+    const { cluster, broker } = createFencedCluster(NODE_ONE, found)
+    const fence = new Generation()
+
+    await expect(cluster.findGroupCoordinator({ groupId: GROUP, fence })).resolves.toBe(
+      cluster.brokerPool.brokers[1]
+    )
+
+    expect(broker.findGroupCoordinator).toHaveBeenCalledTimes(1)
+    expect(broker.findGroupCoordinator).toHaveBeenCalledWith({
+      groupId: GROUP,
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      guard: fence.guard,
+    })
+  })
+
+  test('sends no guard at all when no lifecycle asks', async () => {
+    const { cluster, broker } = createFencedCluster(NODE_ONE, found)
+
+    await cluster.findGroupCoordinator({ groupId: GROUP })
+
+    const [request] = broker.findGroupCoordinator.mock.calls[0]
+    expect(request).toEqual({ groupId: GROUP, coordinatorType: COORDINATOR_TYPES.GROUP })
+    expect(Object.keys(request)).not.toContain('guard')
+  })
+
+  test('an answer that arrives after the lifecycle closed is neither installed nor used', async () => {
+    const elsewhere = { nodeId: 7, host: 'kafka7', port: 9092 }
+    let release
+    const held = new Promise((resolve) => {
+      release = resolve
+    })
+    let asked
+    const requested = new Promise((resolve) => {
+      asked = resolve
+    })
+    const { cluster } = createFencedCluster(elsewhere, (coordinator) => {
+      asked()
+      return held.then(() => found(coordinator))
+    })
+    const pool = cluster.brokerPool
+    const applyNodeEndpoints = jest.spyOn(pool, 'applyNodeEndpoints')
+    const findBroker = jest.spyOn(pool, 'findBroker')
+    const fence = new Generation()
+    const closed = new Error('lifecycle closed')
+
+    const outcome = cluster.findGroupCoordinator({ groupId: GROUP, fence }).catch((error) => error)
+    await requested
+    const askedNodes = findBroker.mock.calls.length
+    fence.close(closed)
+    release()
+
+    expect(await outcome).toBe(closed)
+    expect(applyNodeEndpoints).not.toHaveBeenCalled()
+    expect(pool.hasNode(elsewhere.nodeId)).toBe(false)
+    expect(findBroker).toHaveBeenCalledTimes(askedNodes)
   })
 })
