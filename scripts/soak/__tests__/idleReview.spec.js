@@ -230,7 +230,7 @@ test('a healthy idle cycle completes when GC enables delayed heap sampling', asy
 test('healthy default metadata expiry does not fail a full duration idle profile', async () => {
   expect(PROFILES.idle).toEqual([{ name: 'idle', workload: 'idle', ms: 420000 }])
   await healthyIdle({ duration: PROFILES.idle[0].ms })
-}, 300000)
+}, 900000) // CPU budget only: 35 cycles through the coverage-instrumented soak module
 
 test('healthy metadata expiry at 9000 ms permits an additional metadata socket', async () => {
   await healthyIdle({ metadataMaxAge: 9000 })
@@ -353,7 +353,7 @@ test('main routes idle through the measured workload and closes its counted prod
     expect(jest.getTimerCount()).toBe(0)
     jest.useRealTimers()
   }
-})
+}, 120000) // CPU budget only: the test re-loads the coverage-instrumented soak module
 
 test('identity observations stay coherent when heap sampling spans an idle expiry', async () => {
   jest.useFakeTimers({ doNotFake: ['setImmediate', 'queueMicrotask', 'hrtime'] })
