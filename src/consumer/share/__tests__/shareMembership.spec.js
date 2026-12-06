@@ -3,6 +3,7 @@ const Broker = require('../../../broker')
 const ConnectionPool = require('../../../network/connectionPool')
 const Cluster = require('../../../cluster')
 const { createErrorFromCode } = require('../../../protocol/error')
+const { requests } = require('../../../protocol/requests')
 const { KafkaJSPartialMessageError } = require('../../../errors')
 const { ShareMembership, SharePollView } = require('../shareMembership')
 const { newLogger } = require('testHelpers')
@@ -315,11 +316,8 @@ describe('share membership', () => {
     f = await fixture()
     f.response.errorCode = 35
     const error = await rejected(f.member.heartbeat())
-    expect(error).toMatchObject({
-      code: 35,
-      retriable: false,
-      message: createErrorFromCode(35).message,
-    })
+    expect(error).toMatchObject({ code: 35, retriable: false })
+    expect(error.cause).toMatchObject({ code: 35, message: createErrorFromCode(35).message })
     expect(f.member.state).toBe('FATAL')
     expect(f.onFatal).toHaveBeenCalledTimes(1)
     expect(f.onFatal.mock.calls[0][0]).toBe(error)
@@ -341,6 +339,20 @@ describe('share membership', () => {
       apiKey: 76,
       apiName: 'ShareGroupHeartbeat',
     })
+  })
+  test('reports the coordinator range and the client range when the broker answers code 35 at runtime', async () => {
+    f = await fixture()
+    f.response.errorCode = 35
+    const [advertised] = f.wire.apiVersionsTable().filter(({ apiKey }) => apiKey === 76)
+    const client = requests.ShareGroupHeartbeat.versions.map(Number)
+    const error = await rejected(f.member.heartbeat())
+    expect(error.brokerRange).toEqual([advertised.minVersion, advertised.maxVersion])
+    expect(error.clientRange).toEqual([Math.min(...client), Math.max(...client)])
+    expect(error.message).toBe(
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+        `v${Math.min(...client)}-v${Math.max(...client)}, broker supports ` +
+        `v${advertised.minVersion}-v${advertised.maxVersion}`
+    )
   })
   test.each([
     ['before the join is accepted', false],

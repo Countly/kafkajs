@@ -360,8 +360,8 @@ class KafkaJSShareGroupsNotSupportedError extends KafkaJSServerDoesNotSupportApi
    * @param {string} metadata.apiName Protocol name of that API.
    * @param {'api-not-advertised'|'api-version-range'|'feature-disabled'|'refused-by-broker'} metadata.reason Stage that refused.
    * @param {number|null} [metadata.shareVersion=null] Finalized `share.version` level, or null when the broker reported no feature epoch.
-   * @param {[number, number]|null} [metadata.brokerRange=null] Versions the broker advertised for `apiName`, `[min, max]`; null when it advertised none or the refusal was a runtime answer.
-   * @param {[number, number]|null} [metadata.clientRange=null] Versions this client implements for `apiName`, `[min, max]`; null for a runtime answer.
+   * @param {[number, number]|null} [metadata.brokerRange=null] Versions the broker advertised for `apiName`, `[min, max]`; null when it advertised none or none were cached. For `refused-by-broker` this is what it advertised at connect, which its answer contradicted.
+   * @param {[number, number]|null} [metadata.clientRange=null] Versions this client implements for `apiName`, `[min, max]`; every refusal the client raises sets it.
    * @param {Error} [metadata.cause] The broker's error, when the broker refused the request.
    */
   constructor(

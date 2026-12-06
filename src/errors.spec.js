@@ -1224,7 +1224,7 @@ describe('share capability errors', () => {
     expect(error.clientRange).toEqual([2, 2])
   })
 
-  test('KafkaJSShareGroupsNotSupportedError reports no ranges for a runtime refusal', () => {
+  test('KafkaJSShareGroupsNotSupportedError defaults both ranges to null when none are given', () => {
     const error = new errors.KafkaJSShareGroupsNotSupportedError('unsupported', {
       apiKey: 76,
       apiName: 'ShareGroupHeartbeat',

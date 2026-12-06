@@ -838,7 +838,7 @@ class ShareFetchLoop {
         this.session.refusal(exchange.open) ||
         new KafkaJSNonRetriableError('Share exchange is no longer current')
       )
-    const policy = this.session.apply(exchange.descriptor, response)
+    const policy = this.session.apply(exchange.descriptor, response, this.broker.versions)
     const result = this.resultOf(exchange, answeredAt)
     if (policy.action === 'reset') {
       this.logger.warn('Share session was reset by the broker', { error: policy.error.message })
@@ -913,7 +913,7 @@ class ShareFetchLoop {
    * @returns {void}
    */
   deliverVerdict(errorCode) {
-    const verdict = sessionAction(apiKeys.ShareAcknowledge, errorCode)
+    const verdict = sessionAction(apiKeys.ShareAcknowledge, errorCode, this.broker.versions)
     if (verdict.action === 'fence') this.fence(verdict.error)
     else if (verdict.action === 'fatal') this.notify(this.onFatal, verdict.error)
   }
@@ -1490,7 +1490,7 @@ class ShareFetchLoop {
       this.settleAll(prepared, 'session-lost', late)
       return
     }
-    const policy = this.session.applyFinal(descriptor, response)
+    const policy = this.session.applyFinal(descriptor, response, binding.broker.versions)
     captured.confirmed = policy.error === null
     this.completeFinal(exchange, response, policy, this.resultOf(exchange, this.now()))
   }

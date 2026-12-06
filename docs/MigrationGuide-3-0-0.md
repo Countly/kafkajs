@@ -530,7 +530,7 @@ transaction in a way its error decides.
 
 ### Consumer
 
-Share-group capability failures use `KafkaJSShareGroupsNotSupportedError`, a `KafkaJSServerDoesNotSupportApiKey` subclass with `reason`, `apiKey`, `apiName`, `shareVersion`, `brokerRange` and `clientRange` (`[min, max]` version ranges of the refused API; `null` when the broker advertised none, and for a runtime refusal). It is non-retriable. Its message names the API and both ranges; match on `reason`, not on the text.
+Share-group capability failures use `KafkaJSShareGroupsNotSupportedError`, a `KafkaJSServerDoesNotSupportApiKey` subclass with `reason`, `apiKey`, `apiName`, `shareVersion`, `brokerRange` and `clientRange` (`[min, max]` version ranges of the refused API; `brokerRange` is `null` when the broker advertised none). It is non-retriable. Its message names the API and both ranges; match on `reason`, not on the text.
 
 Share-group membership applies topic-ID assignments immediately and resolves unknown topic names asynchronously. Heartbeats follow the coordinator's interval, and obsolete metadata work cannot change the active assignment.
 

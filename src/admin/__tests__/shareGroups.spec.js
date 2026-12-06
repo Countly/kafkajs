@@ -5,6 +5,7 @@ const Broker = require('../../broker')
 const ConnectionPool = require('../../network/connectionPool')
 const Encoder = require('../../protocol/encoder')
 const { createErrorFromCode } = require('../../protocol/error')
+const { requests } = require('../../protocol/requests')
 const { Kafka } = require('../../../index')
 const { newLogger, readRequestHeader } = require('testHelpers')
 const { createScriptedCluster, shareScript } = require('../../../testHelpers/scriptedCluster')
@@ -964,6 +965,28 @@ describe('share administration', () => {
       expect(broker[wire]).toHaveBeenCalledTimes(1)
     })
 
+    test.each(CALLS)('%s reports both ranges of a runtime 35', async (...call) => {
+      const [method] = call
+      const broker = coordinator()
+      const wire = brokerMethodOf(method)
+      const [, apiName, apiKey] = APIS.find(([name]) => name === wire)
+      broker[wire].mockResolvedValueOnce(
+        method === 'describeShareGroups' || method === 'listShareGroupOffsets'
+          ? { groups: [{ ...group('share-group'), errorCode: 35 }] }
+          : { errorCode: 35, responses: [] }
+      )
+      f = fixture([broker])
+      const error = await callWith(f.admin, call).catch((e) => e)
+      const client = requests[apiName].versions.map(Number)
+      const { minVersion, maxVersion } = broker.versions[apiKey]
+      expect(error.brokerRange).toEqual([minVersion, maxVersion])
+      expect(error.clientRange).toEqual([Math.min(...client), Math.max(...client)])
+      expect(error.message).toBe(
+        `Share groups refused: refused-by-broker; ${apiName}: client implements ` +
+          `v${Math.min(...client)}-v${Math.max(...client)}, broker supports v${minVersion}-v${maxVersion}`
+      )
+    })
+
     /** Answers whose group envelope is fine but whose last partition or topic row says UNSUPPORTED_VERSION. */
     const itemRefusals = () => {
       const withLast = (rows, patch) => [...rows.slice(0, -1), { ...rows.at(-1), ...patch }]
@@ -1009,14 +1032,16 @@ describe('share administration', () => {
         broker[wire].mockResolvedValueOnce(itemRefusals()[method])
         f = fixture([broker])
         const error = await f.admin[method](options).catch((e) => e)
+        const client = requests[apiName].versions.map(Number)
+        const { minVersion, maxVersion } = broker.versions[apiKey]
         expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
         expect(error).toMatchObject({
           name: 'KafkaJSShareGroupsNotSupportedError',
           reason: 'refused-by-broker',
           retriable: false,
           shareVersion: null,
-          brokerRange: null,
-          clientRange: null,
+          brokerRange: [minVersion, maxVersion],
+          clientRange: [Math.min(...client), Math.max(...client)],
           apiKey,
           apiName,
         })

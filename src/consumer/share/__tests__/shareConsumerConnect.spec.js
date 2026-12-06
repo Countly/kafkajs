@@ -233,6 +233,21 @@ describe('public share connection contract', () => {
     const error = await run(h).catch((e) => e)
     expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(error).toMatchObject({ reason: 'refused-by-broker', apiKey: 76 })
+    const advertisedOf = (client, apiKey) => {
+      const [row] = client.cluster.apiVersionsTable().filter((entry) => entry.apiKey === apiKey)
+      return [row.minVersion, row.maxVersion]
+    }
+    const implementedOf = (name) => {
+      const versions = requests[name].versions.map(Number)
+      return [Math.min(...versions), Math.max(...versions)]
+    }
+    expect(error.brokerRange).toEqual(advertisedOf(h, 76))
+    expect(error.clientRange).toEqual(implementedOf('ShareGroupHeartbeat'))
+    expect(error.message).toBe(
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+        `v${implementedOf('ShareGroupHeartbeat').join('-v')}, broker supports ` +
+        `v${advertisedOf(h, 76).join('-v')}`
+    )
     await until(() => seen.crashes.length === 1, 'the crash event')
     expect(seen.crashes[0].error).toBe(error)
     expect(seen.crashes[0].restart).toBe(false)
@@ -248,6 +263,8 @@ describe('public share connection contract', () => {
     await until(() => second.crashes.length === 1, 'the fetch crash event')
     expect(second.crashes[0].error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(second.crashes[0].error).toMatchObject({ reason: 'refused-by-broker', apiKey: 78 })
+    expect(second.crashes[0].error.brokerRange).toEqual(advertisedOf(fetching, 78))
+    expect(second.crashes[0].error.clientRange).toEqual(implementedOf('ShareFetch'))
     expect(second.crashes[0].restart).toBe(false)
   })
 

@@ -307,7 +307,7 @@ class ShareMembership {
       this.state = transition(this.state, S.JOINING)
     }
     if (action === 'fatal' || action === 'unsupported' || action === 'groupNotFound') {
-      error = fatalMembershipError(error)
+      error = fatalMembershipError(error, this.coordinator?.versions)
       this.state = transition(this.state, S.FATAL)
       this.retire('fatal')
       this.notify(this.onFatal, error)

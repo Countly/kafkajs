@@ -1,4 +1,6 @@
-const { capabilityRefusal } = require('../shareRefusal')
+const { requests } = require('../../../protocol/requests')
+const { createErrorFromCode } = require('../../../protocol/error')
+const { capabilityRefusal, runtimeRefusal } = require('../shareRefusal')
 const {
   KafkaJSShareGroupsNotSupportedError,
   KafkaJSServerDoesNotSupportApiKey,
@@ -58,4 +60,72 @@ describe('share capability refusal', () => {
       expect(capabilityRefusal(input).message).toBe(message)
     }
   )
+})
+
+describe('share runtime refusal', () => {
+  const heartbeat = requests.ShareGroupHeartbeat.versions.map(Number)
+  const clientRange = [Math.min(...heartbeat), Math.max(...heartbeat)]
+  const advertised = { 76: { minVersion: 1, maxVersion: 1 } }
+
+  test('carries the client range, the cached broker range and the protocol error', () => {
+    const cause = createErrorFromCode(35)
+    const error = runtimeRefusal(cause, {
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      versions: advertised,
+    })
+
+    expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+    expect(error).toMatchObject({
+      reason: 'refused-by-broker',
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      shareVersion: null,
+      brokerRange: [1, 1],
+      clientRange,
+      retriable: false,
+      type: 'UNSUPPORTED_VERSION',
+      code: 35,
+    })
+    expect(error.cause).toBe(cause)
+  })
+
+  test('names the API and both ranges in the message', () => {
+    const error = runtimeRefusal(createErrorFromCode(35), {
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      versions: advertised,
+    })
+
+    expect(error.message).toBe(
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+        `v${clientRange[0]}-v${clientRange[1]}, broker supports v1-v1`
+    )
+  })
+
+  test.each([
+    ['no ranges are cached', undefined],
+    ['the API is missing from the cached ranges', {}],
+    ['the cached entry has no maximum', { 76: { minVersion: 1 } }],
+  ])('reports no broker range when %s, and still the client range', (_, versions) => {
+    const error = runtimeRefusal(createErrorFromCode(35), {
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      versions,
+    })
+
+    expect(error.brokerRange).toBeNull()
+    expect(error.clientRange).toEqual(clientRange)
+    expect(error.message).toContain('broker supports no version')
+  })
+
+  test('starts a cached range without a minimum at zero', () => {
+    const error = runtimeRefusal(createErrorFromCode(35), {
+      apiKey: 76,
+      apiName: 'ShareGroupHeartbeat',
+      versions: { 76: { maxVersion: 1 } },
+    })
+
+    expect(error.brokerRange).toEqual([0, 1])
+  })
 })

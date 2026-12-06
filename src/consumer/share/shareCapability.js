@@ -1,6 +1,7 @@
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { selectVersion } = require('../../protocol/requests')
 const { KafkaJSServerDoesNotSupportApiKey } = require('../../errors')
+const { brokerRangeOf, clientRangeOf } = require('./shareRefusal')
 
 const names = new Map(Object.entries(apiKeys).map(([name, key]) => [key, name]))
 
@@ -39,22 +40,15 @@ module.exports = function shareCapability({
     BigInt(finalizedFeaturesEpoch) >= 0n
       ? (finalizedFeatures['share.version']?.maxVersionLevel ?? 0)
       : null
-  const refusal = (reason, apiKey) => {
-    const advertised = versions[apiKey]
-    const clientVersions = implemented[apiKey].versions.map(Number)
-    return {
-      ok: false,
-      reason,
-      apiKey,
-      apiName: names.get(apiKey),
-      shareVersion,
-      brokerRange:
-        advertised && advertised.maxVersion != null
-          ? [advertised.minVersion ?? 0, advertised.maxVersion]
-          : null,
-      clientRange: [Math.min(...clientVersions), Math.max(...clientVersions)],
-    }
-  }
+  const refusal = (reason, apiKey) => ({
+    ok: false,
+    reason,
+    apiKey,
+    apiName: names.get(apiKey),
+    shareVersion,
+    brokerRange: brokerRangeOf(versions, apiKey),
+    clientRange: clientRangeOf(implemented[apiKey]),
+  })
 
   for (const apiKey of required) {
     if (!versions[apiKey] || versions[apiKey].maxVersion == null) {

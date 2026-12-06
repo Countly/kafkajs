@@ -19,6 +19,7 @@ const {
   until,
 } = require('../../../../testHelpers/shareHarness')
 const { ConsumerOperation } = require('../../groupProtocol/interface')
+const { requests } = require('../../../protocol/requests')
 const {
   KafkaJSError,
   KafkaJSInvariantViolation,
@@ -1561,6 +1562,23 @@ describe('share node socket integration', () => {
       expect(m.fatals).toEqual([failure])
       await flush()
       expect(fetchFrames(h)).toHaveLength(1)
+    })
+
+    test('runtime 35 reports the leader range and the client range of ShareFetch', async () => {
+      h = await harness()
+      const [m] = h.members
+      m.want = [A0]
+      h.script('ShareFetch', [topError(35)])
+      const failure = (await settled(m.loop.poll())).error
+      const [advertised] = h.cluster.apiVersionsTable().filter(({ apiKey }) => apiKey === 78)
+      const client = requests.ShareFetch.versions.map(Number)
+      expect(failure.brokerRange).toEqual([advertised.minVersion, advertised.maxVersion])
+      expect(failure.clientRange).toEqual([Math.min(...client), Math.max(...client)])
+      expect(failure.message).toBe(
+        'Share groups refused: refused-by-broker; ShareFetch: client implements ' +
+          `v${Math.min(...client)}-v${Math.max(...client)}, broker supports ` +
+          `v${advertised.minVersion}-v${advertised.maxVersion}`
+      )
     })
 
     test('runtime 30 is a fatal authorization failure', async () => {
