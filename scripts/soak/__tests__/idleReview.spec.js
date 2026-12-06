@@ -42,10 +42,12 @@ const forcedRefreshes = (maxAge, answered) => {
  * @param {object} options producer cache age and measured profile length
  * @param {number} [options.metadataMaxAge] omitted preserves the public default
  * @param {number} [options.duration=0] fake-clock profile length; zero runs one cycle
+ * @param {number} [options.idleFor=0] fake milliseconds the producer idles, all its sockets reaped,
+ *   after a first cycle has stamped its metadata cache; counted in the profile's duration
  * @returns {Promise<void>}
  * @throws {Error} an ordinary healthy-success assertion or fixture cleanup failure
  */
-const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
+const healthyIdle = async ({ metadataMaxAge, duration = 0, idleFor = 0 } = {}) => {
   jest.useFakeTimers({ doNotFake: ['setImmediate', 'queueMicrotask', 'hrtime'] })
   const nodes = [
     { id: 1, host: 'localhost', port: 9093 },
@@ -123,6 +125,14 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
     if (problem) throw problem
     return result
   }
+  /** Moves fake time over a quiet interval, which has no outstanding sends or observations.
+   * @param {number} ms fake milliseconds
+   * @returns {Promise<void>} */
+  const nap = async (ms) => {
+    jest.advanceTimersByTime(ms)
+    await jest.advanceTimersByTimeAsync(0)
+    refreshes.observe()
+  }
   const check = new IdleSocketCheck({
     producer: {
       send: async (...args) => {
@@ -138,12 +148,7 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
     probe,
     topic: 'idle-topic',
     record: () => {},
-    nap: async (ms) => {
-      // Quiet intervals have no outstanding sends or intermediate observations.
-      jest.advanceTimersByTime(ms)
-      await jest.advanceTimersByTimeAsync(0)
-      refreshes.observe()
-    },
+    nap,
   })
   try {
     await pump(producer.connect())
@@ -152,6 +157,15 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
     let outcome
     try {
       const deadline = Date.now() + duration
+      if (idleFor) {
+        // Connect fetches no metadata; the first send does. Stamp the cache before idling, or the
+        // expiry would start after the lead-in.
+        await check.cycle()
+        await nap(idleFor)
+        for (let hop = 0; hop < 200 && !seam.isQuiet(); hop++) {
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+      }
       do {
         await check.cycle()
       } while (Date.now() < deadline)
@@ -183,6 +197,8 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       // Metadata is refreshed lazily by the first send after expiry, so which reading of a cycle
       // shows the expansion follows from where the expiry falls in the cycle and is not asserted.
       expect(expansion.length).toBeGreaterThan(0)
+      // An idle lead-in must still leave a whole steady cycle before the expiry.
+      if (idleFor) expect(expansion[0].index).toBeGreaterThanOrEqual(10)
       // The expansion needs a refresh after the cold start, so at least two requests were written.
       expect(metadataRequests).toBeGreaterThanOrEqual(Math.max(2, 1 + refreshes.forced()))
     }
@@ -230,9 +246,20 @@ test('a healthy idle cycle completes when GC enables delayed heap sampling', asy
   }
 })
 
+/**
+ * Every cycle ends with its sockets reaped and its queue empty (asserted on each idle reading), and
+ * the metadata stamped by the first send is the only state that ages, so the cycles before its
+ * expiry repeat the single-cycle cases. After that first cycle the producer idles through them and
+ * cycles from two cycles (each at least 12000 ms of naps) before the default expiry to the end of
+ * the profile.
+ */
 test('healthy default metadata expiry does not fail a full duration idle profile', async () => {
   expect(PROFILES.idle).toEqual([{ name: 'idle', workload: 'idle', ms: 420000 }])
-  await healthyIdle({ duration: PROFILES.idle[0].ms })
+  const duration = PROFILES.idle[0].ms
+  const idleFor = DEFAULT_METADATA_MAX_AGE - 30000
+  const cycleMs = 2 * 6000 // the two naps of IdleSocketCheck.cycle
+  expect(duration - DEFAULT_METADATA_MAX_AGE).toBeGreaterThan(2 * cycleMs)
+  await healthyIdle({ duration, idleFor })
 }, 300000)
 
 test('healthy metadata expiry at 9000 ms permits an additional metadata socket', async () => {
