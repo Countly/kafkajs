@@ -4,6 +4,7 @@ const path = require('path')
 const { execFileSync } = require('child_process')
 const {
   filesFromSummary,
+  locationsFromFinal,
   groupCounts,
   thresholdFailures,
   changedLines,
@@ -637,6 +638,64 @@ describe('scripts > ci > coverageRatchet', () => {
         'src/new.js lines: 5 uncovered, base 2',
         'src/new.js functions: 5 uncovered, base 2',
       ])
+    })
+
+    describe('locations of a rise', () => {
+      const risen = (overrides) => {
+        const input = ratchetInput()
+        const base = { ...input.base, files: { ...input.files, 'src/a.js': counts(10, 10) } }
+        return { ...input, base, ...overrides }
+      }
+      const at = (statements, branches = []) => ({ statements, branches })
+
+      test('a rising file names the statements and branches the base covered', () => {
+        const base = { ...risen().base, locations: { 'src/a.js': at(['3:0'], ['9:2#1']) } }
+        const verdict = judge(
+          risen({
+            base,
+            locations: { 'src/a.js': at(['3:0', '7:4'], ['9:2#1', '12:0#0']) },
+          })
+        )
+        expect(verdict.problems).toEqual(
+          expect.arrayContaining([
+            'src/a.js statements newly uncovered at 7:4',
+            'src/a.js branches newly uncovered at 12:0#0',
+          ])
+        )
+      })
+
+      test('a file that did not rise prints no locations', () => {
+        const input = ratchetInput()
+        const base = { ...input.base, locations: { 'src/a.js': at([]) } }
+        const verdict = judge({ ...input, base, locations: { 'src/a.js': at(['3:0']) } })
+        expect(verdict.problems.filter((line) => line.includes('newly uncovered'))).toEqual([])
+      })
+
+      test('a base without location data keeps the count message only', () => {
+        const verdict = judge(risen({ locations: { 'src/a.js': at(['3:0']) } }))
+        expect(verdict.ok).toBe(false)
+        expect(verdict.problems.filter((line) => line.includes('newly uncovered'))).toEqual([])
+        expect(verdict.problems).toContain('src/a.js statements: 1 uncovered, base 0')
+      })
+    })
+  })
+
+  describe('locationsFromFinal', () => {
+    test('lists zero-hit statements and branches by repo-relative path', () => {
+      const final = {
+        '/repo/src/a.js': {
+          statementMap: {
+            0: { start: { line: 1, column: 0 } },
+            1: { start: { line: 4, column: 2 } },
+          },
+          s: { 0: 5, 1: 0 },
+          branchMap: { 0: { loc: { start: { line: 6, column: 4 } } } },
+          b: { 0: [1, 0] },
+        },
+      }
+      expect(locationsFromFinal(final, '/repo')).toEqual({
+        'src/a.js': { statements: ['4:2'], branches: ['6:4#1'] },
+      })
     })
   })
 

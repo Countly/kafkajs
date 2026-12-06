@@ -31,7 +31,11 @@ const METRICS = ['statements', 'branches', 'lines', 'functions']
  * @typedef {{total: number, covered: number}} Count
  * @typedef {{statements: Count, branches: Count, lines: Count, functions: Count}} FileCounts
  * @typedef {FileCounts & {missing: boolean}} KeyCounts
- * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>}} Measure
+ * @typedef {{statements: string[], branches: string[]}} Locations uncovered statement and branch
+ *   locations of one file
+ * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>,
+ *   locations?: Object<string, Locations>}} Measure a base measured before locations were kept has
+ *   no `locations`
  * @typedef {{status: string, path: string, from?: string}} Change one `git diff --name-status`
  *   entry: its status letter, new path, and old path for a rename or copy
  * @typedef {{missing: string[], renamed: Map<string, string>}} ChangedCoverage the changed files
@@ -69,6 +73,43 @@ const filesFromSummary = (summary, root = ROOT) =>
         ),
       ])
   )
+
+/**
+ * Reads where each file's uncovered statements and branches are from a Jest `json` report
+ * (`coverage-final.json`). A statement is named `line:column`, a branch `line:column#index`.
+ * @param {object} final parsed `coverage-final.json`, keyed by absolute file path
+ * @param {string} [root] repo root the paths are made relative to
+ * @returns {Object<string, Locations>} uncovered locations keyed by repo-relative path
+ */
+const locationsFromFinal = (final, root = ROOT) =>
+  Object.fromEntries(
+    Object.entries(final).map(([file, data]) => {
+      const at = ({ line, column }) => `${line}:${column}`
+      const statements = Object.keys(data.s)
+        .filter((id) => data.s[id] === 0)
+        .map((id) => at(data.statementMap[id].start))
+      const branches = Object.keys(data.b).flatMap((id) =>
+        data.b[id].flatMap((hits, index) =>
+          hits === 0 ? [`${at(data.branchMap[id].loc.start)}#${index}`] : []
+        )
+      )
+      return [relativeTo(file, root), { statements, branches }]
+    })
+  )
+
+/**
+ * Names what a file left uncovered that its base covered.
+ * @param {string} file repo-relative path, for the message
+ * @param {Locations|undefined} now this run's uncovered locations of the file
+ * @param {Locations|undefined} then the base's uncovered locations of the file (undefined: none)
+ * @returns {string[]} one line per metric with newly uncovered locations
+ */
+const newLocations = (file, now, then) =>
+  ['statements', 'branches'].flatMap((metric) => {
+    const known = new Set(then?.[metric])
+    const added = (now?.[metric] ?? []).filter((location) => !known.has(location))
+    return added.length ? [`${file} ${metric} newly uncovered at ${added.join(', ')}`] : []
+  })
 
 /**
  * Turns a path threshold key into the prefix Jest matches files against: Jest resolves the key
@@ -335,6 +376,8 @@ const pickBase = (candidates, commit) =>
  * @param {string[]} [input.unreadable] diff header lines whose file could not be read
  * @param {Map<string, Set<number>>|null} [input.uncovered] lines this run left uncovered; null
  *   when there is no lcov report
+ * @param {Object<string, Locations>|null} [input.locations] this run's uncovered locations; when
+ *   both this and the base's are present, a file whose count rose also names its new locations
  * @param {ChangedCoverage} [input.changedFiles] from {@link changedCoverage}; a file missing from
  *   the base counts as zero uncovered there, unless it was renamed or copied: it then takes the
  *   counts of its old path
@@ -353,6 +396,7 @@ const judge = ({
   changed = new Map(),
   unreadable = [],
   uncovered = new Map(),
+  locations = null,
   changedFiles = { missing: [], renamed: new Map() },
 }) => {
   const current = groupCounts(files, thresholds)
@@ -398,12 +442,19 @@ const judge = ({
     problems.push(`${file} is changed and has no coverage data`)
   const uncoveredCount = (count) => count.total - count.covered
   for (const file of Object.keys(files).sort()) {
-    const before = base.files[changedFiles.renamed.get(file) ?? file]
+    const baseFile = changedFiles.renamed.get(file) ?? file
+    const before = base.files[baseFile]
+    let rose = false
     for (const metric of METRICS) {
       const now = uncoveredCount(files[file][metric])
       const then = before ? uncoveredCount(before[metric]) : 0
-      if (now > then) problems.push(`${file} ${metric}: ${now} uncovered, base ${then}`)
+      if (now > then) {
+        rose = true
+        problems.push(`${file} ${metric}: ${now} uncovered, base ${then}`)
+      }
     }
+    if (rose && locations && base.locations)
+      problems.push(...newLocations(file, locations[file], base.locations[baseFile]))
   }
   for (const line of unreadable)
     problems.push(
@@ -513,7 +564,14 @@ const run = (argv, env = process.env, root = ROOT) => {
 
   const files = filesFromSummary(JSON.parse(summaryText), root)
   const passed = testsPassed(report)
-  const measure = { commit: git('rev-parse', 'HEAD').trim(), testsPassed: passed, files }
+  const finalText = readText(path.join(root, 'coverage', 'coverage-final.json'))
+  const locations = finalText === null ? null : locationsFromFinal(JSON.parse(finalText), root)
+  const measure = {
+    commit: git('rev-parse', 'HEAD').trim(),
+    testsPassed: passed,
+    files,
+    ...(locations && { locations }),
+  }
   fs.writeFileSync(out, JSON.stringify(measure))
 
   const input = {
@@ -523,6 +581,7 @@ const run = (argv, env = process.env, root = ROOT) => {
     files,
     ratchet,
     baseCommit,
+    locations,
   }
   if (ratchet && baseCommit) {
     input.base = pickBase(readCandidates(values['base-dir']), baseCommit)
@@ -560,6 +619,7 @@ const run = (argv, env = process.env, root = ROOT) => {
 
 module.exports = {
   filesFromSummary,
+  locationsFromFinal,
   groupCounts,
   thresholdFailures,
   changedLines,
