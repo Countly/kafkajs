@@ -36,7 +36,9 @@ const LEAVE_EPOCH = -1
 class ShareMembership {
   /**
    * @param {object} options Validated internal collaborators and subscription.
-   * @param {object} options.cluster Coordinator lookup, topic-name lookup and the guarded
+   * @param {object} options.cluster Coordinator lookup (it resolves an object with
+   *   `shareGroupHeartbeat` and the coordinator's cached ApiVersions as `versions`, which a runtime
+   *   UNSUPPORTED_VERSION refusal reports), topic-name lookup and the guarded
    *   `refreshMetadataForTopicIds(ids, { isCurrent })` helper.
    * @param {string} options.groupId Share group identifier.
    * @param {string[]} options.topics Subscribed names; copied at construction.

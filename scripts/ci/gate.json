@@ -27338,6 +27338,7 @@
         "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery keeps the coordinator binding when only the healthy data slot reconnects",
         "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery recaptures a coordinator socket reconnected before the close and sends the leave on it",
         "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery sends a membership frame without options and records its answer as current",
+        "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery exposes the coordinator broker's cached ApiVersions on the coordinator the membership holds",
         "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery reports an expired disconnect without leaving the recovered membership",
         "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery reports a fenced membership after error 25 without leaving",
         "src/consumer/share/__tests__/shareConsumerCoordinatorClose.spec.js \u203a share disconnect after coordinator transport recovery reports a fenced membership after error 110 without leaving",
