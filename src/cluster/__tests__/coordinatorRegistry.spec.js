@@ -4751,7 +4751,7 @@ describe('Cluster > CoordinatorRegistry closing a transport', () => {
     const { cluster, schedule, lease } = await connected()
     const held = schedule.hold({ api: 'OffsetCommit' })
     const fence = new Generation()
-    const commit = cluster.sendToCoordinator(lease, commitOn, { fence, observesReply: true })
+    const commit = cluster.sendToCoordinator(lease, commitOn, { fence, replyFence: null })
     await held.arrived()
 
     fence.close(new Error('the close was forced'))

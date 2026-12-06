@@ -412,22 +412,18 @@ module.exports = class CoordinatorRegistry {
    * @param {(() => (() => void)|void)|null} [options.onWrite]
    * @param {boolean} [options.force=false]
    * @param {import('../producer/generation')} [options.fence] the caller's waiter fence: its
-   *   close rejects the caller at once, also while the request is on the wire (`holdCall`)
-   * @param {boolean} [options.observesReply=false] the work still reads its reply after its fence
-   *   closed (an `ON_DECODED` observer): the caller then keeps waiting for it, as without a fence
+   *   close rejects the caller at once, and while the work runs (`holdCall`) unless `replyFence`
+   *   is given
+   * @param {import('../producer/generation')|null} [options.replyFence=fence] the fence whose close
+   *   rejects the caller while the work runs (`holdCall`). A work that still reads its reply after
+   *   `fence` closed (an `ON_DECODED` observer) passes one that does not close with it, or `null`
+   *   to wait for the reply as without a fence
    * @returns {Promise<T>}
    */
   async send(
     lease,
     work,
-    {
-      binding = null,
-      guard = null,
-      onWrite = null,
-      force = false,
-      fence,
-      observesReply = false,
-    } = {}
+    { binding = null, guard = null, onWrite = null, force = false, fence, replyFence = fence } = {}
   ) {
     const fenceGuard = fenceGuardOf(fence)
     const callerGuard = composeGuards(fenceGuard, guard)
@@ -468,7 +464,7 @@ module.exports = class CoordinatorRegistry {
       },
       () => work(transport.broker, activeBinding)
     )
-    return await this.holdCall(transport, sent, observesReply ? null : fence)
+    return await this.holdCall(transport, sent, replyFence)
   }
 
   /**

@@ -518,8 +518,8 @@ module.exports = class OffsetManager {
             ? await coordinator.offsetCommit(request, options)
             : await coordinator.offsetCommit(request)
         },
-        // Once written, the answer is read even after the fence closed: its accepted cells are
-        // recorded and an ownership loss it carries is learned, so the caller waits for it.
+        // Once written, the answer is read even after the fence closed: an ownership loss it
+        // carries is learned and, with `onAccepted`, its accepted cells are recorded.
         { fence, guard: check, observesReply: true }
       )
       onWrite?.()

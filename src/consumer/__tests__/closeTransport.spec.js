@@ -288,7 +288,8 @@ describe.each([true, false])(
       const commits = rig.frames('OffsetCommit').length
 
       await disposeConsumer(borrowed)
-      // Still held: only the close of the connection nobody else uses can end the ticket.
+      // The fetch is still held, yet disposal's own close of the connection only it used ended
+      // its ticket.
       await settled(ledger)
       expect(ledger.openTickets).toBe(0)
 

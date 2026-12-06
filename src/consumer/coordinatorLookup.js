@@ -76,6 +76,44 @@ const composeGuards = (first, second) => {
 }
 
 /**
+ * A fence that closes as soon as `bound` or `other` closes.
+ * @param {Generation} bound
+ * @param {Generation|null} other
+ * @returns {{ fence: Generation, unlink: () => void }}
+ */
+const eitherFence = (bound, other) => {
+  if (!other || other === bound) return { fence: bound, unlink: () => {} }
+  const either = new Generation()
+  const close = (error) => either.close(error)
+  const unlinks = [bound.register(close), other.register(close)]
+  return { fence: either, unlink: () => unlinks.forEach((unlink) => unlink()) }
+}
+
+/**
+ * One `send` call the stop refuses or bounds.
+ * @typedef {object} StopBound
+ * @property {Generation} fence closing it ends the caller's wait
+ * @property {boolean} untilStop the stop refuses the call while its request is unwritten
+ * @property {boolean} written its request is on the wire
+ * @property {boolean} abandoned the bound gave up on its answer
+ * @property {NodeJS.Timeout|null} timer the bound's timer
+ */
+
+/**
+ * Wraps `onWrite` so `call.written` turns true once the request is on the wire.
+ * @param {StopBound} call
+ * @param {(() => (() => void)|void)|null} onWrite
+ * @returns {() => () => void}
+ */
+const markWritten = (call, onWrite) => () => {
+  const afterWrite = onWrite?.()
+  return () => {
+    call.written = true
+    if (typeof afterWrite === 'function') afterWrite()
+  }
+}
+
+/**
  * Owns the group coordinator lease for one membership lifecycle; the cluster's coordinator
  * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs,
  * leaves, and offset operations all borrow guarded coordinator operations from this owner rather
@@ -84,6 +122,11 @@ const composeGuards = (first, second) => {
  * Cancelling or aborting an individual waiter rejects only that waiter without releasing the
  * membership's lease or disturbing other waiters or authorized final work (`LeaveGroup`, final
  * offset commits). The lease is released only when the membership ends (`release()` / `retire()`).
+ *
+ * The stop (`releaseUnfenced`) refuses a heartbeat (`untilStop`) whose request is not written yet.
+ * When the connections do not enforce the request timeout (`enforceRequestTimeout: false`), it
+ * also bounds every other `send` caller's wait: at most `requestTimeout` from the later of the
+ * stop and the call's admission, as the request timeout would have.
  */
 class CoordinatorLookup {
   /** @type {object|null} the active CoordinatorLease */
@@ -100,8 +143,14 @@ class CoordinatorLookup {
   #inFlight = 0
   /** @type {Set<{ resolve: (pending: number) => void, timer: NodeJS.Timeout|null }>} */
   #drainWaiters = new Set()
-  /** @type {Generation} waiter fence of the `untilStop` callers, closed by `releaseUnfenced` */
+  /** @type {Generation} waiter fence of the `untilStop` lookups, closed by `releaseUnfenced` */
   #unfenced = new Generation()
+  /** @type {Set<StopBound>} the admitted `send` calls not settled yet */
+  #calls = new Set()
+  /** @type {Error|null} the first stop's error, once `releaseUnfenced` ran */
+  #stopError = null
+  /** @type {number} calls whose answer the stop's bound gave up on */
+  #abandoned = 0
   #cluster
   #groupId
 
@@ -208,6 +257,8 @@ class CoordinatorLookup {
    * @param {boolean} [options.observesReply=false] the work reads its reply even after its fence
    *   closed (an `ON_DECODED` observer), so the caller waits for it as without a fence
    * @returns {Promise<T>}
+   * @throws {Error} the work's failure, the caller's refusal, the stop's error for a heartbeat the
+   *   stop refused or gave up on, or a `KafkaJSConnectionError` for another call it gave up on
    */
   async send(
     work,
@@ -222,7 +273,16 @@ class CoordinatorLookup {
       observesReply = false,
     } = {}
   ) {
-    const adapted = adaptWaiterFence(fence ?? (untilStop ? this.#unfenced : null), signal)
+    /** @type {StopBound} */
+    const call = {
+      fence: new Generation(),
+      untilStop: untilStop && !fence,
+      written: false,
+      abandoned: false,
+      timer: null,
+    }
+    const adapted = adaptWaiterFence(fence ?? (call.untilStop ? call.fence : null), signal)
+    const waiter = eitherFence(call.fence, adapted.fence)
     const composedGuard = composeGuards(adapted.guard, guard)
     let admitted = false
     try {
@@ -231,18 +291,52 @@ class CoordinatorLookup {
       const lease = this.ensureLease()
       this.#inFlight += 1
       admitted = true
+      this.#calls.add(call)
+      if (this.#stopError) this.#arm(call)
       return await this.#cluster.sendToCoordinator(lease, work, {
         binding,
         force,
-        fence: adapted.fence,
+        fence: waiter.fence,
         guard: composedGuard,
-        onWrite,
-        ...((observesReply || (untilStop && !fence)) && { observesReply: true }),
+        onWrite: call.untilStop ? markWritten(call, onWrite) : onWrite,
+        // A call that reads its reply after its own fence closed still ends at the stop's bound.
+        replyFence: observesReply ? call.fence : waiter.fence,
       })
     } finally {
+      clearTimeout(call.timer)
+      this.#calls.delete(call)
+      waiter.unlink()
       adapted.cleanup()
-      if (admitted) this.#finishInFlight()
+      if (admitted && !call.abandoned) this.#finishInFlight()
     }
+  }
+
+  /**
+   * Starts the stop's bound of `call` once, when the connections do not enforce the request
+   * timeout: after `requestTimeout` the caller stops waiting and the call stops counting, as
+   * abandoned.
+   * @private
+   * @param {StopBound} call
+   * @returns {void}
+   */
+  #arm(call) {
+    const bound = this.#cluster.unenforcedRequestTimeout
+    if (bound == null || call.timer || call.fence.closed) return
+    call.timer = setTimeout(
+      () => {
+        call.abandoned = true
+        this.#abandoned += 1
+        call.fence.close(
+          call.untilStop
+            ? this.#stopError
+            : new KafkaJSConnectionError(
+                `No coordinator answer for group "${this.#groupId}" within ${bound} ms of the stop`
+              )
+        )
+        this.#finishInFlight()
+      },
+      Math.min(bound, MAX_DELAY)
+    )
   }
 
   /**
@@ -288,16 +382,16 @@ class CoordinatorLookup {
    * Waits for the calls in flight whose caller still waits for them, such as a commit admitted
    * before a graceful stop, or a heartbeat already written. A call whose waiter fence has closed
    * (a retired round's JoinGroup or SyncGroup, a heartbeat `releaseUnfenced` refused before its
-   * write) has already rejected its caller and is not waited for: closing its transport rejects
-   * its request. Resolves at once when no such call is
-   * in flight or the lease is already released.
+   * write, a call the stop's bound gave up on) has already rejected its caller and is not waited
+   * for: closing its transport rejects its request. Resolves at once when no such call is in
+   * flight or the lease is already released.
    * @param {number} [timeout=Infinity] ms to wait at most
-   * @returns {Promise<number>} how many waited-for calls were still in flight when the wait ended:
-   *   0 once they settled, more when `timeout` passed first
+   * @returns {Promise<number>} how many calls are left unanswered: those the stop's bound gave up
+   *   on, plus the waited-for calls still in flight when `timeout` passed first
    */
   drain(timeout = Infinity) {
     if (!this.#lease || this.#inFlight === 0) {
-      return Promise.resolve(0)
+      return Promise.resolve(this.#abandoned)
     }
     return new Promise((resolve) => {
       const waiter = { resolve, timer: null }
@@ -305,7 +399,7 @@ class CoordinatorLookup {
         waiter.timer = setTimeout(
           () => {
             this.#drainWaiters.delete(waiter)
-            resolve(this.#inFlight)
+            resolve(this.#inFlight + this.#abandoned)
           },
           Math.min(timeout, MAX_DELAY)
         )
@@ -340,7 +434,7 @@ class CoordinatorLookup {
     this.#drainWaiters.clear()
     for (const { resolve, timer } of waiters) {
       clearTimeout(timer)
-      resolve(0)
+      resolve(this.#abandoned)
     }
   }
 
@@ -357,14 +451,23 @@ class CoordinatorLookup {
   }
 
   /**
-   * Fails the callers that wait only until the stop (`untilStop`: the heartbeat and its
+   * The stop. Fails the callers that wait only until the stop (`untilStop`: the heartbeat and its
    * discovery) whose request is not written yet; a written heartbeat is still answered. Leaves
    * every other caller and the membership's lease intact, so commits, the KIP-848 leave heartbeat
-   * and `LeaveGroup` finish. A later `untilStop` caller waits on a fresh scope.
+   * and `LeaveGroup` finish. A later `untilStop` caller waits on a fresh scope. When the
+   * connections do not enforce the request timeout, each `send` call it does not refuse, in flight
+   * or admitted later, waits at most `requestTimeout` from the first stop or from its admission,
+   * then counts as abandoned: a heartbeat rejects with the first stop's error, another call with a
+   * `KafkaJSConnectionError`.
    * @param {Error} error why those callers stop waiting
    * @returns {void}
    */
   releaseUnfenced(error) {
+    this.#stopError ??= error
+    for (const call of this.#calls) {
+      if (call.untilStop && !call.written) call.fence.close(error)
+      else this.#arm(call)
+    }
     const released = this.#unfenced
     this.#unfenced = new Generation()
     released.close(error)

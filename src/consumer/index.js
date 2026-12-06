@@ -1002,11 +1002,12 @@ module.exports = (params) => {
    * Waits, for at most `requestTimeout`, for the coordinator calls of stopped runs that a caller
    * still waits for (a commit admitted before the stop, a heartbeat already written), then
    * releases those runs' coordinator leases. A call whose caller has left (a retired round's
-   * JoinGroup, a heartbeat the stop refused before its write) is not waited for: the cluster disconnect that follows closes its connection at once. When
-   * the bound passes, logs how many waited-for calls are left behind and reports that the bound
-   * is spent: the cluster disconnect that follows must close at once, not wait for them again.
-   * @returns {Promise<boolean>} whether the bound passed with a waited-for call still in flight;
-   *   never rejects
+   * JoinGroup, a heartbeat the stop refused before its write) is not waited for: the cluster
+   * disconnect that follows closes its connection at once. When the bound passes, or the lookup's
+   * own stop bound gave up on a call (`enforceRequestTimeout: false`), logs how many calls are
+   * left behind and reports that the bound is spent: the cluster disconnect that follows must
+   * close at once, not wait for them again.
+   * @returns {Promise<boolean>} whether a call was left unanswered; never rejects
    */
   const drainLookups = async () => {
     const lookups = [...drainingLookups]

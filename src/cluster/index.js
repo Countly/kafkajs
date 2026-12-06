@@ -212,6 +212,12 @@ module.exports = class Cluster {
     this.logger = rootLogger.namespace('Cluster')
     this.retryOptions = { ...retry }
     this.retrier = (action, scope) => retrierOf(this.retryOptions)(action, scope)
+    /**
+     * The request timeout when the connections do not enforce it (`enforceRequestTimeout: false`),
+     * else null: a stopping consumer bounds its own wait for a coordinator answer by it.
+     * @type {number|null}
+     */
+    this.unenforcedRequestTimeout = enforceRequestTimeout === false ? requestTimeout : null
     this.connectionPoolBuilder = connectionPoolBuilder({
       telemetryMetrics,
       logger: rootLogger,

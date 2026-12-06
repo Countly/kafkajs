@@ -816,7 +816,8 @@ module.exports = class ConsumerGroup {
    * Tells the membership the consumer is shutting down, so a join waiting on the coordinator is
    * rejected rather than waiting for a heartbeat chain that is about to be cancelled, and the
    * heartbeat stops waiting on the coordinator lookup. Commits already waiting on it finish under
-   * their own fence; only a forced close ends the lookup for them. Cancels pending sentinel
+   * their own fence, within `requestTimeout` when it is not enforced; only a forced close ends the
+   * lookup for them. Cancels pending sentinel
    * resolutions for either group protocol. Queued seeks stay queued, so the final commit still
    * leaves their partitions out; they end with the run.
    * @returns {void}

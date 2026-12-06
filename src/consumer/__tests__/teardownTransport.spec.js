@@ -103,8 +103,16 @@ describe('Consumer > teardown over real coordinator connections', () => {
    * @param {'classic'|'consumer'} [options.protocol='classic']
    * @param {object} [options.consumer] consumer options over the defaults
    * @param {boolean} [options.withConsumer=true]
+   * @param {object} [options.script] script options over the defaults
+   * @param {object} [options.cluster] cluster options over the defaults
    */
-  const build = ({ protocol = 'classic', consumer: options = {}, withConsumer = true } = {}) => {
+  const build = ({
+    protocol = 'classic',
+    consumer: options = {},
+    withConsumer = true,
+    script: scriptOptions = {},
+    cluster: clusterOptions = {},
+  } = {}) => {
     const script = protocol === 'consumer' ? consumerProtocolScript : groupScript
     scripted = script(
       createScriptedCluster({
@@ -112,11 +120,12 @@ describe('Consumer > teardown over real coordinator connections', () => {
         schedule,
         profile: protocol === 'consumer' ? 'consumer' : 'default',
       }),
-      { batches: 0, committed: { 0: '5' } }
+      { batches: 0, committed: { 0: '5' }, ...scriptOptions }
     )
     const instrumentationEmitter = new InstrumentationEventEmitter()
     cluster = new Cluster({
       ...scripted.kafkaOptions({ requestTimeout: REQUEST_TIMEOUT }),
+      ...clusterOptions,
       enforceRequestTimeout: false,
       logger: newLogger(),
       retry: RETRY,
@@ -137,6 +146,17 @@ describe('Consumer > teardown over real coordinator connections', () => {
   }
 
   const requests = (api) => scripted.requests().filter((record) => record.api === api)
+
+  const heartbeatOn = (broker) =>
+    broker.heartbeat({ groupId: GROUP, groupGenerationId: 1, memberId: 'member-1' })
+
+  const commitOn = (broker) =>
+    broker.offsetCommit({
+      groupId: GROUP,
+      groupGenerationId: 1,
+      memberId: 'member-1',
+      topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '7' }] }],
+    })
 
   /** Connects, subscribes and runs, then waits until the run is fetching. */
   const runUntilFetching = async () => {
@@ -204,6 +224,135 @@ describe('Consumer > teardown over real coordinator connections', () => {
       abandoned: 1,
       timeout: REQUEST_TIMEOUT,
     })
+  })
+
+  test('a heartbeat already written when the stop comes is given up on exactly requestTimeout later when its answer never comes, and counts as left behind', async () => {
+    build({ withConsumer: false })
+    await advanceUntil(settled(cluster.connect()), 5000)
+    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
+    const held = schedule.hold({ api: 'Heartbeat' })
+    const heartbeat = lookup.send(heartbeatOn, { untilStop: true }).catch((error) => error)
+    const ended = settled(heartbeat)
+    await advanceUntil(() => held.call !== null, 5000)
+
+    const stopping = consumerStoppingError()
+    lookup.releaseUnfenced(stopping)
+    await jest.advanceTimersByTimeAsync(REQUEST_TIMEOUT - 1)
+    expect(ended()).toBe(false)
+    expect(lookup.hasInFlight).toBe(true)
+
+    await jest.advanceTimersByTimeAsync(1)
+    await new Promise(setImmediate)
+    expect(ended()).toBe(true)
+    expect(await heartbeat).toBe(stopping)
+    expect(lookup.hasInFlight).toBe(false)
+    expect(await lookup.drain()).toBe(1)
+    expect(requests('Heartbeat')).toHaveLength(1)
+  })
+
+  test('a heartbeat queued behind a commit nobody answers is refused at once by the stop and never written, and the commit is given up on exactly requestTimeout later', async () => {
+    build({ withConsumer: false, cluster: { maxInFlightRequests: 1 } })
+    await advanceUntil(settled(cluster.connect()), 5000)
+    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const commit = lookup.send(commitOn).catch((error) => error)
+    const committed = settled(commit)
+    await advanceUntil(() => held.call !== null, 5000)
+    const heartbeat = lookup.send(heartbeatOn, { untilStop: true }).catch((error) => error)
+    const refused = settled(heartbeat)
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(refused()).toBe(false)
+
+    const stopping = consumerStoppingError()
+    lookup.releaseUnfenced(stopping)
+    await new Promise(setImmediate)
+    expect(refused()).toBe(true)
+    expect(await heartbeat).toBe(stopping)
+
+    await jest.advanceTimersByTimeAsync(REQUEST_TIMEOUT - 1)
+    expect(committed()).toBe(false)
+    await jest.advanceTimersByTimeAsync(1)
+    await new Promise(setImmediate)
+    expect(committed()).toBe(true)
+    expect(await commit).toBeInstanceOf(KafkaJSConnectionError)
+    expect(lookup.hasInFlight).toBe(false)
+    expect(await lookup.drain()).toBe(1)
+    expect(requests('Heartbeat')).toHaveLength(0)
+  })
+
+  test('a KIP-848 heartbeat the stop refuses before its write leaves the coordinator binding to the commit in flight and to the stop leave', async () => {
+    build({ protocol: 'consumer', cluster: { maxInFlightRequests: 1 } })
+    await runUntilFetching()
+    const lookup = runners[0].consumerGroup.coordinatorLookup
+    const send = lookup.send.bind(lookup)
+    /** @type {Array<{ outcome: unknown }>} the heartbeats sent through the lookup, in order */
+    const heartbeats = []
+    jest.spyOn(lookup, 'send').mockImplementation((work, options) => {
+      const call = send(work, options)
+      if (options?.untilStop) {
+        const record = { outcome: undefined }
+        call.then(
+          () => (record.outcome = 'answered'),
+          (error) => (record.outcome = error)
+        )
+        heartbeats.push(record)
+      }
+      return call
+    })
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const commit = consumer
+      .commitOffsets([{ topic: TOPIC, partition: 0, offset: '7' }])
+      .catch((error) => error)
+    await advanceUntil(() => held.call !== null, 5000)
+    const written = requests('ConsumerGroupHeartbeat').length
+    const lookups = requests('FindCoordinator').length
+
+    // The coordinator connection takes one request at a time, so the next heartbeat waits unwritten.
+    await advanceUntil(() => heartbeats.some(({ outcome }) => outcome === undefined), 5000)
+    const queued = heartbeats.find(({ outcome }) => outcome === undefined)
+    expect(requests('ConsumerGroupHeartbeat')).toHaveLength(written)
+
+    const closing = consumer.disconnect()
+    const closed = settled(closing)
+    await advanceUntil(() => queued.outcome !== undefined, 5000)
+    expect(queued.outcome).toMatchObject({ type: 'CONSUMER_STOPPING' })
+    expect(closed()).toBe(false)
+
+    held.release()
+    await advanceUntil(closed, 5000)
+    await closing
+    consumer = null
+
+    expect(await commit).not.toBeInstanceOf(Error)
+    const after = requests('ConsumerGroupHeartbeat').slice(written)
+    expect(after).toHaveLength(1)
+    expect(after[0].fields.memberEpoch).toBeLessThan(0)
+    expect(requests('FindCoordinator')).toHaveLength(lookups)
+  })
+
+  test('an untimed disconnect waits requestTimeout, no less and not forever, for a heartbeat already written that the broker never answers', async () => {
+    build({ script: { batches: 1 } })
+    const held = schedule.hold({ api: 'Heartbeat' })
+    await advanceUntil(settled(consumer.connect()), 5000)
+    await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
+    // The message's handler returns once the heartbeat is on the wire, so the eachMessage loop's
+    // own heartbeat joins it.
+    const eachMessage = async () => {
+      await held.arrived()
+    }
+    await advanceUntil(settled(consumer.run({ eachMessage })), 5000)
+    await advanceUntil(() => held.call !== null, 10000)
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(requests('Heartbeat')).toHaveLength(1)
+
+    const closing = consumer.disconnect()
+    const closedAfter = await advanceUntil(settled(closing), REQUEST_TIMEOUT + 5000)
+    await closing
+    consumer = null
+
+    expect(closedAfter).toBeGreaterThanOrEqual(REQUEST_TIMEOUT - 100)
+    expect(closedAfter).toBeLessThanOrEqual(REQUEST_TIMEOUT + RESTART_SLACK_MS)
+    expect(requests('LeaveGroup')).toHaveLength(1)
   })
 
   test('a committedOffsets() read without an operation in flight during the stop gets its answer, and the close waits for it', async () => {

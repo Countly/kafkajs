@@ -19,12 +19,13 @@ const { KafkaJSConnectionError } = require('../src/errors')
  *   wait and never fails the callers that joined it
  * - `sendToCoordinator` checks the caller's `fence` and `guard` before the work, and writes only
  *   while the binding it was given is still the slot's, otherwise rejecting with the retriable
- *   `KafkaJSConnectionError` the registry's guard raises; a `Generation` fence that closes while
- *   the work runs rejects the caller at once with its error, as the registry does, unless the
- *   call `observesReply`
+ *   `KafkaJSConnectionError` the registry's guard raises; a `Generation` reply fence (`replyFence`,
+ *   by default the `fence`) that closes while the work runs rejects the caller at once with its
+ *   error, as the registry does
  * - `invalidateCoordinatorBinding` forgets a binding only while it is still the slot's
  *
- * Connections are not modelled: a binding's transport is its broker, and `onWrite` is not called.
+ * Connections are not modelled: a binding's transport is its broker, and a request counts as
+ * written when its work starts: `onWrite` and the commit it returns run just before the work.
  * @param {object} cluster a fake cluster with `findGroupCoordinator`
  * @returns {object} `cluster`, with the lease API added
  */
@@ -145,7 +146,7 @@ const withCoordinatorLeases = (cluster) => {
   cluster.sendToCoordinator = async (
     lease,
     work,
-    { binding, force, fence, guard, observesReply = false } = {}
+    { binding, force, fence, guard, onWrite = null, replyFence = fence } = {}
   ) => {
     assertActive(lease, fence, guard)
     const target = binding || (await cluster.resolveCoordinator(lease, { force, fence, guard }))
@@ -155,8 +156,10 @@ const withCoordinatorLeases = (cluster) => {
       )
     }
     assertActive(lease, fence, guard)
+    const afterWrite = onWrite?.()
+    if (typeof afterWrite === 'function') afterWrite()
     const sent = work(target.transport.broker, target)
-    return fence instanceof Generation && !observesReply ? fence.wait(sent) : sent
+    return replyFence instanceof Generation ? replyFence.wait(sent) : sent
   }
 
   cluster.invalidateCoordinatorBinding = (lease, binding) => {
