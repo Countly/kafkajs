@@ -371,6 +371,58 @@ describe('Cluster > public coordinator Broker', () => {
     expect(registry.slots.size).toBe(0)
   })
 
+  test('a second connect() while connected reuses the lease it holds: one disconnect() frees the key', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+
+    await saved.connect()
+    const lookupsBefore = requestsOf(scripted, 'FindCoordinator').length
+    await saved.connect()
+
+    expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(lookupsBefore)
+    expect(saved.isConnected()).toBe(true)
+    await saved.disconnect()
+    expect(saved.isConnected()).toBe(false)
+    expect(registry.slots.size).toBe(0)
+  })
+
+  test('a connect() that fails after disconnect() already released its lease leaves no lease behind', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    await flushMicrotasks()
+
+    const gate = scripted.schedule.hold({ api: 'FindCoordinator' })
+    const connecting = saved.connect()
+    const outcome = connecting.then(
+      () => null,
+      (error) => error
+    )
+    await gate.arrived()
+    await saved.disconnect()
+    gate.fail(Object.assign(new Error('Connection reset'), { code: 'ECONNRESET' }))
+
+    expect(await outcome).toBeInstanceOf(Error)
+    expect(saved.isConnected()).toBe(false)
+    expect(registry.slots.size).toBe(0)
+    await expect(saved.disconnect()).resolves.toBeUndefined()
+  })
+
+  test('an ordinary broker that moved while the request waited for it is not used: the request takes a short-lived connection to the answered address', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const listed = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    const moved = { connectionPool: { host: HOST, port: 29092 }, metadata: jest.fn() }
+    jest.spyOn(cluster, 'findBroker').mockResolvedValueOnce(moved)
+    const socketsBefore = scripted.sockets().length
+
+    await listed.metadata([])
+
+    expect(moved.metadata).not.toHaveBeenCalled()
+    expect(requestsOf(scripted, 'Metadata').pop()).toMatchObject({ node: 1 })
+    expect(scripted.sockets().length).toBeGreaterThan(socketsBefore)
+    await flushMicrotasks()
+    expect(registry.transports.size).toBe(0)
+  })
+
   test('direct ordinary requests go to the listed ordinary broker or a short-lived connection to an unlisted one, and return raw Metadata', async () => {
     let destination = { nodeId: 1, port: 9092 }
     const { scripted, cluster, registry } = await start(() => destination)
@@ -400,6 +452,22 @@ describe('Cluster > public coordinator Broker', () => {
     expect(cluster.brokerPool.hasNode(101)).toBe(false)
     expect(registry.transports.size).toBe(0)
     expect(registry.draining.size).toBe(0)
+  })
+
+  test('overlapping direct leases to one destination share a transport that only the last release retires, and a repeated release counts once', async () => {
+    const { registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const destination = { nodeId: 101, host: HOST, port: 19092 }
+
+    const first = registry.acquireDirect(destination)
+    const second = registry.acquireDirect(destination)
+
+    expect(second.broker).toBe(first.broker)
+    expect(registry.transports.size).toBe(1)
+    first.release()
+    first.release()
+    expect(registry.transports.size).toBe(1)
+    second.release()
+    expect(registry.transports.size).toBe(0)
   })
 
   test('a lookup refused by every broker rejects before any Broker is returned and keeps no key', async () => {

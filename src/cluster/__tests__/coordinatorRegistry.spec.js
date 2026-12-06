@@ -4427,4 +4427,73 @@ describe('Cluster > CoordinatorRegistry', () => {
     uncapped.release()
     capped.release()
   })
+
+  test('a caller that joins during a running discovery wait ends it at its cap, and a looser cap leaves the wait alone', async () => {
+    jest.useFakeTimers()
+    const scripted = new ScriptedCluster({
+      schedule: new Schedule(),
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    const askedAt = []
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      askedAt.push(Date.now())
+      return coordinatorEntry({
+        key: coordinatorKeys[0],
+        nodeId: 1,
+        port: 9092,
+        errorCode: askedAt.length <= 4 ? GROUP_COORDINATOR_NOT_AVAILABLE : 0,
+      })
+    })
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 6, initialRetryTime: 300, maxRetryTime: 30000, factor: 0, multiplier: 2 },
+    })
+    clusters.push(cluster)
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+    const advanceUntilAsked = async (count) => {
+      for (let i = 0; i < 200 && askedAt.length < count; i += 1) {
+        await jest.advanceTimersByTimeAsync(10)
+      }
+      expect(askedAt).toHaveLength(count)
+      await jest.advanceTimersByTimeAsync(50)
+    }
+
+    const starter = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const starterP = cluster.resolveCoordinator(starter)
+    await advanceUntilAsked(1)
+
+    const loose = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const looseP = cluster.resolveCoordinator(loose, { maxRetryTime: 1000 })
+    await advanceUntilAsked(2)
+
+    const tight = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const tightP = cluster.resolveCoordinator(tight, { maxRetryTime: 250 })
+    await advanceUntilAsked(5)
+    const [first, second, third] = await Promise.all([starterP, looseP, tightP])
+
+    expect(second).toBe(first)
+    expect(third).toBe(first)
+    const gaps = askedAt.slice(1).map((at, i) => at - askedAt[i])
+    expect(gaps[0]).toBeGreaterThanOrEqual(300)
+    expect(gaps[0]).toBeLessThan(400)
+    for (const gap of gaps.slice(1)) {
+      expect(gap).toBeGreaterThanOrEqual(250)
+      expect(gap).toBeLessThanOrEqual(270)
+    }
+    starter.release()
+    loose.release()
+    tight.release()
+  })
 })

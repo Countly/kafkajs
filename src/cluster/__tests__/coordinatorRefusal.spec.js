@@ -1,7 +1,13 @@
 jest.mock('../../utils/shuffle', () => (brokers) => brokers)
 
 const Cluster = require('../index')
-const { KafkaJSConnectionError, KafkaJSGroupCoordinatorNotFound } = require('../../errors')
+const {
+  KafkaJSBrokerNotFound,
+  KafkaJSConnectionError,
+  KafkaJSGroupCoordinatorNotFound,
+  KafkaJSRequestTimeoutError,
+} = require('../../errors')
+const Generation = require('../../producer/generation')
 const { createErrorFromCode } = require('../../protocol/error')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { newLogger, connectionOpts } = require('testHelpers')
@@ -11,18 +17,21 @@ const NOT_COORDINATOR = 16
 
 /**
  * A real `Cluster` whose broker pool holds stub brokers, one per behaviour: `'down'` fails to
- * connect, a number answers FindCoordinator with that error code, and `'ok'` names itself as the
+ * connect, a number answers FindCoordinator with that error code, `'lost'` and `'timed out'` fail
+ * the request with a connection error or a request timeout, and `'ok'` names itself as the
  * coordinator. With `seedOnly`, the pool holds no broker table and the first behaviour is the seed.
- * @param {Array<'down'|'ok'|number>} behaviours
+ * @param {Array<'down'|'lost'|'timed out'|'ok'|number>} behaviours
  * @param {{ seedOnly?: boolean }} [options]
- * @returns {{ cluster: Cluster, thrown: Error[], outcomes: string[] }} the cluster, the errors
- *   the brokers' FindCoordinator answers threw, and broker outcomes in observed order
+ * @returns {{ cluster: Cluster, thrown: Error[], outcomes: string[], requests: object[] }} the
+ *   cluster, the errors the brokers' FindCoordinator answers threw, broker outcomes in observed
+ *   order, and the requests the brokers received
  */
 const createCluster = (behaviours, { seedOnly = false } = {}) => {
   const cluster = new Cluster({ ...connectionOpts(), logger: newLogger(), retry: { retries: 0 } })
   const pool = cluster.brokerPool
   const thrown = []
   const outcomes = []
+  const requests = []
   const brokers = behaviours.map((behaviour, index) => {
     const nodeId = index + 1
     return {
@@ -30,7 +39,14 @@ const createCluster = (behaviours, { seedOnly = false } = {}) => {
       behaviour,
       isConnected: () => false,
       connectionPool: { host: `kafka${nodeId}`, port: 9092, rack: null },
-      findGroupCoordinator: async () => {
+      findGroupCoordinator: async (request) => {
+        requests.push(request)
+        if (behaviour === 'lost' || behaviour === 'timed out') {
+          outcomes.push(`broker ${nodeId} ${behaviour}`)
+          throw behaviour === 'lost'
+            ? new KafkaJSConnectionError('Connection closed')
+            : new KafkaJSRequestTimeoutError('Request timed out')
+        }
         if (behaviour === 'ok') {
           outcomes.push(`broker ${nodeId} answered with the coordinator`)
           return {
@@ -60,7 +76,7 @@ const createCluster = (behaviours, { seedOnly = false } = {}) => {
   } else {
     pool.brokers = Object.fromEntries(brokers.map((broker) => [String(broker.nodeId), broker]))
   }
-  return { cluster, thrown, outcomes }
+  return { cluster, thrown, outcomes, requests }
 }
 
 /**
@@ -119,6 +135,41 @@ describe('Cluster > a coordinator lookup refused by a broker', () => {
       host: 'kafka2',
       coordinator: { nodeId: 2, host: 'kafka2', port: 9092 },
     })
+  })
+
+  test.each([
+    ['lost', KafkaJSConnectionError],
+    ['timed out', KafkaJSRequestTimeoutError],
+  ])(
+    'a seed broker that %s on FindCoordinator before any Metadata is a broker-not-found error naming the failure',
+    async (behaviour, ErrorClass) => {
+      const { cluster, outcomes } = createCluster([behaviour], { seedOnly: true })
+
+      const error = await lookUp(cluster)
+
+      expect(outcomes).toEqual([`broker 1 ${behaviour}`])
+      expect(error).toBeInstanceOf(KafkaJSBrokerNotFound)
+      expect(error.message).toMatch(/^FindCoordinator failed on the seed broker: /)
+      expect(error.cause).toBeInstanceOf(ErrorClass)
+    }
+  )
+
+  test('a lookup under a producer lifecycle hands its guard to the broker request, and one without sends none', async () => {
+    const fenced = createCluster(['ok'])
+    const fence = new Generation()
+    await fenced.cluster.findGroupCoordinatorMetadata({
+      groupId: 'txn-a',
+      coordinatorType: COORDINATOR_TYPES.TRANSACTION,
+      fence,
+    })
+
+    const unfenced = createCluster(['ok'])
+    await lookUp(unfenced.cluster)
+
+    expect(fenced.requests).toHaveLength(1)
+    expect(fenced.requests[0].guard).toBe(fence.guard)
+    expect(unfenced.requests).toHaveLength(1)
+    expect(unfenced.requests[0]).not.toHaveProperty('guard')
   })
 
   test('only retriable failures leave no cause', async () => {

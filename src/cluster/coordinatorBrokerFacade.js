@@ -103,8 +103,6 @@ class CoordinatorBroker {
     this.nodeId = binding.nodeId
     this.host = binding.host
     this.port = binding.port
-    this.finalizedFeatures = {}
-    this.finalizedFeaturesEpoch = -1
     this.#remember(binding)
   }
 
@@ -235,10 +233,8 @@ class CoordinatorBroker {
     this.host = binding.host
     this.port = binding.port
     const { finalizedFeatures, finalizedFeaturesEpoch } = binding.transport.broker
-    if (finalizedFeatures) this.finalizedFeatures = { ...finalizedFeatures }
-    if (typeof finalizedFeaturesEpoch === 'number') {
-      this.finalizedFeaturesEpoch = finalizedFeaturesEpoch
-    }
+    this.finalizedFeatures = { ...finalizedFeatures }
+    this.finalizedFeaturesEpoch = finalizedFeaturesEpoch
   }
 }
 

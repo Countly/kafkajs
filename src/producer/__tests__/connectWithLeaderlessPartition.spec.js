@@ -335,6 +335,21 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
     expect(connectedAddresses()).toEqual([addressOf(SEED)])
   })
 
+  test("a hint for an unknown node at the seed broker's address adopts the seed: no second connection", async () => {
+    await cluster.connect()
+    const { seedBroker } = cluster.brokerPool
+    const brokersCreated = created.length
+    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
+
+    await cluster.brokerPool.applyNodeEndpoints([SEED])
+
+    expect(cluster.brokerPool.brokers[SEED.nodeId]).toBe(seedBroker)
+    expect(seedBroker.nodeId).toEqual(SEED.nodeId)
+    expect(seedBroker.connectionPool.rack).toEqual(SEED.rack)
+    expect(created).toHaveLength(brokersCreated)
+    expect(connectedAddresses()).toEqual([addressOf(SEED)])
+  })
+
   test("a hint for an unknown node at the adopted seed's address does not adopt the seed again", async () => {
     await cluster.connect()
     await cluster.addTargetTopic('healthy')

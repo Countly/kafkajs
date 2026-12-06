@@ -1149,7 +1149,7 @@ module.exports = class CoordinatorRegistry {
    */
   discoveryRetrier(maxRetryTime) {
     if (maxRetryTime == null) return this.cluster.retryFor()
-    const options = this.cluster.retryOptions ?? {}
+    const options = this.cluster.retryOptions
     const configured = options.maxRetryTime ?? createRetry.defaults.maxRetryTime
     const cap = Math.min(configured, maxRetryTime)
     return createRetry({
@@ -1180,8 +1180,9 @@ module.exports = class CoordinatorRegistry {
   /**
    * Leases an ordinary-role transport addressed to one broker, for direct calls of a public
    * coordinator Broker whose destination has no matching ordinary table entry. Overlapping calls
-   * to one destination share it; the last release retires it. Never published into ordinary
-   * membership, and revoked with the lifecycle on disconnect or rebootstrap.
+   * to one destination share it; the last release retires it, and releasing twice counts once.
+   * Never published into ordinary membership, and revoked with the lifecycle on disconnect or
+   * rebootstrap.
    * @param {{ nodeId: number, host: string, port: number }} destination
    * @returns {{ broker: Broker, ready: () => Promise<void>, release: () => void }}
    */
@@ -1189,13 +1190,10 @@ module.exports = class CoordinatorRegistry {
     const transport = this.acquireTransport({ roleSpace: 'direct', nodeId, host, port })
     const ref = {}
     transport.refs.add(ref)
-    let released = false
     return {
       broker: transport.broker,
       ready: () => this.ensureTransportConnected(transport),
       release: () => {
-        if (released) return
-        released = true
         transport.refs.delete(ref)
         if (transport.refs.size === 0) this.retireTransport(transport)
       },
