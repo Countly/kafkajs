@@ -662,7 +662,7 @@ module.exports = class OffsetManager {
           usedBinding = binding
           return await work(broker, binding)
         },
-        { fence: adapted.fence, guard: composedGuard, ...observing }
+        { fence: adapted.fence, guard: composedGuard, ...(observesReply && { replyFence: null }) }
       )
     } catch (error) {
       if (!composedGuard?.() && losesCoordinator(error) && usedBinding) {

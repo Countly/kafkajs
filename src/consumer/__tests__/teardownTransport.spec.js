@@ -331,7 +331,13 @@ describe('Consumer > teardown over real coordinator connections', () => {
   })
 
   test('an untimed disconnect waits requestTimeout, no less and not forever, for a heartbeat already written that the broker never answers', async () => {
-    build({ script: { batches: 1 } })
+    const lines = []
+    build({
+      script: { batches: 1 },
+      consumer: {
+        logger: newLogger({ level: LEVELS.WARN, logCreator: () => (entry) => lines.push(entry) }),
+      },
+    })
     const held = schedule.hold({ api: 'Heartbeat' })
     await advanceUntil(settled(consumer.connect()), 5000)
     await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
@@ -353,6 +359,9 @@ describe('Consumer > teardown over real coordinator connections', () => {
     expect(closedAfter).toBeGreaterThanOrEqual(REQUEST_TIMEOUT - 100)
     expect(closedAfter).toBeLessThanOrEqual(REQUEST_TIMEOUT + RESTART_SLACK_MS)
     expect(requests('LeaveGroup')).toHaveLength(1)
+    const warnings = lines.filter(({ log }) => log.message.startsWith('Disconnecting with'))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0].log).toMatchObject({ groupId: GROUP, abandoned: 1 })
   })
 
   test('a committedOffsets() read without an operation in flight during the stop gets its answer, and the close waits for it', async () => {
@@ -412,6 +421,36 @@ describe('Consumer > teardown over real coordinator connections', () => {
     const manager = new OffsetManager({
       cluster,
       coordinatorLookup: new CoordinatorLookup({ cluster, groupId: GROUP }),
+      memberAssignment: { [TOPIC]: [0] },
+      groupId: GROUP,
+      generationId: 1,
+      memberId: 'member-1',
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+    })
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const fence = new Generation()
+    const commit = manager.commitOffsets(
+      { topics: [{ topic: TOPIC, partitions: [{ partition: '0', offset: '7' }] }] },
+      { guard: () => null, fence }
+    )
+    const committed = settled(commit)
+    await advanceUntil(() => held.call !== null, 5000)
+
+    fence.close(new Error('the close was forced'))
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(committed()).toBe(false)
+
+    held.release()
+    await advanceUntil(committed, 5000)
+    await commit
+    expect(manager.committedOffsets()[TOPIC][0]).toBe('7')
+  })
+
+  test('a standalone commit without a coordinator lookup whose fence closed while it was on the wire still answers its caller and records the accepted offsets', async () => {
+    build({ withConsumer: false })
+    await advanceUntil(settled(cluster.connect()), 5000)
+    const manager = new OffsetManager({
+      cluster,
       memberAssignment: { [TOPIC]: [0] },
       groupId: GROUP,
       generationId: 1,

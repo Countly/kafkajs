@@ -1033,9 +1033,11 @@ module.exports = (params) => {
    * @returns {void}
    */
   const trackDrainingLookup = (lookup) => {
-    if (!lookup?.hasInFlight) return
+    if (!lookup?.hasUnanswered) return
     drainingLookups.add(lookup)
-    lookup.drain().finally(() => drainingLookups.delete(lookup))
+    lookup.drain().then((unanswered) => {
+      if (unanswered === 0) drainingLookups.delete(lookup)
+    })
   }
 
   /**

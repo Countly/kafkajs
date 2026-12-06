@@ -174,6 +174,14 @@ class CoordinatorLookup {
     return this.#inFlight > 0
   }
 
+  /**
+   * @returns {boolean} whether a call is in flight or one the stop's bound gave up on is not
+   *   settled yet, so a disconnect may still owe the warning about it
+   */
+  get hasUnanswered() {
+    return this.#inFlight > 0 || this.#abandoned > 0
+  }
+
   /** @returns {object|null} the currently active lease, if any */
   get lease() {
     return !this.#released && this.#lease?.active ? this.#lease : null
