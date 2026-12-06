@@ -10,6 +10,7 @@ const {
 } = require('../../errors')
 const CommittedOffsetReader = require('../committedOffsets')
 const Cluster = require('../../cluster')
+const Long = require('../../utils/long')
 
 const NODE = { id: 0, host: 'node-0', port: 9092 }
 const BUDGET_MS = 10000
@@ -507,6 +508,47 @@ describe('A manual consumer over a scripted broker', () => {
     await until(() => frames(cluster, 'Fetch').length > before, 'a fetch after the restart')
     const firstAfterRestart = frames(cluster, 'Fetch')[before].fields.topics[0].partitions[0]
     expect(String(firstAfterRestart.fetchOffset)).toBe('0')
+  })
+
+  test.each([
+    ['a safe integer number', 1],
+    ['a bigint', 1n],
+    ['a Long', Long.fromValue(1)],
+    ['a decimal string', '1'],
+  ])('a seek queued before run reads %s and starts delivery at that offset', async (_, offset) => {
+    wire = await scripted()
+    const { kafka } = wire
+    const consumer = track(kafka.consumer({ maxWaitTimeInMs: 20 }))
+    await consumer.connect()
+    await consumer.assign([{ topic: TOPIC, partitions: [0] }])
+    consumer.seek({ topic: TOPIC, partition: 0, offset })
+    const delivered = []
+    await consumer.run({
+      eachMessage: async ({ message }) => {
+        delivered.push(message.offset)
+      },
+    })
+    await until(() => delivered.length === 2, 'records after the seek')
+    expect(delivered).toEqual(['1', '2'])
+  })
+
+  test('a seek refused for its offset queues nothing', async () => {
+    wire = await scripted()
+    const { kafka } = wire
+    const consumer = track(kafka.consumer({ maxWaitTimeInMs: 20 }))
+    await consumer.connect()
+    await consumer.assign([{ topic: TOPIC, partitions: [0] }], { offsetReset: 'earliest' })
+    expect(() => consumer.seek({ topic: TOPIC, partition: 0, offset: ' 1' })).toThrow(
+      new KafkaJSNonRetriableError('Invalid offset, expected a long received  1')
+    )
+    const delivered = []
+    await consumer.run({
+      eachMessage: async ({ message }) => {
+        delivered.push(message.offset)
+      },
+    })
+    await until(() => delivered.length === 3, 'every record from the beginning')
+    expect(delivered).toEqual(['0', '1', '2'])
   })
 
   test('two consumers without a group on one client keep independent positions', async () => {

@@ -2,6 +2,7 @@ const { assertPartitionId } = require('../utils/partitionId')
 const describeThrown = require('../network/describeThrown')
 const { failureSourceOf } = require('../broker/failureSource')
 const Long = require('../utils/long')
+const { parseOffset } = require('../utils/offset')
 const dictionary = require('../utils/dictionary')
 const seq = require('../utils/seq')
 const { initialRetryTime } = require('../retry/defaults')
@@ -1744,8 +1745,9 @@ module.exports = (params) => {
    * Requests a seek of one partition. Every argument is checked before any state changes: a
    * missing topic, a partition that is not a Kafka partition id (an integer from 0 to 2^31 - 1; a
    * numeric string such as `'0'`, `NaN`, a fraction or a negative number is not) and an offset
-   * that is not a non-negative long or a `'-1'`/`'-2'` sentinel throw `KafkaJSNonRetriableError`.
-   * `admin.setOffsets` seeks through here and is checked the same way.
+   * that is not a safe-integer number, a bigint, a `Long` or a decimal integer string, that is
+   * above the int64 range, or that is negative and not a `-1`/`-2` sentinel throw
+   * `KafkaJSNonRetriableError`. `admin.setOffsets` seeks through here and is checked the same way.
    * @type {import("../../types").Consumer["seek"]}
    */
   const seek = ({ topic, partition, offset }) => {
@@ -1755,12 +1757,7 @@ module.exports = (params) => {
 
     assertPartitionId(partition)
 
-    let seekOffset
-    try {
-      seekOffset = Long.fromValue(offset)
-    } catch (_) {
-      throw new KafkaJSNonRetriableError(`Invalid offset, expected a long received ${offset}`)
-    }
+    const seekOffset = parseOffset(offset)
 
     if (seekOffset.lessThan(0) && !specialOffsets.includes(seekOffset.toString())) {
       throw new KafkaJSNonRetriableError('Offset must not be a negative number')
