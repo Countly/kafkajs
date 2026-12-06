@@ -1665,12 +1665,20 @@ describe('requests queued before their write across a withhold', () => {
     const { group } = await running({ protocol: 'consumer' })
     const membership = group.groupMembership
     const manager = group.rebalanceCoordinator.heartbeatManager
+    // The member may still need a real heartbeat to acknowledge its assignment, so it becomes stable
+    // before background heartbeats are refused.
+    await waitFor(() => membership.state === 'STABLE', 'a stable member')
+    // The runner heartbeats on every empty fetch round, and after a failed heartbeat its backoff
+    // makes that heartbeat due within milliseconds. Both it and the manager go through
+    // `heartbeat()`, so refusing that leaves the explicit `sendHeartbeat` calls below as the only
+    // heartbeats; otherwise a background one can take a step's one-shot fault or answer.
+    jest.spyOn(membership, 'heartbeat').mockResolvedValue(false)
     await waitFor(
-      () => membership.state === 'STABLE' && !manager.inFlight,
+      () => membership.state === 'STABLE' && !membership.sharedHeartbeat.isRunning(),
       'a stable member with no heartbeat in flight'
     )
     // Shut down, not stopped: `acknowledge()` below asks the manager for an immediate tick, and only
-    // a shut down manager refuses it, so no background heartbeat races the explicit ones.
+    // a shut down manager refuses it.
     manager.shutdown()
 
     membership.transitionTo('RECONCILING')
@@ -1714,7 +1722,9 @@ describe('requests queued before their write across a withhold', () => {
     const armed = new WeakSet()
     const sendSpy = jest.spyOn(lookup, 'send').mockImplementation((work, options) =>
       send((broker, binding) => {
-        const { socket } = broker.connectionPool.pool[0]
+        const { connectionPool } = broker
+        const { socket } =
+          connectionPool.pool[connectionPool.connectionIndexFor(apiKeys.ConsumerGroupHeartbeat)]
         if (!armed.has(socket)) {
           armed.add(socket)
           const write = socket.write

@@ -7,6 +7,37 @@ const { logLevel } = require('../../../index')
 const DEFAULT_METADATA_MAX_AGE = 300000
 
 /**
+ * Counts the metadata refreshes a send after cache expiry must have started. The first observation
+ * that sees one more answered Metadata request is an upper bound on when that answer stamped the
+ * cache, so the cache expires by then plus `maxAge`; a send starting later must refresh, and no
+ * further one is counted until the next answer is observed.
+ * @param {number} maxAge metadata cache age in milliseconds
+ * @param {() => number} answered answered Metadata requests so far
+ * @returns {{observe: () => void, starting: () => void, forced: () => number}} the tally
+ */
+const forcedRefreshes = (maxAge, answered) => {
+  let seen = 0
+  let expiry = Infinity
+  let count = 0
+  return {
+    observe: () => {
+      const total = answered()
+      if (total > seen) {
+        seen = total
+        expiry = Date.now() + maxAge
+      }
+    },
+    starting: () => {
+      if (Date.now() > expiry) {
+        count++
+        expiry = Infinity
+      }
+    },
+    forced: () => count,
+  }
+}
+
+/**
  * Exercises real producer metadata, sockets and reaping on a fixed valid broker order.
  * @param {object} options producer cache age and measured profile length
  * @param {number} [options.metadataMaxAge] omitted preserves the public default
@@ -45,10 +76,18 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       return row
     },
   }
+  const refreshes = forcedRefreshes(
+    metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE,
+    () =>
+      seam
+        .requests()
+        .filter(({ api, answeredOrder }) => api === 'Metadata' && answeredOrder !== undefined)
+        .length
+  )
   /** Observes one bounded producer operation and moves fake time only while it waits on a timer.
-   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first and the
-   * clock jumps to the next due timer only once the operation is idle; it never advances while
-   * work is still in flight and costs one real yield per fired timer, not per fake millisecond.
+   * The scripted sockets answer on real `setImmediate` turns, so those are flushed first (up to
+   * 200 turns, a progress bound) and the clock jumps to the next due timer once the operation looks
+   * idle or that bound is spent; it costs one real yield per fired timer, not per fake millisecond.
    * @param {Promise<*>} promise producer work, observed immediately
    * @returns {Promise<*>} result
    * @throws {Error} the operation error or fixture progress failure */
@@ -82,7 +121,17 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
     return result
   }
   const check = new IdleSocketCheck({
-    producer: { send: (...args) => pump(producer.send(...args)) },
+    producer: {
+      send: async (...args) => {
+        refreshes.observe()
+        refreshes.starting()
+        try {
+          return await pump(producer.send(...args))
+        } finally {
+          refreshes.observe()
+        }
+      },
+    },
     probe,
     topic: 'idle-topic',
     record: () => {},
@@ -90,10 +139,12 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       // Quiet intervals have no outstanding sends or intermediate observations.
       jest.advanceTimersByTime(ms)
       await jest.advanceTimersByTimeAsync(0)
+      refreshes.observe()
     },
   })
   try {
     await pump(producer.connect())
+    refreshes.observe()
     const startedAt = Date.now()
     let outcome
     try {
@@ -129,9 +180,8 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       // Metadata is refreshed lazily by the first send after expiry, so which reading of a cycle
       // shows the expansion follows from where the expiry falls in the cycle and is not asserted.
       expect(expansion.length).toBeGreaterThan(0)
-      expect(metadataRequests).toBeGreaterThanOrEqual(
-        1 + Math.floor(elapsed / (metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE))
-      )
+      // The expansion needs a refresh after the cold start, so at least two requests were written.
+      expect(metadataRequests).toBeGreaterThanOrEqual(Math.max(2, 1 + refreshes.forced()))
     }
     for (let index = 0; index < readings.length; index += 5) {
       const [warmup, warmIdle, before, idle, reopened] = readings.slice(index, index + 5)
