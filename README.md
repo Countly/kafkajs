@@ -80,7 +80,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) and [docs/DevelopmentEnvironment.md](./
 
 ## License
 
-MIT. See [LICENSE](./LICENSE).
+MIT, with a part under Apache-2.0 (SPDX: `(MIT AND Apache-2.0)`). See [LICENSE](./LICENSE) for the MIT terms, and [NOTICE](./NOTICE) and [LICENSE-APACHE-2.0](./LICENSE-APACHE-2.0) for the code ported from Apache Kafka.
 
 This project is a fork of KafkaJS, copyright (c) 2018 Túlio Ornelas and the KafkaJS contributors, used under the MIT license. Countly's changes are copyright (c) 2026 Countly and released under the same license. KafkaJS's name, logo and website belong to the original project; this fork does not use the KafkaJS logo and is not affiliated with or endorsed by the KafkaJS maintainers.
 
