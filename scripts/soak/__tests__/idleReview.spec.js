@@ -7,23 +7,34 @@ const { logLevel } = require('../../../index')
 const DEFAULT_METADATA_MAX_AGE = 300000
 
 /**
- * Lower bound on metadata refreshes after the first send. The cache refreshes lazily on the first
- * send that starts after it expired, and a refresh expires at most `maxAge` after the send that
- * triggered it ended, so a send starting past that point must have refreshed.
- * @param {{start: number, end: number}[]} sends observed send windows, in call order
+ * Counts the metadata refreshes a send after cache expiry must have started. The first observation
+ * that sees one more answered Metadata request is an upper bound on when that answer stamped the
+ * cache, so the cache expires by then plus `maxAge`; a send starting later must refresh, and no
+ * further one is counted until the next answer is observed.
  * @param {number} maxAge metadata cache age in milliseconds
- * @returns {number} refreshes the producer must have made after its first send
+ * @param {() => number} answered answered Metadata requests so far
+ * @returns {{observe: () => void, starting: () => void, forced: () => number}} the tally
  */
-const refreshesAfterFirstSend = (sends, maxAge) => {
+const forcedRefreshes = (maxAge, answered) => {
+  let seen = 0
+  let expiry = Infinity
   let count = 0
-  let expiry
-  for (const { start, end } of sends) {
-    if (expiry === undefined || start > expiry) {
-      if (expiry !== undefined) count++
-      expiry = end + maxAge
-    }
+  return {
+    observe: () => {
+      const total = answered()
+      if (total > seen) {
+        seen = total
+        expiry = Date.now() + maxAge
+      }
+    },
+    starting: () => {
+      if (Date.now() > expiry) {
+        count++
+        expiry = Infinity
+      }
+    },
+    forced: () => count,
   }
-  return count
 }
 
 /**
@@ -65,7 +76,14 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       return row
     },
   }
-  const sends = []
+  const refreshes = forcedRefreshes(
+    metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE,
+    () =>
+      seam
+        .requests()
+        .filter(({ api, answeredOrder }) => api === 'Metadata' && answeredOrder !== undefined)
+        .length
+  )
   /** Observes one bounded producer operation and moves fake time only while it waits on a timer.
    * The scripted sockets answer on real `setImmediate` turns, so those are flushed first (up to
    * 200 turns, a progress bound) and the clock jumps to the next due timer once the operation looks
@@ -105,11 +123,12 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
   const check = new IdleSocketCheck({
     producer: {
       send: async (...args) => {
-        const start = Date.now()
+        refreshes.observe()
+        refreshes.starting()
         try {
           return await pump(producer.send(...args))
         } finally {
-          sends.push({ start, end: Date.now() })
+          refreshes.observe()
         }
       },
     },
@@ -120,10 +139,12 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       // Quiet intervals have no outstanding sends or intermediate observations.
       jest.advanceTimersByTime(ms)
       await jest.advanceTimersByTimeAsync(0)
+      refreshes.observe()
     },
   })
   try {
     await pump(producer.connect())
+    refreshes.observe()
     const startedAt = Date.now()
     let outcome
     try {
@@ -159,9 +180,8 @@ const healthyIdle = async ({ metadataMaxAge, duration = 0 } = {}) => {
       // Metadata is refreshed lazily by the first send after expiry, so which reading of a cycle
       // shows the expansion follows from where the expiry falls in the cycle and is not asserted.
       expect(expansion.length).toBeGreaterThan(0)
-      expect(metadataRequests).toBeGreaterThanOrEqual(
-        1 + refreshesAfterFirstSend(sends, metadataMaxAge ?? DEFAULT_METADATA_MAX_AGE)
-      )
+      // The expansion needs a refresh after the cold start, so at least two requests were written.
+      expect(metadataRequests).toBeGreaterThanOrEqual(Math.max(2, 1 + refreshes.forced()))
     }
     for (let index = 0; index < readings.length; index += 5) {
       const [warmup, warmIdle, before, idle, reopened] = readings.slice(index, index + 5)
