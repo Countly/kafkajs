@@ -76,8 +76,9 @@ const composeGuards = (first, second) => {
 
 /**
  * Owns the group coordinator lease for one membership lifecycle; the cluster's coordinator
- * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs, leaves, and offset operations all borrow guarded
- * coordinator operations from this owner rather than caching unfenced raw transports.
+ * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs,
+ * leaves, and offset operations all borrow guarded coordinator operations from this owner rather
+ * than caching unfenced raw transports.
  *
  * Cancelling or aborting an individual waiter rejects only that waiter without releasing the
  * membership's lease or disturbing other waiters or authorized final work (`LeaveGroup`, final

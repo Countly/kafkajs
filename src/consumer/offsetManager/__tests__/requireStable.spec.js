@@ -519,12 +519,15 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
       coordinator.offsetCommit = jest.fn(async () => ({}))
       const pending = run(manager, prepared).catch((error) => error)
       await started
+      const [{ fence: discoveryFence }] = manager.cluster.findGroupCoordinator.mock.calls[0]
       expect(manager.cluster.findGroupCoordinator).toHaveBeenCalledWith(
-        expect.objectContaining({ groupId: GROUP_ID, fence: prepared.fence })
+        expect.objectContaining({ groupId: GROUP_ID })
       )
+      expect(discoveryFence.closed).toBe(false)
       const stopping = new Error('stopping')
       prepared.state.refusal = stopping
       prepared.close(stopping)
+      expect(discoveryFence.closed).toBe(true)
       discovery.release(coordinator)
       expect(await pending).toBe(stopping)
       expect(coordinator[request]).not.toHaveBeenCalled()
@@ -552,10 +555,9 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
     manager.cluster.findGroupCoordinator = jest.fn(async () => coordinator)
     manager.cluster.refreshMetadata = jest.fn(async () => {})
     await expect(manager.seek({ topic: TOPIC, partition: 0, offset: '5' })).rejects.toBeDefined()
-    expect(manager.cluster.findGroupCoordinator).toHaveBeenCalledWith({
-      groupId: GROUP_ID,
-      coordinatorType: 0,
-    })
+    expect(manager.cluster.findGroupCoordinator).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: GROUP_ID, coordinatorType: 0 })
+    )
     expect(manager.cluster.refreshMetadata).toHaveBeenCalledWith()
   })
 

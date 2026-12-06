@@ -529,9 +529,11 @@ module.exports = class ClassicGroupProtocol {
   /**
    * Resolves the group coordinator on the membership's lease. Re-run on every join: the lease's
    * binding is reused while its connection is up, found again when the last request lost it, and
-   * the membership's pending lookup is joined when there is one instead of starting another. With a round, its fence ends this caller's wait, and the
-   * lookup itself when no other caller is left. Offset-manager discovery uses the same path so
-   * a commit restores the coordinator known to membership, including for a later leave.
+   * the membership's pending lookup is joined when there is one instead of starting another. With
+   * a round, its fence ends only this caller's wait: the lookup runs on for the other callers and
+   * for the membership's lease, which is released only when the membership ends. Offset-manager
+   * discovery uses the same path so a commit restores the coordinator known to membership,
+   * including for a later leave.
    * @param {{ fence?: import('../../producer/generation')|import('./interface').ConsumerOperation,
    *   guard?: () => Error|null }} [round] the join's round or an offset operation's fence and
    *   originating guard, checked before publication; absent for an unfenced lookup

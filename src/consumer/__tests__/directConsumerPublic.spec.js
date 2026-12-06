@@ -764,7 +764,9 @@ describe('CommittedOffsetReader over a stub coordinator', () => {
     expect(await reader.read(ENTRIES)).toEqual([
       { topic: TOPIC, partition: 0, offset: '5', metadata: 'm' },
     ])
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: 'g', coordinatorType: 0 })
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: 'g', coordinatorType: 0 })
+    )
   })
 
   test('refuses an answer that omits a requested cell', async () => {

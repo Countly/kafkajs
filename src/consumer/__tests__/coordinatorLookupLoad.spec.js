@@ -207,6 +207,123 @@ describe('Consumer > one coordinator lookup per membership, by protocol', () => 
   })
 })
 
+describe('Consumer > coordinator lookup scopes', () => {
+  const OTHER = { nodeId: 2, isConnected: () => true }
+  const acquire = (cluster) => cluster.acquireCoordinatorLease({ coordinatorType: 0, key: 'g' })
+  const lookupOver = (cluster) => new CoordinatorLookup({ cluster, groupId: 'g' })
+
+  test('a forced lookup that names the same coordinator keeps the binding in-flight sends hold', async () => {
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => BROKER) })
+    const lease = acquire(cluster)
+    const first = await cluster.resolveCoordinator(lease)
+    const again = await cluster.resolveCoordinator(lease, { force: true })
+
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(again).toBe(first)
+    await expect(
+      cluster.sendToCoordinator(lease, async (broker) => broker, { binding: first })
+    ).resolves.toBe(BROKER)
+  })
+
+  test('a forced lookup that names another coordinator replaces the binding', async () => {
+    const findGroupCoordinator = jest.fn().mockResolvedValueOnce(BROKER).mockResolvedValue(OTHER)
+    const cluster = withCoordinatorLeases({ findGroupCoordinator })
+    const lease = acquire(cluster)
+    const first = await cluster.resolveCoordinator(lease)
+    const again = await cluster.resolveCoordinator(lease, { force: true })
+
+    expect(again).not.toBe(first)
+    expect(again.transport.broker).toBe(OTHER)
+    await expect(
+      cluster.sendToCoordinator(lease, async (broker) => broker, { binding: first })
+    ).rejects.toThrow('no longer current')
+  })
+
+  test('one caller leaving a shared lookup fails only that caller', async () => {
+    const { cluster, calls } = waitingCluster()
+    const lease = acquire(cluster)
+    const leaving = new Generation()
+    const leavingError = new Error('the first caller was fenced out')
+    const first = cluster.resolveCoordinator(lease, { fence: leaving }).catch((error) => error)
+    const second = cluster.resolveCoordinator(lease, { fence: new Generation() })
+    expect(calls).toHaveLength(1)
+
+    leaving.close(leavingError)
+    expect(calls[0].fence.closed).toBe(false)
+    calls[0].resolve(BROKER)
+
+    expect(await first).toBe(leavingError)
+    await expect(second).resolves.toMatchObject({ transport: { broker: BROKER } })
+  })
+
+  test('the lookup ends when its last caller has left', async () => {
+    const { cluster, calls } = waitingCluster()
+    const lease = acquire(cluster)
+    const fences = [new Generation(), new Generation()]
+    const errors = [new Error('first fenced out'), new Error('second fenced out')]
+    const callers = fences.map((fence) =>
+      cluster.resolveCoordinator(lease, { fence }).catch((error) => error)
+    )
+
+    fences[0].close(errors[0])
+    expect(calls[0].fence.closed).toBe(false)
+    fences[1].close(errors[1])
+    expect(calls[0].fence.closed).toBe(true)
+    expect(await Promise.all(callers)).toEqual(errors)
+  })
+
+  test('releaseUnfenced fails the unfenced waiters and leaves the fenced ones and the lease', async () => {
+    const { cluster, calls } = waitingCluster()
+    const lookup = lookupOver(cluster)
+    const stopping = new Error('the membership is stopping')
+    const unfenced = lookup.resolve().catch((error) => error)
+    const fenced = lookup.resolve({ fence: new Generation() })
+    expect(calls).toHaveLength(1)
+
+    lookup.releaseUnfenced(stopping)
+    expect(calls[0].fence.closed).toBe(false)
+    expect(lookup.lease).not.toBeNull()
+    calls[0].resolve(BROKER)
+
+    expect(await unfenced).toBe(stopping)
+    await expect(fenced).resolves.toMatchObject({ transport: { broker: BROKER } })
+    expect(lookup.lease).not.toBeNull()
+  })
+
+  test('retire fails the waiters, releases the lease at once and starts no work', async () => {
+    const { cluster, calls } = waitingCluster()
+    const lookup = lookupOver(cluster)
+    const closing = new Error('the membership was closed')
+    const work = jest.fn(async (broker) => broker)
+    const unfenced = lookup.resolve().catch((error) => error)
+    const fenced = lookup.send(work, { fence: new Generation() }).catch((error) => error)
+    const { lease } = lookup
+    expect(lookup.hasInFlight).toBe(true)
+
+    lookup.retire(closing)
+    expect(lease.active).toBe(false)
+    expect(lookup.released).toBe(true)
+    calls[0].resolve(BROKER)
+
+    expect(await unfenced).toBe(closing)
+    expect((await fenced).message).toMatch('no longer active')
+    expect(work).not.toHaveBeenCalled()
+    expect(lookup.hasInFlight).toBe(false)
+  })
+
+  test('a retired membership refuses the next caller without acquiring a lease', async () => {
+    const { cluster } = waitingCluster()
+    const acquired = jest.spyOn(cluster, 'acquireCoordinatorLease')
+    const lookup = lookupOver(cluster)
+    const closing = new Error('the membership was closed')
+
+    lookup.retire(closing)
+
+    await expect(lookup.resolve()).rejects.toBe(closing)
+    expect(acquired).not.toHaveBeenCalled()
+  })
+})
+
 jest.setTimeout(30000)
 
 const BOUND_MS = 600

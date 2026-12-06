@@ -1,3 +1,4 @@
+const Generation = require('../src/producer/generation')
 const { KafkaJSConnectionError } = require('../src/errors')
 
 /**
@@ -9,10 +10,13 @@ const { KafkaJSConnectionError } = require('../src/errors')
  *   and its binding, and a released lease refuses every later call
  * - `resolveCoordinator` keeps the slot's binding while it is not invalidated and its broker is
  *   not retired and is connected (a broker without `isConnected` counts as connected); otherwise,
- *   or with `force`,
- *   it runs one discovery, shared by concurrent unforced callers: a call of the spec's scripted
- *   `cluster.findGroupCoordinator({ groupId, coordinatorType, fence? })`, whose broker becomes
- *   the binding's
+ *   or with `force`, it runs one discovery, shared by concurrent unforced callers: a call of the
+ *   spec's scripted `cluster.findGroupCoordinator({ groupId, coordinatorType, fence })`, whose
+ *   broker becomes the binding's, except that a discovery naming the broker the slot's binding
+ *   already uses keeps that binding, as the registry does for the same destination
+ * - a discovery has its own `fence`, passed to `findGroupCoordinator`: it closes only when the
+ *   last caller waiting on the discovery has left, so one caller's closed fence ends that caller's
+ *   wait and never fails the callers that joined it
  * - `sendToCoordinator` checks the caller's `fence` and `guard` before the work, and writes only
  *   while the binding it was given is still the slot's, otherwise rejecting with the retriable
  *   `KafkaJSConnectionError` the registry's guard raises
@@ -38,22 +42,71 @@ const withCoordinatorLeases = (cluster) => {
     return typeof broker?.isConnected !== 'function' || broker.isConnected()
   }
 
-  const discover = async (slot, fence) => {
-    const broker = await cluster.findGroupCoordinator({
-      groupId: slot.key,
-      coordinatorType: slot.coordinatorType,
-      ...(fence ? { fence } : {}),
+  /**
+   * Starts one discovery on `slot`, under a fence of its own.
+   * @param {object} slot the slot to discover for
+   * @returns {{ scope: Generation, waiters: number, settled: boolean, promise: Promise<object> }}
+   *   the discovery; `promise` settles with the slot's binding
+   */
+  const discover = (slot) => {
+    const discovery = { scope: new Generation(), waiters: 0, settled: false, promise: null }
+    discovery.promise = (async () => {
+      const broker = await cluster.findGroupCoordinator({
+        groupId: slot.key,
+        coordinatorType: slot.coordinatorType,
+        fence: discovery.scope,
+      })
+      const { binding: existing } = slot
+      if (!slot.closed && existing?.transport.broker === broker && !broker?.retired) {
+        return existing
+      }
+      const binding = { slot, transport: { broker } }
+      if (!slot.closed) slot.binding = binding
+      return binding
+    })().finally(() => {
+      discovery.settled = true
+      if (slot.discovery === discovery) slot.discovery = null
     })
-    const binding = { slot, transport: { broker } }
-    if (!slot.closed) slot.binding = binding
-    return binding
+    return discovery
+  }
+
+  /**
+   * Waits for `discovery` as one of its callers. The discovery's fence closes when the last caller
+   * has left before it settled; a caller whose own `fence` closed fails with that fence's error.
+   * @param {object} discovery a discovery from `discover`
+   * @param {Generation} [fence] the caller's fence
+   * @returns {Promise<object>} the slot's binding
+   */
+  const joinDiscovery = async (discovery, fence) => {
+    discovery.waiters += 1
+    let left = false
+    const leave = () => {
+      if (left) return
+      left = true
+      discovery.waiters -= 1
+      if (discovery.waiters === 0 && !discovery.settled) {
+        discovery.scope.close(
+          fence?.error ?? new KafkaJSConnectionError('Coordinator discovery was abandoned')
+        )
+      }
+    }
+    const unregister = fence?.register?.(leave)
+    try {
+      return await discovery.promise
+    } catch (error) {
+      fence?.check?.()
+      throw error
+    } finally {
+      unregister?.()
+      leave()
+    }
   }
 
   cluster.acquireCoordinatorLease = ({ coordinatorType = 0, key }) => {
     const slotKey = `${coordinatorType}:${key}`
     let slot = slots.get(slotKey)
     if (!slot) {
-      slot = { slotKey, coordinatorType, key, leases: new Set(), binding: null, pending: null }
+      slot = { slotKey, coordinatorType, key, leases: new Set(), binding: null, discovery: null }
       slots.set(slotKey, slot)
     }
     const lease = {
@@ -81,16 +134,8 @@ const withCoordinatorLeases = (cluster) => {
     assertActive(lease, fence, guard)
     const { slot } = lease
     if (!force && slot.binding && usable(slot.binding)) return slot.binding
-    let pending
-    if (force || !slot.pending) {
-      pending = discover(slot, fence).finally(() => {
-        if (slot.pending === pending) slot.pending = null
-      })
-      slot.pending = pending
-    } else {
-      pending = slot.pending
-    }
-    const binding = await pending
+    if (force || !slot.discovery) slot.discovery = discover(slot)
+    const binding = await joinDiscovery(slot.discovery, fence)
     assertActive(lease, fence, guard)
     return binding
   }
