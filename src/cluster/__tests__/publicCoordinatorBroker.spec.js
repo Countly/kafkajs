@@ -5,12 +5,107 @@ const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { KafkaJSConnectionError, KafkaJSGroupCoordinatorNotFound } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
+const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
 
 const GROUP_G = 'group-G'
 const GROUP_H = 'group-H'
 const GROUP_AUTHORIZATION_FAILED = 30
 const HOST = '127.0.0.1'
+
+/** The public request methods of Broker, as the facade must expose them. */
+const BROKER_REQUESTS = [
+  'metadata',
+  'describeTopicPartitions',
+  'produce',
+  'fetch',
+  'apiVersions',
+  'heartbeat',
+  'shareGroupHeartbeat',
+  'shareGroupDescribe',
+  'shareFetch',
+  'shareAcknowledge',
+  'describeShareGroupOffsets',
+  'alterShareGroupOffsets',
+  'deleteShareGroupOffsets',
+  'consumerGroupHeartbeat',
+  'findGroupCoordinator',
+  'joinGroup',
+  'leaveGroup',
+  'syncGroup',
+  'listOffsets',
+  'offsetForLeaderEpoch',
+  'offsetCommit',
+  'offsetFetch',
+  'offsetDelete',
+  'describeGroups',
+  'consumerGroupDescribe',
+  'createTopics',
+  'createPartitions',
+  'deleteTopics',
+  'describeConfigs',
+  'alterConfigs',
+  'incrementalAlterConfigs',
+  'describeProducers',
+  'describeTransactions',
+  'writeTxnMarkers',
+  'listTransactions',
+  'electLeaders',
+  'updateFeatures',
+  'unregisterController',
+  'describeCluster',
+  'listConfigResources',
+  'initProducerId',
+  'addPartitionsToTxn',
+  'addOffsetsToTxn',
+  'txnOffsetCommit',
+  'endTxn',
+  'listGroups',
+  'deleteGroups',
+  'deleteRecords',
+  'createAcls',
+  'describeAcls',
+  'deleteAcls',
+  'alterPartitionReassignments',
+  'listPartitionReassignments',
+  'describeLogDirs',
+  'alterReplicaLogDirs',
+  'describeClientQuotas',
+  'alterClientQuotas',
+  'describeUserScramCredentials',
+  'alterUserScramCredentials',
+  'createDelegationToken',
+  'renewDelegationToken',
+  'expireDelegationToken',
+  'describeDelegationToken',
+]
+
+/** Group, share-group and transaction requests, sent on the coordinator transport. */
+const COORDINATOR_ROUTED = [
+  'apiVersions',
+  'heartbeat',
+  'joinGroup',
+  'syncGroup',
+  'leaveGroup',
+  'offsetCommit',
+  'offsetFetch',
+  'offsetDelete',
+  'describeGroups',
+  'deleteGroups',
+  'consumerGroupHeartbeat',
+  'consumerGroupDescribe',
+  'shareGroupHeartbeat',
+  'shareGroupDescribe',
+  'describeShareGroupOffsets',
+  'alterShareGroupOffsets',
+  'deleteShareGroupOffsets',
+  'initProducerId',
+  'addPartitionsToTxn',
+  'addOffsetsToTxn',
+  'txnOffsetCommit',
+  'endTxn',
+  'describeTransactions',
+]
 
 const flushMicrotasks = async (turns = 6) => {
   for (let i = 0; i < turns; i += 1) {
@@ -87,6 +182,8 @@ const heartbeatOf = (scripted, groupId) =>
     .filter(({ api, fields }) => api === 'Heartbeat' && fields.groupId === groupId)
     .pop()
 
+const requestsOf = (scripted, name) => scripted.requests().filter(({ api }) => api === name)
+
 describe('Cluster > public coordinator Broker', () => {
   const clusters = []
 
@@ -154,17 +251,125 @@ describe('Cluster > public coordinator Broker', () => {
     for (let i = 0; i < 2000; i += 1) {
       lookups.push(await cluster.findGroupCoordinator({ groupId: `assigner-${i}` }))
     }
+    const farDials = () => scripted.socketsOpenedTo({ host: HOST, port: 9093 })
+    const farDialsBefore = farDials()
     for (let i = 0; i < 5; i += 1) {
       lookups.push(await cluster.findGroupCoordinator({ groupId: `far-${i}` }))
     }
     await flushMicrotasks()
 
+    expect(farDials()).toBe(farDialsBefore + 5)
     expect(lookups.every((broker) => !broker.isConnected())).toBe(true)
     expect([...registry.slots.keys()]).toEqual([`${COORDINATOR_TYPES.GROUP}:${GROUP_H}`])
     expect([...registry.transports.values()]).toEqual([bindingH.transport])
     expect(registry.draining.size).toBe(0)
     expect(cluster.brokerPool.getNodeIds().sort()).toEqual(['1', '2'])
+
+    // A request on an unconnected result discovers again and sets up its own short-lived socket.
+    const lookupsBefore = requestsOf(scripted, 'FindCoordinator').length
+    await lookups.at(-1).heartbeat({ groupId: 'far-4', groupGenerationId: 1, memberId: 'f' })
+    await flushMicrotasks()
+    expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(lookupsBefore + 1)
+    expect(farDials()).toBe(farDialsBefore + 6)
+    expect([...registry.transports.values()]).toEqual([bindingH.transport])
   }, 120000)
+
+  test.each([
+    ['NOT_COORDINATOR', 16],
+    ['COORDINATOR_NOT_AVAILABLE', 15],
+  ])(
+    'a lookup, request, lookup loop recovers after %s while an idle owner still holds the old coordinator',
+    async (_name, errorCode) => {
+      let destination = { nodeId: 1, port: 9092 }
+      const { scripted, cluster } = await start(() => destination)
+      scripted.answer('OffsetFetch', ({ groupId }, record) => ({
+        groupId,
+        errorCode: record.node === 1 ? errorCode : 0,
+        topics:
+          record.node === 1
+            ? []
+            : [
+                {
+                  topic: TOPIC,
+                  partitions: [
+                    { partition: 0, offset: '5', leaderEpoch: -1, metadata: null, errorCode: 0 },
+                  ],
+                },
+              ],
+      }))
+      const fetchOffsets = (broker) =>
+        broker.offsetFetch({
+          groupId: GROUP_G,
+          topics: [{ topic: TOPIC, partitions: [{ partition: 0 }] }],
+        })
+
+      const idle = cluster.acquireCoordinatorLease({ key: GROUP_G })
+      const held = await cluster.resolveCoordinator(idle)
+      const first = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+      expect(first).toMatchObject({ nodeId: 1, port: 9092 })
+
+      destination = { nodeId: 2, port: 9093 }
+      await expect(fetchOffsets(first)).rejects.toMatchObject({ code: errorCode })
+      expect(held.active).toBe(false)
+
+      const lookupsBefore = requestsOf(scripted, 'FindCoordinator').length
+      const second = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+      expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(lookupsBefore + 1)
+      expect(second).toMatchObject({ nodeId: 2, port: 9093 })
+
+      const offsets = await fetchOffsets(second)
+      expect(requestsOf(scripted, 'OffsetFetch').pop()).toMatchObject({ node: 2 })
+      expect(offsets.responses[0].partitions[0]).toMatchObject({ partition: 0, offset: '5' })
+      idle.release()
+    }
+  )
+
+  test('a connection error on a coordinator request drops the binding and the next request discovers again', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 9092 }))
+    const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    await saved.connect()
+    const bound = registry.currentBinding({ key: GROUP_G })
+    const heartbeat = () =>
+      saved.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'g' })
+
+    const gate = scripted.schedule.hold({ api: 'Heartbeat' })
+    const failing = heartbeat()
+    await gate.arrived()
+    gate.fail(Object.assign(new Error('Connection reset'), { code: 'ECONNRESET' }))
+    const error = await failing.catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(bound.active).toBe(false)
+    expect(registry.currentBinding({ key: GROUP_G })).toBeNull()
+
+    const lookupsBefore = requestsOf(scripted, 'FindCoordinator').length
+    await heartbeat()
+    expect(requestsOf(scripted, 'FindCoordinator')).toHaveLength(lookupsBefore + 1)
+    expect(registry.currentBinding({ key: GROUP_G })).not.toBe(bound)
+    expect(saved.isConnected()).toBe(true)
+    await saved.disconnect()
+    expect(registry.slots.size).toBe(0)
+  })
+
+  test('a failed connect() releases the lease it took, and a later connect() succeeds', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 2, port: 9093 }))
+    const saved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    await flushMicrotasks()
+    scripted.down(2)
+
+    const error = await saved.connect().catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(saved.isConnected()).toBe(false)
+    expect(registry.slots.size).toBe(0)
+    expect(registry.transports.size).toBe(0)
+
+    scripted.up(2)
+    await saved.connect()
+    expect(saved.isConnected()).toBe(true)
+    await saved.disconnect()
+    expect(registry.slots.size).toBe(0)
+  })
 
   test('direct ordinary requests go to the listed ordinary broker or a short-lived connection to an unlisted one, and return raw Metadata', async () => {
     let destination = { nodeId: 1, port: 9092 }
@@ -231,22 +436,101 @@ describe('Cluster > public coordinator Broker', () => {
     expect(scripted.requests()).toHaveLength(written)
   })
 
-  test('exposes every request method of Broker, group and transaction requests on the coordinator route', () => {
-    const brokerMethods = Object.getOwnPropertyNames(Broker.prototype).filter(
-      (name) => typeof Object.getOwnPropertyDescriptor(Broker.prototype, name).value === 'function'
-    )
-    for (const name of CoordinatorBroker.requestMethods()) {
+  test('a listed node id whose answered port changed is reached on a short-lived connection, not the ordinary broker', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 19092 }))
+    const moved = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    expect(moved).toMatchObject({ nodeId: 1, port: 19092 })
+    const ordinarySend = jest.spyOn(cluster.brokerPool.brokers[1], 'metadata')
+
+    await moved.metadata([])
+
+    expect(ordinarySend).not.toHaveBeenCalled()
+    expect(requestsOf(scripted, 'Metadata').pop()).toMatchObject({ node: 101 })
+    await flushMicrotasks()
+    expect(registry.transports.size).toBe(0)
+    expect(cluster.brokerPool.brokers[1].connectionPool.port).toBe(9092)
+  })
+
+  test('produce and fetch on an unlisted coordinator each use their own short-lived connection', async () => {
+    const { scripted, cluster, registry } = await start(() => ({ nodeId: 101, port: 19092 }))
+    scripted.answer('Produce', ({ topics }) => ({
+      responses: topics.map(({ partitions, ...key }) => ({
+        ...key,
+        partitions: partitions.map(({ partition }) => ({
+          partition,
+          errorCode: 0,
+          baseOffset: '7',
+          logAppendTime: '-1',
+          logStartOffset: '0',
+          leader: null,
+        })),
+      })),
+      nodeEndpoints: [],
+    }))
+    scripted.answer('Fetch', ({ topics }) => ({
+      partitions: topics[0].partitions.map(({ partition }) => ({
+        partition,
+        errorCode: 0,
+        records: false,
+      })),
+    }))
+    const topicIds = new Map([[TOPIC, TOPIC_ID]])
+    const unlisted = await cluster.findGroupCoordinator({ groupId: GROUP_G })
+    await flushMicrotasks()
+    const dials = () => scripted.socketsOpenedTo({ host: HOST, port: 19092 })
+    const dialsBefore = dials()
+
+    const produced = await unlisted.produce({
+      topicData: [{ topic: TOPIC, partitions: [{ partition: 0, messages: [{ value: 'v' }] }] }],
+      topicIds,
+    })
+    await flushMicrotasks()
+    const fetched = await unlisted.fetch({
+      maxWaitTime: 100,
+      minBytes: 1,
+      maxBytes: 1024,
+      topicIds,
+      topics: [{ topic: TOPIC, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1024 }] }],
+    })
+    await flushMicrotasks()
+
+    expect(requestsOf(scripted, 'Produce').pop()).toMatchObject({ node: 101 })
+    expect(requestsOf(scripted, 'Fetch').pop()).toMatchObject({ node: 101 })
+    expect(produced).toBeDefined()
+    expect(fetched.responses[0].topicName).toBe(TOPIC)
+    expect(dials()).toBe(dialsBefore + 2)
+    expect(registry.transports.size).toBe(0)
+    expect(registry.draining.size).toBe(0)
+    expect(cluster.brokerPool.hasNode(101)).toBe(false)
+  })
+
+  test('exposes exactly the public request methods of Broker, each on its pinned route', async () => {
+    const brokerMethods = Object.getOwnPropertyNames(Broker.prototype)
+    for (const name of BROKER_REQUESTS) {
       expect(brokerMethods).toContain(name)
-      expect(typeof CoordinatorBroker.prototype[name]).toBe('function')
+      expect(Object.prototype.hasOwnProperty.call(CoordinatorBroker.prototype, name)).toBe(true)
     }
-    for (const name of CoordinatorBroker.COORDINATOR_REQUESTS) {
-      expect(CoordinatorBroker.requestMethods()).toContain(name)
+    expect([...CoordinatorBroker.requestMethods()].sort()).toEqual([...BROKER_REQUESTS].sort())
+
+    const coordinator = jest
+      .spyOn(CoordinatorBroker.prototype, 'coordinatorRequest')
+      .mockResolvedValue('coordinator')
+    const ordinary = jest
+      .spyOn(CoordinatorBroker.prototype, 'ordinaryRequest')
+      .mockResolvedValue('ordinary')
+    const facade = Object.create(CoordinatorBroker.prototype)
+    for (const name of BROKER_REQUESTS) {
+      const expected = COORDINATOR_ROUTED.includes(name) ? 'coordinator' : 'ordinary'
+      await expect(facade[name]({ marker: name })).resolves.toBe(expected)
     }
-    expect(CoordinatorBroker.requestMethods()).toEqual(
-      expect.arrayContaining(['metadata', 'fetch', 'produce', 'listOffsets', 'describeConfigs'])
-    )
-    for (const name of ['connect', 'disconnect', 'isConnected']) {
-      expect(typeof CoordinatorBroker.prototype[name]).toBe('function')
+    expect(coordinator).toHaveBeenCalledWith('describeTransactions', [
+      { marker: 'describeTransactions' },
+    ])
+    expect(coordinator).toHaveBeenCalledWith('offsetDelete', [{ marker: 'offsetDelete' }])
+    for (const name of ['shareFetch', 'shareAcknowledge', 'findGroupCoordinator']) {
+      expect(ordinary).toHaveBeenCalledWith(name, [{ marker: name }])
     }
+    expect(coordinator).toHaveBeenCalledTimes(COORDINATOR_ROUTED.length)
+    expect(ordinary).toHaveBeenCalledTimes(BROKER_REQUESTS.length - COORDINATOR_ROUTED.length)
   })
 })

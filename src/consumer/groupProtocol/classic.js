@@ -13,10 +13,8 @@ const {
   KafkaJSError,
   KafkaJSNonRetriableError,
   KafkaJSPartialMessageError,
-  KafkaJSConnectionError,
-  KafkaJSRequestTimeoutError,
-  isStaleCoordinator,
 } = require('../../errors')
+const losesCoordinator = require('../../cluster/coordinatorLoss')
 const {
   events: { HEARTBEAT },
 } = require('../instrumentationEvents')
@@ -42,19 +40,6 @@ const PROTOCOL_TYPE = 'consumer'
  * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
  */
 const LEAVE_REASON = 'the consumer is being closed'
-
-/**
- * Whether a heartbeat error leaves the cached coordinator unusable: the connection to it failed,
- * closed or timed out, or it answered that it is not, or not yet, the coordinator. The Java client
- * marks its coordinator unknown on the same errors and looks it up before the next heartbeat.
- * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
- * @param {Error} error
- * @returns {boolean}
- */
-const losesCoordinator = (error) =>
-  error instanceof KafkaJSConnectionError ||
-  error instanceof KafkaJSRequestTimeoutError ||
-  isStaleCoordinator(error)
 
 /** Maximum valid JavaScript array length (2^32 - 1). */
 const MAX_ARRAY_LENGTH = 0xffffffff

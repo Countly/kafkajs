@@ -1,7 +1,11 @@
 const Cluster = require('../index')
 const Broker = require('../../broker')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
-const { KafkaJSConnectionError, KafkaJSProtocolError } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSNumberOfRetriesExceeded,
+  KafkaJSProtocolError,
+} = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { newLogger } = require('testHelpers')
@@ -124,8 +128,9 @@ describe('Cluster > findGroupCoordinator', () => {
     expect(cluster.brokerPool.getNodeIds().sort()).toEqual(['1', '2'])
   })
 
-  test('retries a refused coordinator setup under the client retry policy', async () => {
+  test('retries a refused coordinator setup under the client retry policy, one setup try per attempt', async () => {
     const cluster = await start({ retries: 1 })
+    const dialsBefore = scripted.socketsOpenedTo({ host: HOST, port: 9093 })
     scripted.down(2)
     let answers = 0
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
@@ -143,6 +148,22 @@ describe('Cluster > findGroupCoordinator', () => {
 
     expect(broker).toMatchObject({ nodeId: 2, port: 9093 })
     expect(findCoordinatorRequests()).toHaveLength(2)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(dialsBefore + 2)
+  })
+
+  test('a coordinator that stays refused spends the retries with one FindCoordinator and one setup try each', async () => {
+    const cluster = await start({ retries: 2 })
+    const dialsBefore = scripted.socketsOpenedTo({ host: HOST, port: 9093 })
+    scripted.down(2)
+
+    const error = await cluster.findGroupCoordinator({ groupId: GROUP }).catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(error.retryCount).toBe(2)
+    expect(findCoordinatorRequests()).toHaveLength(3)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(dialsBefore + 3)
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+    expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
 
   test('a failing close after ILLEGAL_SASL_STATE on coordinator setup leaves the SASL failure as the outcome', async () => {

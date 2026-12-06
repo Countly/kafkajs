@@ -25,6 +25,7 @@ const { newLogger } = require('testHelpers')
 
 const GROUP = 'lease-group'
 const COORDINATOR_LOAD_IN_PROGRESS = 14
+const COORDINATOR_NOT_AVAILABLE = 15
 const NOT_COORDINATOR = 16
 const UNKNOWN_MEMBER_ID = 25
 const GROUP_AUTHORIZATION_FAILED = 30
@@ -682,6 +683,70 @@ describe('Consumer > coordinator membership lease', () => {
     lookup.release()
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
+  })
+
+  test('A consumer-protocol heartbeat discovers its coordinator with FindCoordinator retries no more than the heartbeat backoff cap apart', async () => {
+    enableFakeTimers()
+    const scripted = consumerProtocolScript(
+      createScriptedCluster({ nodes: [NODES[0]], profile: 'consumer' }),
+      { coordinator: 1, batches: 0, heartbeatIntervalMs: 50 }
+    )
+    scriptedClusters.push(scripted)
+    const askedAt = []
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      askedAt.push(Date.now())
+      const available = askedAt.length > 4
+      return {
+        coordinators: [
+          {
+            key: coordinatorKeys[0],
+            nodeId: available ? 1 : -1,
+            host: available ? '127.0.0.1' : '',
+            port: available ? 9092 : -1,
+            errorCode: available ? 0 : COORDINATOR_NOT_AVAILABLE,
+            errorMessage: null,
+          },
+        ],
+      }
+    })
+    const retry = {
+      retries: 6,
+      initialRetryTime: 300,
+      maxRetryTime: 30000,
+      factor: 0,
+      multiplier: 2,
+    }
+    const cluster = createTestCluster({ scripted, retry })
+    clusters.push(cluster)
+    await drive(cluster.connect(), 'cluster connect')
+    await drive(cluster.refreshMetadata(), 'initial metadata')
+
+    const lookup = new CoordinatorLookup({ cluster, groupId: GROUP })
+    const protocol = new ConsumerGroupProtocol({
+      cluster,
+      groupId: GROUP,
+      rebalanceTimeout: 10000,
+      topics: [TOPIC],
+      ownership: new GroupOwnership(),
+      coordinatorLookup: lookup,
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+      logger: newLogger(),
+      retry,
+    })
+    expect(protocol.backoff.maxRetryTime).toBe(1000)
+
+    protocol.transitionTo('JOINING')
+    await drive(protocol.sendHeartbeat({ sendAllFields: true }), 'join heartbeat after discovery')
+
+    expect(protocol.memberEpoch).toBe(1)
+    expect(askedAt).toHaveLength(5)
+    const gaps = askedAt.slice(1).map((at, i) => at - askedAt[i])
+    expect(gaps[0]).toBeGreaterThanOrEqual(300)
+    expect(Math.max(...gaps)).toBeGreaterThanOrEqual(1000)
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(1000 + 10)
+
+    lookup.release()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
   })
 
   test('Consumer stop and restart release the previous membership lease after authorized final work', async () => {

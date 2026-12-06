@@ -328,8 +328,9 @@ module.exports = class CoordinatorRegistry {
    * @param {boolean} [options.force=false]
    * @param {import('../producer/generation')} [options.fence]
    * @param {() => Error|null} [options.guard]
-   * @param {number} [options.maxRetryTime] caps the discovery backoff of an attempt this call
-   *   starts (a call that joins a running attempt keeps that attempt's pacing)
+   * @param {number} [options.maxRetryTime] caps the discovery backoff of the attempt this call
+   *   starts or joins: a joined attempt's later waits, and a wait already running, end no later
+   *   than this many milliseconds after they began
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
   async resolve(lease, { force = false, fence, guard, maxRetryTime } = {}) {
@@ -354,6 +355,7 @@ module.exports = class CoordinatorRegistry {
           ? slot.pendingAttempt
           : null
       if (inflight) {
+        this.capBackoff(inflight, maxRetryTime)
         return await this.waitForAttempt(inflight, {
           lease,
           fence,
@@ -375,6 +377,8 @@ module.exports = class CoordinatorRegistry {
       supersededBy: null,
       activeProbe: null,
       delayCancelers: new Set(),
+      backoffCap: maxRetryTime ?? Infinity,
+      runningDelays: new Set(),
       retrier: this.discoveryRetrier(maxRetryTime),
       promise: null,
     }
@@ -722,20 +726,33 @@ module.exports = class CoordinatorRegistry {
             return
           }
           let settled = false
-          const cancel = (error) => {
-            if (settled) return
+          let duration = Math.min(ms, attempt.backoffCap)
+          const startedAt = performance.now()
+          const finish = () => {
             settled = true
             clearTimeout(timer)
             attempt.delayCancelers.delete(cancel)
+            attempt.runningDelays.delete(shorten)
+          }
+          const cancel = (error) => {
+            if (settled) return
+            finish()
             reject(error)
           }
-          const timer = setTimeout(() => {
+          const fire = () => {
             if (settled) return
-            settled = true
-            attempt.delayCancelers.delete(cancel)
+            finish()
             resolve()
-          }, ms)
+          }
+          const shorten = (cap) => {
+            if (settled || cap >= duration) return
+            duration = cap
+            clearTimeout(timer)
+            timer = setTimeout(fire, Math.max(0, startedAt + cap - performance.now()))
+          }
+          let timer = setTimeout(fire, duration)
           attempt.delayCancelers.add(cancel)
+          attempt.runningDelays.add(shorten)
         }),
     }
 
@@ -1123,7 +1140,9 @@ module.exports = class CoordinatorRegistry {
   /**
    * The retrier of one discovery attempt: the client's retry policy, with its backoff capped at
    * `maxRetryTime` when the starting caller paces its own retries (the consumer-protocol
-   * heartbeat, as Java caps FindCoordinator retries at `retry.backoff.max.ms`).
+   * heartbeat, as Java caps FindCoordinator retries at `retry.backoff.max.ms`). A capped retrier
+   * is built directly, not through the admin `retrierOf`, so it ignores any admin deadline scope:
+   * admin callers must not pass `maxRetryTime`.
    * @private
    * @param {number} [maxRetryTime]
    * @returns {Function} retrier
@@ -1141,6 +1160,21 @@ module.exports = class CoordinatorRegistry {
         cap
       ),
     })
+  }
+
+  /**
+   * Tightens the backoff of a running discovery attempt for a joining caller that paces its own
+   * retries: later waits are capped at `maxRetryTime`, and a running wait ends no later than
+   * `maxRetryTime` after it began. A looser or absent cap changes nothing.
+   * @private
+   * @param {object} attempt
+   * @param {number} [maxRetryTime]
+   * @returns {void}
+   */
+  capBackoff(attempt, maxRetryTime) {
+    if (maxRetryTime == null || maxRetryTime >= attempt.backoffCap) return
+    attempt.backoffCap = maxRetryTime
+    for (const shorten of attempt.runningDelays) shorten(maxRetryTime)
   }
 
   /**

@@ -1,5 +1,6 @@
 const Broker = require('../broker')
-const { KafkaJSConnectionError, KafkaJSRequestTimeoutError } = require('../errors')
+const { KafkaJSConnectionError } = require('../errors')
+const losesCoordinator = require('./coordinatorLoss')
 
 /** Broker methods that are transport plumbing, not requests a caller sends. */
 const INTERNAL = new Set([
@@ -159,8 +160,9 @@ class CoordinatorBroker {
 
   /**
    * Sends one group or transaction request on the key's coordinator transport under a lease held
-   * for this call. A connection failure or timeout drops the binding so the next call discovers
-   * again.
+   * for this call. An error that loses the coordinator (connection failure, timeout,
+   * NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE) drops the binding for every owner of the key, so
+   * the next call or lookup discovers again.
    * @param {string} name Broker method
    * @param {any[]} args
    * @returns {Promise<any>} the method's result
@@ -179,12 +181,7 @@ class CoordinatorBroker {
         return broker[name](...args)
       })
     } catch (error) {
-      if (
-        used &&
-        (error instanceof KafkaJSConnectionError || error instanceof KafkaJSRequestTimeoutError)
-      ) {
-        this.#registry.invalidateBinding(lease, used, error)
-      }
+      if (used && losesCoordinator(error)) this.#registry.invalidateBinding(lease, used, error)
       throw error
     } finally {
       lease.release()
@@ -201,11 +198,11 @@ class CoordinatorBroker {
   async ordinaryRequest(name, args) {
     this.#assertCurrent()
     const { nodeId, host, port } = this
-    const listed = this.#cluster.brokerPool.brokers[nodeId]
-    const pool = listed?.connectionPool
-    if (pool && pool.host === host && pool.port === port) {
+    const sameAddress = (broker) =>
+      broker?.connectionPool?.host === host && broker.connectionPool.port === port
+    if (sameAddress(this.#cluster.brokerPool.brokers[nodeId])) {
       const broker = await this.#cluster.findBroker({ nodeId })
-      return await broker[name](...args)
+      if (sameAddress(broker)) return await broker[name](...args)
     }
 
     const direct = this.#registry.acquireDirect({ nodeId, host, port })

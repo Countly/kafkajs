@@ -1802,6 +1802,27 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   in "A fetch error on one partition no longer discards the whole response or rejoins the group."
   and "A fetch response's top-level error code is now acted on."
 
+- **`cluster.findGroupCoordinator()` returns a Broker that holds no connection of its own.** In
+  2.2.4 it returned the broker table's own, connected `Broker` for the coordinator's node id and
+  added that node to the table. In 3.0.0 (for a custom partition assigner, or any code that
+  reaches the `Cluster`) it returns a coordinator Broker that belongs to the caller. It has every
+  Broker request method, `nodeId`, `host`, `port`, `finalizedFeatures`, `connect()`,
+  `disconnect()` and `isConnected()`, but it is not `instanceof Broker` and has no `versions` or
+  `brokerAddress`. Group, share-group and transaction requests (`heartbeat`, `joinGroup`,
+  `offsetCommit`, `offsetFetch`, `describeGroups`, `endTxn` and the rest) go to the key's
+  current coordinator. When nothing else in the client holds a connection to it, each such request
+  costs one `FindCoordinator` and one connection that is opened, set up (ApiVersions, SASL) and
+  closed again, and the lookup itself costs the same. An answer of `NOT_COORDINATOR` (16) or
+  `COORDINATOR_NOT_AVAILABLE` (15), a lost connection or a timeout drops the coordinator, so the
+  next request or lookup finds it again; a loop of lookup, request, lookup recovers from a
+  coordinator move as it did in 2.2.4. Other requests (`metadata`, `fetch`, `produce` and the
+  rest) go to the cluster's ordinary connection to that broker, or to a connection opened for the
+  call and closed after it when the broker table does not list the broker at that address. After
+  the cluster disconnects or rebootstraps, every request rejects with `KafkaJSConnectionError`.
+  *What to do:* to send several group requests in a row, call `connect()` once first and
+  `disconnect()` after, so the lookup and setup are paid once; do not test `instanceof Broker`;
+  look the coordinator up again after a disconnect or rebootstrap.
+
 ### TypeScript
 
 The runtime is unchanged by these; they can fail `tsc` on an existing codebase.

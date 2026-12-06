@@ -1,17 +1,8 @@
 const createRetry = require('../retry')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const CoordinatorLookup = require('./coordinatorLookup')
-const {
-  KafkaJSConnectionError,
-  KafkaJSInvariantViolation,
-  KafkaJSRequestTimeoutError,
-  isStaleCoordinator,
-} = require('../errors')
-
-const losesCoordinator = (error) =>
-  error instanceof KafkaJSConnectionError ||
-  error instanceof KafkaJSRequestTimeoutError ||
-  isStaleCoordinator(error)
+const losesCoordinator = require('../cluster/coordinatorLoss')
+const { KafkaJSInvariantViolation, isStaleCoordinator } = require('../errors')
 
 /**
  * Reads a group's committed offsets from its coordinator as an observation: stable reads

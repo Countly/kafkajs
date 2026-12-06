@@ -185,7 +185,8 @@ class CoordinatorLookup {
    * @param {import('../producer/generation')|import('./groupProtocol/interface').ConsumerOperation} [options.fence]
    * @param {() => Error|null} [options.guard]
    * @param {AbortSignal} [options.signal]
-   * @param {number} [options.maxRetryTime] caps the backoff of a discovery this call starts
+   * @param {number} [options.maxRetryTime] caps the backoff of a discovery this call starts or
+   *   joins
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
   async resolve({ force = false, fence, guard, signal, maxRetryTime } = {}) {
