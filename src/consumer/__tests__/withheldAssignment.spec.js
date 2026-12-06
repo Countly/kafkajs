@@ -1665,6 +1665,9 @@ describe('requests queued before their write across a withhold', () => {
     const { group } = await running({ protocol: 'consumer' })
     const membership = group.groupMembership
     const manager = group.rebalanceCoordinator.heartbeatManager
+    // The member may still need a real heartbeat to acknowledge its assignment, so it becomes stable
+    // before background heartbeats are refused.
+    await waitFor(() => membership.state === 'STABLE', 'a stable member')
     // The runner heartbeats on every empty fetch round, and after a failed heartbeat its backoff
     // makes that heartbeat due within milliseconds. Both it and the manager go through
     // `heartbeat()`, so refusing that leaves the explicit `sendHeartbeat` calls below as the only
