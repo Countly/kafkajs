@@ -16,7 +16,7 @@ const handlerContext = require('./handlerContext')
 const RebalanceHooks = require('./rebalanceHooks')
 
 const {
-  events: { FETCH, FETCH_START, START_BATCH_PROCESS, END_BATCH_PROCESS },
+  events: { FETCH, FETCH_START, START_BATCH_PROCESS, END_BATCH_PROCESS, HANDLER_WAIT_EXCEEDED },
 } = require('./instrumentationEvents')
 const createFetchManager = require('./fetchManager')
 const RebalanceCoordinator = require('./rebalanceCoordinator')
@@ -2599,6 +2599,10 @@ module.exports = class Runner extends EventEmitter {
    * was raised has already returned by the time anything awaits this, so the wait cannot be on
    * the caller's own stack.
    *
+   * The wait is unbounded, as in kafkajs 2.2.4. When it outlasts `maxPollInterval` the group has
+   * given up on this member, so the wait warns and emits `HANDLER_WAIT_EXCEEDED` once, then keeps
+   * waiting.
+   *
    * @param {ConsumerOperation} [operation] whose retirement removes this wait's listener
    * @returns {Promise<void>}
    */
@@ -2615,13 +2619,45 @@ module.exports = class Runner extends EventEmitter {
 
     return new Promise((resolve) => {
       let unregister = () => {}
+      const waitedFrom = performance.now()
+      const timer = setTimeout(
+        () => this.reportHandlerWait(performance.now() - waitedFrom),
+        this.pollTimer.deadline()
+      )
+      timer.unref()
       const done = () => {
+        clearTimeout(timer)
         unregister()
         resolve()
       }
       this.once(HANDLERS_IDLE, done)
-      if (operation) unregister = operation.register(() => this.off(HANDLERS_IDLE, done))
+      if (operation) {
+        unregister = operation.register(() => {
+          clearTimeout(timer)
+          this.off(HANDLERS_IDLE, done)
+        })
+      }
     })
+  }
+
+  /**
+   * Warns and emits `HANDLER_WAIT_EXCEEDED` for one wait that outlasted `maxPollInterval`.
+   * @param {number} waitedMs how long the wait has run
+   * @returns {void}
+   */
+  reportHandlerWait(waitedMs) {
+    const payload = {
+      groupId: this.consumerGroup.groupId,
+      memberId: this.consumerGroup.memberId,
+      inFlightHandlers: this.inFlightHandlers,
+      maxPollInterval: this.pollTimer.deadline(),
+      waitedMs,
+    }
+    this.logger.warn(
+      'A handler is still running past maxPollInterval; the stop or rebalance keeps waiting for it',
+      payload
+    )
+    this.instrumentationEmitter.emit(HANDLER_WAIT_EXCEEDED, { ...payload })
   }
 
   /**
