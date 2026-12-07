@@ -20,7 +20,7 @@ const {
   KafkaJSShareGroupsNotSupportedError,
 } = require('../../errors')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 jest.setTimeout(3000)
 
@@ -253,9 +253,14 @@ describe('share administration', () => {
           .filter((r) => r.api === 'ShareGroupDescribe')
           .map((r) => r.fields.groupIds)
       ).toEqual([['a', 'b']])
-      expect(f.cluster.findGroupCoordinator.mock.calls.map(([options]) => options)).toEqual([
-        { groupId: 'a' },
-        { groupId: 'b' },
+      expect(
+        f.cluster.findGroupCoordinator.mock.calls.map(([{ groupId, coordinatorType }]) => ({
+          groupId,
+          coordinatorType,
+        }))
+      ).toEqual([
+        { groupId: 'a', coordinatorType: 0 },
+        { groupId: 'b', coordinatorType: 0 },
       ])
     })
 

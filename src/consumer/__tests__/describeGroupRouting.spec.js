@@ -2,6 +2,7 @@ const createConsumer = require('../index')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 const CGD = '../../protocol/requests/consumerGroupDescribe/fixtures/java/'
 const DG = '../../protocol/requests/describeGroups/fixtures/java/'
@@ -50,12 +51,14 @@ const build = (
       ),
   })
 
-  const cluster = {
-    refreshMetadata: async () => {},
-    findGroupCoordinator: async () => harness.broker,
-    withCoordinatorBroker: (_nodeId, work) => work(harness.broker),
-    onTopicRecreated: () => () => {},
-  }
+  const cluster = withGroupCoordinator(
+    {
+      refreshMetadata: async () => {},
+      withCoordinatorBroker: (_nodeId, work) => work(harness.broker),
+      onTopicRecreated: () => () => {},
+    },
+    harness.broker
+  )
 
   const consumer = createConsumer({
     cluster,
@@ -198,12 +201,14 @@ describe('Consumer > describeGroup > routing', () => {
      */
     const echoing = (groupId, coordinator) =>
       createConsumer({
-        cluster: {
-          refreshMetadata: async () => {},
-          findGroupCoordinator: async () => coordinator,
-          withCoordinatorBroker: (_nodeId, work) => work(coordinator),
-          onTopicRecreated: () => () => {},
-        },
+        cluster: withGroupCoordinator(
+          {
+            refreshMetadata: async () => {},
+            withCoordinatorBroker: (_nodeId, work) => work(coordinator),
+            onTopicRecreated: () => () => {},
+          },
+          coordinator
+        ),
         groupId,
         logger: newLogger(),
         retry: { retries: 1, initialRetryTime: 1, maxRetryTime: 2 },

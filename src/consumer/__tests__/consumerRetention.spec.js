@@ -136,6 +136,7 @@ const Cluster = require('../../cluster')
 const BootstrapResolution = require('../../cluster/bootstrapResolution')
 const GroupRegistry = require('../../cluster/groupRegistry')
 const { ON_DECODED } = require('../../broker/privateOptions')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /**
  * @param {Error|null} [failure] what every OffsetCommit rejects with
@@ -178,10 +179,8 @@ const adminRegistry = (
       return reply
     },
   }
-  // A prototype-only double has no coordinator registry, so it declares no lease API and every
-  // coordinator call takes the lookup and dispatch scripted here.
-  cluster.acquireCoordinatorLease = undefined
-  cluster.findGroupCoordinator = async () => coordinator
+  // A prototype-only double has no coordinator registry, so the lease fixture stands in for it.
+  withGroupCoordinator(cluster, coordinator)
   cluster.brokerPool.withCoordinatorBroker = (_nodeId, work) => work(coordinator)
   const logger = {
     namespace() {

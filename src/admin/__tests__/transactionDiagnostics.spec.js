@@ -8,7 +8,7 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 /** Builds a brokerless public admin. @param {object} [overrides] routes @param {object} [retryOptions] retry @returns {object} fixture @throws {Error} invalid fixture. */
 const fixture = (overrides = {}, retryOptions = retry) => {

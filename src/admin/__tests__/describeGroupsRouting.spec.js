@@ -10,7 +10,7 @@ const Encoder = require('../../protocol/encoder')
 const Decoder = require('../../protocol/decoder')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const {
   KafkaJSConnectionError,
   KafkaJSError,

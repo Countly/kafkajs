@@ -1,6 +1,6 @@
 const createAdmin = require('..')
 const { KafkaJSInvariantViolation, KafkaJSInvalidConfigurationError } = require('../../errors')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
 

@@ -6,7 +6,7 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSTimeout,
 } = require('../../errors')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 

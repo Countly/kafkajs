@@ -3,7 +3,7 @@ const createConsumer = require('../../consumer')
 const createProducer = require('../../producer')
 const { KafkaJSProtocolError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const {
   createCluster,

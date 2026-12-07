@@ -6,7 +6,10 @@ const { KafkaJSProtocolError } = require('../../../errors')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { requests } = require('../../../protocol/requests')
 const { newLogger } = require('testHelpers')
-const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../../testHelpers/coordinatorLeases')
 
 const UNSTABLE_OFFSET_COMMIT = 88
 const STALE_MEMBER_EPOCH = 113
@@ -115,7 +118,7 @@ describe('Consumer > OffsetManager > stable offsets', () => {
     const admin = createAdmin({
       logger: newLogger(),
       retry: { retries: 0 },
-      cluster: { findGroupCoordinator: async () => coordinator },
+      cluster: withGroupCoordinator({}, coordinator),
     })
 
     await admin.fetchOffsets({ groupId: GROUP_ID, topics: [] })

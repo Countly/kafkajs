@@ -1,10 +1,11 @@
 const Generation = require('../src/producer/generation')
-const { KafkaJSConnectionError } = require('../src/errors')
+const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../src/errors')
 
 /**
  * Gives a fake cluster the coordinator lease API a real `Cluster` has - `acquireCoordinatorLease`,
- * `resolveCoordinator`, `sendToCoordinator` and `invalidateCoordinatorBinding` - with the
- * registry's binding semantics over the cluster's own brokers:
+ * `resolveCoordinator`, `sendToCoordinator`, `sendCoordinatorBatch` and
+ * `invalidateCoordinatorBinding` - with the registry's binding semantics over the cluster's own
+ * brokers:
  *
  * - leases of one coordinator type and key share a slot; releasing the last one drops the slot
  *   and its binding, and a released lease refuses every later call
@@ -14,6 +15,9 @@ const { KafkaJSConnectionError } = require('../src/errors')
  *   spec's scripted `cluster.findGroupCoordinator({ groupId, coordinatorType, fence })`, whose
  *   broker becomes the binding's, except that a discovery naming the broker the slot's binding
  *   already uses keeps that binding, as the registry does for the same destination
+ * - one transport per broker object, so keys whose discoveries name the same broker share it and
+ *   can be batched, as keys on one physical destination do; a binding is `active` while it is its
+ *   slot's
  * - a discovery has its own `fence`, passed to `findGroupCoordinator`: it closes only when the
  *   last caller waiting on the discovery has left, so one caller's closed fence ends that caller's
  *   wait and never fails the callers that joined it
@@ -22,6 +26,9 @@ const { KafkaJSConnectionError } = require('../src/errors')
  *   `KafkaJSConnectionError` the registry's guard raises; a `Generation` reply fence (`replyFence`,
  *   by default the `fence`) that closes while the work runs rejects the caller at once with its
  *   error, as the registry does
+ * - `sendCoordinatorBatch` refuses entries on different transports with the registry's
+ *   `KafkaJSNonRetriableError`, then checks and writes as `sendToCoordinator` does for every entry,
+ *   with the `fence` as the reply fence
  * - `invalidateCoordinatorBinding` forgets a binding only while it is still the slot's
  *
  * Connections are not modelled: a binding's transport is its broker, and a request counts as
@@ -31,6 +38,14 @@ const { KafkaJSConnectionError } = require('../src/errors')
  */
 const withCoordinatorLeases = (cluster) => {
   const slots = new Map()
+  const transports = new WeakMap()
+
+  const transportOf = (broker) => {
+    if (broker === null || typeof broker !== 'object') return { broker }
+    let transport = transports.get(broker)
+    if (!transport) transports.set(broker, (transport = { broker }))
+    return transport
+  }
 
   const assertActive = (lease, fence, guard) => {
     fence?.check?.()
@@ -59,11 +74,18 @@ const withCoordinatorLeases = (cluster) => {
         coordinatorType: slot.coordinatorType,
         fence: discovery.scope,
       })
+      const transport = transportOf(broker)
       const { binding: existing } = slot
-      if (!slot.closed && existing?.transport.broker === broker && !broker?.retired) {
+      if (!slot.closed && existing?.transport === transport && !broker?.retired) {
         return existing
       }
-      const binding = { slot, transport: { broker } }
+      const binding = {
+        slot,
+        transport,
+        get active() {
+          return !slot.closed && slot.binding === binding
+        },
+      }
       if (!slot.closed) slot.binding = binding
       return binding
     })().finally(() => {
@@ -93,9 +115,12 @@ const withCoordinatorLeases = (cluster) => {
         )
       }
     }
-    const unregister = fence?.register?.(leave)
+    let unregister
+    const cancelled = new Promise((resolve, reject) => {
+      unregister = fence?.register?.(reject)
+    })
     try {
-      return await discovery.promise
+      return await Promise.race([discovery.promise, cancelled])
     } catch (error) {
       fence?.check?.()
       throw error
@@ -103,6 +128,22 @@ const withCoordinatorLeases = (cluster) => {
       unregister?.()
       leave()
     }
+  }
+
+  const refuseMoved = (entries) => {
+    const moved = entries.find(({ lease, binding }) => lease.slot.binding !== binding)
+    if (moved) {
+      throw new KafkaJSConnectionError(
+        `Coordinator binding for "${moved.lease.slot.key}" is no longer current`
+      )
+    }
+  }
+
+  const write = (work, onWrite, replyFence) => {
+    const afterWrite = onWrite?.()
+    if (typeof afterWrite === 'function') afterWrite()
+    const sent = work()
+    return replyFence instanceof Generation ? replyFence.wait(sent) : sent
   }
 
   cluster.acquireCoordinatorLease = ({ coordinatorType = 0, key }) => {
@@ -150,16 +191,21 @@ const withCoordinatorLeases = (cluster) => {
   ) => {
     assertActive(lease, fence, guard)
     const target = binding || (await cluster.resolveCoordinator(lease, { force, fence, guard }))
-    if (lease.slot.binding !== target) {
-      throw new KafkaJSConnectionError(
-        `Coordinator binding for "${lease.slot.key}" is no longer current`
+    refuseMoved([{ lease, binding: target }])
+    assertActive(lease, fence, guard)
+    return write(() => work(target.transport.broker, target), onWrite, replyFence)
+  }
+
+  cluster.sendCoordinatorBatch = async (entries, work, { fence, guard, onWrite = null } = {}) => {
+    const { transport } = entries[0].binding
+    if (entries.some(({ binding }) => binding?.transport !== transport)) {
+      throw new KafkaJSNonRetriableError(
+        'Coordinator batch entries must share the same physical transport'
       )
     }
-    assertActive(lease, fence, guard)
-    const afterWrite = onWrite?.()
-    if (typeof afterWrite === 'function') afterWrite()
-    const sent = work(target.transport.broker, target)
-    return replyFence instanceof Generation ? replyFence.wait(sent) : sent
+    for (const { lease } of entries) assertActive(lease, fence, guard)
+    refuseMoved(entries)
+    return write(() => work(transport.broker, entries), onWrite, fence)
   }
 
   cluster.invalidateCoordinatorBinding = (lease, binding) => {

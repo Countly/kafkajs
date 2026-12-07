@@ -3,7 +3,7 @@ const createAdmin = require('..')
 const Metadata = require('../../protocol/requests/metadata')
 const { createErrorFromCode } = require('../../protocol/error')
 const { UNCHECKED_ROWS } = require('../../broker/privateOptions')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 
 describe('authorized operations', () => {

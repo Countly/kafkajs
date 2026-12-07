@@ -4,7 +4,7 @@ const { KafkaJSDeleteGroupsError, KafkaJSProtocolError, KafkaJSTimeout } = requi
 const { createErrorFromCode } = require('../../protocol/error')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { newLogger } = require('testHelpers')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const response = (version, caseId) =>
   require(

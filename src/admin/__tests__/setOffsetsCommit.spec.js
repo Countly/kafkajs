@@ -717,7 +717,7 @@ describe('Admin > setOffsets > commits the offsets itself, over a stub coordinat
   const { ON_DECODED } = require('../../broker/privateOptions')
   const { createErrorFromCode } = require('../../protocol/error')
   const { createGroupDescriptions } = require('../groupDescriptions')
-  const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+  const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
   const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
   const reply = { responses: [{ topic: 't', partitions: [{ partition: 0, errorCode: 0 }] }] }
   const request = { groupId: 'g', topic: 't', partitions: [{ partition: 0, offset: '1' }] }

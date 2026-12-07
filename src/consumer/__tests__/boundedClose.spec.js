@@ -12,6 +12,7 @@ const { createGroupDescriptions } = require('../../admin/groupDescriptions')
 const { UNCHECKED_ROWS } = require('../../broker/privateOptions')
 const { TOPIC } = require('./fixtures/fetchHarness')
 const descriptionCluster = require('./fixtures/descriptionCluster')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const {
   KafkaJSDeliveryTimeout,
   KafkaJSCommitFailedError,
@@ -1212,10 +1213,10 @@ describe('describeGroup under a consumer operation', () => {
 
   test('an expired operation sends nothing and installs nothing', async () => {
     const coordinator = { nodeId: 0, consumerGroupDescribe: jest.fn(async () => batch(['g'])) }
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async () => coordinator),
       refreshMetadata: jest.fn(),
-    }
+    })
     let now = 0
     const operation = new ConsumerOperation({ deadlineAt: 1000, now: () => now })
     now = 1000
@@ -1228,10 +1229,10 @@ describe('describeGroup under a consumer operation', () => {
 
   test('a held lookup settles at the operation deadline', async () => {
     const held = gate()
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(() => held.promise),
       refreshMetadata: jest.fn(),
-    }
+    })
     const operation = new ConsumerOperation({ deadlineAt: performance.now() + BOUND_MS })
     await expect(describer(cluster).describe(['g'], { operation })).rejects.toBeInstanceOf(
       KafkaJSDeliveryTimeout

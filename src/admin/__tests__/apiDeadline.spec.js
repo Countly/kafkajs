@@ -1,6 +1,6 @@
 const createAdmin = require('..')
 const { KafkaJSTimeout, KafkaJSError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const held = () => {
   let resolve

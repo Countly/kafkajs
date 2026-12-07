@@ -2,7 +2,7 @@ const createAdmin = require('../index')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP = 'test-group'
 const DEFAULT_REASON = 'member was removed by an admin'
@@ -85,7 +85,9 @@ describe('Admin > removeMembersFromConsumerGroup', () => {
         members: [{ groupInstanceId: 'a' }, { groupInstanceId: 'b' }, { groupInstanceId: 'a' }],
       })
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: GROUP })
+      expect(cluster.findGroupCoordinator.mock.calls.map(([{ groupId }]) => groupId)).toEqual([
+        GROUP,
+      ])
       expect(coordinator.leaveGroup).toHaveBeenCalledTimes(1)
       expect(coordinator.leaveGroup.mock.calls[0][0]).toEqual({
         [require('../../broker/privateOptions').ADMIN_MUTATION]:

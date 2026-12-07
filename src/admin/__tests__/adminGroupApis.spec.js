@@ -3,7 +3,7 @@ const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { newLogger } = require('testHelpers')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const CGD = '../../protocol/requests/consumerGroupDescribe/fixtures/java/'
 const DG = '../../protocol/requests/describeGroups/fixtures/java/'

@@ -279,13 +279,16 @@ describe('Consumer > OffsetManager > topic ids', () => {
 })
 
 describe('Admin > offset reads', () => {
-  const stubCluster = (coordinator) => ({
-    addTargetTopic: async () => {},
-    refreshMetadataIfNecessary: async () => {},
-    findTopicPartitionMetadata: () => [{ partitionId: 0 }],
-    findGroupCoordinator: async () => coordinator,
-    topicId: () => TOPIC_ID,
-  })
+  const stubCluster = (coordinator) =>
+    withGroupCoordinator(
+      {
+        addTargetTopic: async () => {},
+        refreshMetadataIfNecessary: async () => {},
+        findTopicPartitionMetadata: () => [{ partitionId: 0 }],
+        topicId: () => TOPIC_ID,
+      },
+      coordinator
+    )
 
   test('send topic names and never an id, so they stay at v9 or below', async () => {
     const coordinator = { offsetFetch: jest.fn(async () => ({ responses: [] })) }

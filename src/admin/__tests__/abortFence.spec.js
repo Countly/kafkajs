@@ -9,7 +9,7 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
-const { withCoordinatorLeases } = require('./fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 /** Makes one isolated public admin. @returns {object} fixture @throws {Error} invalid dependencies. */
 const fixture = () => {
