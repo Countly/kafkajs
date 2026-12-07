@@ -805,6 +805,7 @@ class TelemetryWireObserver {
   #env
   #line
   #decoder
+  #memory
   #reader
   #owner
   #sockets = new Map()
@@ -839,6 +840,7 @@ class TelemetryWireObserver {
    * @param {function(Buffer, number):Promise<object>} [options.decoder] decoder seam for controls
    * @param {string} [options.decoderScript] runner script, `scripts/e2e/telemetry/run.sh` by default
    * @param {object} [options.env] environment of the decoder child
+   * @param {object} [options.memory] `DecoderMemory` seams for controls
    * @param {DecoderGate} [options.gate] shared limiter on concurrently running decoder children
    * @param {Set<string>} [options.consumed] sink identities (`node:seq`) already joined to a Push;
    *   share one set across observers so a sink row is consumed once for the whole run
@@ -859,7 +861,9 @@ class TelemetryWireObserver {
     env = process.env,
     gate,
     consumed,
+    memory = {},
   }) {
+    this.#memory = memory
     if (typeof directory !== 'string' || !path.isAbsolute(directory))
       throw new Error('Expected an absolute observer directory')
     if (!Object.hasOwn(ENDPOINTS, mode)) throw new Error('Unknown observer mode')
@@ -1252,7 +1256,7 @@ class TelemetryWireObserver {
         stdio: ['ignore', 'pipe', 'pipe'],
       }
     )
-    const memory = new DecoderMemory(child.pid)
+    const memory = new DecoderMemory(child.pid, this.#memory)
     const entry = { pid: child.pid, done: collect(child) }
     this.#children.add(entry)
     const result = await entry.done.finally(() => {
@@ -2117,6 +2121,7 @@ module.exports = {
   checkedResource,
   DecoderGate,
   DecoderMemory,
+  readPidStatus,
   OBSERVER_LIMITS: DEFAULT_LIMITS,
   verifyMetricWindows,
   TelemetryExportReader,
