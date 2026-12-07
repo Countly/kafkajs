@@ -31,7 +31,7 @@ const leaveEpochs = (run) =>
  * coordinator binding is dropped as the leave begins, after the stop's commit, so only the leave can
  * look it up; `lookup` then answers every discovery.
  * @param {{ config?: object, drop?: boolean, lookup?: () => Promise<object> }} [options]
- * @returns {Promise<object>} the run, its log lines, when the leave began and the lookups since
+ * @returns {Promise<object>} the run, when the leave began, and the lookups and warnings since
  */
 const startWatched = async ({ config, drop = true, lookup } = {}) => {
   const { logger, lines } = lineLogger()
@@ -40,8 +40,10 @@ const startWatched = async ({ config, drop = true, lookup } = {}) => {
   const send = membership.sendLeaveHeartbeat.bind(membership)
   let leaveAt = null
   let resolves = null
+  let linesAtLeave = Infinity
   jest.spyOn(membership, 'sendLeaveHeartbeat').mockImplementation((...args) => {
     leaveAt = Date.now()
+    linesAtLeave = lines.length
     if (lookup) run.cluster.findGroupCoordinator.mockImplementation(lookup)
     if (drop) run.cluster.dropCoordinatorBindings()
     run.cluster.findGroupCoordinator.mockClear()
@@ -53,7 +55,7 @@ const startWatched = async ({ config, drop = true, lookup } = {}) => {
     membership,
     leaveAt: () => leaveAt,
     lookups: () => resolves?.mock.calls.length ?? 0,
-    warnings: () => lines.filter(({ label }) => label === 'WARN'),
+    warnings: () => lines.slice(linesAtLeave).filter(({ label }) => label === 'WARN'),
   }
 }
 
