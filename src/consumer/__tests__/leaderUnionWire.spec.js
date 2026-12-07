@@ -796,7 +796,8 @@ describe('leader union over the real transport', () => {
       await drain()
 
       expect(env.snapshots()).toHaveLength(stage === 'response' ? 1 : 0)
-      expect(askedNodes(env, from)).toHaveLength(1)
+      // A request held before encoding expires unwritten, so no broker sees it.
+      expect(askedNodes(env, from)).toHaveLength(stage === 'encoding' ? 0 : 1)
       await env.finish()
     })
 
