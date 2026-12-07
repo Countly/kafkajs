@@ -230,6 +230,7 @@ class CloseRig {
    * @param {number} [options.last=2] last record offset
    * @param {boolean} [options.enforce=true] whether the transport enforces request timeouts
    * @param {object} [options.retry] client retry options
+   * @param {object} [options.kafka] further client options, over the rig's defaults
    * @param {number} [options.partitions=1]
    * @param {Record<number, string>} [options.committed] committed offsets by partition
    * @param {Record<string, Buffer>} [options.log] raw batches by `partition|offset`, over the default log
@@ -241,6 +242,7 @@ class CloseRig {
     last = 2,
     enforce = true,
     retry = {},
+    kafka: kafkaOptions = {},
     partitions = 1,
     committed,
     log,
@@ -271,6 +273,7 @@ class CloseRig {
         logLevel: logLevel.NOTHING,
         enforceRequestTimeout: enforce,
         retry: { retries: 1, initialRetryTime: 10, maxRetryTime: 20, ...retry },
+        ...kafkaOptions,
       })
     )
     return new CloseRig({ cluster, kafka, protocol })

@@ -1250,7 +1250,7 @@ describe('telemetry wire observer', () => {
   describe('decoder supervision and cleanup', () => {
     const linuxTest = process.platform === 'linux' ? test : test.skip
     let stub
-    const supervised = (java) => {
+    const supervised = (java, memory) => {
       const bin = path.join(stub, 'bin')
       const script = path.join(stub, 'scripts/e2e/telemetry/run.sh')
       fs.mkdirSync(bin)
@@ -1266,6 +1266,7 @@ describe('telemetry wire observer', () => {
         decoder: undefined,
         decoderScript: script,
         env: { ...process.env, PATH: bin + ':' + process.env.PATH, TELEMETRY_JAVA_CACHE: stub },
+        memory,
       }).observer
     }
     beforeEach(() => {
@@ -1274,8 +1275,17 @@ describe('telemetry wire observer', () => {
     afterEach(() => fs.rmSync(stub, { recursive: true, force: true }))
 
     linuxTest('returns the decoded body only after the identity line', async () => {
+      const { readPidStatus } = require('../telemetryFixtures')
+      const sampled = path.join(stub, 'sampled')
       const observer = supervised(
-        'for last; do :; done\nprintf \'{"dataBytes":3,"dataSha256":"%s","parse":"ok"}\\n\' "$(sha256sum "$last" | cut -d" " -f1)"\n'
+        `until [ -e '${sampled}' ]; do :; done\nfor last; do :; done\nprintf '{"dataBytes":3,"dataSha256":"%s","parse":"ok"}\\n' "$(sha256sum "$last" | cut -d" " -f1)"\n`,
+        {
+          read: (pid) => {
+            const status = readPidStatus(pid)
+            if (status) fs.writeFileSync(sampled, '')
+            return status
+          },
+        }
       )
       const raw = Buffer.from('abc')
       await expect(observer.decodeRaw(raw, { budgetMs: 5000 })).resolves.toEqual({
