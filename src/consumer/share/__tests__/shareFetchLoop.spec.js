@@ -25,6 +25,7 @@ const {
 } = require('../../../../testHelpers/shareHarness')
 const { ConsumerOperation } = require('../../groupProtocol/interface')
 const { requests } = require('../../../protocol/requests')
+const apiKeys = require('../../../protocol/requests/apiKeys')
 const {
   KafkaJSError,
   KafkaJSInvariantViolation,
@@ -394,8 +395,10 @@ describe('share node socket integration', () => {
     m.loop.wanted = () => [A0]
     h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a', 'b'])])])
     let delivered
-    m.loop.dispatch = async ([first]) => {
-      delivered = first.walk.deliver.records.map(({ offset }) => offset)
+    const omitted = m.loop.dispatch
+    m.loop.dispatch = async (rows) => {
+      delivered = rows[0].walk.deliver.records.map(({ offset }) => offset)
+      return omitted(rows)
     }
     const result = await m.loop.poll()
     expect(fetchFrames(h).map(({ fields }) => fields.shareSessionEpoch)).toEqual([0])
@@ -454,6 +457,31 @@ describe('share node socket integration', () => {
       release.resolve()
       await polling
     }
+  })
+
+  test('a data socket lost between the answer and its handlers skips the handlers and drops the decoded records', async () => {
+    h = await harness()
+    const [m] = h.members
+    m.want = [A0]
+    h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a', 'b'])])])
+    let decoded
+    const handlers = jest.fn((cohorts) => m.loop.dispatchCohorts(cohorts))
+
+    const result = await m.loop.round(async (open) => {
+      const answer = await m.loop.exchange({ apiKey: apiKeys.ShareFetch, kind: 'fetch' }, open)
+      decoded = answer.reply.map((row) => row.walk.deliver.records.length)
+      await m.session.binding.connection.disconnect()
+      return answer
+    }, handlers)
+
+    expect(decoded).toEqual([2])
+    expect(handlers).not.toHaveBeenCalled()
+    expect(m.handled).toEqual([])
+    expect(result.reply).toHaveLength(1)
+    const [row] = result.reply
+    expect(row.dispatched).toBe(false)
+    expect(row.walk.deliver.records).toEqual([])
+    expect(row.walk.deliver.deliveryCounts).toHaveLength(0)
   })
 
   test('a fatal broker reply still rejects when the fatal observer is omitted', async () => {
