@@ -1659,13 +1659,15 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   kafkajs 2.2.4 emptied its broker list on such an answer, which closed every broker connection.
   A reconnect or rebootstrap reads `brokers` again and dials the next seed in turn. *What to do:*
   nothing, unless a firewall allows only the seed address: every advertised broker address must
-  be reachable. Client telemetry (`enableMetricsPush: true`) never uses the bootstrap connection
-  for its own requests and never changes the broker list or the application's connections. When no
-  listed broker is connected, it reads what the bootstrap connection already negotiated: a broker
-  without the telemetry APIs ends telemetry with no request; otherwise one Metadata request that
-  names no topic (so no topic is read or cached) lists the brokers, and telemetry opens its own
-  connection to one of them. If that read lists no broker yet, telemetry tries again on its own
-  backoff.
+  be reachable. Client telemetry (`enableMetricsPush: true`) sends no request on any application
+  connection and never changes the broker list or the application's connections; its own
+  connection is its only dial. When only the bootstrap connection is up, telemetry reads the
+  versions that connection already negotiated: without the telemetry APIs it reports them
+  unsupported with no request and no dial; with them it opens its own connection to the bootstrap
+  address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
+  stays on the broker it picked and moves only when that connection fails; when it fails after the
+  bootstrap connection closed and no listed broker is connected, telemetry waits until the
+  application connects one.
 
 - **A consumer's subscription check and its group leader's topic read retry like every other
   discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every

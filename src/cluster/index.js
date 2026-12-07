@@ -448,16 +448,11 @@ module.exports = class Cluster {
       },
     }
     return {
-      /** @returns {ReadonlyArray<object>} ready foreground hints, with no discovery */
-      candidates: () => source.telemetryCandidates(),
       /**
-       * Lists endpoints when `candidates` has none, with no application connection and no broker
-       * table change; see `BrokerPool#telemetryTargets`.
-       * @param {{guard:Function}} options captured authority
-       * @returns {Promise<ReadonlyArray<object>>} immutable endpoints in the `candidates` shape
-       * @throws {Error} the guard's refusal, the Metadata failure, or a retriable not-found
+       * @returns {ReadonlyArray<object>} ready endpoint hints read from memory, with no request on
+       *   any application connection; see `BrokerPool#telemetryCandidates`
        */
-      discover: ({ guard }) => sharedSetup(() => source.telemetryTargets({ guard })),
+      candidates: () => source.telemetryCandidates(),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
         source.telemetryAdvertisementListener = listener ? () => sharedSetup(listener) : null

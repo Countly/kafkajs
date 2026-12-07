@@ -208,15 +208,7 @@ module.exports = class ClientTelemetry {
     const current = () => this.current(op)
     const work = async () => {
       if (!op.handle) {
-        let candidates = this.transport.candidates()
-        if (!candidates.length && this.transport.discover) {
-          op.phase = 'connect'
-          candidates = await this.transport.discover({
-            guard: () => (current() ? null : this.error('closed')),
-          })
-          op.phase = null
-          if (!current()) return null
-        }
+        const candidates = this.transport.candidates()
         this.refused = new Set(
           [...this.refused].filter((revision) =>
             candidates.some((c) => c.endpointRevision === revision)
@@ -553,7 +545,7 @@ module.exports = class ClientTelemetry {
       this.schedule('get', this.backoff())
       return
     }
-    if (op.phase === 'payload' || op.phase === 'connect') {
+    if (op.phase === 'payload') {
       this.state = 'BACKOFF'
       this.schedule('get', this.backoff())
       return

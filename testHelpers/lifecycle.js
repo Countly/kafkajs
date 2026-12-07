@@ -2134,9 +2134,9 @@ class PublicTelemetryRound {
   }
 
   /**
-   * Starts the dedicated-transport holds once telemetry opens its own transport, so what telemetry
-   * does first (a brokers-only read on the bootstrap connection) passes unheld. For S02 it
-   * blackholes the node, so the dedicated dial is the one held.
+   * Starts the dedicated-transport holds once telemetry opens its own transport, so the
+   * application's connections made before it pass unheld. For S02 it blackholes the node, so the
+   * dedicated dial is the one held.
    * @returns {void}
    */
   armDedicated() {

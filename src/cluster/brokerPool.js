@@ -46,13 +46,6 @@ const DROPPED_TOPIC_ERRORS = new Set([
 const { keys, assign, values } = Object
 
 /**
- * @param {object} versions an ApiVersions table, keyed by API key
- * @returns {boolean} whether it offers GetTelemetrySubscriptions and PushTelemetry at version 0
- */
-const advertisesTelemetry = (versions) =>
-  [71, 72].every((key) => versions[key]?.minVersion <= 0 && versions[key]?.maxVersion >= 0)
-
-/**
  * @typedef {object} TopicMetadataStatus
  * @property {string} topic a consumer target
  * @property {'unavailable'|'available'} status
@@ -275,8 +268,6 @@ module.exports = class BrokerPool {
     this.topology = new OrdinaryTopology()
     this.telemetryEndpointRevision = 0n
     this.telemetryAdvertisements = new WeakMap()
-    /** Endpoint revision of each broker telemetry's last brokers-only read listed; see `telemetryTargets`. */
-    this.telemetryTargetRevisions = new Map()
     /** The discovery-only bootstrap broker; see `seedBroker`. */
     this.bootstrap = new BootstrapTransport(this)
     /** @type {import("../../types").BrokerMetadata | null} */
@@ -815,8 +806,16 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Copies only current ready foreground advertisements without discovery or connection work.
-   * Revisions are issued on pool/generation/node changes and never reused on this owner.
+   * Lists where telemetry may open its own connection, read from memory: no request and no dial on
+   * any application connection, so the application's requests are the same with telemetry on or off.
+   *
+   * - an ordinary broker is connected: the advertisements of the connected ordinary brokers;
+   * - else the bootstrap broker is connected: its advertisement alone (node id null), the address
+   *   and versions it already negotiated, used only as the address of telemetry's own connection;
+   * - else none: telemetry waits until the application connects a broker.
+   *
+   * Revisions are issued on pool/generation/node changes and never reused on this owner, so a
+   * rebuilt or rotated bootstrap broker is a new endpoint.
    * @returns {ReadonlyArray<object>} immutable endpoint hints; no application-owned objects
    * @throws {Error} internal invalid advertisement; contained by the telemetry owner
    */
@@ -826,7 +825,9 @@ module.exports = class BrokerPool {
       const advertisement = this.advertisementOf(broker)
       if (advertisement) result.push(advertisement)
     }
-    return Object.freeze(result)
+    const bootstrap = result.length === 0 && this.seedBroker
+    const advertisement = bootstrap ? this.advertisementOf(bootstrap) : null
+    return Object.freeze(advertisement ? [advertisement] : result)
   }
 
   /**
@@ -888,52 +889,6 @@ module.exports = class BrokerPool {
     const ordinary = values(this.brokers).find((broker) => broker.isConnected())
     if (ordinary) return ordinary
     return this.seedBroker?.isConnected() ? this.seedBroker : null
-  }
-
-  /**
-   * Lists where telemetry may open its own connection, with no application connection and no
-   * broker-table change, so a client sends the same application traffic with telemetry on or off:
-   *
-   * - an ordinary broker is connected: the `telemetryCandidates` advertisements;
-   * - else the bootstrap broker is connected but lacks the telemetry APIs: its advertisement alone,
-   *   which tells the caller the cluster offers no telemetry without any request;
-   * - else the bootstrap broker is connected: the brokers one Metadata read naming no topic lists, in
-   *   shuffled order, each carrying the bootstrap broker's advertisement (the caller's own connection
-   *   checks the broker it opens); no topic is read and nothing is published;
-   * - else none: the caller waits for the application to connect a broker.
-   *
-   * A listed broker keeps its endpoint revision across reads while it stays listed.
-   * @public
-   * @param {object} [options]
-   * @param {() => Error|null} [options.guard] caller refusal, checked before and after the read
-   * @returns {Promise<ReadonlyArray<object>>} immutable endpoints in the `telemetryCandidates` shape
-   * @throws {Error} the guard's refusal, the Metadata failure, or a retriable `KafkaJSBrokerNotFound`
-   *   when the answer lists no broker, so the caller tries again on its own backoff
-   */
-  async telemetryTargets({ guard } = {}) {
-    throwIfRefused(guard)
-    const ready = this.telemetryCandidates()
-    const bootstrap = this.seedBroker
-    const advertisement = ready.length === 0 && bootstrap ? this.advertisementOf(bootstrap) : null
-    if (!advertisement) return ready
-    if (!advertisesTelemetry(advertisement.versions)) return Object.freeze([advertisement])
-    const { brokers } = await bootstrap.metadata([], {
-      guard,
-      brokersOnly: true,
-      allowAutoTopicCreation: false,
-    })
-    throwIfRefused(guard)
-    if (brokers.length === 0) throw new KafkaJSBrokerNotFound('No broker is listed yet')
-    const revisions = new Map()
-    const targets = shuffle(OrdinaryTopology.distinct(brokers)).map(({ nodeId, host, port }) => {
-      const key = `${nodeId}|${host}:${port}`
-      const revision = this.telemetryTargetRevisions.get(key) ?? ++this.telemetryEndpointRevision
-      revisions.set(key, revision)
-      const { versions } = advertisement
-      return Object.freeze({ nodeId, host, port, versions, endpointRevision: revision })
-    })
-    this.telemetryTargetRevisions = revisions
-    return Object.freeze(targets)
   }
 
   /**
