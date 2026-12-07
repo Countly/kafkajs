@@ -3388,6 +3388,74 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(leaseOuter.slot.activeAttempts.size).toBe(0)
   })
 
+  test('cancels discovery before its retry backoff starts when the last lease is released after a failed try, arming no timer and sending no further FindCoordinator', async () => {
+    jest.useFakeTimers()
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({
+        key: coordinatorKeys[0],
+        nodeId: -1,
+        host: '',
+        port: -1,
+        errorCode: GROUP_COORDINATOR_NOT_AVAILABLE,
+      })
+    )
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      connectionsMaxIdle: 0,
+      retry: { retries: 5, initialRetryTime: 60000, maxRetryTime: 60000, factor: 0 },
+    })
+    clusters.push(cluster)
+
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+    expect(jest.getTimerCount()).toBe(0)
+
+    // The retry log line runs synchronously after the failed try and before the retrier asks
+    // for its backoff, so releasing there lands exactly in that window.
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const slot = lease.slot
+    const releaseInWindow = jest.fn(() => lease.release())
+    jest.spyOn(cluster.coordinatorRegistry.logger, 'debug').mockImplementation((message) => {
+      if (message === 'Group coordinator not available, retrying...') releaseInWindow()
+    })
+
+    const resolveP = cluster.resolveCoordinator(lease).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    const findCoordinatorCalls = () =>
+      scripted.requests().filter(({ api }) => api === 'FindCoordinator').length
+
+    const error = await resolveP
+    expect(error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(error.message).toBe(`Coordinator lease for group "${GROUP_G}" was released`)
+    expect(releaseInWindow).toHaveBeenCalledTimes(1)
+    expect(findCoordinatorCalls()).toBe(1)
+    expect(slot.activeAttempts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(120000)
+    expect(findCoordinatorCalls()).toBe(1)
+    expect(releaseInWindow).toHaveBeenCalledTimes(1)
+  })
+
   test('releasing the last discovery lease during a held seed dial preserves shared setup for a waiting ordinary caller without recording endpoint failure backoff', async () => {
     const schedule = new Schedule()
     const scripted = new ScriptedCluster({
