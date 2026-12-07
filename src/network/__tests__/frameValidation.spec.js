@@ -477,6 +477,63 @@ describe('FrameBuffer > retained memory and copying', () => {
     expect(buffer.usage).toEqual({ received: 8 * KIB, capacity: STAGING, copied: 8 * KIB })
   })
 
+  /**
+   * Pushes `frame` as its size prefix, then one 16 KiB view per entry of `storeOrder`, each a view
+   * of the 64 KiB store that entry names, then the rest of the frame in one chunk.
+   * @returns {number[]} the bytes each view added to the copy count
+   */
+  const pushViews = (frame, storeOrder) => {
+    const { buffer, frames } = recording()
+    const stores = new Map()
+    const added = []
+    let copiedBefore = 0
+
+    buffer.push(frame.subarray(0, 4))
+    storeOrder.forEach((name, index) => {
+      if (!stores.has(name)) stores.set(name, Buffer.alloc(INITIAL))
+      const turn = storeOrder.slice(0, index).filter((other) => other === name).length
+      const view = stores.get(name).subarray(turn * STAGING, (turn + 1) * STAGING)
+      frame.copy(view, 0, 4 + index * STAGING, 4 + (index + 1) * STAGING)
+
+      buffer.push(view)
+      const { received, capacity, copied } = buffer.usage
+      expect(capacity).toBeLessThanOrEqual(BOUND + 2 * received)
+      added.push(copied - copiedBefore)
+      copiedBefore = copied
+    })
+    buffer.push(frame.subarray(4 + storeOrder.length * STAGING))
+
+    expect(frames).toHaveLength(1)
+    expect(frames[0].equals(frame.subarray(4))).toBe(true)
+    return added
+  }
+
+  it('stages the third view of different 64 KiB stores, which would pin more than the budget allows', () => {
+    const frame = frameOf(1, pattern(MIB - 4))
+
+    expect(pushViews(frame, ['a', 'b', 'c', 'd', 'e'])).toEqual([0, 0, STAGING, STAGING, STAGING])
+  })
+
+  it('keeps a view of the store last kept and stages one of the other store, when two stores alternate', () => {
+    const frame = frameOf(1, pattern(MIB - 4))
+
+    expect(pushViews(frame, ['a', 'b', 'a', 'b', 'a', 'b'])).toEqual([0, 0, STAGING, 0, 0, STAGING])
+  })
+
+  it('delivers a large frame and the next frame behind it in the same read, header and part of the body included', () => {
+    const { buffer, frames } = recording()
+    const first = frameOf(1, pattern(160 * KIB - 4))
+    const second = frameOf(2, pattern(100 * KIB - 4))
+
+    buffer.push(Buffer.from(first.subarray(0, 4 + 20 * KIB)))
+    buffer.push(Buffer.concat([first.subarray(4 + 20 * KIB), second.subarray(0, 14 * KIB)]))
+    buffer.push(second.subarray(14 * KIB))
+
+    expect(frames).toHaveLength(2)
+    expect(frames[0].equals(first.subarray(4))).toBe(true)
+    expect(frames[1].equals(second.subarray(4))).toBe(true)
+  })
+
   it('keeps kept pieces and staged runs in their order', () => {
     const { buffer, frames } = recording()
     const frame = frameOf(7, pattern(4 * INITIAL - 4))

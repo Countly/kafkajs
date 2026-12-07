@@ -113,6 +113,7 @@ class Gathering {
    * @param {Buffer} chunk
    * @param {number} start
    * @param {number} end
+   * @returns {void}
    */
   stage(chunk, start, end) {
     while (start < end) {
@@ -132,6 +133,7 @@ class Gathering {
   /**
    * Lists the bytes staged since the last listed run, so a kept piece after them stays in order.
    * @private
+   * @returns {void}
    */
   closeRun() {
     if (this.stagedTo > this.stagedFrom) {
@@ -166,7 +168,9 @@ class Gathering {
  * buffer of its size. A larger one is held in a `Gathering` until half of it has arrived; then its
  * body is allocated once, at its size, the bytes held are copied in, and the rest is copied in as
  * it arrives. So a frame in progress holds at most 80 KiB plus twice the bytes received, and a
- * peer that announces 100 MiB and sends one byte holds one 16 KiB staging block. A byte staged
+ * peer that announces 100 MiB and sends one byte holds one 16 KiB staging block. The one
+ * exception is the moment the body is allocated: the pieces and the new body then exist together,
+ * up to about twice the frame's size, until the copy ends and the pieces are dropped. A byte staged
  * before the body exists is copied twice, every other byte once, so at most 1.5 times the frame.
  * No store is ever detached: on Node 26 detaching any `ArrayBuffer` invalidates V8's
  * `ArrayBufferDetaching` protector and slows typed-array code in the whole process.
