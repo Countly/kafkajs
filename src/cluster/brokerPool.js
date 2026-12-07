@@ -1086,11 +1086,8 @@ module.exports = class BrokerPool {
       return bail(e)
     }
     // Replaced or detached while it connected: the next attempt decides again.
-    if (this.seedBroker !== seedBroker) {
-      const replaceRefusal = evaluateGuard(guard)
-      if (replaceRefusal) return bail(replaceRefusal)
+    if (this.seedBroker !== seedBroker)
       throw new KafkaJSConnectionError('Bootstrap broker was replaced')
-    }
     this.versions = seedBroker.versions
     return seedBroker
   }
@@ -1110,8 +1107,7 @@ module.exports = class BrokerPool {
    * @param {number} options.retryCount
    * @param {number} options.retryTime
    * @returns {Promise<Broker>}
-   * @throws {Error} the last failure when it is retriable; a retriable connection error when the
-   *   table emptied meanwhile
+   * @throws {Error} the last failure when it is retriable
    */
   async connectOrdinary(
     bail,
@@ -1140,7 +1136,6 @@ module.exports = class BrokerPool {
         if (!isConnectionFailure(failure) && !isIllegalSaslState(failure)) break
       }
     }
-    if (!failure) throw new KafkaJSConnectionError('No broker available, the table was emptied')
     try {
       this.logger.error(`Failed to connect to a known broker: ${describeThrown(failure)}`, {
         retryCount,
