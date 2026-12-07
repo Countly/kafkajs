@@ -65,8 +65,8 @@ jobs:
         timeout-minutes: 45
         env:
           ARM: ${{ inputs.arm || 'readUVarIntArrayAsync' }}
-          RUNS: ${{ inputs.runs || '20' }}
-          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+          RUNS: ${{ inputs.runs || '30' }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags || '--no-trace-opt --no-trace-deopt --no-trace-turbo-inlining' }}
         run: >-
           node scripts/benchmarks/diagnostics/decoderTrace.js collect
           --tree-a "$RUNNER_TEMP/tree-a" --tree-b "$RUNNER_TEMP/tree-b"
