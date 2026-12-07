@@ -1,0 +1,90 @@
+# V8 optimisation diagnostic for one array-decode benchmark arm, run by manual dispatch only. It runs the
+# arm in separate processes on a baseline tree (A) and a candidate tree (B), interleaved, under
+# --trace-opt, --trace-deopt and --trace-turbo-inlining, then compares the trace features of slow and
+# fast processes. Both trees run this checkout's benchmark script, as the decoder gate does. It gates
+# nothing and its output is never acceptance evidence.
+name: Decoder diagnostic
+on:
+  workflow_dispatch:
+    inputs:
+      arm:
+        description: The arrayDecode.js arm to trace
+        type: string
+        default: readUVarIntArrayAsync
+      runs:
+        description: Processes per tree (1 to 200)
+        type: string
+        default: '20'
+      ref_a:
+        description: Baseline commit (A)
+        type: string
+        default: fecc6d97bb7ed29f6db0bc3697772c1805cc594e
+      ref_b:
+        description: Candidate commit (B); empty means the dispatched commit
+        type: string
+        default: ''
+      extra_flags:
+        description: Extra V8 flags for every process, space separated
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - name: Check out both trees with this checkout's benchmark script
+        timeout-minutes: 5
+        env:
+          REF_A: ${{ inputs.ref_a }}
+          REF_B: ${{ inputs.ref_b || github.sha }}
+        run: |
+          set -euo pipefail
+          prepare() {
+            git worktree add --detach "$RUNNER_TEMP/tree-$1" "$2"
+            ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/tree-$1/node_modules"
+            cp scripts/benchmarks/arrayDecode.js "$RUNNER_TEMP/tree-$1/scripts/benchmarks/arrayDecode.js"
+            echo "tree $1: $(git -C "$RUNNER_TEMP/tree-$1" rev-parse HEAD)"
+          }
+          prepare a "$REF_A"
+          prepare b "$REF_B"
+      - name: Run and trace the arm
+        timeout-minutes: 45
+        env:
+          ARM: ${{ inputs.arm }}
+          RUNS: ${{ inputs.runs }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+        run: >-
+          node scripts/benchmarks/diagnostics/decoderTrace.js collect
+          --tree-a "$RUNNER_TEMP/tree-a" --tree-b "$RUNNER_TEMP/tree-b"
+          --arm "$ARM" --runs "$RUNS" --flags "$EXTRA_FLAGS" --out "$RUNNER_TEMP/decoder-diagnostic"
+      - name: Compare slow and fast processes
+        if: always()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/decoder-diagnostic"
+          node scripts/benchmarks/diagnostics/decoderTrace.js analyse --out "$out" || status=$?
+          cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+      - name: Compress the traces
+        if: always()
+        timeout-minutes: 5
+        run: find "$RUNNER_TEMP/decoder-diagnostic/traces" -name '*.log' -exec gzip -9 {} + || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: decoder-diagnostic
+          retention-days: 14
+          path: ${{ runner.temp }}/decoder-diagnostic/
+          if-no-files-found: warn
