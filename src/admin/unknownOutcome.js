@@ -1,4 +1,5 @@
 const apiKeys = require('../protocol/requests/apiKeys')
+const Encoder = require('../protocol/encoder')
 
 /** APIs whose admin invocation may write at most one frame. */
 const SINGLE_SEND = new Set([
@@ -54,7 +55,8 @@ const byPartition = (topics, cells) =>
 
 const ITEMS = {
   [apiKeys.InitProducerId]: ({ transactionalId }) => [text(transactionalId)],
-  [apiKeys.DeleteGroups]: (groups) => groups.map(text),
+  [apiKeys.DeleteGroups]: (groups) =>
+    groups.map((id) => (typeof id === 'string' ? Encoder.sentForm(id) : malformed())),
   [apiKeys.DeleteRecords]: ({ topics }) =>
     byPartition(topics, (partition) => ({ partition: integer(entry(partition).partition) })),
   [apiKeys.AlterConfigs]: ({ resources }) => resources.map(config),
@@ -110,10 +112,11 @@ const REFUSED_BEFORE_APPLYING = new Map([
 ])
 
 /**
- * DeleteGroups row codes for a group its coordinator did not handle: still loading (14), not
- * available (15) or not the group's coordinator (16).
+ * The DeleteGroups row code for a group whose coordinator is still loading it. The coordinator
+ * answers it before it deletes anything; a not-available (15) or not-coordinator (16) row may
+ * follow a deletion and stays final.
  */
-const GROUP_NOT_HANDLED = new Set([14, 15, 16])
+const GROUP_LOADING_ROW = 14
 
 /** @param {unknown[]} values @returns {boolean} whether no value repeats */
 const distinct = (values) => new Set(values).size === values.length
@@ -122,19 +125,17 @@ const distinct = (values) => new Set(values).size === values.length
  * What a decoded answer lets the same call send again. A DeleteTopics refusal is bound to the
  * topic ids the answer gives, never to names, so a topic recreated under a refused name is not
  * reached; an answer whose rows lack an id, or repeat an id or a name, permits nothing. A
- * DeleteGroups answer permits only its groups whose coordinator did not handle them, as item keys
- * the latch checks one by one.
+ * DeleteGroups answer permits only its groups whose row says the coordinator is still loading
+ * them, as item keys the latch checks one by one.
  * @param {number} apiKey @param {object} decoded answer
  * @returns {Set<string>|true|null} the refused topic ids of a DeleteTopics answer whose every
- *   failed topic was refused by the quota, the item keys of the unhandled groups of a DeleteGroups
+ *   failed topic was refused by the quota, the item keys of the loading groups of a DeleteGroups
  *   answer, true for a whole request the coordinator refused while loading, or null when nothing
  *   may be sent again
  */
 const resendable = (apiKey, decoded) => {
   if (apiKey === apiKeys.DeleteGroups) {
-    const rows = (decoded?.results ?? []).filter(({ errorCode }) =>
-      GROUP_NOT_HANDLED.has(errorCode)
-    )
+    const rows = (decoded?.results ?? []).filter(({ errorCode }) => errorCode === GROUP_LOADING_ROW)
     return rows.length > 0 ? new Set(rows.map(({ groupId }) => keyOf(groupId))) : null
   }
   const code = REFUSED_BEFORE_APPLYING.get(apiKey)
@@ -199,7 +200,6 @@ module.exports = {
   SINGLE_SEND,
   MUTATING_APIS,
   REFUSED_BEFORE_APPLYING,
-  GROUP_NOT_HANDLED,
   isMutation,
   itemsOf,
   keyOf,

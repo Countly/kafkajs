@@ -44,7 +44,6 @@ const Encoder = require('../protocol/encoder')
 const { createGroupDescriptions } = require('./groupDescriptions')
 const { createShareGroups } = require('./shareGroups')
 const { AggregateOutcome, isPerItemFailure } = require('./aggregateOutcome')
-const { GROUP_NOT_HANDLED } = require('./unknownOutcome')
 const {
   readTopicPages,
   toTopicsMetadata,
@@ -610,7 +609,7 @@ const assertIncrementalEntries = (resources) => {
 
 /**
  * Puts per-broker `incrementalAlterConfigs` results back in the order the caller gave the
- * resources. A resource the brokers did not answer gets an `UNKNOWN` result, never a success. A
+ * resources. The response check has already proved that each resource has exactly one result. A
  * broker names a resource as the bytes it read (a lone surrogate is written as U+FFFD), so results
  * are matched by that name and returned under the name the caller gave.
  * @param {{ type: number, name: string }[]} resources the request, in the caller's order
@@ -626,15 +625,6 @@ const inRequestOrder = (resources, results) => {
 
   return resources.map(({ type, name }) => {
     const result = answered.get(`${type}/${Encoder.sentForm(name)}`)
-
-    if (result === undefined) {
-      return {
-        errorCode: -1,
-        errorMessage: 'The broker did not answer for this resource',
-        resourceType: type,
-        resourceName: name,
-      }
-    }
 
     return result.resourceName === name ? result : { ...result, resourceName: name }
   })
@@ -2055,20 +2045,20 @@ module.exports = ({
    * (`null` when the broker sent none, `''` when it sent an empty one) on each result and on each
    * failed group of the `KafkaJSDeleteGroupsError` that rejects the call; older brokers omit the
    * property. A group that failed rejects the call once, with every failed group, and is not
-   * retried.
+   * retried, except for a row that says the coordinator is still loading it (below).
    *
    * Every coordinator's request settles before a retry. When one coordinator is stale or
    * unavailable, the retry resends only the groups no coordinator has answered, so a group that was
    * deleted is never sent again, and its row is kept for the result. A group whose row says its
-   * coordinator did not handle it is sent again within the `retry` budget: to the same coordinator
-   * while it is loading (`COORDINATOR_LOAD_IN_PROGRESS`), to a newly looked-up one when it is not
-   * available or not the group's (`COORDINATOR_NOT_AVAILABLE`, `NOT_COORDINATOR`). Rows come back
-   * by attempt, then by coordinator. A group id listed twice is sent once and has one row.
+   * coordinator is still loading it (`COORDINATOR_LOAD_IN_PROGRESS`) is sent again to the same
+   * coordinator within the `retry` budget. Any other row, including `COORDINATOR_NOT_AVAILABLE` and
+   * `NOT_COORDINATOR`, is final, as the coordinator may already have deleted the group. Rows come
+   * back by attempt, then by coordinator. A group id listed twice is sent once and has one row.
    *
    * @param {string[]} [groupIds]
    * @return {Promise<DeleteGroups>}
    * @throws {KafkaJSDeleteGroupsError} `groups` holds `{ groupId, errorCode, error, errorMessage? }`
-   *   for each group that failed, including one its coordinator still did not handle when the
+   *   for each group that failed, including one its coordinator was still loading when the
    *   retries ran out
    * @throws {KafkaJSInvariantViolation} when an answer leaves a sent group out, repeats one or
    *   names one that was not sent; such an answer is not retried
@@ -2094,7 +2084,7 @@ module.exports = ({
     const requested = [...new Map(groupIds.map((id) => [Encoder.sentForm(id), id])).values()]
     const rowsByTarget = new Map()
     const answered = new Set()
-    /** @type {Map<string, object>} the latest row of each group its coordinator did not handle */
+    /** @type {Map<string, object>} the latest row of each group its coordinator is still loading */
     const unhandled = new Map()
     /** @type {Error|null} what the last attempt threw for its unhandled groups */
     let unhandledError = null
@@ -2150,11 +2140,8 @@ module.exports = ({
                   const requestedAs = new Map(batch.map(({ key }) => [Encoder.sentForm(key), key]))
                   for (const row of value.results) {
                     const groupId = requestedAs.get(row.groupId)
-                    if (GROUP_NOT_HANDLED.has(row.errorCode)) {
+                    if (row.errorCode === COORDINATOR_LOAD_IN_PROGRESS_CODE) {
                       unhandled.set(groupId, row)
-                      if (row.errorCode !== COORDINATOR_LOAD_IN_PROGRESS_CODE) {
-                        routes.relocate(groupId)
-                      }
                     } else {
                       unhandled.delete(groupId)
                       answered.add(groupId)
@@ -2171,7 +2158,7 @@ module.exports = ({
         const retried = pending.filter((groupId) => unhandled.has(groupId))
         if (retried.length > 0) {
           unhandledError = unhandled.get(retried[0]).error
-          logger.warn('A coordinator did not handle some groups yet', {
+          logger.warn('A coordinator is still loading some groups', {
             groupIds: retried,
             retryCount,
             retryTime,

@@ -163,6 +163,25 @@ const build = ({ api, version, args }) =>
 /** @returns {Promise<object>} what the built request's parse makes of `data` */
 const parsed = (testCase, data) => build(testCase).response.parse(data)
 
+/**
+ * Expects a coverage violation of one kind.
+ * @param {Promise<unknown>} promise
+ * @param {RegExp} kind the message of the violation: missing, repeated or foreign row
+ * @returns {Promise<void>}
+ */
+const rejectsAs = async (promise, kind) => {
+  const error = await promise.then(
+    () => null,
+    (reason) => reason
+  )
+  expect(error).toBeInstanceOf(KafkaJSInvariantViolation)
+  expect(error.message).toMatch(kind)
+}
+
+const MISSING = /leaves a sent item unanswered/
+const REPEATED = /answers an item twice/
+const FOREIGN = /answers an item not sent/
+
 describe('per-item mutation answers are checked for exact coverage', () => {
   describe.each(CASES)('$api', (testCase) => {
     const { sent, foreign, answer } = testCase
@@ -174,35 +193,27 @@ describe('per-item mutation answers are checked for exact coverage', () => {
     })
 
     test('an answer that leaves a sent item out is rejected', async () => {
-      await expect(parsed(testCase, answer(ok(sent.slice(1))))).rejects.toBeInstanceOf(
-        KafkaJSInvariantViolation
-      )
+      await rejectsAs(parsed(testCase, answer(ok(sent.slice(1)))), MISSING)
     })
 
     test('an answer that repeats a sent item is rejected', async () => {
-      await expect(parsed(testCase, answer(ok([...sent, sent[0]])))).rejects.toBeInstanceOf(
-        KafkaJSInvariantViolation
-      )
+      await rejectsAs(parsed(testCase, answer(ok([...sent, sent[0]]))), REPEATED)
     })
 
     test('an answer with a row for an item not sent is rejected', async () => {
-      await expect(parsed(testCase, answer(ok([...sent, foreign])))).rejects.toBeInstanceOf(
-        KafkaJSInvariantViolation
-      )
+      await rejectsAs(parsed(testCase, answer(ok([...sent, foreign]))), FOREIGN)
     })
   })
 
   test('a failure row followed by a success row for the same resource never reads as success', async () => {
     const testCase = CASES.find(({ api }) => api === 'IncrementalAlterConfigs')
     const data = testCase.answer([['a', 40], ['a'], ['b']])
-    await expect(parsed(testCase, data)).rejects.toBeInstanceOf(KafkaJSInvariantViolation)
+    await rejectsAs(parsed(testCase, data), REPEATED)
   })
 
   test('an empty CreateTopics topic list is not a success for the topics sent', async () => {
     const testCase = CASES.find(({ api }) => api === 'CreateTopics')
-    await expect(parsed(testCase, testCase.answer([]))).rejects.toBeInstanceOf(
-      KafkaJSInvariantViolation
-    )
+    await rejectsAs(parsed(testCase, testCase.answer([])), MISSING)
   })
 
   test('a covering answer with a failed row still throws the error of its version', async () => {
@@ -236,12 +247,13 @@ describe('per-item mutation answers are checked for exact coverage', () => {
     await expect(
       parsed(testCase, { throttleTime: 0, topicErrors: [{ ...row, topicId: id }] })
     ).resolves.toMatchObject({ topicErrors: [{ topicId: id }] })
-    await expect(
+    await rejectsAs(
       parsed(testCase, {
         throttleTime: 0,
         topicErrors: [{ ...row, topicId: '10112233-4455-6677-8899-aabbccddeeff' }],
-      })
-    ).rejects.toBeInstanceOf(KafkaJSInvariantViolation)
+      }),
+      FOREIGN
+    )
   })
 })
 
@@ -320,16 +332,24 @@ describe('deleteGroups over real brokers', () => {
   })
 
   test.each([15, 16])(
-    'a group answered with coordinator code %i is looked up again and sent again',
+    'a group answered with coordinator code %i is final and never sent again',
     async (code) => {
       const { admin, schedule, scripted } = fixture()
       schedule.once({ api: 'DeleteGroups' }, { results: [groupRow('g'), groupRow('h', code)] })
       try {
         await admin.connect()
-        const outcome = await settle(admin.deleteGroups(['g', 'h']))
-        expect(outcome).toEqual({ value: [groupRow('g'), groupRow('h')] })
-        expect(sent(scripted, 'DeleteGroups')).toEqual([['g', 'h'], ['h']])
-        expect(sent(scripted, 'FindCoordinator').flat().sort()).toEqual(['g', 'h', 'h'])
+        const { error } = await settle(admin.deleteGroups(['g', 'h']))
+        expect(error).toBeInstanceOf(KafkaJSDeleteGroupsError)
+        expect(error.groups).toEqual([
+          {
+            groupId: 'h',
+            errorCode: code,
+            errorMessage: null,
+            error: expect.objectContaining({ code }),
+          },
+        ])
+        expect(sent(scripted, 'DeleteGroups')).toEqual([['g', 'h']])
+        expect(sent(scripted, 'FindCoordinator').flat().sort()).toEqual(['g', 'h'])
       } finally {
         await admin.disconnect()
         scripted.assertClean()
@@ -337,7 +357,21 @@ describe('deleteGroups over real brokers', () => {
     }
   )
 
-  test('a group its coordinator never handles fails the call with its last row when retries run out', async () => {
+  test('a group id with a lone surrogate is sent again after a loading answer', async () => {
+    const { admin, schedule, scripted } = fixture()
+    schedule.once({ api: 'DeleteGroups' }, { results: [groupRow('�', 14)] })
+    try {
+      await admin.connect()
+      const outcome = await settle(admin.deleteGroups(['\ud800']))
+      expect(outcome).toEqual({ value: [groupRow('�')] })
+      expect(sent(scripted, 'DeleteGroups')).toEqual([['�'], ['�']])
+    } finally {
+      await admin.disconnect()
+      scripted.assertClean()
+    }
+  })
+
+  test('a group its coordinator keeps loading fails the call with its last row when retries run out', async () => {
     const { admin, scripted } = fixture()
     scripted.answer('DeleteGroups', (groupIds) => ({
       results: groupIds.map((id) => groupRow(id, id === 'h' ? 14 : 0)),
@@ -368,6 +402,7 @@ describe('deleteGroups over real brokers', () => {
       await admin.connect()
       const { error } = await settle(admin.deleteGroups(['g', 'h']))
       expect(error).toBeInstanceOf(KafkaJSInvariantViolation)
+      expect(error.message).toMatch(MISSING)
       expect(sent(scripted, 'DeleteGroups')).toEqual([['g', 'h']])
     } finally {
       await admin.disconnect()
@@ -421,6 +456,7 @@ describe('incrementalAlterConfigs over real brokers', () => {
       const result = admin.incrementalAlterConfigs({ resources }).catch((error) => error)
       await untilSettled(result)
       await expect(result).resolves.toBeInstanceOf(KafkaJSInvariantViolation)
+      await expect(result).resolves.toHaveProperty('message', expect.stringMatching(REPEATED))
       expect(
         scripted.requests().filter(({ api }) => api === 'IncrementalAlterConfigs')
       ).toHaveLength(1)

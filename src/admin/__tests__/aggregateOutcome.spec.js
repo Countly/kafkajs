@@ -5,6 +5,7 @@ const {
   KafkaJSAggregateError,
   KafkaJSConnectionError,
   KafkaJSDeliveryTimeout,
+  KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
@@ -313,6 +314,12 @@ describe('AggregateOutcome', () => {
       const error = thrownBy(() => withTerminal(refused).finish(outstanding))
 
       expect(error.errors).toEqual([refused, outstanding])
+    })
+
+    test('rethrows a coverage violation itself, not inside an aggregate with the terminal children', () => {
+      const violation = new KafkaJSInvariantViolation('CreateTopics response leaves an item')
+
+      expect(thrownBy(() => withTerminal(refused).finish(violation))).toBe(violation)
     })
   })
 })
