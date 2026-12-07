@@ -1404,6 +1404,7 @@ module.exports = class BrokerPool {
           revision: () => this.topology.revision,
           select: (preferred, avoided) => this.metadataSender(preferred, avoided),
           bound: this.requestTimeout + METADATA_BOUND_MARGIN_MS,
+          timeout: this.requestTimeout,
         }),
       }
     }

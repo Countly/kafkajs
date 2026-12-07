@@ -920,7 +920,7 @@ describe('Cluster > ordinary topology', () => {
     await jest.advanceTimersByTimeAsync(1)
     const timedOut = await a
     expect(timedOut).toBeInstanceOf(KafkaJSRequestTimeoutError)
-    expect(timedOut.message).toBe('Metadata request to broker 1 timed out after 5200 ms')
+    expect(timedOut.message).toBe('Metadata request to broker 1 timed out after 5000 ms')
 
     await silent[1].arrived()
     await jest.advanceTimersByTimeAsync(5199)

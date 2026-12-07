@@ -155,11 +155,14 @@ class MetadataRequests {
    *   demands' own selections and never one in `avoided`; null when there is none
    * @param {number} options.bound how long a request may hold the line without an outcome, in
    *   milliseconds
+   * @param {number} [options.timeout] the request timeout the user set, named in the timeout error;
+   *   defaults to `bound`
    */
-  constructor({ revision, select, bound }) {
+  constructor({ revision, select, bound, timeout = bound }) {
     this.revision = revision
     this.select = select
     this.bound = bound
+    this.timeout = timeout
     /** @type {Error|null} set once the line is closed: nothing starts on it any more */
     this.closed = null
     /** @type {Round|null} the request on the wire, or settled and not yet taken */
@@ -241,7 +244,7 @@ class MetadataRequests {
       this.fail(
         round,
         new KafkaJSRequestTimeoutError(
-          `Metadata request to broker ${round.sender?.nodeId} timed out after ${this.bound} ms`,
+          `Metadata request to broker ${round.sender?.nodeId} timed out after ${this.timeout} ms`,
           { broker: round.sender?.nodeId }
         )
       )
