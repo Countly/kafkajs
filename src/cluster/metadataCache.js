@@ -208,9 +208,9 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Notifies the routing listeners. Conservative: it does not diff what changed.
+   * Notifies the routing listeners. Conservative: it does not diff what changed. The leader hint
+   * publisher calls it once per answer, after all of that answer's writes.
    * Listeners can start long-lived work, so they must not inherit the publishing discovery.
-   * @private
    * @returns {void}
    */
   publishRoutingChange() {
@@ -505,16 +505,57 @@ module.exports = class MetadataCache {
       return false
     }
 
+    this.writeLeader(cached, leaderId, leaderEpoch)
+    this.publishRoutingChange()
+    return true
+  }
+
+  /**
+   * The cached partition a leader hint may move, or null: the topic is still the incarnation the
+   * hinted request was written for, and the hint's epoch is newer than the cached one. Any epoch
+   * is newer than an unknown cached one.
+   * @param {string} topic
+   * @param {number} partition
+   * @param {string|null} topicId the topic's id when the request was written; null when unknown
+   * @param {number} leaderEpoch
+   * @returns {{ leader: number, leaderEpoch: number, decoded: object|null }|null}
+   */
+  hintTarget(topic, partition, topicId, leaderEpoch) {
+    const entry = this.topics.get(topic)
+    const cached = entry?.partitions.get(partition)
+    if (!cached || entry.topicId !== topicId) return null
+    if (cached.leaderEpoch > UNKNOWN_EPOCH && leaderEpoch <= cached.leaderEpoch) return null
+    return cached
+  }
+
+  /**
+   * Writes a leader and epoch into a cached partition and its routing copy, without notifying:
+   * the caller notifies once its whole publication is written.
+   * @param {{ leader: number, leaderEpoch: number, decoded: object|null }} cached
+   * @param {number} leaderId
+   * @param {number} leaderEpoch
+   * @returns {void}
+   */
+  writeLeader(cached, leaderId, leaderEpoch) {
     cached.leader = leaderId
     cached.leaderEpoch = leaderEpoch
-
     if (cached.decoded) {
       cached.decoded.leader = leaderId
       cached.decoded.leaderEpoch = leaderEpoch
     }
+  }
 
-    this.publishRoutingChange()
-    return true
+  /**
+   * @param {number} nodeId
+   * @returns {boolean} whether any cached partition is led by this broker
+   */
+  leads(nodeId) {
+    for (const entry of this.topics.values()) {
+      for (const cached of entry.partitions.values()) {
+        if (cached.leader === nodeId) return true
+      }
+    }
+    return false
   }
 
   /**

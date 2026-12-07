@@ -12,6 +12,9 @@
  * written before that stamp is stale where it disagrees with the hinted address; `conflicts` tells
  * the publisher, which then discards the image instead of rolling the hint back. The next image
  * that names the broker, or leaves it out, clears its stamp.
+ *
+ * A broker a hint added, and no image has named since, is hint-only. The hint publisher retires
+ * it once no cached partition is led by it; the next image names it or drops it.
  */
 class OrdinaryTopology {
   constructor() {
@@ -23,6 +26,8 @@ class OrdinaryTopology {
     this.revision = 0
     /** @type {Map<string, number>} the revision a hint gave each broker whose address it set */
     this.hinted = new Map()
+    /** @type {Set<string>} ids a hint added that no image has named since */
+    this.hintOnly = new Set()
   }
 
   /**
@@ -67,12 +72,13 @@ class OrdinaryTopology {
       this.revision += 1
     }
     this.hinted.clear()
+    this.hintOnly.clear()
     return detached
   }
 
   /**
    * Records the endpoint a leader hint named, as `place` does, and stamps the broker when the hint
-   * added or moved it.
+   * added or moved it. A broker the hint added is hint-only until an image names it.
    * @param {{ nodeId: number, host: string, port: number, rack?: string|null }} endpoint
    * @param {(endpoint: { nodeId: number, host: string, port: number }) => import('../broker')} create
    * @returns {{ changed: boolean, replaced: import('../broker')|null }} whether the handle changed,
@@ -83,7 +89,17 @@ class OrdinaryTopology {
     const replaced = this.place(endpoint, create)
     const changed = this.brokers[endpoint.nodeId] !== before
     if (changed) this.hinted.set(String(endpoint.nodeId), this.revision)
+    if (changed && before === undefined) this.hintOnly.add(String(endpoint.nodeId))
     return { changed, replaced }
+  }
+
+  /**
+   * @param {{ nodeId: number|string, host: string, port: number }} endpoint
+   * @returns {boolean} whether the broker's handle is at exactly this address
+   */
+  holds({ nodeId, host, port }) {
+    const current = this.brokers[nodeId]
+    return !!current && current.connectionPool.host === host && current.connectionPool.port === port
   }
 
   /**
@@ -115,9 +131,7 @@ class OrdinaryTopology {
     const id = String(nodeId)
     const current = this.brokers[id]
     this.racks.set(id, rack ?? null)
-    if (current && current.connectionPool.host === host && current.connectionPool.port === port) {
-      return null
-    }
+    if (this.holds({ nodeId: id, host, port })) return null
     this.brokers[id] = create({ nodeId, host, port })
     this.revision += 1
     return current ?? null
@@ -134,6 +148,7 @@ class OrdinaryTopology {
       delete this.brokers[id]
       this.racks.delete(id)
       this.hinted.delete(id)
+      this.hintOnly.delete(id)
       this.revision += 1
     }
   }
@@ -158,6 +173,7 @@ class OrdinaryTopology {
     this.brokers = table
     this.racks.clear()
     this.hinted.clear()
+    this.hintOnly.clear()
     this.revision += 1
   }
 
@@ -170,6 +186,7 @@ class OrdinaryTopology {
     this.brokers = {}
     this.racks.clear()
     this.hinted.clear()
+    this.hintOnly.clear()
     if (detached.length > 0) this.revision += 1
     return detached
   }

@@ -467,7 +467,8 @@ const createRealChainSender = async (
     findConnectedBroker: async () => coordinator,
     findGroupCoordinator: async () => coordinator,
     removeBroker: () => {},
-    applyLeaderHint: async () => true,
+    hintWrite: () => ({ disconnects: 0, recoveries: 0, revision: 0 }),
+    publishLeaderHints: () => 0,
   })
   const eosManager = createEosManager({
     logger,

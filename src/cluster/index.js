@@ -1704,6 +1704,38 @@ module.exports = class Cluster {
   }
 
   /**
+   * Captures what the leader hints of a request's answer are judged against: the lifecycle and the
+   * broker table's revision. Called at the request's physical write.
+   * @returns {import('./brokerPool').HintWrite}
+   */
+  hintWrite() {
+    return this.brokerPool.hintWrite()
+  }
+
+  /**
+   * Commits the leader hints of one answer (KIP-951) as one synchronous publication: the partitions
+   * it accepts, the endpoints of their leaders and the routing they read become visible together,
+   * and the routing listeners are told once. See `BrokerPool#publishLeaderHints` for which hints it
+   * accepts.
+   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
+   * @param {object} answer
+   * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} answer.hints
+   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [answer.nodeEndpoints]
+   * @param {object} request what the hinted request was written under
+   * @param {import('./brokerPool').HintWrite|null} request.write captured at its write; null when
+   *   it was never written, which publishes nothing
+   * @param {Map<string, string|null>} request.topicIds each topic's id when the request was handed
+   *   to the broker, null when unknown
+   * @param {import('../producer/generation')} [request.fence] the producer lifecycle of the
+   *   request; a closed one publishes nothing
+   * @returns {number} how many partitions moved
+   */
+  publishLeaderHints({ hints, nodeEndpoints }, { write, topicIds, fence }) {
+    if (write === null || fence?.closed) return 0
+    return this.brokerPool.publishLeaderHints(hints, nodeEndpoints, { write, topicIds })
+  }
+
+  /**
    * Subscribes to the cluster-level "a known topic name came back with a different id" event.
    *
    * Internal: the consumer uses it to schedule a one-shot offset reset. Applications observe the

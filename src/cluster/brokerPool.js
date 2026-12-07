@@ -71,6 +71,61 @@ const { keys, assign, values } = Object
  */
 
 /**
+ * What an answer's leader hints are judged against, captured at its request's physical write.
+ * @typedef {object} HintWrite
+ * @property {number} disconnects the pool's disconnect count then
+ * @property {number} recoveries the pool's rebootstrap count then
+ * @property {number} revision the broker table's endpoint revision then
+ */
+
+/**
+ * Whether a hinted endpoint can be dialled: a node id of 0 or more (a broker that names no node
+ * says -1), a host, and a positive port. Without a host or port the builder would pick a seed.
+ * @param {{ nodeId: number, host: string, port: number }} endpoint
+ * @returns {boolean}
+ */
+const usableEndpoint = ({ nodeId, host, port }) =>
+  Number.isInteger(nodeId) && nodeId >= 0 && !!host && Number.isInteger(port) && port > 0
+
+/**
+ * An answer's usable endpoints by node id. An id named twice at different addresses maps to null:
+ * which one is current cannot be told.
+ * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [nodeEndpoints]
+ * @returns {Map<string, object|null>}
+ */
+const hintEndpoints = (nodeEndpoints = []) => {
+  const byId = new Map()
+  for (const endpoint of nodeEndpoints) {
+    if (!usableEndpoint(endpoint)) continue
+    const id = String(endpoint.nodeId)
+    const seen = byId.get(id)
+    if (seen === undefined) byId.set(id, endpoint)
+    else if (seen && (seen.host !== endpoint.host || seen.port !== endpoint.port))
+      byId.set(id, null)
+  }
+  return byId
+}
+
+/**
+ * An answer's hints, one per partition. A partition named twice with another leader or epoch is
+ * left out: which one is current cannot be told.
+ * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} hints
+ * @returns {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>}
+ */
+const distinctHints = (hints) => {
+  const byPartition = new Map()
+  for (const hint of hints) {
+    const key = `${hint.topic}\u0000${hint.partition}`
+    const seen = byPartition.get(key)
+    if (seen === undefined) byPartition.set(key, hint)
+    else if (seen && (seen.leaderId !== hint.leaderId || seen.leaderEpoch !== hint.leaderEpoch)) {
+      byPartition.set(key, null)
+    }
+  }
+  return [...byPartition.values()].filter(Boolean)
+}
+
+/**
  * The lifecycle a recovery checks, rebuilt from the private pre-write check a broker was called
  * with: a broker is handed `fence.guard` and nothing else. It answers only `closed` and `check()`,
  * all a rebootstrap asks of its fence, and keeps `guard` so recoveries of one lifecycle share.
@@ -651,16 +706,7 @@ module.exports = class BrokerPool {
 
     let changed = false
     for (const endpoint of nodeEndpoints) {
-      const { nodeId, host, port } = endpoint
-      if (
-        !Number.isInteger(nodeId) ||
-        nodeId < 0 ||
-        !host ||
-        !Number.isInteger(port) ||
-        port <= 0
-      ) {
-        continue
-      }
+      if (!usableEndpoint(endpoint)) continue
       const hinted = this.topology.hint(endpoint, (address) => this.createOrdinaryBroker(address))
       if (!hinted.changed) continue
       const { replaced } = hinted
@@ -668,6 +714,106 @@ module.exports = class BrokerPool {
       if (replaced) this.closeObsolete(replaced)
     }
     if (changed) this.notifyTelemetryAdvertisements()
+  }
+
+  /**
+   * Captures what an answer's leader hints are judged against. Called at the request's physical
+   * write.
+   * @returns {HintWrite}
+   */
+  hintWrite() {
+    return {
+      disconnects: this.disconnects,
+      recoveries: this.recoveries,
+      revision: this.topology.revision,
+    }
+  }
+
+  /**
+   * Commits the leader hints of one answer (KIP-951) as one synchronous publication.
+   *
+   * Nothing moves unless the answer's request was written in this lifecycle and the table is not
+   * empty: a hint updates a cluster an image already named and never makes the first broker. A
+   * partition moves when its hint names a leader and an epoch, its topic is still the incarnation
+   * the request was written for, the epoch is newer than the cached one, and the leader is
+   * routable: by its endpoint in the answer, or, with none, by its current handle. An id the
+   * answer names at two addresses, or a partition it names twice differently, moves nothing. An
+   * endpoint that would add or move a broker is used only when the table's revision is still the
+   * one of the write; otherwise the partition stays as it is, and the Metadata refresh the
+   * leadership error asks for recovers it. Only the endpoints of the accepted leaders are
+   * published.
+   *
+   * The table and the cache are written first, then the replaced handles retire (they refuse
+   * queued work and reserve their drains), and only then are the telemetry owner and the routing
+   * listeners told, each once. A broker that only hints added retires once no cached partition is
+   * led by it.
+   *
+   * A hinted address is not bound to its epoch: a later image that names the broker elsewhere
+   * moves it, even when the image is behind on the hinted partition's epoch, which the cache keeps.
+   * A broker reads an answer's broker list after its topic rows, each from its then current
+   * metadata, so an older epoch in the rows does not make the broker list older than the hint. The
+   * Java client lets every image set node addresses too.
+   *
+   * Allocates per call one map of endpoints, one of partitions and the accepted list.
+   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
+   * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} hints
+   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [nodeEndpoints]
+   * @param {object} request what the hinted request was written under
+   * @param {HintWrite} request.write
+   * @param {Map<string, string|null>} request.topicIds each topic's id when the request was
+   *   handed to the broker, null when unknown
+   * @returns {number} how many partitions moved
+   */
+  publishLeaderHints(hints, nodeEndpoints, { write, topicIds }) {
+    if (
+      write.disconnects !== this.disconnects ||
+      write.recoveries !== this.recoveries ||
+      keys(this.topology.brokers).length === 0
+    ) {
+      return 0
+    }
+    const endpoints = hintEndpoints(nodeEndpoints)
+    const unchanged = write.revision === this.topology.revision
+    const accepted = []
+    for (const { topic, partition, leaderId, leaderEpoch } of distinctHints(hints)) {
+      if (!Number.isInteger(leaderId) || leaderId < 0 || !Number.isInteger(leaderEpoch)) continue
+      if (leaderEpoch < 0) continue
+      const cached = this.metadataCache.hintTarget(
+        topic,
+        partition,
+        topicIds.get(topic) ?? null,
+        leaderEpoch
+      )
+      const endpoint = endpoints.get(String(leaderId))
+      if (!cached || endpoint === null) continue
+      const routable =
+        endpoint === undefined
+          ? this.topology.brokers[leaderId] !== undefined
+          : unchanged || this.topology.holds(endpoint)
+      if (routable) accepted.push({ cached, leaderId, leaderEpoch, endpoint })
+    }
+    if (accepted.length === 0) return 0
+
+    const retired = []
+    let advertised = false
+    for (const { endpoint } of accepted) {
+      if (!endpoint) continue
+      const hinted = this.topology.hint(endpoint, (address) => this.createOrdinaryBroker(address))
+      advertised ||= hinted.changed
+      if (hinted.replaced) retired.push(hinted.replaced)
+    }
+    for (const { cached, leaderId, leaderEpoch } of accepted) {
+      this.metadataCache.writeLeader(cached, leaderId, leaderEpoch)
+    }
+    for (const id of this.topology.hintOnly) {
+      if (this.metadataCache.leads(Number(id))) continue
+      retired.push(this.topology.brokers[id])
+      advertised = true
+    }
+    for (const broker of retired) this.closeObsolete(broker)
+    if (advertised) this.notifyTelemetryAdvertisements()
+    this.metadataCache.publishRoutingChange()
+    return accepted.length
   }
 
   /**

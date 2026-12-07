@@ -1,5 +1,5 @@
 const { failureSourceOf } = require('../broker/failureSource')
-const { OWNER } = require('../broker/privateOptions')
+const { OWNER, ON_WRITE } = require('../broker/privateOptions')
 const describeThrown = require('../network/describeThrown')
 const createRetry = require('../retry')
 const {
@@ -91,6 +91,41 @@ const topicIdsOf = (cluster, topics) => {
       return undefined
     }
     topicIds.set(topic, topicId)
+  }
+  return topicIds
+}
+
+/**
+ * What the leader hints of a Produce answer are judged against.
+ * @typedef {object} HintedRequest
+ * @property {Map<string, string|null>} topicIds each topic's id when the request was handed to
+ *   the broker, null when unknown
+ * @property {import('../cluster/brokerPool').HintWrite|null} write captured at the physical write;
+ *   null until then
+ */
+
+/**
+ * Captures the topic ids of a request about to be handed to its broker, for its answer's hints.
+ * @param {import("../../types").Cluster} cluster
+ * @param {{ topic: string }[]} topicData
+ * @returns {HintedRequest}
+ */
+const hintedRequestOf = (cluster, topicData) => {
+  const topicIds = new Map()
+  for (const { topic } of topicData) {
+    topicIds.set(topic, cluster.topicId(topic) ?? null)
+  }
+  return { topicIds, write: null }
+}
+
+/**
+ * The topic ids a request can be negotiated at v13 with (KIP-516).
+ * @param {Map<string, string|null>} topicIds
+ * @returns {Map<string, string>|undefined} the same map when every topic has an id
+ */
+const knownTopicIds = (topicIds) => {
+  for (const topicId of topicIds.values()) {
+    if (topicId === null) return undefined
   }
   return topicIds
 }
@@ -886,8 +921,6 @@ class DrainLoop {
   #outstanding = new Map()
   /** @type {Map<string, Promise<void>>} per broker with a hand-off not yet settled; an entry leaves when its last hand-off settles */
   #handoffs = new Map()
-  /** @type {Promise<void>[]} leader hints to apply before the next drain */
-  #hints = []
   #nextId = 0
   #running = false
   #dirty = false
@@ -1241,8 +1274,8 @@ class DrainLoop {
 
   /**
    * One pass. While the producer is not connected it rejects every queued batch with the error
-   * `send()` raises for that status and does nothing else - checked again after the leader hints
-   * and the metadata refresh it awaits, so a `disconnect()` begun meanwhile neither reconnects
+   * `send()` raises for that status and does nothing else - checked again after the metadata
+   * refresh it awaits, so a `disconnect()` begun meanwhile neither reconnects
    * the cluster nor sends anything new. Otherwise it settles the queued batches
    * whose deadline passed, then drains every broker that leads a partition whose first queued
    * batch is out of its backoff, a request per drain, until the manager has nothing left for it or
@@ -1258,9 +1291,6 @@ class DrainLoop {
       return
     }
 
-    if (this.#hints.length > 0) {
-      await Promise.all(this.#hints.splice(0))
-    }
     if (this.#refresh) {
       this.#refresh = false
       await this.#refreshMetadata()
@@ -1593,12 +1623,16 @@ class DrainLoop {
     tail.then(() => {
       if (this.#handoffs.get(nodeId) === tail) this.#handoffs.delete(nodeId)
     })
+    let written = null
     handed
-      .then(({ answer }) => answer)
+      .then(({ answer, request }) => {
+        written = request
+        return answer
+      })
       .then(
         (results) => {
           attempt.transport = null
-          this.#answered(nodeId, batches, results)
+          this.#answered(nodeId, batches, results, written)
         },
         (error) => {
           attempt.transport = null
@@ -1616,9 +1650,10 @@ class DrainLoop {
    * @param {ProduceAttempt} attempt fixed request membership and transmission right
    * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} owned the
    *   batches' records, taken over
-   * @returns {Promise<{ answer: Promise<import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined> }>}
+   * @returns {Promise<{ answer: Promise<import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined>, request: HintedRequest }>}
    *   once the request is handed to the broker; `answer` settles with its answer, and is wrapped so
-   *   that waiting for the hand-off does not wait for the answer
+   *   that waiting for the hand-off does not wait for the answer; `request` is what the answer's
+   *   leader hints are judged against
    */
   async #handOff(nodeId, batches, attempt, owned) {
     const refusal = attempt.guard()
@@ -1636,6 +1671,7 @@ class DrainLoop {
       batchCodecs(codec, compression, attempt, this.#callbacks)
     )
     const transactional = this.#eosManager.isTransactional()
+    const request = hintedRequestOf(this.#cluster, topicData)
 
     attempt.bindTransport(broker)
     const answer = broker.produce({
@@ -1653,18 +1689,16 @@ class DrainLoop {
             ? this.#compressionLevels?.zstd
             : undefined,
       topicData,
-      topicIds: transactional
-        ? undefined
-        : topicIdsOf(
-            this.#cluster,
-            topicData.map(({ topic }) => topic)
-          ),
+      topicIds: transactional ? undefined : knownTopicIds(request.topicIds),
       transactionVersion: this.#eosManager.stateManager.transactionVersion(),
       perPartitionResults: true,
       guard: attempt.guard,
       [OWNER]: attempt.owner,
+      [ON_WRITE]: () => {
+        request.write = this.#cluster.hintWrite()
+      },
     })
-    return { answer }
+    return { answer, request }
   }
 
   /**
@@ -1686,14 +1720,16 @@ class DrainLoop {
    * Settles each batch of a request from its partition's result. A partition the response does
    * not carry - or carries under a topic id the request did not ask for - failed retriably. At the
    * first failing result every partition error of the response is recorded (`seeAnswers`), before
-   * any failing batch settles, so an error object the response reuses is never projected.
+   * any failing batch settles, so an error object the response reuses is never projected. The
+   * response's leader hints are published first, together, so a batch sent again routes by them.
    * @param {string} nodeId
    * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
    * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} answer
    *   anything else - an `acks: 0` request has no answer - carries no partition
+   * @param {HintedRequest} request what the response's leader hints are judged against
    * @returns {void}
    */
-  #answered(nodeId, batches, answer) {
+  #answered(nodeId, batches, answer, request) {
     this.#answeredBy(nodeId)
     if (this.#generation?.closed) {
       for (const batch of batches) {
@@ -1705,6 +1741,7 @@ class DrainLoop {
     }
     const manager = this.#eosManager.stateManager
     const results = Array.isArray(answer) ? answer : []
+    this.#publishHints(results, request)
     for (const batch of batches) {
       deliveryOf(batch).dispatched = false
     }
@@ -1736,6 +1773,38 @@ class DrainLoop {
         this.#failed(manager, batch, result.error, result, occurrence)
       }
     })
+  }
+
+  /**
+   * Publishes the KIP-951 leader hints a response's failing partitions carry, as one commit. Best
+   * effort: a failure is logged and never changes how the batches settle.
+   * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} results
+   * @param {HintedRequest} request
+   * @returns {void}
+   */
+  #publishHints(results, request) {
+    let hints = null
+    let nodeEndpoints
+    for (const { error } of results) {
+      if (!error?.currentLeader) continue
+      const { leaderId, leaderEpoch } = error.currentLeader
+      ;(hints ??= []).push({
+        topic: error.topic,
+        partition: error.partition,
+        leaderId,
+        leaderEpoch,
+      })
+      nodeEndpoints = error.nodeEndpoints
+    }
+    if (hints === null) return
+    try {
+      this.#cluster.publishLeaderHints(
+        { hints, nodeEndpoints },
+        { write: request.write, topicIds: request.topicIds, fence: this.#generation }
+      )
+    } catch (error) {
+      this.#logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
+    }
   }
 
   /**
@@ -1943,7 +2012,8 @@ class DrainLoop {
 
   /**
    * Routing work a failure asks for before the next drain: a closed connection's broker is
-   * dropped, a KIP-951 leader hint is applied, and stale metadata is refreshed. All best effort.
+   * dropped, and stale metadata is refreshed. Leader hints are published with their whole
+   * response (`#publishHints`). All best effort.
    * @param {Error} e
    * @returns {void}
    */
@@ -1951,25 +2021,6 @@ class DrainLoop {
     if (this.#generation?.closed) return
     if (e.name === 'KafkaJSConnectionClosedError') {
       this.#cluster.removeBroker({ host: e.host, port: e.port, source: failureSourceOf(e) })
-    }
-
-    if (e.currentLeader) {
-      this.#hints.push(
-        Promise.resolve(
-          this.#cluster.applyLeaderHint(
-            {
-              topic: e.topic,
-              partition: e.partition,
-              leaderId: e.currentLeader.leaderId,
-              leaderEpoch: e.currentLeader.leaderEpoch,
-              nodeEndpoints: e.nodeEndpoints,
-            },
-            ...fenceArgs(this.#generation)
-          )
-        ).catch((hintError) => {
-          this.#logger.debug(`Best-effort leader hint application failed: ${hintError.message}`)
-        })
-      )
     }
 
     if (refreshesMetadata(e)) {
