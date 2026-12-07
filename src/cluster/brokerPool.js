@@ -900,6 +900,7 @@ module.exports = class BrokerPool {
    * The table and the slot are read anew in every attempt: a Metadata image, a rebootstrap or a
    * removal can change either between two attempts. A bootstrap broker replaced or detached while
    * it connected neither rotates the list nor writes its versions; the next attempt decides again.
+   * An attempt whose every ordinary broker fails to connect may rebootstrap; see `discoverOnce`.
    *
    * @public
    * @param {object} [options]
@@ -982,6 +983,11 @@ module.exports = class BrokerPool {
    * when the slot is empty and rotated to the next seed on a connection failure. It is the single
    * implementation behind `connectDiscovery`'s retries and behind callers that own their own retry
    * loop or deadline (`Cluster#stageMetadata`, `Cluster#groupMetadata`).
+   *
+   * When every ordinary broker fails to connect, the pass applies trigger (c) under the same gate
+   * as `findConnectedBroker` (KIP-899): it rebootstraps and goes on to the new bootstrap broker, so
+   * a client whose whole cluster moved reaches the configured list instead of retrying brokers
+   * that are gone. Without the gate the failure is thrown for the caller's retrier.
    * @public
    * @param {(error: Error) => any} bail ends the caller's attempt with a final error: the retrier's
    *   bail, or a function that throws it
@@ -1021,14 +1027,39 @@ module.exports = class BrokerPool {
     const entryRefusal = evaluateGuard(guard)
     if (entryRefusal) return bail(entryRefusal)
     if (keys(this.brokers).length > 0) {
-      return this.connectOrdinary(bail, {
-        fence,
-        guard,
-        preDialGuard: effectivePreDialGuard,
-        preDialCancel: effectivePreDialCancel,
-        retryCount,
-        retryTime,
-      })
+      const nodeIds = keys(this.brokers)
+      const recoveries = this.recoveries
+      try {
+        return await this.connectOrdinary(bail, {
+          fence,
+          guard,
+          preDialGuard: effectivePreDialGuard,
+          preDialCancel: effectivePreDialCancel,
+          retryCount,
+          retryTime,
+        })
+      } catch (failure) {
+        // connectOrdinary tries every broker unless one fails otherwise than by connecting
+        const unreachable = isConnectionFailure(failure) || isIllegalSaslState(failure)
+        if (
+          !unreachable ||
+          this.recoveries !== recoveries ||
+          !this.shouldRebootstrapOnAllBrokersUnavailable(nodeIds, false)
+        ) {
+          throw failure
+        }
+        const recovery = await this.rebootstrap('all-brokers-unavailable', { fence }).then(
+          () => ({}),
+          (error) => ({ error })
+        )
+        fence?.check()
+        checked(null)
+        const recoveryRefusal = evaluateGuard(guard)
+        if (recoveryRefusal) return bail(recoveryRefusal)
+        if ('error' in recovery) throw recovery.error
+        // A Metadata image published meanwhile: the next attempt tries its brokers
+        if (keys(this.brokers).length > 0) throw failure
+      }
     }
 
     let seedBroker = this.seedBroker

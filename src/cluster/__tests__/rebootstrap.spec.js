@@ -600,6 +600,71 @@ describe('BrokerPool > rebootstrap', () => {
       // nodeIds === [] and the precondition stops them.
       expect(events.filter((e) => e.reason === 'all-brokers-unavailable')).toHaveLength(1)
     })
+
+    /**
+     * A pool whose table holds two brokers that refuse every connection, with its bootstrap slot
+     * empty, as Metadata leaves it.
+     * @param {object} [options] `createCluster` options
+     * @returns {{ pool: object, events: object[], replace: jest.SpyInstance }}
+     */
+    const everyCachedBrokerRefusing = (options) => {
+      const { cluster, events } = createCluster({ retry: { retries: 0 }, ...options })
+      const pool = cluster.brokerPool
+      stubSeed(pool, async () => ok)
+      pool.bootstrap.take()
+      const replace = jest.spyOn(pool.bootstrap, 'replace')
+      const gone = () => ({
+        isConnected: () => false,
+        disconnect: async () => {},
+        retire: async () => {},
+      })
+      pool.brokers = { 1: gone(), 2: gone() }
+      pool.findBroker = jest.fn(async () => {
+        throw new KafkaJSConnectionError('Connection refused')
+      })
+      return { pool, events, replace }
+    }
+
+    test('connect() over a table whose every broker refuses rebootstraps and connects the new bootstrap broker in one attempt', async () => {
+      const { pool, events, replace } = everyCachedBrokerRefusing()
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).resolves.toBeUndefined()
+
+      expect(pool.findBroker).toHaveBeenCalledTimes(2)
+      expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+      expect(pool.brokers).toEqual({})
+      expect(replace).toHaveBeenCalledTimes(1)
+      const installed = await replace.mock.results[0].value
+      expect(pool.seedBroker).toBe(installed)
+      expect(pool.connectedBroker()).toBe(installed)
+    })
+
+    test('connect() over a table whose every broker refuses keeps the table when no success armed the trigger', async () => {
+      const { pool, events } = everyCachedBrokerRefusing()
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
+
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+      expect(pool.seedBroker).toBeUndefined()
+    })
+
+    test('connect() over a table whose every broker refuses never rebootstraps under metadataRecoveryStrategy "none"', async () => {
+      const { pool, events } = everyCachedBrokerRefusing({ metadataRecoveryStrategy: 'none' })
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
+
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    })
   })
 
   describe('teardown and state', () => {
