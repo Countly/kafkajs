@@ -1,7 +1,10 @@
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const zlib = require('zlib')
+const { pathToFileURL } = require('url')
 const {
+  MODE_FLAGS,
   TRACE_FLAGS,
   analyse,
   classify,
@@ -10,6 +13,8 @@ const {
   features,
   parseArgs,
   parseTrace,
+  readProfiles,
+  relativeTo,
 } = require('../diagnostics/decoderTrace')
 
 const RESULT = (nsPerOp) =>
@@ -33,6 +38,37 @@ const EXCERPT = [
   ...DEOPT,
   `[completed compiling 0x2a1c0b01 <JSFunction dec${RESULT(1234.5)}`,
 ].join('\n')
+
+const fileUrl = (...parts) => pathToFileURL(path.resolve(...parts)).href
+
+/**
+ * A tiny `.cpuprofile`: `walk` recurses into itself under `main`, beside the garbage collector and
+ * an anonymous dependency function. It has `walkHits + 5` samples.
+ */
+const cpuProfile = (walkHits, tree = 'tree-b') => {
+  const frame = (functionName, url = '', lineNumber = -1) => ({
+    functionName,
+    scriptId: '0',
+    url,
+    lineNumber,
+    columnNumber: 0,
+  })
+  const walk = frame('walk', fileUrl(tree, 'src/protocol/decoder.js'), 9)
+  return {
+    nodes: [
+      { id: 1, callFrame: frame('(root)'), hitCount: 0, children: [2, 5, 6] },
+      { id: 2, callFrame: frame('main', fileUrl(tree, 'src/a.js'), 0), hitCount: 1, children: [3] },
+      { id: 3, callFrame: walk, hitCount: 2, children: [4] },
+      { id: 4, callFrame: walk, hitCount: walkHits - 2 },
+      { id: 5, callFrame: frame('(garbage collector)'), hitCount: 3 },
+      { id: 6, callFrame: frame('', fileUrl('node_modules/x/index.js'), 4), hitCount: 1 },
+    ],
+    startTime: 0,
+    endTime: 1,
+    samples: [],
+    timeDeltas: [],
+  }
+}
 
 describe('Benchmarks > decoderTrace diagnostic', () => {
   test('parses optimisations, deoptimisations, inlining and the result glued to a cut trace line', () => {
@@ -190,19 +226,133 @@ describe('Benchmarks > decoderTrace diagnostic', () => {
     }
   })
 
+  test('aggregates self and total sample shares per function from CPU profiles, counting a recursive function once per sample', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-profile-'))
+    try {
+      fs.writeFileSync(path.join(dir, 'CPU.1.cpuprofile'), JSON.stringify(cpuProfile(5)))
+      fs.writeFileSync(
+        path.join(dir, 'CPU.2.cpuprofile.gz'),
+        zlib.gzipSync(JSON.stringify(cpuProfile(15)))
+      )
+      fs.writeFileSync(path.join(dir, 'notes.txt'), 'not a profile')
+      const relative = relativeTo([path.resolve('tree-b'), process.cwd()])
+      expect(readProfiles(dir, relative)).toEqual(
+        new Map([
+          ['(root)', { self: 0, total: 1, lines: [] }],
+          ['main src/a.js', { self: 2 / 30, total: 22 / 30, lines: [1] }],
+          ['walk src/protocol/decoder.js', { self: 20 / 30, total: 20 / 30, lines: [10] }],
+          ['(garbage collector)', { self: 6 / 30, total: 6 / 30, lines: [] }],
+          ['(anonymous) node_modules/x/index.js:5', { self: 2 / 30, total: 2 / 30, lines: [5] }],
+        ])
+      )
+      expect(readProfiles(path.join(dir, 'missing'), relative)).toBeNull()
+      expect(relative('node:internal/main/run_main_module')).toBe(
+        'node:internal/main/run_main_module'
+      )
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('collects a CPU profile per process in profile mode and ranks functions by self-time share', () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-trace-'))
+    try {
+      const calls = []
+      const spawn = (command, argv, { cwd, stdio }) => {
+        const run = calls.filter((call) => call.cwd === cwd).length
+        calls.push({ argv, cwd })
+        const slow = cwd === 'tree-b' && run % 2 === 1
+        const dir = argv[0].slice('--cpu-prof-dir='.length)
+        fs.mkdirSync(dir, { recursive: true })
+        const profile = JSON.stringify(cpuProfile(slow ? 15 : 5, cwd))
+        fs.writeFileSync(path.join(dir, 'CPU.1.cpuprofile'), profile)
+        fs.writeSync(stdio[1], RESULT(slow ? 110 : 100))
+        return { status: 0, signal: null }
+      }
+      collect(
+        {
+          trees: { A: 'tree-a', B: 'tree-b' },
+          mode: 'profile',
+          arm: 'readUVarIntArrayAsync',
+          runs: 2,
+          flags: [],
+          out,
+        },
+        { spawn, head: (dir) => `head-of-${dir}` }
+      )
+      expect(calls[0].argv).toEqual([
+        `--cpu-prof-dir=${path.join(out, 'profiles', '0-A')}`,
+        ...MODE_FLAGS.profile,
+        'scripts/benchmarks/arrayDecode.js',
+        '--arm',
+        'readUVarIntArrayAsync',
+        '--work-multiplier',
+        '1',
+      ])
+
+      const summary = analyse({ out, threshold: 0.035 })
+      expect(summary.mode).toBe('profile')
+      expect(summary.counts).toEqual({
+        A: { fast: 2, slow: 0, failed: 0 },
+        B: { fast: 1, slow: 1, failed: 0 },
+      })
+      expect(summary.bVersusA.map((row) => row.function)).toEqual([
+        'walk src/protocol/decoder.js',
+        '(garbage collector)',
+        'main src/a.js',
+        '(anonymous) node_modules/x/index.js:5',
+      ])
+      expect(summary.bVersusA[0]).toEqual({
+        function: 'walk src/protocol/decoder.js',
+        left: 0.625,
+        right: 0.5,
+        difference: 0.125,
+        totalLeft: 0.625,
+        totalRight: 0.5,
+        totalDifference: 0.125,
+        selfNsLeft: 66.25,
+        selfNsRight: 50,
+        linesLeft: [10],
+        linesRight: [10],
+      })
+      expect(summary.slowVersusFastB[0]).toMatchObject({
+        function: 'walk src/protocol/decoder.js',
+        left: 0.75,
+        right: 0.5,
+        difference: 0.25,
+      })
+      expect(summary.processes.map(({ profile, functions }) => [profile, functions])).toEqual([
+        [path.join('profiles', '0-A'), undefined],
+        [path.join('profiles', '0-B'), undefined],
+        [path.join('profiles', '1-B'), undefined],
+        [path.join('profiles', '1-A'), undefined],
+      ])
+      expect(fs.readFileSync(path.join(out, 'summary.md'), 'utf8')).toContain(
+        '| walk src/protocol/decoder.js | 10 / 10 | 62.50% | 50.00% | 62.50% | 50.00% | 66 | 50 |'
+      )
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true })
+    }
+  })
+
   test('parses collect and analyse arguments strictly', () => {
     expect(
       parseArgs(['collect', '--tree-a', 'a', '--tree-b', 'b', '--out', 'o', '--flags', ''])
     ).toEqual({
-      mode: 'collect',
+      command: 'collect',
       out: 'o',
+      mode: 'trace',
       arm: 'readUVarIntArrayAsync',
       runs: 20,
       flags: [],
       trees: { A: 'a', B: 'b' },
     })
+    expect(
+      parseArgs(['collect', '--tree-a', 'a', '--tree-b', 'b', '--out', 'o', '--mode', 'profile'])
+        .mode
+    ).toBe('profile')
     expect(parseArgs(['analyse', '--out', 'o'])).toEqual({
-      mode: 'analyse',
+      command: 'analyse',
       out: 'o',
       threshold: 0.035,
     })
@@ -215,6 +365,8 @@ describe('Benchmarks > decoderTrace diagnostic', () => {
       ['analyse', '--out', 'o', '--runs', '3'],
       ['collect', '--tree-a', 'a', '--out', 'o'],
       ['collect', '--tree-a', 'a', '--tree-b', 'b', '--out', 'o', '--arm', 'nope'],
+      ['collect', '--tree-a', 'a', '--tree-b', 'b', '--out', 'o', '--mode', 'nope'],
+      ['analyse', '--out', 'o', '--mode', 'profile'],
       ['collect', '--tree-a', 'a', '--tree-b', 'b', '--out', 'o', '--runs', '0'],
       ['collect', '--tree-a', 'a', '--tree-b', 'b', '--out', 'o', '--flags', 'rm -rf'],
     ])

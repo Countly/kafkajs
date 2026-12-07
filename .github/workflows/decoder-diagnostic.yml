@@ -1,12 +1,18 @@
-# V8 optimisation diagnostic for one array-decode benchmark arm, run by manual dispatch only. It runs the
-# arm in separate processes on a baseline tree (A) and a candidate tree (B), interleaved, under
-# --trace-opt, --trace-deopt and --trace-turbo-inlining, then compares the trace features of slow and
-# fast processes. Both trees run this checkout's benchmark script, as the decoder gate does. It gates
-# nothing and its output is never acceptance evidence.
+# V8 diagnostic for one array-decode benchmark arm, run by manual dispatch or a push to its own
+# branch. It runs the arm in separate processes on a baseline tree (A) and a candidate tree (B),
+# interleaved, in one mode: trace (--trace-opt, --trace-deopt, --trace-turbo-inlining), profile (a
+# V8 CPU profile per process) or plain. It then compares slow with fast processes, and B with A, by
+# trace features or by per-function self-time shares. Both trees run this checkout's benchmark
+# script, as the decoder gate does. It gates nothing and its output is never acceptance evidence.
 name: Decoder diagnostic
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: What each process records
+        type: choice
+        options: [profile, trace, plain]
+        default: profile
       arm:
         description: The arrayDecode.js arm to trace
         type: string
@@ -14,7 +20,7 @@ on:
       runs:
         description: Processes per tree (1 to 200)
         type: string
-        default: '20'
+        default: '30'
       ref_a:
         description: Baseline commit (A)
         type: string
@@ -61,15 +67,16 @@ jobs:
           }
           prepare a "$REF_A"
           prepare b "$REF_B"
-      - name: Run and trace the arm
+      - name: Run the arm
         timeout-minutes: 45
         env:
+          MODE: ${{ inputs.mode || 'profile' }}
           ARM: ${{ inputs.arm || 'readUVarIntArrayAsync' }}
           RUNS: ${{ inputs.runs || '30' }}
-          EXTRA_FLAGS: ${{ inputs.extra_flags || '--no-trace-opt --no-trace-deopt --no-trace-turbo-inlining' }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags }}
         run: >-
           node scripts/benchmarks/diagnostics/decoderTrace.js collect
-          --tree-a "$RUNNER_TEMP/tree-a" --tree-b "$RUNNER_TEMP/tree-b"
+          --tree-a "$RUNNER_TEMP/tree-a" --tree-b "$RUNNER_TEMP/tree-b" --mode "$MODE"
           --arm "$ARM" --runs "$RUNS" --flags "$EXTRA_FLAGS" --out "$RUNNER_TEMP/decoder-diagnostic"
       - name: Compare slow and fast processes
         if: always()
@@ -80,10 +87,10 @@ jobs:
           node scripts/benchmarks/diagnostics/decoderTrace.js analyse --out "$out" || status=$?
           cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "${status:-0}"
-      - name: Compress the traces
+      - name: Compress the logs and profiles
         if: always()
         timeout-minutes: 5
-        run: find "$RUNNER_TEMP/decoder-diagnostic/traces" -name '*.log' -exec gzip -9 {} + || true
+        run: find "$RUNNER_TEMP/decoder-diagnostic" -type f \( -name '*.log' -o -name '*.cpuprofile' \) -exec gzip -9 {} + || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
