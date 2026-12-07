@@ -1,10 +1,17 @@
 const createAdmin = require('../index')
 const createRetry = require('../../retry')
-const { isPerItemFailure, settleAggregate, AggregateOutcome } = require('../aggregateOutcome')
+const {
+  coveredDefinition,
+  isPerItemFailure,
+  settleAggregate,
+  AggregateOutcome,
+} = require('../aggregateOutcome')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const {
   KafkaJSAggregateError,
   KafkaJSConnectionError,
   KafkaJSDeliveryTimeout,
+  KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
@@ -162,6 +169,16 @@ describe('settleAggregate', () => {
   })
 })
 
+describe('coveredDefinition', () => {
+  it('returns no builder for a version the wrapped definition does not implement', () => {
+    const definition = { versions: ['0'], protocol: ({ version }) => version === 0 && (() => ({})) }
+    const covered = coveredDefinition(apiKeys.CreateTopics, definition)
+
+    expect(covered.protocol({ version: 99 })).toBe(false)
+    expect(covered.protocol({ version: 0 })).toBeInstanceOf(Function)
+  })
+})
+
 describe('isPerItemFailure', () => {
   test.each([
     ['an aggregate with children', aggregate(child(REQUEST_TIMED_OUT, { topic: 'a' })), true],
@@ -313,6 +330,12 @@ describe('AggregateOutcome', () => {
       const error = thrownBy(() => withTerminal(refused).finish(outstanding))
 
       expect(error.errors).toEqual([refused, outstanding])
+    })
+
+    test('rethrows a coverage violation itself, not inside an aggregate with the terminal children', () => {
+      const violation = new KafkaJSInvariantViolation('CreateTopics response leaves an item')
+
+      expect(thrownBy(() => withTerminal(refused).finish(violation))).toBe(violation)
     })
   })
 })

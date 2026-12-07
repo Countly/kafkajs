@@ -740,6 +740,27 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
   /** The first timestamp of a record batch, read from its v2 header by hand. */
   const firstTimestampOf = (bytes) => bytes.readBigInt64BE(27)
 
+  test('a topic that is not a string and a partition that is an object are each converted to a string once, when the send is copied', () => {
+    const topic = { toString: jest.fn(() => 'named-topic') }
+    const partition = { toString: jest.fn(() => '3') }
+    const refused = []
+
+    const [copy, numbered] = Accumulator.snapshot(
+      [
+        { topic, messages: [{ value: 'v', partition }, { value: 1 }] },
+        { topic: 7, messages: [] },
+      ],
+      (name, field) => refused.push([name, field])
+    )
+
+    expect(copy.topic).toBe('named-topic')
+    expect(copy.messages[0]).toEqual({ value: 'v', partition: '3' })
+    expect(numbered.topic).toBe('7')
+    expect(refused).toEqual([['named-topic', 'value']])
+    expect(topic.toString).toHaveBeenCalledTimes(1)
+    expect(partition.toString).toHaveBeenCalledTimes(1)
+  })
+
   test('changing a record, its headers, a header-value array or its timestamps after the call changes neither the bytes nor the charge', async () => {
     const { producer, admission, written, release } = await heldProducer()
     const date = new Date(1700000000123)

@@ -17,6 +17,7 @@ const LIVE_ARMS = {
   ADMIN_TOKENS_E2E: 'docker-compose.tokens.yml',
   ADMIN_LOGDIRS_E2E: 'docker-compose.logdirs.yml',
   ADMIN_TIERED_E2E: 'docker-compose.tiered.yml',
+  SHARE_BUDGET_E2E: 'docker-compose.share.yml',
 }
 
 /** @returns {string[]} the `needs` flags the workflow's "Read check" step accepts */

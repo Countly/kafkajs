@@ -173,6 +173,7 @@ class Admission {
     }
 
     const cancels = this.#cancels
+    // An async hook runs application code as this promise is created, which may abort or cancel.
     return new Promise((resolve, reject) => {
       if (abortSignal?.error != null) {
         reject(abortSignal.error)
@@ -199,7 +200,7 @@ class Admission {
         abortSignal.add(onAbort)
       }
       const timer = setTimeout(() => {
-        if (!this.#waiters.remove(waiter)) return
+        this.#waiters.remove(waiter)
         waiter.resolve = null
         this.#detachAbort(waiter)
         this.#waitingBytes -= bytes

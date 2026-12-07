@@ -47,10 +47,11 @@ const {
  * @param {import('../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
  *   the answer's decompression budget; a compressed message that does not fit it ends the set
  *   like a partial tail and sets `deferred`
- * @returns {Promise<{ messages: object[], deferred?: true, corruption?: { reason: string,
- *   offset: string, error: KafkaJSCorruptRecordError } }>} complete messages before any partial
- *   tail, deferred or corrupt message, in wire order; `deferred` when the budget ended the set and
- *   `corruption` when a message was corrupt; each absent otherwise
+ * @returns {Promise<{ messages: object[], deferred?: true, rest?: Buffer, corruption?: {
+ *   reason: string, offset: string, error: KafkaJSCorruptRecordError } }>} complete messages
+ *   before any partial tail, deferred or corrupt message, in wire order; `deferred` when the budget
+ *   ended the set, with `rest`, the set's bytes from the message that did not fit on (a view, not
+ *   a copy), and `corruption` when a message was corrupt; each absent otherwise
  * @throws {KafkaJSNotImplemented} when the selected optional codec is unavailable
  */
 module.exports = async (
@@ -67,10 +68,11 @@ module.exports = async (
   const messageSetSize = size || primaryDecoder.readInt32()
   const messageSetDecoder = primaryDecoder.slice(messageSetSize)
   let corruption
-  let deferred = false
+  let rest = null
 
   while (messageSetDecoder.offset < messageSetSize) {
     let wrapper = null
+    const start = messageSetDecoder.offset
 
     try {
       const message = EntryDecoder(messageSetDecoder, checkCrcs)
@@ -106,7 +108,7 @@ module.exports = async (
       }
 
       if (e instanceof ExpansionBudgetExhausted) {
-        deferred = true
+        rest = messageSetDecoder.buffer.subarray(start)
         break
       }
 
@@ -129,7 +131,7 @@ module.exports = async (
 
   primaryDecoder.forward(messageSetSize)
   if (corruption) return { messages, corruption }
-  return deferred ? { messages, deferred } : { messages }
+  return rest ? { messages, deferred: true, rest } : { messages }
 }
 
 /**

@@ -510,6 +510,17 @@ describe('Consumer > one decompression budget per Fetch answer', () => {
     expect(partition).not.toHaveProperty('corruption')
   })
 
+  test('hands a deferred partition no view of the response frame', async () => {
+    const [partition] = await decoded(
+      [[0, [0, 1, 2, 3].map((offset) => valueBatch(offset))]],
+      [0],
+      { maxDecompressedBatchBytes: TWO_AND_A_HALF }
+    )
+
+    expect(partition.deferred).toBe(true)
+    expect(partition).not.toHaveProperty('rest')
+  })
+
   test('shares the budget across partitions', async () => {
     const partitions = await decoded(
       [0, 1, 2, 3].map((partition) => [partition, [valueBatch(0)]]),
