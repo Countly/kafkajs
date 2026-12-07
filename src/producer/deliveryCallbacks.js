@@ -31,18 +31,46 @@ const routingRecord = (message) => {
   return Object.freeze(copy)
 }
 
+/**
+ * The codec frames of every producer in the current async context. One instance per process,
+ * because on Node 22 each AsyncLocalStorage that has run stays in a process-wide list.
+ * @type {AsyncLocalStorage<{ owner: DeliveryCallbacks, context: { active: boolean }, parent?: object }>}
+ */
+const codecFrames = new AsyncLocalStorage()
+
 /** Tracks custom delivery code for one producer, including its transactions. */
 class DeliveryCallbacks {
   #partitionerDepth = 0
-  #codec = new AsyncLocalStorage()
 
   /** Throws before a public producer or transaction operation can do work. */
   check = () => {
-    if (this.#partitionerDepth !== 0 || this.#codec.getStore()?.active) {
+    if (this.#partitionerDepth !== 0 || this.#codecActive()) {
       throw new KafkaJSNonRetriableError(
         'A custom partitioner or compression codec cannot call its own producer or transaction'
       )
     }
+  }
+
+  /**
+   * Whether one of this producer's codecs is running in the current async context,
+   * including below another producer's codec.
+   * @returns {boolean}
+   */
+  #codecActive() {
+    for (let frame = codecFrames.getStore(); frame; frame = frame.parent) {
+      if (frame.owner === this && frame.context.active) return true
+    }
+    return false
+  }
+
+  /**
+   * Runs `fn` inside a codec frame of this producer.
+   * @param {{ active: boolean }} context
+   * @param {Function} fn
+   * @returns {*} what `fn` returns
+   */
+  #runCodec(context, fn) {
+    return codecFrames.run({ owner: this, context, parent: codecFrames.getStore() }, fn)
   }
 
   /**
@@ -74,7 +102,7 @@ class DeliveryCallbacks {
     const context = { active: true }
     let implementation
     try {
-      implementation = this.#codec.run(context, () => Reflect.apply(factory, receiver, []))
+      implementation = this.#runCodec(context, () => Reflect.apply(factory, receiver, []))
     } catch (error) {
       throw codecError(error)
     } finally {
@@ -84,7 +112,7 @@ class DeliveryCallbacks {
       compress: async (...args) => {
         context.active = true
         try {
-          return await this.#codec.run(context, async () => implementation.compress(...args))
+          return await this.#runCodec(context, async () => implementation.compress(...args))
         } catch (error) {
           throw codecError(error)
         } finally {
