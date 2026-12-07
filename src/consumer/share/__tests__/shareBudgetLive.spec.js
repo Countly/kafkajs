@@ -209,6 +209,7 @@ const runCase = async (scope) => {
 
     f.row('observations', {
       proof: {
+        topicId: metadata.topicId,
         budget: BUDGET,
         batches: BATCHES,
         records: RECORDS,
