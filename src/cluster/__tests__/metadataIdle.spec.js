@@ -64,7 +64,6 @@ const build = (options = {}) => {
     retire: async () => {},
     metadata: jest.fn(async (topics) => answer(topics)),
   }
-  cluster.brokerPool.seedBroker = broker
   cluster.brokerPool.brokers = { 0: broker }
   cluster.brokerPool.findConnectedBroker = async () => broker
   return { cluster, broker }

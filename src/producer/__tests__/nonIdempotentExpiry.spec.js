@@ -530,7 +530,6 @@ describe.each(['tv1', 'tv2'])('plain late failure identity profile %s', (profile
         removeBroker.call(this, args)
         removed = {
           brokers: Object.values(this.brokerPool.brokers),
-          seed: this.brokerPool.seedBroker,
           retired: source.broker.retired,
           generation: source.broker.connectionPool.generation,
           generationBase: source.broker.connectionPool.generationBase,
@@ -583,7 +582,6 @@ describe.each(['tv1', 'tv2'])('plain late failure identity profile %s', (profile
         for (const key of Object.keys(brokerPool.brokers)) {
           if (brokerPool.brokers[key] === old) brokerPool.brokers[key] = replacement
         }
-        if (brokerPool.seedBroker === old) brokerPool.seedBroker = replacement
       }
       releaseFailure()
       await pump(() => remove.mock.calls.length === 1)
@@ -595,7 +593,6 @@ describe.each(['tv1', 'tv2'])('plain late failure identity profile %s', (profile
       expect(settlements.mock.calls[0][0].error).toBe(timeout)
       if (kind === 'current') {
         expect(removed.brokers).not.toContain(old)
-        expect(removed.seed).not.toBe(old)
         expect(removed.retired).toBe(true)
       } else {
         expect(removed.brokers).toContain(replacement || old)

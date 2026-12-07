@@ -495,7 +495,7 @@ describe('Consumer > crash supervision', () => {
       )
       pool.seedBroker = oldSeed
       pool.findConnectedBroker = async () => pool.seedBroker
-      pool.createSeedBroker = async () => {
+      pool.bootstrap.replace = async () => {
         pool.seedBroker = newSeed
         pool.closeObsolete(oldSeed)
         return newSeed

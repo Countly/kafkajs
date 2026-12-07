@@ -74,7 +74,6 @@ const clusterWith = (answers) => {
     connectionPool: { host: 'localhost', port: 9092, rack: null },
     metadata: jest.fn(async () => answers.shift()),
   }
-  cluster.brokerPool.seedBroker = broker
   cluster.brokerPool.brokers = { 1: broker }
   cluster.brokerPool.findConnectedBroker = async () => broker
   return { cluster, broker }
@@ -282,7 +281,7 @@ describe('subscription matching and metadata scope', () => {
 
   test('first pattern registration fences an already-started unscoped snapshot pre-step', async () => {
     const held = gate()
-    const { cluster } = clusterWith([held.promise])
+    const { cluster, broker } = clusterWith([held.promise])
     const pending = cluster.brokerPool.refreshMetadata(['old'])
     await Promise.resolve()
     try {
@@ -294,9 +293,9 @@ describe('subscription matching and metadata scope', () => {
       expect(cluster.brokerPool.metadata).toBeNull()
       expect(cluster.metadataCache.topics.size).toBe(0)
       const current = metadata(['orders-1'])
-      cluster.brokerPool.seedBroker.metadata.mockImplementationOnce(async () => current)
+      broker.metadata.mockImplementationOnce(async () => current)
       await cluster.brokerPool.refreshMetadata(['old'])
-      expect(cluster.brokerPool.seedBroker.metadata).toHaveBeenLastCalledWith([], {
+      expect(broker.metadata).toHaveBeenLastCalledWith([], {
         allowAutoTopicCreation: false,
         guard: expect.any(Function),
       })
@@ -375,7 +374,7 @@ describe('discovery refreshes and their scope', () => {
       metadata: jest.fn(async () => metadata(['orders-1', 'payments-1'])),
     }
     pool.findConnectedBroker = async () => pool.seedBroker
-    pool.createSeedBroker = async () => {
+    pool.bootstrap.replace = async () => {
       pool.seedBroker = next
       return next
     }

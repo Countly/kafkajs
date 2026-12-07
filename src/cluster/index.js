@@ -1621,6 +1621,15 @@ module.exports = class Cluster {
   }
 
   /**
+   * The rack the latest Metadata gave an ordinary broker; a coordinator answer never changes it.
+   * @param {number|string} nodeId
+   * @returns {string|undefined} undefined when the broker has no rack or is not in the table
+   */
+  rackOf(nodeId) {
+    return this.brokerPool.rackOf(nodeId)
+  }
+
+  /**
    * Applies a leader hint a produce error carried (KIP-951): the broker that now owns the
    * partition, and the endpoints of the nodes it named.
    *

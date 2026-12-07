@@ -181,10 +181,8 @@ const rig = async ({
   await cluster.connect()
   await cluster.addTargetTopic('A')
   if (redial) {
-    const everyBroker = [
-      ...Object.values(cluster.brokerPool.brokers),
-      cluster.brokerPool.seedBroker,
-    ]
+    // The image detached the bootstrap broker, so the table holds every broker left.
+    const everyBroker = Object.values(cluster.brokerPool.brokers)
     await Promise.all(everyBroker.map((broker) => broker.disconnect()))
   }
 

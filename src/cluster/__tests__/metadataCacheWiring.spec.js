@@ -57,9 +57,8 @@ const stubBrokers = (cluster, responses) => {
       typeof responses === 'function' ? responses(topics) : responses.shift(),
     connectionPool: { host: '127.0.0.1', port: 9092, rack: null },
   }
-  cluster.brokerPool.seedBroker = broker
   cluster.brokerPool.findConnectedBroker = async () => broker
-  cluster.brokerPool.buildConnectionPool = async ({ host, port, rack }) => ({ host, port, rack })
+  cluster.brokerPool.connectionPoolBuilder.buildAddressed = ({ host, port }) => ({ host, port })
   cluster.brokerPool.createBroker = ({ nodeId, connectionPool }) => ({
     ...broker,
     nodeId,
@@ -204,33 +203,32 @@ describe('Cluster > metadata cache wiring', () => {
     expect(events).toHaveLength(2)
   })
 
-  test('cache.update runs before the awaited broker rebuild that follows the assignment', async () => {
-    // The guard must be applied while nothing else has had a chance to read brokerPool.metadata.
+  test('the broker table is built before cache.update wakes routing listeners', async () => {
+    // Listeners the cache wakes must find every broker the image names.
     const responses = [metadata({ topicId: ID_A, leader: 1, leaderEpoch: 5 })]
     stubBrokers(cluster, responses)
 
     const order = []
     const update = cluster.metadataCache.update.bind(cluster.metadataCache)
-    cluster.metadataCache.update = (m) => {
+    cluster.metadataCache.update = (...args) => {
       order.push('update')
-      return update(m)
+      return update(...args)
     }
-    const build = cluster.brokerPool.buildConnectionPool.bind(cluster.brokerPool)
-    cluster.brokerPool.buildConnectionPool = async (d) => {
-      order.push('buildConnectionPool')
+    const { connectionPoolBuilder } = cluster.brokerPool
+    const build = connectionPoolBuilder.buildAddressed
+    connectionPoolBuilder.buildAddressed = (d) => {
+      order.push('buildAddressed')
       return build(d)
     }
 
     await cluster.brokerPool.refreshMetadata(['test-topic'])
-    expect(order).toEqual(['update', 'buildConnectionPool'])
+    expect(order).toEqual(['buildAddressed', 'update'])
   })
 
   test('update() runs with no await between it and the metadata assignment', () => {
-    // Source-level proof, not a timing race: `order[0] === 'update'` above only shows update()
-    // runs before buildConnectionPool, which is reached through a *later* await in the same
-    // function - any await inserted directly after the assignment would still pass that test.
-    // This asserts the no-intervening-await guarantee directly, by inspecting the method body
-    // between the two statements for a bare `await`.
+    // Source-level proof, not a timing race: the order test above cannot see an await inserted
+    // between the assignment and update(). This asserts the no-intervening-await guarantee
+    // directly, by inspecting the method body between the two statements for a bare `await`.
     const source = BrokerPool.prototype.refreshMetadataUnshared.toString()
     const assignmentText = 'this.metadata = response'
     const assignmentIndex = source.lastIndexOf(assignmentText)

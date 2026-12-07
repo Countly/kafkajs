@@ -394,10 +394,12 @@ describe('Cluster > MetadataCache', () => {
       metadataCache: cache,
     })
     let answer = response({ topicId: ID_A, brokers: [0] })
-    pool.seedBroker = {
-      isConnected: () => true,
-      metadata: async () => answer,
-      connectionPool: { host: '127.0.0.1', port: 9092, rack: null },
+    pool.brokers = {
+      0: {
+        isConnected: () => true,
+        metadata: async () => answer,
+        connectionPool: { host: '127.0.0.1', port: 9092, rack: null },
+      },
     }
     const published = jest.fn()
     cache.onRoutingChange(published)

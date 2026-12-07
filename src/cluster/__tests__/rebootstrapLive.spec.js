@@ -97,7 +97,7 @@ describeLive('Cluster > rebootstrap (live, cluster replaced on new ports)', () =
     // producer's next refresh enters findConnectedBroker(), every cached broker fails to
     // connect, `brokers` is non-empty and the pre-stop success armed the trigger - so
     // rebootstrap('all-brokers-unavailable') runs on the first attempt after the stop,
-    // createSeedBroker() re-resolves `brokers: () => addresses` onto the fresh cluster, and the
+    // the bootstrap build re-resolves `brokers: () => addresses` onto the fresh cluster, and the
     // client recovers long before the continuous-failure clock reaches 3000 ms. Asserting
     // 'timeout' here would be asserting against the design.
     expect(rebootstraps.length).toBeGreaterThanOrEqual(1)

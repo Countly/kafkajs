@@ -1628,6 +1628,15 @@ now logged.
 
 Wire and connection behavior: negotiated versions, version floors, authentication and rebootstrap.
 
+- **The bootstrap connection now closes after the first nonempty Metadata answer.** Once a
+  Metadata answer names brokers, the client stops using its bootstrap connection and talks to those
+  brokers, each on its own connection, even the broker at the seed address; so that broker costs
+  one more connection setup (ApiVersions, and SASL) than in kafkajs 2.2.4, and `isConnected()` can
+  be false until the first request to a listed broker connects. An answer that names no broker
+  keeps the bootstrap connection. A reconnect or rebootstrap reads `brokers` again and dials the
+  next seed in turn. *What to do:* nothing, unless a firewall allows only the seed address: every
+  advertised broker address must be reachable.
+
 - **Oversized arrays and tagged sections in responses are rejected.** A protocol response that
   declares more than 1,000,000 array entries or more than 10,000 tagged fields now fails with a
   non-retriable `KafkaJSPartialMessageError` before anything is allocated, matching the limits of the
@@ -2024,18 +2033,6 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   been read once by that client, later parallel reads of those topics are not affected. *What to
   do:* read each topic once, awaited, before you read topics in parallel, or await the calls in
   sequence.
-- **A metadata answer can arrive without its brokers.** This applies to every client. When the
-  seed broker is replaced by a connection failure while a metadata request is in flight, or while
-  an answer's new brokers are still being connected, the answer's topic metadata is installed and
-  routing listeners are told before those brokers are in the broker table. If a rebootstrap
-  happens while those brokers are being connected, the refresh stops and rejects, but the answer's
-  topic metadata events and dropped producer topics are not undone. A metadata answer that arrives
-  after a rebootstrap installs nothing and its refresh rejects with a retriable
-  `KafkaJSConnectionError`. The next request to a broker the answer listed but the client did not
-  already know, or knew at another address, fails with the transient `KafkaJSBrokerNotFound` error
-  `Broker N not found in the cached metadata`, and the client refreshes its metadata. A call with
-  retries left recovers on its next attempt; a call with no retries left fails with that error.
-
 - **Metadata answers other than a refresh are not fenced across a rebootstrap.** Coordinator
   lookups, lookups by topic id, `assign()`, offset lookups and the leader hints carried in Produce
   and Fetch answers can still act on an answer from before a rebootstrap until the next metadata

@@ -658,7 +658,7 @@ describe('recovery and cleanup enrollment', () => {
   const recovery = () => {
     const gate = held()
     const old = { id: 'old' }
-    const replacement = { id: 'replacement' }
+    const replacement = { id: 'replacement', isConnected: () => true }
     const unused = { id: 'unused' }
     const pool = new BrokerPool({ logger })
     pool.seedBroker = old

@@ -334,6 +334,121 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(cluster.coordinatorRegistry.transports.size).toBe(0)
   })
 
+  test('Removed N and unseen M answer during unrelated X rotation and stable omissions: zero retries, lookup written before/after rotation, both destinations serve without ordinary insertion', async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [
+        { id: 1, host: '127.0.0.1', port: 9092 },
+        { id: 2, host: '127.0.0.1', port: 9093 },
+        { id: 3, host: '127.0.0.1', port: 9094 },
+        { id: 4, host: '127.0.0.1', port: 9095 },
+        { id: 101, host: '127.0.0.1', port: 19092 },
+      ],
+    })
+    // N = 2 leaves the image, X = 3 rotates out for 4, and M = 101 is never listed.
+    let image = [1, 2, 3]
+    scripted.answer('Metadata', () => ({
+      brokers: image.map((nodeId) => ({
+        nodeId,
+        host: '127.0.0.1',
+        port: 9091 + nodeId,
+        rack: null,
+      })),
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
+      const key = coordinatorKeys[0]
+      return key === GROUP_G
+        ? coordinatorEntry({ key, nodeId: 2, port: 9093 })
+        : coordinatorEntry({ key, nodeId: 101, port: 19092 })
+    })
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      retry: { retries: 0, initialRetryTime: 1 },
+      maxInFlightRequests: 1,
+    })
+    clusters.push(cluster)
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    // Node 1 stays connected, so the refreshes below never queue behind the held lookup on X.
+    await cluster.findBroker({ nodeId: 1 })
+
+    // G's lookup is written on X before the rotation and answered after it.
+    mockPeerOrder = (items) => [...items].reverse()
+    const leaseG = cluster.acquireCoordinatorLease({
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      key: GROUP_G,
+    })
+    const holdG = schedule.hold({
+      api: 'FindCoordinator',
+      node: 3,
+      match: ({ fields }) => fields.coordinatorKeys[0] === GROUP_G,
+    })
+    const resolvingG = cluster.resolveCoordinator(leaseG)
+    await holdG.arrived()
+
+    image = [1, 4]
+    await cluster.refreshMetadata()
+    expect(Object.keys(cluster.brokerPool.brokers)).toEqual(['1', '4'])
+    holdG.release(coordinatorEntry({ key: GROUP_G, nodeId: 2, port: 9093 }))
+    const bindingG = await resolvingG
+
+    // H's lookup is written after the rotation, on the new node 4.
+    const leaseH = cluster.acquireCoordinatorLease({
+      coordinatorType: COORDINATOR_TYPES.GROUP,
+      key: GROUP_H,
+    })
+    const bindingH = await cluster.resolveCoordinator(leaseH)
+    mockPeerOrder = (items) => items
+
+    // A later image that omits N and M again changes nothing.
+    await cluster.refreshMetadata()
+
+    expect(bindingG).toMatchObject({ nodeId: 2, port: 9093 })
+    expect(bindingH).toMatchObject({ nodeId: 101, port: 19092 })
+    expect(Object.keys(cluster.brokerPool.brokers)).toEqual(['1', '4'])
+    expect(cluster.hasNode(2)).toBe(false)
+    expect(cluster.hasNode(101)).toBe(false)
+
+    await cluster.sendToCoordinator(leaseG, (broker) =>
+      broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'member-g' })
+    )
+    await cluster.sendToCoordinator(leaseH, (broker) =>
+      broker.heartbeat({ groupId: GROUP_H, groupGenerationId: 1, memberId: 'member-h' })
+    )
+
+    const requests = scripted.requests()
+    const lookups = (key) =>
+      requests.filter(
+        ({ api, fields }) => api === 'FindCoordinator' && fields.coordinatorKeys[0] === key
+      )
+    const written = requests.indexOf(lookups(GROUP_G)[0])
+    const rotation = requests.findIndex(({ api }, index) => api === 'Metadata' && index > written)
+    expect(lookups(GROUP_G).map(({ node }) => node)).toEqual([3])
+    expect(lookups(GROUP_H).map(({ node }) => node)).toEqual([4])
+    expect(written).toBeGreaterThan(-1)
+    expect(rotation).toBeGreaterThan(written)
+    expect(requests.indexOf(lookups(GROUP_H)[0])).toBeGreaterThan(rotation)
+    expect(
+      requests
+        .filter(({ api }) => api === 'Heartbeat')
+        .map(({ node, fields }) => [fields.groupId, node])
+    ).toEqual([
+      [GROUP_G, 2],
+      [GROUP_H, 101],
+    ])
+
+    leaseG.release()
+    leaseH.release()
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+  })
+
   test('G moves while H writes on their original one-slot transport', async () => {
     const closedSockets = []
     const schedule = new Schedule()

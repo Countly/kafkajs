@@ -12,6 +12,8 @@ const describeThrown = require('../network/describeThrown')
 const Broker = require('../broker')
 const { NodeSetupStates } = require('../network/connectionSetup')
 const MetadataCache = require('./metadataCache')
+const OrdinaryTopology = require('./ordinaryTopology')
+const BootstrapTransport = require('./bootstrapTransport')
 const createRetry = require('../retry')
 const shuffle = require('../utils/shuffle')
 const { CLUSTER_REBOOTSTRAP } = require('./instrumentationEvents')
@@ -59,16 +61,6 @@ const { keys, assign, values } = Object
  * @property {(topics: string[]) => void} establish records the topics an answer accepted, unless a
  *   target was removed since the capture
  */
-
-/**
- * Whether a cached broker now has another address. A rack is not part of a broker's identity: a
- * new rack is written onto the cached connection pool in place, with no new connection.
- * @param {Broker} broker
- * @param {{ host: string, port: number }} address
- * @returns {boolean}
- */
-const hasBrokerMoved = (broker, { host, port }) =>
-  broker.connectionPool.host !== host || broker.connectionPool.port !== port
 
 /**
  * The broker option of a producer lifecycle's private pre-write check, as an argument list: none
@@ -272,11 +264,12 @@ module.exports = class BrokerPool {
       return broker
     }
 
-    this.brokers = {}
+    /** The ordinary brokers Metadata names, with their racks; see `brokers` and `rackOf`. */
+    this.topology = new OrdinaryTopology()
     this.telemetryEndpointRevision = 0n
     this.telemetryAdvertisements = new WeakMap()
-    /** @type {Broker | undefined} */
-    this.seedBroker = undefined
+    /** The discovery-only bootstrap broker; see `seedBroker`. */
+    this.bootstrap = new BootstrapTransport(this)
     /** @type {import("../../types").BrokerMetadata | null} */
     this.metadata = null
     this.metadataExpireAt = null
@@ -331,9 +324,9 @@ module.exports = class BrokerPool {
           this.brokers === table &&
           this.metadataPublications === publication &&
           this.disconnects === disconnects
-        const installed = await this.createSeedBroker({
+        const installed = await this.bootstrap.replace(seed ?? null, {
           fence,
-          isCurrent: () => ownsRouting() && this.seedBroker === seed,
+          isCurrent: ownsRouting,
           onBeforeRetire: () => {
             this.onRebootstrap?.()
           },
@@ -349,6 +342,7 @@ module.exports = class BrokerPool {
         for (const broker of brokers) {
           if (broker !== seed && broker !== installed) this.closeObsolete(broker)
         }
+        this.topology.clear()
         this.setupMetadataEndpoints.clear()
         this.retainSetupEndpoints()
         this.lastRebootstrapAt = Date.now()
@@ -364,16 +358,17 @@ module.exports = class BrokerPool {
 
   /**
    * Drops every connection and every piece of cluster state derived from metadata, then rebuilds
-   * the seed broker from the configured broker list.
+   * the discovery-only bootstrap broker from the configured broker list.
    *
    * Deliberately does **not** call `disconnect()`: that clears `authenticationBlackout`, and a
    * rebootstrap must never hand a broker that just rejected our credentials a fresh, immediate
    * authentication attempt. The negotiated `versions` table is kept for the same reason it is
    * kept across a reconnect - it belongs to the broker software, not to the metadata.
    *
-   * A replacement seed is installed before the old identities are detached and retired: those
-   * captured before the build and every broker of the table, including one added during the
-   * build. Setup endpoints are cleared, and routing listeners are woken only after that. A metadata
+   * A new bootstrap broker is installed before the old identities are detached and retired: the
+   * previous bootstrap broker, if one was still attached, and every broker of the ordinary table,
+   * including one added during the build, which leaves the table empty. Setup endpoints are
+   * cleared, and routing listeners are woken only after that. A metadata
    * refresh sent before the rebootstrap installs nothing after it and rejects as retriable.
    * Draining proceeds in the background under the configured obsolete-resource bound.
    *
@@ -384,7 +379,7 @@ module.exports = class BrokerPool {
    * **Re-entrancy invariant**: this is awaited from two places - the whole-body catch in
    * `refreshMetadata`, and `findConnectedBroker()` inside that method's retry callback - which
    * are different promises, so there is no deadlock. It must stay that way: nothing this method
-   * calls (`createSeedBroker()` included) may call back into `findConnectedBroker` or
+   * calls (the bootstrap build included) may call back into `findConnectedBroker` or
    * `refreshMetadata`, because a caller re-entering its own shared promise would await itself.
    *
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-899%3A+Allow+producer+and+consumer+clients+to+rebootstrap
@@ -409,6 +404,84 @@ module.exports = class BrokerPool {
    */
   retryFor(fence) {
     return fence ? createRetry({ ...this.retryOptions, fence }) : this.retrier
+  }
+
+  /**
+   * The ordinary brokers by node id, as the latest Metadata image (and leader hints) named them.
+   * Never holds the bootstrap broker.
+   * @type {Record<string, Broker>}
+   */
+  get brokers() {
+    return this.topology.brokers
+  }
+
+  set brokers(table) {
+    this.topology.brokers = table
+  }
+
+  /**
+   * The discovery-only bootstrap broker, or undefined once a Metadata image named brokers. It has no
+   * node id and is never in `brokers`.
+   * @type {Broker|undefined}
+   */
+  get seedBroker() {
+    return this.bootstrap.broker ?? undefined
+  }
+
+  set seedBroker(broker) {
+    this.bootstrap.broker = broker ?? null
+  }
+
+  /**
+   * @param {number|string} nodeId
+   * @returns {string|undefined} the rack Metadata last gave the ordinary broker, undefined for none
+   */
+  rackOf(nodeId) {
+    return this.topology.rackOf(nodeId)
+  }
+
+  /**
+   * Builds an unconnected ordinary broker for one Metadata endpoint, synchronously, on a two-slot
+   * pool that shares this client's setup state and authentication blackout.
+   * @private
+   * @param {{ nodeId: number, host: string, port: number }} endpoint
+   * @returns {Broker}
+   */
+  createOrdinaryBroker({ nodeId, host, port }) {
+    const connectionPool = this.connectionPoolBuilder.buildAddressed({
+      host,
+      port,
+      role: 'ordinary',
+      authenticationBlackout: this.authenticationBlackout,
+      authenticationTimeout: this.authenticationTimeout,
+    })
+    connectionPool.setupStates = this.ensureSetupStates(connectionPool.setupPolicy)
+    return this.createBroker({
+      logger: this.rootLogger,
+      versions: this.versions,
+      connectionPool,
+      nodeId,
+    })
+  }
+
+  /**
+   * Publishes a Metadata image's brokers into the ordinary table, synchronously, and retires what
+   * it replaced or left out. The first image that names a broker detaches the bootstrap broker:
+   * requests it already wrote finish within the drain bound, and discovery uses ordinary brokers
+   * from then on. An image naming no broker changes neither.
+   * @private
+   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} rows
+   * @returns {void}
+   */
+  publishOrdinary(rows) {
+    if (rows.length === 0) return
+    this.setupMetadataEndpoints = new Map(
+      rows.map(({ nodeId, host, port }) => [String(nodeId), `${host}:${port}`])
+    )
+    const detached = this.topology.publish(rows, (endpoint) => this.createOrdinaryBroker(endpoint))
+    this.retainSetupEndpoints()
+    for (const broker of detached) this.closeObsolete(broker)
+    this.bootstrap.detach()
   }
 
   /**
@@ -540,42 +613,18 @@ module.exports = class BrokerPool {
    * Applies the broker endpoints a leadership error carried (KIP-951), so the client can talk to
    * a new leader without waiting for a metadata refresh.
    *
-   * A `Broker` wraps a connection pool whose address is fixed at construction, so an endpoint
-   * whose host or port differs from the cached one is a *replacement*, not an update: a new pool
-   * is built (through `buildConnectionPool`, which carries the shared authentication blackout)
-   * and the old broker is retired. The replacement is built with the same fields the
-   * metadata refresh path uses, `versions` included, so the request the hint is trying to make
-   * fast does not pay a fresh ApiVersions round trip. A new rack alone is written in place.
+   * Each endpoint is written into the ordinary table synchronously, as a Metadata image's row is: a
+   * broker at the same address keeps its handle and takes the new rack; a new or moved one gets a
+   * fresh unconnected handle, built with the negotiated `versions` so the request the hint makes
+   * fast pays no extra ApiVersions round trip, and the moved one retires in the background. It
+   * refuses new work while requests already in flight finish within the drain bound, then its
+   * sockets close and queued work rejects; recovery never waits for that drain.
    *
-   * The old broker is retired in the background. It refuses new work while requests already
-   * in flight can finish up to drainTimeout, then its sockets close and queued work rejects.
-   * Recovery never waits for that drain.
-   *
-   * An unknown node id at the seed broker's address adopts the seed, as `refreshMetadata`'s reduce
-   * does, so the seed's address is not connected twice; a seed the table already holds under
-   * another id is never adopted again. Coordinators are never added here: they live on their
-   * own coordinator transports.
-   *
-   * Three cases never build a bare replacement:
-   * - **The seed broker.** `refreshMetadata` can adopt `this.seedBroker` into `this.brokers` under
-   *   a real node id; every other broker-pool method (`hasConnectedBrokers`, `connect`,
-   *   `findConnectedBroker`'s fallback) reads `this.seedBroker` directly, so swapping that object
-   *   out from under it would leave them holding a stale, disconnected reference. When the entry
-   *   at `nodeId` *is* the seed, its connection pool is swapped in place instead - the seed's
-   *   identity and `this.seedBroker` never change - and the pool it was using is drained
-   *   separately, mirroring how `refreshMetadata`'s reduce keeps the seed object rather than
-   *   rebuilding it when it recognises the address (see `refreshMetadata` above).
-   * - **An endpoint with no usable address.** A blank host or a non-positive port is exactly the
-   *   input `connectionPoolBuilder` treats as "no destination given" and answers with the next
-   *   configured bootstrap broker - silently pointing this node id at an unrelated broker. Such an
-   *   endpoint is skipped, as is one whose node id is not an integer of 0 or more (a broker that
-   *   names no node says -1).
-   * - **A world that moved on underneath one `await`.** Between reading the current broker and the
-   *   built replacement pool becoming ready, a concurrent rebootstrap/disconnect can empty
-   *   `this.brokers` or install another seed, or a second hint for the same node id can already
-   *   have written its own replacement. The table (and, for the seed, `this.seedBroker`) is
-   *   re-checked before writing; on a mismatch the freshly built pool - never handed to a
-   *   `Broker` - is retired instead of overwriting whatever is there now.
+   * The bootstrap broker is never adopted, whatever its address: it stays discovery-only.
+   * Coordinators are never added here: they live on their own coordinator transports. An endpoint
+   * with no usable address is skipped (a blank host or a port that is not positive would make the
+   * builder pick a configured seed), as is one whose node id is not an integer of 0 or more (a
+   * broker that names no node says -1).
    *
    * Adding an unknown node id is allowed; removing one is not - only a metadata response may
    * shrink the broker table.
@@ -584,8 +633,8 @@ module.exports = class BrokerPool {
    * @public
    * @param {{ nodeId: number, host: string, port: number, rack: string|null }[]} [nodeEndpoints]
    * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] captured producer lifecycle; a pool
-   *   completed after its close is retired unused and changes no routing state
+   * @param {import('../producer/generation')} [options.fence] captured producer lifecycle; a closed
+   *   one changes no routing state
    * @returns {Promise<void>}
    * @throws {Error} the lifecycle's close error
    */
@@ -596,7 +645,8 @@ module.exports = class BrokerPool {
       return
     }
 
-    for (const { nodeId, host, port, rack } of nodeEndpoints) {
+    for (const endpoint of nodeEndpoints) {
+      const { nodeId, host, port } = endpoint
       if (
         !Number.isInteger(nodeId) ||
         nodeId < 0 ||
@@ -606,78 +656,27 @@ module.exports = class BrokerPool {
       ) {
         continue
       }
-
-      const broker = this.brokers[nodeId]
-
-      if (broker && !hasBrokerMoved(broker, { host, port })) {
-        broker.connectionPool.rack = rack
-        continue
-      }
-
-      if (
-        !broker &&
-        this.seedBroker &&
-        !values(this.brokers).includes(this.seedBroker) &&
-        !hasBrokerMoved(this.seedBroker, { host, port })
-      ) {
-        this.seedBroker.nodeId = nodeId
-        this.bindTelemetryNode(this.seedBroker)
-        this.seedBroker.connectionPool.rack = rack
-        this.brokers[nodeId] = this.seedBroker
-        continue
-      }
-
-      const isSeed = broker !== undefined && broker === this.seedBroker
-      const isCurrent = () =>
-        this.brokers[nodeId] === broker && (!isSeed || this.seedBroker === broker)
-      const connectionPool = await this.buildConnectionPool(
-        { host, port, rack },
-        { fence, isCurrent }
+      const before = this.topology.brokers[nodeId]
+      const replaced = this.topology.place(endpoint, (address) =>
+        this.createOrdinaryBroker(address)
       )
-      if (!connectionPool) continue
-      if (fence?.closed || currentDeadline()?.guard()) {
-        this.closePool(connectionPool)
-        fence?.check()
-        checked(null)
-      }
-
-      if (this.brokers[nodeId] !== broker || (isSeed && this.seedBroker !== broker)) {
-        this.closePool(connectionPool)
-        continue
-      }
-
-      if (isSeed) {
-        this.replacePool(broker, connectionPool)
-        this.setupMetadataEndpoints.set(String(nodeId), `${host}:${port}`)
-        this.retainSetupEndpoints()
-        continue
-      }
-
-      this.brokers[nodeId] = this.createBroker({
-        logger: this.rootLogger,
-        versions: this.versions,
-        connectionPool,
-        nodeId,
-      })
-      this.closeObsolete(broker)
+      if (this.topology.brokers[nodeId] === before) continue
       this.setupMetadataEndpoints.set(String(nodeId), `${host}:${port}`)
       this.retainSetupEndpoints()
+      if (replaced) this.closeObsolete(replaced)
     }
   }
 
   /**
    * Detaches only aliases of this obsolete identity and retires it once, recording the drain so a
-   * later disconnect reaches it. The active seed is shared with direct seed users and must be
-   * replaced before it can be retired.
+   * later disconnect reaches it. The attached bootstrap broker must be taken out of its slot first.
    * @private
    * @param {import('../broker')|undefined} broker replaced broker
    * @returns {void}
    */
   closeObsolete(broker) {
     if (!broker || broker === this.seedBroker) return
-    for (const nodeId of keys(this.brokers)) {
-      if (this.brokers[nodeId] === broker) delete this.brokers[nodeId]
-    }
+    this.topology.remove(broker)
     if (this.retiredBrokers.has(broker)) return
     this.retiredBrokers.add(broker)
     this.retireTelemetryNode(broker.connectionPool)
@@ -847,93 +846,29 @@ module.exports = class BrokerPool {
    * @returns {Boolean}
    */
   hasConnectedBrokers() {
-    const brokers = values(this.brokers)
-    return (
-      !!brokers.find((broker) => broker.isConnected()) ||
-      (this.seedBroker ? this.seedBroker.isConnected() : false)
-    )
+    return this.connectedBroker() !== null
   }
 
   /**
-   * Builds a replacement seed broker from the next address the connection-pool builder offers,
-   * installs it, and only then retires the one it replaced.
-   *
-   * The order matters: `this.seedBroker` is read without a lock by `connect()`'s retry callback,
-   * `hasConnectedBrokers()` and `findConnectedBroker()`'s fallback, so it must never be unset -
-   * nor point at a broker that is already tearing down - across the awaits in here.
-   *
-   * Concurrent initial builds adopt the first installed seed; replacement builds retain their
-   * captured identity checks. A refused caller never adopts another caller's seed.
-   *
-   * @public
-   * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
-   *   it closed, a pool built meanwhile is retired unused instead of installed
-   * @param {() => boolean} [options.isCurrent] captured recovery routing identity
-   * @param {(() => void)|null} [options.onBeforeRetire] synchronous hook invoked at seed commit
-   *   before retiring the replaced seed broker
-   * @returns {Promise<Broker>} installed seed
-   * @throws {Error} original caller refusal or superseded recovery identity
+   * @private
+   * @returns {Broker|null} a connected ordinary broker, else the bootstrap broker when it is
+   *   connected, else null
    */
-  async createSeedBroker({ fence, guard, isCurrent = () => true, onBeforeRetire = null } = {}) {
-    fence?.check()
-    checked(null)
-    throwIfRefused(guard)
-    const previousSeedBroker = this.seedBroker
-    const ownsSeed = () => isCurrent() && this.seedBroker === previousSeedBroker
-    const connectionPool = await this.buildConnectionPool(undefined, {
-      fence,
-      guard,
-      isCurrent: ownsSeed,
-    })
-    if (
-      !connectionPool ||
-      fence?.closed ||
-      currentDeadline()?.guard() ||
-      evaluateGuard(guard) ||
-      !isCurrent() ||
-      this.seedBroker !== previousSeedBroker
-    ) {
-      if (connectionPool) this.closePool(connectionPool)
-      fence?.check()
-      checked(null)
-      throwIfRefused(guard)
-      if (!previousSeedBroker && this.seedBroker && isCurrent()) return this.seedBroker
-      throw new KafkaJSConnectionError('Seed broker build was superseded')
-    }
-    this.seedBroker = this.createBroker({
-      connectionPool,
-      logger: this.rootLogger,
-    })
-    const completePreviousSeedDrain =
-      previousSeedBroker && !this.retiredBrokers.has(previousSeedBroker)
-        ? this.reserveDrain(previousSeedBroker)
-        : null
-    try {
-      onBeforeRetire?.()
-    } finally {
-      try {
-        if (!previousSeedBroker?.retired) {
-          this.closeObsolete(previousSeedBroker)
-        }
-      } finally {
-        completePreviousSeedDrain?.(Promise.resolve())
-      }
-    }
-    return this.seedBroker
+  connectedBroker() {
+    const ordinary = values(this.brokers).find((broker) => broker.isConnected())
+    if (ordinary) return ordinary
+    return this.seedBroker?.isConnected() ? this.seedBroker : null
   }
 
   /**
-   * Connects the seed broker, retrying and rotating through the configured broker list.
+   * Connects a broker discovery can use, retrying: an ordinary broker once Metadata named any (each
+   * attempt tries all of them in shuffled order), else the bootstrap broker, built on the next
+   * configured seed when the slot is empty and rotated to the next seed on a connection failure.
+   * Nothing happens when a broker is connected already.
    *
-   * The seed is re-read *inside* the retry callback: a rebootstrap or a `removeBroker()` can
-   * replace (or, for `removeBroker`, unset) `this.seedBroker` between two scheduled attempts, so
-   * a reference captured before the retrier would connect an object nothing else uses. A missing
-   * seed is reported as a retriable connection error rather than dereferenced - the retrier
-   * treats a `TypeError` as unrecoverable and would turn a transient window into a crash. A seed
-   * replaced while it connected neither rotates the list nor writes its versions; the next attempt
-   * connects today's seed. When the seed's removal left the slot empty, with no disconnect or
-   * rebootstrap since, the next address is built into it.
+   * The table and the slot are read anew in every attempt: a Metadata image, a rebootstrap or a
+   * removal can change either between two attempts. A bootstrap broker replaced or detached while
+   * it connected neither rotates the list nor writes its versions; the next attempt decides again.
    *
    * @public
    * @param {object} [options]
@@ -942,7 +877,18 @@ module.exports = class BrokerPool {
    * @returns {Promise<void>}
    * @throws {Error} the lifecycle's close error
    */
-  async connect({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
+  async connect(options) {
+    await this.connectDiscovery(options)
+  }
+
+  /**
+   * `connect`, resolving with the broker it connected or found connected.
+   * @private
+   * @param {object} [options] see `connect`
+   * @returns {Promise<Broker>}
+   * @throws {Error} the lifecycle's close error, the caller's refusal or the last setup failure
+   */
+  async connectDiscovery({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
     checked(null)
     throwIfRefused(guard)
@@ -959,15 +905,14 @@ module.exports = class BrokerPool {
       checked(null)
       throwIfRefused(guard)
     }
-    if (this.hasConnectedBrokers()) {
-      return
-    }
+    const connected = this.connectedBroker()
+    if (connected) return connected
 
     fence?.check()
     checked(null)
     throwIfRefused(guard)
-    if (!this.seedBroker) {
-      await this.createSeedBroker({ fence, guard })
+    if (keys(this.brokers).length === 0 && !this.seedBroker) {
+      await this.bootstrap.replace(null, { fence, guard })
     }
 
     const effectivePreDialGuard =
@@ -991,16 +936,27 @@ module.exports = class BrokerPool {
       checked(null)
       const entryRefusal = evaluateGuard(guard)
       if (entryRefusal) return bail(entryRefusal)
-      const seedBroker = this.seedBroker
-      const disconnects = this.disconnects
-      const recoveries = this.recoveries
-      // This seed still holds the slot, or its removal emptied the slot in the same generation.
-      const ownsSeed = () =>
-        this.seedBroker === seedBroker ||
-        (!this.seedBroker && this.disconnects === disconnects && this.recoveries === recoveries)
+      if (keys(this.brokers).length > 0) {
+        return this.connectOrdinary(bail, {
+          fence,
+          guard,
+          preDialGuard: effectivePreDialGuard,
+          preDialCancel: effectivePreDialCancel,
+          retryCount,
+          retryTime,
+        })
+      }
 
+      let seedBroker = this.seedBroker
       if (!seedBroker) {
-        throw new KafkaJSConnectionError('No seed broker available, the client is rebootstrapping')
+        try {
+          seedBroker = await this.bootstrap.replace(null, { fence, guard })
+        } catch (buildError) {
+          const buildRefusal = evaluateGuard(guard)
+          if (buildRefusal) return bail(buildRefusal)
+          if (describeThrown(buildError, 'retriable') === 'true') throw buildError
+          return bail(buildError)
+        }
       }
 
       try {
@@ -1018,10 +974,10 @@ module.exports = class BrokerPool {
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
         if (isConnectionFailure(e) || isIllegalSaslState(e)) {
-          // Connection builder rotates the seed broker, unless another seed was installed meanwhile
-          if (ownsSeed()) {
+          // The builder rotates to the next seed, unless the slot changed meanwhile
+          if (this.seedBroker === seedBroker) {
             try {
-              await this.createSeedBroker({ fence, guard, isCurrent: ownsSeed })
+              await this.bootstrap.replace(seedBroker, { fence, guard })
             } catch (rotateError) {
               const rotateRefusal = evaluateGuard(guard)
               if (rotateRefusal) return bail(rotateRefusal)
@@ -1045,32 +1001,78 @@ module.exports = class BrokerPool {
         if (describeThrown(e, 'retriable') === 'true') throw e
         return bail(e)
       }
-      // The seed was replaced or removed while it connected: the next attempt uses today's seed.
+      // Replaced or detached while it connected: the next attempt decides again.
       if (this.seedBroker !== seedBroker) {
-        if (ownsSeed()) {
-          try {
-            await this.createSeedBroker({ fence, guard, isCurrent: ownsSeed })
-          } catch (replaceError) {
-            const replaceRefusal = evaluateGuard(guard)
-            if (replaceRefusal) return bail(replaceRefusal)
-            throw replaceError
-          }
-        }
         const replaceRefusal = evaluateGuard(guard)
         if (replaceRefusal) return bail(replaceRefusal)
-        throw new KafkaJSConnectionError('Seed broker was replaced')
+        throw new KafkaJSConnectionError('Bootstrap broker was replaced')
       }
       this.versions = seedBroker.versions
+      return seedBroker
     }, retryScope)
   }
 
   /**
-   * Disconnects the seed, every broker in the table, every broker an earlier disconnect, a failure
-   * removal or a replacement detached that is still draining, and every replaced pool still
+   * One attempt of `connectDiscovery` over the ordinary table: tries every broker in shuffled order
+   * and resolves with the first that connects.
+   * @private
+   * @param {Function} bail the retrier's bail
+   * @param {object} options
+   * @param {import('../producer/generation')} [options.fence]
+   * @param {() => Error|null} [options.guard] caller refusal
+   * @param {Function} [options.preDialGuard]
+   * @param {Function} [options.preDialCancel]
+   * @param {number} options.retryCount
+   * @param {number} options.retryTime
+   * @returns {Promise<Broker>}
+   * @throws {Error} the last failure when it is retriable; a retriable connection error when the
+   *   table emptied meanwhile
+   */
+  async connectOrdinary(
+    bail,
+    { fence, guard, preDialGuard, preDialCancel, retryCount, retryTime }
+  ) {
+    const preDial = {
+      ...(preDialGuard ? { preDialGuard } : null),
+      ...(preDialCancel ? { preDialCancel } : null),
+    }
+    let failure = null
+    for (const nodeId of shuffle(keys(this.brokers))) {
+      try {
+        const broker = await this.findBroker({ nodeId, fence, ...preDial })
+        const refusal = evaluateGuard(guard)
+        if (refusal) return bail(refusal)
+        this.versions = broker.versions
+        return broker
+      } catch (caught) {
+        fence?.check()
+        checked(null)
+        const refusal = evaluateGuard(guard)
+        if (refusal) return bail(refusal)
+        failure = isNativeError(caught)
+          ? caught
+          : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
+      }
+    }
+    if (!failure) throw new KafkaJSConnectionError('No broker available, the table was emptied')
+    try {
+      this.logger.error(`Failed to connect to any known broker: ${describeThrown(failure)}`, {
+        retryCount,
+        retryTime,
+      })
+    } catch {}
+    if (describeThrown(failure, 'retriable') === 'true') throw failure
+    return bail(failure)
+  }
+
+  /**
+   * Retires the bootstrap broker, every broker in the table, every broker an earlier disconnect, a
+   * failure removal or a replacement detached that is still draining, and every replaced pool still
    * draining, starting all drains concurrently, so a shorter `drainTimeout` reaches a drain already
-   * in progress. Detaches the captured table before draining, and retires its non-seed brokers so
-   * a stale lookup cannot reconnect an orphan. The seed stays reusable and owned. Work resumed
-   * during the drain builds a new table, which this call leaves intact. Resolves once every drain
+   * in progress. Empties the bootstrap slot and the table before draining, so a stale lookup cannot
+   * reconnect an orphan and a bootstrap build in progress installs nothing; the next `connect`
+   * builds a new bootstrap broker. Work resumed during the drain builds a new bootstrap broker and
+   * table, which this call leaves intact. Resolves once every drain
    * of those brokers and pools, earlier ones included, has settled; if one of this call's drains
    * failed, it then rejects with the first failure.
    * @public
@@ -1086,11 +1088,11 @@ module.exports = class BrokerPool {
       this.setupMetadataEndpoints.clear()
     }
     this.retainSetupEndpoints()
-    const brokers = new Set([...values(this.brokers), ...this.draining.keys()])
+    const brokers = new Set([...this.topology.clear(), ...this.draining.keys()])
     const pools = [...this.drainingPools.keys()]
-    if (this.seedBroker) brokers.add(this.seedBroker)
+    const bootstrap = this.bootstrap.take()
+    if (bootstrap) brokers.add(bootstrap)
     this.disconnects++
-    this.brokers = {}
     this.metadata = null
     this.versions = null
     this.authenticationBlackout.clear()
@@ -1100,10 +1102,7 @@ module.exports = class BrokerPool {
     const brokerRecords = [...brokers].map((broker) => this.reserveDrain(broker))
     const poolRecords = pools.map((pool) => this.reserveDrain(pool, this.drainingPools))
     const drains = [...brokers].map((broker, index) =>
-      brokerRecords[index](
-        (async () =>
-          broker === this.seedBroker ? broker.disconnect(...args) : broker.retire(...args))()
-      )
+      brokerRecords[index]((async () => broker.retire(...args))())
     )
     pools.forEach((pool, index) => {
       drains.push(poolRecords[index]((async () => pool.destroy(...args))()))
@@ -1120,6 +1119,8 @@ module.exports = class BrokerPool {
    * Removes a failed broker only when its identity and established pool generation are current.
    * An inherited baseline can name an old pre-write refusal, so it cannot authorize removal.
    * A sourced stale failure never falls back to address matching. Unsourced callers retain it.
+   * The bootstrap broker is never in the table, so it is never removed here; once the last
+   * ordinary broker is removed, the next connect builds a new bootstrap broker.
    * @public
    * @param {{host: string, port: number, source?: {broker: object, generation: number}}} destination
    * @returns {void}
@@ -1139,9 +1140,6 @@ module.exports = class BrokerPool {
           source.generation <= broker.connectionPool.generationBase))
     )
       return
-    if (this.seedBroker === broker) {
-      this.seedBroker = shuffle(values(this.brokers).filter((candidate) => candidate !== broker))[0]
-    }
     this.metadataExpireAt = null
     this.closeObsolete(broker)
   }
@@ -1155,25 +1153,19 @@ module.exports = class BrokerPool {
    * controller, so a bare retry is enough once the topic lands. Any other error bails out
    * immediately.
    *
-   * Feeds the fresh response to `metadataCache.update()` synchronously, right after the
-   * `this.metadata` assignment, so every route reading cached leader/epoch data sees a
-   * consistent view before anything else in this method runs.
+   * The response's brokers are published into the ordinary table and its topics into
+   * `metadataCache` synchronously, right after the `this.metadata` assignment and before any
+   * listener runs, so every route sees one consistent view. A broker whose host and port the
+   * response repeats keeps its object, and with it every reference a caller holds, and takes the
+   * new rack. A new or moved broker gets a fresh unconnected object and the moved one retires. The
+   * first response naming a broker detaches the bootstrap broker. Overlapping refreshes publish in
+   * the order their replies are read.
    *
-   * A cached broker whose host and port the response repeats keeps its object, and with it every
-   * reference a caller holds; a new rack is written onto it in place. Only a moved broker is
-   * rebuilt and the old one retired.
-   *
-   * Refreshes may overlap, and their replies may arrive in one read. Each response takes a
-   * publication number when it is assigned to `this.metadata`, and a refresh stops reconciling the
-   * broker table as soon as a newer response has been published: the topology last published is
-   * the one installed, and a pool built for an older one is closed unused.
-   *
-   * `findConnectedBroker()` and the seed host/port read happen **inside** the retry callback:
-   * a rebootstrap partway through this method (trigger (c), fired from inside
-   * `findConnectedBroker()`, or a concurrent direct `rebootstrap()` call) disconnects the broker
-   * and rebuilds the seed, so re-resolving both on every iteration is what keeps an attempt from
-   * calling a disconnected object or building a duplicate `Broker` for the seed's own node id via
-   * a stale `seedHost`/`seedPort` pair. A rebootstrap during the first selection lets the request
+   * `findConnectedBroker()` is called **inside** the retry callback: a rebootstrap partway
+   * through this method (trigger (c), fired from inside `findConnectedBroker()`, or a concurrent
+   * direct `rebootstrap()` call) retires the broker table and the bootstrap broker, so
+   * re-resolving on every iteration is what keeps an attempt from calling a retired object. A
+   * rebootstrap during the first selection lets the request
    * go to a current broker; once a request was sent, a rebootstrap stops the refresh, which
    * rejects as retriable instead of trying again. `findConnectedBroker()`'s own throw is `bail()`ed
    * immediately rather than left for the retrier to reclassify - the retrier's generic
@@ -1312,14 +1304,7 @@ module.exports = class BrokerPool {
         fence?.check()
         checked(null)
 
-        // Captured once, before any `await` in this callback: a concurrent rebootstrap (reachable
-        // because `Cluster#metadata()` calls `refreshMetadataIfNecessary` directly, bypassing
-        // both of `Cluster`'s shared-promise guards) swaps `this.seedBroker` for a fresh instance
-        // partway through, and re-reading it after the `await` below would mix the two seeds'
-        // state within one attempt.
         if (!applicable()) return
-        const seedBroker = this.seedBroker
-        const { host: seedHost, port: seedPort } = seedBroker ? seedBroker.connectionPool : {}
 
         try {
           dispatched = true
@@ -1346,14 +1331,7 @@ module.exports = class BrokerPool {
           } else {
             this.metadata = response
           }
-          // Captured synchronously, in the same statement-tick as the assignment above and
-          // before anything below can `await` - a concurrent rebootstrap nulls `this.metadata`
-          // as soon as it starts (see the `seedBroker` capture above for why this concurrency is
-          // reachable), and the reduce below awaits once per broker. Reading `this.metadata`
-          // again after those awaits - as this used to - risks a `TypeError` the retrier treats
-          // as unrecoverable, which would both escape to the caller undiagnosed and (wrongly)
-          // start trigger (a)'s clock over an internal race rather than real broker
-          // unavailability. Everything below reads this local instead.
+          // Read once: a listener below can start a rebootstrap that nulls `this.metadata`.
           const metadata = this.metadata
           const publication = ++this.metadataPublications
           const isLatest = () =>
@@ -1361,10 +1339,11 @@ module.exports = class BrokerPool {
             this.metadataPublications === publication &&
             !fence?.closed &&
             !guard?.()
-          // Applied here, on the statement after the assignment and before any await, so no
-          // reader can observe the fresh response with the monotonic leader guard not yet
-          // applied. An empty topic list is encoded as the null array, which asks for every topic
-          // in the cluster - the cache prunes what such a response does not carry.
+          // The broker table first, so the routing listeners the cache wakes find every broker
+          // the image names; neither step awaits. An empty topic list is encoded as the null
+          // array, which asks for every topic in the cluster - the cache prunes what such a
+          // response does not carry.
+          this.publishOrdinary(metadata.brokers)
           this.metadataCache.update(metadata, {
             full: !accept && (!topics || topics.length === 0),
             isCurrent: applicable,
@@ -1373,70 +1352,6 @@ module.exports = class BrokerPool {
           onMetadata?.(metadata)
           if (!isLatest()) return
           this.metadataExpireAt = Date.now() + this.metadataMaxAge
-
-          this.setupMetadataEndpoints = new Map(
-            metadata.brokers.map(({ nodeId, host, port }) => [String(nodeId), `${host}:${port}`])
-          )
-          this.retainSetupEndpoints()
-          const previousBrokers = { ...this.brokers }
-          const freshBrokerIds = new Set(metadata.brokers.map(({ nodeId }) => String(nodeId)))
-          const seedAddressAdvertised = metadata.brokers.some(
-            ({ host, port }) => host === seedHost && port === seedPort
-          )
-          for (const { nodeId, host, port, rack } of metadata.brokers) {
-            const previous = previousBrokers[nodeId]
-            if (
-              !isLatest() ||
-              this.brokers[nodeId] !== previous ||
-              this.seedBroker !== seedBroker
-            ) {
-              continue
-            }
-            if (previous && !hasBrokerMoved(previous, { host, port })) {
-              previous.connectionPool.rack = rack
-              continue
-            }
-            if (seedBroker && host === seedHost && port === seedPort) {
-              seedBroker.nodeId = nodeId
-              this.bindTelemetryNode(seedBroker)
-              seedBroker.connectionPool.rack = rack
-              this.brokers[nodeId] = seedBroker
-              this.closeObsolete(previous)
-              continue
-            }
-            const ownsNode = () =>
-              isLatest() && this.brokers[nodeId] === previous && this.seedBroker === seedBroker
-            const connectionPool = await this.buildConnectionPool(
-              { host, port, rack },
-              { fence, isCurrent: ownsNode }
-            )
-            if (!connectionPool) continue
-            if (
-              !isLatest() ||
-              this.brokers[nodeId] !== previous ||
-              this.seedBroker !== seedBroker
-            ) {
-              this.closePool(connectionPool)
-              continue
-            }
-            if (previous && previous === seedBroker && !seedAddressAdvertised) {
-              this.replacePool(previous, connectionPool)
-            } else {
-              this.brokers[nodeId] = this.createBroker({
-                logger: this.rootLogger,
-                versions: this.versions,
-                connectionPool,
-                nodeId,
-              })
-              this.closeObsolete(previous)
-            }
-          }
-          for (const [nodeId, previous] of Object.entries(previousBrokers)) {
-            if (isLatest() && !freshBrokerIds.has(nodeId) && this.brokers[nodeId] === previous) {
-              if (previous === this.seedBroker) delete this.brokers[nodeId]
-              else this.closeObsolete(previous)
-            }
-          }
         } catch (e) {
           fence?.check()
           if (guard?.()) return bail(e)
@@ -1967,21 +1882,18 @@ module.exports = class BrokerPool {
       throwIfRefused(guard)
     }
 
-    // Failed to connect to all known brokers, metadata might be old
-    const connectOptions =
-      fence || guard || retryScope || brokerPreDial
-        ? {
-            ...(fence ? { fence } : null),
-            ...(guard ? { guard } : null),
-            ...(retryScope ? { retryScope } : null),
-            ...brokerPreDial,
-          }
-        : null
-    await this.connect(...(connectOptions ? [connectOptions] : []))
+    // Failed to connect to all known brokers: keep trying them, or the bootstrap broker when a
+    // rebootstrap emptied the table, under the retry policy.
+    const broker = await this.connectDiscovery({
+      ...(fence ? { fence } : null),
+      ...(guard ? { guard } : null),
+      ...(retryScope ? { retryScope } : null),
+      ...brokerPreDial,
+    })
     fence?.check()
     checked(null)
     throwIfRefused(guard)
-    return this.seedBroker
+    return broker
   }
 
   /**

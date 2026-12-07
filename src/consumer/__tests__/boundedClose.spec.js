@@ -380,7 +380,7 @@ describe('consumer control operation lifetime', () => {
       const held = gate()
       const built = { retire: jest.fn(), destroy: jest.fn(async () => {}) }
       const pool = new BrokerPool({
-        connectionPoolBuilder: { build: jest.fn(() => held.promise) },
+        connectionPoolBuilder: { build: jest.fn(() => held.promise), buildAddressed: jest.fn() },
         logger: createLogger({ level: 0, logCreator: require('../../loggers/console') }),
       })
       return { pool, built, release: () => held.resolve(built) }
@@ -419,7 +419,7 @@ describe('consumer control operation lifetime', () => {
       const h = heldBuilder()
       const previous = { retire: jest.fn(async () => {}) }
       h.pool.seedBroker = previous
-      const pending = h.pool.createSeedBroker({ fence: op }).catch((e) => e)
+      const pending = h.pool.bootstrap.replace(previous, { fence: op }).catch((e) => e)
       op.retire(error)
       h.release()
       expect(await pending).toBe(error)
@@ -433,7 +433,7 @@ describe('consumer control operation lifetime', () => {
       const h = heldBuilder()
       const previous = { retire: jest.fn(async () => {}) }
       h.pool.seedBroker = previous
-      const pending = h.pool.createSeedBroker({ fence: op }).catch((e) => e)
+      const pending = h.pool.bootstrap.replace(previous, { fence: op }).catch((e) => e)
       now = 1000
       h.release()
       expect(await pending).toBeInstanceOf(KafkaJSDeliveryTimeout)
@@ -441,17 +441,16 @@ describe('consumer control operation lifetime', () => {
       expect(h.pool.seedBroker).toBe(previous)
       expect(previous.retire).not.toHaveBeenCalled()
     })
-    test('an endpoint pool built after retirement is disposed and installs no broker', async () => {
+    test('an endpoint hint after retirement builds no pool and installs no broker', async () => {
       const error = new KafkaJSCommitFailedError('Run retired')
       const op = scope()
       const h = heldBuilder()
-      const pending = h.pool
-        .applyNodeEndpoints([{ nodeId: 1, host: 'broker', port: 9092 }], { fence: op })
-        .catch((e) => e)
       op.retire(error)
-      h.release()
-      expect(await pending).toBe(error)
-      expectDisposed(h.pool, h.built)
+      await expect(
+        h.pool.applyNodeEndpoints([{ nodeId: 1, host: 'broker', port: 9092 }], { fence: op })
+      ).rejects.toBe(error)
+      expect(h.pool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
+      expect(h.pool.brokers).toEqual({})
     })
     test('a replacement pool built after retirement is disposed and attached to no broker', async () => {
       const error = new KafkaJSCommitFailedError('Run retired')

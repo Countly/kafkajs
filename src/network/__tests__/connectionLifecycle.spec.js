@@ -74,12 +74,13 @@ describe('the connection failures the callers act on', () => {
         connect: jest.fn().mockRejectedValueOnce(error),
         versions: {},
       }
-      pool.createSeedBroker = jest.fn(async () => {
+      pool.bootstrap.replace = jest.fn(async () => {
         pool.seedBroker = {
           isConnected: () => false,
           connect: jest.fn(async () => {}),
           versions: {},
         }
+        return pool.seedBroker
       })
       await pool.connect().catch(() => {})
       return pool
@@ -88,7 +89,7 @@ describe('the connection failures the callers act on', () => {
     it.each(actedOn)('after %s', async (_name, build) => {
       const pool = await connectWith(build())
 
-      expect(pool.createSeedBroker).toHaveBeenCalledTimes(1)
+      expect(pool.bootstrap.replace).toHaveBeenCalledTimes(1)
     })
 
     it.each(notActedOn)(
@@ -102,11 +103,11 @@ describe('the connection failures the callers act on', () => {
         const pool = newCluster().brokerPool
         pool.brokers = {}
         pool.seedBroker = seed
-        pool.createSeedBroker = jest.fn()
+        pool.bootstrap.replace = jest.fn()
 
         await pool.connect()
 
-        expect(pool.createSeedBroker).not.toHaveBeenCalled()
+        expect(pool.bootstrap.replace).not.toHaveBeenCalled()
         expect(seed.connect).toHaveBeenCalledTimes(2)
       }
     )

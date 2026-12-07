@@ -74,7 +74,7 @@ describe('rebootstrap and the producer lifecycle that asked for it', () => {
       generation.close(new Error('closed'))
       await cluster.disconnect({ drainTimeout: 0 })
       if (reopened) {
-        const next = pool.createSeedBroker({ fence: new Generation() })
+        const next = pool.bootstrap.replace(null, { fence: new Generation() })
         builds[1].resolve(freshPool)
         await next
       }

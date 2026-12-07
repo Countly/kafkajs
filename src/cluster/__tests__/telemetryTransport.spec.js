@@ -131,8 +131,8 @@ describe('dedicated telemetry transport', () => {
       versionsGeneration: 1,
       versions: { 71: { minVersion: 0, maxVersion: 0 }, 72: { minVersion: 0, maxVersion: 0 } },
     }
-    pool.seedBroker = broker
-    pool.brokers = { 1: broker }
+    pool.bootstrap = { broker: null }
+    pool.topology = { brokers: { 1: broker } }
     const a = pool.telemetryCandidates()
     expect(a).toHaveLength(1)
     expect(Object.isFrozen(a[0].versions[71])).toBe(true)
