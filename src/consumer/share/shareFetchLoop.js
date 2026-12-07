@@ -562,6 +562,7 @@ class ShareFetchLoop {
       checkCrcs,
       maxDecompressedBatchBytes,
       expansion: new ExpansionBudget(maxDecompressedBatchBytes),
+      keepRest: true,
     }
     const part = []
     try {
