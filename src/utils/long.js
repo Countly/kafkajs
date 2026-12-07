@@ -274,8 +274,7 @@ class Long {
   compare(other) {
     if (!Long.isLong(other)) other = Long.fromValue(other)
     if (this.value === other.value) return 0
-    if (this.value > other.value) return 1
-    if (other.value > this.value) return -1
+    return this.value > other.value ? 1 : -1
   }
 
   /**
