@@ -113,7 +113,6 @@ describe('Protocol > ExpansionBudget', () => {
     budget.topic = 't'
     budget.partition = 1
     await inflate(budget, codec)
-    budget.partition = 0
     budget.partition = 1
     await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
     expect(boundsOf(codec)).toEqual([100])
