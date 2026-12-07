@@ -999,6 +999,17 @@ describe('telemetry wire observer', () => {
     observer.assertClean()
   })
 
+  test('reports when a socket closed and nothing for one still open', async () => {
+    const { observer } = observe({ clock: { now: () => 42 } })
+    const socket = open(observer)
+    expect(observer.closedAt(1)).toBeUndefined()
+    socket.emit('close')
+    expect(observer.closedAt(1)).toBe(42)
+    expect(observer.closedAt(9)).toBeUndefined()
+    await observer.dispose()
+    expect(observer.closedAt(1)).toBe(42)
+  })
+
   test('proves the foreground negotiation socket paired with a share fetch connection', async () => {
     const { ordinaryOwnership } = require('../../scripts/e2e/telemetry/semantics')
     const { observer } = observe()
