@@ -177,6 +177,21 @@ export default [
           },
         ],
       ],
+      // Detaching any ArrayBuffer invalidates V8's ArrayBufferDetaching protector on Node 26:
+      // typed-array and Buffer code in the whole host process runs slower from then on.
+      'no-restricted-syntax': [
+        'error',
+        ...[
+          'CallExpression[callee.property.name=/^transfer(ToFixedLength)?$/]',
+          'MemberExpression[object.property.name="prototype"][property.name=/^transfer/]',
+          'VariableDeclarator[init.property.name="prototype"] Property[key.name=/^transfer/]',
+          'CallExpression[callee.name="structuredClone"][arguments.length>1]',
+          'CallExpression[callee.property.name="postMessage"][arguments.length>1]',
+        ].map((selector) => ({
+          selector,
+          message: 'Never detach an ArrayBuffer in the client: it slows typed arrays process-wide.',
+        })),
+      ],
     },
   },
   {
