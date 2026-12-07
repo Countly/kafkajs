@@ -1,4 +1,4 @@
-const { randomBytes } = require('crypto')
+const crypto = require('crypto')
 const { KafkaJSNonRetriableError } = require('../../../errors')
 
 const MAX_BYTES = 65536
@@ -16,5 +16,5 @@ module.exports = (size) => {
     )
   }
 
-  return randomBytes(size)
+  return crypto.randomBytes(size)
 }
