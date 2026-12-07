@@ -356,6 +356,14 @@ module.exports = class ConsumerGroup {
      * @type {Map<string, { offset: string, reason: string, error: Error }>}
      */
     this.haltedPartitions = new Map()
+    /**
+     * The partitions a Fetch response's decompression budget cut short, keyed by
+     * `topic|partition`, oldest first. The oldest one a request carries is that request's
+     * full-budget turn; it leaves the queue once a response used its turn, on any answer that is
+     * not cut short, and on a seek, a revoke, a recreation of its topic or a wholesale rebuild.
+     * @type {Map<string, {topic: string, partition: number}>}
+     */
+    this.deferredPartitions = new Map()
     this.obligations = obligations
     this.obligations.attachTo(this.operations)
     this.obligations.claimSubscription(this.topicsSubscribed)
@@ -1497,6 +1505,7 @@ module.exports = class ConsumerGroup {
       this.retireAcquisitions()
       this.acquired = new Map()
       this.haltedPartitions.clear()
+      this.deferredPartitions.clear()
     }
     for (const { topic, partitions } of revoked) {
       for (const partition of partitions) {
@@ -1506,6 +1515,7 @@ module.exports = class ConsumerGroup {
         this.acquired.delete(key)
         if (!rebuildOffsets) this.clearPartitionRetry?.(key)
         this.haltedPartitions.delete(key)
+        this.deferredPartitions.delete(key)
         this.seekOffset.pop(topic, partition)
       }
     }
@@ -2393,6 +2403,7 @@ module.exports = class ConsumerGroup {
     for (const partition of this.offsetManager.memberAssignment[topic]) {
       this.markRecreated(topic, partition)
       this.haltedPartitions.delete(`${topic}|${partition}`)
+      this.deferredPartitions.delete(`${topic}|${partition}`)
     }
   }
 
@@ -2506,6 +2517,7 @@ module.exports = class ConsumerGroup {
     popped.settled = true
     if (popped.acquired) popped.acquired.changedAt = ++this.acquireClock
     this.haltedPartitions.delete(key)
+    this.deferredPartitions.delete(key)
     this.positionValidator.forgetTopic(topic, [partition])
     this.idleWait.wake()
   }
@@ -2989,6 +3001,9 @@ module.exports = class ConsumerGroup {
         }
       }
 
+      const expansionTurn =
+        this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(requests)
+
       let response
       try {
         response = await broker.fetch({
@@ -3003,6 +3018,7 @@ module.exports = class ConsumerGroup {
           rackId: this.rackId,
           checkCrcs: this.checkCrcs,
           maxDecompressedBatchBytes: this.maxDecompressedBatchBytes,
+          expansionTurn,
           sessionId: tracked?.wire.sessionId,
           sessionEpoch: tracked?.wire.sessionEpoch,
           forgottenTopics: tracked?.wire.forgottenTopics,
@@ -3089,6 +3105,7 @@ module.exports = class ConsumerGroup {
           assignmentEpoch,
           requestClock,
           prepared,
+          expansionTurn,
           fence: authority,
         }
 
@@ -3525,6 +3542,9 @@ module.exports = class ConsumerGroup {
    * ({@link ConsumerGroup#acceptHalt}): the halt is stored first, the records before the corrupt
    * batch still go on as an ordinary batch, and then the halt is reported once.
    *
+   * A partition the response's decompression budget cut short (`deferred`) joins the queue of
+   * full-budget turns; any other answer for it leaves the queue.
+   *
    * @private
    * @param {object} partitionData one decoded partition of the response
    * @param {object} context this topic's state for the round
@@ -3540,6 +3560,8 @@ module.exports = class ConsumerGroup {
    * @param {number} context.requestClock the acquisition clock when the request was built
    * @param {FetchPreparation} context.prepared the round's preparation, whose identity a refusal
    *   raised from this answer carries
+   * @param {{topic: string, partition: number}|null} [context.expansionTurn] the partition granted
+   *   a full-size first compressed batch in this round's request
    * @param {import('../producer/generation')} [context.fence] the fetch authority the round
    *   captured at entry; the recovery and hint work it starts is bound to it
    * @returns {Promise<boolean>} whether this partition asks for a metadata refresh
@@ -3675,11 +3697,58 @@ module.exports = class ConsumerGroup {
     const { corruption } = partitionData
     const halted = corruption != null && this.acceptHalt(topicName, partition, corruption, context)
 
+    if (partitionData.deferred === true) {
+      // The turn is used only once the partition is in an answer: cut short again, it queues
+      // behind the others.
+      const turn = context.expansionTurn
+      if (turn?.topic === topicName && turn.partition === partition) {
+        this.deferredPartitions.delete(`${topicName}|${partition}`)
+      }
+      this.deferPartition(topicName, partition)
+    } else if (this.deferredPartitions.size !== 0) {
+      this.deferredPartitions.delete(`${topicName}|${partition}`)
+    }
+
     const partitionRequestData = requestedPartitions.get(partition)
 
     batches.push(new Batch(topicName, partitionRequestData.fetchOffset, partitionData))
     if (halted) this.reportHalt(topicName, partition, corruption)
     return false
+  }
+
+  /**
+   * Queues a partition the decompression budget of a response cut short, unless it is queued
+   * already: a queued partition keeps its place until its turn is used.
+   * @private
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {void}
+   */
+  deferPartition(topic, partition) {
+    const key = `${topic}|${partition}`
+    if (!this.deferredPartitions.has(key)) this.deferredPartitions.set(key, { topic, partition })
+  }
+
+  /**
+   * The oldest deferred partition a Fetch request carries: its first compressed batch in the
+   * answer gets the full `maxDecompressedBatchBytes` whatever the answer has left, so a valid batch
+   * is never put off forever by the partitions decoded before it.
+   * @private
+   * @param {{topic: string, partitions: {partition: number}[]}[]} requests the round's full
+   *   desired entries
+   * @returns {{topic: string, partition: number}|null} the turn, or null when no queued partition
+   *   is in the request
+   */
+  expansionTurnFor(requests) {
+    for (const turn of this.deferredPartitions.values()) {
+      for (const { topic, partitions } of requests) {
+        if (topic !== turn.topic) continue
+        for (const { partition } of partitions) {
+          if (partition === turn.partition) return turn
+        }
+      }
+    }
+    return null
   }
 
   /**
