@@ -32,9 +32,10 @@ const routingRecord = (message) => {
 }
 
 /**
- * The codec frames of every producer in the current async context. One instance per process,
- * because on Node 22 each AsyncLocalStorage that has run stays in a process-wide list.
- * @type {AsyncLocalStorage<{ owner: DeliveryCallbacks, context: { active: boolean }, parent?: object }>}
+ * The innermost codec context of each producer in the current async context, as an immutable map.
+ * One instance per process, because on Node 22 each AsyncLocalStorage that has run stays in a
+ * process-wide list.
+ * @type {AsyncLocalStorage<ReadonlyMap<DeliveryCallbacks, { active: boolean }>>}
  */
 const codecFrames = new AsyncLocalStorage()
 
@@ -57,20 +58,17 @@ class DeliveryCallbacks {
    * @returns {boolean}
    */
   #codecActive() {
-    for (let frame = codecFrames.getStore(); frame; frame = frame.parent) {
-      if (frame.owner === this && frame.context.active) return true
-    }
-    return false
+    return codecFrames.getStore()?.get(this)?.active === true
   }
 
   /**
-   * Runs `fn` inside a codec frame of this producer.
+   * Runs `fn` with `context` as this producer's codec context, keeping other producers' contexts.
    * @param {{ active: boolean }} context
    * @param {Function} fn
    * @returns {*} what `fn` returns
    */
   #runCodec(context, fn) {
-    return codecFrames.run({ owner: this, context, parent: codecFrames.getStore() }, fn)
+    return codecFrames.run(new Map(codecFrames.getStore()).set(this, context), fn)
   }
 
   /**

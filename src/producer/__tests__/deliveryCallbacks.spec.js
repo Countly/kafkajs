@@ -1,4 +1,4 @@
-const { AsyncLocalStorage } = require('node:async_hooks')
+const { AsyncLocalStorage, AsyncResource } = require('node:async_hooks')
 const DeliveryCallbacks = require('../deliveryCallbacks')
 const { KafkaJSNonRetriableError } = require('../../errors')
 
@@ -62,6 +62,60 @@ describe('Producer > DeliveryCallbacks', () => {
     expect(seen.innerB).toBeInstanceOf(KafkaJSNonRetriableError)
     expect(thrown(a.check)).toBeUndefined()
     expect(thrown(b.check)).toBeUndefined()
+  })
+
+  test("a finished inner codec's continuation is allowed below an active outer codec of the same producer", async () => {
+    const a = new DeliveryCallbacks()
+    let leftover
+    const inner = a.codec(
+      () => ({
+        compress: async () => {
+          leftover = (async () => {
+            await new Promise(setImmediate)
+            return thrown(a.check)
+          })()
+        },
+      }),
+      {}
+    )
+    const outer = a.codec(
+      () => ({
+        compress: async () => {
+          await inner.compress()
+          return { stillActive: thrown(a.check), continuation: await leftover }
+        },
+      }),
+      {}
+    )
+
+    const { stillActive, continuation } = await outer.compress()
+
+    expect(stillActive).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(continuation).toBeUndefined()
+  })
+
+  test("repeated codec runs started from a finished codec's continuation keep the context bounded", async () => {
+    const run = jest.spyOn(AsyncLocalStorage.prototype, 'run')
+    const a = new DeliveryCallbacks()
+    let resume = (fn) => fn()
+    for (let cycle = 0; cycle < 5; cycle++) {
+      await resume(() =>
+        a
+          .codec(
+            () => ({
+              compress: async () => {
+                const resource = new AsyncResource('codec-continuation')
+                resume = (fn) => resource.runInAsyncScope(fn)
+              },
+            }),
+            {}
+          )
+          .compress()
+      )
+    }
+
+    expect(run.mock.calls.length).toBeGreaterThan(5)
+    for (const [store] of run.mock.calls) expect(store.size).toBe(1)
   })
 
   test('two producers compressing at once keep their own context', async () => {
