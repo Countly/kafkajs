@@ -1071,6 +1071,52 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
 
       expect(h.protocol.state).toEqual(JOINING)
     })
+
+    it('ignores a verdict that belongs to a membership already replaced', async () => {
+      const ownership = new GroupOwnership()
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 4 })], ownership })
+      await await startStep(h)
+      const before = h.protocol.state
+      const error = createErrorFromCode(25)
+      const verdict = { kind: 'lost', error, fatal: false, sentOwnership: ownership.token() }
+      ownership.renew()
+
+      h.protocol.onMembershipError(error, verdict)
+
+      expect(h.protocol.state).toEqual(before)
+      expect(ownership.refusal(ownership.token())).toBeNull()
+
+      h.protocol.onMembershipError(error, { ...verdict, sentOwnership: ownership.token() })
+
+      expect(h.protocol.state).toEqual(FENCED)
+    })
+
+    it.each([
+      [25, FENCED],
+      [112, FATAL],
+    ])(
+      'tells a loss verdict that does not say whether it is fatal by its code %i',
+      async (code, state) => {
+        const h = build({ answers: [heartbeatResponse({ memberEpoch: 4 })] })
+        await await startStep(h)
+        const error = createErrorFromCode(code)
+
+        h.protocol.onMembershipError(error, { kind: 'lost', error })
+
+        expect(h.protocol.state).toEqual(state)
+      }
+    )
+
+    it('is a no-op for a verdict that is neither a loss nor fatal', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 4 })] })
+      await await startStep(h)
+      const before = h.protocol.state
+      const error = createErrorFromCode(25)
+
+      h.protocol.onMembershipError(error, { kind: 'revoked', error, fatal: false })
+
+      expect(h.protocol.state).toEqual(before)
+    })
   })
 
   describe('The fatal codes', () => {
@@ -3292,6 +3338,45 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       const result = await await startStep(h, context({ growSubscription: undefined }))
 
       expect(result.assignment).toEqual({ 'topic-a': [0] })
+    })
+  })
+
+  describe('A round retired after its step resolved the target', () => {
+    it('fails the step with the round refusal instead of returning a result to apply', async () => {
+      const h = build({
+        answers: [heartbeatResponse({ assignment: assignmentOf([[TOPIC_ID_A, [0]]]) })],
+      })
+      const refusal = new Error('the round was retired')
+      const round = { guard: jest.fn(() => refusal) }
+
+      await expect(startStep(h, context({ round }))).rejects.toBe(refusal)
+
+      expect(round.guard).toHaveBeenCalledTimes(1)
+      expect(h.protocol.owned()).toEqual([])
+    })
+  })
+
+  describe('A step result that is not an object', () => {
+    it.each([[undefined], [null], ['result']])('is never superseded: %s', (result) => {
+      const h = build()
+
+      expect(h.protocol.isResultSuperseded(result)).toBe(false)
+    })
+  })
+
+  describe('Withdrawing the owned set from a member with nothing to reconcile', () => {
+    it('keeps it stable and asks for no tick', async () => {
+      const h = build({
+        answers: [heartbeatResponse({ memberEpoch: 4, assignment: assignmentOf([]) })],
+      })
+      await await startStep(h)
+      expect(h.protocol.state).toEqual(STABLE)
+      h.manager.calls.length = 0
+
+      h.protocol.withdrawOwned()
+
+      expect(h.protocol.state).toEqual(STABLE)
+      expect(h.manager.calls).toEqual([])
     })
   })
 
