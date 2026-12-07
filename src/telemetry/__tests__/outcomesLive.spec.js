@@ -14,6 +14,7 @@ const { runCase } = require('../../../scripts/e2e/telemetry/evidence')
 const { runShareEnvelope } = require('../../../scripts/e2e/telemetry/shareEnvelope')
 const {
   TelemetryWireObserver,
+  readCreatedTopicConfig,
   withTelemetryResource,
 } = require('../../../testHelpers/telemetryFixtures')
 const { createChaosSocketFactory, FrameFilter } = require('../../../testHelpers/chaosSocket')
@@ -140,11 +141,13 @@ class OrdinaryCorpus {
   }
 
   /**
-   * Creates the 3-partition RF3 topic with minimum in-sync replicas 2 and reads that config back.
+   * Creates the 3-partition RF3 topic with minimum in-sync replicas 2 and reads that config back
+   * once the broker serving the read has the topic.
    * @param {object} admin telemetry-disabled admin
+   * @param {AbortSignal} signal enclosing case scope
    * @returns {Promise<void>} when the topic exists with the configuration
    */
-  async create(admin) {
+  async create(admin, signal) {
     const created = await admin.createTopics({
       topics: [
         {
@@ -157,9 +160,11 @@ class OrdinaryCorpus {
       waitForLeaders: true,
     })
     expect(created).toBe(true)
-    const { resources } = await admin.describeConfigs({
-      resources: [{ type: 2, name: this.topic, configNames: ['min.insync.replicas'] }],
-    })
+    const { resources } = await readCreatedTopicConfig(
+      admin,
+      { type: 2, name: this.topic, configNames: ['min.insync.replicas'] },
+      signal
+    )
     expect(resources[0].configEntries.map((e) => [e.configName, e.configValue])).toEqual([
       ['min.insync.replicas', '2'],
     ])
@@ -644,7 +649,7 @@ class OutcomeCase {
     const body = async (scope) => {
       await bounded(scope, 8000, () =>
         settle([
-          () => corpus.create(this.aux),
+          () => corpus.create(this.aux, scope),
           () => producer.client.connect(),
           () => consumer.client.connect(),
         ])
