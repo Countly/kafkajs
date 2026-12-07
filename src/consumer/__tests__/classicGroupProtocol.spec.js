@@ -15,6 +15,7 @@ const { readSyncAssignment } = require('../assignmentRows')
 const privateBytes = require('../groupProtocol/privateBytes')
 const OwnedPartitionClaims = require('../groupProtocol/ownedPartitionClaims')
 const { createFakeCoordinator, trackFixtures } = require('./fixtures/fetchHarness')
+const encodeRows = require('./fixtures/encodeRows')
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const AssignerOffers = require('../groupProtocol/assignerOffers')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
@@ -3751,5 +3752,259 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
       expect(hookSpy).not.toHaveBeenCalled()
       expect(trapSpy).not.toHaveBeenCalled()
     })
+  })
+})
+
+/**
+ * @param {() => boolean} done
+ * @returns {Promise<boolean>} whether `done` held within 200 turns of the event loop
+ */
+const settles = async (done) => {
+  for (let turn = 0; turn < 200 && !done(); turn += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  return done()
+}
+
+/**
+ * A JoinGroup answer naming another member as leader.
+ * @param {string} memberId
+ * @param {number} generationId
+ * @returns {object}
+ */
+const followerJoined = (memberId, generationId) => ({
+  generationId,
+  leaderId: 'other-leader',
+  memberId,
+  members: [],
+  groupProtocol: 'RoundRobinAssigner',
+  protocolType: 'consumer',
+})
+
+describe('Consumer > classic group protocol > a JoinGroup written after a later join began', () => {
+  it('refuses its write, retriably, and keeps the membership the later join installed', async () => {
+    let releaseFirst
+    const firstHeld = new Promise((resolve) => (releaseFirst = resolve))
+    const coordinator = {
+      isConnected: () => true,
+      negotiatedVersion: () => 5,
+      joinGroup: jest.fn(async (_request, options) => {
+        const call = coordinator.joinGroup.mock.calls.length
+        if (call === 1) await firstHeld
+        options.selectGroupProtocols()
+        return followerJoined(`member-${call}`, call)
+      }),
+    }
+    const protocol = buildProtocol({
+      cluster: withGroupCoordinator({}, coordinator),
+      assigners: [
+        {
+          name: 'RoundRobinAssigner',
+          protocol: () => ({ name: 'RoundRobinAssigner', metadata: PROTOCOL_METADATA }),
+        },
+      ],
+    })
+
+    const first = protocol.join({ topicsSubscribed: TOPICS })
+    const firstOutcome = first.then(
+      () => 'resolved',
+      (error) => error
+    )
+    expect(await settles(() => coordinator.joinGroup.mock.calls.length === 1)).toBe(true)
+    await protocol.join({ topicsSubscribed: TOPICS })
+    releaseFirst()
+    const refusal = await firstOutcome
+
+    expect(refusal).toBeInstanceOf(KafkaJSError)
+    expect(refusal.retriable).toBe(true)
+    expect(refusal.message).toBe('The JoinGroup attempt was superseded before it was written')
+    expect(protocol.memberId).toBe('member-2')
+    expect(protocol.generationId).toBe(2)
+    expect(protocol.pendingJoin).toBeNull()
+  })
+})
+
+describe('Consumer > classic group protocol > a MEMBER_ID_REQUIRED resend after the owned set changed', () => {
+  const OWNED = [{ topic: 'topic-a', partitions: [0] }]
+
+  /**
+   * A member owning `OWNED` whose coordinator writes the first JoinGroup, runs `afterFirstWrite`,
+   * answers MEMBER_ID_REQUIRED with the id `assigned` and writes the resend. Each assigner offer
+   * carries the owned partitions it was asked to state, as JSON.
+   * @param {() => void} afterFirstWrite
+   */
+  const resendAfter = (afterFirstWrite) => {
+    const written = []
+    const coordinator = {
+      isConnected: () => true,
+      negotiatedVersion: () => 5,
+      joinGroup: jest.fn(async (_request, options) => {
+        written.push(options.selectGroupProtocols())
+        afterFirstWrite()
+        options.onMemberIdRequired('assigned')
+        written.push(options.selectGroupProtocols())
+        return followerJoined('assigned', 1)
+      }),
+    }
+    const offer = jest.fn(({ ownedPartitions }) => ({
+      name: 'RoundRobinAssigner',
+      metadata: Buffer.from(JSON.stringify(ownedPartitions)),
+    }))
+    const protocol = buildProtocol({
+      cluster: withGroupCoordinator({}, coordinator),
+      assigners: [{ name: 'RoundRobinAssigner', protocol: offer }],
+    })
+    protocol.setOwned(OWNED)
+    const claims = () => written.map(([row]) => JSON.parse(row.metadata.toString()))
+    return { protocol, offer, claims }
+  }
+
+  it('claims no partitions when the owned set was emptied after the first write', async () => {
+    const { protocol, offer, claims } = resendAfter(() => protocol.withdrawOwned())
+
+    await protocol.join({ topicsSubscribed: ['topic-a'] })
+
+    expect(claims()).toEqual([OWNED, []])
+    expect(offer).toHaveBeenCalledTimes(2)
+    expect(protocol.memberId).toBe('assigned')
+  })
+
+  it('is refused unwritten, retriably, when the owned set changed to other partitions after the first write', async () => {
+    const { protocol, offer, claims } = resendAfter(() =>
+      protocol.setOwned([{ topic: 'topic-a', partitions: [1] }])
+    )
+
+    const refusal = await protocol.join({ topicsSubscribed: ['topic-a'] }).catch((error) => error)
+
+    expect(refusal).toBeInstanceOf(KafkaJSError)
+    expect(refusal.retriable).toBe(true)
+    expect(refusal.message).toBe('The owned partitions changed before the JoinGroup was written')
+    expect(claims()).toEqual([OWNED])
+    expect(offer).toHaveBeenCalledTimes(1)
+    expect(protocol.memberId).toBeNull()
+  })
+})
+
+describe('Consumer > classic group protocol > a failed heartbeat and the current coordinator binding', () => {
+  /**
+   * A joined member on a scripted coordinator lookup: `send` runs the work with `sendBroker` on
+   * `sendBinding`, or fails unwritten when no broker is given; `resolve` finds `resolved`.
+   */
+  const scriptedLookup = ({ sendBroker = null, sendBinding = null, resolved, currentBinding }) => {
+    const lookup = {
+      currentBinding,
+      invalidate: jest.fn(() => true),
+      resolve: jest.fn(async () => ({ transport: { broker: resolved } })),
+      send: jest.fn(async (work) => {
+        if (!sendBroker) {
+          throw new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+            code: 'ECONNREFUSED',
+          })
+        }
+        return work(sendBroker, sendBinding)
+      }),
+    }
+    const protocol = buildProtocol({ coordinatorLookup: lookup })
+    Object.assign(protocol, { memberId: 'seam-member', generationId: 1, lastRequest: 0 })
+    return { protocol, lookup }
+  }
+
+  it('keeps the coordinator another call installed when a heartbeat on the old binding loses its coordinator', async () => {
+    let fail
+    const old = { heartbeat: jest.fn(() => new Promise((_resolve, reject) => (fail = reject))) }
+    const current = { heartbeat: jest.fn(async () => {}) }
+    const oldBinding = { transport: { broker: old } }
+    const { protocol, lookup } = scriptedLookup({
+      sendBroker: old,
+      sendBinding: oldBinding,
+      resolved: current,
+      currentBinding: oldBinding,
+    })
+
+    const beat = protocol.heartbeat({ interval: 0 })
+    const outcome = beat.then(
+      () => 'resolved',
+      (error) => error
+    )
+    expect(await settles(() => old.heartbeat.mock.calls.length === 1)).toBe(true)
+    await protocol.connect()
+    expect(protocol.coordinator).toBe(current)
+    fail(createErrorFromCode(16))
+
+    expect(await outcome).toMatchObject({ type: 'NOT_COORDINATOR_FOR_GROUP', code: 16 })
+    expect(lookup.invalidate).toHaveBeenCalledWith(oldBinding, expect.anything())
+    expect(protocol.coordinatorUnknown).toBe(true)
+    expect(protocol.coordinator).toBe(current)
+  })
+
+  it('keeps the coordinator known when a heartbeat fails unwritten while a binding is current', async () => {
+    const current = { heartbeat: jest.fn(async () => {}) }
+    const { protocol, lookup } = scriptedLookup({
+      resolved: current,
+      currentBinding: { transport: { broker: current } },
+    })
+    await protocol.connect()
+
+    await expect(protocol.heartbeat({ interval: 0 })).rejects.toThrow(KafkaJSConnectionError)
+
+    expect(lookup.invalidate).not.toHaveBeenCalled()
+    expect(protocol.coordinatorUnknown).toBe(false)
+    expect(protocol.coordinator).toBe(current)
+    expect(current.heartbeat).not.toHaveBeenCalled()
+  })
+})
+
+describe('Consumer > classic group protocol > a repeated SyncGroup', () => {
+  it('looks the coordinator up again after the coordinator it was sent to is lost', async () => {
+    const old = {
+      syncGroup: jest.fn(async () => Promise.reject(createErrorFromCode(16))),
+      isConnected: () => true,
+    }
+    const current = {
+      syncGroup: jest.fn(async () => ({ memberAssignment: MEMBER_ASSIGNMENT })),
+      isConnected: () => true,
+    }
+    const found = [old, current]
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => found.shift() ?? current),
+    })
+    const protocol = buildProtocol({ cluster })
+    await protocol.connect()
+    Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
+
+    await expect(protocol.syncAgain({ round: realRound() })).rejects.toMatchObject({
+      type: 'NOT_COORDINATOR_FOR_GROUP',
+      code: 16,
+    })
+    expect(protocol.coordinatorUnknown).toBe(true)
+    const answer = await protocol.syncAgain({ round: realRound() })
+
+    expect(answer.assignment).toEqual({ 'golden-topic-a': [0, 1], 'golden-topic-b': [0] })
+    expect(answer.unionSnapshot).toBeNull()
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(current.syncGroup).toHaveBeenCalledWith(
+      expect.objectContaining({ memberId: 'seam-member', generationId: 1, groupAssignment: [] }),
+      expect.any(Object)
+    )
+    expect(protocol.coordinatorUnknown).toBe(false)
+  })
+
+  it('throws a failure of its logger instead of reporting the assignment as refused', async () => {
+    const failure = new Error('logger failed')
+    const logger = newLogger()
+    logger.warn = () => {
+      throw failure
+    }
+    const coordinator = {
+      syncGroup: jest.fn(async () => ({
+        memberAssignment: encodeRows([{ topic: 'topic-a', partitions: [0, 0] }]),
+      })),
+      isConnected: () => true,
+    }
+    const protocol = buildProtocol({ cluster: withGroupCoordinator({}, coordinator), logger })
+    await protocol.connect()
+    Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
+
+    await expect(protocol.syncAgain({ round: realRound() })).rejects.toBe(failure)
   })
 })

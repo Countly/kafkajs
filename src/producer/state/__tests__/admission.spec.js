@@ -77,26 +77,6 @@ describe('Producer > the buffer > admission', () => {
     })
   })
 
-  test('rejects a send that would wait when the transaction fails as the wait begins', async () => {
-    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
-    admission.acquire(1000, noDeadline())
-    const error = new Error('transaction aborted')
-    let reads = 0
-    const signal = {
-      get error() {
-        reads += 1
-        return reads > 1 ? error : null
-      },
-      add: jest.fn(),
-      delete: jest.fn(),
-    }
-
-    await expect(admission.acquire(10, noDeadline(), signal)).rejects.toBe(error)
-
-    expect(signal.add).not.toHaveBeenCalled()
-    expect(admission.waitingBytes).toBe(0)
-  })
-
   test('grants in arrival order: a small send behind a large waiter waits too', async () => {
     const admission = new Admission({ capacity: 1000, maxBlockMs: 10000 })
     const first = admission.acquire(900, noDeadline())
@@ -731,5 +711,39 @@ describe('Producer > the buffer > cancelling the waiters', () => {
     expect(waiting.state).toBe('rejected')
     expect(later).toBeInstanceOf(Reservation)
     expect(admission.reserved).toBe(900)
+  })
+
+  test('a cancel an async hook makes as the wait of a send begins rejects that send with the cancel error, and it never waits', async () => {
+    const asyncHooks = require('async_hooks')
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    const held = admission.acquire(1000, noDeadline())
+    const timers = jest.getTimerCount()
+    const closed = new Error('closed')
+    let fired = false
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('Admission.acquire')) return
+        fired = true
+        hook.disable()
+        admission.cancel(closed)
+      },
+    })
+    hook.enable()
+    let waiting
+    try {
+      waiting = admission.acquire(10, noDeadline())
+    } finally {
+      hook.disable()
+    }
+
+    await expect(waiting).rejects.toBe(closed)
+
+    expect(fired).toBe(true)
+    expect(admission.waitingBytes).toBe(0)
+    expect(jest.getTimerCount()).toBe(timers)
+    held.releaseAll()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
   })
 })

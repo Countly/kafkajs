@@ -129,6 +129,11 @@ describe('Protocol > Requests > FindCoordinator > v4', () => {
     await expect(decode(empty)).rejects.toThrow(/exactly one coordinator/)
   })
 
+  test('a null Coordinators array is read as no coordinator and rejected', async () => {
+    const absent = new Encoder().writeInt32(0).writeUVarIntArray(null).writeTaggedFields().buffer
+    await expect(decode(absent)).rejects.toThrow(/received 0/)
+  })
+
   test('decode with an expected key refuses an answer for another key or a null key', async () => {
     for (const key of ['group-B', null]) {
       await expect(

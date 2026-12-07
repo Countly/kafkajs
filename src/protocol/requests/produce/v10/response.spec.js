@@ -67,6 +67,39 @@ describe('Protocol > Requests > Produce > v10', () => {
     expect(data.nodeEndpoints).toEqual([])
   })
 
+  test('decodes the record errors of a partition, and treats a null node-endpoints tag as none', async () => {
+    const recordError = new Encoder()
+      .writeInt32(1)
+      .writeUVarIntString('record is invalid')
+      .writeTaggedFields()
+    const partition = new Encoder()
+      .writeInt32(0)
+      .writeInt16(87)
+      .writeInt64(-1)
+      .writeInt64(-1)
+      .writeInt64(0)
+      .writeUVarIntArray([recordError])
+      .writeUVarIntString('batch rejected')
+      .writeTaggedFields()
+    const response = new Encoder()
+      .writeUVarIntArray([
+        new Encoder()
+          .writeUVarIntString('test-topic')
+          .writeUVarIntArray([partition])
+          .writeTaggedFields(),
+      ])
+      .writeInt32(0)
+      .writeTaggedFields([{ tag: 0, value: Buffer.from([0]) }])
+
+    const data = await decode(response.buffer)
+
+    expect(data.topics[0].partitions[0].recordErrors).toEqual([
+      { batchIndex: 1, batchIndexErrorMessage: 'record is invalid' },
+    ])
+    expect(data.topics[0].partitions[0].errorMessage).toBe('batch rejected')
+    expect(data.nodeEndpoints).toEqual([])
+  })
+
   test('decodes the vector the Apache kafka-clients 4.3.1 codec produced', async () => {
     const data = await decode(Buffer.from(require('../fixtures/v10_response_java.json')))
 

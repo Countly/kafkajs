@@ -6,7 +6,7 @@ const { WriteTxnMarkers: apiKey } = require('../../apiKeys')
  * @returns {object} request with header v2 and lazy body encoder
  * @throws {Error} invalid internal fields during encoding
  */
-module.exports = (options = {}) => {
+module.exports = (options) => {
   options = { ...{}, ...options }
   return {
     apiKey,

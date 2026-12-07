@@ -96,19 +96,17 @@ class PartitionOrder {
     entry.prev = null
     entry.next = null
     let nextHead = null
-    if (queue !== null) {
-      if (prev !== null) prev.next = next
-      else {
-        queue.head = next
-        nextHead = next
-      }
-      if (next !== null) next.prev = prev
-      else queue.tail = prev
-      if (queue.head === null) {
-        const byPartition = this.#queues.get(entry.topic)
-        byPartition?.delete(entry.partition)
-        if (byPartition?.size === 0) this.#queues.delete(entry.topic)
-      }
+    if (prev !== null) prev.next = next
+    else {
+      queue.head = next
+      nextHead = next
+    }
+    if (next !== null) next.prev = prev
+    else queue.tail = prev
+    if (queue.head === null) {
+      const byPartition = this.#queues.get(entry.topic)
+      byPartition?.delete(entry.partition)
+      if (byPartition?.size === 0) this.#queues.delete(entry.topic)
     }
     this.#wake(entry)
     if (nextHead !== null) this.#wake(nextHead)

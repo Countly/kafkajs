@@ -1425,7 +1425,8 @@ module.exports = class Broker {
    * @public
    * @param {object} request Camel-case wire fields of the selected codec.
    * @param {boolean} [request.checkCrcs=true] Validate record batch checksums.
-   * @param {number} [request.maxDecompressedBatchBytes] Decompression ceiling for one batch, in bytes.
+   * @param {number} [request.maxDecompressedBatchBytes] Decompression ceiling for one batch, in
+   *   bytes, and for each decoded part of the answer across its compressed batches.
    * @param {object} [options] Private send context, never serialized.
    * @param {(frameLength?: number) => Error|null} [options.guard] The caller's pre-write refusal.
    * @returns {Promise<object>} The decoded response, with acquired ranges, hints and endpoints intact.

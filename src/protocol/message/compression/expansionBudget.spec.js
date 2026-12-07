@@ -5,6 +5,7 @@ const MessageSetDecoder = require('../../messageSet/decoder')
 const { entryOf, wrapperEntry } = require('../../messageSet/fixtures/legacyBytes')
 const { record } = require('../../requests/fetch/__tests__/fixtures/recordBatchBytes')
 const { compressedBatch, recordsField, decodeField } = require('./fixtures/compressedBatch')
+const { decodeRecordsBlock } = require('../../requests/fetch/v4/decodeMessages')
 const { ExpansionBudget, ExpansionBudgetExhausted } = require('./expansionBudget')
 const { Types } = require('./index')
 const { KafkaJSCorruptRecordError } = require('../../../errors')
@@ -151,26 +152,55 @@ describe('Protocol > ExpansionBudget', () => {
     const limit = BODY + Math.floor(BODY / 2)
 
     test('ends the block at the batch that does not fit and marks it deferred', async () => {
-      const field = recordsField(await bigBatch(0n), await bigBatch(1n))
+      const batches = [await bigBatch(0n), await bigBatch(1n)]
+      const field = recordsField(...batches)
       const expansion = new ExpansionBudget(limit)
 
       const result = await decodeField(field, { maxDecompressedBatchBytes: limit, expansion })
 
       expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
       expect(result).toMatchObject({ deferred: true, nextBatchOffset: '1' })
+      expect(result.rest).toEqual(batches[1])
       expect(result).not.toHaveProperty('corruption')
+    })
+
+    test('resumes a cut block from its rest with a fresh budget', async () => {
+      const batches = [await bigBatch(0n), await bigBatch(1n), await bigBatch(2n)]
+      const options = { maxDecompressedBatchBytes: limit }
+      const cut = await decodeField(recordsField(...batches), {
+        ...options,
+        expansion: new ExpansionBudget(limit),
+      })
+
+      const second = await decodeRecordsBlock(cut.rest, {
+        ...options,
+        expansion: new ExpansionBudget(limit),
+      })
+      const third = await decodeRecordsBlock(second.rest, {
+        ...options,
+        expansion: new ExpansionBudget(limit),
+      })
+
+      expect(cut.messages.map(({ offset }) => offset)).toEqual(['0'])
+      expect(second.messages.map(({ offset }) => offset)).toEqual(['1'])
+      expect(second).toMatchObject({ deferred: true, nextBatchOffset: '2', rest: batches[2] })
+      expect(third.messages.map(({ offset }) => offset)).toEqual(['2'])
+      expect(third).toMatchObject({ nextBatchOffset: '3' })
+      expect(third).not.toHaveProperty('deferred')
+      expect(third).not.toHaveProperty('rest')
     })
 
     test('is shared by every partition decoded with it', async () => {
       const expansion = new ExpansionBudget(limit)
       const options = { maxDecompressedBatchBytes: limit, expansion }
+      const later = await bigBatch(7n)
 
       const first = await decodeField(recordsField(await bigBatch(0n)), options)
-      const second = await decodeField(recordsField(await bigBatch(7n)), options)
+      const second = await decodeField(recordsField(later), options)
 
       expect(first.messages.map(({ offset }) => offset)).toEqual(['0'])
       expect(first).not.toHaveProperty('deferred')
-      expect(second).toEqual({ messages: [], deferred: true })
+      expect(second).toEqual({ messages: [], deferred: true, rest: later })
     })
 
     test('leaves a block without a budget as before', async () => {
@@ -185,11 +215,9 @@ describe('Protocol > ExpansionBudget', () => {
     test('ends an old-format message set at the compressed message that does not fit', async () => {
       const message = MessageProtocol({ version: 0 })({ timestamp: 1, key: 'k', value: VALUE })
       const inner = entryOf(0, message)
+      const second = await wrapperEntry({ magic: 0, inner: entryOf(1, message), offset: '1' })
       const set = new Decoder(
-        recordsField(
-          await wrapperEntry({ magic: 0, inner, offset: '0' }),
-          await wrapperEntry({ magic: 0, inner, offset: '1' })
-        )
+        recordsField(await wrapperEntry({ magic: 0, inner, offset: '0' }), second)
       )
       const bound = inner.length + Math.floor(inner.length / 2)
       const expansion = new ExpansionBudget(bound)
@@ -200,8 +228,13 @@ describe('Protocol > ExpansionBudget', () => {
       })
 
       expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
-      expect(result).toMatchObject({ deferred: true })
+      expect(result).toMatchObject({ deferred: true, rest: second })
       expect(result).not.toHaveProperty('corruption')
+      const resumed = await decodeRecordsBlock(result.rest, {
+        maxDecompressedBatchBytes: bound,
+        expansion: new ExpansionBudget(bound),
+      })
+      expect(resumed).toEqual({ messages: [expect.objectContaining({ offset: '1' })] })
     })
   })
 })
