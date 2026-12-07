@@ -3823,6 +3823,8 @@
         "src/admin/__tests__/describeGroupsRouting.spec.js \u203a Admin > describeGroups > two coordinators sends one request per coordinator when the lookups answer in different turns",
         "src/admin/__tests__/describeGroupsRouting.spec.js › Admin > describeGroups > two coordinators sends a retried lookup with an id whose lookup was still pending, in one request",
         "src/admin/__tests__/describeGroupsRouting.spec.js › Admin > describeGroups > two coordinators sends a located id once a sibling lookup fails, without waiting for its retry",
+        "src/admin/__tests__/describeGroupsRouting.spec.js › Admin > describeGroups > two coordinators ends the call without sending a located id when a sibling lookup fails terminally",
+        "src/admin/__tests__/describeGroupsRouting.spec.js › Admin > describeGroups > two coordinators sends classic attempts in one request once every relocation of the call has settled",
         "src/admin/__tests__/describeGroupsRouting.spec.js \u203a Admin > describeGroups > two coordinators preserves retry exhaustion from coordinator discovery",
         "src/admin/__tests__/describeGroupsRouting.spec.js \u203a Admin > describeGroups > two coordinators keeps the consumer retry budget across coordinator moves",
         "src/admin/__tests__/describeGroupsRouting.spec.js \u203a Admin > describeGroups > two coordinators keeps the classic retry budget across coordinator moves",

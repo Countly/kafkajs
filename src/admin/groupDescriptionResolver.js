@@ -118,7 +118,7 @@ class GroupDescriptionResolver {
       } catch (error) {
         if (lookup) {
           api.locating--
-          this.#scheduleFlush()
+          if (api.ready.size > 0) this.#scheduleFlush()
         }
         if (!this.#stopOnTerminal(error, lookup)) {
           if (isStaleCoordinator(error)) entry.relocating = true
@@ -162,11 +162,13 @@ class GroupDescriptionResolver {
   }
 
   /**
-   * Arms one flush on a later turn unless one is already armed.
+   * Arms one flush on a later turn unless one is already armed or the call has ended.
    * @returns {void}
    */
   #scheduleFlush() {
-    if (this.flushHandle === null) this.flushHandle = setImmediate(() => this.#flush())
+    if (this.flushHandle === null && !this.scope.guard()) {
+      this.flushHandle = setImmediate(() => this.#flush())
+    }
   }
 
   /**
