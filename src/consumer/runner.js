@@ -2087,10 +2087,11 @@ module.exports = class Runner extends EventEmitter {
    *   not a valid, non-negative offset (nothing is sent)
    */
   async commitOwnedOffsets(offsets, batch) {
-    if (offsets.topics !== undefined && !Array.isArray(offsets.topics)) {
+    const given = offsets.topics
+    if (given !== undefined && !Array.isArray(given)) {
       throw new KafkaJSNonRetriableError('Invalid topics, expected an array')
     }
-    const checked = offsets.topics && checkedCommitTopics(offsets.topics)
+    const checked = given && checkedCommitTopics(given)
     if (this.consumerGroup.groupId === undefined) {
       throw new KafkaJSNonRetriableError('Consumer groupId must be a non-empty string.')
     }
@@ -2114,7 +2115,7 @@ module.exports = class Runner extends EventEmitter {
       this.logger.debug('Skipping a commit for partitions this member no longer holds', {
         groupId: this.consumerGroup.groupId,
         memberId: this.consumerGroup.memberId,
-        topics: offsets.topics.map(({ topic }) => topic),
+        topics: checked.map(({ topic }) => topic),
       })
 
       return

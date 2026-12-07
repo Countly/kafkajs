@@ -2072,8 +2072,14 @@ export type TopicPartition = {
  */
 export type OffsetValue = string | number | bigint
 
-export type TopicPartitionOffset = TopicPartition & {
+/** One entry `consumer.commitOffsets` takes. */
+export type CommitOffsetEntry = TopicPartition & {
   offset: OffsetValue
+  metadata?: string | null
+}
+
+export type TopicPartitionOffset = TopicPartition & {
+  offset: string
 }
 export type TopicPartitionOffsetAndMetadata = TopicPartitionOffset & {
   metadata?: string | null
@@ -2524,7 +2530,7 @@ export type Consumer = ClientTelemetry & {
    * `KafkaJSNonRetriableError` before any request is sent, and one invalid offset refuses the
    * whole call.
    */
-  commitOffsets(topicPartitions: Array<TopicPartitionOffsetAndMetadata>): Promise<void>
+  commitOffsets(topicPartitions: Array<CommitOffsetEntry>): Promise<void>
   /**
    * Moves the position of one partition. `offset` is a decimal integer string, a safe-integer
    * `number`, a `bigint` or a `Long` (an object whose `value` is a `bigint`), from 0 to

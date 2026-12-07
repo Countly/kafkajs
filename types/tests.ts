@@ -218,6 +218,10 @@ const runConsumer = async () => {
   await consumer.commitOffsets([
     { topic: 'topic-name', partition: 0, offset: '501', metadata: 'some-metadata' },
   ])
+  const saved: kafkajs.TopicPartitionOffsetAndMetadata = { topic: 'topic-name', partition: 0, offset: '1' }
+  const savedOffset: string = saved.offset
+  savedOffset.length
+  await consumer.commitOffsets([saved])
   await consumer.disconnect()
 }
 
