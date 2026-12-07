@@ -28,12 +28,12 @@ describe.each([22, 25])(
           const { schedule } = episode.cluster
           const poll = schedule.hold({ api: 'Fetch' })
           const held = await episode.drive(poll.arrived(), 'the held long poll')
-          let learnedAt = null
+          let learnedOrder = null
           schedule.once({ api: 'Heartbeat' }, () => {
-            learnedAt = performance.now()
+            learnedOrder = episode.tick()
             return { errorCode: code }
           })
-          await episode.until(() => learnedAt !== null, 'the heartbeat to learn the loss')
+          await episode.until(() => learnedOrder !== null, 'the heartbeat to learn the loss')
           await episode.pass(200)
 
           const outcome = await episode.drive(
@@ -55,16 +55,16 @@ describe.each([22, 25])(
             ],
           })
           await episode.until(() => episode.joins.length >= 2, 'the rejoin to settle')
-          const rejoinedAt = episode.joins[1].at
+          const rejoinedOrder = episode.joins[1].order
           await episode.pass(200)
 
           expect(outcome === null || outcome instanceof KafkaJSCommitFailedError).toBe(true)
           const [, replacementSync] = episode.frames('SyncGroup')
           for (const frame of episode.frames('OffsetCommit'))
-            expect(frame.at).toBeGreaterThanOrEqual(replacementSync.at)
-          const late = episode.deliveries.filter(({ at }) => at > learnedAt)
+            expect(frame.seq).toBeGreaterThanOrEqual(replacementSync.seq)
+          const late = episode.deliveries.filter(({ order }) => order > learnedOrder)
           expect(late.length).toBeGreaterThan(0)
-          expect(late.every(({ at }) => at >= rejoinedAt)).toBe(true)
+          expect(late.every(({ order }) => order > rejoinedOrder)).toBe(true)
           expect(episode.deliveries.filter(({ id }) => id.endsWith(`-${fetchOffset}`))).toEqual([])
           expect(episode.overlaps).toBe(0)
         } finally {

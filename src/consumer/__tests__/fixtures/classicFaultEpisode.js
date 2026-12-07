@@ -77,8 +77,12 @@ class EpisodeClock {
         'clearInterval',
       ].map((name) => [name, globalThis[name]])
     )
-    // Restored by hand: Jest's own uninstall leaves the real `setImmediate` as it finds it.
-    this.restore.push(() => Object.assign(globalThis, original))
+    // Only these two are put back by hand: Jest never faked them, so its uninstall leaves the
+    // wrappers; it restores every timer function it faked, wrapped or not.
+    this.restore.push(() => {
+      globalThis.setImmediate = original.setImmediate
+      globalThis.clearImmediate = original.clearImmediate
+    })
     const { immediates, timers } = this
     this.realSetImmediate = original.setImmediate
 
@@ -106,6 +110,8 @@ class EpisodeClock {
       timers.set(handle, { ms, callback, stack: creationStack() })
       return handle
     }
+    // Kept so helpers that detect fake timers by `setTimeout.clock` still see them.
+    globalThis.setTimeout.clock = original.setTimeout.clock
     globalThis.setInterval = (callback, ms, ...args) => {
       const handle = original.setInterval(callback, ms, ...args)
       timers.set(handle, { ms, callback, stack: creationStack() })
@@ -150,12 +156,14 @@ class EpisodeClock {
    * @param {string} label what is awaited, for the failure
    * @param {number} [budget=WAIT_MS] the most virtual time the wait may take
    * @returns {Promise<void>} when the predicate holds
-   * @throws {Error} naming `label` when it does not hold within the budget
+   * @throws {Error} naming `label` when it does not hold within the budget, or when the clock was
+   *   uninstalled meanwhile (a timed-out test), so a late loop never moves another test's time
    */
   async until(predicate, label, budget = WAIT_MS) {
     const deadline = performance.now() + budget
     await this.settle()
     while (!predicate()) {
+      if (!this.installed) throw new Error(`The clock was uninstalled while waiting: ${label}`)
       if (performance.now() >= deadline) throw new Error(`Did not happen in time: ${label}`)
       jest.advanceTimersByTime(1)
       await this.settle()
@@ -291,8 +299,9 @@ class ClassicFaultEpisode {
     this.gate = null
     this.armed = false
     this.faulted = null
-    this.released = null
+    this.releasedOrder = null
     this.sentBeforeRelease = 0
+    this.ticks = 0
     this.commitOutcome = null
     this.commitResult = null
     this.leaveOutcome = null
@@ -331,6 +340,16 @@ class ClassicFaultEpisode {
    */
   drive(promise, label) {
     return this.clock.drive(promise, label)
+  }
+
+  /**
+   * Numbers an observation. Virtual time moves in whole milliseconds while scripted answers move
+   * over real event-loop turns at zero virtual time, so "after" is decided by this order, never by
+   * `at`, which serves durations only.
+   * @returns {number} the next order number; trace entries, events and deliveries share one run
+   */
+  tick() {
+    return this.ticks++
   }
 
   /**
@@ -420,7 +439,7 @@ class ClassicFaultEpisode {
     const record =
       (list) =>
       ({ payload }) =>
-        list.push({ ...payload, at: performance.now() })
+        list.push({ ...payload, order: this.tick(), at: performance.now() })
     this.cleanup.push(
       this.consumer.on(events.GROUP_JOIN, record(this.joins)),
       this.consumer.on(events.CRASH, record(this.crashes)),
@@ -438,8 +457,8 @@ class ClassicFaultEpisode {
   }
 
   /**
-   * Stamps every request the scripted cluster routes with a monotonic time, in an own ordered
-   * trace the observations read.
+   * Stamps every request the scripted cluster routes with its order and a monotonic time, in an
+   * own ordered trace the observations read.
    * @private
    * @returns {void}
    */
@@ -449,6 +468,7 @@ class ClassicFaultEpisode {
     schedule.run = (call, fallback) => {
       this.trace.push({
         seq: this.trace.length,
+        order: this.tick(),
         api: call.api,
         node: call.node,
         generation: call.generation,
@@ -562,7 +582,7 @@ class ClassicFaultEpisode {
         if (this.inFlight.has(key)) this.overlaps += 1
         this.inFlight.add(key)
         const value = message.value.toString()
-        this.deliveries.push({ id: `${topic}|${partition}|${value}`, at: performance.now() })
+        this.deliveries.push({ id: `${topic}|${partition}|${value}`, order: this.tick() })
         await delay(1)
         this.inFlight.delete(key)
       },
@@ -723,7 +743,7 @@ class ClassicFaultEpisode {
                 entry.apiName === 'Heartbeat' &&
                 entry.broker === broker &&
                 entry.correlationId === frame.correlationId &&
-                entry.at >= this.released
+                entry.order > this.releasedOrder
             )
         ),
       'a replacement heartbeat on a later connection to be completed'
@@ -747,7 +767,7 @@ class ClassicFaultEpisode {
       this.sentBeforeRelease = this.trace.length
       const late = typeof fault === 'number' ? answerWithCode(api, fault) : undefined
       this.gate.release(typeof late === 'function' ? late(this.gate.call) : late)
-      this.released = performance.now()
+      this.releasedOrder = this.tick()
       if (this.heldHeartbeat) await this.settleHeldHeartbeat()
       else await this.pass(QUIET_MS * 2)
       if (api === 'OffsetCommit')
@@ -843,7 +863,7 @@ class ClassicFaultEpisode {
     expect(contract).toBeDefined()
     contract(this)
     if (!this.stale) {
-      const rounds = this.joins.filter(({ at }) => at > this.faulted.at).length
+      const rounds = this.joins.filter(({ order }) => order > this.faulted.order).length
       expect(rounds).toBeLessThanOrEqual(maxRounds)
     }
   }
@@ -1078,9 +1098,9 @@ const expectUnchanged = (episode) => {
     .slice(episode.sentBeforeRelease)
     .filter(({ api }) => !DATA_PLANE.includes(api) && api !== 'Heartbeat')
   expect(written).toEqual([])
-  expect(episode.crashes.filter(({ at }) => at > episode.released)).toEqual([])
+  expect(episode.crashes.filter(({ order }) => order > episode.releasedOrder)).toEqual([])
   expect(episode.applied).toEqual([])
-  expect(episode.joins.filter(({ at }) => at > episode.released)).toEqual([])
+  expect(episode.joins.filter(({ order }) => order > episode.releasedOrder)).toEqual([])
   for (const join of episode.joins) expect(join.memberId).toBe(MEMBER_ID)
   const later = episode.frames('Heartbeat').filter(({ seq }) => seq >= episode.sentBeforeRelease)
   if (episode.heldHeartbeat) {
@@ -1088,7 +1108,7 @@ const expectUnchanged = (episode) => {
     expect(episode.heldAnswer).toEqual({ event: 'cancelled', node, generation, correlationId })
     const timedOut = episode.heldTimeouts()
     expect(timedOut).toHaveLength(1)
-    expect(timedOut[0].at).toBeLessThan(episode.released)
+    expect(timedOut[0].order).toBeLessThan(episode.releasedOrder)
     expect(later.length).toBeGreaterThan(0)
     for (const frame of later) expect(frame.generation).toBeGreaterThan(generation)
   }
