@@ -1,5 +1,11 @@
 const Cluster = require('../index')
 const OrdinaryTopology = require('../ordinaryTopology')
+const MetadataRequests = require('../metadataRequests')
+const {
+  KafkaJSConnectionError,
+  KafkaJSMetadataNotLoaded,
+  KafkaJSNumberOfRetriesExceeded,
+} = require('../../errors')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -21,11 +27,12 @@ const NO_TOPIC_ID = '00000000-0000-0000-0000-000000000000'
 
 /**
  * @param {string} name
- * @param {{ topicId: string, leaderId: number, leaderEpoch: number }} [topic] absent: unknown
+ * @param {{ topicId: string, leaderId: number, leaderEpoch: number }|{ errorCode: number }} [topic]
+ *   absent: unknown; with only an `errorCode`: refused with it
  * @returns {object} the Metadata answer row of one topic with one partition
  */
 const topicRow = (name, topic) =>
-  topic
+  topic && !topic.errorCode
     ? {
         errorCode: 0,
         name,
@@ -45,7 +52,7 @@ const topicRow = (name, topic) =>
         ],
       }
     : {
-        errorCode: 3,
+        errorCode: topic?.errorCode ?? 3,
         name,
         topicId: NO_TOPIC_ID,
         isInternal: false,
@@ -74,8 +81,9 @@ describe('Cluster > ordinary topology', () => {
    * `state.coordinators[key]`; a test may change them at any time. A Metadata answer is built
    * when its request arrives, so a held reply keeps the image of that moment.
    */
-  const open = ({ nodes = NODES, brokers = [`${HOST}:9092`], retries = 0 } = {}) => {
-    const scripted = new ScriptedCluster({ schedule: new Schedule(), nodes })
+  const open = ({ nodes = NODES, brokers = [`${HOST}:9092`], retries = 0, options = {} } = {}) => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({ schedule, nodes })
     const state = { image: [], coordinators: {}, topics: {} }
     scripted.answer('Metadata', ({ topics }) => ({
       brokers: state.image,
@@ -107,9 +115,10 @@ describe('Cluster > ordinary topology', () => {
       allowAutoTopicCreation: false,
       maxInFlightRequests: 1,
       retry: { retries, initialRetryTime: 1, maxRetryTime: 1 },
+      ...options,
     })
     clusters.push(cluster)
-    return { scripted, cluster, state }
+    return { scripted, schedule, cluster, state }
   }
 
   /** @returns {Promise<object>} a group coordinator lease on `key`, resolved */
@@ -513,6 +522,255 @@ describe('Cluster > ordinary topology', () => {
     state.topics.a.leaderEpoch = -1
     await cluster.refreshMetadata()
     expect(cache.leaderEpoch('a', 0)).toBe(-1)
+  })
+
+  test.each(['at cold start', 'after a rebootstrap'])(
+    'refreshes queued %s behind a request on the bootstrap broker go out on a current broker without spending a retry',
+    async (when) => {
+      const { scripted, cluster, state } = open()
+      state.image = [row(1, 9092), row(2, 9093)]
+      state.topics = {
+        a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+        b: { topicId: TOPIC_B, leaderId: 2, leaderEpoch: 0 },
+      }
+      await cluster.connect()
+      const pool = cluster.brokerPool
+      if (when === 'after a rebootstrap') {
+        await cluster.refreshMetadata()
+        await pool.rebootstrap('timeout')
+        expect(Object.keys(pool.brokers)).toEqual([])
+        await cluster.connect()
+      }
+      const seed = pool.seedBroker
+      expect(seed.isConnected()).toBe(true)
+      const before = metadataRequests(scripted).length
+
+      const hold = scripted.holdReply({ api: 'Metadata' })
+      const first = pool.refreshMetadata(['a'])
+      const held = await hold.executed()
+      const named = pool.refreshMetadata(['b'])
+      const all = pool.refreshMetadata([])
+      await turns()
+      expect(metadataRequests(scripted)).toHaveLength(before + 1)
+
+      hold.deliver()
+      await expect(Promise.all([first, named, all])).resolves.toEqual([
+        undefined,
+        undefined,
+        undefined,
+      ])
+      expect(pool.seedBroker).not.toBe(seed)
+      const later = metadataRequests(scripted).slice(before + 1)
+      expect(later.map(askedFor)).toEqual(expect.arrayContaining([['b'], null]))
+      expect(later).toHaveLength(2)
+      for (const request of later) {
+        expect([request.node, request.generation]).not.toEqual([held.node, held.generation])
+      }
+    }
+  )
+
+  test('a failed send fails only the refreshes that selected that broker; the others go out on their own broker without spending a retry', async () => {
+    const { scripted, schedule, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    const pool = cluster.brokerPool
+    const one = await cluster.findBroker({ nodeId: 1 })
+    const two = await cluster.findBroker({ nodeId: 2 })
+    jest
+      .spyOn(pool, 'findConnectedBroker')
+      .mockResolvedValueOnce(one)
+      .mockResolvedValueOnce(one)
+      .mockResolvedValueOnce(two)
+    const before = metadataRequests(scripted).length
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const first = pool.refreshMetadata(['a'])
+    await hold.executed()
+    const failing = schedule.hold({ api: 'Metadata' })
+    const onFailed = pool.refreshMetadata(['b'])
+    const onHealthy = pool.refreshMetadata(['c'])
+    await turns()
+    hold.deliver()
+    await first
+
+    expect((await failing.arrived()).node).toBe(1)
+    failing.fail(Object.assign(new Error('Connection lost'), { code: 'ECONNRESET' }))
+    await expect(onFailed).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    await expect(onHealthy).resolves.toBeUndefined()
+    const sent = metadataRequests(scripted).slice(before)
+    expect(sent.map(askedFor)).toEqual([['a'], ['b', 'c'], ['c']])
+    expect(sent.map(({ node }) => node)).toEqual([1, 1, 2])
+  })
+
+  test.each([0, 1])(
+    'an image that leader hints overtake twice spends one retry of its refresh (retries: %i)',
+    async (retries) => {
+      const { scripted, cluster, state } = open({ retries })
+      state.image = [row(1, 9092), row(2, 9093)]
+      state.topics = { a: { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 5 } }
+      await cluster.connect()
+      await cluster.addTargetTopic('a')
+      await cluster.findBroker({ nodeId: 1 })
+      const pool = cluster.brokerPool
+      const { topology } = pool
+      const hint = (port, leaderEpoch) =>
+        cluster.applyLeaderHint({
+          topic: 'a',
+          partition: 0,
+          leaderId: 2,
+          leaderEpoch,
+          nodeEndpoints: [row(2, port)],
+        })
+      const before = metadataRequests(scripted).length
+
+      const firstReply = scripted.holdReply({ api: 'Metadata' })
+      const refresh = pool.refreshMetadata(['a']).then(
+        () => null,
+        (error) => error
+      )
+      await firstReply.executed()
+      await expect(hint(9096, 6)).resolves.toBe(true)
+      const secondReply = scripted.holdReply({ api: 'Metadata' })
+      firstReply.deliver()
+      await secondReply.executed()
+      await expect(hint(9097, 7)).resolves.toBe(true)
+      state.image = [row(1, 9092), row(2, 9097)]
+      secondReply.deliver()
+      const error = await refresh
+
+      expect(topology.brokers[2].connectionPool.port).toBe(9097)
+      expect(cluster.metadataCache.leaderEpoch('a', 0)).toBe(7)
+      if (retries === 0) {
+        expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+        expect(error.retryCount).toBe(0)
+        expect(error.cause).toBeInstanceOf(KafkaJSMetadataNotLoaded)
+        expect(error.cause.message).toBe('A leader hint overtook the metadata image')
+        expect(metadataRequests(scripted)).toHaveLength(before + 2)
+      } else {
+        expect(error).toBeNull()
+        expect(metadataRequests(scripted)).toHaveLength(before + 3)
+      }
+    }
+  )
+
+  test('a waiter that leaves after its shared request was written fails with its own error, the answer still installs for the others, and the line keeps nothing', async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.addTargetTopic('c')
+    await cluster.findBroker({ nodeId: 1 })
+    const pool = cluster.brokerPool
+    const before = metadataRequests(scripted).length
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const first = pool.refreshMetadata(['a'])
+    await hold.executed()
+    let left = null
+    const leaving = pool.refreshMetadata(['b'], { guard: () => left })
+    const staying = pool.refreshMetadata(['c'], { guard: () => null })
+    state.topics.c.leaderEpoch = 3
+    const followUp = scripted.holdReply({ api: 'Metadata' })
+    await turns()
+    hold.deliver()
+    await first
+    const written = await followUp.executed()
+    expect(askedFor(written)).toEqual(['b', 'c'])
+
+    left = new Error('the waiter for b left')
+    followUp.deliver()
+    await expect(leaving).rejects.toBe(left)
+    await expect(staying).resolves.toBeUndefined()
+    expect(cluster.metadataCache.leaderEpoch('c', 0)).toBe(3)
+    expect(metadataRequests(scripted)).toHaveLength(before + 2)
+    const line = pool.metadataLine.requests
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+  })
+
+  test("an older refresh that shares a request with a target added later neither throws nor installs that target's refusal", async () => {
+    const statuses = []
+    const { scripted, cluster, state } = open({
+      options: { onTopicMetadataStatus: (status) => statuses.push(status) },
+    })
+    state.image = [row(1, 9092)]
+    state.topics = {
+      x: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      y: { errorCode: 29 },
+    }
+    await cluster.connect()
+    await cluster.addTargetTopic('x')
+    const pool = cluster.brokerPool
+    const before = metadataRequests(scripted).length
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const outstanding = pool.refreshMetadata(['x'], { guard: () => null })
+    await hold.executed()
+    const older = pool.refreshMetadata(['x'], { guard: () => null })
+    const adding = cluster.addTargetTopic('y')
+    await turns(20)
+    hold.deliver()
+
+    await expect(older).resolves.toBeUndefined()
+    await expect(adding).rejects.toMatchObject({ type: 'TOPIC_AUTHORIZATION_FAILED' })
+    await outstanding
+    const requests = metadataRequests(scripted).slice(before)
+    expect(requests.map(askedFor)).toEqual([['x'], ['x', 'y']])
+    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).not.toContain('y')
+    expect(statuses).toEqual([])
+  })
+})
+
+describe('MetadataRequests', () => {
+  afterEach(() => jest.useRealTimers())
+
+  test('a written request nobody waits for holds the line no longer than its bound from the send', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const replies = []
+    const broker = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            replies.push(resolve)
+          })
+      ),
+    }
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+    const demand = (topics) => ({
+      topics,
+      allowAutoTopicCreation: false,
+      broker,
+      refusal: () => null,
+    })
+
+    const abandoned = line.enroll(demand(['a']))
+    expect(broker.metadata).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(1000)
+    abandoned.release()
+    const next = line.enroll(demand(['b']))
+    jest.advanceTimersByTime(3999)
+    expect(broker.metadata).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(1)
+    expect(broker.metadata).toHaveBeenCalledTimes(2)
+    expect(broker.metadata.mock.calls[1][0]).toEqual(['b'])
+
+    replies[0]({ brokers: [], topicMetadata: [] })
+    replies[1]({ brokers: [], topicMetadata: [] })
+    await expect(next.answer).resolves.toMatchObject({ response: { topicMetadata: [] } })
+    next.release()
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
   })
 })
 

@@ -309,6 +309,7 @@ module.exports = class Cluster {
       metadataClusterCheck,
       metadataRecoveryRebootstrapTriggerMs,
       drainTimeout: requestTimeout,
+      requestTimeout,
       onRebootstrap: () => this.coordinatorRegistry?.reset(),
     })
     this.coordinatorRegistry = new CoordinatorRegistry({

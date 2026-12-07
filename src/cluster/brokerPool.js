@@ -147,6 +147,8 @@ module.exports = class BrokerPool {
    * @param {import("../instrumentation/emitter")|null} [options.instrumentationEmitter]
    * @param {import("../../types").RetryOptions} [options.retry]
    * @param {number} [options.drainTimeout] obsolete-resource drain bound in milliseconds
+   * @param {number} [options.requestTimeout=30000] how long a Metadata request nobody waits for
+   *   may hold this lifecycle's line of Metadata requests, in milliseconds
    * @param {boolean} [options.allowAutoTopicCreation]
    * @param {number} [options.authenticationTimeout]
    * @param {number} [options.metadataMaxAge]
@@ -180,9 +182,11 @@ module.exports = class BrokerPool {
     metadataClusterCheck,
     metadataRecoveryRebootstrapTriggerMs,
     drainTimeout,
+    requestTimeout = 30000,
     onRebootstrap = null,
   }) {
     this.onRebootstrap = onRebootstrap
+    this.requestTimeout = requestTimeout
     this.captureTopics = captureTopics
     this.dropTopic = dropTopic
     this.isNewTarget = isNewTarget
@@ -1247,7 +1251,9 @@ module.exports = class BrokerPool {
     if (clientPattern || this.consumerBrokerRegex) allowAutoTopicCreation = false
     const accept = this.captureTopics?.(topics || [])
     const establishment =
-      this.unavailableTopics !== null && topics?.length > 0 ? this.captureEstablishment() : null
+      this.unavailableTopics !== null && topics?.length > 0
+        ? this.ownEstablishment(this.captureEstablishment(), topics)
+        : null
     const refusal = () =>
       evaluateGuard(fence?.guard) ||
       evaluateGuard(guard) ||
@@ -1270,63 +1276,71 @@ module.exports = class BrokerPool {
     let dispatched = false
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
-        if (!applicable()) return
-        let broker
-        try {
-          check()
-          broker = await this.findConnectedBroker(...(findBrokerOptions ? [findBrokerOptions] : []))
-          check()
-        } catch (err) {
-          return bail(err)
-        }
-        if (this.recoveries !== recoveries) {
-          // A rebootstrap during the first selection: nothing was sent yet, so a current broker
-          // asks anew. A refresh that already sent a request is overtaken.
-          if (dispatched || !this.isCurrentBroker(broker)) return bail(this.overtaken())
-          recoveries = this.recoveries
-        }
-        fence?.check()
-        checked(null)
-
-        if (!applicable()) return
-
-        const demand = {
-          topics: topics?.length > 0 ? topics : null,
-          allowAutoTopicCreation: allowAutoTopicCreation ?? broker.allowAutoTopicCreation,
-          broker,
-          refusal,
-        }
-        try {
-          dispatched = true
-          await this.requestMetadata(demand, (response) => {
-            fence?.check()
+        // One attempt selects again, uncharged, when the line had no broker to send on for it.
+        for (;;) {
+          if (!applicable()) return
+          let broker
+          try {
             check()
-            if (!applicable()) return
-            this.publishMetadata(response, {
-              topics,
-              accept,
-              establishment,
-              allowLeaderless,
-              applicable,
-              fence,
-              guard,
-              onMetadata,
-            })
-          })
-        } catch (e) {
-          fence?.check()
-          if (guard?.()) return bail(e)
-          if (!applicable() && !this.recoveredFailures.has(e)) return
-          if (
-            MetadataRequests.isRetry(e) ||
-            e.type === 'LEADER_NOT_AVAILABLE' ||
-            ((allowAutoTopicCreation ?? broker.allowAutoTopicCreation) &&
-              e.type === 'UNKNOWN_TOPIC_OR_PARTITION')
-          ) {
-            throw e
+            broker = await this.findConnectedBroker(
+              ...(findBrokerOptions ? [findBrokerOptions] : [])
+            )
+            check()
+          } catch (err) {
+            return bail(err)
           }
+          if (this.recoveries !== recoveries) {
+            // A rebootstrap during the first selection: nothing was sent yet, so a current broker
+            // asks anew. A refresh that already sent a request is overtaken.
+            if (dispatched || !this.isCurrentBroker(broker)) return bail(this.overtaken())
+            recoveries = this.recoveries
+          }
+          fence?.check()
+          checked(null)
 
-          bail(e)
+          if (!applicable()) return
+
+          const demand = {
+            topics: topics?.length > 0 ? topics : null,
+            allowAutoTopicCreation: allowAutoTopicCreation ?? broker.allowAutoTopicCreation,
+            broker,
+            refusal,
+          }
+          try {
+            await this.requestMetadata(demand, (response) => {
+              fence?.check()
+              check()
+              if (!applicable()) return
+              this.publishMetadata(response, {
+                topics,
+                accept,
+                establishment,
+                allowLeaderless,
+                applicable,
+                fence,
+                guard,
+                onMetadata,
+              })
+            })
+            return
+          } catch (e) {
+            fence?.check()
+            if (guard?.()) return bail(e)
+            if (!applicable() && !this.recoveredFailures.has(e)) return
+            if (MetadataRequests.isReselect(e)) continue
+            if (
+              MetadataRequests.isRetry(e) ||
+              e.type === 'LEADER_NOT_AVAILABLE' ||
+              ((allowAutoTopicCreation ?? broker.allowAutoTopicCreation) &&
+                e.type === 'UNKNOWN_TOPIC_OR_PARTITION')
+            ) {
+              throw e
+            }
+
+            return bail(e)
+          } finally {
+            dispatched ||= Boolean(demand.sent)
+          }
         }
       })
 
@@ -1363,11 +1377,40 @@ module.exports = class BrokerPool {
         lifecycle,
         requests: new MetadataRequests({
           revision: () => this.topology.revision,
-          isCurrent: (broker) => !broker.retired && !this.retiredBrokers.has(broker),
+          select: (preferred, avoided) => this.metadataSender(preferred, avoided),
+          bound: this.requestTimeout,
         }),
       }
     }
     return this.metadataLine.requests
+  }
+
+  /**
+   * The broker a Metadata request goes out on when it starts. The first broker one of its demands
+   * selected that is still current comes first: it connected and negotiated when selected, and
+   * reconnects on send if it must. Otherwise any connected ordinary broker, as the Java client's
+   * least loaded node, or the connected bootstrap broker while the ordinary table is empty. The
+   * bootstrap broker never serves once the table has a broker, and a broker that never connected
+   * is not chosen, since its request versions are unknown.
+   * @private
+   * @param {Broker[]} preferred the brokers the request's demands selected, in arrival order
+   * @param {Set<Broker>} avoided brokers a send of these demands already failed on
+   * @returns {Broker|null} null when no current broker qualifies
+   */
+  metadataSender(preferred, avoided) {
+    const ordinary = values(this.brokers)
+    const seed = this.seedBroker
+    const eligible = (broker) =>
+      !broker.retired &&
+      !this.retiredBrokers.has(broker) &&
+      !avoided.has(broker) &&
+      (broker !== seed || ordinary.length === 0)
+    const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
+    return (
+      preferred.find(eligible) ??
+      candidates.find((broker) => eligible(broker) && broker.isConnected()) ??
+      null
+    )
   }
 
   /**
@@ -1497,6 +1540,23 @@ module.exports = class BrokerPool {
   }
 
   /**
+   * Narrows a consumer refresh's establishment to the topics it asked for. A shared request also
+   * names the targets other refreshes added later; as in a request of its own, this refresh never
+   * judges, installs or establishes those.
+   * @private
+   * @param {TargetEstablishment} establishment
+   * @param {string[]} topics this refresh's names
+   * @returns {TargetEstablishment}
+   */
+  ownEstablishment(establishment, topics) {
+    const own = new Set(topics)
+    return {
+      ...establishment,
+      isTarget: (topic) => own.has(topic) && establishment.isTarget(topic),
+    }
+  }
+
+  /**
    * The refusal of a refresh a rebootstrap overtook. It has no cause, so a stale non-retriable
    * failure cannot make a consumer's restart decision non-retriable. It counts as recovered, so no
    * catch starts another recovery from it.
@@ -1564,7 +1624,8 @@ module.exports = class BrokerPool {
    * checked only then, so a topic error takes precedence over a partition error as in the strict
    * parse, and nothing changes before the whole answer passed. Then the healthy topics are
    * established and installed. A topic that stopped being a target since the refresh began (a
-   * withdrawn first-add row, say) is left out first: it is neither judged, installed nor reported.
+   * withdrawn first-add row, say), or that the refresh did not ask for, is left out first: it is
+   * neither judged, installed nor reported.
    * The Java consumer and franz-go keep a missing topic per topic too.
    *
    * A status is reported only when it changes: once when a topic becomes unavailable, once when a

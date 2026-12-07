@@ -1,18 +1,37 @@
 const { sharedSetup } = require('../admin/deadline')
 const { ON_WRITE } = require('../broker/privateOptions')
-const { KafkaJSMetadataNotLoaded, KafkaJSNonRetriableError } = require('../errors')
+const {
+  KafkaJSMetadataNotLoaded,
+  KafkaJSNonRetriableError,
+  KafkaJSProtocolError,
+} = require('../errors')
 
 /** @type {WeakSet<Error>} the failures `MetadataRequests.retry` made */
 const RETRIED = new WeakSet()
+/** @type {WeakSet<Error>} the failures that send a demand back to select a broker */
+const RESELECT = new WeakSet()
 
 /**
  * One caller's want of a Metadata answer.
  * @typedef {object} MetadataDemand
  * @property {string[]|null} topics the names it asks about; null asks for every topic
  * @property {boolean} allowAutoTopicCreation whether its named topics may be created
- * @property {import('../broker')} broker the broker it selected
+ * @property {import('../broker')} broker the broker it selected; a failed send there is its own
  * @property {() => Error|null} refusal why it no longer wants an answer; null while it does
+ * @property {boolean} [sent] set by the line once a request carrying the demand went out
  */
+
+/**
+ * @param {MetadataDemand} demand
+ * @returns {Error|null} the demand's refusal; a refusal check that throws refuses with its error
+ */
+const refusalOf = (demand) => {
+  try {
+    return demand.refusal()
+  } catch (error) {
+    return error
+  }
+}
 
 /**
  * One physical request and the demands it answers. A request names every topic or a list of
@@ -27,23 +46,34 @@ class Round {
     this.entries = new Set()
     this.started = false
     this.settled = false
+    /** Set when nobody waited for the request any more and its bound passed. */
+    this.abandoned = false
+    /** @type {ReturnType<typeof setTimeout>|null} */
+    this.abandonTimer = null
+    this.startedAt = 0
+    /** @type {import('../broker')|null} the broker the request went out on */
+    this.sender = null
     /** The endpoint revision when the request was written; null before. */
     this.writtenAt = null
     /** The request's own refusal, replaced by each demand's refusal when handed out. */
     this.unwanted = new KafkaJSNonRetriableError('Metadata request has no waiting callers')
   }
 
+  /** @returns {boolean} whether no demand of the request still waits for it */
+  idle() {
+    for (const entry of this.entries) if (!entry.released) return false
+    return true
+  }
+
   /** @returns {Error|null} a refusal once no demand of the request wants an answer */
   refusal() {
-    for (const entry of this.entries) if (!entry.released && !entry.demand.refusal()) return null
+    for (const entry of this.entries) if (!entry.released && !refusalOf(entry.demand)) return null
     return this.unwanted
   }
 
-  /** @returns {boolean} settled, and every demand took its answer or left */
+  /** @returns {boolean} settled or abandoned, and every demand took its answer or left */
   done() {
-    if (!this.settled) return false
-    for (const entry of this.entries) if (!entry.released) return false
-    return true
+    return (this.settled || this.abandoned) && this.idle()
   }
 }
 
@@ -58,6 +88,8 @@ class Entry {
     this.released = false
     /** @type {Round|null} */
     this.round = null
+    /** @type {Set<import('../broker')>|null} brokers a send failed on that the demand did not select */
+    this.avoided = null
     this.answer = new Promise((resolve, reject) => {
       this.resolve = resolve
       this.reject = reject
@@ -70,13 +102,17 @@ class Entry {
  * The physical Metadata requests of one client lifecycle, on the wire one at a time. Demand that
  * arrives while one is outstanding waits for one follow-up of its shape, which covers the topics
  * of every demand still live when it starts, so pending coverage never exceeds one request per
- * shape. Each demand keeps its own retries, checks and cancellation: a demand that leaves before
- * its follow-up starts takes its topics out, and a request goes out only while a demand of it is
- * live. A request with named topics retains topic and partition errors; each demand judges its
- * own topics. The endpoint revision is read when the request is written, so the publisher can
- * tell an image a later leader hint overtook. The next request starts only once every demand
- * of the previous one has taken its answer or left, so a demand that discards an overtaken image
- * joins the very next request.
+ * shape. The line chooses the broker when a request starts, among the brokers current then, so a
+ * demand never pays for a broker that was replaced while it waited. Each demand keeps its own
+ * retries, checks and cancellation: a demand that leaves before its follow-up starts takes its
+ * topics out, and a request goes out only while a demand of it is live. A request with named
+ * topics retains topic and partition errors; each demand judges its own topics. A broker's answer
+ * reaches every demand; a failed send reaches only the demands that selected that broker, and the
+ * others wait for the next request on another broker. The endpoint revision is read when the
+ * request is written, so the publisher can tell an image a later leader hint overtook. The next
+ * request starts once every demand of the previous one has taken its answer or left, so a demand
+ * that discards an overtaken image joins the very next request; a written request nobody waits
+ * for holds the line at most `bound` milliseconds from its start.
  */
 class MetadataRequests {
   /**
@@ -100,14 +136,27 @@ class MetadataRequests {
   }
 
   /**
+   * @param {Error} error
+   * @returns {boolean} whether the demand's refresh must select a broker and enroll again in the
+   *   same attempt: the line had no broker it could send on for it, so nothing counts as a retry
+   */
+  static isReselect(error) {
+    return RESELECT.has(error)
+  }
+
+  /**
    * @param {object} options
    * @param {() => number} options.revision the current endpoint revision
-   * @param {(broker: import('../broker')) => boolean} options.isCurrent whether a broker still
-   *   serves the ordinary table or the bootstrap slot
+   * @param {(preferred: import('../broker')[], avoided: Set<import('../broker')>) =>
+   *   import('../broker')|null} options.select a current broker to send on, preferring the
+   *   demands' own selections and never one in `avoided`; null when there is none
+   * @param {number} options.bound how long, from its start, a request nobody waits for may hold
+   *   the line, in milliseconds
    */
-  constructor({ revision, isCurrent }) {
+  constructor({ revision, select, bound }) {
     this.revision = revision
-    this.isCurrent = isCurrent
+    this.select = select
+    this.bound = bound
     /** @type {Round|null} the request on the wire, or settled and not yet taken */
     this.current = null
     /** @type {Round[]} follow-ups, at most one per shape, in arrival order */
@@ -120,25 +169,41 @@ class MetadataRequests {
    * @param {MetadataDemand} demand
    * @returns {{ answer: Promise<{ response: object, writtenAt: number }>, release: () => void }}
    *   the decoded answer and the endpoint revision at its write; rejects with the request's
-   *   failure, or the demand's own refusal when it stopped wanting the answer first
+   *   failure, the demand's own refusal when it stopped wanting the answer first, or a reselect
+   *   failure (`isReselect`) when no broker could carry it
    */
   enroll(demand) {
-    const shape = `${demand.topics ? 'named' : 'all'}:${Boolean(demand.allowAutoTopicCreation)}`
-    let round = this.pending.find((pending) => pending.shape === shape)
-    if (!round) {
-      round = new Round(shape)
-      this.pending.push(round)
-    }
     const entry = new Entry(demand)
-    entry.round = round
-    round.entries.add(entry)
+    this.place(entry, false)
     this.advance()
     return { answer: entry.answer, release: () => this.release(entry) }
   }
 
   /**
-   * Ends one enrolment: a follow-up not started drops it, and a settled request whose demands
-   * have all left lets the next one start.
+   * Puts an entry in the follow-up of its shape: a new follow-up goes last, or first for an entry
+   * whose request failed on another broker's account.
+   * @private
+   * @param {Entry} entry
+   * @param {boolean} first
+   * @returns {void}
+   */
+  place(entry, first) {
+    const { topics, allowAutoTopicCreation } = entry.demand
+    const shape = `${topics ? 'named' : 'all'}:${Boolean(allowAutoTopicCreation)}`
+    let round = this.pending.find((pending) => pending.shape === shape)
+    if (!round) {
+      round = new Round(shape)
+      if (first) this.pending.unshift(round)
+      else this.pending.push(round)
+    }
+    entry.round = round
+    round.entries.add(entry)
+  }
+
+  /**
+   * Ends one enrolment: a follow-up not started drops it, a settled request whose demands have all
+   * left lets the next one start, and a written request whose demands have all left starts its
+   * bound.
    * @private
    * @param {Entry} entry
    * @returns {void}
@@ -148,7 +213,25 @@ class MetadataRequests {
     entry.released = true
     const { round } = entry
     if (!round.started) round.entries.delete(entry)
+    else if (!round.settled && !round.abandonTimer && round.idle()) this.abandonLater(round)
     this.advance()
+  }
+
+  /**
+   * Lets the line move past a request nobody waits for once `bound` passed since it started.
+   * Its answer, if any, publishes nothing.
+   * @private
+   * @param {Round} round
+   * @returns {void}
+   */
+  abandonLater(round) {
+    const delay = Math.max(0, round.startedAt + this.bound - Date.now())
+    round.abandonTimer = setTimeout(() => {
+      round.abandonTimer = null
+      round.abandoned = true
+      this.advance()
+    }, delay)
+    round.abandonTimer.unref?.()
   }
 
   /**
@@ -166,9 +249,9 @@ class MetadataRequests {
   }
 
   /**
-   * Sends a follow-up for the demands that still want it, on the first selected broker still
-   * current. A demand that no longer wants it fails with its own refusal. When no remaining
-   * demand's broker is current, each fails as retriable and selects a broker again.
+   * Sends a follow-up for the demands that still want it, on a broker the line selects now. A
+   * demand that no longer wants it fails with its own refusal. With no broker to send on, each
+   * live demand fails with a reselect failure and selects a broker again, charged nothing.
    * @private
    * @param {Round} round
    * @returns {boolean} whether a request went out
@@ -176,22 +259,36 @@ class MetadataRequests {
   start(round) {
     round.started = true
     const live = []
+    const avoided = new Set()
     for (const entry of round.entries) {
       if (entry.released) continue
-      const refusal = entry.demand.refusal()
-      if (refusal) entry.reject(refusal)
-      else live.push(entry)
+      const refusal = refusalOf(entry.demand)
+      if (refusal) {
+        entry.reject(refusal)
+        continue
+      }
+      live.push(entry)
+      for (const broker of entry.avoided ?? []) avoided.add(broker)
     }
     round.entries = new Set(live)
     if (live.length === 0) return false
-    const sender = live.find(({ demand }) => this.isCurrent(demand.broker))
+    const sender = this.select(
+      live.map(({ demand }) => demand.broker),
+      avoided
+    )
     if (!sender) {
-      const error = MetadataRequests.retry('The broker selected for metadata was replaced')
-      for (const entry of live) entry.reject(error)
+      for (const entry of live) {
+        const error = new KafkaJSMetadataNotLoaded('No current broker can send metadata')
+        RESELECT.add(error)
+        entry.reject(error)
+      }
       round.settled = true
       return false
     }
     this.current = round
+    round.sender = sender
+    round.startedAt = Date.now()
+    for (const { demand } of live) demand.sent = true
     const named = round.shape.startsWith('named')
     const topics = named ? [...new Set(live.flatMap(({ demand }) => demand.topics))] : []
     const options = {
@@ -202,15 +299,38 @@ class MetadataRequests {
         round.writtenAt = this.revision()
       },
     }
-    sharedSetup(() => sender.demand.broker.metadata(topics, options)).then(
+    sharedSetup(() => sender.metadata(topics, options)).then(
       (response) =>
         this.settle(round, (entry) => entry.resolve({ response, writtenAt: round.writtenAt })),
-      (error) =>
-        this.settle(round, (entry) =>
-          entry.reject(error === round.unwanted ? entry.demand.refusal() || error : error)
-        )
+      (error) => this.fail(round, error)
     )
     return true
+  }
+
+  /**
+   * Hands a failed request's outcome out. A refusal goes to each demand as its own refusal, and a
+   * broker's answer to every demand. A failed send is the failure of the demands that selected
+   * the sender; every other demand goes back to the front of the line, avoiding that sender.
+   * @private
+   * @param {Round} round
+   * @param {Error} error
+   * @returns {void}
+   */
+  fail(round, error) {
+    if (error === round.unwanted) {
+      this.settle(round, (entry) => entry.reject(refusalOf(entry.demand) || error))
+      return
+    }
+    if (!(error instanceof KafkaJSProtocolError)) {
+      for (const entry of round.entries) {
+        if (entry.released || entry.demand.broker === round.sender) continue
+        round.entries.delete(entry)
+        entry.avoided ??= new Set()
+        entry.avoided.add(round.sender)
+        this.place(entry, true)
+      }
+    }
+    this.settle(round, (entry) => entry.reject(error))
   }
 
   /**
@@ -222,6 +342,10 @@ class MetadataRequests {
    */
   settle(round, hand) {
     round.settled = true
+    if (round.abandonTimer) {
+      clearTimeout(round.abandonTimer)
+      round.abandonTimer = null
+    }
     for (const entry of round.entries) if (!entry.released) hand(entry)
     this.advance()
   }
