@@ -279,6 +279,33 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
       cluster.assertClean()
     })
 
+    it.each([
+      ['Infinity', Infinity],
+      ['past the largest timer delay', 2 ** 31],
+    ])(
+      'with a bound of %s waits for a request that answers, instead of closing after 1 ms',
+      async (_name, drainTimeout) => {
+        const cluster = createScriptedCluster({ nodes: NODES })
+        const broker = open(cluster)
+        await broker.connect()
+        const stalled = cluster.schedule.hold({ api: 'Metadata' })
+        const pending = settle(broker.metadata([]))
+        await within(stalled.arrived(), 2000, 'the request')
+
+        let closed = false
+        const closing = broker.disconnect({ drainTimeout }).then(() => {
+          closed = true
+        })
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        expect(closed).toBe(false)
+        stalled.release()
+        await within(closing, 2000, 'the close')
+
+        expect((await pending).value).toBeDefined()
+        expect(cluster.sockets()[0].destroyed).toBe(true)
+      }
+    )
+
     it('leaves no timer behind when the drain ends before the bound', async () => {
       jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
       const cluster = createScriptedCluster({ nodes: NODES })
