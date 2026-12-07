@@ -228,26 +228,23 @@ const runCase = async (scope) => {
       ([, types]) => types
     )
 
-    f.row('observations', {
-      proof: {
-        topicId: metadata.topicId,
-        budget: BUDGET,
-        batches: BATCHES,
-        records: RECORDS,
-        parts,
-        collected,
-        uncollected,
-        fetchesChecked,
-        fetchCollected,
-        fetchUncollected,
-        maxRetained,
-        stoppedAfter,
-        first,
-        second,
-        released,
-        crashes: [...one.crashes, ...two.crashes].map(({ message }) => message),
-      },
-      wire: f.wireSnapshot(),
+    f.observe({
+      topicId: metadata.topicId,
+      budget: BUDGET,
+      batches: BATCHES,
+      records: RECORDS,
+      parts,
+      collected,
+      uncollected,
+      fetchesChecked,
+      fetchCollected,
+      fetchUncollected,
+      maxRetained,
+      stoppedAfter,
+      first,
+      second,
+      released,
+      crashes: [...one.crashes, ...two.crashes].map(({ message }) => message),
     })
 
     const all = Array.from({ length: RECORDS }, (_, n) => String(n))
