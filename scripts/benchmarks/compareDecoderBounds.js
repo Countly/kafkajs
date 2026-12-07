@@ -4,8 +4,9 @@
  * times in a seeded schedule saved before measurement. Identical benchmark scripts overlay both
  * trees; every invocation and its internal rounds remain in the output and raw files.
  *
- * Usage: node scripts/benchmarks/compareDecoderBounds.js --run --baseline <40-hex sha>
- *          --partition frame-1m|frame-other|batch-array [--seed <uint32>] [--out <file>] [--raw <dir>]
+ * Usage: node scripts/benchmarks/compareDecoderBounds.js --run --role pr|release-drift
+ *          --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array [--seed <uint32>]
+ *          [--out <file>] [--raw <dir>]
  *        node scripts/benchmarks/compareDecoderBounds.js --combine --input <file> --input <file> --input <file>
  *          [--out <file>]
  *        node scripts/benchmarks/compareDecoderBounds.js --input <file>
@@ -26,7 +27,12 @@
  * INFORMATION_ONLY_ROWS are report-only for runner noise and retain their verdicts; valid FAIL or
  * REGRESSION, structural errors and timeouts still fail. Exceptions must remain empty.
  *
- * The summary holds { baselineSha, candidateSha, node, registeredRows, seed, schedule, arms,
+ * The role names what the baseline is: `pr`, the base the change was made on, or `release-drift`,
+ * the fixed release baseline. It changes no statistic; a record without a known role, or partitions
+ * of different roles, are not acceptance eligible. Every record names the role and both commits,
+ * and every report and job summary starts with them.
+ *
+ * The summary holds { role, baselineSha, candidateSha, node, registeredRows, seed, schedule, arms,
  * unavailable, unavailableInvocations, timedOut, result }. The result records informationOnlyRows
  * with their reasons, noiseAcceptedRows naming strict rows accepted under either noise rule, and
  * noiseAcceptedReasons giving each such row its verdict and reason. --combine appends that table
@@ -48,6 +54,7 @@ const WORK_DIR = path.join('.tmp', 'decoder-comparison')
 const DEFAULT_OUT = path.join('.tmp', 'decoder-comparison.json')
 const DEFAULT_RAW = path.join(WORK_DIR, 'raw')
 const SHA = /^[0-9a-f]{40}$/
+const ROLES = ['pr', 'release-drift']
 const BLOCKS = 30
 const COLLECTION_DEADLINE_MS = 25 * 60 * 1000
 const MAX_RATIO = 1.05
@@ -72,7 +79,7 @@ const SIDES = { A: 'oldNsPerOp', C: 'baselineControlNsPerOp', B: 'newNsPerOp' }
 const ORDERS = ['ACB', 'ABC', 'CAB', 'CBA', 'BAC', 'BCA']
 const USAGE =
   'usage: node scripts/benchmarks/compareDecoderBounds.js ' +
-  '(--run --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array ' +
+  '(--run --role pr|release-drift --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array ' +
   '[--seed <uint32>] [--out <file>] [--raw <dir>] | [--combine] --input <file> [--input <file>] [--out <file>])'
 
 /** Fixed work per operation; the overlay and command use the same value on A, C and B. */
@@ -259,6 +266,7 @@ const rowProblems = (row, schedule, requireWork = false) => {
 const validateInput = (input) => {
   if (input === null || typeof input !== 'object') return ['the input is not an object']
   const problems = []
+  if (!ROLES.includes(input.role)) problems.push(`role must be ${ROLES.join(' or ')}`)
   for (const key of ['baselineSha', 'candidateSha']) {
     if (!SHA.test(input[key] ?? '')) problems.push(`${key} must be a full 40-hex commit SHA`)
   }
@@ -546,7 +554,7 @@ const combine = (inputs) => {
     if (!Object.hasOwn(PARTITIONS, input?.partition ?? '') || seen.has(input.partition))
       problems.push('missing, unknown or duplicate partition')
     seen.add(input?.partition)
-    for (const key of ['baselineSha', 'candidateSha', 'node']) {
+    for (const key of ['role', 'baselineSha', 'candidateSha', 'node']) {
       if (input?.[key] !== inputs[0]?.[key]) problems.push(`${key} differs across partitions`)
     }
     return compare(input)
@@ -837,7 +845,7 @@ const parseArgs = (argv) => {
     if (flag === '--run' || flag === '--combine') options[flag.slice(2)] = true
     else if (flag === '--input' && argv[i + 1]) options.inputs.push(argv[++i])
     else if (
-      ['--baseline', '--out', '--raw', '--seed', '--partition'].includes(flag) &&
+      ['--role', '--baseline', '--out', '--raw', '--seed', '--partition'].includes(flag) &&
       argv[i + 1] &&
       options[flag.slice(2)] === undefined
     )
@@ -853,12 +861,14 @@ const parseArgs = (argv) => {
     options.run &&
     !options.combine &&
     !options.inputs.length &&
+    ROLES.includes(options.role) &&
     SHA.test(options.baseline ?? '') &&
     Object.hasOwn(PARTITIONS, options.partition ?? '')
   ) {
     return {
       mode: 'run',
       partition: options.partition,
+      role: options.role,
       baseline: options.baseline,
       out: options.out ?? DEFAULT_OUT,
       raw: options.raw ?? DEFAULT_RAW,
@@ -868,6 +878,7 @@ const parseArgs = (argv) => {
   if (
     !options.run &&
     options.inputs.length &&
+    !options.role &&
     !options.baseline &&
     !options.raw &&
     options.seed === undefined &&
@@ -881,22 +892,31 @@ const parseArgs = (argv) => {
 }
 
 /**
- * Appends the rows accepted as runner noise, with verdict and reason, to the GitHub job summary.
+ * @param {*} input a partition record
+ * @returns {string} the comparison's role and the commits it compares
+ */
+const formatIdentity = (input) => {
+  const { role, baselineSha, candidateSha } = input ?? {}
+  return `decoder comparison: role ${role}, baseline ${baselineSha}, candidate ${candidateSha}`
+}
+
+/**
+ * Appends the comparison's role and commits, then the rows accepted as runner noise with verdict
+ * and reason, to the GitHub job summary.
  * @param {string} file summary path from GITHUB_STEP_SUMMARY
  * @param {ReturnType<typeof combine>} result combined verdict
+ * @param {object} identity a partition record naming the role and commits
  * @returns {void}
  */
-const appendStepSummary = (file, { noiseAcceptedReasons }) => {
+const appendStepSummary = (file, { noiseAcceptedReasons }, identity) => {
   const rows = Object.entries(noiseAcceptedReasons).map(
     ([name, { verdict, reason }]) => `| ${name} | ${verdict} | ${reason} |`
   )
   const table = rows.length
     ? ['| Row | Verdict | Reason |', '| --- | --- | --- |', ...rows]
     : ['None.']
-  fs.appendFileSync(
-    file,
-    `${['### Decoder rows accepted as runner noise', '', ...table].join('\n')}\n`
-  )
+  const lines = [formatIdentity(identity), '', '### Decoder rows accepted as runner noise', '']
+  fs.appendFileSync(file, `${[...lines, ...table].join('\n')}\n`)
 }
 
 /** @param {string} file @param {string} text @returns {void} writes evidence with parent directories */
@@ -938,6 +958,7 @@ const main = async (argv, log = console.log, env = process.env) => {
         save: saveFile,
       })
       input = {
+        role: options.role,
         baselineSha: options.baseline,
         candidateSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT })
           .toString()
@@ -948,12 +969,17 @@ const main = async (argv, log = console.log, env = process.env) => {
       }
     }
     const result = options.mode === 'combine' ? combine(input) : compare(input)
-    if (options.mode === 'combine' && options.out)
-      saveFile(options.out, `${JSON.stringify({ partitions: input, result }, null, 2)}\n`)
+    const identity = options.mode === 'combine' ? input[0] : input
+    if (options.mode === 'combine' && options.out) {
+      const { role, baselineSha, candidateSha } = identity ?? {}
+      const record = { role, baselineSha, candidateSha, partitions: input, result }
+      saveFile(options.out, `${JSON.stringify(record, null, 2)}\n`)
+    }
     if (options.mode === 'combine' && env.GITHUB_STEP_SUMMARY)
-      appendStepSummary(env.GITHUB_STEP_SUMMARY, result)
+      appendStepSummary(env.GITHUB_STEP_SUMMARY, result, identity)
     if (options.mode === 'run')
       saveFile(options.out, `${JSON.stringify({ ...input, result }, null, 2)}\n`)
+    log(formatIdentity(identity))
     log(formatReport(result))
     return result.pass ? 0 : 1
   } catch (error) {
