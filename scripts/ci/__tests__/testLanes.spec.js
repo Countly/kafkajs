@@ -1,6 +1,6 @@
 const fs = require('fs')
 const path = require('path')
-const { LISTS, laneSelector, specFiles } = require('../testLanes')
+const { LISTS, laneSelector, runsInLane, specFiles } = require('../testLanes')
 const laneFilter = require('../laneFilter')
 
 const ROOT = path.resolve(__dirname, '..', '..', '..')
@@ -20,6 +20,13 @@ const valuesOf = (command, flag) => {
     values.push(new RegExp(words[at].slice(1, -1)))
   return values
 }
+
+/** The `test:e2e:*` commands, with the regular-expression escapes of their path patterns removed. */
+const E2E_COMMANDS = Object.entries(scripts)
+  .filter(([name]) => name.startsWith('test:e2e:'))
+  .map(([, command]) => command.replaceAll('\\', ''))
+
+const GATE = fs.readFileSync(path.join(ROOT, 'scripts', 'ci', 'gate.json'), 'utf8')
 
 /** The path patterns of the five integration groups, which together run all of `src/`. */
 const GROUPS = ['broker', 'admin', 'producer', 'consumer', 'others'].flatMap((group) =>
@@ -104,6 +111,23 @@ describe('test lanes', () => {
       expect([file, MEMORY_GATES.some((pattern) => pattern.test(file))]).toEqual([file, true])
   })
 
+  test('a broker-only live spec is run by a test:e2e script or named by a gate check', () => {
+    const live = LISTS.brokerOnly.filter((file) => /Live\.spec\.js$/.test(file))
+    expect(live.length).toBeGreaterThan(0)
+    for (const file of live) {
+      const owned = E2E_COMMANDS.some((command) => command.includes(file)) || GATE.includes(file)
+      expect([file, owned]).toEqual([file, true])
+    }
+  })
+
+  test('runsInLane counts only existing specs the lane selects', () => {
+    expect(runsInLane('unit', 'scripts/ci/__tests__/testLanes.spec.js')).toBe(true)
+    expect(runsInLane('unit', 'scripts/ci/__tests__/renamedAway.spec.js')).toBe(false)
+    expect(runsInLane('unit', 'scripts/ci')).toBe(false)
+    expect(runsInLane('unit', LISTS.brokerOnly[0])).toBe(false)
+    expect(runsInLane('heavy', LISTS.heavy[0])).toBe(true)
+  })
+
   test('the package scripts that use the lane filter each name a known lane', () => {
     const lanes = Object.entries(scripts)
       .filter(([, command]) => command.includes('laneFilter.js'))
@@ -137,7 +161,7 @@ describe('lane filter', () => {
 
   test('refuses an unset or unknown lane even when Jest found nothing', () => {
     delete process.env.KAFKAJS_TEST_LANE
-    expect(() => laneFilter([])).toThrow('Unknown test lane: undefined')
+    expect(() => laneFilter([])).toThrow('Unknown test lane: undefined; set KAFKAJS_TEST_LANE')
     process.env.KAFKAJS_TEST_LANE = 'units'
     expect(() => laneFilter([])).toThrow('Unknown test lane: "units"')
   })

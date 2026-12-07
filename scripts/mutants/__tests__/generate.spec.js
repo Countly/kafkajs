@@ -4,7 +4,7 @@ const path = require('path')
 
 const { generate, AREAS } = require('../generate')
 const { MutantRunner } = require('../runner')
-const { laneSelector } = require('../../ci/testLanes')
+const { runsInLane } = require('../../ci/testLanes')
 
 const REPO = path.resolve(__dirname, '..', '..', '..')
 
@@ -157,7 +157,6 @@ describe('scripts/mutants/generate.js', () => {
     expect(specsOf(`${dir}/syncGroup/index.js`)).toEqual([`${dir}/syncGroup/index.spec.js`])
   })
   test('every witness spec an area names runs in the broker-free unit lane', () => {
-    const unit = laneSelector('unit')
     const named = AREAS.flatMap(({ specs, witnesses = {} }) => [
       ...specs,
       ...Object.values(witnesses).flatMap((entry) =>
@@ -165,7 +164,7 @@ describe('scripts/mutants/generate.js', () => {
       ),
     ])
     expect(named.length).toBeGreaterThan(100)
-    expect([...new Set(named)].filter((spec) => !unit(spec))).toEqual([])
+    expect([...new Set(named)].filter((spec) => !runsInLane('unit', spec))).toEqual([])
   })
 
   test('aged-metadata mutates only the metadata-age and disconnect-fence methods of the cluster and pool', () => {

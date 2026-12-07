@@ -7,7 +7,7 @@ const ROOT = path.join(__dirname, '..', '..')
 
 /**
  * Which list names a spec, by spec path relative to the repository root. The lists live in
- * `testLanes.json`, sorted, one path per line:
+ * `testLanes.json`, each list sorted:
  * - `brokerOnly`: needs a broker; the `test:group:*` runs, which together select all of `src/`, run it;
  * - `heavy`: runs one at a time in `test:unit:heavy`;
  * - `workflowOnly`: run by a workflow step of its own;
@@ -34,12 +34,28 @@ const LANES = {
  * @param {string} lane `unit`, `coverage` or `heavy`
  * @returns {(file: string) => boolean} tells whether the lane runs a spec, given its path
  *   relative to the repository root with `/` separators
- * @throws {Error} when the lane is unknown
+ * @throws {Error} when the lane is unknown; the message names `KAFKAJS_TEST_LANE`, where the lane
+ *   comes from in the package scripts
  */
 const laneSelector = (lane) => {
-  if (!Object.hasOwn(LANES, lane)) throw new Error(`Unknown test lane: ${JSON.stringify(lane)}`)
+  if (!Object.hasOwn(LANES, lane))
+    throw new Error(
+      `Unknown test lane: ${JSON.stringify(lane)}; set KAFKAJS_TEST_LANE to one of ${Object.keys(LANES).join(', ')}`
+    )
   return (file) => !file.split('/').includes('node_modules') && LANES[lane](LIST_OF.get(file))
 }
+
+/**
+ * Tells whether a lane runs a spec that exists. `laneSelector` alone selects any path no list
+ * names, so a spec that was renamed or deleted would still count as run.
+ * @param {string} lane `unit`, `coverage` or `heavy`
+ * @param {string} file spec path relative to the repository root with `/` separators
+ * @returns {boolean} true when the file exists and the lane selects it
+ * @throws {Error} when the lane is unknown
+ */
+const runsInLane = (lane, file) =>
+  laneSelector(lane)(file) &&
+  fs.statSync(path.join(ROOT, file), { throwIfNoEntry: false })?.isFile() === true
 
 /**
  * @param {string} file absolute path
@@ -76,4 +92,4 @@ const specFiles = () => {
     .sort()
 }
 
-module.exports = { LISTS, laneSelector, relative, specFiles }
+module.exports = { LISTS, laneSelector, relative, runsInLane, specFiles }

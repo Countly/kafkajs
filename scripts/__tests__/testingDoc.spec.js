@@ -4,7 +4,7 @@ const vm = require('vm')
 const yaml = require('js-yaml')
 const { scripts } = require('../../package.json')
 const { integrationPlan } = require('../ci/integrationPlan')
-const { laneSelector } = require('../ci/testLanes')
+const { runsInLane } = require('../ci/testLanes')
 
 const root = path.join(__dirname, '..', '..')
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8')
@@ -826,8 +826,7 @@ describe('Floor command registration', () => {
 
   it('registers every floor spec in both unit lanes', () => {
     for (const lane of ['unit', 'coverage']) {
-      const selects = laneSelector(lane)
-      expect(routes.map((route) => route[4]).filter((spec) => !selects(spec))).toEqual([])
+      expect(routes.map((route) => route[4]).filter((spec) => !runsInLane(lane, spec))).toEqual([])
     }
   })
 

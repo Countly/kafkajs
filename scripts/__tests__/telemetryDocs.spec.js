@@ -1,20 +1,20 @@
 const fs = require('fs')
 const path = require('path')
 const pkg = require('../../package.json')
-const { laneSelector } = require('../ci/testLanes')
+const { runsInLane } = require('../ci/testLanes')
 
 /** @param {string} file repository-relative documentation @returns {string} UTF-8 text */
 const read = (file) => fs.readFileSync(path.join(__dirname, '../..', file), 'utf8')
 
-/** The selector of the lane each narrow package script runs, by script name. */
-const LANE = { 'test:unit': laneSelector('unit'), 'test:coverage:unit': laneSelector('coverage') }
+/** The lane each narrow package script runs, by script name. */
+const LANE = { 'test:unit': 'unit', 'test:coverage:unit': 'coverage' }
 
 /**
  * @param {string} script `test:unit` or `test:coverage:unit`
  * @param {string[]} files spec paths relative to the repository root
- * @returns {string[]} the files the script's lane leaves out
+ * @returns {string[]} the files that are missing or that the script's lane leaves out
  */
-const missingFrom = (script, files) => files.filter((file) => !LANE[script](file))
+const missingFrom = (script, files) => files.filter((file) => !runsInLane(LANE[script], file))
 
 describe('telemetry protocol documentation', () => {
   test('records the protocol and capability milestone', () => {
