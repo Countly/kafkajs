@@ -14,6 +14,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
 const { MemberAssignment } = require('../assignerProtocol')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const { KafkaJSProtocolError, KafkaJSRequestTimeoutError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { stampGeneration } = require('../rebalanceErrorContract')
@@ -273,7 +274,7 @@ class Rig {
       emitter.addListener(name, ({ type, payload }) => this.emitted.push({ type, payload }))
     }
 
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       connect: jest.fn(async () => {}),
       refreshMetadata: jest.fn(async () => {}),
       refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -286,7 +287,7 @@ class Rig {
       findBroker: jest.fn(async () => ({ fetch: async () => ({ responses: [] }) })),
       findGroupCoordinator: jest.fn(async () => this.wire),
       addMultipleTargetTopics: jest.fn(async () => {}),
-    }
+    })
 
     this.group = new ConsumerGroup({
       retry: { retries: 1, initialRetryTime: 1, maxRetryTime: 2 },

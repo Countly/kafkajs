@@ -40,7 +40,6 @@ const random = (seed) => () => {
 const createManager = ({ cache, operations }, memberAssignment, autoCommitThreshold = null) => {
   const manager = new OffsetManager({
     cluster: { committedOffsets: () => cache },
-    coordinator: {},
     memberAssignment,
     operations,
     autoCommit: true,
@@ -136,7 +135,6 @@ const generatedRun = async (seed) => {
         memberAssignment: assignment,
         generationId: 2,
         memberId: 'member',
-        coordinator: {},
       })
     } else {
       assignment = assignmentOf(3, 4)
@@ -247,7 +245,6 @@ describe('Consumer > OffsetManager > resolved offset count', () => {
         memberAssignment: { u: [0] },
         generationId: 2,
         memberId: 'member',
-        coordinator: {},
       })
       expectWalk('0')
     })
@@ -258,7 +255,6 @@ describe('Consumer > OffsetManager > resolved offset count', () => {
         memberAssignment: { t: [1, 2] },
         generationId: 2,
         memberId: 'member',
-        coordinator: {},
       })
       expectWalk('3')
     })

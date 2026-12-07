@@ -3,6 +3,7 @@ const ResetObligations = require('../resetObligations')
 const Batch = require('../../batch')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const RequestV8Protocol = require('../../../protocol/requests/offsetCommit/v8/request')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 
@@ -82,8 +83,10 @@ describe('Consumer > committed leader epoch', () => {
   describe('OffsetManager tracking', () => {
     const createManager = (coordinator) =>
       new OffsetManager({
-        cluster: { committedOffsets: () => ({}), topicId: () => undefined },
-        coordinator,
+        cluster: withGroupCoordinator(
+          { committedOffsets: () => ({}), topicId: () => undefined },
+          coordinator
+        ),
         memberAssignment: { [TOPIC]: [0, 1] },
         autoCommit: false,
         autoCommitInterval: null,
@@ -216,14 +219,16 @@ describe('Consumer > committed leader epoch', () => {
       }
 
       const manager = new OffsetManager({
-        cluster: {
-          committedOffsets: () => ({}),
-          topicId: () => undefined,
-          fetchTopicsOffset: async () => [
-            { topic: TOPIC, partitions: [{ partition: 1, offset: '0' }] },
-          ],
-        },
-        coordinator,
+        cluster: withGroupCoordinator(
+          {
+            committedOffsets: () => ({}),
+            topicId: () => undefined,
+            fetchTopicsOffset: async () => [
+              { topic: TOPIC, partitions: [{ partition: 1, offset: '0' }] },
+            ],
+          },
+          coordinator
+        ),
         memberAssignment: { [TOPIC]: [0, 1] },
         autoCommit: false,
         autoCommitInterval: null,
@@ -269,14 +274,16 @@ describe('Consumer > committed leader epoch', () => {
       obligations.owe(TOPIC, 'new-id')
 
       const manager = new OffsetManager({
-        cluster: {
-          committedOffsets: () => ({}),
-          topicId: () => 'new-id',
-          fetchTopicsOffset: async () => [
-            { topic: TOPIC, partitions: [{ partition: 0, offset: '0' }] },
-          ],
-        },
-        coordinator,
+        cluster: withGroupCoordinator(
+          {
+            committedOffsets: () => ({}),
+            topicId: () => 'new-id',
+            fetchTopicsOffset: async () => [
+              { topic: TOPIC, partitions: [{ partition: 0, offset: '0' }] },
+            ],
+          },
+          coordinator
+        ),
         memberAssignment: { [TOPIC]: [0] },
         autoCommit: false,
         autoCommitInterval: null,
@@ -332,8 +339,10 @@ describe('Consumer > committed leader epoch', () => {
       }
 
       const manager = new OffsetManager({
-        cluster: { committedOffsets: () => ({}), topicId: () => undefined },
-        coordinator,
+        cluster: withGroupCoordinator(
+          { committedOffsets: () => ({}), topicId: () => undefined },
+          coordinator
+        ),
         memberAssignment: { [TOPIC]: [0] },
         autoCommit: false,
         autoCommitInterval: null,

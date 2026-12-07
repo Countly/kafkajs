@@ -1,5 +1,6 @@
 const OffsetManager = require('../index')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 
@@ -35,8 +36,10 @@ const setup = () => {
   }
 
   const manager = new OffsetManager({
-    cluster: { committedOffsets: () => ({}), topicId: () => undefined },
-    coordinator,
+    cluster: withGroupCoordinator(
+      { committedOffsets: () => ({}), topicId: () => undefined },
+      coordinator
+    ),
     memberAssignment: { [TOPIC]: [0] },
     autoCommit: false,
     autoCommitInterval: null,

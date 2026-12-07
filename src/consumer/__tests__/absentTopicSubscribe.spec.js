@@ -7,6 +7,7 @@ const waitFor = require('../../utils/waitFor')
 const { KafkaJSProtocolError, KafkaJSNonRetriableError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'created-later'
 const HEARTBEAT_MS = 5000
@@ -195,7 +196,7 @@ const build = ({ unregisteredTopics, clock }) => {
     offsetCommit: jest.fn(async () => {}),
     offsetFetch: jest.fn(async () => ({ responses: [] })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     refreshMetadataForTopicIds: jest.fn(async (ids) => {
@@ -217,7 +218,7 @@ const build = ({ unregisteredTopics, clock }) => {
       for (const name of names) targets.add(name)
       return names
     }),
-  }
+  })
   const instrumentationEmitter = new InstrumentationEventEmitter()
   const group = new ConsumerGroup({
     retry: { retries: 1, initialRetryTime: 1, maxRetryTime: 2 },

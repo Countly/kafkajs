@@ -62,11 +62,11 @@ const build = (state, error) => {
       throw error
     }),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => broker),
     topicName: () => 'named',
     refreshMetadataForTopicIds: jest.fn(async () => ({ resolved: [ID], unresolved: [] })),
-  }
+  })
   const p = new Protocol({
     cluster,
     ownership,
@@ -78,7 +78,6 @@ const build = (state, error) => {
   })
   p.state = state
   p.memberEpoch = state === 'JOINING' ? 0 : 7
-  p.coordinator = broker
   p.replaceTarget({ topicPartitions: [{ topicId: ID, partitions: [0] }] })
   p.ownedPartitions = state === 'ACKNOWLEDGING' ? [{ topic: 'named', partitions: [0] }] : []
   const manager = { requestTick: jest.fn() }
@@ -168,6 +167,8 @@ describe('Consumer > heartbeat answered after the member began joining anew', ()
         })
     )
     const heartbeat = h.p.sendHeartbeat({ sendAllFields: true })
+    await new Promise(setImmediate)
+    expect(answer).toEqual(expect.any(Function))
     h.p.onMembershipError(failure(25))
     const joining = h.p.rebalance({ beforeSync() {} })
     expect(h.p.state).toBe('JOINING')
@@ -210,6 +211,10 @@ describe('Consumer > heartbeat answered after the member began joining anew', ()
 const ConsumerGroup = require('../consumerGroup')
 const RebalanceCoordinator = require('../rebalanceCoordinator')
 const OffsetManager = require('../offsetManager')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
 const { stampGeneration, stampOwnership, stampOffsetCommit } = require('../rebalanceErrorContract')
 
 /** @param {'consumer'|'classic'} kind protocol
@@ -224,8 +229,9 @@ const commitEpisode = (kind) => {
     warn() {},
     error() {},
   }
+  const cluster = withCoordinatorLeases({})
   const group = new ConsumerGroup({
-    cluster: {},
+    cluster,
     groupId: 'epoch-loss',
     groupProtocol: kind,
     topics: [],
@@ -259,16 +265,17 @@ const commitEpisode = (kind) => {
     reject = no
   })
   const broker = { offsetCommit: jest.fn(() => held) }
-  const sender = {
+  const sender = Object.assign(Object.create(OffsetManager.prototype), {
+    cluster: withGroupCoordinator({}, broker),
+    groupId: 'epoch-loss',
     ownership: group.ownership,
     membershipProtocol: kind,
     membership: () => ({ revision: 0 }),
-    getCoordinator: async () => broker,
     withTopicIds: (topics) => topics,
     onCommitError: (error) =>
       coordinator.requestRejoin({ kind: 'lost', reason: 'membership-lost', error }),
-  }
-  return { group, coordinator, sender, broker, reject, fetchManager }
+  })
+  return { group, cluster, coordinator, sender, broker, reject, fetchManager }
 }
 
 describe('Consumer > membership loss across epoch changes', () => {
@@ -284,8 +291,7 @@ describe('Consumer > membership loss across epoch changes', () => {
         topics: [],
       })
       const refused = commit.catch((error) => error)
-      await Promise.resolve()
-      await Promise.resolve()
+      await new Promise(setImmediate)
       expect(h.broker.offsetCommit).toHaveBeenCalledTimes(1)
       h.group.groupMembership.memberEpoch = 8
       h.reject(new KafkaJSProtocolError(createErrorFromCode(code)))
@@ -1367,14 +1373,15 @@ const staleEpochHarness = ({ epoch, offsetCommit }) => {
   const membership = { epoch }
   h.group.groupMembership.memberEpoch = epoch
   const coordinator = { isConnected: () => true, offsetCommit }
-  h.group.groupMembership.coordinator = coordinator
+  // The manager shares the membership's lookup, so a commit binds the coordinator a leave uses.
+  const cluster = Object.assign(h.cluster, {
+    findGroupCoordinator: async () => coordinator,
+    committedOffsets: () => ({}),
+    topicId: () => undefined,
+  })
   const manager = new OffsetManager({
-    cluster: {
-      committedOffsets: () => ({}),
-      topicId: () => undefined,
-      findGroupCoordinator: async () => coordinator,
-    },
-    coordinator,
+    cluster,
+    coordinatorLookup: h.group.groupMembership.coordinatorLookup,
     memberAssignment: { topic: [0] },
     autoCommit: true,
     autoCommitInterval: null,
@@ -1389,7 +1396,6 @@ const staleEpochHarness = ({ epoch, offsetCommit }) => {
     membership: () => ({
       generationId: h.group.groupMembership.memberEpoch,
       memberId: 'm',
-      coordinator,
       revision: 0,
     }),
     staleEpochTimeout: 5000,
@@ -1398,7 +1404,7 @@ const staleEpochHarness = ({ epoch, offsetCommit }) => {
   h.group.offsetManager = manager
   h.group.autoCommit = true
   manager.resolveOffset({ topic: 'topic', partition: 0, offset: '5' })
-  return { group: h.group, manager, membership }
+  return { group: h.group, manager, membership, coordinator }
 }
 
 const staleEpoch = () => new KafkaJSProtocolError(createErrorFromCode(113))
@@ -1485,13 +1491,13 @@ describe('Consumer > stale member epoch commits through the real sender', () => 
             }
           })
           .mockRejectedValueOnce(new KafkaJSProtocolError(createErrorFromCode(3)))
-        const { group } = staleEpochHarness({ epoch: 7, offsetCommit })
+        const { group, coordinator } = staleEpochHarness({ epoch: 7, offsetCommit })
         const membership = group.groupMembership
         membership.groupInstanceId = groupInstanceId
         membership.ownedPartitions = [{ topic: 'topic', partitions: [0] }]
         membership.commitBeforeRelease = (...args) => group.commitBeforeRelease(...args)
         let answerLeave
-        membership.coordinator.consumerGroupHeartbeat = jest.fn(
+        coordinator.consumerGroupHeartbeat = jest.fn(
           () =>
             new Promise((resolve) => {
               answerLeave = resolve
@@ -1513,7 +1519,7 @@ describe('Consumer > stale member epoch commits through the real sender', () => 
 
         const leaving = membership.leave()
         await jest.advanceTimersByTimeAsync(10)
-        expect(membership.coordinator.consumerGroupHeartbeat).toHaveBeenCalledWith(
+        expect(coordinator.consumerGroupHeartbeat).toHaveBeenCalledWith(
           expect.objectContaining({ memberEpoch: leaveEpoch })
         )
         expect(group.generationId).toBe(leaveEpoch)
@@ -1560,7 +1566,6 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
       respond: () => answers.shift(),
     })
     const h = build(state, new Error('not sent'))
-    h.p.coordinator = harness.broker
     h.cluster.findGroupCoordinator.mockResolvedValue(harness.broker)
     return h
   }
@@ -1611,6 +1616,8 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
         'PREPARE_LEAVING'
       )
       h.p.groupInstanceId = groupInstanceId
+      // A leave is sent only to a coordinator the membership already holds.
+      await h.p.coordinatorLookup.resolve()
 
       await h.p.sendLeaveHeartbeat()
 

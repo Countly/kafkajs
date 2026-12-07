@@ -13,8 +13,8 @@ const {
   waitForConsumerToJoinGroup,
 } = require('testHelpers')
 
-// After a coordinator move, the cached broker used to be dead forever: getCoordinator() resolved
-// it with findBroker() (same stale node) and the commit catch only refreshed metadata.
+// After a coordinator move, the cached broker used to be dead forever: the offset manager's lookup
+// resolved it with findBroker() (same stale node) and the commit catch only refreshed metadata.
 //
 // A plain "disconnect the socket" cannot reproduce a real broker failover against a live,
 // unmoved cluster: cluster.findBroker() and cluster.findGroupCoordinator() both resolve to the
@@ -33,7 +33,7 @@ const {
 //     the spy assertion without the offset manager ever recovering (false positive). Closed by
 //     recording REBALANCING events and asserting none fired after the disconnect.
 //   - a heartbeat firing between disconnect() and commitOffsets() would transparently reconnect
-//     the coordinator's socket first, making getCoordinator() short-circuit and never call
+//     the coordinator's socket first, making the coordinator lookup short-circuit and never call
 //     findGroupCoordinator (false negative). ConsumerGroup's shared heartbeat is gated purely by
 //     wall-clock time (`now >= this.lastRequest + interval`, `lastRequest` set once at
 //     construction), not by pause() -- so a heartbeatInterval merely "longer than the test

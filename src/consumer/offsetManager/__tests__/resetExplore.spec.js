@@ -143,7 +143,7 @@ const start = async (ctx, kind, { index, partition, partitions }) => {
       return async () => ctx.recreate(`${NEW_ID}-${index}`)
     case 'revoke':
       return async () => {
-        const membership = { generationId: 2, memberId: 'member-a', coordinator: ctx.coordinator }
+        const membership = { generationId: 2, memberId: 'member-a' }
         const others = partitions.filter((p) => p !== partition)
         ctx.manager.updateAssignment({
           revoked: [{ topic: TOPIC, partitions: [partition] }],

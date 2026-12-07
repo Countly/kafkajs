@@ -5,6 +5,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { events } = require('../../instrumentationEvents')
 const { COOPERATIVE, EAGER } = require('../../groupProtocol/interface')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 /** @returns {{ promise: Promise<void>, release: () => void }} a promise a test settles by hand */
 const gate = () => {
@@ -43,7 +44,13 @@ const createHookRig = ({
   const emitted = []
   const joins = []
   const topic = 'orders'
-  const cluster = {
+  const groupCoordinator = {
+    isConnected: () => true,
+    nodeId: 0,
+    offsetFetch: jest.fn(async () => ({ responses: [] })),
+    offsetCommit: jest.fn(async () => {}),
+  }
+  const cluster = withCoordinatorLeases({
     connect: jest.fn(async () => {}),
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -51,9 +58,9 @@ const createHookRig = ({
     topicId: () => 'topic-id',
     findTopicPartitionMetadata: () =>
       Array.from({ length: 4 }, (_, partitionId) => ({ partitionId })),
-    findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true })),
+    findGroupCoordinator: jest.fn(async () => groupCoordinator),
     getNodeIds: () => [0],
-  }
+  })
   const instrumentationEmitter = new InstrumentationEventEmitter()
   for (const name of [
     'PARTITIONS_REVOKED',
@@ -100,12 +107,7 @@ const createHookRig = ({
   })
   group.memberId = 'member-1'
   group.generationId = 1
-  group.coordinator = {
-    isConnected: () => true,
-    nodeId: 0,
-    offsetFetch: jest.fn(async () => ({ responses: [] })),
-    offsetCommit: jest.fn(async () => {}),
-  }
+  group.coordinator = groupCoordinator
   group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
   group.joinAndSync = jest.fn(async () => {
     log.push('join')
@@ -195,7 +197,13 @@ const createPublicRig = ({ cooperative = false, fetchLoop = false, groupProtocol
   const HeartbeatManager = require('../../heartbeatManager')
   const { roundRobin, cooperativeSticky } = require('../../assigners')
   const joins = []
-  const cluster = {
+  const groupCoordinator = {
+    isConnected: () => true,
+    nodeId: 0,
+    offsetFetch: async () => ({ responses: [] }),
+    offsetCommit: async () => {},
+  }
+  const cluster = withCoordinatorLeases({
     onTopicRecreated: () => () => {},
     offsetOperations: () => new OffsetOperations(),
     connect: jest.fn(async () => {}),
@@ -219,7 +227,8 @@ const createPublicRig = ({ cooperative = false, fetchLoop = false, groupProtocol
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     findTopicPartitionMetadata: () =>
       Array.from({ length: 4 }, (_, partitionId) => ({ partitionId })),
-  }
+    findGroupCoordinator: async () => groupCoordinator,
+  })
   const spies = {}
   const spy = (target, name, implementation) => {
     spies[name] = jest.spyOn(target, name)
@@ -236,12 +245,7 @@ const createPublicRig = ({ cooperative = false, fetchLoop = false, groupProtocol
     if (step.gate) await step.gate.promise
     this.memberId = 'member-1'
     this.generationId = step.generationId || 1
-    this.coordinator = {
-      isConnected: () => true,
-      nodeId: 0,
-      offsetFetch: async () => ({ responses: [] }),
-      offsetCommit: async () => {},
-    }
+    this.coordinator = groupCoordinator
     this.partitionsPerSubscribedTopic = this.generatePartitionsPerSubscribedTopic()
     return { assignment: step.assignment }
   })

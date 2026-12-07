@@ -2,6 +2,7 @@ const ConsumerGroup = require('../consumerGroup')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { KafkaJSStaleTopicMetadataAssignment } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'rack-topic'
 const OFFLINE = [4, 5]
@@ -24,12 +25,17 @@ const createTopology = () => {
     replicas: [1, 2, 3],
     isr: [1, 2, 3],
   }))
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     committedOffsets: () => ({}),
     topicId: () => undefined,
-    findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true })),
+    findGroupCoordinator: jest.fn(async () => ({
+      isConnected: () => true,
+      nodeId: 0,
+      offsetFetch: jest.fn(async () => ({ responses: [] })),
+      offsetCommit: jest.fn(async () => {}),
+    })),
     findTopicPartitionMetadata: (topic) =>
       topic === TOPIC
         ? partitions.map((partition) => ({
@@ -37,7 +43,7 @@ const createTopology = () => {
             offlineReplicas: partition.replicas.filter((id) => !brokers.has(id)),
           }))
         : [],
-  }
+  })
   return { brokers, partitions, cluster }
 }
 

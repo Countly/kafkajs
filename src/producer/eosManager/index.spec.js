@@ -20,7 +20,7 @@ const {
 } = require('../../errors')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { createErrorFromCode } = require('../../protocol/error')
-const { withCoordinatorLeases } = require('../__tests__/fixtures/coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 describe('Producer > eosManager', () => {
   const topic = 'topic-name'
@@ -216,6 +216,7 @@ describe('Producer > eosManager', () => {
       expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
         groupId: transactionalId,
         coordinatorType: COORDINATOR_TYPES.TRANSACTION,
+        fence: expect.any(Generation),
       })
       expect(broker.initProducerId).toHaveBeenCalledWith({
         transactionalId,
@@ -346,7 +347,13 @@ describe('Producer > eosManager', () => {
       await eosManager.commit()
 
       expect(cluster.findGroupCoordinator.mock.calls).toEqual([
-        [{ groupId: consumerGroupId, coordinatorType: COORDINATOR_TYPES.GROUP }],
+        [
+          {
+            groupId: consumerGroupId,
+            coordinatorType: COORDINATOR_TYPES.GROUP,
+            fence: expect.any(Generation),
+          },
+        ],
       ])
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
@@ -403,7 +410,13 @@ describe('Producer > eosManager', () => {
       await eosManager.abort()
 
       expect(cluster.findGroupCoordinator.mock.calls).toEqual([
-        [{ groupId: consumerGroupId, coordinatorType: COORDINATOR_TYPES.GROUP }],
+        [
+          {
+            groupId: consumerGroupId,
+            coordinatorType: COORDINATOR_TYPES.GROUP,
+            fence: expect.any(Generation),
+          },
+        ],
       ])
       expect(broker.endTxn).toHaveBeenCalledWith({
         producerId,
@@ -445,6 +458,7 @@ describe('Producer > eosManager', () => {
       expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({
         groupId: consumerGroupId,
         coordinatorType: COORDINATOR_TYPES.GROUP,
+        fence: expect.any(Generation),
       })
       expect(broker.addOffsetsToTxn).toHaveBeenCalledWith({
         producerId,
@@ -563,6 +577,7 @@ describe('Producer > eosManager', () => {
           expect(cluster.findGroupCoordinator).toHaveBeenLastCalledWith({
             groupId: consumerGroupId,
             coordinatorType: COORDINATOR_TYPES.GROUP,
+            fence: expect.any(Generation),
           })
         }
       )

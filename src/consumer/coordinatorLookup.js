@@ -1,18 +1,7 @@
 const Generation = require('../producer/generation')
+const { MAX_DELAY } = require('../producer/deadline')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const { KafkaJSConnectionError } = require('../errors')
-
-/**
- * Returns whether `cluster` exposes the internal lease-backed coordinator registry API.
- * Real `Cluster` instances always expose it; unit-test doubles that stub only
- * `findGroupCoordinator` fall back to the legacy lookup path.
- * @param {object|null|undefined} cluster
- * @returns {boolean}
- */
-const hasCoordinatorLeaseApi = (cluster) =>
-  typeof cluster?.acquireCoordinatorLease === 'function' &&
-  typeof cluster?.resolveCoordinator === 'function' &&
-  typeof cluster?.sendToCoordinator === 'function'
 
 /**
  * Adapts a caller fence (`Generation`, `ConsumerOperation`, or an optional `AbortSignal`) into a
@@ -87,39 +76,81 @@ const composeGuards = (first, second) => {
 }
 
 /**
- * @typedef {object} PendingLookup
- * @property {Generation} fence ends the lookup's retries and dials; closed when the membership
- *   retires it or the last caller gives up
- * @property {Generation} unfenced stands in for the callers that bring no fence of their own;
- *   replaced whenever it is closed
- * @property {number} waiters callers still waiting that can keep it alive, unfenced ones included
- * @property {Promise<import('../../types').Broker>} promise
+ * A fence that closes as soon as `bound` or `other` closes.
+ * @param {Generation} bound
+ * @param {Generation|null} other
+ * @returns {{ fence: Generation, unlink: () => void }}
+ */
+const eitherFence = (bound, other) => {
+  if (!other || other === bound) return { fence: bound, unlink: () => {} }
+  const either = new Generation()
+  const close = (error) => either.close(error)
+  const unlinks = [bound.register(close), other.register(close)]
+  return { fence: either, unlink: () => unlinks.forEach((unlink) => unlink()) }
+}
+
+/**
+ * One `send` call the stop refuses or bounds.
+ * @typedef {object} StopBound
+ * @property {Generation} fence closing it ends the caller's wait
+ * @property {boolean} untilStop the stop refuses the call while its request is unwritten
+ * @property {boolean} written its request is on the wire
+ * @property {boolean} abandoned the bound gave up on its answer
+ * @property {NodeJS.Timeout|null} timer the bound's timer
  */
 
 /**
- * Owns the group coordinator lease and single-flight coordinator lookup for one membership
- * lifecycle. The heartbeat, joins, syncs, leaves, and offset operations all borrow guarded
- * coordinator operations from this owner rather than caching unfenced raw transports.
+ * Wraps `onWrite` so `call.written` turns true once the request is on the wire.
+ * @param {StopBound} call
+ * @param {(() => (() => void)|void)|null} onWrite
+ * @returns {() => () => void}
+ */
+const markWritten = (call, onWrite) => () => {
+  const afterWrite = onWrite?.()
+  return () => {
+    call.written = true
+    if (typeof afterWrite === 'function') afterWrite()
+  }
+}
+
+/**
+ * Owns the group coordinator lease for one membership lifecycle; the cluster's coordinator
+ * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs,
+ * leaves, and offset operations all borrow guarded coordinator operations from this owner rather
+ * than caching unfenced raw transports.
  *
  * Cancelling or aborting an individual waiter rejects only that waiter without releasing the
  * membership's lease or disturbing other waiters or authorized final work (`LeaveGroup`, final
  * offset commits). The lease is released only when the membership ends (`release()` / `retire()`).
+ *
+ * The stop (`releaseUnfenced`) refuses a heartbeat (`untilStop`) whose request is not written yet.
+ * When the connections do not enforce the request timeout (`enforceRequestTimeout: false`), it
+ * also bounds every other `send` caller's wait: at most `requestTimeout` from the later of the
+ * stop and the call's admission, as the request timeout would have.
  */
 class CoordinatorLookup {
-  /** @type {PendingLookup|null} */
-  #pending = null
-  /** @type {object|null} active CoordinatorLease when backed by a real Cluster */
+  /** @type {object|null} the active CoordinatorLease */
   #lease = null
   /** @type {boolean} once released, this membership owner can never open a fresh lease */
   #released = false
   /** @type {Error|null} reason recorded when this membership owner was released */
   #releaseError = null
-  /** @type {number} active lease-backed resolve/send calls that entered before release */
+  /**
+   * Lease-backed resolve/send calls whose caller still waits for them. A closed waiter fence
+   * rejects its caller at once, in the registry, so such a call leaves this count promptly.
+   * @type {number}
+   */
   #inFlight = 0
-  /** @type {Set<() => void>} waiters resolved once in-flight lease work drains or the lease is released */
+  /** @type {Set<{ resolve: (pending: number) => void, timer: NodeJS.Timeout|null }>} */
   #drainWaiters = new Set()
-  /** @type {Generation} waiter fence for unfenced callers on the lease path */
+  /** @type {Generation} waiter fence of the `untilStop` lookups, closed by `releaseUnfenced` */
   #unfenced = new Generation()
+  /** @type {Set<StopBound>} the admitted `send` calls not settled yet */
+  #calls = new Set()
+  /** @type {Error|null} the first stop's error, once `releaseUnfenced` ran */
+  #stopError = null
+  /** @type {number} calls whose answer the stop's bound gave up on */
+  #abandoned = 0
   #cluster
   #groupId
 
@@ -133,11 +164,6 @@ class CoordinatorLookup {
     this.#groupId = groupId
   }
 
-  /** @returns {boolean} whether the backing cluster exposes the lease-based coordinator API */
-  get hasLeaseApi() {
-    return hasCoordinatorLeaseApi(this.#cluster)
-  }
-
   /** @returns {boolean} whether this membership owner has been terminally released */
   get released() {
     return this.#released
@@ -146,6 +172,14 @@ class CoordinatorLookup {
   /** @returns {boolean} whether lease-backed calls admitted before release remain in flight */
   get hasInFlight() {
     return this.#inFlight > 0
+  }
+
+  /**
+   * @returns {boolean} whether a call is in flight or one the stop's bound gave up on is not
+   *   settled yet, so a disconnect may still owe the warning about it
+   */
+  get hasUnanswered() {
+    return this.#inFlight > 0 || this.#abandoned > 0
   }
 
   /** @returns {object|null} the currently active lease, if any */
@@ -185,21 +219,22 @@ class CoordinatorLookup {
    * @param {import('../producer/generation')|import('./groupProtocol/interface').ConsumerOperation} [options.fence]
    * @param {() => Error|null} [options.guard]
    * @param {AbortSignal} [options.signal]
+   * @param {boolean} [options.untilStop=false] without `fence`, waits only until the stop
+   *   (`releaseUnfenced`); otherwise a call without a fence waits until it settles
    * @param {number} [options.maxRetryTime] caps the backoff of a discovery this call starts or
    *   joins
    * @returns {Promise<object>} active `CoordinatorBinding`
    */
-  async resolve({ force = false, fence, guard, signal, maxRetryTime } = {}) {
-    const baseFence = fence ?? this.#unfenced
-    const adapted = adaptWaiterFence(baseFence, signal)
+  async resolve({ force = false, fence, guard, signal, untilStop = false, maxRetryTime } = {}) {
+    const adapted = adaptWaiterFence(fence ?? (untilStop ? this.#unfenced : null), signal)
     const composedGuard = composeGuards(adapted.guard, guard)
-    let tracked = false
+    let admitted = false
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       const lease = this.ensureLease()
       this.#inFlight += 1
-      tracked = true
+      admitted = true
       return await this.#cluster.resolveCoordinator(lease, {
         force,
         fence: adapted.fence,
@@ -208,7 +243,7 @@ class CoordinatorLookup {
       })
     } finally {
       adapted.cleanup()
-      if (tracked) this.#finishInFlight()
+      if (admitted) this.#finishInFlight()
     }
   }
 
@@ -223,33 +258,93 @@ class CoordinatorLookup {
    * @param {(frameLength?: number) => Error|null} [options.guard]
    * @param {(() => (() => void)|void)|null} [options.onWrite=null]
    * @param {AbortSignal} [options.signal]
+   * @param {boolean} [options.untilStop=false] without `fence`, the stop (`releaseUnfenced`)
+   *   refuses the call until its request is written: the heartbeat. A written request is still
+   *   answered and waited for, as in 2.2.4, within the request timeout. Otherwise a call without a
+   *   fence waits until it settles
+   * @param {boolean} [options.observesReply=false] the work reads its reply even after its fence
+   *   closed (an `ON_DECODED` observer), so the caller waits for it as without a fence
    * @returns {Promise<T>}
+   * @throws {Error} the work's failure, the caller's refusal, the stop's error for a heartbeat the
+   *   stop refused or gave up on, or a `KafkaJSConnectionError` for another call it gave up on
    */
   async send(
     work,
-    { binding = null, force = false, fence, guard = null, onWrite = null, signal } = {}
+    {
+      binding = null,
+      force = false,
+      fence,
+      guard = null,
+      onWrite = null,
+      signal,
+      untilStop = false,
+      observesReply = false,
+    } = {}
   ) {
-    const baseFence = fence ?? this.#unfenced
-    const adapted = adaptWaiterFence(baseFence, signal)
+    /** @type {StopBound} */
+    const call = {
+      fence: new Generation(),
+      untilStop: untilStop && !fence,
+      written: false,
+      abandoned: false,
+      timer: null,
+    }
+    const adapted = adaptWaiterFence(fence ?? (call.untilStop ? call.fence : null), signal)
+    const waiter = eitherFence(call.fence, adapted.fence)
     const composedGuard = composeGuards(adapted.guard, guard)
-    let tracked = false
+    let admitted = false
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       const lease = this.ensureLease()
       this.#inFlight += 1
-      tracked = true
+      admitted = true
+      this.#calls.add(call)
+      if (this.#stopError) this.#arm(call)
       return await this.#cluster.sendToCoordinator(lease, work, {
         binding,
         force,
-        fence: adapted.fence,
+        fence: waiter.fence,
         guard: composedGuard,
-        onWrite,
+        onWrite: call.untilStop ? markWritten(call, onWrite) : onWrite,
+        // A call that reads its reply after its own fence closed still ends at the stop's bound.
+        replyFence: observesReply ? call.fence : waiter.fence,
       })
     } finally {
+      clearTimeout(call.timer)
+      this.#calls.delete(call)
+      waiter.unlink()
       adapted.cleanup()
-      if (tracked) this.#finishInFlight()
+      if (admitted && !call.abandoned) this.#finishInFlight()
     }
+  }
+
+  /**
+   * Starts the stop's bound of `call` once, when the connections do not enforce the request
+   * timeout: after `requestTimeout` the caller stops waiting and the call stops counting, as
+   * abandoned.
+   * @private
+   * @param {StopBound} call
+   * @returns {void}
+   */
+  #arm(call) {
+    const bound = this.#cluster.unenforcedRequestTimeout
+    if (bound == null || call.timer || call.fence.closed) return
+    call.timer = setTimeout(
+      () => {
+        call.abandoned = true
+        this.#abandoned += 1
+        call.fence.close(
+          call.untilStop
+            ? this.#stopError
+            : new KafkaJSConnectionError(
+                `No coordinator answer for group "${this.#groupId}" within ${bound} ms of the stop`
+              )
+        )
+        this.#finishInFlight()
+      },
+      Math.min(bound, MAX_DELAY)
+    )
   }
 
   /**
@@ -261,7 +356,7 @@ class CoordinatorLookup {
    * @returns {boolean} whether the binding was invalidated
    */
   invalidate(binding, error) {
-    if (!this.hasLeaseApi || !this.#lease?.active || !binding) return false
+    if (!this.#lease?.active || !binding) return false
     return this.#cluster.invalidateCoordinatorBinding(this.#lease, binding, error)
   }
 
@@ -288,20 +383,36 @@ class CoordinatorLookup {
     const lease = this.#lease
     this.#lease = null
     lease?.release()
-    this.#notifyDrained()
+    this.#settleDrains()
   }
 
   /**
-   * Resolves once no lease-backed call remains in flight, or immediately when none is in flight or
-   * the physical lease has already been released.
-   * @returns {Promise<void>}
+   * Waits for the calls in flight whose caller still waits for them, such as a commit admitted
+   * before a graceful stop, or a heartbeat already written. A call whose waiter fence has closed
+   * (a retired round's JoinGroup or SyncGroup, a heartbeat `releaseUnfenced` refused before its
+   * write, a call the stop's bound gave up on) has already rejected its caller and is not waited
+   * for: closing its transport rejects its request. Resolves at once when no such call is in
+   * flight or the lease is already released.
+   * @param {number} [timeout=Infinity] ms to wait at most
+   * @returns {Promise<number>} how many calls are left unanswered: those the stop's bound gave up
+   *   on, plus the waited-for calls still in flight when `timeout` passed first
    */
-  drain() {
+  drain(timeout = Infinity) {
     if (!this.#lease || this.#inFlight === 0) {
-      return Promise.resolve()
+      return Promise.resolve(this.#abandoned)
     }
     return new Promise((resolve) => {
-      this.#drainWaiters.add(resolve)
+      const waiter = { resolve, timer: null }
+      if (timeout !== Infinity) {
+        waiter.timer = setTimeout(
+          () => {
+            this.#drainWaiters.delete(waiter)
+            resolve(this.#inFlight + this.#abandoned)
+          },
+          Math.min(timeout, MAX_DELAY)
+        )
+      }
+      this.#drainWaiters.add(waiter)
     })
   }
 
@@ -311,154 +422,76 @@ class CoordinatorLookup {
    */
   #finishInFlight() {
     this.#inFlight -= 1
-    if (this.#inFlight !== 0) return
-    if (this.#released) {
+    if (this.#inFlight === 0 && this.#released) {
       const lease = this.#lease
       this.#lease = null
       lease?.release()
     }
-    this.#notifyDrained()
+    this.#settleDrains()
   }
 
   /**
+   * Resolves every drain once no waited-for call remains or the lease is gone.
    * @private
    * @returns {void}
    */
-  #notifyDrained() {
+  #settleDrains() {
     if (this.#drainWaiters.size === 0) return
+    if (this.#lease && this.#inFlight > 0) return
     const waiters = [...this.#drainWaiters]
     this.#drainWaiters.clear()
-    for (const resolve of waiters) resolve()
-  }
-
-  /**
-   * Waits for the membership's coordinator lookup, starting it when none is pending.
-   * @param {import('../producer/generation')|import('./groupProtocol/interface').ConsumerOperation} [fence]
-   *   the caller's own fence and deadline: it ends this caller's wait without releasing the
-   *   membership's lease. Absent, the caller waits under the unfenced waiter scope.
-   * @param {{ force?: boolean, guard?: () => Error|null, signal?: AbortSignal }} [options]
-   * @returns {Promise<import('../../types').Broker>} the coordinator
-   * @throws {Error} the lookup's failure, or the caller's own refusal
-   */
-  find(fence, options) {
-    if (this.hasLeaseApi) {
-      return this.resolve({ fence, ...options }).then((binding) => binding.transport.broker)
+    for (const { resolve, timer } of waiters) {
+      clearTimeout(timer)
+      resolve(this.#abandoned)
     }
-
-    const refusal = fence?.guard()
-    if (refusal) return Promise.reject(refusal)
-
-    const lookup = this.#start()
-    lookup.waiters += 1
-    const own = fence ?? lookup.unfenced
-
-    return new Promise((resolve, reject) => {
-      let unregister = () => {}
-      unregister = own.register((error) => {
-        lookup.waiters -= 1
-        if (lookup.waiters === 0) this.#abandon(lookup, error)
-        reject(error)
-      })
-      lookup.promise.then(
-        (coordinator) => {
-          unregister()
-          const closed = own.guard()
-          if (closed) reject(closed)
-          else resolve(coordinator)
-        },
-        (error) => {
-          unregister()
-          reject(error)
-        }
-      )
-    })
   }
 
   /**
-   * Ends the pending lookup's ownership by its callers' membership without cancelling it: its
-   * waiters still get the answer, and the next caller starts a lookup of its own. On the lease
-   * path the membership retains its lease across assignment applies.
-   * @returns {void}
-   */
-  detach() {
-    this.#pending = null
-  }
-
-  /**
-   * Cancels pending lookups and releases this membership's lease on forced close, failing waiters
-   * with `error`. A graceful stop uses `releaseUnfenced` and releases the lease only after
-   * authorized final work finishes.
+   * Fails the `untilStop` waiters and releases this membership's lease at once, for a forced
+   * close. A graceful stop uses `releaseUnfenced` and releases the lease only after authorized
+   * final work finishes.
    * @param {Error} error why the membership can no longer wait for the coordinator
    * @returns {void}
    */
   retire(error) {
-    if (this.hasLeaseApi) {
-      const released = this.#unfenced
-      this.#unfenced = new Generation()
-      released.close(error)
-      this.release(error, { immediate: true })
-      return
-    }
-
-    const lookup = this.#pending
-    this.#pending = null
-    lookup?.fence.close(error)
+    this.releaseUnfenced(error)
+    this.release(error, { immediate: true })
   }
 
   /**
-   * Fails the callers that brought no fence of their own (the heartbeat), leaving fenced callers
-   * and the membership's lease intact so authorized final commits and `LeaveGroup` can finish.
-   * A later unfenced caller can still wait on a fresh scope.
+   * The stop. Fails the callers that wait only until the stop (`untilStop`: the heartbeat and its
+   * discovery) whose request is not written yet; a written heartbeat is still answered. Leaves
+   * every other caller and the membership's lease intact, so commits, the KIP-848 leave heartbeat
+   * and `LeaveGroup` finish. A later `untilStop` caller waits on a fresh scope. When the
+   * connections do not enforce the request timeout, each `send` call it does not refuse, in flight
+   * or admitted later, waits at most `requestTimeout` from the first stop or from its admission,
+   * then counts as abandoned: a heartbeat rejects with the first stop's error, another call with a
+   * `KafkaJSConnectionError`.
    * @param {Error} error why those callers stop waiting
    * @returns {void}
    */
   releaseUnfenced(error) {
-    if (this.hasLeaseApi) {
-      const released = this.#unfenced
-      this.#unfenced = new Generation()
-      released.close(error)
-      return
+    this.#stopError ??= error
+    for (const call of this.#calls) {
+      if (call.untilStop && !call.written) call.fence.close(error)
+      else this.#arm(call)
     }
-
-    const lookup = this.#pending
-    if (!lookup) return
-    const released = lookup.unfenced
-    lookup.unfenced = new Generation()
+    const released = this.#unfenced
+    this.#unfenced = new Generation()
     released.close(error)
-  }
-
-  /**
-   * @private
-   * @param {PendingLookup} lookup the lookup whose last caller left
-   * @param {Error} error why it left
-   * @returns {void}
-   */
-  #abandon(lookup, error) {
-    if (this.#pending === lookup) this.#pending = null
-    lookup.fence.close(error)
-  }
-
-  /**
-   * @private
-   * @returns {PendingLookup} the pending lookup, started now when there is none
-   */
-  #start() {
-    if (this.#pending) return this.#pending
-    const fence = new Generation()
-    /** @type {PendingLookup} */
-    const lookup = { fence, unfenced: new Generation(), waiters: 0, promise: null }
-    lookup.promise = Promise.resolve(
-      this.#cluster.findGroupCoordinator({ groupId: this.#groupId, fence })
-    ).finally(() => {
-      if (this.#pending === lookup) this.#pending = null
-    })
-    lookup.promise.catch(() => {})
-    this.#pending = lookup
-    return lookup
   }
 }
 
-CoordinatorLookup.hasLeaseApi = hasCoordinatorLeaseApi
+/**
+ * Whether `cluster` exposes the coordinator lease API. Kept only for the admin coordinator route,
+ * the last caller with a fallback for doubles without it.
+ * @param {object|null|undefined} cluster
+ * @returns {boolean}
+ */
+CoordinatorLookup.hasLeaseApi = (cluster) =>
+  typeof cluster?.acquireCoordinatorLease === 'function' &&
+  typeof cluster?.resolveCoordinator === 'function' &&
+  typeof cluster?.sendToCoordinator === 'function'
 CoordinatorLookup.adaptWaiterFence = adaptWaiterFence
 
 module.exports = CoordinatorLookup

@@ -6,6 +6,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { createGroupApiBroker } = require('../../../broker/__tests__/fixtures/groupApiHarness')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const offsetFetchV9 = require('../../../../testHelpers/wire/offsetFetchV9')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 const OTHER = 'other-topic'
@@ -59,12 +60,14 @@ describe('Consumer > offset reads whose answer does not cover the request', () =
       { topic: TOPIC, partitions: [{ partition: 0, offset: '4' }] },
     ])
     const manager = new OffsetManager({
-      cluster: {
-        committedOffsets: () => cache,
-        topicId: () => TOPIC_ID,
-        fetchTopicsOffset: lookup,
-      },
-      coordinator: harness.broker,
+      cluster: withGroupCoordinator(
+        {
+          committedOffsets: () => cache,
+          topicId: () => TOPIC_ID,
+          fetchTopicsOffset: lookup,
+        },
+        harness.broker
+      ),
       memberAssignment: { [TOPIC]: partitions },
       autoCommit: false,
       autoCommitInterval: null,
@@ -77,7 +80,6 @@ describe('Consumer > offset reads whose answer does not cover the request', () =
       operations,
       obligations,
     })
-    manager.getCoordinator = async () => harness.broker
     obligations.attachTo(operations)
     return { manager, cache, lookup, harness }
   }
