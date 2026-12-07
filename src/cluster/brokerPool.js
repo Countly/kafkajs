@@ -187,10 +187,8 @@ module.exports = class BrokerPool {
     metadataRecoveryRebootstrapTriggerMs,
     drainTimeout,
     onRebootstrap = null,
-    extraSetupEndpoints = null,
   }) {
     this.onRebootstrap = onRebootstrap
-    this.extraSetupEndpoints = extraSetupEndpoints
     this.captureTopics = captureTopics
     this.dropTopic = dropTopic
     this.isNewTarget = isNewTarget
@@ -228,12 +226,13 @@ module.exports = class BrokerPool {
     this.metadataCache = metadataCache ?? new MetadataCache({ logger })
     this.instrumentationEmitter = instrumentationEmitter ?? null
 
-    // Broker address -> blackout entry, shared by every ConnectionPool this BrokerPool builds
-    // (see buildConnectionPool), so a pool rebuilt after a connection error (seed rotation,
-    // illegal SASL state) keeps the blackout instead of starting over with an empty one.
-    this.authenticationBlackout = new Map()
+    /**
+     * Setup backoff and authentication blackout by address, shared by every pool this client builds
+     * whatever its role, so a rebuilt pool (seed rotation, illegal SASL state, a moved broker) or a
+     * coordinator transport at the same address keeps them; see `ensureSetupStates`.
+     * @type {NodeSetupStates|null}
+     */
     this.setupStates = null
-    this.setupMetadataEndpoints = new Map()
 
     this.telemetryAdvertisementListener = null
     /**
@@ -343,8 +342,6 @@ module.exports = class BrokerPool {
           if (broker !== seed && broker !== installed) this.closeObsolete(broker)
         }
         this.topology.clear()
-        this.setupMetadataEndpoints.clear()
-        this.retainSetupEndpoints()
         this.lastRebootstrapAt = Date.now()
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
@@ -360,15 +357,15 @@ module.exports = class BrokerPool {
    * Drops every connection and every piece of cluster state derived from metadata, then rebuilds
    * the discovery-only bootstrap broker from the configured broker list.
    *
-   * Deliberately does **not** call `disconnect()`: that clears `authenticationBlackout`, and a
+   * Deliberately does **not** call `disconnect()`: that clears the shared setup state, and a
    * rebootstrap must never hand a broker that just rejected our credentials a fresh, immediate
-   * authentication attempt. The negotiated `versions` table is kept for the same reason it is
+   * authentication attempt, nor reset a failing address's backoff. The negotiated `versions` table is kept for the same reason it is
    * kept across a reconnect - it belongs to the broker software, not to the metadata.
    *
    * A new bootstrap broker is installed before the old identities are detached and retired: the
    * previous bootstrap broker, if one was still attached, and every broker of the ordinary table,
-   * including one added during the build, which leaves the table empty. Setup endpoints are
-   * cleared, and routing listeners are woken only after that. A metadata
+   * including one added during the build, which leaves the table empty. Routing listeners are
+   * woken only after that; setup state stays, bounded by its own retention. A metadata
    * refresh sent before the rebootstrap installs nothing after it and rejects as retriable.
    * Draining proceeds in the background under the configured obsolete-resource bound.
    *
@@ -454,7 +451,6 @@ module.exports = class BrokerPool {
       host,
       port,
       role: 'ordinary',
-      authenticationBlackout: this.authenticationBlackout,
       authenticationTimeout: this.authenticationTimeout,
     })
     connectionPool.setupStates = this.ensureSetupStates(connectionPool.setupPolicy)
@@ -470,23 +466,30 @@ module.exports = class BrokerPool {
    * Publishes a Metadata image's brokers into the ordinary table, synchronously, and retires what
    * it replaced or left out. The first image that names a broker detaches the bootstrap broker:
    * requests it already wrote finish within the drain bound, and discovery uses ordinary brokers
-   * from then on. An image naming no broker changes neither.
+   * from then on. An image naming no broker changes neither. The telemetry owner is told after
+   * each publication, so it chooses among the ordinary brokers now advertised.
    * @private
    * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} rows
    * @returns {void}
    */
   publishOrdinary(rows) {
     if (rows.length === 0) return
-    this.setupMetadataEndpoints = new Map(
-      OrdinaryTopology.distinct(rows).map(({ nodeId, host, port }) => [
-        String(nodeId),
-        `${host}:${port}`,
-      ])
-    )
     const detached = this.topology.publish(rows, (endpoint) => this.createOrdinaryBroker(endpoint))
-    this.retainSetupEndpoints()
     for (const broker of detached) this.closeObsolete(broker)
     this.bootstrap.detach()
+    this.notifyTelemetryAdvertisements()
+  }
+
+  /**
+   * Tells the telemetry owner that the ordinary advertisements may have changed. Its listener runs
+   * outside the calling scope and a failure never reaches publication.
+   * @private
+   * @returns {void}
+   */
+  notifyTelemetryAdvertisements() {
+    try {
+      this.telemetryAdvertisementListener?.()
+    } catch {}
   }
 
   /**
@@ -497,15 +500,6 @@ module.exports = class BrokerPool {
   ensureSetupStates(policy) {
     if (!this.setupStates) this.setupStates = new NodeSetupStates(policy)
     return this.setupStates
-  }
-
-  /** Reconciles eligible endpoints while retaining active attempts. @returns {void} */
-  retainSetupEndpoints() {
-    this.setupStates?.retain([
-      ...(this.connectionPoolBuilder.bootstrapEndpoints || []),
-      ...this.setupMetadataEndpoints.values(),
-      ...(this.extraSetupEndpoints ? this.extraSetupEndpoints() : []),
-    ])
   }
 
   /**
@@ -535,20 +529,15 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Reissues slots after transient collector reset for current normal pools, including ready
-   * sockets that need no new setup. Retired pools and the dedicated telemetry pool stay fenced.
+   * Reissues slots after transient collector reset for the current ordinary pools, including ready
+   * sockets that need no new setup. Only Metadata-named brokers carry a node slot: the bootstrap
+   * broker never has one, and retired pools and the dedicated telemetry pool stay fenced.
    * @returns {void} bounded to the current broker inventory; no network or request-path work
    */
   rebindTelemetryNodes() {
     if (!this.telemetryMetrics) return
-    const brokers = new Set([this.seedBroker, ...Object.values(this.brokers)])
-    for (const broker of brokers) {
-      if (
-        broker &&
-        !this.retiredBrokers.has(broker) &&
-        !broker.retired &&
-        !broker.connectionPool.retired
-      )
+    for (const broker of values(this.brokers)) {
+      if (!this.retiredBrokers.has(broker) && !broker.retired && !broker.connectionPool.retired)
         this.bindTelemetryNode(broker)
     }
   }
@@ -568,10 +557,9 @@ module.exports = class BrokerPool {
 
   /**
    * Builds a connection pool via the injected builder and stamps it with this client's
-   * authenticationTimeout and this BrokerPool's shared authenticationBlackout map. Every pool
-   * this BrokerPool creates goes through here so a pool rebuilt after a connection error keeps
-   * both, instead of a fresh pool silently losing the blackout (and falling back to the 1s
-   * floor for its window) the way a bare `connectionPoolBuilder.build()` call would.
+   * authenticationTimeout and shared setup state (backoff and authentication blackout), so a pool
+   * rebuilt after a connection error keeps both instead of starting over the way a bare
+   * `connectionPoolBuilder.build()` call would.
    *
    * @private
    * @param {{ host?: string, port?: number, rack?: string }} [destination]
@@ -607,10 +595,7 @@ module.exports = class BrokerPool {
       return null
     }
     connectionPool.authenticationTimeout = this.authenticationTimeout
-    connectionPool.authenticationBlackout = this.authenticationBlackout
-    if (!this.setupStates) this.setupStates = new NodeSetupStates(connectionPool.setupPolicy)
-    connectionPool.setupStates = this.setupStates
-    this.retainSetupEndpoints()
+    connectionPool.setupStates = this.ensureSetupStates(connectionPool.setupPolicy)
     return connectionPool
   }
 
@@ -657,6 +642,7 @@ module.exports = class BrokerPool {
     // bootstrap broker.
     if (keys(this.topology.brokers).length === 0) return
 
+    let changed = false
     for (const endpoint of nodeEndpoints) {
       const { nodeId, host, port } = endpoint
       if (
@@ -673,10 +659,10 @@ module.exports = class BrokerPool {
         this.createOrdinaryBroker(address)
       )
       if (this.topology.brokers[nodeId] === before) continue
-      this.setupMetadataEndpoints.set(String(nodeId), `${host}:${port}`)
-      this.retainSetupEndpoints()
+      changed = true
       if (replaced) this.closeObsolete(replaced)
     }
+    if (changed) this.notifyTelemetryAdvertisements()
   }
 
   /**
@@ -806,16 +792,16 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Copies only current ready foreground advertisements without discovery or connection work.
-   * Revisions are issued on pool/generation/node changes and never reused on this owner.
+   * Copies only current ready ordinary advertisements, the brokers Metadata names, without
+   * discovery or connection work; the discovery-only bootstrap broker is never one. Revisions are
+   * issued on pool/generation/node changes and never reused on this owner.
    * @returns {ReadonlyArray<object>} immutable endpoint hints; no application-owned objects
    * @throws {Error} internal invalid advertisement; contained by the telemetry owner
    */
   telemetryCandidates() {
     const result = []
-    const known = new Set([this.seedBroker, ...Object.values(this.brokers)])
-    for (const broker of known) {
-      if (!broker || broker.retired || !broker.isConnected()) continue
+    for (const broker of values(this.brokers)) {
+      if (broker.retired || !broker.isConnected()) continue
       const pool = broker.connectionPool
       if (pool.retired || broker.versionsGeneration !== pool.generation) continue
       let entry = this.telemetryAdvertisements.get(broker)
@@ -1089,6 +1075,8 @@ module.exports = class BrokerPool {
    * failed, it then rejects with the first failure.
    * @public
    * @param {object} [options]
+   * @param {boolean} [options.preserveSetupState] keep setup backoff and authentication blackout
+   *   (a consumer crash restart); a final disconnect clears both
    * @param {number} [options.drainTimeout] ms each connection waits for its requests, 0 closing
    *   at once; each pool's own bound when omitted
    * @returns {Promise<void>} resolves when every broker has disconnected
@@ -1097,9 +1085,7 @@ module.exports = class BrokerPool {
   async disconnect(options) {
     if (!options?.preserveSetupState) {
       this.setupStates?.clear()
-      this.setupMetadataEndpoints.clear()
     }
-    this.retainSetupEndpoints()
     const brokers = new Set([...this.topology.clear(), ...this.draining.keys()])
     const pools = [...this.drainingPools.keys()]
     const bootstrap = this.bootstrap.take()
@@ -1107,7 +1093,6 @@ module.exports = class BrokerPool {
     this.disconnects++
     this.metadata = null
     this.versions = null
-    this.authenticationBlackout.clear()
 
     const args = options ? [options] : []
     // All recorded before any starts, so a disconnect one of them starts sees the whole batch.

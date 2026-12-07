@@ -3,6 +3,7 @@ const Broker = require('../../broker')
 const Cluster = require('../index')
 const Generation = require('../../producer/generation')
 const ConnectionPool = require('../../network/connectionPool')
+const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../errors')
 const { responseHeaderVersion } = require('../../protocol/headers')
 const apiKeys = require('../../protocol/requests/apiKeys')
@@ -975,11 +976,22 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(seen).toEqual([{ cluster: 'old', brokers: ['0', '1'], bootstrap: false }])
   })
 
-  it('setup endpoints of the old cluster are cleared by a rebootstrap', async () => {
+  it('setup backoff and pauses of the old cluster outlive a rebootstrap with their retention timer', async () => {
     const { pool } = build()
-    pool.setupMetadataEndpoints.set('1', 'old-peer:9092')
+    const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
+    states.failed('old-peer:9092', performance.now(), states.begin('old-peer:9092'))
+    states.recordAuthenticationFailure('old-peer:9092', 'denied', 1000)
+    const timer = states.timer
+    expect(timer).not.toBeNull()
+
     await pool.rebootstrap('required')
-    expect([...pool.setupMetadataEndpoints]).toEqual([])
+
+    expect(pool.setupStates).toBe(states)
+    expect(states.state('old-peer:9092', performance.now()).failures).toBe(1)
+    expect(states.blackout('old-peer:9092')).toMatchObject({ errorMessage: 'denied' })
+    expect(states.timer).toBe(timer)
+    states.clear()
+    expect(states.timer).toBeNull()
   })
 
   it('a refresh started after a rebootstrap never joins one from before', async () => {
@@ -1340,19 +1352,14 @@ describe('Metadata answers across a rebootstrap', () => {
     const peer = broker(1, 'old-peer')
     pool.brokers = { 1: peer }
     pool.metadata = answer('old', [SEED_NODE, OLD_PEER])
-    pool.setupMetadataEndpoints.set('1', 'old-peer:9092')
     const seen = []
     pool.metadataCache.onRoutingChange(() =>
-      seen.push({
-        brokers: Object.keys(pool.brokers),
-        endpoints: [...pool.setupMetadataEndpoints.keys()],
-        metadata: pool.metadata,
-      })
+      seen.push({ brokers: Object.keys(pool.brokers), metadata: pool.metadata })
     )
 
     await pool.rebootstrap('required')
 
-    expect(seen).toEqual([{ brokers: [], endpoints: [], metadata: null }])
+    expect(seen).toEqual([{ brokers: [], metadata: null }])
     expect(peer.retire).toHaveBeenCalledTimes(1)
   })
 

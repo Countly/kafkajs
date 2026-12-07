@@ -223,9 +223,6 @@ it('authoritative address replacement bounds retained failures', async () => {
   }))
   for (let n = 0; n < 1000; n++) {
     metadataHost = n === 0 ? '::1' : `node-${n}`
-    bootstrap = ['a:9092', `bootstrap-${n}:9092`]
-    const unused = await pool.buildConnectionPool()
-    await unused.destroy({ drainTimeout: 0 })
     const refresh = pool.refreshMetadata([])
     await jest.advanceTimersByTimeAsync(1)
     await refresh
@@ -238,9 +235,11 @@ it('authoritative address replacement bounds retained failures', async () => {
     const address = `${metadataHost}:9092`
     const token = owner.begin(address)
     owner.failed(address, performance.now(), token)
-    expect(owner.entries.size).toBeLessThanOrEqual(2)
-    expect(owner.endpoints).toEqual(new Set(['a:9092', `bootstrap-${n}:9092`, address]))
+    // Departed addresses keep their failures, at most 256 of them, beside the referenced ones.
+    expect(owner.entries.size).toBeLessThanOrEqual(256 + 3)
+    expect(owner.refs.has(address)).toBe(true)
   }
+  expect(owner.entries.size).toBeGreaterThanOrEqual(256)
   rack = 'changed'
   const refresh = pool.refreshMetadata([])
   await jest.advanceTimersByTimeAsync(1)

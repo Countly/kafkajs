@@ -1017,7 +1017,7 @@ describe('scripts/mutants/generate.js', () => {
         'aged metadata: a disconnect clears what the pool installed',
         'src/cluster/brokerPool.js',
         'async disconnect(',
-        '    this.authenticationBlackout.clear()',
+        '      this.setupStates?.clear()',
         'removed-call',
         [
           `${PRODUCER}/__tests__/agedMetadata.spec.js`,

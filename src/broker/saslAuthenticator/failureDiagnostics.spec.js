@@ -165,19 +165,20 @@ describe('Broker > SASLAuthenticator > authentication failure diagnostics', () =
     expect(failing.connect).not.toHaveBeenCalled()
   })
 
-  it('keeps blacking out a broker after the pool that recorded the failure is destroyed and a new pool is built sharing the same blackout map', async () => {
+  it('keeps blacking out a broker after the pool that recorded the failure is destroyed and a new pool is built sharing the same setup state', async () => {
     pool = createPool({ authenticationTimeout: 5000 })
     pool.recordAuthenticationFailure('Invalid username or password')
 
     // Mirrors what BrokerPool#buildConnectionPool injects into a rebuilt ConnectionPool.
-    const sharedBlackout = pool.authenticationBlackout
+    const sharedStates = pool.setupStates
+    pool.retire()
     await pool.destroy()
 
     const rebuiltPool = new ConnectionPool({
       ...connectionOpts(),
       sasl: { mechanism: 'plain', username: 'test', password: 'wrong-password' },
       authenticationTimeout: 5000,
-      authenticationBlackout: sharedBlackout,
+      setupStates: sharedStates,
     })
 
     await expect(rebuiltPool.getConnection()).rejects.toThrow(KafkaJSSASLAuthenticationError)

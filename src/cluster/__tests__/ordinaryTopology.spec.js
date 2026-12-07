@@ -278,9 +278,9 @@ describe('Cluster > ordinary topology', () => {
     pool.publishOrdinary([row(1, 9092), row(1, 9099), row(2, 9093)])
 
     expect(pool.brokers[1].connectionPool.port).toBe(9092)
-    expect([...pool.setupMetadataEndpoints]).toEqual([
-      ['1', `${HOST}:9092`],
-      ['2', `${HOST}:9093`],
+    expect([...pool.setupStates.refs]).toEqual([
+      [`${HOST}:9092`, 1],
+      [`${HOST}:9093`, 1],
     ])
   })
 

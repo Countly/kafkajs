@@ -560,11 +560,10 @@ describe('returned telemetry surfaces', () => {
     expect(allowed).toBe(false)
   })
 
-  test('normal node inactivity waits for both sockets and obsolete retirement fences the slot', () => {
+  test('normal node inactivity waits for both sockets', () => {
     const collector = new TelemetryMetrics({ kind: 'producer' })
     const slot = collector.bindNode({ nodeId: 1, endpoint: 'a:1', endpointRevision: 1n })
     const release = jest.spyOn(collector, 'releaseNode')
-    const retire = jest.spyOn(collector, 'retireNode')
     const pool = new ConnectionPool({ host: 'a', port: 1, clientId: 'c', logger: newLogger() })
     for (const connection of pool.pool) {
       connection.setTelemetryObserver(collector, slot, pool)
@@ -574,27 +573,49 @@ describe('returned telemetry surfaces', () => {
     expect(release).not.toHaveBeenCalled()
     pool.pool[1].closeGeneration(new Error('local'))
     expect(release).toHaveBeenCalledWith(slot)
-    pool.telemetrySlot = slot
-    const broker = { connectionPool: pool, retire: jest.fn(async () => {}) }
-    const owner = {
-      seedBroker: null,
-      brokers: { 1: broker },
-      retiredBrokers: new WeakSet(),
-      draining: new Map(),
+  })
+
+  test('an ordinary publication binds the new handle and closing the moved one drops exactly its own slot', async () => {
+    const collector = new TelemetryMetrics({ kind: 'producer' })
+    const retire = jest.spyOn(collector, 'retireNode')
+    const owner = new BrokerPool({
+      connectionPoolBuilder: require('../../cluster/connectionPoolBuilder')({
+        brokers: ['a:1'],
+        clientId: 'c',
+        logger: newLogger(),
+        requestTimeout: 1000,
+        telemetryMetrics: collector,
+      }),
+      logger: newLogger(),
       telemetryMetrics: collector,
-      retireTelemetryNode: BrokerPool.prototype.retireTelemetryNode,
-      trackDrain: BrokerPool.prototype.trackDrain,
-      reserveDrain: BrokerPool.prototype.reserveDrain,
-      closeInBackground: (promise) => {
-        promise.catch(() => {})
-      },
       drainTimeout: 0,
+    })
+    try {
+      owner.publishOrdinary([{ nodeId: 1, host: 'a', port: 1, rack: null }])
+      const moved = owner.brokers[1]
+      const old = moved.connectionPool.telemetrySlot
+      expect(old).not.toBeNull()
+
+      owner.publishOrdinary([{ nodeId: 1, host: 'a', port: 2, rack: null }])
+      const current = owner.brokers[1].connectionPool.telemetrySlot
+      expect(owner.brokers[1]).not.toBe(moved)
+      expect(moved.retired).toBe(true)
+      expect(current).not.toBe(old)
+      expect(retire.mock.calls.every(([ref]) => ref === old)).toBe(true)
+      expect(owner.draining.has(moved)).toBe(true)
+
+      const subscription = { revision: 1n, requestedMetrics: ['*'], deltaTemporality: true }
+      collector.select(subscription)
+      collector.observeRequest(old, 99)
+      collector.observeRequest(current, 7)
+      const points = collector.snapshot(subscription).points.filter((p) => p.type === 'gauge')
+      expect(points.map((point) => [point.attributes[0].value, point.value])).toEqual([
+        ['1', 7],
+        ['1', 7],
+      ])
+    } finally {
+      await owner.disconnect({ drainTimeout: 0 })
     }
-    BrokerPool.prototype.closeObsolete.call(owner, broker)
-    expect(retire).toHaveBeenCalledWith(slot)
-    expect(broker.retire).toHaveBeenCalledTimes(1)
-    expect(owner.brokers).toEqual({})
-    expect(owner.draining.has(broker)).toBe(true)
   })
 
   test('a known node binds one slot per pool, an unknown node gets none and disabled binds nothing', () => {

@@ -7,6 +7,7 @@ const {
   respondWithFrame,
 } = require('testHelpers')
 const ConnectionPool = require('./connectionPool')
+const { ConnectionSetupPolicy, NodeSetupStates } = require('./connectionSetup')
 
 describe('ConnectionPool', () => {
   /** @type {ConnectionPool} */
@@ -58,27 +59,33 @@ describe('ConnectionPool authentication blackout', () => {
     jest.useRealTimers()
   })
 
-  it('a new authentication failure drops the expired pauses of other addresses', () => {
+  /** @returns {NodeSetupStates} shared setup state on the fake wall clock */
+  const sharedStates = () =>
+    new NodeSetupStates(ConnectionSetupPolicy.resolve({}), { now: () => Date.now() })
+
+  it('ended pauses of other addresses leave without further access, and a new failure records its own', () => {
     jest.useFakeTimers({ now: 0 })
-    const blackout = new Map()
+    const setupStates = sharedStates()
+    const blackout = setupStates.blackouts
     for (let index = 0; index < 200; index++) {
-      blackout.set(`broker-${index}:9092`, { until: 500, errorMessage: 'x' })
+      setupStates.recordAuthenticationFailure(`broker-${index}:9092`, 'x', 500)
     }
-    const pool = new ConnectionPool(
-      connectionOpts({ host: 'failing', port: 9092, authenticationBlackout: blackout })
-    )
+    const pool = new ConnectionPool(connectionOpts({ host: 'failing', port: 9092, setupStates }))
     jest.advanceTimersByTime(1000)
+    expect(blackout.size).toBe(0)
 
     pool.recordAuthenticationFailure('m')
 
     expect([...blackout.keys()]).toEqual(['failing:9092'])
     expect(blackout.get('failing:9092')).toEqual({ until: 2000, errorMessage: 'm' })
+    setupStates.clear()
   })
 
   it('a pause that has not ended survives another address’s failure and a pool rebuild', () => {
     jest.useFakeTimers({ now: 0 })
-    const blackout = new Map()
-    const options = { port: 9092, authenticationBlackout: blackout }
+    const setupStates = sharedStates()
+    const blackout = setupStates.blackouts
+    const options = { port: 9092, setupStates }
     new ConnectionPool(connectionOpts({ ...options, host: 'first' })).recordAuthenticationFailure(
       'first failed'
     )
@@ -94,6 +101,7 @@ describe('ConnectionPool authentication blackout', () => {
       remainingMs: 500,
       errorMessage: 'first failed',
     })
+    setupStates.clear()
   })
 })
 

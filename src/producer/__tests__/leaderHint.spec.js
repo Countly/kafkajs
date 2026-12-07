@@ -1,4 +1,5 @@
 const ConnectionPool = require('../../network/connectionPool')
+const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const Cluster = require('../../cluster')
 const createSendMessages = require('../sendMessages')
 const createRetry = require('../../retry')
@@ -314,7 +315,8 @@ describe('Producer > KIP-951 leader hint', () => {
     const { cluster, brokers } = createHintCluster({ answer: acceptAll })
     const pool = cluster.brokerPool
     const before = brokers[2]
-    pool.authenticationBlackout.set('127.0.0.1:9092', { until: Date.now() + 60000 })
+    const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
+    states.recordAuthenticationFailure('127.0.0.1:9092', 'auth', 60000)
 
     await pool.applyNodeEndpoints([{ nodeId: 2, host: '127.0.0.2', port: 9095, rack: 'rack-b' }])
 
@@ -327,7 +329,9 @@ describe('Producer > KIP-951 leader hint', () => {
       expect.objectContaining({ host: '127.0.0.2', port: 9095, role: 'ordinary' })
     )
     expect(pool.rackOf(2)).toBe('rack-b')
-    expect(pool.authenticationBlackout.get('127.0.0.1:9092')).toBeTruthy()
+    expect(pool.setupStates).toBe(states)
+    expect(states.blackout('127.0.0.1:9092')).toMatchObject({ errorMessage: 'auth' })
+    states.clear()
   })
 
   test('an endpoint identical to the cached one replaces nothing', async () => {

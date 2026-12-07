@@ -2537,9 +2537,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     const coordConnection = bindingG.transport.pool.pool[0]
     expect(coordConnection.isConnected()).toBe(true)
     expect(coordConnection.isAuthenticated()).toBe(true)
-    expect(bindingG.transport.pool.authenticationBlackout).toBe(
-      ordinaryBroker2.connectionPool.authenticationBlackout
-    )
+    expect(bindingG.transport.pool.setupStates).toBe(ordinaryBroker2.connectionPool.setupStates)
 
     const saslBefore = scripted
       .requests()
@@ -2985,7 +2983,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     authLease.release()
   })
 
-  test('active unlisted coordinator binding retains shared setup backoff across failed reconnects and prunes on transport retirement', async () => {
+  test('active unlisted coordinator binding retains shared setup backoff across failed reconnects and keeps it only for the maximum backoff after retirement', async () => {
     jest.useFakeTimers()
     const schedule = new Schedule()
     const scripted = new ScriptedCluster({
@@ -3040,7 +3038,7 @@ describe('Cluster > CoordinatorRegistry', () => {
 
     const setupStates = cluster.brokerPool.setupStates
     expect(binding.transport.pool.setupStates).toBe(setupStates)
-    expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(true)
+    expect(setupStates.refs.get('127.0.0.1:19092')).toBe(1)
 
     // Drop the unlisted coordinator socket and fail a reconnect while the binding remains live.
     scripted.brokerDisconnect(101, 1)
@@ -3068,7 +3066,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     const refreshDuringBackoff = cluster.refreshMetadata()
     await jest.advanceTimersByTimeAsync(10)
     await refreshDuringBackoff
-    expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(true)
+    expect(setupStates.refs.get('127.0.0.1:19092')).toBe(1)
     expect(setupStates.state('127.0.0.1:19092', performance.now()).failures).toBe(1)
 
     // Next reconnect setup observes the backed-off timeout and remaining wait.
@@ -3077,13 +3075,16 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(nextSetup.waitMs()).toBeGreaterThan(0)
     nextSetup.cancel()
 
-    // Retiring the transport removes the unlisted endpoint and prunes its settled failure entry.
+    // Retiring the transport stops protecting the address: its failure stays until the maximum
+    // backoff after the failure, then leaves with no further access.
     lease.release()
     await jest.advanceTimersByTimeAsync(10)
     expect(binding.transport.retired).toBe(true)
-    expect(setupStates.endpoints.has('127.0.0.1:19092')).toBe(false)
+    expect(setupStates.refs.has('127.0.0.1:19092')).toBe(false)
+    expect(setupStates.entries.has('127.0.0.1:19092')).toBe(true)
+    await jest.advanceTimersByTimeAsync(400)
     expect(setupStates.entries.has('127.0.0.1:19092')).toBe(false)
-    expect(setupStates.state('127.0.0.1:19092', performance.now()).failures).toBe(0)
+    expect(setupStates.timer).toBeNull()
   })
 
   test('seed-only discovery stops rotating and retrying to second seed once the last lease releases during a held dial', async () => {
@@ -3478,7 +3479,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     await jest.advanceTimersByTimeAsync(10)
 
     // 3) A failed coordinator transport setup schedules no backoff: the attempt rejects at once and
-    //    the caller's retry policy owns the next try.
+    //    the caller's retry policy owns the next try. The retired transport's address keeps its
+    //    failure only under the shared setup state's one retention timer.
     scripted.down(101)
     mode = 'down-transport'
     const leaseSetup = cluster.acquireCoordinatorLease({ key: GROUP_G })
@@ -3486,7 +3488,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     await jest.advanceTimersByTimeAsync(10)
     expect(await resolveSetup).toBeInstanceOf(KafkaJSConnectionError)
     expect(leaseSetup.slot.activeAttempts.size).toBe(0)
-    expect(jest.getTimerCount()).toBe(0)
+    const { setupStates } = cluster.brokerPool
+    expect(setupStates.refs.has('127.0.0.1:19092')).toBe(false)
+    expect(setupStates.state('127.0.0.1:19092', performance.now()).failures).toBe(1)
+    expect(setupStates.timer).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(1)
     leaseSetup.release()
     await jest.advanceTimersByTimeAsync(10)
 
@@ -3497,7 +3503,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     await jest.advanceTimersByTimeAsync(10)
 
     expect(leaseOuter.slot.activeAttempts.size).toBe(1)
-    expect(jest.getTimerCount()).toBe(1)
+    expect(setupStates.timer).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(2)
 
     const disconnectP = cluster.disconnect({ drainTimeout: 0 })
     await jest.advanceTimersByTimeAsync(0)
@@ -3961,7 +3968,6 @@ describe('Cluster > CoordinatorRegistry', () => {
     // hits the cold-seed refusal path and owns the resulting Metadata recovery as sole caller.
     cluster.brokerPool.metadata = { brokers: [], topicMetadata: [] }
     cluster.brokerPool.metadataExpireAt = Date.now() + 60000
-    cluster.brokerPool.setupMetadataEndpoints.set('stale', '127.0.0.1:9099')
     cluster.metadataCache.update({
       brokers: [{ nodeId: 1 }],
       topicMetadata: [
@@ -3997,7 +4003,6 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(cluster.brokerPool.recoveries).toBe(1)
     expect(cluster.brokerPool.metadata).toBeNull()
     expect(cluster.brokerPool.metadataExpireAt).toBeNull()
-    expect(cluster.brokerPool.setupMetadataEndpoints.size).toBe(0)
     expect(cluster.metadataCache.leaderEpoch('stale-topic', 0)).toBe(-1)
     expect(rebootstrapEvents).toEqual([{ reason: 'required' }])
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
