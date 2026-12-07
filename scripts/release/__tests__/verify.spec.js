@@ -8,11 +8,14 @@ const {
   distTagOf,
   createListRuns,
   createListJobs,
+  createReadAttempt,
   createRegistry,
   verifyOtelManifest,
   verifyMemoryEvidence,
   verifyCoverageEvidence,
   createReadCoverageEvidence,
+  verifyFullGate,
+  FULL_GATE_TITLE,
   ReleaseVerificationError,
   main,
 } = require('../verify')
@@ -58,6 +61,7 @@ const run = (overrides = {}) => ({
   status: 'completed',
   conclusion: 'success',
   created_at: '2026-11-10T10:00:00Z',
+  run_attempt: 1,
   ...overrides,
 })
 const runs = (count, overrides) => Array.from({ length: count }, () => run(overrides))
@@ -82,6 +86,7 @@ const fakeListRuns = (byWorkflow) => {
 const green = () => ({
   'ci.yml': [run()],
   'gate.yml': [run()],
+  'decoder-drift.yml': [run()],
   'weekly.yml': [run({ event: 'workflow_dispatch' })],
 })
 
@@ -172,6 +177,31 @@ const checkCoverage = ({
   check.readEvidence = readEvidence
   return check
 }
+
+/** A full gate dispatch: green on its first attempt unless overridden. */
+const fullGateRun = (overrides = {}) =>
+  run({ event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, ...overrides })
+
+/**
+ * A `readAttempt` over `{ [runId]: [attempt 1 conclusion, attempt 2 conclusion, …] }` that answers
+ * `success` for any attempt not listed and records its calls.
+ */
+const fakeReadAttempt = (byRun = {}) => {
+  const calls = []
+  const readAttempt = async (runId, attempt) => {
+    calls.push([runId, attempt])
+    return { conclusion: byRun[runId]?.[attempt - 1] ?? 'success' }
+  }
+  readAttempt.calls = calls
+  return readAttempt
+}
+
+const checkFullGate = (gateRuns, earlier) =>
+  verifyFullGate({
+    sha: SHA,
+    listRuns: fakeListRuns({ 'gate.yml': gateRuns }),
+    readAttempt: fakeReadAttempt(earlier),
+  })
 
 const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
   let value = n
@@ -360,9 +390,41 @@ describe('verifyRelease', () => {
     )
   })
 
-  describe('rule 4: ci.yml and gate.yml push runs', () => {
-    test.each(['ci.yml', 'gate.yml'])('rejects a missing %s run', async (workflow) => {
-      await expectRule(verifyWith({ [workflow]: [] }), 4, new RegExp(workflow.replace('.', '\\.')))
+  describe('rule 4: ci.yml, gate.yml and decoder-drift.yml push runs', () => {
+    test.each(['ci.yml', 'gate.yml', 'decoder-drift.yml'])(
+      'rejects a missing %s run',
+      async (workflow) => {
+        await expectRule(
+          verifyWith({ [workflow]: [] }),
+          4,
+          new RegExp(workflow.replace('.', '\\.'))
+        )
+      }
+    )
+
+    test('rejects a release whose newest decoder-drift.yml push run on master is red, whatever a dispatch says', async () => {
+      const red = at(11, { conclusion: 'failure' })
+      const dispatched = at(12, { event: 'workflow_dispatch' })
+      await expectRule(
+        verifyWith({ 'decoder-drift.yml': [at(9), red, dispatched] }),
+        4,
+        new RegExp(`decoder-drift\\.yml run ${red.id} is completed/failure`)
+      )
+      await expectRule(verifyWith({ 'decoder-drift.yml': [dispatched] }), 4, /decoder-drift\.yml/)
+    })
+
+    test('rejects a decoder-drift.yml push run that is green only after a rerun', async () => {
+      const rerun = at(11, { run_attempt: 2 })
+      await expectRule(
+        verifyWith({ 'decoder-drift.yml': [rerun] }),
+        4,
+        new RegExp(`decoder-drift\\.yml run ${rerun.id} is attempt 2`)
+      )
+      const reruns = {
+        'ci.yml': [at(11, { run_attempt: 2 })],
+        'gate.yml': [at(11, { run_attempt: 3 })],
+      }
+      await expect(verifyWith(reruns)).resolves.toBeDefined()
     })
 
     test('rejects a dispatch-only success', async () => {
@@ -472,12 +534,13 @@ describe('verifyRelease', () => {
     ).resolves.toEqual({ version: '3.0.0', distTag: 'latest' })
   })
 
-  test('asks ci.yml and gate.yml for push runs on master of the tagged SHA, and weekly.yml for the SHA only', async () => {
+  test('asks ci.yml, gate.yml and decoder-drift.yml for push runs on master of the tagged SHA, and weekly.yml for the SHA only', async () => {
     const listRuns = fakeListRuns(green())
     await verify({ listRuns })
     expect(listRuns.calls).toEqual([
       ['ci.yml', { event: 'push', branch: 'master', head_sha: SHA }],
       ['gate.yml', { event: 'push', branch: 'master', head_sha: SHA }],
+      ['decoder-drift.yml', { event: 'push', branch: 'master', head_sha: SHA }],
       ['weekly.yml', { head_sha: SHA }],
     ])
   })
@@ -612,6 +675,131 @@ describe('coverage evidence', () => {
   test('accepts a gate.yml that only mentions the switch in a comment', async () => {
     const gateWorkflow = `${GATE_WORKFLOW}  # COVERAGE_RATCHET_UNTIL_GREEN was removed\n`
     await expect(checkCoverage({ gateWorkflow })).resolves.toBeUndefined()
+  })
+})
+
+describe('full gate evidence', () => {
+  test('accepts a full dispatch on the tagged commit that passed on its first attempt', async () => {
+    const listRuns = fakeListRuns({ 'gate.yml': [run(), fullGateRun()] })
+    const readAttempt = fakeReadAttempt()
+    await expect(verifyFullGate({ sha: SHA, listRuns, readAttempt })).resolves.toBeUndefined()
+    expect(listRuns.calls).toEqual([['gate.yml', { event: 'workflow_dispatch', head_sha: SHA }]])
+    expect(readAttempt.calls).toEqual([])
+  })
+
+  test('rejects a commit with no full dispatch, whatever push, pull request or named-check runs say', async () => {
+    await expectRule(checkFullGate([]), 13, /no full gate\.yml dispatch \("Exit gate: full"\)/)
+    const others = [
+      run(),
+      run({ event: 'pull_request', display_title: FULL_GATE_TITLE }),
+      fullGateRun({ display_title: 'Exit gate: only unit' }),
+      fullGateRun({ display_title: 'Exit gate' }),
+      fullGateRun({ head_sha: OTHER_SHA }),
+    ]
+    await expectRule(checkFullGate(others), 13, new RegExp(`for commit ${SHA}`))
+  })
+
+  test.each([
+    ['completed', 'cancelled'],
+    ['in_progress', null],
+  ])('rejects a newest full run that is %s/%s', async (status, conclusion) => {
+    const newest = at(12, {
+      event: 'workflow_dispatch',
+      display_title: FULL_GATE_TITLE,
+      status,
+      conclusion,
+    })
+    await expectRule(
+      checkFullGate([fullGateRun(), newest]),
+      13,
+      new RegExp(`run ${newest.id} is ${status}/${conclusion}`)
+    )
+  })
+
+  test('rejects a full run that went green only after a rerun', async () => {
+    const rerun = fullGateRun({ run_attempt: 2 })
+    await expectRule(
+      checkFullGate([rerun]),
+      13,
+      new RegExp(`run ${rerun.id} is attempt 2; a rerun does not count`)
+    )
+  })
+
+  test.each(['failure', 'timed_out'])(
+    'a full run that ended %s is a barrier, whether it is the newest or an older one',
+    async (conclusion) => {
+      const red = at(9, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, conclusion })
+      const later = at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE })
+      const message = new RegExp(`run ${red.id} ended ${conclusion} on commit ${SHA}.*new commit`)
+      await expectRule(checkFullGate([later, red]), 13, message)
+      await expectRule(checkFullGate([red]), 13, message)
+      const newest = at(12, {
+        event: 'workflow_dispatch',
+        display_title: FULL_GATE_TITLE,
+        conclusion,
+      })
+      await expectRule(checkFullGate([later, newest]), 13, new RegExp(`run ${newest.id} ended`))
+    }
+  )
+
+  test.each(['failure', 'timed_out'])(
+    'an earlier attempt that ended %s is a barrier although the run was rerun to green',
+    async (conclusion) => {
+      const rerun = at(9, {
+        event: 'workflow_dispatch',
+        display_title: FULL_GATE_TITLE,
+        run_attempt: 2,
+      })
+      const later = at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE })
+      const message = new RegExp(
+        `run ${rerun.id} ended ${conclusion} in attempt 1 on commit ${SHA}.*new commit`
+      )
+      await expectRule(checkFullGate([rerun], { [rerun.id]: [conclusion] }), 13, message)
+      await expectRule(checkFullGate([later, rerun], { [rerun.id]: [conclusion] }), 13, message)
+    }
+  )
+
+  test('a cancelled earlier attempt is no barrier, so a rerun green run fails only as a rerun', async () => {
+    const rerun = fullGateRun({ run_attempt: 3 })
+    const readAttempt = fakeReadAttempt({ [rerun.id]: ['cancelled', 'cancelled'] })
+    await expectRule(
+      verifyFullGate({
+        sha: SHA,
+        listRuns: fakeListRuns({ 'gate.yml': [rerun] }),
+        readAttempt,
+      }),
+      13,
+      /attempt 3; a rerun does not count/
+    )
+    expect(readAttempt.calls).toEqual([
+      [rerun.id, 1],
+      [rerun.id, 2],
+    ])
+  })
+
+  test('a cancelled or running run before a green one is no barrier, and an unreadable timestamp fails rule 13', async () => {
+    const stopped = at(9, {
+      event: 'workflow_dispatch',
+      display_title: FULL_GATE_TITLE,
+      conclusion: 'cancelled',
+    })
+    const running = at(10, {
+      event: 'workflow_dispatch',
+      display_title: FULL_GATE_TITLE,
+      status: 'in_progress',
+      conclusion: null,
+    })
+    const green = at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE })
+    await expect(checkFullGate([green, stopped, running])).resolves.toBeUndefined()
+    await expectRule(checkFullGate([fullGateRun({ created_at: 'soon' })]), 13, /created_at/)
+  })
+
+  test('a red run of another commit or of named checks is no barrier', async () => {
+    const others = [
+      fullGateRun({ head_sha: OTHER_SHA, conclusion: 'failure' }),
+      fullGateRun({ display_title: 'Exit gate: only unit', conclusion: 'failure' }),
+    ]
+    await expect(checkFullGate([fullGateRun(), ...others])).resolves.toBeUndefined()
   })
 })
 
@@ -843,6 +1031,7 @@ describe('createListRuns', () => {
     const fetch = stubFetch({
       'ci.yml': pages([run()]),
       'gate.yml': pages([run()]),
+      'decoder-drift.yml': pages([run()]),
       'weekly.yml': pages(runs(100, { conclusion: 'failure' }), [run()]),
     })
     await expect(verify({ listRuns: listRunsOver(fetch) })).resolves.toBeDefined()
@@ -971,6 +1160,31 @@ describe('createListJobs', () => {
   })
 })
 
+describe('createReadAttempt', () => {
+  test('reads one attempt of a run with the bearer token and rejects bad ids and answers', async () => {
+    const requests = []
+    const fetch = async (url, init) => {
+      requests.push({ url: new URL(String(url)), init })
+      return new Response(JSON.stringify({ conclusion: 'failure' }), { status: 200 })
+    }
+    const readAttempt = createReadAttempt({ repository: REPOSITORY, token: TOKEN, fetch })
+    await expect(readAttempt(42, 1)).resolves.toEqual({ conclusion: 'failure' })
+    expect(requests[0].url.pathname).toBe(`/repos/${REPOSITORY}/actions/runs/42/attempts/1`)
+    expect(requests[0].init.headers.Authorization).toBe(`Bearer ${TOKEN}`)
+    await expect(readAttempt('42/../../x', 1)).rejects.toThrow(ReleaseVerificationError)
+    await expect(readAttempt(42, 0)).rejects.toThrow(ReleaseVerificationError)
+    expect(requests).toHaveLength(1)
+
+    const refused = async () => new Response('{}', { status: 404 })
+    await expect(
+      createReadAttempt({ repository: REPOSITORY, token: TOKEN, fetch: refused })(42, 1)
+    ).rejects.toThrow(/404 reading run 42 attempt 1/)
+    expect(() => createReadAttempt({ repository: 'Countly', token: TOKEN, fetch })).toThrow(
+      ReleaseVerificationError
+    )
+  })
+})
+
 describe('main', () => {
   const sandboxes = []
   const git = (cwd, ...args) =>
@@ -1027,19 +1241,25 @@ describe('main', () => {
 
   /**
    * Answers GitHub and the registry: green CI runs for the queried commit, `memory(sha)` as the
-   * memory-gates runs (returned unfiltered, as a server might), `jobs` as every run's jobs and
-   * `evidence(sha)` as the coverage measurement every gate run holds (null for none).
+   * memory-gates runs (returned unfiltered, as a server might), `jobs` as every run's jobs,
+   * `evidence(sha)` as the coverage measurement every gate run holds (null for none) and
+   * `fullGate(sha)` as the full gate dispatches beside the gate push run and `attempts(runId, n)`
+   * as the conclusion of attempt n of a rerun run.
    */
   const fakeGitHub = ({
     memory = (sha) => [memoryRun({ head_sha: sha })],
     jobs = memoryJobs(),
     evidence = (sha) => measurement({ commit: sha }),
+    fullGate = (sha) => [fullGateRun({ head_sha: sha })],
+    attempts = () => 'success',
   } = {}) => {
     let tagged
     return async (url) => {
       const parsed = new URL(String(url))
       const respond = (body) => new Response(JSON.stringify(body), { status: 200 })
       if (parsed.origin === 'https://registry.npmjs.org') return new Response('', { status: 404 })
+      const attempt = /\/runs\/(\d+)\/attempts\/(\d+)$/.exec(parsed.pathname)
+      if (attempt) return respond({ conclusion: attempts(Number(attempt[1]), Number(attempt[2])) })
       if (parsed.pathname.endsWith('/jobs')) return respond({ jobs })
       if (parsed.pathname.endsWith('/artifacts')) {
         return respond({ artifacts: evidence(tagged) ? [artifactEntry(77)] : [] })
@@ -1048,7 +1268,8 @@ describe('main', () => {
       const sha = parsed.searchParams.get('head_sha')
       tagged = sha
       if (parsed.pathname.includes(`/${MEMORY}/`)) return respond({ workflow_runs: memory(sha) })
-      return respond({ workflow_runs: [run({ head_sha: sha })] })
+      const full = parsed.pathname.includes('/gate.yml/') ? fullGate(sha) : []
+      return respond({ workflow_runs: [run({ head_sha: sha }), ...full] })
     }
   }
 
@@ -1188,6 +1409,49 @@ describe('main', () => {
     const env = environment(repo)
     await expectRule(main(env, []), 12, /COVERAGE_RATCHET_UNTIL_GREEN/)
     expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+  })
+
+  test('rejects a tagged commit with no first-attempt green full gate dispatch, and writes nothing', async () => {
+    const repo = makeRepo()
+    const rerunGreen = (sha) =>
+      at(9, {
+        event: 'workflow_dispatch',
+        display_title: FULL_GATE_TITLE,
+        head_sha: sha,
+        run_attempt: 2,
+      })
+    const cases = [
+      { fullGate: () => [] },
+      {
+        fullGate: (sha) => [fullGateRun({ head_sha: sha, display_title: 'Exit gate: only unit' })],
+      },
+      { fullGate: (sha) => [fullGateRun({ head_sha: sha, conclusion: 'failure' })] },
+      { fullGate: (sha) => [fullGateRun({ head_sha: sha, run_attempt: 2 })] },
+      {
+        fullGate: (sha) => [
+          at(9, {
+            event: 'workflow_dispatch',
+            display_title: FULL_GATE_TITLE,
+            head_sha: sha,
+            conclusion: 'failure',
+          }),
+          at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, head_sha: sha }),
+        ],
+      },
+      {
+        fullGate: (sha) => [
+          rerunGreen(sha),
+          at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, head_sha: sha }),
+        ],
+        attempts: () => 'failure',
+      },
+    ]
+    for (const github of cases) {
+      globalThis.fetch.mockImplementation(fakeGitHub(github))
+      const env = environment(repo)
+      await expectRule(main(env, []), 13)
+      expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+    }
   })
 
   test('writes nothing when verification fails', async () => {

@@ -52,6 +52,7 @@ const completeInput = (overrides = {}) => {
   const schedule = createSchedule(42)
   const unavailable = overrides.unavailable ?? [...OPTIONAL]
   return {
+    role: 'pr',
     baselineSha: BASELINE,
     candidateSha: CANDIDATE,
     node: 'v26.0.0',
@@ -235,6 +236,8 @@ describe('Decoder performance comparison', () => {
       (i) => (i.seed = '42'),
       (i) => (i.baselineSha = 'abc'),
       (i) => (i.candidateSha = BASELINE),
+      (i) => delete i.role,
+      (i) => (i.role = 'drift'),
       (i) => delete i.node,
       (i) => i.arms.push(i.arms[0]),
       (i) => (i.arms[0].name = 'unknown'),
@@ -495,7 +498,17 @@ describe('Decoder performance comparison', () => {
 
   it('parses run and offline modes strictly including reproducible seeds', async () => {
     expect(
-      parseArgs(['--run', '--baseline', BASELINE, '--partition', 'frame-1m', '--seed', '42'])
+      parseArgs([
+        '--run',
+        '--role',
+        'pr',
+        '--baseline',
+        BASELINE,
+        '--partition',
+        'frame-1m',
+        '--seed',
+        '42',
+      ])
     ).toMatchObject({
       mode: 'run',
       seed: 42,
@@ -511,6 +524,36 @@ describe('Decoder performance comparison', () => {
       expect(() => parseArgs(argv)).toThrow(/usage/)
     expect(await main(['--run'], () => {})).toBe(1)
     expect(await main(['--input', '/nonexistent/input.json'], () => {})).toBe(1)
+  })
+
+  it('a run names its role, pr or release-drift, and an offline judgement takes the role from the record', () => {
+    const run = ['--run', '--baseline', BASELINE, '--partition', 'frame-1m']
+    for (const role of ['pr', 'release-drift'])
+      expect(parseArgs([...run, '--role', role])).toMatchObject({ mode: 'run', role })
+    for (const argv of [
+      run,
+      [...run, '--role', 'drift'],
+      [...run, '--role', 'pr', '--role', 'pr'],
+      ['--input', 'in.json', '--role', 'pr'],
+    ])
+      expect(() => parseArgs(argv)).toThrow(/usage/)
+  })
+
+  it('a record without a known role is not acceptance eligible, and the report names role and commits', async () => {
+    for (const role of ['pr', 'release-drift']) {
+      const { status, report } = await runInput(completeInput({ role }))
+      expect(status).toBe(0)
+      expect(report.split('\n')[0]).toBe(
+        `decoder comparison: role ${role}, baseline ${BASELINE}, candidate ${CANDIDATE}`
+      )
+    }
+    for (const role of [undefined, 'drift', 'PR']) {
+      const input = completeInput({ role })
+      const result = compare(input)
+      expect(result.pass).toBe(false)
+      expect(result.problems).toContain('role must be pr or release-drift')
+      expect((await runInput(input)).status).toBe(1)
+    }
   })
 
   it('accepts a noise-only inconclusive non-frame row within 5 %', async () => {
