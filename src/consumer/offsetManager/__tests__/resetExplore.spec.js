@@ -50,6 +50,9 @@ const RANDOM_KINDS = [
 const RANDOM_SHAPES = 500
 const RANDOM_RUNS = 151968
 const RANDOM_SEED = 20261016
+const YIELD_EVERY = 1000
+const RANDOM_TEST_TIMEOUT = 540000
+const DEADLINE_MARGIN = 20000
 
 /** The explored set is part of the contract: a change to it must be reviewed. */
 const DECLARED_RUNS = 153744
@@ -309,26 +312,41 @@ describe('Consumer > OffsetManager > exploring operation orderings', () => {
     )
   })
 
-  test('a seeded sample of random shapes of four to six operations holds the invariants', async () => {
-    const random = mulberry32(RANDOM_SEED)
-    const pick = (list) => list[Math.floor(random() * list.length)]
-    let explored = 0
+  test(
+    'a seeded sample of random shapes of four to six operations holds the invariants',
+    async () => {
+      const random = mulberry32(RANDOM_SEED)
+      const pick = (list) => list[Math.floor(random() * list.length)]
+      let explored = 0
+      const deadline = Date.now() + RANDOM_TEST_TIMEOUT - DEADLINE_MARGIN
 
-    for (let at = 0; at < RANDOM_SHAPES; at++) {
-      const size = 4 + Math.floor(random() * 3)
-      const shape = Array.from({ length: size }, () => pick(RANDOM_KINDS))
-      const partitionCount = (at % 2) + 1
-      const orderings = interleavings(shape)
+      for (let at = 0; at < RANDOM_SHAPES; at++) {
+        const size = 4 + Math.floor(random() * 3)
+        const shape = Array.from({ length: size }, () => pick(RANDOM_KINDS))
+        const partitionCount = (at % 2) + 1
+        const orderings = interleavings(shape)
 
-      expect(orderings).toHaveLength(factorial(shape.length))
-      for (const order of orderings) {
-        await check(`random shape ${at}`, shape, partitionCount, order, RANDOM_SEED)
-        explored += 1
+        expect(orderings).toHaveLength(factorial(shape.length))
+        for (const order of orderings) {
+          await check(`random shape ${at}`, shape, partitionCount, order, RANDOM_SEED)
+          explored += 1
+          // The orderings settle on microtasks only, so yield for the test timeout to be able to fire.
+          if (explored % YIELD_EVERY === 0) {
+            await new Promise(setImmediate)
+            // Jest fails a timed-out test but lets its function run on, so stop it here.
+            if (Date.now() > deadline) {
+              throw new Error(
+                `Explored ${explored} of ${RANDOM_RUNS} random orderings before the deadline`
+              )
+            }
+          }
+        }
       }
-    }
 
-    expect(explored).toBe(RANDOM_RUNS)
-  }, 540000)
+      expect(explored).toBe(RANDOM_RUNS)
+    },
+    RANDOM_TEST_TIMEOUT
+  )
 
   test('the explored set is the declared one', () => {
     expect(PLANNED_RUNS).toBe(DECLARED_RUNS)
