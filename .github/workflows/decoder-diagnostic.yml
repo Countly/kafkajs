@@ -27,6 +27,9 @@ on:
         description: Extra V8 flags for every process, space separated
         type: string
         default: ''
+  push:
+    branches: [p13/k-uvardiag]
+    paths: [.github/workflows/decoder-diagnostic.yml, scripts/benchmarks/diagnostics/**]
 permissions:
   contents: read
 jobs:
@@ -46,7 +49,7 @@ jobs:
       - name: Check out both trees with this checkout's benchmark script
         timeout-minutes: 5
         env:
-          REF_A: ${{ inputs.ref_a }}
+          REF_A: ${{ inputs.ref_a || 'fecc6d97bb7ed29f6db0bc3697772c1805cc594e' }}
           REF_B: ${{ inputs.ref_b || github.sha }}
         run: |
           set -euo pipefail
@@ -61,8 +64,8 @@ jobs:
       - name: Run and trace the arm
         timeout-minutes: 45
         env:
-          ARM: ${{ inputs.arm }}
-          RUNS: ${{ inputs.runs }}
+          ARM: ${{ inputs.arm || 'readUVarIntArrayAsync' }}
+          RUNS: ${{ inputs.runs || '20' }}
           EXTRA_FLAGS: ${{ inputs.extra_flags }}
         run: >-
           node scripts/benchmarks/diagnostics/decoderTrace.js collect
