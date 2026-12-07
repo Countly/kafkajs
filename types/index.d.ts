@@ -2197,6 +2197,7 @@ export type ConsumerEvents = {
   PARTITIONS_REVOKED: 'consumer.partitions_revoked'
   PARTITIONS_LOST: 'consumer.partitions_lost'
   POLL_INTERVAL_EXCEEDED: 'consumer.poll_interval_exceeded'
+  HANDLER_WAIT_EXCEEDED: 'consumer.handler_wait_exceeded'
   RECEIVED_UNSUBSCRIBED_TOPICS: 'consumer.received_unsubscribed_topics'
   TOPIC_METADATA_STATUS: 'consumer.topic_metadata_status'
   REQUEST: 'consumer.network.request'
@@ -2350,6 +2351,15 @@ export type ConsumerPollIntervalExceededEvent = InstrumentationEvent<{
   maxPollInterval: number
   elapsedMs: number
   isStatic: boolean
+}>
+export type ConsumerHandlerWaitExceededEvent = InstrumentationEvent<{
+  groupId: string
+  /** `null` while this member has no id. */
+  memberId: string | null
+  /** Handlers still inside `eachMessage`/`eachBatch` when the wait passed `maxPollInterval`. */
+  inFlightHandlers: number
+  maxPollInterval: number
+  waitedMs: number
 }>
 export type ConsumerReceivedUnsubcribedTopicsEvent = InstrumentationEvent<{
   groupId: string
@@ -2646,6 +2656,10 @@ export type Consumer = ClientTelemetry & {
   on(
     eventName: ConsumerEvents['POLL_INTERVAL_EXCEEDED'],
     listener: (event: ConsumerPollIntervalExceededEvent) => void
+  ): RemoveInstrumentationEventListener<typeof eventName>
+  on(
+    eventName: ConsumerEvents['HANDLER_WAIT_EXCEEDED'],
+    listener: (event: ConsumerHandlerWaitExceededEvent) => void
   ): RemoveInstrumentationEventListener<typeof eventName>
   on(
     eventName: ConsumerEvents['RECEIVED_UNSUBSCRIBED_TOPICS'],

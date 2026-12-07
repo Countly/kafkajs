@@ -346,7 +346,7 @@ describe('public share connection contract', () => {
     const ordinary = h.client.consumer({ groupId: 'ordinary' })
     const producer = h.client.producer()
     const admin = h.client.admin()
-    expect(Object.keys(ordinary.events)).toHaveLength(26)
+    expect(Object.keys(ordinary.events)).toHaveLength(27)
     expect(Object.keys(h.consumer.events)).toHaveLength(18)
     expect(ordinary.events.TOPIC_METADATA_STATUS).toBe('consumer.topic_metadata_status')
     expect(h.consumer.events).not.toHaveProperty('TOPIC_METADATA_STATUS')

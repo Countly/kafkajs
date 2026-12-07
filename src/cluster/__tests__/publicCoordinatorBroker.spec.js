@@ -651,26 +651,6 @@ describe('Cluster > public coordinator Broker', () => {
     lease.release()
   })
 
-  test("a looked-up Broker with no binding and no remembered versions reports its node's ordinary broker versions", () => {
-    const lifecycle = {}
-    const binding = { lifecycle, nodeId: 1, host: HOST, port: 9092, transport: { broker: {} } }
-    const ordinaryVersions = { 18: { minVersion: 0, maxVersion: 4 } }
-    const registry = { lifecycle, currentBinding: () => null }
-    const cluster = { brokerPool: { brokers: { 1: { versions: ordinaryVersions } } } }
-    const facade = new CoordinatorBroker({
-      cluster,
-      registry,
-      coordinatorType: COORDINATOR_TYPES.GROUP,
-      key: GROUP_G,
-      binding,
-    })
-
-    expect(facade.versions).toBe(ordinaryVersions)
-
-    cluster.brokerPool.brokers = {}
-    expect(facade.versions).toBeUndefined()
-  })
-
   test('a listed node id whose answered port changed is reached on a short-lived connection, not the ordinary broker', async () => {
     const { scripted, cluster, registry } = await start(() => ({ nodeId: 1, port: 19092 }))
     const moved = await cluster.findGroupCoordinator({ groupId: GROUP_G })

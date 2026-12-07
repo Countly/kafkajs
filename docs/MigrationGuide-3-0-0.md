@@ -1580,7 +1580,7 @@ now logged.
   usable. The client's own retries keep the batch's producer id, epoch and sequence, so the broker
   drops a duplicate. After this error the outcome is unknown, and a new `send()` may write the
   records again: deduplicate in the application, or use a transaction where that matters.
-- **Instrumentation events are also published on `node:diagnostics_channel`.** Each of the 43
+- **Instrumentation events are also published on `node:diagnostics_channel`.** Each of the 45
   events is on the channel `kafkajs.<event name>`, with the same event object an `on()` listener
   receives; when an event has both, channel subscribers run first. Subscribers run synchronously and
   must not throw (Node turns a throw into an `'uncaughtException'`). *What to do:* nothing; to use
@@ -1624,6 +1624,8 @@ now logged.
 - **`KafkaJSFetcherRebalanceError` is kept for compatibility and is no longer thrown.**
 
 - **New consumer event `TOPIC_METADATA_STATUS`.** Payload `{ groupId, topic, status, type, code }`; see [Instrumentation events](InstrumentationEvents.md#consumer). There are now 44 ordinary diagnostics channels.
+
+- **New consumer event `HANDLER_WAIT_EXCEEDED`.** Payload `{ groupId, memberId, inFlightHandlers, maxPollInterval, waitedMs }`; see [Instrumentation events](InstrumentationEvents.md#consumer). A stop or rebalance still waits for running handlers with no limit, as in kafkajs 2.2.4, but now warns and emits this event once when the wait passes `maxPollInterval`. There are now 45 ordinary diagnostics channels.
 
 ### Protocol
 

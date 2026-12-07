@@ -17,7 +17,7 @@ const handlerContext = require('./handlerContext')
 const RebalanceHooks = require('./rebalanceHooks')
 
 const {
-  events: { FETCH, FETCH_START, START_BATCH_PROCESS, END_BATCH_PROCESS },
+  events: { FETCH, FETCH_START, START_BATCH_PROCESS, END_BATCH_PROCESS, HANDLER_WAIT_EXCEEDED },
 } = require('./instrumentationEvents')
 const createFetchManager = require('./fetchManager')
 const RebalanceCoordinator = require('./rebalanceCoordinator')
@@ -912,8 +912,10 @@ module.exports = class Runner extends EventEmitter {
     this.quiescing = true
 
     try {
-      await this.fetchManager.stop()
-      await this.waitForHandlers()
+      await this.watchHandlerWait(async () => {
+        await this.fetchManager.stop()
+        await this.waitForHandlers()
+      })
 
       return await this.resolveRebalanceVerdict(
         { ...verdict, membershipNotified: lost },
@@ -1131,7 +1133,7 @@ module.exports = class Runner extends EventEmitter {
       // awaiting anything, so a fetcher left spinning would resolve in microtasks only and starve
       // the event loop the background round needs to make progress on the wire.
       if (!this.refusalForced) {
-        await scope.wait(() => this.fetchManager.stop())
+        await scope.wait(() => this.watchHandlerWait(() => this.fetchManager.stop(), scope))
       }
       // Fetch sessions close only once no fetcher can still send, and within this close's budget.
       await scope.wait(() =>
@@ -1216,9 +1218,9 @@ module.exports = class Runner extends EventEmitter {
       })
     try {
       for (const stage of [
-        () => this.fetchManager.stop(),
+        () => this.watchHandlerWait(() => this.fetchManager.stop(), scope),
         () => this.rebalanceCoordinator.idle(),
-        () => this.waitForHandlers(scope),
+        () => this.watchHandlerWait(() => this.waitForHandlers(scope), scope),
       ]) {
         await scope.wait(stage).catch((error) => scope.guard() || failed(error))
       }
@@ -2636,6 +2638,56 @@ module.exports = class Runner extends EventEmitter {
       this.once(HANDLERS_IDLE, done)
       if (operation) unregister = operation.register(() => this.off(HANDLERS_IDLE, done))
     })
+  }
+
+  /**
+   * Runs a stop or rebalance wait that blocks on running handlers under the one `maxPollInterval`
+   * watchdog, which every such wait goes through: `fetchManager.stop()` is itself that wait, since
+   * it settles only once the handlers it feeds have returned. The wait stays unbounded, as in
+   * kafkajs 2.2.4; when it has lasted longer than `maxPollInterval` with a handler still running,
+   * the watchdog warns and emits `HANDLER_WAIT_EXCEEDED` once, then the wait goes on. The watchdog
+   * starts with the wait, is unref'd, and is cleared when `wait` settles or `operation` retires. No
+   * watchdog starts when no handler is running as the wait begins.
+   * @param {() => Promise<*>} wait the wait to run
+   * @param {ConsumerOperation} [operation] whose retirement ends the watchdog
+   * @returns {Promise<*>} what `wait` resolves with
+   */
+  async watchHandlerWait(wait, operation) {
+    if (this.inFlightHandlers === 0) return wait()
+
+    const waitedFrom = performance.now()
+    const timer = setTimeout(() => {
+      if (this.inFlightHandlers > 0) this.reportHandlerWait(performance.now() - waitedFrom)
+    }, this.pollTimer.deadline())
+    timer.unref()
+    const unregister = operation?.register(() => clearTimeout(timer))
+    try {
+      return await wait()
+    } finally {
+      clearTimeout(timer)
+      unregister?.()
+    }
+  }
+
+  /**
+   * Warns and emits `HANDLER_WAIT_EXCEEDED` for one wait that outlasted `maxPollInterval`.
+   * @private
+   * @param {number} waitedMs how long the wait has run
+   * @returns {void}
+   */
+  reportHandlerWait(waitedMs) {
+    const payload = {
+      groupId: this.consumerGroup.groupId,
+      memberId: this.consumerGroup.memberId,
+      inFlightHandlers: this.inFlightHandlers,
+      maxPollInterval: this.pollTimer.deadline(),
+      waitedMs,
+    }
+    this.logger.warn(
+      'A handler is still running past maxPollInterval; the stop or rebalance keeps waiting for it',
+      payload
+    )
+    this.instrumentationEmitter.emit(HANDLER_WAIT_EXCEEDED, { ...payload })
   }
 
   /**
