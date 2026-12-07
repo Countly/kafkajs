@@ -39,15 +39,41 @@ const parseOffset = (offset) => {
 }
 
 /**
- * Checks every offset of a caller-supplied commit payload with `parseOffset` and changes nothing.
- * Entries without a `partitions` list are skipped, as the commit path skips them.
- * @param {{ partitions?: { offset?: unknown }[] }[]} topics
- * @throws {KafkaJSNonRetriableError} for the first offset `parseOffset` refuses
+ * Reads an offset a caller asks to commit: `parseOffset`, and a negative value is refused too.
+ * @param {string|number|bigint|Long} offset
+ * @returns {Long}
+ * @throws {KafkaJSNonRetriableError} `Invalid offset, expected a long received …` for a value
+ *   `parseOffset` refuses, `Offset must not be a negative number` for a negative one
  */
-const assertOffsets = (topics) => {
-  for (const { partitions } of topics) {
-    for (const { offset } of partitions || []) parseOffset(offset)
+const parseCommitOffset = (offset) => {
+  const parsed = parseOffset(offset)
+  if (parsed.lessThan(0)) {
+    throw new KafkaJSNonRetriableError('Offset must not be a negative number')
   }
+  return parsed
 }
 
-module.exports = { parseOffset, assertOffsets }
+/**
+ * Checks and copies a caller-supplied commit payload in one pass, so what is sent is exactly what
+ * was checked: each topic entry and partition cell is copied, and each offset is read once from
+ * its copy and refused unless `parseCommitOffset` accepts it. A primitive offset keeps the form
+ * the caller gave, as the `commit_offsets` event shows it; an object (a `Long`) is replaced by the
+ * checked `Long`, so the caller cannot change it afterwards. The caller's objects are not changed.
+ * A topic entry without a `partitions` list is kept with an empty one.
+ * @param {{ partitions?: { offset?: unknown }[] }[]} topics
+ * @returns {{ partitions: { offset: unknown }[] }[]} fresh entries and cells
+ * @throws {KafkaJSNonRetriableError} for the first offset `parseCommitOffset` refuses
+ */
+const checkedCommitTopics = (topics) =>
+  topics.map((entry) => {
+    const copy = { ...entry }
+    copy.partitions = (copy.partitions || []).map((cell) => {
+      const fresh = { ...cell }
+      const parsed = parseCommitOffset(fresh.offset)
+      if (typeof fresh.offset === 'object') fresh.offset = parsed
+      return fresh
+    })
+    return copy
+  })
+
+module.exports = { parseOffset, parseCommitOffset, checkedCommitTopics }

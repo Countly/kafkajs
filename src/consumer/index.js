@@ -2,7 +2,7 @@ const { assertPartitionId } = require('../utils/partitionId')
 const describeThrown = require('../network/describeThrown')
 const { failureSourceOf } = require('../broker/failureSource')
 const Long = require('../utils/long')
-const { parseOffset } = require('../utils/offset')
+const { parseOffset, parseCommitOffset } = require('../utils/offset')
 const dictionary = require('../utils/dictionary')
 const seq = require('../utils/seq')
 const { initialRetryTime } = require('../retry/defaults')
@@ -1714,11 +1714,7 @@ module.exports = (params) => {
           )
         }
 
-        const commitOffset = parseOffset(offset)
-
-        if (commitOffset.lessThan(0)) {
-          throw new KafkaJSNonRetriableError('Offset must not be a negative number')
-        }
+        const commitOffset = parseCommitOffset(offset)
 
         if (metadata !== null && typeof metadata !== 'string') {
           throw new KafkaJSNonRetriableError(

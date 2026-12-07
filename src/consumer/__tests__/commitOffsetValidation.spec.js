@@ -12,6 +12,16 @@ const payloadOf = (offset) => ({
   topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset }] }],
 })
 
+/** @param {() => void} fn @returns {unknown} what `fn` threw, or undefined */
+const thrownBy = (fn) => {
+  try {
+    fn()
+  } catch (thrown) {
+    return thrown
+  }
+  return undefined
+}
+
 const REFUSED = [
   ['a fraction', 1.5, '1.5'],
   ['NaN', NaN, 'NaN'],
@@ -26,27 +36,37 @@ const REFUSED = [
   ['a bigint above int64', 2n ** 63n, '9223372036854775808'],
 ]
 
+const NEGATIVE = [
+  ['a number', -5],
+  ['a decimal string', '-5'],
+  ['a bigint', -5n],
+]
+
 describe('Consumer > the offsets a commit is given, over a scripted broker', () => {
   /** @type {CloseRig} */
   let rig
   /** @type {object} */
   let consumer
-  /** @type {Function} the first batch's `commitOffsetsIfNecessary`, usable while its handler waits */
+  /** @type {object} the first batch's `eachBatch` payload, usable while its handler waits */
+  let batchPayload
+  /** @type {Function} the first batch's `commitOffsetsIfNecessary` */
   let batchCall
   /** @type {ReturnType<typeof gate>} holds the first batch's handler */
   let handler
 
   beforeEach(async () => {
     rig = await CloseRig.open()
+    batchPayload = null
     batchCall = null
     handler = gate()
     ;({ consumer } = await rig.started({
       run: {
         autoCommit: false,
         eachMessage: undefined,
-        eachBatch: async ({ commitOffsetsIfNecessary }) => {
-          if (batchCall) return
-          batchCall = commitOffsetsIfNecessary
+        eachBatch: async (payload) => {
+          if (batchPayload) return
+          batchPayload = payload
+          batchCall = payload.commitOffsetsIfNecessary
           await handler.promise
         },
       },
@@ -67,6 +87,13 @@ describe('Consumer > the offsets a commit is given, over a scripted broker', () 
       .flatMap(({ fields }) => fields.topics.flatMap((topic) => topic.partitions))
       .map(({ offset }) => String(offset))
 
+  /** @returns {string[]} the offset of every partition cell the batch has resolved so far */
+  const resolved = () =>
+    batchPayload
+      .uncommittedOffsets()
+      .topics.flatMap((topic) => topic.partitions)
+      .map(({ offset }) => offset)
+
   test.each(REFUSED)(
     'commitOffsets refuses an offset that is %s and writes nothing',
     async (_, offset, received) => {
@@ -78,13 +105,24 @@ describe('Consumer > the offsets a commit is given, over a scripted broker', () 
     }
   )
 
+  test.each(NEGATIVE)(
+    'commitOffsets refuses a negative offset given as %s and writes nothing',
+    async (_, offset) => {
+      const error = await consumer.commitOffsets(commitOf(offset)).catch((thrown) => thrown)
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe('Offset must not be a negative number')
+      expect(rig.frames('OffsetCommit')).toHaveLength(0)
+    }
+  )
+
   test('commitOffsets refuses the whole call when one of its offsets is invalid', async () => {
     const error = await consumer
-      .commitOffsets([...commitOf('5'), ...commitOf('12abc')])
+      .commitOffsets([...commitOf('5'), ...commitOf(' 12')])
       .catch((thrown) => thrown)
 
     expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
-    expect(error.message).toBe('Invalid offset, expected a long received 12abc')
+    expect(error.message).toBe('Invalid offset, expected a long received  12')
     expect(rig.frames('OffsetCommit')).toHaveLength(0)
   })
 
@@ -111,9 +149,130 @@ describe('Consumer > the offsets a commit is given, over a scripted broker', () 
     }
   )
 
+  test.each(NEGATIVE)(
+    'commitOffsetsIfNecessary refuses a negative payload offset given as %s and writes nothing',
+    async (_, offset) => {
+      const error = await batchCall(payloadOf(offset)).catch((thrown) => thrown)
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe('Offset must not be a negative number')
+      expect(rig.frames('OffsetCommit')).toHaveLength(0)
+    }
+  )
+
+  test('commitOffsetsIfNecessary refuses the whole payload when one of its offsets is invalid', async () => {
+    const error = await batchCall({
+      topics: [
+        {
+          topic: TOPIC,
+          partitions: [
+            { partition: 0, offset: '5' },
+            { partition: 0, offset: ' 12' },
+          ],
+        },
+      ],
+    }).catch((thrown) => thrown)
+
+    expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(error.message).toBe('Invalid offset, expected a long received  12')
+    expect(rig.frames('OffsetCommit')).toHaveLength(0)
+  })
+
+  test('commitOffsetsIfNecessary refuses an invalid offset of a partition this member does not hold', async () => {
+    const error = await batchCall({
+      topics: [{ topic: TOPIC, partitions: [{ partition: 7, offset: ' 12' }] }],
+    }).catch((thrown) => thrown)
+
+    expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(error.message).toBe('Invalid offset, expected a long received  12')
+    expect(rig.frames('OffsetCommit')).toHaveLength(0)
+  })
+
+  test.each([
+    ['null', null],
+    ['a string', 'topics'],
+    ['a plain object', {}],
+  ])(
+    'commitOffsetsIfNecessary refuses a topics list that is %s and writes nothing',
+    async (_, topics) => {
+      const error = await batchCall({ topics }).catch((thrown) => thrown)
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe('Invalid topics, expected an array')
+      expect(rig.frames('OffsetCommit')).toHaveLength(0)
+    }
+  )
+
   test('commitOffsetsIfNecessary commits a valid payload offset exactly', async () => {
     await batchCall(payloadOf('9'))
 
     expect(written()).toEqual(['9'])
+  })
+
+  test('commitOffsetsIfNecessary commits the offset it checked when the caller changes the cell after the call', async () => {
+    const cell = { partition: 0, offset: '9' }
+
+    const pending = batchCall({ topics: [{ topic: TOPIC, partitions: [cell] }] })
+    cell.offset = NaN
+    await pending
+
+    expect(written()).toEqual(['9'])
+  })
+
+  test('commitOffsetsIfNecessary reads an offset getter once and commits the value it checked', async () => {
+    let reads = 0
+    const cell = {
+      partition: 0,
+      get offset() {
+        reads += 1
+        return reads === 1 ? '9' : 'abc'
+      },
+    }
+
+    await batchCall({ topics: [{ topic: TOPIC, partitions: [cell] }] })
+
+    expect(reads).toBe(1)
+    expect(written()).toEqual(['9'])
+  })
+
+  test('commitOffsetsIfNecessary commits the checked Long when the caller changes its value after the call', async () => {
+    const offset = { value: 9n }
+
+    const pending = batchCall(payloadOf(offset))
+    offset.value = 2n
+    await pending
+
+    expect(written()).toEqual(['9'])
+  })
+
+  test('commitOffsetsIfNecessary shows a primitive payload offset to commit_offsets listeners as the caller gave it', async () => {
+    const reported = []
+    consumer.on(consumer.events.COMMIT_OFFSETS, (event) => reported.push(event.payload))
+
+    await batchCall(payloadOf(9))
+
+    expect(reported.map(({ topics }) => topics[0].partitions[0].offset)).toEqual([9])
+  })
+
+  test.each(REFUSED)(
+    'resolveOffset refuses an offset that is %s and resolves nothing',
+    (_, offset, received) => {
+      const error = thrownBy(() => batchPayload.resolveOffset(offset))
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe(`Invalid offset, expected a long received ${received}`)
+      expect(resolved()).toEqual([])
+    }
+  )
+
+  test.each([
+    ['a safe integer number', 5, '6'],
+    ['a bigint', 7n, '8'],
+    ['a decimal string', '9', '10'],
+    ['a decimal string above the safe integers', '9007199254740993', '9007199254740994'],
+  ])('resolveOffset resolves an offset given as %s exactly', (_, offset, expected) => {
+    batchPayload.resolveOffset(offset)
+
+    expect(resolved()).toEqual([expected])
   })
 })

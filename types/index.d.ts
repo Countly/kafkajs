@@ -2065,8 +2065,15 @@ export type TopicPartition = {
   topic: string
   partition: number
 }
+/**
+ * An offset that `consumer.seek` and `consumer.commitOffsets` read: a decimal integer string, a
+ * safe-integer `number` or a `bigint`. A `Long` is read too. Pass an offset above
+ * `Number.MAX_SAFE_INTEGER` as a string or a `bigint`.
+ */
+export type OffsetValue = string | number | bigint
+
 export type TopicPartitionOffset = TopicPartition & {
-  offset: string
+  offset: OffsetValue
 }
 export type TopicPartitionOffsetAndMetadata = TopicPartitionOffset & {
   metadata?: string | null
@@ -2370,6 +2377,14 @@ export interface OffsetsByTopicPartition {
   }>
 }
 
+/** The offsets `commitOffsetsIfNecessary` of `eachBatch` commits; each offset is an `OffsetValue`. */
+export interface CommitOffsetsPayload {
+  topics: Array<{
+    topic: string
+    partitions: Array<{ partition: number; offset: OffsetValue; leaderEpoch?: number }>
+  }>
+}
+
 export interface EachMessagePayload {
   topic: string
   partition: number
@@ -2380,10 +2395,10 @@ export interface EachMessagePayload {
 
 export interface EachBatchPayload {
   batch: Batch
-  resolveOffset(offset: string): void
+  resolveOffset(offset: OffsetValue): void
   heartbeat(): Promise<void>
   pause(): () => void
-  commitOffsetsIfNecessary(offsets?: Offsets): Promise<void>
+  commitOffsetsIfNecessary(offsets?: CommitOffsetsPayload): Promise<void>
   uncommittedOffsets(): OffsetsByTopicPartition
   isRunning(): boolean
   isStale(): boolean
@@ -2503,6 +2518,12 @@ export type Consumer = ClientTelemetry & {
    * @throws KafkaJSNonRetriableError before run() and after stop()
    */
   groupMetadata(): ConsumerGroupMetadata
+  /**
+   * Commits offsets. Each `offset` is read like the one of `seek` but must not be negative: any
+   * other value, a negative one, or one above 9223372036854775807 throws
+   * `KafkaJSNonRetriableError` before any request is sent, and one invalid offset refuses the
+   * whole call.
+   */
   commitOffsets(topicPartitions: Array<TopicPartitionOffsetAndMetadata>): Promise<void>
   /**
    * Moves the position of one partition. `offset` is a decimal integer string, a safe-integer
@@ -2512,7 +2533,7 @@ export type Consumer = ClientTelemetry & {
    * throws `KafkaJSNonRetriableError`: `Invalid offset, expected a long received …`.
    * @throws KafkaJSNonRetriableError for an invalid topic, partition or offset
    */
-  seek(topicPartitionOffset: TopicPartition & { offset: string | number | bigint }): void
+  seek(topicPartitionOffset: TopicPartition & { offset: OffsetValue }): void
   describeGroup(): Promise<GroupDescription>
   pause(topics: Array<{ topic: string; partitions?: number[] }>): void
   paused(): TopicPartitions[]
