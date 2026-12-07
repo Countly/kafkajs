@@ -1338,7 +1338,10 @@ describe('producer metadata idle expiry over the wire', () => {
       }
       expect(w.cluster.topicPins.size).toBe(0)
       expect(w.admission.reserved).toBe(0)
-      expect(await settle(w.cluster.refreshMetadata())).toMatchObject({ state: 'fulfilled' })
+      // The first dial after an outage waits out the connection's reconnect backoff, up to 1 s.
+      const refreshed = watch(w.cluster.refreshMetadata())
+      await untilSettled([refreshed])
+      expect(refreshed).toMatchObject({ state: 'fulfilled' })
       expect(w.cluster.targetTopics.has('a')).toBe(false)
       const served = watch(sendTo('b', 'again'))
       await untilSettled([served])

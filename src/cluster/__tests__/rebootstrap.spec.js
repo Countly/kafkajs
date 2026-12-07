@@ -533,7 +533,6 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       pool.rebootstrapArmed = true
       pool.brokers = {}
-      pool.connect = async () => {}
 
       await pool.findConnectedBroker()
       expect(events).toEqual([])
@@ -714,6 +713,26 @@ describe('BrokerPool > rebootstrap', () => {
       expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
     })
 
+    test('connect() over one refusing broker and one failing otherwise never rebootstraps and reports the refusal', async () => {
+      const answered = Object.assign(new Error('broker answered with an error'), {
+        retriable: true,
+      })
+      const { pool, events, replace } = everyCachedBrokerFailing((nodeId) =>
+        nodeId === '1' ? refused() : answered
+      )
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
+
+      expect(pool.findBroker).toHaveBeenCalledTimes(2)
+      expect(events).toEqual([])
+      expect(replace).not.toHaveBeenCalled()
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    })
+
     test('connect() whose every broker fails the TLS handshake never rebootstraps', async () => {
       const { pool, events, replace } = everyCachedBrokerFailing(
         () =>
@@ -759,16 +778,67 @@ describe('BrokerPool > rebootstrap', () => {
       expect(Object.keys(pool.brokers)).toEqual(['1'])
     })
 
-    test('a pass during which another caller connected a broker does not rebootstrap', async () => {
+    test('a pass during which another caller connected a broker does not rebootstrap and returns that broker', async () => {
       const { pool, events, finding, fail } = passInFlight()
       pool.brokers = { ...pool.brokers, 2: { ...unreachableBroker(), isConnected: () => true } }
       const connected = pool.brokers[2]
 
       fail()
 
-      await expect(finding).rejects.toMatchObject({ message: 'Connection refused' })
+      await expect(finding).resolves.toBe(connected)
       expect(events).toEqual([])
       expect(pool.brokers[2]).toBe(connected)
+    })
+
+    test('a pass whose table emptied while another caller connected the bootstrap broker returns that broker', async () => {
+      const { pool, events, finding, fail } = passInFlight()
+      const seed = { connect: jest.fn(), versions: {}, isConnected: () => true }
+      pool.brokers = {}
+      pool.seedBroker = seed
+
+      fail()
+
+      await expect(finding).resolves.toBe(seed)
+      expect(events).toEqual([])
+      expect(seed.connect).not.toHaveBeenCalled()
+    })
+
+    test('a failed rebootstrap that is retriable ends the pass with its own error', async () => {
+      const superseded = new KafkaJSConnectionError('Recovery routing was superseded')
+      const { pool, events, bail, finding, fail } = passInFlight()
+      pool.bootstrap.replace = async () => {
+        throw superseded
+      }
+
+      fail()
+
+      await expect(finding).rejects.toBe(superseded)
+      expect(bail).not.toHaveBeenCalled()
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1'])
+    })
+
+    test('a rebootstrap that was superseded after it emptied the table goes on to a new bootstrap broker in the same attempt', async () => {
+      const { pool, events, bail, finding, fail } = passInFlight()
+      const seed = { connect: jest.fn(async () => {}), versions: { double: 'seed' } }
+      let builds = 0
+      pool.bootstrap.replace = jest.fn(async () => {
+        builds += 1
+        if (builds === 1) {
+          pool.brokers = {}
+          throw new KafkaJSConnectionError('Recovery routing was superseded')
+        }
+        pool.bootstrap.broker = seed
+        return seed
+      })
+
+      fail()
+
+      await expect(finding).resolves.toBe(seed)
+      expect(bail).not.toHaveBeenCalled()
+      expect(seed.connect).toHaveBeenCalledTimes(1)
+      expect(pool.versions).toBe(seed.versions)
+      expect(events).toEqual([])
     })
 
     test('a caller that refuses during the rebootstrap gets its refusal and dials nothing more', async () => {

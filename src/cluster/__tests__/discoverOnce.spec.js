@@ -1,8 +1,32 @@
+const mockTryOrder = jest.fn((nodeIds) => nodeIds)
+jest.mock('../../utils/shuffle', () => (nodeIds) => mockTryOrder(nodeIds))
+
 const BrokerPool = require('../brokerPool')
-const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../../errors')
+const {
+  KafkaJSBrokerNotFound,
+  KafkaJSConnectionError,
+  KafkaJSNonRetriableError,
+  KafkaJSNumberOfRetriesExceeded,
+  KafkaJSOAuthBearerProviderError,
+  KafkaJSRequestTimeoutError,
+  KafkaJSSASLAuthenticationError,
+} = require('../../errors')
 const { newLogger } = require('testHelpers')
 
 const refusal = new Error('the caller stopped waiting')
+
+/**
+ * @param {Error} cause what the setup retries ended on
+ * @returns {Error} the non-retriable error a broker's setup reports once its retries are spent
+ */
+const retriesSpent = (cause) =>
+  new KafkaJSNumberOfRetriesExceeded(cause, { retryCount: 5, retryTime: 100 })
+
+/** Both orders in which a pass over brokers 1 and 2 can try them. */
+const TRY_ORDERS = [
+  ['1', '2'],
+  ['2', '1'],
+]
 
 /** @returns {BrokerPool} a pool that dials nothing: every broker below is a double */
 const newPool = () =>
@@ -225,5 +249,124 @@ describe('BrokerPool > discoverOnce', () => {
       expect(bailed.cause).toBe('boom')
       expect(pool.findBroker).toHaveBeenCalledTimes(1)
     })
+  })
+
+  describe('over two ordinary brokers, one of which fails', () => {
+    const ordinary = { versions: { double: 'ordinary' } }
+
+    /**
+     * A pool of brokers 1 and 2 tried in the given order.
+     * @param {string[]} order the order the pass tries them in
+     * @param {(nodeId: string) => object} lookup what the lookup of a broker returns or throws
+     * @returns {BrokerPool}
+     */
+    const pairPool = (order, lookup) => {
+      mockTryOrder.mockImplementation(() => order)
+      const pool = newPool()
+      pool.brokers = { 1: {}, 2: {} }
+      pool.findBroker = jest.fn(async ({ nodeId }) => lookup(nodeId))
+      return pool
+    }
+
+    afterEach(() => mockTryOrder.mockImplementation((nodeIds) => nodeIds))
+
+    test.each(TRY_ORDERS)(
+      'skips a broker whose setup ended on a request timeout and connects the other, trying %s then %s',
+      async (...order) => {
+        const slow = retriesSpent(new KafkaJSRequestTimeoutError('ApiVersions timed out'))
+        const pool = pairPool(order, (nodeId) => {
+          if (nodeId === '1') throw slow
+          return ordinary
+        })
+        const bail = newBail()
+
+        await expect(pool.discoverOnce(bail)).resolves.toBe(ordinary)
+
+        expect(bail).not.toHaveBeenCalled()
+        expect(pool.versions).toBe(ordinary.versions)
+      }
+    )
+
+    test.each(TRY_ORDERS)(
+      'skips a broker that left the table during the pass and connects the other, trying %s then %s',
+      async (...order) => {
+        const pool = pairPool(order, (nodeId) => {
+          if (nodeId === '1') throw new KafkaJSBrokerNotFound('Broker 1 not found')
+          return ordinary
+        })
+
+        await expect(pool.discoverOnce(newBail())).resolves.toBe(ordinary)
+      }
+    )
+
+    test('goes on to the bootstrap broker when the only broker left the table during the pass', async () => {
+      const pool = tablePool(
+        jest.fn(async () => {
+          pool.brokers = {}
+          throw new KafkaJSBrokerNotFound('Broker 1 not found')
+        })
+      )
+      const seed = { ...bootstrapBroker(), isConnected: () => false }
+      pool.seedBroker = seed
+
+      await expect(pool.discoverOnce(newBail())).resolves.toBe(seed)
+
+      expect(seed.connect).toHaveBeenCalledTimes(1)
+    })
+
+    test.each([
+      [
+        'rejected credentials',
+        () => new KafkaJSSASLAuthenticationError('SASL authentication failed'),
+      ],
+      [
+        'a failed OAUTHBEARER token provider, as the retries ended on it',
+        () => retriesSpent(new KafkaJSOAuthBearerProviderError('the token provider failed')),
+      ],
+    ])('stops the pass with %s and tries no other broker', async (_, make) => {
+      const failure = make()
+      const pool = pairPool(['1', '2'], (nodeId) => {
+        if (nodeId === '1') throw failure
+        return ordinary
+      })
+      const bail = newBail()
+
+      const result = await pool.discoverOnce(bail).catch((error) => ({ thrown: error }))
+
+      expect(result.bailed ?? result.thrown).toBe(failure)
+      expect(pool.findBroker).toHaveBeenCalledTimes(1)
+    })
+
+    test.each(TRY_ORDERS)(
+      'reports the same retriable connection failure when the other failure is not retriable, trying %s then %s',
+      async (...order) => {
+        const refused = new KafkaJSConnectionError('connection refused')
+        const slow = retriesSpent(new KafkaJSRequestTimeoutError('ApiVersions timed out'))
+        const pool = pairPool(order, (nodeId) => {
+          throw nodeId === '1' ? refused : slow
+        })
+        const bail = newBail()
+
+        await expect(pool.discoverOnce(bail)).rejects.toBe(refused)
+
+        expect(bail).not.toHaveBeenCalled()
+        expect(pool.findBroker).toHaveBeenCalledTimes(2)
+      }
+    )
+
+    test.each(TRY_ORDERS)(
+      'reports a retriable failure over a non-retriable one, trying %s then %s',
+      async (...order) => {
+        const answered = Object.assign(new Error('broker answered with an error'), {
+          retriable: true,
+        })
+        const fatal = new KafkaJSNonRetriableError('broker setup cannot succeed')
+        const pool = pairPool(order, (nodeId) => {
+          throw nodeId === '1' ? answered : fatal
+        })
+
+        await expect(pool.discoverOnce(newBail())).rejects.toBe(answered)
+      }
+    )
   })
 })

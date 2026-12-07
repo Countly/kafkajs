@@ -116,6 +116,15 @@ const isAuthenticationFailure = (error) => {
   return false
 }
 
+/**
+ * Whether a skipped failure lets an emptied broker table go on to the bootstrap broker in the same
+ * attempt: the broker could not be connected, or it left the table during the pass.
+ * @param {Error} failure
+ * @returns {boolean}
+ */
+const isSeedFallback = (failure) =>
+  isConnectionFailure(failure) || failure.name === 'KafkaJSBrokerNotFound'
+
 /** @type {WeakMap<object[], Map<string, object>>} see `BrokerPool.topicRowsByName` */
 const topicRowIndexes = new WeakMap()
 
@@ -1116,14 +1125,19 @@ module.exports = class BrokerPool {
 
   /**
    * One attempt of `discoverOnce` over the ordinary table: tries the brokers in shuffled order and
-   * resolves with the first that connects. Only a connection failure moves on to the next broker,
-   * as the seed rotation does; any other failure (authentication, for one) is not one broker's
-   * alone, so it ends the attempt at once.
+   * resolves with the first that connects. A broker that fails to connect is logged and skipped,
+   * whatever the failure, except a credentials failure (`isAuthenticationFailure`): a rejected
+   * credential or a failed token provider is this client's, not one broker's, so it ends the
+   * attempt with that error. A broker another caller connected meanwhile is returned as it is.
+   *
+   * When every broker failed, the attempt ends with one failure that does not depend on the
+   * shuffle: a retriable one, a connection failure first, else the first.
    *
    * Trigger (c) lives here: when every broker of the pass was unreachable (`isBrokerUnreachable`)
    * and `shouldRebootstrapOnAllBrokersUnavailable` allows it, the pass rebootstraps. Once the table
-   * is empty, by this rebootstrap or by another one, the same attempt goes on to the bootstrap
-   * broker; a Metadata image published meanwhile leaves the failure for the next attempt.
+   * is empty, by this rebootstrap or by another one, and a broker failed to connect or left the
+   * table, the same attempt goes on to the bootstrap broker, also after a rebootstrap that failed
+   * retriably; a Metadata image published meanwhile leaves the failure for the next attempt.
    * @private
    * @param {Function} bail the retrier's bail
    * @param {object} attempt
@@ -1135,7 +1149,7 @@ module.exports = class BrokerPool {
    * @param {number} attempt.retryCount
    * @param {number} attempt.retryTime
    * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
-   * @throws {Error} the last failure, or a failed rebootstrap, when it is retriable
+   * @throws {Error} the chosen failure, or a failed rebootstrap, when it is retriable
    */
   async connectOrdinary(bail, attempt) {
     const { fence, guard, preDialGuard, preDialCancel, retryCount, retryTime } = attempt
@@ -1148,8 +1162,8 @@ module.exports = class BrokerPool {
       recoveries: this.recoveries,
       publications: this.metadataPublications,
     }
-    let failure = null
-    let unreachable = true
+    const failures = []
+    let credentialsFailure = null
     for (const nodeId of pass.nodeIds) {
       try {
         const broker = await this.findBroker({ nodeId, fence, ...preDial })
@@ -1162,20 +1176,38 @@ module.exports = class BrokerPool {
         checked(null)
         const refusal = evaluateGuard(guard)
         if (refusal) return bail(refusal)
-        failure = isNativeError(caught)
+        const failed = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (!isBrokerUnreachable(failure)) unreachable = false
-        if (!isConnectionFailure(failure) && !isIllegalSaslState(failure)) break
+        failures.push(failed)
+        try {
+          this.logger.error(`Failed to connect to a known broker: ${describeThrown(failed)}`, {
+            nodeId,
+            retryCount,
+            retryTime,
+          })
+        } catch {}
+        if (isAuthenticationFailure(failed)) {
+          credentialsFailure = failed
+          break
+        }
       }
     }
-    try {
-      this.logger.error(`Failed to connect to a known broker: ${describeThrown(failure)}`, {
-        retryCount,
-        retryTime,
-      })
-    } catch {}
-    if (unreachable && this.shouldRebootstrapOnAllBrokersUnavailable(pass)) {
+    if (credentialsFailure) return this.settleFailure(bail, credentialsFailure)
+
+    const connected = this.connectedBroker()
+    if (connected && (connected !== this.seedBroker || keys(this.brokers).length === 0)) {
+      const refusal = evaluateGuard(guard)
+      if (refusal) return bail(refusal)
+      this.versions = connected.versions
+      return connected
+    }
+
+    let outcome = this.chooseFailure(failures)
+    if (
+      failures.every(isBrokerUnreachable) &&
+      this.shouldRebootstrapOnAllBrokersUnavailable(pass)
+    ) {
       const recovery = await this.rebootstrap('all-brokers-unavailable', { fence }).then(
         () => null,
         (error) => ({ error })
@@ -1185,13 +1217,37 @@ module.exports = class BrokerPool {
       const refusal = evaluateGuard(guard)
       if (refusal) return bail(refusal)
       if (recovery) {
-        if (describeThrown(recovery.error, 'retriable') === 'true') throw recovery.error
-        return bail(recovery.error)
+        if (describeThrown(recovery.error, 'retriable') !== 'true') return bail(recovery.error)
+        outcome = recovery.error
       }
     }
-    if (isConnectionFailure(failure) && keys(this.brokers).length === 0) {
+    if (failures.some(isSeedFallback) && keys(this.brokers).length === 0) {
       return this.connectBootstrap(bail, attempt)
     }
+    return this.settleFailure(bail, outcome)
+  }
+
+  /**
+   * The failure a pass that skipped every broker reports, the same whatever the shuffle order: a
+   * retriable one, a connection failure first, else the first failure.
+   * @private
+   * @param {Error[]} failures one per broker tried, in the order tried
+   * @returns {Error}
+   */
+  chooseFailure(failures) {
+    const retriable = failures.filter((failure) => describeThrown(failure, 'retriable') === 'true')
+    return retriable.find(isConnectionFailure) ?? retriable[0] ?? failures[0]
+  }
+
+  /**
+   * Ends an attempt with a failure: thrown for the retrier when retriable, else bailed as it is.
+   * @private
+   * @param {Function} bail the retrier's bail
+   * @param {Error} failure
+   * @returns {undefined} after `bail`
+   * @throws {Error} `failure` when it is retriable
+   */
+  settleFailure(bail, failure) {
     if (describeThrown(failure, 'retriable') === 'true') throw failure
     return bail(failure)
   }
@@ -1295,10 +1351,10 @@ module.exports = class BrokerPool {
    * `findConnectedBroker()` is called **inside** the retry callback: a rebootstrap partway
    * through this method (trigger (c), fired by the discovery pass `findConnectedBroker()` runs,
    * or a concurrent direct `rebootstrap()` call) retires the broker table and the bootstrap
-   * broker, so re-resolving on every iteration is what keeps an attempt from calling a retired object. A
-   * rebootstrap during the first selection lets the request
-   * go to a current broker; once a request was sent, a rebootstrap stops the refresh, which
-   * rejects as retriable instead of trying again. `findConnectedBroker()`'s own throw is `bail()`ed
+   * broker, so re-resolving on every iteration is what keeps an attempt from calling a retired
+   * object. A rebootstrap during the first selection lets the request go to a current broker; once
+   * a request was sent, a rebootstrap stops the refresh, which rejects as retriable instead of
+   * trying again. `findConnectedBroker()`'s own throw is `bail()`ed
    * immediately rather than left for the retrier to reclassify - the retrier's generic
    * catch-and-wrap would otherwise turn e.g. a `KafkaJSSASLAuthenticationError` into a
    * `KafkaJSNonRetriableError` and replace its `retryCount`/`retryTime`, breaking callers (the
@@ -2096,8 +2152,9 @@ module.exports = class BrokerPool {
    * Gate for trigger (c) (KIP-899's "all brokers unavailable"), asked once every broker of a
    * discovery pass was unreachable. True only when the strategy allows it, the pass had brokers to
    * exhaust, a Metadata success since the last rebootstrap armed it, and the pass is still current:
-   * no rebootstrap, no published Metadata image and no connected broker since it began. A pass
-   * that outlived a recovery must not tear down the healthy table that recovery built.
+   * no rebootstrap and no published Metadata image since it began, and no connected broker now,
+   * at the end of the pass. A pass that outlived a recovery must not tear down the healthy table
+   * that recovery built.
    *
    * The arm is a deliberate difference from the Java client, which rebootstraps whenever no broker
    * is available or connecting: here a cluster that stays unreachable costs one rebootstrap per

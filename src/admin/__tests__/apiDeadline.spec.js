@@ -264,15 +264,12 @@ describe('admin invocation deadlines', () => {
       .fn()
       .mockImplementationOnce(() => first.promise)
       .mockResolvedValue({})
-    pool.shouldRebootstrapOnAllBrokersUnavailable = () => false
-    pool.connect = jest.fn()
     const result = observe(runWithDeadline('selection', 5, () => pool.findConnectedBroker()))
     await jest.advanceTimersByTimeAsync(5)
-    first.reject(new Error('first broker failed'))
+    first.reject(new KafkaJSConnectionError('first broker failed'))
     await flush()
     expect(result.error).toBeInstanceOf(KafkaJSTimeout)
     expect(pool.findBroker).toHaveBeenCalledTimes(1)
-    expect(pool.connect).not.toHaveBeenCalled()
   })
 
   it('the real metadata pool coalesces callers and stops retrying after its final waiter', async () => {
@@ -673,7 +670,6 @@ describe('recovery and cleanup enrollment', () => {
       throw new KafkaJSConnectionError('unavailable')
     })
     pool.shouldRebootstrapOnAllBrokersUnavailable = () => true
-    pool.connect = jest.fn(async () => {})
     return { pool, gate, old, replacement, unused }
   }
 
@@ -770,7 +766,6 @@ describe('recovery and cleanup enrollment', () => {
     expect(pool.seedBroker).toBe(old)
     expect(pool.closePool).toHaveBeenCalledWith(unused)
     expect(pool.createBroker).not.toHaveBeenCalled()
-    expect(pool.connect).not.toHaveBeenCalled()
     expect(jest.getTimerCount()).toBe(0)
   })
 
