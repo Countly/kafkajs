@@ -8,7 +8,7 @@
 name: Exit gate
 # A dispatch is named by its selection, so a full run can be told apart from a run of named checks;
 # other events keep their default name.
-run-name: ${{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}
+run-name: "${{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}"
 on:
   workflow_dispatch:
     inputs:
