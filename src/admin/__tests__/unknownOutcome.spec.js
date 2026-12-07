@@ -102,6 +102,11 @@ it('a DeleteGroups answer permits a resend only of the groups its coordinator is
   expect(resendable(apiKeys.DeleteGroups, rows(['a', 0], ['e', 69]))).toBeNull()
 })
 
+it('a DeleteGroups group id that is not a string makes the request unnamed', () => {
+  expect(items('DeleteGroups', ['g', 7])).toBeNull()
+  expect(items('DeleteGroups', [null])).toBeNull()
+})
+
 it('a DeleteGroups group id with a lone surrogate is named as the broker echoes it', () => {
   const [named] = items('DeleteGroups', ['\ud800'])
   expect(named).toBe('�')
