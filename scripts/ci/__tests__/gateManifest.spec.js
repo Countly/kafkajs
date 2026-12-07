@@ -209,13 +209,23 @@ describe('exit gate manifest', () => {
       repo = null
     })
 
+    /** A `gh` stand-in that logs its arguments and answers `pr list` with `$STUB_PR`. */
+    const FAKE_GH = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$GH_LOG"
+printf '%s' "$STUB_PR"
+`
+    /** The `gh` calls of the last `scope` run, one argument string each. */
+    let ghCalls
+
     /**
      * Runs the plan job's scope step in a repository whose last commit changes `files`.
      * @param {object} env event variables
      * @param {string[]} files paths the last commit adds
+     * @param {string} [pr] the number of the open pull request `gh pr list` finds, if any
      * @returns {object} the step outputs
      */
-    const scope = (env, files) => {
+    const scope = (env, files, pr = '') => {
+      if (repo) fs.rmSync(repo, { recursive: true, force: true })
       repo = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-scope-'))
       const git = (...args) =>
         execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
@@ -233,18 +243,28 @@ describe('exit gate manifest', () => {
       git('add', '.')
       git('commit', '--quiet', '-m', 'change')
       const output = path.join(repo, 'output')
+      const bin = path.join(repo, '.bin')
+      const log = path.join(repo, 'gh.log')
+      fs.mkdirSync(bin)
+      fs.writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 })
+      fs.writeFileSync(log, '')
       const step = jobs.plan.steps.find(({ id }) => id === 'scope')
       execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
         cwd: repo,
         env: {
-          PATH: process.env.PATH,
+          PATH: `${bin}:${process.env.PATH}`,
           HOME: process.env.HOME,
           GITHUB_OUTPUT: output,
+          GITHUB_REPOSITORY: 'owner/repo',
+          GITHUB_REF_TYPE: 'branch',
+          GH_LOG: log,
+          STUB_PR: pr,
           DRAFT: 'false',
           ONLY_INPUT: '',
           ...env,
         },
       })
+      ghCalls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean)
       return Object.fromEntries(
         fs
           .readFileSync(output, 'utf8')
@@ -295,19 +315,55 @@ describe('exit gate manifest', () => {
       ).toEqual({ only: 'unit', skip: '', run: 'true', telemetry: 'true' })
     })
 
-    test('a full dispatch on master or the integration branch leaves the decoder rows to the drift workflow', () => {
+    test('a full dispatch on a base branch or a tag leaves the decoder rows to the drift workflow', () => {
       const full = { only: '', skip: 'decoder-count-performance', run: 'true', telemetry: 'true' }
-      for (const branch of ['master', 'p11/int']) {
-        const dispatch = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_NAME: branch }
-        expect(scope(dispatch, ['docs/x.md'])).toEqual(full)
+      const refs = [
+        ['branch', 'master'],
+        ['branch', 'p11/int'],
+        ['tag', 'v3.0.0-rc.1'],
+      ]
+      for (const [type, name] of refs) {
+        const dispatch = {
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          GITHUB_REF_TYPE: type,
+          GITHUB_REF_NAME: name,
+        }
+        expect(scope(dispatch, ['docs/x.md'], '12')).toEqual(full)
+        expect(ghCalls).toEqual([])
+        expect(scope({ ...dispatch, ONLY_INPUT: ' , ' }, ['docs/x.md'])).toEqual({
+          ...full,
+          only: ' , ',
+        })
         expect(scope({ ...dispatch, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
           ...full,
           only: 'unit',
           skip: '',
         })
       }
+    })
+
+    test('a full dispatch on a branch plans the decoder rows only when it has an open pull request', () => {
+      const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
       const feature = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_NAME: 'feature' }
-      expect(scope(feature, ['docs/x.md'])).toEqual({ ...full, skip: '' })
+      expect(scope(feature, ['docs/x.md'], '12')).toEqual(full)
+      expect(ghCalls).toEqual([
+        expect.stringMatching(/^pr list --repo owner\/repo --head feature --state open /),
+      ])
+      expect(scope(feature, ['docs/x.md'])).toEqual({
+        ...full,
+        skip: 'decoder-count-performance',
+      })
+      expect(scope({ ...feature, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
+        ...full,
+        only: 'unit',
+      })
+      expect(ghCalls).toEqual([])
+    })
+
+    test('the scope step reads pull requests with a token that may', () => {
+      const step = jobs.plan.steps.find(({ id }) => id === 'scope')
+      expect(step.env.GH_TOKEN).toBe('$' + '{{ github.token }}')
+      expect(jobs.plan.permissions).toEqual({ contents: 'read', 'pull-requests': 'read' })
     })
 
     test('a dispatch is named by its selection, so a full run reads as "Exit gate: full"', () => {

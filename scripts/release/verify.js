@@ -89,6 +89,8 @@ const COMPARATOR = /^(>=|<=|>|<|=)?(.+)$/
 const GATE_WORKFLOW = 'gate.yml'
 /** The run name `gate.yml` gives a dispatch with an empty `only`, the one selection of every check. */
 const FULL_GATE_TITLE = 'Exit gate: full'
+/** Run conclusions that make a run red; a cancelled run decided nothing. */
+const RED = ['failure', 'timed_out']
 /** The gate artifact that holds a run's coverage measurement and verdict. */
 const COVERAGE_ARTIFACT = 'gate-evidence-coverage-frozen'
 const COVERAGE_MEASURE_FILE = 'coverage-ratchet.json'
@@ -330,9 +332,11 @@ const verifyCoverageEvidence = async ({ sha, gateWorkflow, listRuns, readEvidenc
 }
 
 /**
- * Rule 13: the newest full `gate.yml` dispatch (run name `Exit gate: full`, so `only` was empty) for the
- * tagged commit completed successfully on its first attempt. A run of named checks, a push or pull
- * request run, or a run green only after a rerun never counts; a missing run fails.
+ * Rule 13: no full `gate.yml` dispatch (run name `Exit gate: full`, so `only` was empty) for the tagged
+ * commit ended red (`failure` or `timed_out`, a cancelled run does not count), and the newest one
+ * completed successfully on its first attempt. A red full run is a barrier a later green run does not
+ * lift: a failing check is fixed in a new commit. A run of named checks, a push or pull request run, or
+ * a run green only after a rerun never counts; a missing run fails.
  * @param {object} input
  * @param {string} input.sha the tagged commit
  * @param {ListRuns} input.listRuns
@@ -347,6 +351,16 @@ const verifyFullGate = async ({ sha, listRuns }) => {
   const newest = newestRun(full, 13)
   if (!newest) {
     fail(13, `no full ${GATE_WORKFLOW} dispatch ("${FULL_GATE_TITLE}") for commit ${sha}`)
+  }
+  const red = newestRun(
+    full.filter(({ status, conclusion }) => status === 'completed' && RED.includes(conclusion)),
+    13
+  )
+  if (red) {
+    fail(
+      13,
+      `the full ${GATE_WORKFLOW} run ${red.id} ended ${red.conclusion} on commit ${sha}; a red full run is not replaced by a later run, fix it in a new commit`
+    )
   }
   if (!succeeded(newest)) {
     fail(

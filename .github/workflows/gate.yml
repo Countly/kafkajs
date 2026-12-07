@@ -48,6 +48,9 @@ jobs:
   plan:
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       decoder: ${{ steps.plan.outputs.decoder }}
@@ -62,12 +65,14 @@ jobs:
           node-version: 26
       # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
       # push to a branch other than master runs coverage-frozen alone; a push skips the decoder rows;
-      # telemetry runs only with the full gate or a dispatch. A full dispatch on master or the
-      # integration branch skips the decoder rows, which decoder-drift.yml judges there.
+      # telemetry runs only with the full gate or a dispatch. A full dispatch on a ref with no pull
+      # request base (a base branch, a tag, a branch without an open pull request) skips the decoder
+      # rows, which decoder-drift.yml judges there.
       - id: scope
         env:
           DRAFT: ${{ github.event.pull_request.draft == true }}
           ONLY_INPUT: ${{ inputs.only }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           only=''
           skip=''
@@ -76,7 +81,14 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch)
               only="$ONLY_INPUT"
-              case "$GITHUB_REF_NAME" in master|p11/int) [ -n "$only" ] || skip=decoder-count-performance ;; esac
+              if [ -z "${only//[[:space:],]/}" ]; then
+                pr=''
+                case "$GITHUB_REF_TYPE:$GITHUB_REF_NAME" in
+                  tag:*|*:master|*:p11/int) ;;
+                  *) pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')" || exit 1 ;;
+                esac
+                [ -n "$pr" ] || skip=decoder-count-performance
+              fi
               ;;
             push)
               skip=decoder-count-performance

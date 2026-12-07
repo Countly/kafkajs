@@ -679,9 +679,7 @@ describe('full gate evidence', () => {
   })
 
   test.each([
-    ['completed', 'failure'],
     ['completed', 'cancelled'],
-    ['completed', 'timed_out'],
     ['in_progress', null],
   ])('rejects a newest full run that is %s/%s', async (status, conclusion) => {
     const newest = at(12, {
@@ -706,15 +704,46 @@ describe('full gate evidence', () => {
     )
   })
 
-  test('the newest full run decides, and an unreadable timestamp fails rule 13', async () => {
-    const red = at(9, {
+  test.each(['failure', 'timed_out'])(
+    'a full run that ended %s is a barrier, whether it is the newest or an older one',
+    async (conclusion) => {
+      const red = at(9, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, conclusion })
+      const later = at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE })
+      const message = new RegExp(`run ${red.id} ended ${conclusion} on commit ${SHA}.*new commit`)
+      await expectRule(checkFullGate([later, red]), 13, message)
+      await expectRule(checkFullGate([red]), 13, message)
+      const newest = at(12, {
+        event: 'workflow_dispatch',
+        display_title: FULL_GATE_TITLE,
+        conclusion,
+      })
+      await expectRule(checkFullGate([later, newest]), 13, new RegExp(`run ${newest.id} ended`))
+    }
+  )
+
+  test('a cancelled or running run before a green one is no barrier, and an unreadable timestamp fails rule 13', async () => {
+    const stopped = at(9, {
       event: 'workflow_dispatch',
       display_title: FULL_GATE_TITLE,
-      conclusion: 'failure',
+      conclusion: 'cancelled',
+    })
+    const running = at(10, {
+      event: 'workflow_dispatch',
+      display_title: FULL_GATE_TITLE,
+      status: 'in_progress',
+      conclusion: null,
     })
     const green = at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE })
-    await expect(checkFullGate([green, red])).resolves.toBeUndefined()
+    await expect(checkFullGate([green, stopped, running])).resolves.toBeUndefined()
     await expectRule(checkFullGate([fullGateRun({ created_at: 'soon' })]), 13, /created_at/)
+  })
+
+  test('a red run of another commit or of named checks is no barrier', async () => {
+    const others = [
+      fullGateRun({ head_sha: OTHER_SHA, conclusion: 'failure' }),
+      fullGateRun({ display_title: 'Exit gate: only unit', conclusion: 'failure' }),
+    ]
+    await expect(checkFullGate([fullGateRun(), ...others])).resolves.toBeUndefined()
   })
 })
 
@@ -1304,6 +1333,15 @@ describe('main', () => {
       (sha) => [fullGateRun({ head_sha: sha, display_title: 'Exit gate: only unit' })],
       (sha) => [fullGateRun({ head_sha: sha, conclusion: 'failure' })],
       (sha) => [fullGateRun({ head_sha: sha, run_attempt: 2 })],
+      (sha) => [
+        at(9, {
+          event: 'workflow_dispatch',
+          display_title: FULL_GATE_TITLE,
+          head_sha: sha,
+          conclusion: 'failure',
+        }),
+        at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, head_sha: sha }),
+      ],
     ]
     for (const fullGate of cases) {
       globalThis.fetch.mockImplementation(fakeGitHub({ fullGate }))

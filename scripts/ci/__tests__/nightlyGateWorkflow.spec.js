@@ -89,8 +89,8 @@ describe('nightly full gate workflow', () => {
 
   test('grants nothing at the top and only what each job needs', () => {
     expect(nightly.permissions).toEqual({})
-    expect(nightly.jobs.dispatch.permissions).toEqual({ actions: 'write' })
-    expect(nightly.jobs.track.permissions).toEqual({ issues: 'write' })
+    expect(nightly.jobs.dispatch.permissions).toEqual({ actions: 'write', contents: 'read' })
+    expect(nightly.jobs.track.permissions).toEqual({ actions: 'read', issues: 'write' })
     expect(nightly.jobs.dispatch.concurrency['cancel-in-progress']).toBe(false)
   })
 
@@ -119,14 +119,15 @@ describe('nightly full gate workflow', () => {
       ['still running', fullRun({ status: 'in_progress', conclusion: null })],
       ['queued', fullRun({ status: 'queued', conclusion: null })],
       ['green on its first attempt', fullRun()],
+      ['red', fullRun({ conclusion: 'failure' })],
+      ['timed out', fullRun({ conclusion: 'timed_out' })],
     ])('skips a head whose full run is %s', (_label, run) => {
       expect(
-        runStep('dispatch', { runs: [fullRun({ conclusion: 'failure' }), run] })
+        runStep('dispatch', { runs: [fullRun({ conclusion: 'cancelled' }), run] })
       ).not.toContain(DISPATCH)
     })
 
     test.each([
-      ['red', fullRun({ conclusion: 'failure' })],
       ['green only after a rerun', fullRun({ run_attempt: 2 })],
       ['a run of named checks', fullRun({ display_title: 'Exit gate: only unit' })],
       ['cancelled', fullRun({ conclusion: 'cancelled' })],
@@ -166,6 +167,17 @@ describe('nightly full gate workflow', () => {
     test('a first-attempt green full run closes the open issue', () => {
       const calls = runStep('track', { issues: OPEN, env: ended('success') })
       expect(calls).toContainEqual(expect.stringMatching(/^issue close 41 --comment /))
+    })
+
+    test('a first-attempt green full run on a commit that also has a red full run leaves the issue open', () => {
+      const runs = [fullRun(), fullRun({ conclusion: 'failure' })]
+      const calls = runStep('track', { issues: OPEN, runs, env: ended('success') })
+      expect(calls).toContainEqual(
+        expect.stringContaining(
+          `actions/workflows/gate.yml/runs?event=workflow_dispatch&head_sha=${HEAD}`
+        )
+      )
+      expect(calls.filter((call) => call.startsWith('issue close'))).toEqual([])
     })
 
     test.each([
