@@ -14,7 +14,8 @@ const BRANCH = nightly.env.INTEGRATION_BRANCH
 
 /**
  * A `gh` stand-in: it logs its arguments and answers `api .../git/ref/...`, `api .../runs...`,
- * `api .../runs/<id>/attempts/<n>` (file `attempt-<id>-attempts-<n>.json`) and `issue list` from
+ * `api .../runs/<id>/attempts/<n>` (file `attempt-<id>-attempts-<n>.json`, keyed from the path
+ * argument) and `issue list` from
  * fixture files, applying the real `--jq` filter with jq.
  */
 const FAKE_GH = `#!/usr/bin/env bash
@@ -25,8 +26,7 @@ for arg in "$@"; do [ "$prev" = --jq ] && filter="$arg"; prev="$arg"; done
 case "$*" in
   *git/ref/*) fixture="$FIXTURES/ref.json" ;;
   *actions/runs/*/attempts/*)
-    key="\${*##*actions/runs/}"
-    key="\${key%% *}"
+    key="\${2#*actions/runs/}"
     fixture="$FIXTURES/attempt-\${key//\\//-}.json" ;;
   *actions/workflows/*) fixture="$FIXTURES/runs.json" ;;
   'issue list'*) fixture="$FIXTURES/issues.json" ;;
