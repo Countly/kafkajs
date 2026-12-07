@@ -1494,8 +1494,9 @@ now logged.
   partition back to an older leader, which replied `NOT_LEADER_OR_FOLLOWER`. The client now keeps the
   highest leader epoch it has seen for a partition and ignores a lower one, as the Java client does.
   When such an answer does not name the leader the client knows, the partition has no leader until
-  the next answer at that epoch or later: requests for it fail with the retriable
-  `LEADER_NOT_AVAILABLE` and are retried after a refresh. An answer that names no broker changes no
+  the next answer at that epoch or later: produce and admin requests for it fail with the retriable
+  `LEADER_NOT_AVAILABLE` and are retried after a refresh, and a consumer skips the partition until a
+  refresh names its leader. An answer that names no broker changes no
   leader, and a recreated topic (a new topic id) starts again from the answer's epochs.
   *What to do:* nothing; a retry policy that treats `LEADER_NOT_AVAILABLE` as retriable, the default,
   covers it.
