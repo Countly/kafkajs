@@ -140,6 +140,77 @@ describe('Consumer > FetchManager stop', () => {
     await expect(manager.stop()).resolves.toBeUndefined()
     await expect(started).resolves.toBeUndefined()
   })
+
+  it('logs a fetcher that fails to stop after another fetcher failed, and still rethrows the first failure', async () => {
+    const boom = new Error('boom')
+    const debug = jest.fn()
+    const logger = { namespace: () => logger, debug, info: jest.fn(), warn: jest.fn() }
+    let failFirst
+    const gate = new Promise((resolve) => (failFirst = resolve))
+    const manager = createFetchManager({
+      logger,
+      getNodeIds: () => [1, 2],
+      fetch: async (nodeId) => {
+        if (nodeId === 1) {
+          await gate
+          throw boom
+        }
+        await sleep(1)
+        return []
+      },
+      handler: async () => {},
+    })
+
+    const started = manager.start()
+    const survivor = manager.getFetchers()[1]
+    const realStop = survivor.stop.bind(survivor)
+    survivor.stop = async () => {
+      await realStop()
+      throw new Error('stop failed')
+    }
+    failFirst()
+
+    await expect(started).rejects.toBe(boom)
+    await waitFor(
+      () =>
+        debug.mock.calls.some(
+          ([message, extra]) =>
+            message === 'Error while stopping fetchers' && extra.error === 'stop failed'
+        ),
+      {
+        ignoreTimeout: false,
+        maxWait: 5000,
+        timeoutMessage: 'the failed stop was never logged',
+      }
+    )
+  })
+
+  it('replaces a fetcher whose node left for a different node of the same count', async () => {
+    let nodeIds = [1, 2]
+    const asked = new Set()
+    const manager = createFetchManager({
+      logger: newLogger(),
+      getNodeIds: () => nodeIds,
+      fetch: async (nodeId) => {
+        asked.add(nodeId)
+        if (nodeId === 1) nodeIds = [1, 3]
+        await sleep(1)
+        return []
+      },
+      handler: async () => {},
+    })
+
+    const started = manager.start()
+    await waitFor(() => asked.has(3), {
+      ignoreTimeout: false,
+      maxWait: 5000,
+      timeoutMessage: 'the fetcher of the replacing node never fetched',
+    })
+
+    expect(manager.getFetchers()).toHaveLength(2)
+    await manager.stop()
+    await started
+  })
 })
 
 describe('Consumer > the fetch layer follows a changed assignment without a restart', () => {
