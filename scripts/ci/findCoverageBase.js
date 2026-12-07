@@ -12,7 +12,11 @@
  * fails on a base that is only minutes from being ready. The wait stops at a bound that leaves the
  * job a margin before its time limit; the missing-base problem then names the unfinished run.
  *
- * The base commit is exported as `COVERAGE_BASE` and an unfinished base run as
+ * A download that fails for a reason other than "the run has no such artifact" (HTTP 5xx, network,
+ * rate limit) is retried with a growing delay; when it still fails the verdict says the evidence
+ * could not be downloaded, with the error, rather than that no measurement exists.
+ *
+ * The base commit is exported as `COVERAGE_BASE` and an unfinished base run or a failed download as
  * `COVERAGE_BASE_NOTE`; the downloaded evidence lands under `$RUNNER_TEMP/coverage-base/<run id>`.
  *
  * Usage: node scripts/ci/findCoverageBase.js (reads the GitHub Actions environment, plus
@@ -32,6 +36,15 @@ const POLL_MS = 60 * 1000
 const MAX_WAIT_MS = 30 * 60 * 1000
 /** Time the job keeps before its limit when the wait ends, for judging and uploading. */
 const MARGIN_MS = 10 * 60 * 1000
+/** Tries per evidence download; the delay before try n + 1 is `DOWNLOAD_BACKOFF_MS * 2 ** (n - 1)`. */
+const DOWNLOAD_ATTEMPTS = 4
+const DOWNLOAD_BACKOFF_MS = 5 * 1000
+/** Longest error text a note carries. */
+const MAX_ERROR_CHARS = 300
+
+/** What `gh run download` prints when the run has no usable artifact of that name. */
+const NO_ARTIFACT =
+  /no valid artifacts found to download|no artifact matches any of the names or patterns provided/
 
 /** `gh api --jq` programs that print one tab-separated row per run or job. */
 const RUNS_JQ = String.raw`.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.id)\t\(.head_branch)\t\(.status)"`
@@ -60,6 +73,16 @@ const rows = (text) =>
     .map((line) => line.split('\t'))
 
 /**
+ * @param {Error & {stderr?: string | Buffer}} error a failed command
+ * @returns {string} its error text on one line, so it can be exported to the environment file
+ */
+const errorText = (error) =>
+  String(error.stderr || error.message)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_ERROR_CHARS)
+
+/**
  * Resolves the base commit of a gate run and waits for the base run's `coverage-frozen` evidence.
  * All `git` and `gh` access goes through the injected `exec`, and all waiting through `sleep` and
  * `now`, so the whole wait runs on a fake clock in tests.
@@ -75,6 +98,8 @@ class CoverageBaseFinder {
     this.capMinutes = capMinutes
     this.log = log
     this.repo = env.GITHUB_REPOSITORY
+    /** @type {Map<string, string>} run id to the error of its failed evidence download */
+    this.downloadFailures = new Map()
   }
 
   /**
@@ -150,32 +175,49 @@ class CoverageBaseFinder {
    * @param {string} branch base branch
    * @param {string} dir directory holding one subdirectory per run
    * @param {Set<string>} fetched ids already downloaded
-   * @returns {string[]} ids of the candidates that are still pending
+   * @returns {Promise<string[]>} ids of the candidates that are still pending
    * @throws {Error} when a run or job listing fails
    */
-  poll(base, branch, dir, fetched) {
+  async poll(base, branch, dir, fetched) {
     const pending = []
     for (const run of this.candidates(base, branch)) {
       if (this.isPending(run)) pending.push(run.id)
       else if (!fetched.has(run.id)) {
         fetched.add(run.id)
-        this.download(run.id, dir)
+        await this.download(run.id, dir)
       }
     }
     return pending
   }
 
   /**
-   * Downloads a run's `coverage-frozen` evidence; a run without it is logged and skipped.
+   * Downloads a run's `coverage-frozen` evidence. A run without that artifact is logged and skipped.
+   * Any other failure (HTTP 5xx, network, rate limit) is retried with a doubling delay; when the
+   * last try fails too, the error is kept in `downloadFailures` for the verdict's note.
    * @param {string} id run id
    * @param {string} dir directory holding one subdirectory per run
+   * @returns {Promise<void>}
    */
-  download(id, dir) {
+  async download(id, dir) {
     const target = path.join(dir, id)
-    try {
-      this.gh('run', 'download', id, '--repo', this.repo, '--name', ARTIFACT, '--dir', target)
-    } catch {
-      this.log(`run ${id} has no coverage-frozen evidence`)
+    for (let attempt = 1; ; attempt++) {
+      try {
+        this.gh('run', 'download', id, '--repo', this.repo, '--name', ARTIFACT, '--dir', target)
+        return
+      } catch (error) {
+        const text = errorText(error)
+        if (NO_ARTIFACT.test(text)) {
+          this.log(`run ${id} has no coverage-frozen evidence`)
+          return
+        }
+        if (attempt === DOWNLOAD_ATTEMPTS) {
+          this.downloadFailures.set(id, text)
+          this.log(`the coverage-frozen evidence of run ${id} could not be downloaded (${text})`)
+          return
+        }
+        this.log(`downloading the evidence of run ${id} failed (${text}); retrying`)
+        await this.sleep(DOWNLOAD_BACKOFF_MS * 2 ** (attempt - 1))
+      }
     }
   }
 
@@ -183,7 +225,8 @@ class CoverageBaseFinder {
    * Exports the base commit, then returns once a candidate has a passing measurement, once no
    * candidate can still produce one, or once the wait bound passes.
    * @returns {Promise<{base: string, note: string}>} the base commit, and a note naming the
-   *   unfinished runs when the wait bound passed (empty otherwise)
+   *   unfinished runs when the wait bound passed and the runs whose evidence could not be
+   *   downloaded, when no run gave a passing measurement (empty otherwise)
    * @throws {Error} when the base cannot be resolved, or the runs cannot be listed twice in a row
    *   (a failed listing is retried once, after the poll interval)
    */
@@ -201,7 +244,7 @@ class CoverageBaseFinder {
     for (;;) {
       let pending
       try {
-        pending = this.poll(base, branch, dir, fetched)
+        pending = await this.poll(base, branch, dir, fetched)
         retried = false
       } catch (error) {
         if (retried || deadline - this.now() <= 0) throw error
@@ -210,12 +253,25 @@ class CoverageBaseFinder {
         await this.sleep(Math.min(POLL_MS, deadline - this.now()))
         continue
       }
-      if (pickBase(readCandidates(dir), base) || !pending.length) return { base, note: '' }
+      if (pickBase(readCandidates(dir), base)) return { base, note: '' }
+      if (!pending.length) return { base, note: this.downloadNote() }
       const left = deadline - this.now()
-      if (left <= 0) return { base, note: this.timeoutNote(pending) }
+      if (left <= 0) {
+        const note = [this.timeoutNote(pending), this.downloadNote()].filter(Boolean).join('; ')
+        return { base, note }
+      }
       this.log(`waiting for coverage-frozen of base run ${pending.join(', ')}`)
       await this.sleep(Math.min(POLL_MS, left))
     }
+  }
+
+  /**
+   * @param {string} id run id
+   * @returns {string} the id followed by the run's URL
+   */
+  runLink(id) {
+    const server = this.env.GITHUB_SERVER_URL || 'https://github.com'
+    return `${id} (${server}/${this.repo}/actions/runs/${id})`
   }
 
   /**
@@ -223,9 +279,23 @@ class CoverageBaseFinder {
    * @returns {string} the sentence the verdict reports
    */
   timeoutNote(ids) {
-    const server = this.env.GITHUB_SERVER_URL || 'https://github.com'
-    const runs = ids.map((id) => `${id} (${server}/${this.repo}/actions/runs/${id})`)
+    const runs = ids.map((id) => this.runLink(id))
     return `the base run ${runs.join(', ')} did not finish in time; rerun this check once it has`
+  }
+
+  /**
+   * @returns {string} the sentence the verdict reports for base runs whose evidence exists but
+   *   could not be downloaded (empty when every download succeeded or the run had no artifact)
+   */
+  downloadNote() {
+    return [...this.downloadFailures]
+      .map(
+        ([id, text]) =>
+          `the evidence of base run ${this.runLink(id)} could not be downloaded after ` +
+          `${DOWNLOAD_ATTEMPTS} attempts (${text}), so its measurement is unknown, not missing; ` +
+          'rerun this check'
+      )
+      .join('; ')
   }
 }
 
@@ -254,7 +324,14 @@ const main = async (env = process.env) => {
   }
 }
 
-module.exports = { CoverageBaseFinder, POLL_MS, MAX_WAIT_MS, MARGIN_MS }
+module.exports = {
+  CoverageBaseFinder,
+  POLL_MS,
+  MAX_WAIT_MS,
+  MARGIN_MS,
+  DOWNLOAD_ATTEMPTS,
+  DOWNLOAD_BACKOFF_MS,
+}
 
 if (require.main === module)
   main().catch((error) => {
