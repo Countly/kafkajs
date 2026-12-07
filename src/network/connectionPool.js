@@ -91,7 +91,7 @@ module.exports = class ConnectionPool {
     this.generationBase = options.generation ?? 0
     this.brokerAddress = `${this.host}:${this.port}`
     this.setupPolicy = options.setupPolicy || ConnectionSetupPolicy.resolve(options)
-    this.setupStates = options.setupStates || new NodeSetupStates(this.setupPolicy)
+    if (options.setupStates) this.setupStates = options.setupStates
 
     this.pool = new Array(this.poolSize).fill().map(
       () =>
@@ -106,25 +106,36 @@ module.exports = class ConnectionPool {
 
   #setupStates = null
   #releaseSetupStates = null
+  #ownsSetupStates = false
 
   /**
    * Setup backoff and authentication blackout for this pool's address. An owner assigns its
    * shared state, so both carry across rebuilt pools and roles; assigning moves this pool's
    * reference, and the address stays protected in the assigned state until this pool's final
-   * close (`destroy()` of a retired pool).
+   * close (`destroy()` of a retired pool). A pool nobody assigned one to creates a private state
+   * on first use, so a pool that is given its shared state first allocates none. A private state
+   * is cleared when it is replaced or the pool closes finally: nothing else can read it.
    * @public
    * @type {NodeSetupStates}
    */
   get setupStates() {
+    if (!this.#setupStates) {
+      this.setupStates = new NodeSetupStates(this.setupPolicy)
+      this.#ownsSetupStates = true
+    }
     return this.#setupStates
   }
 
   set setupStates(states) {
-    if (states === this.#setupStates) return
+    const previous = this.#setupStates
+    if (states === previous) return
     const release = this.#releaseSetupStates
+    const owned = this.#ownsSetupStates
     this.#setupStates = states
+    this.#ownsSetupStates = false
     this.#releaseSetupStates = states.reference(this.brokerAddress)
     release?.()
+    if (owned) previous.clear()
   }
 
   /**
@@ -425,7 +436,10 @@ module.exports = class ConnectionPool {
   async destroy({ drainTimeout = this.drainTimeout } = {}) {
     const results = await Promise.allSettled(this.map((c) => c.disconnect({ drainTimeout })))
     // A retired pool's close is final: its address stops being protected in the shared state.
-    if (this.retired) this.#releaseSetupStates?.()
+    if (this.retired) {
+      this.#releaseSetupStates?.()
+      if (this.#ownsSetupStates) this.#setupStates.clear()
+    }
     const failure = results.find(({ status }) => status === 'rejected')
     if (failure) throw failure.reason
   }

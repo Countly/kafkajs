@@ -105,6 +105,52 @@ describe('ConnectionPool authentication blackout', () => {
   })
 })
 
+describe('ConnectionPool private setup state', () => {
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  it('a private state is cleared at the final close, so its retention timer does not outlive the pool', async () => {
+    jest.useFakeTimers({ now: 0 })
+    const pool = new ConnectionPool(connectionOpts({ host: 'private', port: 9092 }))
+    pool.recordAuthenticationFailure('m')
+    expect(jest.getTimerCount()).toBe(1)
+
+    pool.retire()
+    await pool.destroy()
+
+    expect(jest.getTimerCount()).toBe(0)
+    expect(pool.setupStates.blackout('private:9092')).toBeNull()
+  })
+
+  it('a private state is cleared when the owner replaces it with its shared state', () => {
+    jest.useFakeTimers({ now: 0 })
+    const pool = new ConnectionPool(connectionOpts({ host: 'moved', port: 9092 }))
+    pool.recordAuthenticationFailure('m')
+    const privateStates = pool.setupStates
+    expect(jest.getTimerCount()).toBe(1)
+
+    pool.setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+
+    expect(privateStates.blackouts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('a shared state keeps its blackout and its timer after the pool closes finally', async () => {
+    jest.useFakeTimers({ now: 0 })
+    const setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+    const pool = new ConnectionPool(connectionOpts({ host: 'shared', port: 9092, setupStates }))
+    pool.recordAuthenticationFailure('m')
+
+    pool.retire()
+    await pool.destroy()
+
+    expect(setupStates.blackout('shared:9092')).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(1)
+    setupStates.clear()
+  })
+})
+
 describe('ConnectionPool structural invariant', () => {
   it.each([1, 2, 3])('sums every connection generation for %i entries', (size) => {
     const pool = new ConnectionPool(connectionOpts())

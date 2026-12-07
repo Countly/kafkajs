@@ -45,6 +45,9 @@ beforeEach(() => {
 })
 afterEach(async () => {
   await broker.disconnect({ drainTimeout: 0 })
+  // A pool's setup state outlives its disconnect, and a blackout keeps one unref'd timer until it
+  // ends; the owner's final disconnect clears it, as `BrokerPool.disconnect` does.
+  broker.connectionPool.setupStates.clear()
   if (gate?.settle) gate.release({})
   await jest.advanceTimersByTimeAsync(1)
   cluster.assertClean()

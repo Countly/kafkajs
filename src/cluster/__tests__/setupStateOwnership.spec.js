@@ -88,7 +88,7 @@ describe('Cluster > setup state ownership', () => {
     scripted.down(2)
     const departed = cluster.brokerPool.brokers[2]
     await expect(cluster.findBroker({ nodeId: 2 })).rejects.toThrow()
-    expect(states.state(address, performance.now()).failures).toBe(1)
+    expect(states.state(address, states.now()).failures).toBe(1)
     expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
 
     // Node 2 leaves the image: its handle closes, and its address is no longer referenced.
@@ -96,8 +96,11 @@ describe('Cluster > setup state ownership', () => {
     await cluster.refreshMetadata()
     expect(departed.retired).toBe(true)
     await until(() => !states.refs.has(address))
-    expect(states.state(address, performance.now())).toMatchObject({ failures: 1 })
-    expect(states.state(address, performance.now()).waitMs).toBeGreaterThan(50000)
+    // On the states' own clock; waitMs is measured against `retryAt`, which that clock produced.
+    const kept = states.state(address, states.now())
+    expect(kept.failures).toBe(1)
+    expect(kept.waitMs).toBeGreaterThan(50000)
+    expect(kept.waitMs).toBeLessThanOrEqual(60000)
 
     // A coordinator answer names the same address: its transport shares the backoff and waits.
     scripted.up(2)
