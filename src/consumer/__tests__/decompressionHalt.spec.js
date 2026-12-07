@@ -1,4 +1,5 @@
 const zlib = require('zlib')
+const Batch = require('../batch')
 const { KafkaJSCorruptRecordError } = require('../../errors')
 const gzipCodec = require('../../protocol/message/compression/gzip')
 const RecordBatchDecoder = require('../../protocol/recordBatch/v0/decoder')
@@ -615,6 +616,47 @@ describe('Consumer > one decompression budget per Fetch answer', () => {
     expect(partition.corruption.error).toMatchObject({ limit: RECORD_BYTES + VALUE_BYTES })
   })
 
+  test('defers right after an aborted batch under read_committed, delivering nothing aborted', async () => {
+    const aborted = recordBatch({
+      baseOffset: 0n,
+      attributes: 0x11,
+      producerId: 7n,
+      producerEpoch: 0,
+      records: [zlib.gzipSync(record({ value: Buffer.alloc(VALUE_BYTES, 'a') }))],
+      count: 1,
+    })
+    const harness = await createFetchGroup({ partitions: [0], fetchMaxVersion: 12 })
+    harness.setResponse(
+      fetchResponse(
+        [
+          {
+            partition: 0,
+            errorCode: 0,
+            records: Buffer.concat([aborted, valueBatch(1)]),
+            abortedTransactions: [{ producerId: '7', firstOffset: '0' }],
+          },
+        ],
+        { apiVersion: 12 }
+      )
+    )
+
+    const { responses } = await harness.broker.fetch(
+      fetchOf([0], {
+        maxDecompressedBatchBytes: RECORD_BYTES + Math.floor(RECORD_BYTES / 2),
+        isolationLevel: 1,
+      })
+    )
+    const [partition] = responses[0].partitions
+    const fetched = new Batch(TOPIC, '0', partition)
+
+    expect(offsetsOf(partition)).toEqual(['0'])
+    expect(partition).toMatchObject({ deferred: true, nextBatchOffset: '1' })
+    expect(fetched.messages).toEqual([])
+    expect(fetched.isEmpty()).toBe(true)
+    expect(fetched.isEmptyDueToFiltering()).toBe(true)
+    expect(fetched.lastOffset()).toBe('0')
+  })
+
   describe('in the consumer group', () => {
     const BOUND = 16 * VALUE_BYTES
     /** Partition 0 sends nearly the whole bound in every answer. */
@@ -728,6 +770,122 @@ describe('Consumer > one decompression budget per Fetch answer', () => {
       expect(cut.lastOffset()).toBe('1')
       expect(harness.fetchRequestOffsets()).toEqual(['2'])
       expect(offsetsAt(second, 0)).toEqual(['2', '3'])
+    })
+
+    describe('the queue of deferred partitions', () => {
+      const queued = (group) => [...group.deferredPartitions.keys()]
+
+      /**
+       * Partition 0 nearly fills the budget; partition 1 holds two batches and partition 2 one,
+       * each too large for what is left.
+       */
+      const threePartitions = async () => {
+        const harness = await createFetchGroup({
+          partitions: [0, 1, 2],
+          fetchMaxVersion: 12,
+          maxDecompressedBatchBytes: BOUND,
+        })
+        harness.setResponse(
+          answerWith(
+            [
+              [0, [valueBatch(0, SUSTAINED_BYTES)]],
+              [1, [valueBatch(0, 2 * VALUE_BYTES), valueBatch(1, 2 * VALUE_BYTES)]],
+              [2, [valueBatch(0, 2 * VALUE_BYTES)]],
+            ],
+            false
+          )
+        )
+        return { harness, fetch: jest.spyOn(harness.broker, 'fetch') }
+      }
+
+      test('gives the turn to the oldest partition first, and a partition cut short again goes behind', async () => {
+        const { harness, fetch } = await threePartitions()
+
+        await harness.group.fetch(NODE_ID)
+        const afterFirst = queued(harness.group)
+        const second = await harness.group.fetch(NODE_ID)
+        const afterSecond = queued(harness.group)
+        await harness.group.fetch(NODE_ID)
+
+        expect(afterFirst).toEqual([`${TOPIC}|1`, `${TOPIC}|2`])
+        expect(fetch.mock.calls.map(([request]) => request.expansionTurn)).toEqual([
+          null,
+          { topic: TOPIC, partition: 1 },
+          { topic: TOPIC, partition: 2 },
+        ])
+        expect(offsetsAt(second, 1)).toEqual(['0'])
+        expect(afterSecond).toEqual([`${TOPIC}|2`, `${TOPIC}|1`])
+      })
+
+      test('keeps the turn until the partition is in an answer', async () => {
+        const { harness, fetch } = await groupWith(2 * VALUE_BYTES, false)
+        await harness.group.fetch(NODE_ID)
+
+        harness.setResponse(answerWith([[0, [valueBatch(0, SUSTAINED_BYTES)]]], false))
+        const without = await harness.group.fetch(NODE_ID)
+        const queuedWithout = queued(harness.group)
+
+        harness.setResponse(sustained(2 * VALUE_BYTES, false))
+        const withIt = await harness.group.fetch(NODE_ID)
+
+        expect(fetch.mock.calls[1][0].expansionTurn).toEqual({ topic: TOPIC, partition: 1 })
+        expect(without.some((batch) => batch.partition === 1)).toBe(false)
+        expect(queuedWithout).toEqual([`${TOPIC}|1`])
+        expect(fetch.mock.calls[2][0].expansionTurn).toEqual({ topic: TOPIC, partition: 1 })
+        expect(offsetsAt(withIt, 1)).toEqual(['0'])
+        expect(harness.group.deferredPartitions.size).toBe(0)
+      })
+
+      test('drops a partition when a seek to it settles', async () => {
+        const { harness } = await groupWith(2 * VALUE_BYTES, false)
+        await harness.group.fetch(NODE_ID)
+        expect(queued(harness.group)).toEqual([`${TOPIC}|1`])
+
+        harness.group.seek({ topic: TOPIC, partition: 1, offset: '0' })
+        await harness.group.seekOffsets([{ topic: TOPIC, partitions: [1] }])
+
+        expect(harness.group.deferredPartitions.size).toBe(0)
+      })
+
+      test('drops the partitions of a topic that was recreated', async () => {
+        const { harness } = await groupWith(2 * VALUE_BYTES, false)
+        await harness.group.fetch(NODE_ID)
+        expect(queued(harness.group)).toEqual([`${TOPIC}|1`])
+
+        harness.group.invalidateTopic(TOPIC)
+
+        expect(harness.group.deferredPartitions.size).toBe(0)
+      })
+
+      describe('on an applied assignment', () => {
+        const assigned = async () => {
+          const { group } = await createFetchGroup({ partitions: [0, 1] })
+          group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
+          await group.applyRebalanceResult({ assignment: { [TOPIC]: [0, 1] } })
+          group.deferPartition(TOPIC, 0)
+          group.deferPartition(TOPIC, 1)
+          return group
+        }
+
+        test('drops only the revoked partition on an incremental apply', async () => {
+          const group = await assigned()
+
+          await group.applyRebalanceResult(
+            { assignment: { [TOPIC]: [0] } },
+            { rebuildOffsets: false }
+          )
+
+          expect(queued(group)).toEqual([`${TOPIC}|0`])
+        })
+
+        test('drops every partition on a rebuild', async () => {
+          const group = await assigned()
+
+          await group.applyRebalanceResult({ assignment: { [TOPIC]: [0, 1] } })
+
+          expect(group.deferredPartitions.size).toBe(0)
+        })
+      })
     })
   })
 })

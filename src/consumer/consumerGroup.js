@@ -3061,11 +3061,6 @@ module.exports = class ConsumerGroup {
         return []
       }
 
-      // The turn is used: cut short again, the partition queues behind the others.
-      if (expansionTurn) {
-        this.deferredPartitions.delete(`${expansionTurn.topic}|${expansionTurn.partition}`)
-      }
-
       let needsRefresh = false
       const batches = []
       // Hoisted out of the per-partition loop: the response row below is the hot path, and its
@@ -3109,6 +3104,7 @@ module.exports = class ConsumerGroup {
           assignmentEpoch,
           requestClock,
           prepared,
+          expansionTurn,
           fence: authority,
         }
 
@@ -3563,6 +3559,8 @@ module.exports = class ConsumerGroup {
    * @param {number} context.requestClock the acquisition clock when the request was built
    * @param {FetchPreparation} context.prepared the round's preparation, whose identity a refusal
    *   raised from this answer carries
+   * @param {{topic: string, partition: number}|null} [context.expansionTurn] the partition granted
+   *   a full-size first compressed batch in this round's request
    * @param {import('../producer/generation')} [context.fence] the fetch authority the round
    *   captured at entry; the recovery and hint work it starts is bound to it
    * @returns {Promise<boolean>} whether this partition asks for a metadata refresh
@@ -3699,6 +3697,12 @@ module.exports = class ConsumerGroup {
     const halted = corruption != null && this.acceptHalt(topicName, partition, corruption, context)
 
     if (partitionData.deferred === true) {
+      // The turn is used only once the partition is in an answer: cut short again, it queues
+      // behind the others.
+      const turn = context.expansionTurn
+      if (turn?.topic === topicName && turn.partition === partition) {
+        this.deferredPartitions.delete(`${topicName}|${partition}`)
+      }
       this.deferPartition(topicName, partition)
     } else if (this.deferredPartitions.size !== 0) {
       this.deferredPartitions.delete(`${topicName}|${partition}`)
