@@ -580,6 +580,17 @@ class CodecFailure extends ProduceAttemptRefused {
 const isFatalCodecError = (error) => localTransactionStateFor(error) === 'FATAL_ERROR'
 
 /**
+ * Takes ownership of a compressor's Buffer result. Module-level so that, while the caller's
+ * promise is pending, its continuation roots no batch, attempt or producer.
+ * @param {Promise<*>} pending the caller's compressor result
+ * @returns {Promise<*>} rejects with `KafkaJSInvalidConfigurationError` for an unreadable Buffer
+ */
+const ownedResult = async (pending) => {
+  const result = await pending
+  return Buffer.isBuffer(result) ? ownedBuffer(result) : result
+}
+
+/**
  * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
  * identity for batching and bounds; only the encoder gets this wrapper, which gives the caller's
  * factory and compressor their original receivers, refuses a revoked attempt, and turns what they
@@ -605,10 +616,7 @@ const codecFor = (codec, compression, attempt, callbacks, batch) => {
     }
     return {
       compress: (...args) =>
-        attempt.compress(async () => {
-          const result = await implementation.compress(...args)
-          return Buffer.isBuffer(result) ? ownedBuffer(result) : result
-        }, wrapError),
+        attempt.compress(() => ownedResult(implementation.compress(...args)), wrapError),
     }
   }
 }
