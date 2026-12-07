@@ -1620,9 +1620,6 @@ class Accumulator {
       if (onAdmitted) {
         onAdmitted()
         generation?.check()
-        if (abortSignal?.error != null) {
-          throw abortSignal.error
-        }
       }
     } catch (error) {
       this.#aborts?.delete(send)
@@ -2779,13 +2776,6 @@ class Accumulator {
       }
       entry.state = 'transferring'
       entry.sent = this.#send(entry)
-      if (this.#outbox.peek() === entry) {
-        this.#outbox.shift()
-        if (entry.state === 'transferring') {
-          entry.state = 'registered'
-        }
-        this.#checkIdle()
-      }
     }
   }
 
@@ -2797,6 +2787,9 @@ class Accumulator {
    * every settler that is still waiting, so a hand-off never throws into the join or timer that
    * made it. A send path that throws before registering took none of the batches, so they retire
    * here; one that registered or rejected took them and retires them itself.
+   * An entry is `transferring` only while it heads `#outbox`, and whatever ends the transfer -
+   * `register()`, the call's return or a forced close or abort taking the outbox - takes it off
+   * the head; once the call has returned, nothing can cancel it.
    * @param {{ batches: PendingBatch[], sent: ?Promise<void>, state: string, error: ?Error }} entry
    * @returns {Promise<void>} never rejects
    */
@@ -2809,46 +2802,34 @@ class Accumulator {
           return false
         }
         entry.state = 'registered'
-        if (this.#outbox.peek() === entry) {
-          this.#outbox.shift()
-          this.#checkIdle()
-        }
+        this.#outbox.shift()
+        this.#checkIdle()
         return true
       },
     }
     let sent
+    let threw = false
+    let thrown
     try {
       sent = this.#sendPartitioned({ acks, timeout, compression, codec, batches, transfer })
     } catch (error) {
-      if (entry.state === 'cancelled') {
-        return Promise.resolve()
-      }
-      if (entry.state === 'transferring') {
-        entry.state = 'registered'
-        if (this.#outbox.peek() === entry) {
-          this.#outbox.shift()
-        }
-        batches.forEach((batch) => batch.retire())
-        this.#checkIdle()
-      }
-      sent = Promise.reject(error)
+      threw = true
+      thrown = error
     }
     if (entry.state === 'cancelled') {
       return Promise.resolve()
     }
-    if (this.#outbox.peek() === entry) {
+    if (entry.state === 'transferring') {
+      entry.state = 'registered'
       this.#outbox.shift()
-      if (entry.state === 'transferring') {
-        entry.state = 'registered'
+      if (threw) {
+        batches.forEach((batch) => batch.retire())
       }
       this.#checkIdle()
     }
-    return sent.then(
+    return (threw ? Promise.reject(thrown) : sent).then(
       () => {},
       (error) => {
-        if (entry.state === 'cancelled') {
-          return
-        }
         for (const batch of batches) {
           for (const settler of batch.settlers) {
             settler.reject(error)
