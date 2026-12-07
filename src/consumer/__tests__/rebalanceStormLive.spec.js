@@ -402,9 +402,9 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
               payload.topic === topic &&
               keptPartitions.has(payload.partition)
           )
-          // The whole round is carried into the failure: a zero here is either a fetcher this
-          // round stopped or a producer that had gone quiet, and only the numbers tell them apart.
-          expect({
+          // The whole round is printed on failure: a zero here is either a fetcher this round
+          // stopped or a producer that had gone quiet, and only the numbers tell them apart.
+          const observed = {
             deliveredOnKeptPartitions: deliveredDuringRound.length > 0,
             deliveredDuringRound: deliveredDuringRound.length,
             roundDurationMs,
@@ -417,7 +417,8 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
               ({ timestamp }) => timestamp >= stormStartedAt
             ).length,
             keptDeliverySpansMs: kept.spansMs,
-          }).toMatchObject({ deliveredOnKeptPartitions: true })
+          }
+          expect(observed).toEqual({ ...observed, deliveredOnKeptPartitions: true })
         } else {
           // A round on this arm is one coordinator round trip long - single-digit milliseconds -
           // so "a delivery landed inside the window" would be a coin toss rather than a test. The
@@ -428,13 +429,14 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
           expect(rounds.length).toBeGreaterThanOrEqual(MIN_CONSUMER_ROUNDS)
           expect(kept.roundsWithKeptPartitions).toBeGreaterThanOrEqual(MIN_CONSUMER_ROUNDS)
           expect(kept.spansMs.length).toBeGreaterThanOrEqual(MIN_CONSUMER_ROUNDS)
-          expect({
+          const observed = {
             everySpanInsideTheBound: Math.max(...kept.spansMs) <= KEPT_DELIVERY_SPAN_MS,
             widestKeptDeliverySpanMs: Math.max(...kept.spansMs),
             keptDeliverySpanBoundMs: KEPT_DELIVERY_SPAN_MS,
             keptDeliverySpansMs: kept.spansMs,
             deliveriesInsideRounds: kept.deliveries,
-          }).toMatchObject({ everySpanInsideTheBound: true })
+          }
+          expect(observed).toEqual({ ...observed, everySpanInsideTheBound: true })
         }
 
         // The group converges once the last event is over: the two surviving members hold every
