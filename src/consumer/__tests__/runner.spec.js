@@ -1817,6 +1817,181 @@ describe('Consumer > Runner', () => {
       )
     })
   })
+
+  describe('run lifecycle edges', () => {
+    const FETCH_STOP_FAILED = 'Error while stopping the fetch manager after a refused assignment'
+
+    /** Lets every queued promise callback and the event-loop turn after them run. */
+    const flush = async () => {
+      for (let turn = 0; turn < 5; turn += 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+
+    beforeEach(() => {
+      consumerGroup.idleWait = { wake: jest.fn() }
+    })
+
+    it('an expired refusal does nothing once the run has stopped', () => {
+      const stop = jest.spyOn(runner.fetchManager, 'stop')
+      runner.running = false
+
+      runner.expireRefusal(new Error('refused'))
+
+      expect(stop).not.toHaveBeenCalled()
+      expect(consumerGroup.idleWait.wake).not.toHaveBeenCalled()
+    })
+
+    it('an expired refusal with no round in flight logs a fetch manager that fails to stop', async () => {
+      runner.running = true
+      consumerGroup.roundContext = null
+      jest.spyOn(runner.fetchManager, 'stop').mockRejectedValueOnce(new Error('stop failed'))
+      const debug = jest.spyOn(runner.logger, 'debug')
+
+      runner.expireRefusal(new Error('refused'))
+      await flush()
+
+      expect(debug).toHaveBeenCalledWith(FETCH_STOP_FAILED, { error: expect.anything() })
+      expect(consumerGroup.idleWait.wake).toHaveBeenCalledTimes(1)
+    })
+
+    it('a refusal stop claimed twice reports one crash and logs a crash handler and fetch manager that fail', async () => {
+      runner.running = true
+      jest.spyOn(runner.fetchManager, 'stop').mockRejectedValueOnce(new Error('stop failed'))
+      onCrash.mockRejectedValueOnce(new Error('crash handler failed'))
+      const debug = jest.spyOn(runner.logger, 'debug')
+      const error = jest.spyOn(runner.logger, 'error')
+      const refused = new Error('refused')
+
+      runner.claimRefusalStop(refused)
+      runner.claimRefusalStop(new Error('claimed again'))
+      await flush()
+
+      expect(onCrash).toHaveBeenCalledTimes(1)
+      expect(onCrash).toHaveBeenCalledWith(refused, { forced: true })
+      expect(runner.fetchManager.stop).toHaveBeenCalledTimes(1)
+      expect(debug).toHaveBeenCalledWith(FETCH_STOP_FAILED, { error: expect.anything() })
+      expect(error).toHaveBeenCalledWith(
+        'Crash handler failed',
+        expect.objectContaining({ cause: 'refused' })
+      )
+      expect(runner.running).toBe(false)
+    })
+
+    it('a refusal stop whose error has no message logs the error itself as the crash cause', async () => {
+      runner.running = true
+      onCrash.mockRejectedValueOnce(new Error('crash handler failed'))
+      const error = jest.spyOn(runner.logger, 'error')
+      const refused = new Error()
+
+      runner.claimRefusalStop(refused)
+      await flush()
+
+      expect(error).toHaveBeenCalledWith(
+        'Crash handler failed',
+        expect.objectContaining({ cause: refused })
+      )
+    })
+
+    it('a heartbeat failure with no verdict is logged as classic with the thrown value itself', () => {
+      consumerGroup.kind = undefined
+      jest.spyOn(runner.rebalanceCoordinator, 'classify').mockReturnValueOnce(null)
+      const debug = jest.spyOn(runner.logger, 'debug')
+      const thrown = { type: 'OPAQUE', name: 'OpaqueFailure' }
+
+      runner.onHeartbeatError(thrown)
+      consumerGroup.kind = 'classic'
+
+      expect(debug).toHaveBeenCalledWith(
+        'Background heartbeat failed without a rebalance verdict',
+        expect.objectContaining({
+          membershipProtocol: 'classic',
+          error: thrown,
+          type: 'OPAQUE',
+          name: 'OpaqueFailure',
+        })
+      )
+    })
+
+    it('a forced fatal claim logs a crash handler that fails', async () => {
+      runner.fatal = { error: new Error('fenced'), timer: null, claimed: false }
+      onCrash.mockRejectedValueOnce(new Error('crash handler failed'))
+      const error = jest.spyOn(runner.logger, 'error')
+
+      runner.claimFatal()
+      await flush()
+
+      expect(onCrash).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'KafkaJSNonRetriableError' }),
+        { forced: true, loss: null }
+      )
+      expect(error).toHaveBeenCalledWith(
+        'Crash handler failed',
+        expect.objectContaining({ cause: 'fenced' })
+      )
+    })
+
+    it('a start whose connect fails with no message logs that failure itself when the crash handler fails', async () => {
+      const failure = new Error()
+      consumerGroup.connect.mockRejectedValueOnce(failure)
+      onCrash.mockRejectedValueOnce(new Error('crash handler failed'))
+      const error = jest.spyOn(runner.logger, 'error')
+
+      await runner.start()
+
+      expect(onCrash).toHaveBeenCalledWith(failure)
+      expect(error).toHaveBeenCalledWith(
+        'Crash handler failed',
+        expect.objectContaining({ cause: failure })
+      )
+      expect(runner.running).toBe(false)
+    })
+
+    it('a stop ignores the background round failing with the refusal the run ended on', async () => {
+      runner.running = true
+      runner.refusal.end(new Error('refused'))
+      jest.spyOn(runner.rebalanceCoordinator, 'idle').mockRejectedValueOnce(runner.refusal.error)
+      const error = jest.spyOn(runner.logger, 'error')
+
+      await runner.stop()
+
+      expect(error).not.toHaveBeenCalledWith(
+        'Error while stopping the consumer group',
+        expect.anything()
+      )
+    })
+
+    it('a stop logs the background round failing with any other error', async () => {
+      runner.running = true
+      runner.refusal.end(new Error('refused'))
+      jest
+        .spyOn(runner.rebalanceCoordinator, 'idle')
+        .mockRejectedValueOnce(new Error('round failed'))
+      const error = jest.spyOn(runner.logger, 'error')
+
+      await runner.stop()
+
+      expect(error).toHaveBeenCalledWith('Error while stopping the consumer group', {
+        groupId: 'test-group',
+        memberId: 'test-member',
+        error: expect.anything(),
+      })
+    })
+
+    it('a fetch loop scheduled after the run’s refusal ended reports that error without fetching', async () => {
+      const refused = new Error('refused')
+      runner.running = true
+      runner.refusal.end(refused)
+      const start = jest.spyOn(runner.fetchManager, 'start')
+
+      runner.scheduleFetchManager()
+      await flush()
+
+      expect(onCrash).toHaveBeenCalledWith(refused)
+      expect(start).not.toHaveBeenCalled()
+      expect(runner.consuming).toBe(false)
+    })
+  })
 })
 
 describe('Consumer > Runner > heartbeat through a real group membership', () => {
