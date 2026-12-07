@@ -2856,6 +2856,8 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       h.manager.stop()
       h.cluster.dropCoordinatorBindings()
       h.cluster.findGroupCoordinator.mockImplementation(() => new Promise(() => {}))
+      h.cluster.findGroupCoordinator.mockClear()
+      const before = h.sent.length
       const operation = new ConsumerOperation({ deadlineAt: performance.now() + 500 })
       let done = false
       const leaving = h.protocol.leave({ operation }).then(() => {
@@ -2868,6 +2870,8 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       await leaving
 
       expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(h.sent).toHaveLength(before)
       expect(h.logged.warn).toHaveBeenCalledTimes(1)
       operation.finish()
     })
@@ -2879,9 +2883,39 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       h.cluster.dropCoordinatorBindings()
       h.cluster.findGroupCoordinator.mockRejectedValue(new KafkaJSConnectionError('nope'))
 
+      const before = h.sent.length
+
       await expect(h.protocol.leave()).resolves.toBeUndefined()
 
       expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.sent).toHaveLength(before)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+    })
+
+    it('writes the leave only after the calls in flight at its lookup have settled', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      let settleInFlight
+      const drain = jest
+        .spyOn(h.protocol.coordinatorLookup, 'drain')
+        .mockImplementation(() => new Promise((resolve) => (settleInFlight = resolve)))
+      const before = h.sent.length
+      const leaving = h.protocol.leave()
+
+      await jest.advanceTimersByTimeAsync(100)
+
+      expect(drain).toHaveBeenCalledTimes(1)
+      expect(drain.mock.calls[0][0]).toBeGreaterThan(0)
+      expect(drain.mock.calls[0][0]).toBeLessThanOrEqual(30000)
+      expect(h.sent).toHaveLength(before)
+
+      settleInFlight(0)
+      await leaving
+
+      expect(h.sent).toHaveLength(before + 1)
+      expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-1)
     })
 
     it('leaves anyway when the leave heartbeat itself fails', async () => {

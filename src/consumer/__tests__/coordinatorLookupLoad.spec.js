@@ -1,3 +1,4 @@
+const { logLevel } = require('../../../index')
 const { ClassicFaultEpisode } = require('./fixtures/classicFaultEpisode')
 const { CloseRig, TOPIC, gate, until } = require('./fixtures/closeRig')
 const { pump } = require('./fixtures/lifecycleCase')
@@ -919,10 +920,12 @@ describe('Consumer > an outside commit admitted before a graceful stop that wait
 
     expect(await outside).toBe('committed')
     await stopping
-    expect(leaves()).toHaveLength(1)
+    const [leave, ...otherLeaves] = leaves()
+    expect(otherLeaves).toEqual([])
     const [commit, ...others] = held.rig.frames('OffsetCommit')
     expect(others).toEqual([])
     expect(commit.answeredOrder).toBeGreaterThan(commit.order)
+    expect(leave.order).toBeGreaterThan(commit.answeredOrder)
   })
 
   test('rejects with the membership loss once the coordinator has expired the member and refuses it with UNKNOWN_MEMBER_ID', async () => {
@@ -935,7 +938,76 @@ describe('Consumer > an outside commit admitted before a graceful stop that wait
 
     expect(error).toBeInstanceOf(KafkaJSCommitFailedError)
     expect(error.cause.type).toBe('UNKNOWN_MEMBER_ID')
+    const [leave, ...otherLeaves] = leaves()
+    expect(otherLeaves).toEqual([])
+    const [commit, ...others] = held.rig.frames('OffsetCommit')
+    expect(others).toEqual([])
+    expect(leave.order).toBeGreaterThan(commit.order)
+  })
+})
+
+describe('Consumer > a consumer-protocol stop whose coordinator lookup fails and is retried', () => {
+  const UNSENT = 'Leaving without a heartbeat: no coordinator was found before the close'
+  /** @type {CloseRig} */
+  let rig
+  afterEach(async () => {
+    await rig?.dispose()
+    rig = null
+  })
+
+  /**
+   * Starts a consumer-protocol member whose coordinator is then lost and whose next `failures`
+   * lookups fail with a retriable error, on the real coordinator registry.
+   * @param {number} failures
+   * @returns {Promise<{ consumer: object, lookups: object, started: () => number, warnings: () => object[], leaves: () => object[] }>}
+   *   the consumer, the lookup switch, the lookups started since the loss, the stop's warnings and
+   *   the leave heartbeats written
+   */
+  const lostCoordinator = async (failures) => {
+    const lines = []
+    rig = await CloseRig.open({
+      protocol: 'consumer',
+      retry: { retries: 5 },
+      kafka: {
+        logLevel: logLevel.WARN,
+        logCreator:
+          () =>
+          ({ label, log }) =>
+            lines.push({ label, message: log.message }),
+      },
+    })
+    const lookups = rig.lookup()
+    const { consumer } = await rig.started({ run: { autoCommit: false } })
+    lookups.makeStale()
+    for (let i = 0; i < failures; i++) lookups.failAfter(5)
+    const mark = lookups.calls.length
+    return {
+      consumer,
+      lookups,
+      started: () => lookups.calls.length - mark,
+      warnings: () => lines.filter(({ label, message }) => label === 'WARN' && message === UNSENT),
+      leaves: () =>
+        rig.frames('ConsumerGroupHeartbeat').filter(({ fields }) => fields?.memberEpoch === -1),
+    }
+  }
+
+  test('writes the leave once a retry finds the coordinator inside the bound, with no warning', async () => {
+    const { consumer, started, warnings, leaves } = await lostCoordinator(2)
+
+    await consumer.stop()
+
+    expect(started()).toBeGreaterThanOrEqual(2)
     expect(leaves()).toHaveLength(1)
-    expect(held.rig.frames('OffsetCommit')).toHaveLength(1)
+    expect(warnings()).toEqual([])
+  })
+
+  test('logs exactly one warning and writes no leave when every retry fails', async () => {
+    const { consumer, started, warnings, leaves } = await lostCoordinator(12)
+
+    await consumer.stop()
+
+    expect(started()).toBeGreaterThanOrEqual(2)
+    expect(leaves()).toEqual([])
+    expect(warnings()).toEqual([{ label: 'WARN', message: UNSENT }])
   })
 })

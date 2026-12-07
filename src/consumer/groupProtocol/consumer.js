@@ -2144,6 +2144,9 @@ module.exports = class ConsumerGroupProtocol {
    * and at most `requestTimeout` from now, so the stop never waits out the cluster's retrier, and
    * a forced close ends it at once. When no coordinator is found the leave goes on without its
    * heartbeat after one warning, and the coordinator removes the member when its session expires.
+   * Once found, the leave waits, within the same bound, for the calls the membership still has in
+   * flight: a commit the stop accepted shared this lookup and is written before the leave, so the
+   * coordinator never sees the leave first and refuses the commit as from an unknown member.
    * @private
    * @param {import('./interface').ConsumerOperation} [operation] the close that owns this leave
    * @returns {Promise<void>} resolves also when the lookup failed
@@ -2161,6 +2164,7 @@ module.exports = class ConsumerGroupProtocol {
         fence: bound,
         maxRetryTime: this.backoff.maxRetryTime,
       })
+      await this.coordinatorLookup.drain(bound.remaining())
     } catch (error) {
       this.logger.warn('Leaving without a heartbeat: no coordinator was found before the close', {
         groupId: this.groupId,
