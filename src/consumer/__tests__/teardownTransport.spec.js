@@ -250,7 +250,8 @@ describe('Consumer > teardown over real coordinator connections', () => {
   test('a crash while a heartbeat is unanswered waits requestTimeout for it, then closes the cluster at once and warns once', async () => {
     const lines = []
     build({
-      script: { batches: 1 },
+      // No committed offset: the run starts from the beginning, at the one record the Fetch carries.
+      script: { batches: 1, committed: {} },
       consumer: {
         retry: { ...RETRY, restartOnFailure: async () => false },
         logger: newLogger({ level: LEVELS.WARN, logCreator: () => (entry) => lines.push(entry) }),
@@ -261,8 +262,10 @@ describe('Consumer > teardown over real coordinator connections', () => {
     await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
     // The handler fails once the heartbeat is on the wire, so the crash stops a run whose caller
     // still waits for that heartbeat.
+    let failures = 0
     const eachMessage = async () => {
       await held.arrived()
+      failures++
       throw new Error('the handler failed')
     }
     await advanceUntil(settled(consumer.run({ eachMessage })), 5000)
@@ -270,6 +273,7 @@ describe('Consumer > teardown over real coordinator connections', () => {
 
     const crashedAfter = await advanceUntil(() => crashes.length === 1, REQUEST_TIMEOUT + 5000)
 
+    expect(failures).toBe(1)
     expect(crashes[0].restart).toBe(false)
     expect(crashedAfter).toBeGreaterThanOrEqual(REQUEST_TIMEOUT - 100)
     expect(crashedAfter).toBeLessThanOrEqual(REQUEST_TIMEOUT + RESTART_SLACK_MS)
