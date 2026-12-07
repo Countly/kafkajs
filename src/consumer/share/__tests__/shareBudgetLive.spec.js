@@ -72,10 +72,9 @@ const runCase = async (scope) => {
     let parts = 0
     let collected = 0
     let uncollected = 0
-    const send = ShareFetchLoop.prototype.send
-    const decodePart = ShareFetchLoop.prototype.decodePart
-    const register = ShareFetchLoop.prototype.register
-    // A plain wrapper, not a spy: a spy keeps every argument and result, which would hold the records.
+    const { send, decodePart, register } = ShareFetchLoop.prototype
+    // Plain wrappers, not jest spies: a spy keeps every result, and the promise `send` returns
+    // resolves to the decoded answer, whose first part's records it would then hold for good.
     ShareFetchLoop.prototype.register = function (...args) {
       const row = register.apply(this, args)
       const [first] = row.walk.deliver.records
@@ -85,28 +84,25 @@ const runCase = async (scope) => {
       }
       return row
     }
-    const spies = [
-      jest.spyOn(ShareFetchLoop.prototype, 'send').mockImplementation(function (exchange) {
-        loops.add(this)
-        this.decode.maxDecompressedBatchBytes = BUDGET
-        return send.call(this, exchange)
-      }),
-      jest.spyOn(ShareFetchLoop.prototype, 'decodePart').mockImplementation(async function () {
-        parts += 1
-        // A WeakRef target stays alive until its job ends, so the check waits for a later turn.
-        await new Promise((resolve) => setImmediate(resolve))
-        globalThis.gc()
-        globalThis.gc()
-        for (const ref of tracked.get(this) ?? []) {
-          if (ref.deref() === undefined) collected += 1
-          else uncollected += 1
-        }
-        return decodePart.call(this)
-      }),
-    ]
+    ShareFetchLoop.prototype.send = function (exchange) {
+      loops.add(this)
+      this.decode.maxDecompressedBatchBytes = BUDGET
+      return send.call(this, exchange)
+    }
+    ShareFetchLoop.prototype.decodePart = async function () {
+      parts += 1
+      // A WeakRef target stays alive until its job ends, so the check waits for a later turn.
+      await new Promise((resolve) => setImmediate(resolve))
+      globalThis.gc()
+      globalThis.gc()
+      for (const ref of tracked.get(this) ?? []) {
+        if (ref.deref() === undefined) collected += 1
+        else uncollected += 1
+      }
+      return decodePart.call(this)
+    }
     f.stack.add('restore the share decode budget', () => {
-      for (const spy of spies) spy.mockRestore()
-      ShareFetchLoop.prototype.register = register
+      Object.assign(ShareFetchLoop.prototype, { send, decodePart, register })
       loops.clear()
       tracked.clear()
     })
