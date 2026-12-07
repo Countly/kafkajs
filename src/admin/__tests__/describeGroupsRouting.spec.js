@@ -10,6 +10,7 @@ const Encoder = require('../../protocol/encoder')
 const Decoder = require('../../protocol/decoder')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const {
   KafkaJSConnectionError,
   KafkaJSError,
@@ -87,9 +88,8 @@ const stubCluster = ({
 }) => {
   const coordinators = new Map()
 
-  return {
+  return withCoordinatorLeases({
     refreshMetadata: async () => {},
-    withCoordinatorBroker: (nodeId, work) => work(coordinators.get(nodeId)),
     findGroupCoordinator: async ({ groupId }) => {
       onFindCoordinator(groupId)
       const nodeId = nodeIdFor(groupId)
@@ -98,10 +98,10 @@ const stubCluster = ({
         coordinators.set(nodeId, { nodeId, consumerGroupDescribe, describeGroups })
       }
 
-      // The same object for the same node, so `groupBy(coordinator.nodeId)` can batch.
+      // The same object for the same node, so ids on one node share a transport and can batch.
       return coordinators.get(nodeId)
     },
-  }
+  })
 }
 
 describe('Admin > describeGroups > routing', () => {
@@ -876,15 +876,13 @@ describe('Admin > describeGroups > routing', () => {
           .fn(classicEcho)
           .mockRejectedValueOnce(createErrorFromCode(NOT_COORDINATOR)),
       }
-      const nodes = [original, sibling]
-      const cluster = {
+      const cluster = withCoordinatorLeases({
         refreshMetadata: async () => {},
-        withCoordinatorBroker: (nodeId, work) => work(nodes[nodeId]),
         findGroupCoordinator: async ({ groupId }) =>
           groupId === 'team-b' && original.describeGroups.mock.calls.length > 0
             ? sibling
             : original,
-      }
+      })
       const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster })
 
       try {
@@ -1742,15 +1740,14 @@ test('does not duplicate an in-flight successful split classic batch', async () 
     }),
     describeGroups: jest.fn().mockRejectedValue(createErrorFromCode(16)),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
-    withCoordinatorBroker: (nodeId, work) => work([original, a, b][nodeId]),
     findGroupCoordinator: jest
       .fn()
       .mockResolvedValueOnce(original)
       .mockResolvedValueOnce(original)
       .mockImplementation(async ({ groupId }) => (groupId === 'a' ? a : b)),
-  }
+  })
   try {
     const outcome = observe(
       createGroupDescriptions({
@@ -1892,14 +1889,15 @@ describe('Admin > describeGroups > a DescribeGroups answer read row by row', () 
       },
     })
     harness.broker.nodeId = 0
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       refreshMetadata: jest.fn(async () => {}),
-      withCoordinatorBroker: (_nodeId, work) => work(harness.broker),
+      // The registry connects a discovered coordinator before it returns the binding.
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         found.push(groupId)
+        if (!harness.connection.isConnected()) await harness.connection.connect()
         return harness.broker
       }),
-    }
+    })
     return {
       found,
       cluster,
@@ -2037,14 +2035,13 @@ describe('Admin > describeGroups > two coordinators', () => {
       { nodeId: 0, describeGroups: jest.fn(), ...forA },
       { nodeId: 1, describeGroups: jest.fn(), ...forOthers },
     ]
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       refreshMetadata: jest.fn(async () => {}),
-      withCoordinatorBroker: (nodeId, work) => work(nodes[nodeId]),
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         found.push(groupId)
         return nodes[groupId === 'a' ? 0 : 1]
       }),
-    }
+    })
     const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster, ...adminOptions })
     return { admin, cluster, found, nodes }
   }
@@ -2225,15 +2222,14 @@ describe('Admin > describeGroups > two coordinators', () => {
         groups: groupIds.map(consumerGroupRow),
       })),
     }
-    const cluster = {
-      withCoordinatorBroker: (_nodeId, work) => work(node),
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         found.push(groupId)
         if (found.length === 1) throw new KafkaJSError('The coordinator is not available yet')
         if (groupId === 'b') await after(40)
         return node
       }),
-    }
+    })
     const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster })
 
     const outcome = observe(admin.describeGroups(['a', 'b']))
@@ -2258,15 +2254,17 @@ describe('Admin > describeGroups > two coordinators', () => {
       retryCount: 0,
       retryTime: 10,
     })
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn().mockRejectedValue(exhausted),
-      withCoordinatorBroker: jest.fn(),
-    }
+    })
+    const sendOne = jest.spyOn(cluster, 'sendToCoordinator')
+    const sendBatch = jest.spyOn(cluster, 'sendCoordinatorBatch')
     const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster })
 
     await expect(admin.describeGroups(['a'])).rejects.toBe(exhausted)
     expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
-    expect(cluster.withCoordinatorBroker).not.toHaveBeenCalled()
+    expect(sendOne).not.toHaveBeenCalled()
+    expect(sendBatch).not.toHaveBeenCalled()
   })
 
   /**

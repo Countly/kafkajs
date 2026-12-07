@@ -2,6 +2,7 @@ const createAdmin = require('../index')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP = 'test-group'
 const DEFAULT_REASON = 'member was removed by an admin'
@@ -60,10 +61,9 @@ const build = ({ members, leaveGroup, group, classic, noRows = false } = {}) => 
           ],
     })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => coordinator),
-    withCoordinatorBroker: (_nodeId, work) => work(coordinator),
-  }
+  })
 
   return {
     admin: createAdmin({ logger: newLogger(), retry: RETRY, cluster }),
@@ -85,7 +85,12 @@ describe('Admin > removeMembersFromConsumerGroup', () => {
         members: [{ groupInstanceId: 'a' }, { groupInstanceId: 'b' }, { groupInstanceId: 'a' }],
       })
 
-      expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: GROUP })
+      expect(
+        cluster.findGroupCoordinator.mock.calls.map(([{ groupId, coordinatorType }]) => ({
+          groupId,
+          coordinatorType,
+        }))
+      ).toEqual([{ groupId: GROUP, coordinatorType: 0 }])
       expect(coordinator.leaveGroup).toHaveBeenCalledTimes(1)
       expect(coordinator.leaveGroup.mock.calls[0][0]).toEqual({
         [require('../../broker/privateOptions').ADMIN_MUTATION]:

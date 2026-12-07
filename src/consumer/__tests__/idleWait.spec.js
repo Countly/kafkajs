@@ -1566,6 +1566,7 @@ describe('terminal run cancellation of work started by a run', () => {
     const [{ fence: discoveryFence }] = h.cluster.findGroupCoordinator.mock.calls[0]
     expect(discoveryFence.closed).toBe(false)
     restart()
+    await drain()
     expect(discoveryFence.closed).toBe(true)
     discovery.release(h.broker)
     await expect(finish(pending)).resolves.toEqual([])
@@ -1586,6 +1587,7 @@ describe('terminal run cancellation of work started by a run', () => {
     const [{ fence: discoveryFence }] = h.cluster.findGroupCoordinator.mock.calls[0]
     expect(discoveryFence.closed).toBe(false)
     restart()
+    await drain()
     expect(discoveryFence.closed).toBe(true)
     discovery.release(h.broker)
     await expect(finish(pending)).resolves.toEqual([])

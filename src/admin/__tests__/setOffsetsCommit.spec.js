@@ -717,6 +717,7 @@ describe('Admin > setOffsets > commits the offsets itself, over a stub coordinat
   const { ON_DECODED } = require('../../broker/privateOptions')
   const { createErrorFromCode } = require('../../protocol/error')
   const { createGroupDescriptions } = require('../groupDescriptions')
+  const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
   const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
   const reply = { responses: [{ topic: 't', partitions: [{ partition: 0, errorCode: 0 }] }] }
   const request = { groupId: 'g', topic: 't', partitions: [{ partition: 0, offset: '1' }] }
@@ -732,7 +733,7 @@ describe('Admin > setOffsets > commits the offsets itself, over a stub coordinat
         groups: groupIds.map((groupId) => ({ groupId, errorCode: 0, groupState: 'Empty' })),
       }),
     }
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       addTargetTopic: async () => {},
       refreshMetadata: async () => {},
       refreshMetadataIfNecessary: async () => {},
@@ -740,8 +741,7 @@ describe('Admin > setOffsets > commits the offsets itself, over a stub coordinat
       findGroupCoordinator: findGroupCoordinator
         ? jest.fn(() => findGroupCoordinator(coordinator))
         : async () => coordinator,
-      withCoordinatorBroker: (_nodeId, work) => work(coordinator),
-    }
+    })
     return { admin: createAdmin({ cluster, logger, retry: RETRY }), coordinator }
   }
 

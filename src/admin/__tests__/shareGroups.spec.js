@@ -20,6 +20,7 @@ const {
   KafkaJSShareGroupsNotSupportedError,
 } = require('../../errors')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 jest.setTimeout(3000)
 
@@ -108,10 +109,10 @@ const coordinator = (nodeId = 0) => ({
 
 /** @returns {object} the real admin factory over a stubbed GROUP discovery that routes with `route` */
 const fixture = (brokers = [coordinator()], route = () => brokers[0]) => {
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async ({ groupId }) => route(groupId)),
     refreshMetadata: jest.fn(async () => {}),
-  }
+  })
   return { admin: createAdmin({ cluster, retry, logger: newLogger() }), cluster, brokers }
 }
 
@@ -252,9 +253,14 @@ describe('share administration', () => {
           .filter((r) => r.api === 'ShareGroupDescribe')
           .map((r) => r.fields.groupIds)
       ).toEqual([['a', 'b']])
-      expect(f.cluster.findGroupCoordinator.mock.calls.map(([options]) => options)).toEqual([
-        { groupId: 'a' },
-        { groupId: 'b' },
+      expect(
+        f.cluster.findGroupCoordinator.mock.calls.map(([{ groupId, coordinatorType }]) => ({
+          groupId,
+          coordinatorType,
+        }))
+      ).toEqual([
+        { groupId: 'a', coordinatorType: 0 },
+        { groupId: 'b', coordinatorType: 0 },
       ])
     })
 
@@ -475,7 +481,7 @@ describe('share administration', () => {
       }
     )
 
-    test('relocates a group once for a thrown NOT_COORDINATOR and keeps the new route when it throws again', async () => {
+    test('looks the coordinator up again after every thrown NOT_COORDINATOR, within the retry budget', async () => {
       const first = coordinator(0)
       const second = coordinator(1)
       first.shareGroupDescribe.mockRejectedValue(createErrorFromCode(16))
@@ -486,7 +492,7 @@ describe('share administration', () => {
       expect(result.groups.map((g) => [g.groupId, g.errorCode, g.errorMessage])).toEqual([
         ['a', -1, createErrorFromCode(16).message],
       ])
-      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(retry.retries + 1)
       expect(first.shareGroupDescribe).toHaveBeenCalledTimes(1)
       expect(second.shareGroupDescribe).toHaveBeenCalledTimes(retry.retries)
     })
@@ -1605,13 +1611,13 @@ describe('share administration', () => {
       return createAdmin({
         logger: newLogger(),
         retry: { retries: 0 },
-        cluster: {
+        cluster: withCoordinatorLeases({
           refreshMetadata: async () => {},
           findGroupCoordinator: async () => harness.broker,
           brokerPool: { brokers: { 0: harness.broker } },
           findBroker: async () => harness.broker,
           targetTopics: new Set(),
-        },
+        }),
       })
     }
 

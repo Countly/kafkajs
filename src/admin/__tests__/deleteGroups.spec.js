@@ -3,6 +3,7 @@ const createConsumer = require('../../consumer')
 const createProducer = require('../../producer')
 const { KafkaJSProtocolError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const {
   createCluster,
@@ -146,8 +147,7 @@ describe('Admin > deleteGroups > stale coordinator recovery', () => {
         })),
       }
 
-      // A cluster without the lease API keeps the plain `findGroupCoordinator` route
-      const cluster = {
+      const cluster = withCoordinatorLeases({
         targetTopics: new Set(),
         refreshMetadata: jest.fn(async () => {}),
         findGroupCoordinator: jest
@@ -156,7 +156,7 @@ describe('Admin > deleteGroups > stale coordinator recovery', () => {
             throw new KafkaJSProtocolError(createErrorFromCode(code))
           })
           .mockImplementationOnce(() => broker),
-      }
+      })
 
       const admin = createAdmin({
         cluster,

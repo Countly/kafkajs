@@ -268,8 +268,8 @@ describe('Consumer > coordinator lookup scopes', () => {
     fences[0].close(errors[0])
     expect(calls[0].fence.closed).toBe(false)
     fences[1].close(errors[1])
-    expect(calls[0].fence.closed).toBe(true)
     expect(await Promise.all(callers)).toEqual(errors)
+    expect(calls[0].fence.closed).toBe(true)
   })
 
   test('releaseUnfenced fails the waiters that wait until the stop and leaves the others and the lease', async () => {

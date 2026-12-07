@@ -1,5 +1,6 @@
 const createAdmin = require('..')
 const { KafkaJSTimeout, KafkaJSError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const held = () => {
   let resolve
@@ -425,7 +426,7 @@ describe('admin invocation deadlines', () => {
           },
         }
       )
-      const cluster = {
+      const cluster = withCoordinatorLeases({
         enforceRequestTimeout,
         brokerPool: { brokers: { 0: broker } },
         allowAutoTopicCreation: false,
@@ -436,7 +437,6 @@ describe('admin invocation deadlines', () => {
         findConnectedBroker: async () => broker,
         findBroker: async () => broker,
         findGroupCoordinator: async () => broker,
-        withCoordinatorBroker: (_nodeId, work) => work(broker),
         getNodeIds: () => ['0'],
         findTopicPartitionMetadata: () => [{ partitionId: 0, leader: 0 }],
         findLeaderForPartitions: () => ({ 0: [0] }),
@@ -444,7 +444,7 @@ describe('admin invocation deadlines', () => {
           stalled === 'fetchTopicsOffset'
             ? sent
             : async () => [{ topic: 't', partitions: [{ partition: 0, offset: '1' }] }],
-      }
+      })
       const admin = createAdmin({ cluster, logger, apiTimeout: 10, retry: { retries: 0 } })
       const result = observe(admin[method](...args))
       await jest.advanceTimersByTimeAsync(0)

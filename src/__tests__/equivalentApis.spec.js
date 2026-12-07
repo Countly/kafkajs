@@ -26,6 +26,10 @@ const adminFactory = require('../admin')
 const apiKeys = require('../protocol/requests/apiKeys')
 const expectedWire = require('../../testHelpers/wire/expected')
 const { createGroupApiBroker } = require('../broker/__tests__/fixtures/groupApiHarness')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../testHelpers/coordinatorLeases')
 const { ShareAckLedger } = require('../consumer/share/shareAckLedger')
 const {
   A,
@@ -1130,21 +1134,23 @@ describe('admin detail and lag equivalents', () => {
         responses: [{ topic: 't', partitions: [{ partition: 0, offset: committed }] }],
       })),
     }
-    const cluster = {
-      findGroupCoordinator: async () => coordinator,
-      addTargetTopic: async () => {},
-      refreshMetadataIfNecessary: async () => {},
-      findTopicPartitionMetadata: () => [{ partitionId: 0 }],
-      fetchTopicsOffset: jest.fn(async (topics, options) => {
-        expect(options.isolationLevel).toBe(0)
-        return [
-          {
-            topic: 't',
-            partitions: [{ partition: 0, offset: topics[0].fromBeginning ? '7' : '100' }],
-          },
-        ]
-      }),
-    }
+    const cluster = withGroupCoordinator(
+      {
+        addTargetTopic: async () => {},
+        refreshMetadataIfNecessary: async () => {},
+        findTopicPartitionMetadata: () => [{ partitionId: 0 }],
+        fetchTopicsOffset: jest.fn(async (topics, options) => {
+          expect(options.isolationLevel).toBe(0)
+          return [
+            {
+              topic: 't',
+              partitions: [{ partition: 0, offset: topics[0].fromBeginning ? '7' : '100' }],
+            },
+          ]
+        }),
+      },
+      coordinator
+    )
     const admin = createAdmin({ cluster, logger: logger(), retry })
     const observed = []
     for (committed of ['0', '20', '50']) {
@@ -1183,12 +1189,12 @@ it('R1§C:forceTerminateTransaction', async () => {
       return { producerId: '9007199254740993', producerEpoch: 8 }
     },
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: async ({ coordinatorType }) => {
       expect(coordinatorType).toBe(1)
       return broker
     },
-  }
+  })
   const admin = createAdmin({ cluster, logger: logger(), retry })
   const forceTerminateEquivalent = (id) => admin.fenceProducers({ transactionalIds: [id] })
   const equivalent = await forceTerminateEquivalent('tx-a')
@@ -1349,31 +1355,33 @@ const resetRig = async ({
   broker.nodeId = 0
   await broker.connect()
   const lookups = []
-  const cluster = {
-    findGroupCoordinator: async () => broker,
-    refreshMetadata: async () => {},
-    addTargetTopic: async () => {},
-    refreshMetadataIfNecessary: async () => {},
-    findTopicPartitionMetadata: () => partitions.map((partitionId) => ({ partitionId })),
-    fetchTopicsOffset: async ([request]) => {
-      lookups.push(request)
-      const source =
-        request.fromTimestamp !== undefined
-          ? offsets.at
-          : request.fromBeginning
-            ? offsets.low
-            : offsets.high
-      return [
-        {
-          topic: request.topic,
-          partitions: request.partitions.map(({ partition }) => ({
-            partition,
-            offset: source[partition],
-          })),
-        },
-      ]
+  const cluster = withGroupCoordinator(
+    {
+      refreshMetadata: async () => {},
+      addTargetTopic: async () => {},
+      refreshMetadataIfNecessary: async () => {},
+      findTopicPartitionMetadata: () => partitions.map((partitionId) => ({ partitionId })),
+      fetchTopicsOffset: async ([request]) => {
+        lookups.push(request)
+        const source =
+          request.fromTimestamp !== undefined
+            ? offsets.at
+            : request.fromBeginning
+              ? offsets.low
+              : offsets.high
+        return [
+          {
+            topic: request.topic,
+            partitions: request.partitions.map(({ partition }) => ({
+              partition,
+              offset: source[partition],
+            })),
+          },
+        ]
+      },
     },
-  }
+    broker
+  )
   return {
     admin: adminFactory({ cluster, retry, logger: logger() }),
     lookups,
@@ -1930,14 +1938,14 @@ it('maps synthetic DeleteGroups v3 outcomes through Admin and Broker for a share
     const admin = adminFactory({
       logger: logger(),
       retry,
-      cluster: {
+      cluster: withCoordinatorLeases({
         refreshMetadata: async () => {},
-        findGroupCoordinator: async (options) => {
-          lookups.push(options)
+        findGroupCoordinator: async ({ groupId, coordinatorType }) => {
+          lookups.push({ groupId, coordinatorType })
           return harness.broker
         },
         targetTopics: new Set(),
-      },
+      }),
     })
     expect(admin.deleteShareGroups).toBeUndefined()
     if (code === 0) {
@@ -1956,7 +1964,7 @@ it('maps synthetic DeleteGroups v3 outcomes through Admin and Broker for a share
         },
       ])
     }
-    expect(lookups).toEqual([{ groupId: GROUP }])
+    expect(lookups).toEqual([{ groupId: GROUP, coordinatorType: 0 }])
     expect(harness.requests.map(({ apiKey, apiVersion }) => [apiKey, apiVersion])).toEqual([
       [apiKeys.DeleteGroups, 3],
     ])
@@ -1995,14 +2003,14 @@ it('R1§C:deleteShareGroups', async () => {
     const admin = adminFactory({
       logger: logger(),
       retry,
-      cluster: {
+      cluster: withCoordinatorLeases({
         refreshMetadata: async () => {},
-        findGroupCoordinator: async (options) => {
-          lookups.push(options)
+        findGroupCoordinator: async ({ groupId, coordinatorType }) => {
+          lookups.push({ groupId, coordinatorType })
           return harness.broker
         },
         targetTopics: new Set(),
-      },
+      }),
     })
     expect(admin.deleteShareGroups).toBeUndefined()
     if (code === 0) {
@@ -2021,7 +2029,7 @@ it('R1§C:deleteShareGroups', async () => {
         },
       ])
     }
-    expect(lookups).toEqual([{ groupId: GROUP }])
+    expect(lookups).toEqual([{ groupId: GROUP, coordinatorType: 0 }])
     expect(harness.requests.map(({ apiKey, apiVersion }) => [apiKey, apiVersion])).toEqual([
       [apiKeys.DeleteGroups, 3],
     ])

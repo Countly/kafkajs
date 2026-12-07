@@ -2,6 +2,7 @@ const createAdmin = require('../index')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 /**
  * @param {string} api the lower-camel directory of the API, e.g. `createTopics`
@@ -29,12 +30,12 @@ describe('Admin > topic, partition and group administration at the newest versio
     return createAdmin({
       logger: newLogger(),
       retry: { retries: 0 },
-      cluster: {
+      cluster: withCoordinatorLeases({
         refreshMetadata: async () => {},
         findControllerBroker: async () => harness.broker,
         findGroupCoordinator: async () => harness.broker,
         targetTopics: new Set(),
-      },
+      }),
     })
   }
 

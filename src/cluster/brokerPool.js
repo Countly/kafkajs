@@ -1836,36 +1836,6 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Starts work on the current incarnation of a coordinator node. A metadata refresh can replace
-   * its broker during connection setup, so check the table again after successful setup. A setup
-   * failure goes to the caller's retrier even if the broker or pool changed while it ran.
-   * @template T
-   * @param {number} nodeId coordinator node id
-   * @param {(broker: Broker) => Promise<T>} work request to start while the broker is current
-   * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] original consumer operation
-   * @returns {Promise<T>} the request's result
-   */
-  async withCoordinatorBroker(nodeId, work, { fence } = {}) {
-    for (;;) {
-      fence?.check()
-      checked(null)
-      const broker = this.brokers[nodeId]
-      if (!broker) {
-        throw new KafkaJSBrokerNotFound(`Broker ${nodeId} not found in the cached metadata`)
-      }
-      const pool = broker.connectionPool
-      try {
-        await this.connectBroker(broker, { fence, retry: false })
-      } finally {
-        fence?.check()
-        checked(null)
-      }
-      if (this.brokers[nodeId] === broker && broker.connectionPool === pool) return work(broker)
-    }
-  }
-
-  /**
    * Tries brokers in shuffled order, skipping connection failures as well as callback failures.
    * Other lookup failures propagate immediately. If no callback succeeds, the last connection
    * failure is thrown if any broker failed to connect; otherwise returns null.
@@ -2019,10 +1989,9 @@ module.exports = class BrokerPool {
    * @param {Broker} broker
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] see `findBroker`
-   * @param {boolean} [options.retry=true] whether the pool owns retries for this connection
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, retry = true, preDialGuard, preDialCancel } = {}) {
+  async connectBroker(broker, { fence, preDialGuard, preDialCancel } = {}) {
     if (broker.isConnected()) {
       return
     }
@@ -2116,14 +2085,7 @@ module.exports = class BrokerPool {
       }
     }
 
-    if (retry) return this.retryFor(fence)(connect)
-    return connect(
-      (error) => {
-        throw error
-      },
-      0,
-      0
-    )
+    return this.retryFor(fence)(connect)
   }
 
   /**
