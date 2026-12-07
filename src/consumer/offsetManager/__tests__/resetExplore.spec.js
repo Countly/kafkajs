@@ -50,6 +50,7 @@ const RANDOM_KINDS = [
 const RANDOM_SHAPES = 500
 const RANDOM_RUNS = 151968
 const RANDOM_SEED = 20261016
+const YIELD_EVERY = 1000
 
 /** The explored set is part of the contract: a change to it must be reviewed. */
 const DECLARED_RUNS = 153744
@@ -324,6 +325,8 @@ describe('Consumer > OffsetManager > exploring operation orderings', () => {
       for (const order of orderings) {
         await check(`random shape ${at}`, shape, partitionCount, order, RANDOM_SEED)
         explored += 1
+        // The orderings settle on microtasks only, so yield for the test timeout to be able to fire.
+        if (explored % YIELD_EVERY === 0) await new Promise(setImmediate)
       }
     }
 
