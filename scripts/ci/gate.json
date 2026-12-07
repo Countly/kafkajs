@@ -26453,6 +26453,7 @@
         "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsetsIfNecessary refuses a payload offset that is a plain object and writes nothing",
         "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsetsIfNecessary refuses a payload offset that is a bigint above int64 and writes nothing",
         "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsetsIfNecessary commits a valid payload offset exactly",
+        "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsetsIfNecessary skips a topic entry without partitions and commits the rest",
         "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsets refuses a negative offset given as a number and writes nothing",
         "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsets refuses a negative offset given as a decimal string and writes nothing",
         "src/consumer/__tests__/commitOffsetValidation.spec.js › Consumer > the offsets a commit is given, over a scripted broker commitOffsets refuses a negative offset given as a bigint and writes nothing",

@@ -209,6 +209,14 @@ describe('Consumer > the offsets a commit is given, over a scripted broker', () 
     expect(written()).toEqual(['9'])
   })
 
+  test('commitOffsetsIfNecessary skips a topic entry without partitions and commits the rest', async () => {
+    await batchCall({
+      topics: [{ topic: 'other-topic' }, ...payloadOf('9').topics],
+    })
+
+    expect(written()).toEqual(['9'])
+  })
+
   test('commitOffsetsIfNecessary commits the offset it checked when the caller changes the cell after the call', async () => {
     const cell = { partition: 0, offset: '9' }
 
