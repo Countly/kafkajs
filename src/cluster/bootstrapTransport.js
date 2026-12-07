@@ -76,6 +76,19 @@ class BootstrapTransport {
   }
 
   /**
+   * Puts a ready-made broker in the slot (null empties it) and fences builds in progress, as a
+   * completed build would. For a caller that owns the broker (a test double of the pool); the
+   * caller retires the broker the slot held.
+   * @param {import('../broker')|null} broker
+   * @returns {void}
+   */
+  install(broker) {
+    if (broker === this.broker) return
+    this.broker = broker
+    this.epoch += 1
+  }
+
+  /**
    * Empties the slot and fences builds in progress. The caller retires the returned broker.
    * @returns {import('../broker')|null} the broker the slot held
    */

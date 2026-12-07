@@ -238,15 +238,17 @@ describe('Obsolete broker dispatch', () => {
     ['a fractional node id', 1.5],
   ])('an endpoint with %s installs no broker and builds no pool', async (_, nodeId) => {
     const { pool, builder } = build()
+    pool.brokers = { 1: broker(1) }
 
     await pool.applyNodeEndpoints([{ nodeId, host: 'next', port: 9092 }])
 
-    expect(Object.keys(pool.brokers)).toEqual([])
+    expect(Object.keys(pool.brokers)).toEqual(['1'])
     expect(builder.buildAddressed).not.toHaveBeenCalled()
   })
 
   it('an endpoint with a non-negative integer node id and a usable address is applied', async () => {
     const { pool, builder } = build()
+    pool.brokers = { 1: broker(1) }
 
     await pool.applyNodeEndpoints([{ nodeId: 3, host: 'next', port: 9092 }])
 
@@ -258,6 +260,7 @@ describe('Obsolete broker dispatch', () => {
 
   it('a hint at the bootstrap address builds an ordinary broker and leaves the bootstrap broker attached', async () => {
     const { pool, seed } = build()
+    pool.brokers = { 1: broker(1, 'peer') }
     const seedPool = seed.connectionPool
     await pool.applyNodeEndpoints([{ nodeId: 0, host: 'seed', port: 9092 }])
     expect(pool.seedBroker).toBe(seed)
@@ -390,6 +393,29 @@ describe('Overlapping metadata refreshes', () => {
     )
     expect(fixture.pool.brokers[2]).toBe(peer)
     expect(fixture.pool.rackOf(2)).toBe('newer')
+  })
+
+  it('rebuild a broker the older reply omitted and the newer reply lists', async () => {
+    const fixture = build()
+    const peer = broker(3, 'peer')
+    fixture.pool.brokers[3] = peer
+    await overlap(
+      fixture,
+      { brokers: [SEED_NODE, { nodeId: 1, host: 'first', port: 9092 }], topicMetadata: [] },
+      {
+        brokers: [
+          SEED_NODE,
+          { nodeId: 1, host: 'second', port: 9092 },
+          { nodeId: 3, host: 'peer', port: 9092 },
+        ],
+        topicMetadata: [],
+      }
+    )
+    const current = fixture.pool.brokers[3]
+    expect(current).not.toBe(peer)
+    expect(current.connectionPool).toMatchObject({ host: 'peer', port: 9092 })
+    expect(peer.retire).toHaveBeenCalledTimes(1)
+    expect(current.retire).not.toHaveBeenCalled()
   })
 
   it('keep a broker discarded by the newer reply gone', async () => {
@@ -559,7 +585,7 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
       logger: newLogger(),
       retry: { retries: 0 },
     })
-    let peer, newcomer, gate, heldRequest, closing
+    let peer, gate, heldRequest, closing
     try {
       await cluster.connect()
       await cluster.refreshMetadata()
@@ -595,10 +621,12 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
           expect(error.name).toBe('KafkaJSConnectionError')
         })
       } else {
+        // The disconnect emptied the table, and a hint never makes the first member.
         await cluster.brokerPool.applyNodeEndpoints([
           { nodeId: 2, host: 'node2', port: 9092, rack: null },
         ])
-        newcomer = await cluster.findBroker({ nodeId: 2 })
+        expect(cluster.brokerPool.brokers[2]).toBeUndefined()
+        expect(seam.socketsOpenedTo({ host: 'node2', port: 9092 })).toBe(0)
       }
       gate.release()
       gate = undefined
@@ -613,7 +641,6 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
       await cluster.disconnect()
       // Cleanup follows the assertion, so it cannot conceal an orphan.
       await peer?.disconnect()
-      await newcomer?.disconnect()
     }
   }
 )
@@ -1284,6 +1311,7 @@ describe('Metadata answers across a rebootstrap', () => {
 
   it('a broker added to the table while the new seed is built is retired by the rebootstrap', async () => {
     const { pool, builder } = build()
+    pool.brokers = { 1: broker(1) }
     let releaseSeed
     builder.build.mockImplementationOnce(
       () =>

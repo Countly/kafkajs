@@ -340,21 +340,19 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
     expect(connectedAddresses()).toEqual([addressOf(SEED)])
   })
 
-  test("a hint for an unknown node at the seed broker's address never adopts the seed broker", async () => {
+  test('a hint before the first image makes no broker and keeps the bootstrap broker', async () => {
     await cluster.connect()
     const { seedBroker } = cluster.brokerPool
     const brokersCreated = created.length
-    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
 
     await cluster.brokerPool.applyNodeEndpoints([SEED])
 
-    const ordinary = cluster.brokerPool.brokers[SEED.nodeId]
-    expect(ordinary).not.toBe(seedBroker)
-    expect(ordinary.isConnected()).toBe(false)
+    expect(cluster.brokerPool.brokers).toEqual({})
+    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
     expect(cluster.brokerPool.seedBroker).toBe(seedBroker)
     expect(seedBroker.nodeId).toBeUndefined()
-    expect(cluster.rackOf(SEED.nodeId)).toEqual(SEED.rack)
-    expect(created).toHaveLength(brokersCreated + 1)
+    expect(cluster.rackOf(SEED.nodeId)).toBeUndefined()
+    expect(created).toHaveLength(brokersCreated)
     expect(connectedAddresses()).toEqual([addressOf(SEED)])
   })
 

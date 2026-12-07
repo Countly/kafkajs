@@ -415,8 +415,9 @@ module.exports = class BrokerPool {
     return this.topology.brokers
   }
 
+  /** Installs a ready-made table through the topology, so its racks and revision stay in step. */
   set brokers(table) {
-    this.topology.brokers = table
+    this.topology.adopt(table)
   }
 
   /**
@@ -428,8 +429,9 @@ module.exports = class BrokerPool {
     return this.bootstrap.broker ?? undefined
   }
 
+  /** Installs a ready-made bootstrap broker through its transport, so builds in progress give up. */
   set seedBroker(broker) {
-    this.bootstrap.broker = broker ?? null
+    this.bootstrap.install(broker ?? null)
   }
 
   /**
@@ -476,7 +478,10 @@ module.exports = class BrokerPool {
   publishOrdinary(rows) {
     if (rows.length === 0) return
     this.setupMetadataEndpoints = new Map(
-      rows.map(({ nodeId, host, port }) => [String(nodeId), `${host}:${port}`])
+      OrdinaryTopology.distinct(rows).map(({ nodeId, host, port }) => [
+        String(nodeId),
+        `${host}:${port}`,
+      ])
     )
     const detached = this.topology.publish(rows, (endpoint) => this.createOrdinaryBroker(endpoint))
     this.retainSetupEndpoints()
@@ -627,7 +632,10 @@ module.exports = class BrokerPool {
    * broker that names no node says -1).
    *
    * Adding an unknown node id is allowed; removing one is not - only a metadata response may
-   * shrink the broker table.
+   * shrink the broker table. A hint updates a cluster a Metadata image already named: while the
+   * table is empty (before the first image, or after a rebootstrap or disconnect) it changes
+   * nothing, so the table is nonempty only once this lifecycle has published an image and
+   * discovery keeps using the bootstrap broker until then.
    *
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
    * @public
@@ -644,6 +652,10 @@ module.exports = class BrokerPool {
     if (!nodeEndpoints || nodeEndpoints.length === 0) {
       return
     }
+    // A hint updates a cluster an image already named; it never makes the first member, or a hint
+    // written before a rebootstrap would make the table nonempty and divert discovery from the
+    // bootstrap broker.
+    if (keys(this.topology.brokers).length === 0) return
 
     for (const endpoint of nodeEndpoints) {
       const { nodeId, host, port } = endpoint

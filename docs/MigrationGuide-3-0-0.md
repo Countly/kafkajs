@@ -1635,9 +1635,26 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   brokers, each on its own connection, even the broker at the seed address; so that broker costs
   one more connection setup (ApiVersions, and SASL) than in kafkajs 2.2.4, and `isConnected()` can
   be false until the first request to a listed broker connects. An answer that names no broker
-  keeps the bootstrap connection. A reconnect or rebootstrap reads `brokers` again and dials the
-  next seed in turn. *What to do:* nothing, unless a firewall allows only the seed address: every
-  advertised broker address must be reachable.
+  changes neither the broker list nor the bootstrap connection (its topics are still used);
+  kafkajs 2.2.4 emptied its broker list on such an answer, which closed every broker connection.
+  A reconnect or rebootstrap reads `brokers` again and dials the next seed in turn. *What to do:*
+  nothing, unless a firewall allows only the seed address: every advertised broker address must
+  be reachable.
+
+- **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
+  its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata
+  answer named brokers, discovery tries only those brokers; the seed list is read again only by
+  a rebootstrap (`metadataRecoveryStrategy: 'rebootstrap'`, the default, and Kafka's KIP-899 and
+  KIP-1102), which starts after `metadataRecoveryRebootstrapTriggerMs` of failures, when every
+  known broker is unavailable (once Metadata has worked since the last rebootstrap), or when the
+  cluster asks for it. With
+  `metadataRecoveryStrategy: 'none'` the client never dials a seed again, as in the Java client.
+  *What to do:* nothing with the default; with `'none'`, keep the listed broker addresses
+  reachable.
+
+- **When every known broker rejects the client's credentials, the call fails with that
+  authentication error.** kafkajs 2.2.4 swallowed the error and went on with its seed
+  connection. *What to do:* fix the credentials; the error now names the cause.
 
 - **Oversized arrays and tagged sections in responses are rejected.** A protocol response that
   declares more than 1,000,000 array entries or more than 10,000 tagged fields now fails with a
@@ -2039,7 +2056,9 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   lookups, lookups by topic id, `assign()`, offset lookups and the leader hints carried in Produce
   and Fetch answers can still act on an answer from before a rebootstrap until the next metadata
   refresh replaces it. If the old cluster is still reachable, such an answer can send a later
-  request there, and a write or offset commit that succeeds there stays. A broker chosen just
+  request there, and a write or offset commit that succeeds there stays. A hint from before a
+  rebootstrap cannot fill the emptied broker list: it changes nothing until a Metadata answer
+  names brokers. A broker chosen just
   before a rebootstrap can be handed to a caller; its request may fail with a retriable connection
   error or may still succeed on the old cluster.
 

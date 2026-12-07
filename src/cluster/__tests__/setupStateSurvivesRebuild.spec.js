@@ -70,6 +70,8 @@ it.each(['seed rotation', 'illegal SASL state', 'hint replacement', 'rebootstrap
       await expect(pool.connectBroker(current)).rejects.toThrow()
     }
     if (path === 'hint replacement') {
+      // A hint updates a table a Metadata image already named.
+      pool.brokers = { 0: pool.createOrdinaryBroker({ nodeId: 0, host: 'a', port: 9092 }) }
       await pool.applyNodeEndpoints([{ nodeId: 0, host: 'b', port: 9092, rack: null }])
       expect(owner.state('b:9092', 0).failures).toBe(0)
       await pool.applyNodeEndpoints([{ nodeId: 0, host: 'a', port: 9092, rack: null }])

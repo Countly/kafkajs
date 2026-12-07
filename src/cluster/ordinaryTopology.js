@@ -19,6 +19,22 @@ class OrdinaryTopology {
   }
 
   /**
+   * The one rule for an image that names an id twice: the first row wins. Everything derived from
+   * an image's rows reads them through here.
+   * @param {Array<{ nodeId: number }>} rows
+   * @returns {Array<object>} the first row of every id, in image order
+   */
+  static distinct(rows) {
+    const seen = new Set()
+    return rows.filter(({ nodeId }) => {
+      const id = String(nodeId)
+      if (seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
+  }
+
+  /**
    * Publishes one complete broker image, synchronously. Of two rows with one id the first wins. An
    * image that names no broker changes nothing: a broker still starting can answer one, and the
    * Java client ignores it too.
@@ -31,10 +47,8 @@ class OrdinaryTopology {
     if (rows.length === 0) return []
     const named = new Set()
     const detached = []
-    for (const row of rows) {
-      const id = String(row.nodeId)
-      if (named.has(id)) continue
-      named.add(id)
+    for (const row of OrdinaryTopology.distinct(rows)) {
+      named.add(String(row.nodeId))
       const replaced = this.place(row, create)
       if (replaced) detached.push(replaced)
     }
@@ -87,6 +101,19 @@ class OrdinaryTopology {
   rackOf(nodeId) {
     const id = String(nodeId)
     return id in this.brokers ? (this.racks.get(id) ?? undefined) : undefined
+  }
+
+  /**
+   * Installs a ready-made table as the current membership, as an image would: the racks of the
+   * earlier table are dropped and the revision advances. For a caller that already owns the
+   * handles (a test double of the pool); the caller retires what the table replaced.
+   * @param {Record<string, import('../broker')>} table handles by node id
+   * @returns {void}
+   */
+  adopt(table) {
+    this.brokers = table
+    this.racks.clear()
+    this.revision += 1
   }
 
   /**

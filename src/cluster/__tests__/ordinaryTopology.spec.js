@@ -247,6 +247,65 @@ describe('Cluster > ordinary topology', () => {
     expect(cluster.brokerPool.topology.revision).toBe(revision)
   })
 
+  test('a hint from before a rebootstrap neither fills the table nor diverts discovery from the bootstrap broker', async () => {
+    const { scripted, cluster, state } = open({
+      nodes: [...NODES, { id: 4, host: HOST, port: 9095 }],
+    })
+    state.image = [row(1, 9092), row(2, 9093)]
+    scripted.down(4)
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    await cluster.brokerPool.rebootstrap('required')
+    const { topology } = cluster.brokerPool
+    const { revision } = topology
+
+    // A Produce answer written before the rebootstrap names node 2 at an address that is down.
+    await cluster.brokerPool.applyNodeEndpoints([row(2, 9095)])
+    expect(cluster.brokerPool.brokers).toEqual({})
+    expect(topology.revision).toBe(revision)
+    expect(cluster.brokerPool.seedBroker).toBeDefined()
+
+    await cluster.refreshMetadata()
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9095 })).toBe(0)
+    expect(cluster.brokerPool.seedBroker).toBeUndefined()
+    expect(cluster.brokerPool.brokers[2].connectionPool.port).toBe(9093)
+  })
+
+  test('an image that names one id twice keeps the first row for the handle and the setup state', () => {
+    const { cluster } = open()
+    const pool = cluster.brokerPool
+
+    pool.publishOrdinary([row(1, 9092), row(1, 9099), row(2, 9093)])
+
+    expect(pool.brokers[1].connectionPool.port).toBe(9092)
+    expect([...pool.setupMetadataEndpoints]).toEqual([
+      ['1', `${HOST}:9092`],
+      ['2', `${HOST}:9093`],
+    ])
+  })
+
+  test('a table or bootstrap broker installed through the pool goes through its owners', () => {
+    const { cluster } = open()
+    const pool = cluster.brokerPool
+    const table = {}
+    const { revision } = pool.topology
+    const { epoch } = pool.bootstrap
+    const stand = { retire: async () => {} }
+
+    pool.brokers = table
+    pool.seedBroker = stand
+    pool.seedBroker = stand
+
+    expect(pool.topology.brokers).toBe(table)
+    expect(pool.topology.revision).toBe(revision + 1)
+    expect(pool.bootstrap.epoch).toBe(epoch + 1)
+    expect(pool.seedBroker).toBe(stand)
+
+    pool.seedBroker = undefined
+    expect(pool.bootstrap.epoch).toBe(epoch + 2)
+    expect(pool.seedBroker).toBeUndefined()
+  })
+
   test('a rack-only change keeps every handle and the revision, and a move advances the revision once', async () => {
     const { cluster, state } = open()
     state.image = [row(1, 9092, 'a'), row(2, 9093, 'a')]
@@ -290,6 +349,27 @@ describe('OrdinaryTopology', () => {
     expect(topology.rackOf(1)).toBe('b')
     expect(topology.rackOf(2)).toBeUndefined()
     expect(create).toHaveBeenCalledTimes(2)
+  })
+
+  test('distinct keeps the first row of every id in image order', () => {
+    expect(OrdinaryTopology.distinct([row(2, 9093), row(1, 9092), row(2, 9099)])).toEqual([
+      row(2, 9093),
+      row(1, 9092),
+    ])
+  })
+
+  test('adopt installs a table as new membership, dropping racks and advancing the revision', () => {
+    const topology = new OrdinaryTopology()
+    topology.publish([row(1, 9092, 'a')], create)
+    const { revision } = topology
+    const table = { 5: { nodeId: 5, connectionPool: { host: HOST, port: 9095 } } }
+
+    topology.adopt(table)
+
+    expect(topology.brokers).toBe(table)
+    expect(topology.rackOf(5)).toBeUndefined()
+    expect(topology.racks.size).toBe(0)
+    expect(topology.revision).toBe(revision + 1)
   })
 
   test('remove drops a handle under every id that holds it, and clear hands back the rest', () => {

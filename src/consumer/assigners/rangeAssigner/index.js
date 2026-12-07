@@ -9,7 +9,8 @@ const partitionMetadata = require('../partitionMetadata')
  */
 class TopicAssignmentState {
   /**
-   * @param {object} options topic, sorted members, decoded partitions, broker racks and opt-in flag
+   * @param {object} options topic, sorted members, decoded partitions, a `get(nodeId)` rack lookup
+   *   over the ordinary topology and the opt-in flag
    * @returns {TopicAssignmentState} assignment-local state; never retained by the factory
    */
   constructor({ topic, members, partitions, brokers, rackAware }) {
@@ -134,9 +135,7 @@ module.exports = ({ cluster, rackAware = false }) => ({
 
     const assignment = new Map(decoded.map(({ memberId }) => [memberId, dictionary()]))
 
-    const brokers = new Map(
-      (cluster.brokerPool?.metadata?.brokers || []).map(({ nodeId, rack }) => [nodeId, rack])
-    )
+    const brokers = { get: (nodeId) => cluster.rackOf?.(nodeId) }
     const states = (groupTopics || topics).map(
       (topic) =>
         new TopicAssignmentState({
