@@ -85,7 +85,7 @@ class CoordinatorBroker {
   #lifecycle
   /** @type {object|null} the lease an explicit `connect()` holds */
   #lease = null
-  /** @type {object|undefined} the ApiVersions ranges of the last binding this facade used */
+  /** @type {object} the ApiVersions ranges of the last binding this facade used */
   #versions
 
   /**
@@ -121,16 +121,14 @@ class CoordinatorBroker {
   /**
    * The ApiVersions ranges by API key, as `Broker#versions`: those the key's current coordinator
    * connection negotiated when it is to this Broker's `nodeId`, else those of the last binding
-   * this facade used (a lookup always negotiated them), else those the ordinary broker of
-   * `nodeId` negotiated. Undefined only when none of them is known.
-   * @returns {object|undefined}
+   * this facade used. Every binding it used was connected, so a lookup always leaves them known.
+   * @returns {object}
    */
   get versions() {
     const binding = this.#currentBinding()
     return (
       (binding?.nodeId === this.nodeId ? binding.transport.broker.versions : undefined) ??
-      this.#versions ??
-      this.#cluster.brokerPool.brokers[this.nodeId]?.versions
+      this.#versions
     )
   }
 
@@ -256,7 +254,7 @@ class CoordinatorBroker {
     this.host = binding.host
     this.port = binding.port
     const { versions, finalizedFeatures, finalizedFeaturesEpoch } = binding.transport.broker
-    this.#versions = versions ?? this.#versions
+    this.#versions = versions
     this.finalizedFeatures = { ...finalizedFeatures }
     this.finalizedFeaturesEpoch = finalizedFeaturesEpoch
   }
