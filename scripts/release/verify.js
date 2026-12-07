@@ -41,6 +41,11 @@ const path = require('node:path')
 
 /** @typedef {(runId: number) => Promise<WorkflowJob[]>} ListJobs the latest attempt's jobs of a run */
 
+/**
+ * @typedef {(runId: number, attempt: number) => Promise<{ conclusion: string|null }>} ReadAttempt one
+ *   attempt of a run: the run list shows only the latest attempt of a rerun run
+ */
+
 /** @typedef {(name: string, version: string) => Promise<boolean>} Lookup true when the registry holds it */
 
 /**
@@ -332,18 +337,38 @@ const verifyCoverageEvidence = async ({ sha, gateWorkflow, listRuns, readEvidenc
 }
 
 /**
- * Rule 13: no full `gate.yml` dispatch (run name `Exit gate: full`, so `only` was empty) for the tagged
- * commit ended red (`failure` or `timed_out`, a cancelled run does not count), and the newest one
- * completed successfully on its first attempt. A red full run is a barrier a later green run does not
- * lift: a failing check is fixed in a new commit. A run of named checks, a push or pull request run, or
- * a run green only after a rerun never counts; a missing run fails.
+ * The first red attempt of a run: its latest attempt when that ended red, else an earlier one read
+ * through `readAttempt` (the run list hides them once the run is rerun).
+ * @param {WorkflowRun} run
+ * @param {ReadAttempt} readAttempt
+ * @returns {Promise<{ conclusion: string, attempt: number }|undefined>} undefined when no attempt ended red
+ */
+const redAttempt = async (run, readAttempt) => {
+  if (run.status === 'completed' && RED.includes(run.conclusion)) {
+    return { conclusion: run.conclusion, attempt: run.run_attempt }
+  }
+  for (let attempt = 1; attempt < run.run_attempt; attempt++) {
+    const { conclusion } = await readAttempt(run.id, attempt)
+    if (RED.includes(conclusion)) return { conclusion, attempt }
+  }
+  return undefined
+}
+
+/**
+ * Rule 13: no attempt of any full `gate.yml` dispatch (run name `Exit gate: full`, so `only` was empty)
+ * for the tagged commit ended red (`failure` or `timed_out`, a cancelled attempt does not count), and
+ * the newest one completed successfully on its first attempt. A red attempt is a barrier that neither a
+ * later green run nor a rerun of the same run lifts: a failing check is fixed in a new commit. A run of
+ * named checks, a push or pull request run, or a run green only after a rerun never counts; a missing
+ * run fails.
  * @param {object} input
  * @param {string} input.sha the tagged commit
  * @param {ListRuns} input.listRuns
+ * @param {ReadAttempt} input.readAttempt reads the earlier attempts of a rerun run
  * @returns {Promise<void>}
  * @throws {ReleaseVerificationError} rule 13, naming the missing or failing run
  */
-const verifyFullGate = async ({ sha, listRuns }) => {
+const verifyFullGate = async ({ sha, listRuns, readAttempt }) => {
   const query = { event: 'workflow_dispatch', head_sha: sha }
   const full = (await matchingRuns(listRuns, GATE_WORKFLOW, query)).filter(
     (run) => run.display_title === FULL_GATE_TITLE
@@ -352,15 +377,15 @@ const verifyFullGate = async ({ sha, listRuns }) => {
   if (!newest) {
     fail(13, `no full ${GATE_WORKFLOW} dispatch ("${FULL_GATE_TITLE}") for commit ${sha}`)
   }
-  const red = newestRun(
-    full.filter(({ status, conclusion }) => status === 'completed' && RED.includes(conclusion)),
-    13
-  )
-  if (red) {
-    fail(
-      13,
-      `the full ${GATE_WORKFLOW} run ${red.id} ended ${red.conclusion} on commit ${sha}; a red full run is not replaced by a later run, fix it in a new commit`
-    )
+  for (const run of full) {
+    const red = await redAttempt(run, readAttempt)
+    if (red) {
+      const where = red.attempt === run.run_attempt ? '' : ` in attempt ${red.attempt}`
+      fail(
+        13,
+        `the full ${GATE_WORKFLOW} run ${run.id} ended ${red.conclusion}${where} on commit ${sha}; a red full run is not replaced by a later run or a rerun, fix it in a new commit`
+      )
+    }
   }
   if (!succeeded(newest)) {
     fail(
@@ -543,6 +568,16 @@ const apiHeaders = (token) => ({
 })
 
 /**
+ * @param {string} repository
+ * @returns {void}
+ * @throws {ReleaseVerificationError} when it is not `owner/name`
+ */
+const checkRepository = (repository) => {
+  if (!REPOSITORY_PATTERN.test(repository))
+    fail(undefined, `repository ${JSON.stringify(repository)} is not owner/name`)
+}
+
+/**
  * Builds a reader of one paged GitHub REST list. Each call requests pages 1, 2, … (100 items per page)
  * and joins them, stopping at the first page with fewer than 100 items.
  * @param {{ repository: string, token: string, fetch?: typeof fetch }} options `fetch` is the test seam
@@ -553,8 +588,7 @@ const apiHeaders = (token) => ({
  *   list is never judged)
  */
 const createPagedList = ({ repository, token, fetch: request = globalThis.fetch }) => {
-  if (!REPOSITORY_PATTERN.test(repository))
-    fail(undefined, `repository ${JSON.stringify(repository)} is not owner/name`)
+  checkRepository(repository)
   const headers = apiHeaders(token)
   return async (route, params, key, label) => {
     const items = []
@@ -602,6 +636,32 @@ const createListJobs = (options) => {
     if (!Number.isSafeInteger(runId) || runId <= 0)
       fail(undefined, `run id ${JSON.stringify(runId)} is not a number`)
     return list(`actions/runs/${runId}/jobs`, { filter: 'latest' }, 'jobs', `run ${runId} jobs`)
+  }
+}
+
+/**
+ * Builds a `readAttempt` over the GitHub REST API, reading one attempt of a run.
+ * @param {{ repository: string, token: string, fetch?: typeof fetch }} options `fetch` is the test seam
+ * @returns {ReadAttempt}
+ * @throws {ReleaseVerificationError} for a repository that is not `owner/name`; the returned function
+ *   throws for a run id or attempt that is not a positive integer and on a non-2xx answer
+ */
+const createReadAttempt = ({ repository, token, fetch: request = globalThis.fetch }) => {
+  checkRepository(repository)
+  const headers = apiHeaders(token)
+  return async (runId, attempt) => {
+    for (const value of [runId, attempt]) {
+      if (!Number.isSafeInteger(value) || value <= 0)
+        fail(undefined, `run id or attempt ${JSON.stringify(value)} is not a number`)
+    }
+    const response = await request(
+      `${API}/repos/${repository}/actions/runs/${runId}/attempts/${attempt}`,
+      { headers }
+    )
+    if (!response.ok) {
+      fail(undefined, `GitHub answered ${response.status} reading run ${runId} attempt ${attempt}`)
+    }
+    return response.json()
   }
 }
 
@@ -804,7 +864,7 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
     listRuns,
     readEvidence: createReadCoverageEvidence({ repository, token }),
   })
-  await verifyFullGate({ sha, listRuns })
+  await verifyFullGate({ sha, listRuns, readAttempt: createReadAttempt({ repository, token }) })
   const { otelVersion } = await verifyOtelManifest({
     tag,
     mainVersion: version,
@@ -836,6 +896,7 @@ module.exports = {
   distTagOf,
   createListRuns,
   createListJobs,
+  createReadAttempt,
   createRegistry,
   verifyMemoryEvidence,
   verifyCoverageEvidence,

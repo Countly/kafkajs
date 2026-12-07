@@ -13,8 +13,9 @@ const HEAD = 'c'.repeat(40)
 const BRANCH = nightly.env.INTEGRATION_BRANCH
 
 /**
- * A `gh` stand-in: it logs its arguments and answers `api .../git/ref/...`, `api .../runs...` and
- * `issue list` from fixture files, applying the real `--jq` filter with jq.
+ * A `gh` stand-in: it logs its arguments and answers `api .../git/ref/...`, `api .../runs...`,
+ * `api .../runs/<id>/attempts/<n>` (file `attempt-<id>-attempts-<n>.json`) and `issue list` from
+ * fixture files, applying the real `--jq` filter with jq.
  */
 const FAKE_GH = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$GH_LOG"
@@ -23,6 +24,10 @@ prev=''
 for arg in "$@"; do [ "$prev" = --jq ] && filter="$arg"; prev="$arg"; done
 case "$*" in
   *git/ref/*) fixture="$FIXTURES/ref.json" ;;
+  *actions/runs/*/attempts/*)
+    key="\${*##*actions/runs/}"
+    key="\${key%% *}"
+    fixture="$FIXTURES/attempt-\${key//\\//-}.json" ;;
   *actions/workflows/*) fixture="$FIXTURES/runs.json" ;;
   'issue list'*) fixture="$FIXTURES/issues.json" ;;
   *) exit 0 ;;
@@ -39,12 +44,19 @@ afterEach(() => {
 /**
  * Runs one job's single step with the fake `gh`.
  * @param {string} job job id in nightly-gate.yml
- * @param {{ runs?: object[], issues?: object[], env?: object }} fixtures
+ * @param {{ runs?: object[], issues?: object[], attempts?: Record<string, string[]>, env?: object }} fixtures
+ *   `attempts` maps a run id to the conclusions of its attempts 1, 2, …
  * @returns {string[]} the `gh` calls, one argument string each
  */
-const runStep = (job, { runs = [], issues = [], env = {} } = {}) => {
+const runStep = (job, { runs = [], issues = [], attempts = {}, env = {} } = {}) => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-gate-'))
   fs.writeFileSync(path.join(dir, 'gh'), FAKE_GH, { mode: 0o755 })
+  for (const [id, conclusions] of Object.entries(attempts)) {
+    conclusions.forEach((conclusion, i) => {
+      const file = path.join(dir, `attempt-${id}-attempts-${i + 1}.json`)
+      fs.writeFileSync(file, JSON.stringify({ conclusion }))
+    })
+  }
   fs.writeFileSync(path.join(dir, 'ref.json'), JSON.stringify({ object: { sha: HEAD } }))
   fs.writeFileSync(path.join(dir, 'runs.json'), JSON.stringify({ workflow_runs: runs }))
   fs.writeFileSync(path.join(dir, 'issues.json'), JSON.stringify(issues))
@@ -65,7 +77,9 @@ const runStep = (job, { runs = [], issues = [], env = {} } = {}) => {
   return fs.readFileSync(log, 'utf8').split('\n').filter(Boolean)
 }
 
+let nextRunId = 100
 const fullRun = (overrides = {}) => ({
+  id: nextRunId++,
   display_title: FULL_GATE_TITLE,
   status: 'completed',
   conclusion: 'success',
@@ -73,6 +87,8 @@ const fullRun = (overrides = {}) => ({
   ...overrides,
 })
 const DISPATCH = `workflow run gate.yml --ref ${BRANCH} -f only=`
+const attemptCall = (id, n) =>
+  `api repos/owner/repo/actions/runs/${id}/attempts/${n} --jq .conclusion`
 
 describe('nightly full gate workflow', () => {
   test('starts nightly or on demand, and follows completed exit gate runs on the integration branch only', () => {
@@ -128,12 +144,27 @@ describe('nightly full gate workflow', () => {
     })
 
     test.each([
-      ['green only after a rerun', fullRun({ run_attempt: 2 })],
       ['a run of named checks', fullRun({ display_title: 'Exit gate: only unit' })],
       ['cancelled', fullRun({ conclusion: 'cancelled' })],
     ])('dispatches again when the head only has a run that is %s', (_label, run) => {
       expect(runStep('dispatch', { runs: [run] })).toContain(DISPATCH)
     })
+
+    test('dispatches again when the head only has a run that is green after a cancelled attempt', () => {
+      const rerun = fullRun({ run_attempt: 2 })
+      const calls = runStep('dispatch', { runs: [rerun], attempts: { [rerun.id]: ['cancelled'] } })
+      expect(calls).toContain(attemptCall(rerun.id, 1))
+      expect(calls).toContain(DISPATCH)
+    })
+
+    test.each(['failure', 'timed_out'])(
+      'skips a head whose run went green only after an attempt that ended %s',
+      (conclusion) => {
+        const rerun = fullRun({ run_attempt: 3 })
+        const attempts = { [rerun.id]: ['cancelled', conclusion] }
+        expect(runStep('dispatch', { runs: [rerun], attempts })).not.toContain(DISPATCH)
+      }
+    )
   })
 
   describe('track', () => {
@@ -178,6 +209,27 @@ describe('nightly full gate workflow', () => {
         )
       )
       expect(calls.filter((call) => call.startsWith('issue close'))).toEqual([])
+    })
+
+    test('a first-attempt green full run on a commit whose other full run went green only after a red attempt leaves the issue open', () => {
+      const rerun = fullRun({ run_attempt: 2 })
+      const runs = [fullRun(), rerun]
+      const attempts = { [rerun.id]: ['failure'] }
+      const calls = runStep('track', { issues: OPEN, runs, attempts, env: ended('success') })
+      expect(calls).toContain(attemptCall(rerun.id, 1))
+      expect(calls.filter((call) => call.startsWith('issue close'))).toEqual([])
+    })
+
+    test('a first-attempt green full run on a commit whose other full run only had a cancelled attempt closes the issue', () => {
+      const rerun = fullRun({ run_attempt: 2 })
+      const attempts = { [rerun.id]: ['cancelled'] }
+      const calls = runStep('track', {
+        issues: OPEN,
+        runs: [fullRun(), rerun],
+        attempts,
+        env: ended('success'),
+      })
+      expect(calls).toContainEqual(expect.stringMatching(/^issue close 41 --comment /))
     })
 
     test.each([
