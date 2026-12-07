@@ -4962,7 +4962,6 @@
         "src/cluster/__tests__/publicCoordinatorBroker.spec.js \u203a Cluster > public coordinator Broker a lookup whose retry backoff a cluster disconnect overtakes rejects without another discovery",
         "src/cluster/__tests__/publicCoordinatorBroker.spec.js \u203a Cluster > public coordinator Broker a looked-up Broker reports the versions its coordinator connection negotiated, after a request and after connect()",
         "src/cluster/__tests__/publicCoordinatorBroker.spec.js › Cluster > public coordinator Broker a looked-up Broker keeps its own node's versions when another owner's binding moved the key to another node",
-        "src/cluster/__tests__/publicCoordinatorBroker.spec.js › Cluster > public coordinator Broker a looked-up Broker with no binding and no remembered versions reports its node's ordinary broker versions",
         "src/cluster/__tests__/findGroupCoordinator.spec.js \u203a Cluster > findGroupCoordinator finds the group coordinator at the address FindCoordinator answered",
         "src/cluster/__tests__/findGroupCoordinator.spec.js \u203a Cluster > findGroupCoordinator finds the transaction coordinator with the transaction key type",
         "src/cluster/__tests__/findGroupCoordinator.spec.js \u203a Cluster > findGroupCoordinator reaches a coordinator Metadata does not list without adding it to the broker table",
