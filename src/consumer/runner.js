@@ -1,5 +1,6 @@
 const { EventEmitter } = require('events')
 const Long = require('../utils/long')
+const { parseOffset, checkedCommitTopics } = require('../utils/offset')
 const createRetry = require('../retry')
 const sleep = require('../utils/sleep')
 const describeThrown = require('../network/describeThrown')
@@ -1952,6 +1953,8 @@ module.exports = class Runner extends EventEmitter {
       await this.eachBatch({
         batch,
         resolveOffset: (offset) => {
+          parseOffset(offset)
+
           /**
            * The transactional producer generates a control record after committing the transaction.
            * The control record is the last record on the RecordBatch, and it is filtered before it
@@ -2069,6 +2072,10 @@ module.exports = class Runner extends EventEmitter {
    * A payload with no `topics` list means "commit what is resolved", which the offset manager
    * already keeps free of revoked partitions, so it passes through untouched.
    *
+   * The payload is checked and copied before anything else (`checkedCommitTopics`): one invalid
+   * offset, or a `topics` that is present but not an array, refuses the whole call, and what is
+   * sent is the checked copy.
+   *
    * One attempt, with the broker's own error, and without the `running` skip of
    * `Runner#commitOffsets`: the final commit of a graceful shutdown still lands. The calling
    * batch fences it through the guard.
@@ -2077,23 +2084,30 @@ module.exports = class Runner extends EventEmitter {
    * @param {object} batch the calling handler's batch
    * @returns {Promise<void>}
    * @throws {KafkaJSCommitFailedError} when the batch or the membership no longer owns the commit
-   * @throws {KafkaJSNonRetriableError} when this consumer has no group: an explicit payload is group-only
+   * @throws {KafkaJSNonRetriableError} when this consumer has no group: an explicit payload is
+   *   group-only; when `topics` is present and not an array; or when an offset of the payload is
+   *   not a valid, non-negative offset (nothing is sent)
    */
   async commitOwnedOffsets(offsets, batch) {
+    const given = offsets.topics
+    if (given !== undefined && !Array.isArray(given)) {
+      throw new KafkaJSNonRetriableError('Invalid topics, expected an array')
+    }
+    const checked = given && checkedCommitTopics(given)
     if (this.consumerGroup.groupId === undefined) {
       throw new KafkaJSNonRetriableError('Consumer groupId must be a non-empty string.')
     }
     const guard = () => this.commitRefusal(undefined, batch)
     const refusal = guard()
     if (refusal) throw refusal
-    if (!Array.isArray(offsets.topics)) {
+    if (!checked) {
       return this.consumerGroup.commitOffsets(offsets, { guard })
     }
 
-    const topics = offsets.topics
+    const topics = checked
       .map((entry) => ({
         ...entry,
-        partitions: (entry.partitions || []).filter(({ partition }) =>
+        partitions: entry.partitions.filter(({ partition }) =>
           this.consumerGroup.isAssigned(entry.topic, partition)
         ),
       }))
@@ -2103,7 +2117,7 @@ module.exports = class Runner extends EventEmitter {
       this.logger.debug('Skipping a commit for partitions this member no longer holds', {
         groupId: this.consumerGroup.groupId,
         memberId: this.consumerGroup.memberId,
-        topics: offsets.topics.map(({ topic }) => topic),
+        topics: checked.map(({ topic }) => topic),
       })
 
       return
