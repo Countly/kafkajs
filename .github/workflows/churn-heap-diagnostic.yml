@@ -1,0 +1,96 @@
+# Heap attribution for the producer-churn soak, run by manual dispatch or a push to its own branch.
+# It runs the full producer-churn profile on a baseline tree (A) and a candidate tree (B), each on
+# its own runner and Compose cluster, with this checkout's churnHeapHook.js preloaded: a V8 heap
+# snapshot is written at every quiet point (baseline, each phase end, teardown). This checkout's
+# heapSnapshotReport.js then compares consecutive snapshots of each tree by owner (product,
+# harness, node, V8 code rows) and lists the constructors and closures that grew most, each with
+# the retainer path of one new instance. It gates nothing and its output is never acceptance
+# evidence.
+name: Churn heap diagnostic
+on:
+  workflow_dispatch:
+    inputs:
+      ref_a:
+        description: Baseline commit (A)
+        type: string
+        default: de31b289ea102f301b8b64bea2e80d7d029a4695
+      ref_b:
+        description: Candidate commit (B); empty means the dispatched commit
+        type: string
+        default: ''
+  push:
+    branches: [p13/k-churn]
+    paths: [.github/workflows/churn-heap-diagnostic.yml, scripts/soak/churnHeapHook.js]
+permissions:
+  contents: read
+jobs:
+  churn:
+    name: churn (${{ matrix.tree }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [a, b]
+    env:
+      KAFKA_VERSION: 4.4.0
+      DO_NOT_STOP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Check out the tree
+        timeout-minutes: 10
+        env:
+          TREE: ${{ matrix.tree }}
+          REF: ${{ matrix.tree == 'a' && (inputs.ref_a || 'de31b289ea102f301b8b64bea2e80d7d029a4695') || (inputs.ref_b || github.sha) }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/tree" "$REF"
+          cd "$RUNNER_TEMP/tree"
+          npm ci --ignore-scripts
+          echo "KAFKAJS_TREE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "OUT=$RUNNER_TEMP/churn-heap-$TREE" >> "$GITHUB_ENV"
+          echo "tree $TREE: $(git rev-parse HEAD)"
+      - name: Run producer-churn with heap snapshots at its quiet points
+        timeout-minutes: 35
+        working-directory: ${{ runner.temp }}/tree
+        env:
+          HOOK: ${{ github.workspace }}/scripts/soak/churnHeapHook.js
+        run: |
+          set -uo pipefail
+          export CHURN_HEAP_DIR="$OUT/heap"
+          ./scripts/testWithKafka.sh "node --expose-gc -r '$HOOK' scripts/soak/soak.js --profile producer-churn" || echo "soak exit $?"
+          mkdir -p "$OUT"
+          cp .tmp/e2e/producer-churn.jsonl "$OUT/" || true
+          ls -l "$CHURN_HEAP_DIR"
+      - name: Compare consecutive quiet points
+        if: always()
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          node --max-old-space-size=8192 scripts/soak/heapSnapshotReport.js "$OUT" | tee "$OUT/report.txt"
+          {
+            echo "### Tree $KAFKAJS_TREE: h00 baseline, h01 after steady, h02 after outage, h03 after buffer-pressure, h04 teardown"
+            echo '```'
+            cat "$OUT/report.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Stop cluster and compress the snapshots
+        if: always()
+        working-directory: ${{ runner.temp }}/tree
+        run: |
+          docker compose -f docker-compose.yml down --volumes --remove-orphans || true
+          find "$OUT" -name '*.heapsnapshot' -exec gzip -6 {} + || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: churn-heap-${{ matrix.tree }}
+          retention-days: 14
+          path: ${{ runner.temp }}/churn-heap-${{ matrix.tree }}/
+          if-no-files-found: warn
