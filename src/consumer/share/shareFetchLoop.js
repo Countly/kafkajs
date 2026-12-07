@@ -2,8 +2,10 @@ const createRetry = require('../../retry')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const { withConsumerOperation } = require('../../admin/deadline')
+const { decodeRecordsBlock } = require('../../protocol/requests/fetch/v4/decodeMessages')
+const { ExpansionBudget } = require('../../protocol/message/compression/expansionBudget')
 const { KafkaJSInvariantViolation, KafkaJSNonRetriableError } = require('../../errors')
-const { ShareAckLedger, validateAcknowledgements } = require('./shareAckLedger')
+const { ShareAckLedger, validateAcknowledgements, lockDeadline } = require('./shareAckLedger')
 const { ShareRecordWalk } = require('./shareRecordWalk')
 const { ShareSession, ShareSessionStaleError } = require('./shareSession')
 const shareCapability = require('./shareCapability')
@@ -35,16 +37,21 @@ const IMPLEMENTED = {
  */
 const keyOf = (topicId, partition) => `${topicId}:${partition}`
 
+/** @returns {{records: object[], deliveryCounts: Uint16Array}} A fresh delivery of no records. */
+const emptyDelivery = () => ({ records: [], deliveryCounts: new Uint16Array(0) })
+
 /**
  * One acquisition of one partition, as this loop retains it. A partition may have several while
- * older terminal results wait for their turn; they are never merged into one request.
+ * older terminal results wait for their turn; they are never merged into one request. The decoded
+ * parts of one answer are separate rows that share their token: their tickets go out together.
  * @typedef {object} Cohort
  * @property {string} topic Topic name, used only in outcomes.
  * @property {string} topicId Topic UUID.
  * @property {number} partition Partition index.
  * @property {object|symbol} token The acquisition's opaque identity, kept as the ledger's token.
  * @property {ShareAckLedger} ledger The acquisition's compact acknowledgement state.
- * @property {object} walk The classified walk of the answer, `walk.deliver` first.
+ * @property {object} walk The classified walk of the answer. `walk.deliver` holds the decoded
+ *   records only until the part's handlers finish or are skipped, then it is empty.
  * @property {boolean} pendingHandlers True until every delivery was handed to a handler or dropped.
  * @property {boolean} dispatched True once the handler callback was given this acquisition.
  */
@@ -65,6 +72,28 @@ const keyOf = (topicId, partition) => `${topicId}:${partition}`
  * @property {{connection: object}|null} binding The data socket the request was bound to.
  * @property {boolean} [settled] Final only: true once the transport call itself ended, whatever
  *   its owner's wait did, so only the socket of a request still unanswered is ever closed.
+ */
+
+/**
+ * The acquired records of one partition that a decompression budget cut left undecoded: still
+ * acquired by the broker under the answer's lock, held here only as raw bytes and offset ranges.
+ * @typedef {object} UndecodedTail
+ * @property {string} key Partition key.
+ * @property {string} topic Topic name, used only in outcomes.
+ * @property {string} topicId Topic UUID.
+ * @property {number} partition Partition index.
+ * @property {object|symbol} token The acquisition token of the answer's first part.
+ * @property {object[]} ranges Undecoded acquired ranges, with their delivery counts.
+ * @property {Buffer} rest The records block from the first undecoded batch on.
+ */
+
+/**
+ * What is left of one fetch answer after a part was decoded.
+ * @typedef {object} AnswerRemainder
+ * @property {number} sentAt Pre-write time of the fetch, shared by every part's ledger.
+ * @property {number} lockDuration The answer's acquisition lock timeout.
+ * @property {number} deadline When the answer's acquisition lock lapses.
+ * @property {Map<string, UndecodedTail>} tails The undecoded tails, in answer order.
  */
 
 /**
@@ -115,6 +144,14 @@ class OpenFence {
  * fetching request starts before that ends, so nothing is prefetched. The FIFO ends before the
  * handlers, so a renewal or flush issued by a handler can use it while the round is still open.
  *
+ * An answer is decoded in parts, each under its own decompression budget of
+ * `maxDecompressedBatchBytes`. A part's cut keeps the rest of the answer acquired, as raw bytes;
+ * once the part's handlers finished, the next part is decoded and handed over, until the answer is
+ * done, all inside the same round. A part's decoded records are let go as soon as its handlers
+ * finish, the last part of an answer included, so one budget is held at a time across answers too.
+ * Nothing is released because of the budget, as in the Java client, which also decodes an answer
+ * lazily and never releases for memory.
+ *
  * Forget model: with `P` the session's previous model, `T` every partition listed in a request,
  * `W` the wanted set and `H` the partitions still holding undelivered work, a fetch forgets
  * `{p in P∪T | p not in W and p not in H}` and the answer applies `(P∪T) − forgotten`.
@@ -146,12 +183,16 @@ class ShareFetchLoop {
    * @param {(oldOpen: symbol, reason: string, cause?: Error) => void} [options.onReset] Called once
    *   per session reset, after every old acquisition was invalidated.
    * @param {(cohorts: Cohort[]) => Promise<void>} [options.dispatch] Hands the acquisitions of one
-   *   answer to the handlers; resolves when every delivery was handled, dropped or released.
+   *   decoded part of an answer to the handlers; resolves when every delivery was handled, dropped
+   *   or released.
+   * @param {() => boolean} [options.admitting] Whether the run still starts handlers. Once it does
+   *   not, an answer's undecoded remainder is released like unstarted records, never decoded.
    * @param {{membershipToken?: symbol, acquire?: Function}} [options.authority] The captured run
    *   authority: the issued membership token and the factory of acquisition tokens.
    * @param {object} [options.retry] Retry options whose backoff schedule paces errors.
    * @param {boolean} [options.checkCrcs] Passed to the record decoder when defined.
-   * @param {number} [options.maxDecompressedBatchBytes] Passed to the record decoder when defined.
+   * @param {number} [options.maxDecompressedBatchBytes] Passed to the record decoder when defined;
+   *   also the budget of each decoded part of an answer.
    */
   constructor({
     session,
@@ -173,6 +214,7 @@ class ShareFetchLoop {
     onFatal = () => {},
     onReset = () => {},
     dispatch = async () => {},
+    admitting = () => true,
     authority = {},
     retry,
     checkCrcs,
@@ -198,8 +240,14 @@ class ShareFetchLoop {
     this.onFatal = onFatal
     this.onReset = onReset
     this.dispatch = dispatch
+    this.admitting = admitting
     this.authority = authority
     this.decode = { checkCrcs, maxDecompressedBatchBytes }
+    /**
+     * The undecoded rest of the answer being handed over; null between answers.
+     * @type {AnswerRemainder|null}
+     */
+    this.remainder = null
     this.schedule = createRetry.backoff(retry)
     this.retryTime = null
     this.cohorts = new Map()
@@ -333,19 +381,24 @@ class ShareFetchLoop {
     const token = this.session.token
     const task = async () => {
       const result = await this.session.enqueue(fetch)
-      if (!result.reset && !result.closed) {
-        const refused = this.session.refusal(token)
-        if (!refused) {
-          await handlers(result.reply)
-          const afterHandlers = this.session.refusal(token)
-          if (!afterHandlers) {
-            try {
-              await this.runEffects(result, token)
-            } catch (error) {
-              if (!(error instanceof ShareSessionStaleError) || !this.reopenable(token)) throw error
-            }
-          } else if (!this.reopenable(token)) throw afterHandlers
-        } else if (!this.reopenable(token)) throw refused
+      try {
+        if (!result.reset && !result.closed) {
+          const refused = this.session.refusal(token)
+          if (!refused) {
+            await handlers(result.reply)
+            const afterHandlers = this.session.refusal(token)
+            if (!afterHandlers) {
+              try {
+                await this.runEffects(result, token)
+              } catch (error) {
+                if (!(error instanceof ShareSessionStaleError) || !this.reopenable(token))
+                  throw error
+              }
+            } else if (!this.reopenable(token)) throw afterHandlers
+          } else if (!this.reopenable(token)) throw refused
+        }
+      } finally {
+        for (const row of result.reply) this.dropDecoded(row)
       }
       await this.pace(result)
       return result
@@ -428,18 +481,168 @@ class ShareFetchLoop {
   }
 
   /**
-   * Hands the acquisitions of one answer to the handlers, then marks each current one ready.
+   * Hands the acquisitions of one answer to the handlers, one decoded part after another, and
+   * marks each current one ready. A part's decoded records are let go as soon as its handlers
+   * finish, the last part of an answer included, so one budget of decoded records is retained at
+   * a time, across answers too. The ledgers keep only offsets and counts for everything after.
    * @private
-   * @param {Cohort[]} cohorts Acquisitions the answer created.
-   * @returns {Promise<void>}
-   * @throws {Error} The dispatch failure; the acquisitions stay held, so nothing is forgotten early.
+   * @param {Cohort[]} cohorts Acquisitions of the answer's first part.
+   * @returns {Promise<void>} Resolves once the whole answer was handed over, released or dropped;
+   *   a closing node leaves its remainder to its final or its disposal.
+   * @throws {Error} The dispatch or decode failure, after the undecoded remainder was released;
+   *   the acquisitions stay held, so nothing is forgotten early.
    */
   async dispatchCohorts(cohorts) {
-    if (!cohorts.length || this.finishing) return
-    for (const row of cohorts) row.dispatched = true
-    await this.dispatch(cohorts)
-    for (const row of cohorts) if (this.isLive(row)) row.pendingHandlers = false
-    this.prune()
+    let part = cohorts
+    try {
+      while (!this.finishing) {
+        if (part.length) {
+          for (const row of part) row.dispatched = true
+          await this.dispatch(part)
+          for (const row of part) if (this.isLive(row)) row.pendingHandlers = false
+          this.prune()
+        }
+        if (!this.remainder || this.finishing) return
+        for (const row of part) this.dropDecoded(row)
+        part = await this.decodePart()
+      }
+    } catch (error) {
+      this.releaseRemainder()
+      throw error
+    } finally {
+      for (const row of part) this.dropDecoded(row)
+    }
+  }
+
+  /**
+   * Lets go of the decoded records of an acquisition whose handlers finished or will never run.
+   * Idempotent. Only offsets and delivery counts are needed afterwards, and the ledger holds both.
+   * Never call it for a row a handler dispatch is still walking.
+   * @private
+   * @param {Cohort} row The acquisition.
+   * @returns {void}
+   */
+  dropDecoded(row) {
+    row.walk.deliver = emptyDelivery()
+  }
+
+  /**
+   * Decodes the next part of the answer's remainder with a fresh budget, shared by its partitions
+   * in answer order, and registers one acquisition per partition that decoded anything. The first
+   * compressed batch of the part gets the whole budget, so every part makes progress, and a batch
+   * above it halts with `decompressed-size`. A remainder whose lock lapsed is dropped without any
+   * acknowledgement, since the broker already took the records back; one the run no longer
+   * handles, or a partition no longer wanted, is released instead of decoded.
+   * @private
+   * @returns {Promise<Cohort[]>} The part's acquisitions, empty when nothing is left to hand over
+   *   or a reset or close took the remainder over meanwhile. A partition retired while the part
+   *   decodes ends the remainder, and the acquisitions already registered still come back to be
+   *   handed over.
+   * @throws {Error} A decode or walk failure, after the acquisitions the part registered were
+   *   released.
+   */
+  async decodePart() {
+    const remainder = this.remainder
+    if (this.now() >= remainder.deadline) {
+      this.dropLapsed()
+      return []
+    }
+    if (!this.admitting()) {
+      this.releaseRemainder()
+      return []
+    }
+    const wanted = new Set(this.wanted().map((row) => keyOf(row.topicId, row.partition)))
+    for (const [key, tail] of remainder.tails) {
+      if (wanted.has(key)) continue
+      remainder.tails.delete(key)
+      this.releaseTail(remainder, tail)
+    }
+    const { checkCrcs, maxDecompressedBatchBytes } = this.decode
+    const options = {
+      checkCrcs,
+      maxDecompressedBatchBytes,
+      expansion: new ExpansionBudget(maxDecompressedBatchBytes),
+    }
+    const part = []
+    try {
+      for (const tail of [...remainder.tails.values()]) {
+        const block = await decodeRecordsBlock(tail.rest, options)
+        if (this.finishing) return []
+        if (this.remainder !== remainder) return part.filter((row) => this.isLive(row))
+        if (!remainder.tails.has(tail.key)) continue
+        const walk = ShareRecordWalk.walk(
+          {
+            acquiredRecords: tail.ranges,
+            messages: block.messages,
+            corruption: block.corruption,
+            deferred: block.deferred,
+            nextBatchOffset: block.nextBatchOffset,
+          },
+          this.logger
+        )
+        if (walk.undecoded?.length) {
+          tail.ranges = walk.undecoded
+          tail.rest = block.rest
+        } else remainder.tails.delete(tail.key)
+        if (walk.deliver.records.length || walk.gaps.length || walk.release.length)
+          part.push(this.register(tail, remainder, walk))
+      }
+    } catch (error) {
+      for (const row of part) {
+        if (this.isLive(row)) this.releaseUndelivered(row)
+        this.dropDecoded(row)
+      }
+      throw error
+    }
+    if (!remainder.tails.size) this.remainder = null
+    return part
+  }
+
+  /**
+   * Forgets an answer's remainder whose acquisition lock lapsed before it was decoded: the broker
+   * already made those records available again and delivers them later. Logs one warning.
+   * @private
+   * @returns {void}
+   */
+  dropLapsed() {
+    const { tails } = this.remainder
+    this.remainder = null
+    this.logger.warn('Share fetch records lost their acquisition lock before they were decoded', {
+      partitions: [...tails.values()].map(({ topic, partition, ranges }) => ({
+        topic,
+        partition,
+        firstOffset: ranges[0].firstOffset,
+        lastOffset: ranges[ranges.length - 1].lastOffset,
+      })),
+    })
+  }
+
+  /**
+   * Releases the answer's undecoded remainder like unstarted records: each tail becomes an
+   * acquisition of decided `release` ranges that the next request, or the final, carries.
+   * @private
+   * @returns {void}
+   */
+  releaseRemainder() {
+    const { remainder } = this
+    if (!remainder) return
+    this.remainder = null
+    for (const tail of remainder.tails.values()) this.releaseTail(remainder, tail)
+  }
+
+  /**
+   * @private
+   * @param {AnswerRemainder} remainder The answer the tail belongs to.
+   * @param {UndecodedTail} tail An undecoded tail.
+   * @returns {void} Registers its offsets as one acquisition of `release` ranges.
+   */
+  releaseTail(remainder, tail) {
+    this.register(tail, remainder, {
+      deliver: emptyDelivery(),
+      gaps: [],
+      release: tail.ranges,
+      reject: [],
+    })
   }
 
   /**
@@ -669,8 +872,9 @@ class ShareFetchLoop {
   }
 
   /**
-   * Prepares at most one terminal ticket per partition, from the oldest acquisition that has
-   * decisions; a stale-token preparation settles through `onResults` and sends nothing.
+   * Prepares the terminal tickets of at most one acquisition per partition, the oldest that has
+   * decisions: one ticket from each of its decoded parts that has any, in offset order. A
+   * stale-token preparation settles through `onResults` and sends nothing.
    * @private
    * @param {Cohort[]} [only] Restricts preparation to these acquisitions.
    * @returns {Array<{ledger: ShareAckLedger, ticket: object, row: Cohort}>} Prepared tickets.
@@ -679,13 +883,15 @@ class ShareFetchLoop {
     const allowed = only ? new Set(only) : null
     const prepared = []
     for (const rows of this.cohorts.values()) {
+      let token = null
       for (const row of rows) {
         if (allowed && !allowed.has(row)) continue
+        if (token !== null && row.token !== token) break
         const { ticket, results } = row.ledger.prepare({ token: row.token })
         this.emit(results, row)
         if (ticket) {
           prepared.push({ ledger: row.ledger, ticket, row })
-          break
+          token = row.token
         }
       }
     }
@@ -994,15 +1200,18 @@ class ShareFetchLoop {
    * delays a sibling's handlers or holds the queue.
    * @param {Exchange} exchange The fetch request.
    * @param {object} response The decoded answer.
+   * A partition the decompression budget cut leaves its undecoded tail in `this.remainder`, which
+   * the round decodes part by part after the first part's handlers.
    * @param {object} result The result being built; receives `reply`, `effects`, `empty`, `backoff`.
    * @returns {void}
    * @throws {Error} A fatal partition failure, after the siblings were registered and the
-   *   undelivered ones released; `onFatal` is told first.
+   *   undelivered ones, with any undecoded tail, released; `onFatal` is told first.
    */
   applyPartitions(exchange, response, result) {
     const byKey = this.indexResponse(response)
     const lockDuration = response.acquisitionLockTimeoutMs
     const open = exchange.open
+    const tails = new Map()
     let fatal = null
     let work = result.results.some((outcome) => outcome.error)
     for (const topic of response.responses || []) {
@@ -1019,7 +1228,7 @@ class ShareFetchLoop {
             (partition.acquiredRecords?.length ?? 0) + (partition.messages?.length ?? 0)
           if (acquired > 0 || partition.corruption) {
             work = true
-            result.reply.push(this.adopt(exchange, topic.topicId, partition, lockDuration))
+            result.reply.push(this.adopt(exchange, topic.topicId, partition, lockDuration, tails))
           }
           if (partition.acknowledgeErrorCode) work = true
           continue
@@ -1037,9 +1246,17 @@ class ShareFetchLoop {
           })
       }
     }
+    if (tails.size)
+      this.remainder = {
+        sentAt: exchange.sentAt,
+        lockDuration,
+        deadline: lockDeadline(exchange.sentAt, lockDuration),
+        tails,
+      }
     result.empty = !work
     if (fatal) {
       for (const row of result.reply) this.releaseUndelivered(row)
+      this.releaseRemainder()
       result.reply = []
       this.notify(this.onFatal, fatal)
       throw fatal
@@ -1048,16 +1265,19 @@ class ShareFetchLoop {
 
   /**
    * Walks one partition's answer exactly once and registers its acquisition: one ledger, built
-   * from the answer's own walk and the pre-write time, with no per-record copy.
+   * from the answer's own walk and the pre-write time, with no per-record copy. A block the
+   * decompression budget cut adds its undecoded tail to `tails`, with a copy of its raw bytes, so
+   * the answer's frame is not retained for it.
    * @private
    * @param {Exchange} exchange The fetch request.
    * @param {string} topicId Topic UUID.
    * @param {object} partition The decoded partition.
    * @param {number} lockDuration The answer's acquisition lock timeout.
+   * @param {Map<string, UndecodedTail>} tails The answer's undecoded tails, filled here.
    * @returns {Cohort} The registered acquisition.
    * @throws {KafkaJSNonRetriableError} For a malformed acquisition or lock.
    */
-  adopt(exchange, topicId, partition, lockDuration) {
+  adopt(exchange, topicId, partition, lockDuration, tails) {
     const index = partition.partitionIndex
     const topic = this.cluster?.topicName(topicId) ?? topicId
     const walk = ShareRecordWalk.walk(
@@ -1065,6 +1285,8 @@ class ShareFetchLoop {
         acquiredRecords: partition.acquiredRecords ?? [],
         messages: partition.messages ?? [],
         corruption: partition.corruption,
+        deferred: partition.deferred,
+        nextBatchOffset: partition.nextBatchOffset,
       },
       this.logger
     )
@@ -1077,26 +1299,56 @@ class ShareFetchLoop {
           generation: this.session.binding?.generation,
         })
       : Symbol('share-acquisition')
+    const identity = { topic, topicId, partition: index, token }
+    const row = this.register(identity, { sentAt: exchange.sentAt, lockDuration }, walk)
+    if (walk.undecoded?.length) {
+      const key = keyOf(topicId, index)
+      tails.set(key, {
+        key,
+        ...identity,
+        ranges: walk.undecoded,
+        rest: Buffer.from(partition.rest),
+      })
+      this.logger.debug('Share fetch answer reached its decompression budget', {
+        topic,
+        partition: index,
+        firstOffset: walk.undecoded[0].firstOffset,
+      })
+    }
+    return row
+  }
+
+  /**
+   * Registers one acquisition of a partition: its ledger and the row this node retains for it.
+   * @private
+   * @param {{topic: string, topicId: string, partition: number, token: object|symbol}} identity
+   *   The acquisition's partition and token.
+   * @param {{sentAt: number, lockDuration: number}} lock The fetch's pre-write time and lock.
+   * @param {object} walk The classified walk of the records the acquisition covers.
+   * @returns {Cohort} The registered acquisition.
+   * @throws {KafkaJSNonRetriableError} For a malformed lock or overlapping classifications.
+   */
+  register({ topic, topicId, partition, token }, { sentAt, lockDuration }, walk) {
     const ledger = new ShareAckLedger({
       topic,
       topicId,
-      partition: index,
+      partition,
       token,
-      sentAt: exchange.sentAt,
+      sentAt,
       lockDuration,
       walk,
     })
     const row = {
       topic,
       topicId,
-      partition: index,
+      partition,
       token,
       ledger,
       walk,
       pendingHandlers: walk.deliver.records.length > 0,
       dispatched: false,
     }
-    const key = keyOf(topicId, index)
+    const key = keyOf(topicId, partition)
     if (!this.cohorts.has(key)) this.cohorts.set(key, [])
     this.cohorts.get(key).push(row)
     return row
@@ -1497,13 +1749,15 @@ class ShareFetchLoop {
 
   /**
    * Releases acquisitions whose deliveries were never handed to a handler, so a close or a fatal
-   * answer settles them as released instead of stranding them.
+   * answer settles them as released instead of stranding them. Without a row, an answer's
+   * undecoded remainder is released too.
    * @private
    * @param {Cohort} [row] One acquisition; every acquisition this node holds when omitted.
    * @returns {void}
    */
   releaseUndelivered(row) {
     if (!row) {
+      this.releaseRemainder()
       for (const rows of this.cohorts.values())
         for (const each of rows) this.releaseUndelivered(each)
       return
@@ -1511,6 +1765,7 @@ class ShareFetchLoop {
     if (!row.pendingHandlers || row.dispatched) return
     row.ledger.complete(row.ledger.offsets, 'release')
     row.pendingHandlers = false
+    this.dropDecoded(row)
   }
 
   /**
@@ -1594,6 +1849,7 @@ class ShareFetchLoop {
   invalidateAll(reason, preserve = null, cause) {
     for (const exchange of this.exchanges) exchange.stale = true
     this.exchanges.clear()
+    this.remainder = null
     const rows = [...this.cohorts.values()].flat()
     this.cohorts.clear()
     for (const row of rows) {
@@ -1607,7 +1863,8 @@ class ShareFetchLoop {
    * @param {string} key A partition key.
    * @param {'session-lost'|'membership-lost'|'not-sent'} reason Outcome for its acquisitions.
    * @param {Error} [cause] Original failure retained by renewal and terminal outcome errors.
-   * @returns {void} Retires every acquisition this node holds for that partition and rejects its
+   * @returns {void} Retires every acquisition this node holds for that partition, forgets its
+   *   undecoded tail, and rejects its
    *   pending renewal callers with their own compact error, or a local refusal before preparation.
    *   The session model stays until the next fetch forgets it or a final closes it; a late answer
    *   cannot settle the invalidated tickets again.
@@ -1615,6 +1872,7 @@ class ShareFetchLoop {
   retireKey(key, reason, cause) {
     const rows = this.cohorts.get(key) || []
     this.cohorts.delete(key)
+    if (this.remainder?.tails.delete(key) && !this.remainder.tails.size) this.remainder = null
     for (const row of rows) {
       const results = row.ledger.invalidate(reason, null, cause)
       for (const pending of this.renewals) {
