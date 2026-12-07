@@ -15,6 +15,7 @@ const MetadataCache = require('./metadataCache')
 const OrdinaryTopology = require('./ordinaryTopology')
 const BootstrapTransport = require('./bootstrapTransport')
 const createRetry = require('../retry')
+const CancellableDelays = require('../retry/cancellableDelays')
 const shuffle = require('../utils/shuffle')
 const { CLUSTER_REBOOTSTRAP } = require('./instrumentationEvents')
 const {
@@ -268,6 +269,8 @@ module.exports = class BrokerPool {
     this.topology = new OrdinaryTopology()
     this.telemetryEndpointRevision = 0n
     this.telemetryAdvertisements = new WeakMap()
+    /** Backoff sleeps of telemetry's discovery; `disconnect` ends them, and they hold no process open. */
+    this.telemetryDelays = new CancellableDelays({ unref: true })
     /** The discovery-only bootstrap broker; see `seedBroker`. */
     this.bootstrap = new BootstrapTransport(this)
     /** @type {import("../../types").BrokerMetadata | null} */
@@ -875,14 +878,15 @@ module.exports = class BrokerPool {
    * Connects one ordinary broker of the table, in shuffled order, so telemetry has a connected
    * broker to ask. Nothing happens when one is connected already. An empty table (a plain
    * `connect()` reads no Metadata) is first filled by `readBrokers`, so telemetry never waits for
-   * foreground work. The bootstrap broker is never offered, since it is discovery-only. A dial that
-   * finishes after the guard started refusing is closed again, so an abandoned attempt leaves no
-   * connection behind.
+   * foreground work. The bootstrap broker is never offered, since it is discovery-only. The dialled
+   * broker is an ordinary table broker the foreground shares, so a dial that finishes after the
+   * guard started refusing is left connected: closing it would cut the foreground's requests.
    * @public
    * @param {object} [options]
    * @param {() => Error|null} [options.guard] caller refusal, checked before and after each step
    * @returns {Promise<void>}
-   * @throws {Error} the guard's refusal, or the last discovery or connection failure
+   * @throws {Error} the guard's refusal, or the last discovery or connection failure, or a retriable
+   *   `KafkaJSBrokerNotFound` when no broker is listed, so the caller tries again on its own backoff
    */
   async connectTelemetryPeer({ guard } = {}) {
     throwIfRefused(guard)
@@ -891,24 +895,17 @@ module.exports = class BrokerPool {
     for (const nodeId of shuffle(keys(this.brokers))) {
       throwIfRefused(guard)
       if (values(this.brokers).some((broker) => broker.isConnected())) return
-      let broker
       try {
-        broker = await this.findBroker({ nodeId, preDialGuard: guard })
+        await this.findBroker({ nodeId, preDialGuard: guard })
       } catch (caught) {
         throwIfRefused(guard)
         failure = caught
         continue
       }
-      try {
-        throwIfRefused(guard)
-      } catch (refusal) {
-        // The caller gave up while the dial ran: close what it produced; the broker stays reusable.
-        await broker.disconnect({ drainTimeout: 0 }).catch(() => {})
-        throw refusal
-      }
+      throwIfRefused(guard)
       return
     }
-    if (failure) throw failure
+    throw failure ?? new KafkaJSBrokerNotFound('No broker is listed yet')
   }
 
   /**
@@ -916,7 +913,9 @@ module.exports = class BrokerPool {
    * with its brokers only, so no topic is read or cached, as the Java client's metadata bootstrap
    * does. The read goes through discovery (the bootstrap broker while the table is empty). Its
    * brokers are published only while the table is still empty and no disconnect or rebootstrap
-   * happened since the read began; a full refresh that published meanwhile wins.
+   * happened since the read began; a full refresh that published meanwhile wins. The discovery's
+   * backoff sleeps end with `disconnect` and hold no process open, so an abandoned read leaves no
+   * timer behind.
    * @private
    * @param {object} options
    * @param {() => Error|null} [options.guard] caller refusal, checked before and after each step
@@ -926,7 +925,12 @@ module.exports = class BrokerPool {
   async readBrokers({ guard }) {
     const disconnects = this.disconnects
     const recoveries = this.recoveries
-    const broker = await this.connectDiscovery({ guard })
+    const retryScope = {
+      guard: () => evaluateGuard(guard),
+      wait: (run) => run(),
+      delay: (ms) => this.telemetryDelays.delay(ms),
+    }
+    const broker = await this.connectDiscovery({ guard, retryScope })
     if (keys(this.brokers).length > 0) return
     const { brokers } = await broker.metadata([], {
       guard,
@@ -1223,6 +1227,7 @@ module.exports = class BrokerPool {
     const bootstrap = this.bootstrap.take()
     if (bootstrap) brokers.add(bootstrap)
     this.disconnects++
+    this.telemetryDelays.cancel(new KafkaJSConnectionError('The broker pool disconnected'))
     this.metadata = null
     this.versions = null
     this.authenticationBlackout.clear()

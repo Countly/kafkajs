@@ -10,6 +10,7 @@ const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
 const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
 const createRetry = require('../retry')
+const CancellableDelays = require('../retry/cancellableDelays')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
 const BootstrapResolution = require('./bootstrapResolution')
 const GroupRegistry = require('./groupRegistry')
@@ -912,25 +913,16 @@ module.exports = class Cluster {
       if (error) throw error
     }
     check()
-    const brokers = Object.values(this.brokerPool.brokers)
-    const known = brokers.find((candidate) => candidate.isConnected()) || brokers[0]
+    const known = Object.values(this.brokerPool.brokers).find((broker) => broker.isConnected())
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
     })
-    const naps = new Set()
+    const naps = new CancellableDelays()
     const scope = {
       guard: refusal,
       wait: (run) => run(),
-      delay: (ms) =>
-        new Promise((resolve, reject) => {
-          const nap = { reject }
-          nap.timer = setTimeout(() => {
-            naps.delete(nap)
-            resolve()
-          }, ms)
-          naps.add(nap)
-        }),
+      delay: (ms) => naps.delay(ms),
     }
     const discover = async () => {
       await this.brokerPool.awaitBootstrapReady({ guard: refusal })
@@ -959,11 +951,7 @@ module.exports = class Cluster {
     } finally {
       finished = true
       clearTimeout(timer)
-      for (const nap of naps) {
-        clearTimeout(nap.timer)
-        nap.reject(expired)
-      }
-      naps.clear()
+      naps.cancel(expired)
     }
   }
 
@@ -1064,11 +1052,9 @@ module.exports = class Cluster {
       if (before) return bail(before)
 
       try {
-        const brokers = Object.values(this.brokerPool.brokers)
         // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
-          brokers.find((candidate) => candidate.isConnected()) ||
-          brokers[0] ||
+          Object.values(this.brokerPool.brokers).find((candidate) => candidate.isConnected()) ||
           (await this.brokerPool.discoverOnce(bail, { guard }))
         if (!broker) return undefined
 

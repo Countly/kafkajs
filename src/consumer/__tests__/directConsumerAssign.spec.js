@@ -676,7 +676,12 @@ describe('Cluster#stageMetadata with a refusing guard', () => {
         return broker.connect(...args)
       },
     }
-    cluster.brokerPool = { brokers: {}, seedBroker, discoverOnce: async () => seedBroker }
+    cluster.brokerPool = {
+      brokers: {},
+      seedBroker,
+      awaitBootstrapReady: async () => {},
+      discoverOnce: async () => seedBroker,
+    }
     return {
       stage: (guard) => cluster.stageMetadata({ topics: [], guard }),
       attempts: () => attempts,

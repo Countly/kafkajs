@@ -768,6 +768,70 @@ describe('a discovery read on an empty broker table whose first seed is down', (
   })
 })
 
+describe('a discovery read on a listed broker table with no connected broker', () => {
+  const NODES = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+    { id: 2, host: 'node2', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(async () => {
+    scripted = createScriptedCluster({ nodes: NODES })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'dead-first-broker',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(Object.keys(cluster.brokerPool.brokers)).toEqual(['0', '1', '2'])
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+    scripted.down(0)
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {string[]} the node ids of the connected ordinary brokers */
+  const connectedIds = () =>
+    Object.entries(cluster.brokerPool.brokers)
+      .filter(([, broker]) => broker.isConnected())
+      .map(([id]) => id)
+
+  test('a group read skips the dead first broker instead of retrying it', async () => {
+    const result = await cluster.groupMetadata({
+      topics: [],
+      allowAutoTopicCreation: false,
+      deadlineAt: performance.now() + 5000,
+      guard: () => null,
+    })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
+    expect(connectedIds()).toHaveLength(1)
+    expect(connectedIds()).not.toContain('0')
+  })
+
+  test('a staged read skips the dead first broker instead of retrying it', async () => {
+    const result = await cluster.stageMetadata({ topics: [] })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
+    expect(connectedIds()).toHaveLength(1)
+    expect(connectedIds()).not.toContain('0')
+  })
+})
+
 describe('discovery reads share one retry budget', () => {
   const SEEDS = [
     { id: 0, host: 'node0', port: 9092 },

@@ -4,6 +4,7 @@ const BrokerPool = require('../brokerPool')
 const ClientTelemetry = require('../../telemetry/client')
 const TelemetryMetrics = require('../../telemetry/metrics')
 const builderFactory = require('../connectionPoolBuilder')
+const { KafkaJSBrokerNotFound } = require('../../errors')
 const {
   newLogger,
   createFakeSocketFactory,
@@ -15,6 +16,32 @@ const apiPair = require('../../../testHelpers/wire/apiVersionsV4')
 const getPair = require('../../../testHelpers/wire/getTelemetrySubscriptionsV0')
 /** @returns {Promise<void>} finite event-loop turn */
 const turn = () => new Promise((resolve) => setImmediate(resolve))
+/**
+ * @param {() => boolean} condition what the scripted cluster is expected to reach
+ * @returns {Promise<void>} resolves once it holds, and fails the test when it never does
+ */
+const until = async (condition) => {
+  for (let attempt = 0; attempt < 100 && !condition(); attempt++) await turn()
+  expect(condition()).toBe(true)
+}
+/** @returns {{ clock: object, timers: object[] }} a manual clock that records every timer it is given */
+const fakeClock = () => {
+  const timers = []
+  const clock = {
+    now: () => clock.time,
+    time: 0,
+    random: () => 0.5,
+    setTimeout: (fn, delay) => {
+      const timer = { fn, delay, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimeout: (timer) => {
+      if (timer) timer.cleared = true
+    },
+  }
+  return { clock, timers }
+}
 /** @returns {object} explicit known-endpoint builder with a fake physical socket */
 const setup = (sasl) => {
   const fake = createFakeSocketFactory()
@@ -181,44 +208,41 @@ describe('connecting a telemetry peer', () => {
     }
   })
 
-  it('closes the connection a dial produced after the guard started refusing', async () => {
+  it('leaves the shared broker connected, with its request in flight, when the guard started refusing during the dial', async () => {
     const { cluster, scripted, transport } = await connected()
     const refusal = new Error('closed')
     let refusing = false
     try {
+      const broker = cluster.brokerPool.brokers[0]
       scripted.blackhole(0)
       const pending = transport
         .connectPeer({ guard: () => (refusing ? refusal : null) })
         .catch((error) => error)
-      for (let attempt = 0; attempt < 50 && scripted.heldDialsTo(0) === 0; attempt++) await turn()
-      expect(scripted.heldDialsTo(0)).toBe(1)
+      await until(() => scripted.heldDialsTo(0) === 1)
+      const hold = scripted.holdReply({ api: 'Metadata' })
+      const foreground = broker.connect().then(() => broker.metadata([]))
+      const outcome = foreground.then(
+        (answer) => answer,
+        (error) => error
+      )
       refusing = true
-      scripted.release(0)
+      scripted.up(0).release(0)
 
       expect(await pending).toBe(refusal)
-      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
-      expect(transport.candidates()).toEqual([])
+      const executed = await Promise.race([hold.executed(), outcome.then(() => null)])
+      expect(executed).not.toBeNull()
+      hold.deliver()
+      expect(await outcome).toMatchObject({ brokers: expect.any(Array) })
+      expect(broker.isConnected()).toBe(true)
     } finally {
+      scripted.cancelReplyHolds()
       await cluster.disconnect()
     }
   })
 
-  it('closes the connection a peer dial produced after the 30 second watchdog expired it', async () => {
+  it('leaves the connection a peer dial produced after the 30 second watchdog expired it to the foreground', async () => {
     const { cluster, scripted } = await connected()
-    let now = 0
-    const timers = []
-    const clock = {
-      now: () => now,
-      random: () => 0.5,
-      setTimeout: (fn, delay) => {
-        const timer = { fn, delay, cleared: false }
-        timers.push(timer)
-        return timer
-      },
-      clearTimeout: (timer) => {
-        if (timer) timer.cleared = true
-      },
-    }
+    const { clock, timers } = fakeClock()
     const transport = cluster.createTelemetryTransport(clock)
     let dial
     const connectPeer = transport.connectPeer
@@ -231,19 +255,19 @@ describe('connecting a telemetry peer', () => {
       config: { enableMetricsPush: true },
     })
     try {
+      const broker = cluster.brokerPool.brokers[0]
       scripted.blackhole(0)
       client.resume()
       timers.find((timer) => timer.delay === 0 && !timer.cleared).fn()
-      for (let attempt = 0; attempt < 50 && scripted.heldDialsTo(0) === 0; attempt++) await turn()
-      expect(scripted.heldDialsTo(0)).toBe(1)
+      await until(() => scripted.heldDialsTo(0) === 1)
 
-      now = 30000
+      clock.time = 30000
       timers.find((timer) => timer.delay === 30000 && !timer.cleared).fn()
-      scripted.release(0)
+      scripted.up(0).release(0)
       await dial.catch(() => {})
 
-      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
-      expect(transport.candidates()).toEqual([])
+      expect(broker.isConnected()).toBe(true)
+      await expect(broker.metadata([])).resolves.toMatchObject({ brokers: expect.any(Array) })
     } finally {
       client.suspend()
       await cluster.disconnect()
@@ -311,6 +335,155 @@ describe('connecting a telemetry peer', () => {
     } finally {
       await cluster.disconnect()
     }
+  })
+
+  it('rejects retriably when the answer names no broker, so the caller retries', async () => {
+    const { cluster, scripted, transport } = await plainlyConnected()
+    scripted.answer('Metadata', () => ({ brokers: [] }))
+    try {
+      const error = await transport.connectPeer({ guard: () => null }).catch((caught) => caught)
+
+      expect(error).toBeInstanceOf(KafkaJSBrokerNotFound)
+      expect(error.retriable).toBe(true)
+      expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('retries on its own backoff after an answer that names no broker, without foreground traffic', async () => {
+    const { cluster, scripted } = await plainlyConnected()
+    const { clock, timers } = fakeClock()
+    const transport = cluster.createTelemetryTransport(clock)
+    const client = new ClientTelemetry({
+      kind: 'producer',
+      metrics: new TelemetryMetrics({ kind: 'producer' }),
+      transport,
+      clock,
+      config: { enableMetricsPush: true },
+    })
+    let listed = false
+    scripted.answer('Metadata', () => (listed ? {} : { brokers: [] }))
+    const armed = () => timers.filter((timer) => !timer.cleared && timer.delay !== 30000)
+    try {
+      client.resume()
+      armed()
+        .find((timer) => timer.delay === 0)
+        .fn()
+      await until(() => client.state === 'BACKOFF')
+      const retry = armed().find((timer) => timer.delay > 0)
+      expect(retry.delay).toBe(1000)
+
+      listed = true
+      clock.time = retry.delay
+      retry.fn()
+      await until(() => cluster.brokerPool.brokers[0]?.isConnected() === true)
+    } finally {
+      client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  describe('while its discovery sleeps between attempts', () => {
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('ends the sleep and the loop when the client disconnects', async () => {
+      const scripted = createScriptedCluster({
+        nodes: [{ id: 0, host: 'node0', port: 9092 }],
+      }).down(0)
+      const cluster = new Cluster({
+        logger: newLogger(),
+        brokers: ['node0:9092'],
+        socketFactory: scripted.socketFactory,
+        clientId: 'telemetry-peer',
+        connectionTimeout: 1000,
+        requestTimeout: 1000,
+        enforceRequestTimeout: false,
+        retry: {
+          initialRetryTime: 60000,
+          maxRetryTime: 60000,
+          factor: 0,
+          multiplier: 1,
+          retries: 3,
+        },
+        allowAutoTopicCreation: false,
+        maxInFlightRequests: 5,
+      })
+      const transport = cluster.createTelemetryTransport({ now: () => 0 })
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+
+      let settled = false
+      const pending = transport.connectPeer({ guard: () => null }).catch((error) => error)
+      pending.then(() => {
+        settled = true
+      })
+      await until(() => scripted.sockets().length === 1)
+      for (let attempt = 0; attempt < 10; attempt++) await turn()
+      expect(settled).toBe(false)
+
+      await cluster.disconnect()
+      await until(() => settled)
+      expect(await pending).toMatchObject({ message: 'The broker pool disconnected' })
+
+      jest.advanceTimersByTime(60000)
+      for (let attempt = 0; attempt < 10; attempt++) await turn()
+      expect(scripted.sockets()).toHaveLength(1)
+    })
+  })
+
+  describe('a brokers-only read that was overtaken while it was in flight', () => {
+    const stale = { nodeId: 7, host: 'stale', port: 9092, rack: null }
+    const cases = [
+      [
+        'a disconnect',
+        {
+          start: (cluster) => cluster.disconnect(),
+          ready: (cluster) => cluster.brokerPool.disconnects === 1,
+          listed: [],
+        },
+      ],
+      [
+        'a rebootstrap',
+        {
+          start: (cluster) => cluster.brokerPool.rebootstrap('required'),
+          ready: (cluster) => cluster.brokerPool.recoveries === 1,
+          listed: [],
+        },
+      ],
+      [
+        'a full refresh',
+        {
+          start: (cluster) => cluster.brokerPool.refreshMetadata([]),
+          ready: (cluster) => Object.keys(cluster.brokerPool.brokers).length > 0,
+          listed: ['0'],
+        },
+      ],
+    ]
+
+    it.each(cases)('publishes nothing after %s', async (_name, { start, ready, listed }) => {
+      const { cluster, scripted, transport } = await plainlyConnected()
+      scripted.answer('Metadata', ({ topics }) =>
+        topics?.length === 0 ? { brokers: [stale] } : {}
+      )
+      const hold = scripted.holdReply({ api: 'Metadata' })
+      try {
+        const pending = transport.connectPeer({ guard: () => null }).catch((error) => error)
+        expect(await hold.executed()).not.toBeNull()
+
+        const overtaking = start(cluster)
+        await until(() => ready(cluster))
+        hold.deliver()
+        await overtaking
+        await pending
+
+        expect(Object.keys(cluster.brokerPool.brokers)).toEqual(listed)
+      } finally {
+        scripted.cancelReplyHolds()
+        await cluster.disconnect()
+      }
+    })
   })
 })
 
