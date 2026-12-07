@@ -50,7 +50,8 @@ const emptyDelivery = () => ({ records: [], deliveryCounts: new Uint16Array(0) }
  * @property {number} partition Partition index.
  * @property {object|symbol} token The acquisition's opaque identity, kept as the ledger's token.
  * @property {ShareAckLedger} ledger The acquisition's compact acknowledgement state.
- * @property {object} walk The classified walk of the answer, `walk.deliver` first.
+ * @property {object} walk The classified walk of the answer. `walk.deliver` holds the decoded
+ *   records only until the part's handlers finish or are skipped, then it is empty.
  * @property {boolean} pendingHandlers True until every delivery was handed to a handler or dropped.
  * @property {boolean} dispatched True once the handler callback was given this acquisition.
  */
@@ -146,8 +147,10 @@ class OpenFence {
  * An answer is decoded in parts, each under its own decompression budget of
  * `maxDecompressedBatchBytes`. A part's cut keeps the rest of the answer acquired, as raw bytes;
  * once the part's handlers finished, the next part is decoded and handed over, until the answer is
- * done, all inside the same round. Nothing is released because of the budget, as in the Java
- * client, which also decodes an answer lazily and never releases for memory.
+ * done, all inside the same round. A part's decoded records are let go as soon as its handlers
+ * finish, the last part of an answer included, so one budget is held at a time across answers too.
+ * Nothing is released because of the budget, as in the Java client, which also decodes an answer
+ * lazily and never releases for memory.
  *
  * Forget model: with `P` the session's previous model, `T` every partition listed in a request,
  * `W` the wanted set and `H` the partitions still holding undelivered work, a fetch forgets
@@ -378,19 +381,24 @@ class ShareFetchLoop {
     const token = this.session.token
     const task = async () => {
       const result = await this.session.enqueue(fetch)
-      if (!result.reset && !result.closed) {
-        const refused = this.session.refusal(token)
-        if (!refused) {
-          await handlers(result.reply)
-          const afterHandlers = this.session.refusal(token)
-          if (!afterHandlers) {
-            try {
-              await this.runEffects(result, token)
-            } catch (error) {
-              if (!(error instanceof ShareSessionStaleError) || !this.reopenable(token)) throw error
-            }
-          } else if (!this.reopenable(token)) throw afterHandlers
-        } else if (!this.reopenable(token)) throw refused
+      try {
+        if (!result.reset && !result.closed) {
+          const refused = this.session.refusal(token)
+          if (!refused) {
+            await handlers(result.reply)
+            const afterHandlers = this.session.refusal(token)
+            if (!afterHandlers) {
+              try {
+                await this.runEffects(result, token)
+              } catch (error) {
+                if (!(error instanceof ShareSessionStaleError) || !this.reopenable(token))
+                  throw error
+              }
+            } else if (!this.reopenable(token)) throw afterHandlers
+          } else if (!this.reopenable(token)) throw refused
+        }
+      } finally {
+        for (const row of result.reply) this.dropDecoded(row)
       }
       await this.pace(result)
       return result
@@ -474,8 +482,9 @@ class ShareFetchLoop {
 
   /**
    * Hands the acquisitions of one answer to the handlers, one decoded part after another, and
-   * marks each current one ready. A part's decoded records are let go before the next part is
-   * decoded, so about one budget of decoded records is retained at a time.
+   * marks each current one ready. A part's decoded records are let go as soon as its handlers
+   * finish, the last part of an answer included, so one budget of decoded records is retained at
+   * a time, across answers too. The ledgers keep only offsets and counts for everything after.
    * @private
    * @param {Cohort[]} cohorts Acquisitions of the answer's first part.
    * @returns {Promise<void>} Resolves once the whole answer was handed over, released or dropped;
@@ -494,13 +503,27 @@ class ShareFetchLoop {
           this.prune()
         }
         if (!this.remainder || this.finishing) return
-        for (const row of part) row.walk.deliver = emptyDelivery()
+        for (const row of part) this.dropDecoded(row)
         part = await this.decodePart()
       }
     } catch (error) {
       this.releaseRemainder()
       throw error
+    } finally {
+      for (const row of part) this.dropDecoded(row)
     }
+  }
+
+  /**
+   * Lets go of the decoded records of an acquisition whose handlers finished or will never run.
+   * Idempotent. Only offsets and delivery counts are needed afterwards, and the ledger holds both.
+   * Never call it for a row a handler dispatch is still walking.
+   * @private
+   * @param {Cohort} row The acquisition.
+   * @returns {void}
+   */
+  dropDecoded(row) {
+    row.walk.deliver = emptyDelivery()
   }
 
   /**
@@ -565,7 +588,10 @@ class ShareFetchLoop {
           part.push(this.register(tail, remainder, walk))
       }
     } catch (error) {
-      for (const row of part) if (this.isLive(row)) this.releaseUndelivered(row)
+      for (const row of part) {
+        if (this.isLive(row)) this.releaseUndelivered(row)
+        this.dropDecoded(row)
+      }
       throw error
     }
     if (!remainder.tails.size) this.remainder = null
@@ -1739,6 +1765,7 @@ class ShareFetchLoop {
     if (!row.pendingHandlers || row.dispatched) return
     row.ledger.complete(row.ledger.offsets, 'release')
     row.pendingHandlers = false
+    this.dropDecoded(row)
   }
 
   /**

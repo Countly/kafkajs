@@ -393,11 +393,16 @@ describe('share node socket integration', () => {
 
     m.loop.wanted = () => [A0]
     h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a', 'b'])])])
+    let delivered
+    m.loop.dispatch = async ([first]) => {
+      delivered = first.walk.deliver.records.map(({ offset }) => offset)
+    }
     const result = await m.loop.poll()
     expect(fetchFrames(h).map(({ fields }) => fields.shareSessionEpoch)).toEqual([0])
     expect(result.reply).toHaveLength(1)
     const [row] = result.reply
-    expect(row.walk.deliver.records.map(({ offset }) => offset)).toEqual(['10', '11'])
+    expect(delivered).toEqual(['10', '11'])
+    expect(row.walk.deliver.records).toEqual([])
     expect(row.pendingHandlers).toBe(false)
     expect(row.ledger.size).toBe(2)
     expect(m.session.epoch).toBe(1)
@@ -1782,6 +1787,7 @@ describe('share node socket integration', () => {
       }
       m.dispatch = async (rows) => {
         captured.row = rows[0]
+        captured.deliveryCount = rows[0].walk.deliver.deliveryCounts[0]
         captured.renewal = settled(
           m.loop.acknowledge({ renew: [{ cohort: rows[0], offsets: ['10'] }] })
         )
@@ -1805,7 +1811,7 @@ describe('share node socket integration', () => {
       expect((await captured.renewal).value).toMatchObject({ lockDuration: 20000 })
       expect(m.results.filter((outcome) => outcome.type === 'accept')).toEqual([])
       expect(captured.needsFlush).toBe(false)
-      expect(captured.row.walk.deliver.deliveryCounts[0]).toBe(1)
+      expect(captured.deliveryCount).toBe(1)
       await next
       expect(prepare).toHaveBeenCalledTimes(2)
       expect(fetchFrames(h)[1].fields).toMatchObject({ shareSessionEpoch: 2 })
@@ -2459,9 +2465,11 @@ describe('share node socket integration', () => {
           ]),
         ])
         const walks = []
+        const values = []
         m.dispatch = async (rows) => {
           for (const row of rows) {
             walks.push(row.walk)
+            values.push(...row.walk.deliver.records.map(({ value }) => value.toString()))
             row.ledger.complete(
               row.walk.deliver.records.map((message) => message.offset),
               'accept'
@@ -2470,7 +2478,7 @@ describe('share node socket integration', () => {
         }
         await m.loop.poll()
         expect(walks).toHaveLength(1)
-        expect(walks[0].deliver.records.map(({ value }) => value.toString())).toEqual(['p', 'q'])
+        expect(values).toEqual(['p', 'q'])
         expect(walks[0].reject).toEqual([])
         expect(walks[0].release).toEqual([
           expect.objectContaining({ firstOffset: '102', lastOffset: '1000099' }),
@@ -2583,6 +2591,7 @@ describe('share node socket integration', () => {
       await m.loop.poll()
       expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1', '2'])
       expect(atDecode).toEqual([[0], [0, 0]])
+      expect(dispatched.map((row) => row.walk.deliver.records.length)).toEqual([0, 0, 0])
       expect(m.loop.remainder).toBeNull()
       await m.loop.poll()
       expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
@@ -2659,6 +2668,86 @@ describe('share node socket integration', () => {
       expect(m.loop.cohorts.size).toBe(0)
       expect(m.resets.map(({ reason }) => reason)).toEqual(['session-not-found'])
       expect(outcomesOf(m)).toEqual([['0', '0', 'accept', 'session-lost']])
+    })
+
+    test('lets go of a part whose handlers threw and releases the rest of the answer', async () => {
+      const { m } = await cutAnswer()
+      const dispatched = []
+      m.dispatch = async (rows) => {
+        dispatched.push(...rows)
+        expect(rows[0].walk.deliver.records).toHaveLength(1)
+        throw new Error('handler failed')
+      }
+      await expect(m.loop.poll()).rejects.toThrow('handler failed')
+      expect(dispatched).toHaveLength(1)
+      expect(dispatched[0].walk.deliver.records).toEqual([])
+      expect(m.loop.remainder).toBeNull()
+    })
+
+    test('lets go of the acquisitions a part registered before a later decode failed', async () => {
+      const m = await twoCutPartitions()
+      const walk = ShareRecordWalk.walk
+      let calls = 0
+      jest.spyOn(ShareRecordWalk, 'walk').mockImplementation((...args) => {
+        if (++calls === 4) throw new Error('walk failed')
+        return walk.apply(ShareRecordWalk, args)
+      })
+      await expect(m.loop.poll()).rejects.toThrow('walk failed')
+      const rows = [...m.loop.cohorts.values()].flat()
+      expect(rows.length).toBeGreaterThan(0)
+      for (const row of rows) expect(row.walk.deliver.records).toEqual([])
+    })
+
+    /**
+     * @returns {Promise<{m: object, row: object}>} A member holding one registered acquisition
+     *   with a decoded record that no handler has seen.
+     */
+    const undelivered = async () => {
+      h = await harness()
+      const [m] = h.members
+      const row = inject(h, m, A, 0, 10, 'x', { decide: false })
+      expect(row.walk.deliver.records).toHaveLength(1)
+      return { m, row }
+    }
+
+    test('lets go of the decoded record of an acquisition released without a handler', async () => {
+      const { m, row } = await undelivered()
+      m.loop.releaseUndelivered(row)
+      expect(row.walk.deliver.records).toEqual([])
+      expect(row.pendingHandlers).toBe(false)
+      expect(row.ledger.offsets).toEqual(['10'])
+    })
+
+    test('keeps the decoded record of an acquisition whose dispatch still walks it', async () => {
+      const { m, row } = await undelivered()
+      row.dispatched = true
+      m.loop.releaseUndelivered(row)
+      expect(row.walk.deliver.records).toHaveLength(1)
+    })
+
+    test.each([
+      ['reset', { reset: true }],
+      ['closed', { closed: true }],
+    ])('lets go of the records of a %s round whose handlers never run', async (_, kind) => {
+      const { m, row } = await undelivered()
+      const handlers = jest.fn()
+      await m.loop.round(
+        async () => ({ reply: [row], empty: false, sentAt: 0, answeredAt: 0, ...kind }),
+        handlers
+      )
+      expect(handlers).not.toHaveBeenCalled()
+      expect(row.walk.deliver.records).toEqual([])
+    })
+
+    test('lets go of the records of a round whose handlers failed', async () => {
+      const { m, row } = await undelivered()
+      const fetch = async () => ({ reply: [row], empty: false, sentAt: 0, answeredAt: 0 })
+      await expect(
+        m.loop.round(fetch, async () => {
+          throw new Error('handlers failed')
+        })
+      ).rejects.toThrow('handlers failed')
+      expect(row.walk.deliver.records).toEqual([])
     })
 
     /**

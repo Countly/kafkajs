@@ -153,10 +153,9 @@ describe('Kafka 4.4 client fix audit', () => {
     expect(first.ledger).not.toBe(second.ledger)
     expect(acknowledgementsOf(fetchFrames(h)[1])).toEqual([batchOf(10, 10, 1)])
     expect(delivered.map(({ message }) => message.offset)).toEqual(['10', '11', '20', '21'])
-    delivered.forEach(({ row, message }) => {
-      const own = row.walk.deliver.records.find(({ offset }) => offset === message.offset)
-      expect(message).toBe(own)
-    })
+    expect(new Set(delivered.map(({ message }) => message)).size).toBe(4)
+    expect(delivered.map(({ row }) => row)).toEqual([first, first, second, second])
+    for (const row of [first, second]) expect(row.walk.deliver.records).toEqual([])
 
     first.ledger.complete(['11'], 'accept')
     second.ledger.complete(['20', '21'], 'accept')
@@ -193,9 +192,12 @@ describe('Kafka 4.4 client fix audit', () => {
     const { m, outcomes, rows } = node
     const values = Array.from({ length: 16 }, (_, offset) => `v${offset}`)
     m.want = [{ topicId: A, partition: 0 }]
+    const delivered = { offsets: [], counts: [] }
     m.dispatch = async (cohorts) => {
       for (const row of cohorts) {
         rows.push(row)
+        delivered.offsets.push(...row.walk.deliver.records.map(({ offset }) => offset))
+        delivered.counts.push(...row.walk.deliver.deliveryCounts)
         row.ledger.complete(['0', '1', '2'], 'accept')
         row.ledger.complete(['13', '14', '15'], 'release')
       }
@@ -213,15 +215,8 @@ describe('Kafka 4.4 client fix audit', () => {
     await m.loop.poll()
     expect(rows).toHaveLength(1)
     const [row] = rows
-    expect(row.walk.deliver.records.map(({ offset }) => offset)).toEqual([
-      '0',
-      '1',
-      '2',
-      '13',
-      '14',
-      '15',
-    ])
-    expect(Array.from(row.walk.deliver.deliveryCounts)).toEqual([1, 1, 1, 2, 2, 2])
+    expect(delivered.offsets).toEqual(['0', '1', '2', '13', '14', '15'])
+    expect(delivered.counts).toEqual([1, 1, 1, 2, 2, 2])
     expect(row.walk.gaps).toEqual([])
 
     await m.loop.poll()
@@ -314,13 +309,17 @@ describe('Kafka 4.4 client fix audit', () => {
         node.loop = run.createLoop(node, h.members[node.id].broker)
       })
       const adopted = []
+      const firstValue = new Map()
       const loopClass = require('../shareFetchLoop').ShareFetchLoop
       const adoptOriginal = loopClass.prototype.adopt
       const capture = jest.spyOn(loopClass.prototype, 'adopt').mockImplementation(function (
         ...args
       ) {
         const row = adoptOriginal.apply(this, args)
-        if (row) adopted.push(row)
+        if (row) {
+          adopted.push(row)
+          firstValue.set(row, row.walk.deliver.records[0]?.value.toString())
+        }
         return row
       })
       let late
@@ -373,12 +372,8 @@ describe('Kafka 4.4 client fix audit', () => {
         ])
         await run.pollNode(old)
         await run.pollNode(replacement)
-        const lateRow = adopted.find(
-          (row) => row.walk.deliver.records[0]?.value.toString() === 'late'
-        )
-        const replacementRow = adopted.find(
-          (row) => row.walk.deliver.records[0]?.value.toString() === 'replacement'
-        )
+        const lateRow = adopted.find((row) => firstValue.get(row) === 'late')
+        const replacementRow = adopted.find((row) => firstValue.get(row) === 'replacement')
         const keptRow = adopted.find((row) => row.partition === 1)
         expect(byOffset(outcomes.filter(({ row }) => row === keptRow))).toEqual(
           new Map([['30', [{ row: keptRow, type: 'accept', error: null }]]])

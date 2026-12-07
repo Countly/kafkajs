@@ -115,6 +115,25 @@ describe('handler call construction', () => {
     expect(polled[0][1]).toBe(instances[0])
   })
 
+  test('lets go of the delivered records once a call returns and refuses a late decision', async () => {
+    const kept = []
+    await runThreeRecords(
+      {
+        eachMessage: async (payload) => {
+          kept.push(payload)
+        },
+      },
+      () => kept.length === 3
+    )
+    await harness.until(() => instances.every((call) => !call.open), 'every call returned')
+
+    for (const call of instances) {
+      expect(call.records).toBeNull()
+      expect(call.identities).toBeNull()
+    }
+    expect(() => kept[0].acknowledge('accept')).toThrow('Handler call is no longer current')
+  })
+
   test('reads start and end from the frame unless they are passed, and never changes the frame', () => {
     const records = [{ offset: '0' }, { offset: '1' }, { offset: '2' }]
     const base = Object.freeze({

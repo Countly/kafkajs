@@ -56,8 +56,9 @@ const offsetsOf = (ranges) =>
  * undecoded rest; a second member then reads what is left. Every record reaches a handler exactly
  * once, the wire carries no release except the stopped member's final, every released record comes
  * back with delivery count 2, no offset is acquired twice by the first member, and the decoded
- * records the fetch loops retain never exceed one budget: before each later part is decoded, the
- * first record of every earlier part of that loop has been garbage collected.
+ * records the fetch loops retain never exceed one budget, across answers too: before each later
+ * part is decoded and before each fetch that carries the previous answer's acknowledgements is
+ * written, the first record of every earlier part of that loop has been garbage collected.
  * @param {AbortSignal} scope the case scope
  * @returns {Promise<void>}
  * @throws {Error} When the process runs without `--expose-gc`.
@@ -72,7 +73,28 @@ const runCase = async (scope) => {
     let parts = 0
     let collected = 0
     let uncollected = 0
+    let fetchesChecked = 0
+    let fetchCollected = 0
+    let fetchUncollected = 0
     const { send, decodePart, register } = ShareFetchLoop.prototype
+    /**
+     * @param {object} loop A fetch loop.
+     * @returns {Promise<{alive: number, gone: number}>} How many tracked first records of that
+     *   loop were collected after a full collection. A WeakRef target stays alive until its job
+     *   ends, so the check waits for a later turn first.
+     */
+    const survey = async (loop) => {
+      await new Promise((resolve) => setImmediate(resolve))
+      globalThis.gc()
+      globalThis.gc()
+      let alive = 0
+      let gone = 0
+      for (const ref of tracked.get(loop) ?? []) {
+        if (ref.deref() === undefined) gone += 1
+        else alive += 1
+      }
+      return { alive, gone }
+    }
     // Plain wrappers, not jest spies: a spy keeps every result, and the promise `send` returns
     // resolves to the decoded answer, whose first part's records it would then hold for good.
     ShareFetchLoop.prototype.register = function (...args) {
@@ -84,21 +106,24 @@ const runCase = async (scope) => {
       }
       return row
     }
-    ShareFetchLoop.prototype.send = function (exchange) {
+    ShareFetchLoop.prototype.send = async function (exchange) {
       loops.add(this)
       this.decode.maxDecompressedBatchBytes = BUDGET
+      // The next answer is decoded after this request is written, while the acknowledgements of
+      // the last part of the previous answer may still be unsettled: its records must be gone.
+      if (exchange.kind === 'fetch' && tracked.has(this)) {
+        const { alive, gone } = await survey(this)
+        fetchesChecked += 1
+        fetchCollected += gone
+        fetchUncollected += alive
+      }
       return send.call(this, exchange)
     }
     ShareFetchLoop.prototype.decodePart = async function () {
       parts += 1
-      // A WeakRef target stays alive until its job ends, so the check waits for a later turn.
-      await new Promise((resolve) => setImmediate(resolve))
-      globalThis.gc()
-      globalThis.gc()
-      for (const ref of tracked.get(this) ?? []) {
-        if (ref.deref() === undefined) collected += 1
-        else uncollected += 1
-      }
+      const { alive, gone } = await survey(this)
+      collected += gone
+      uncollected += alive
       return decodePart.call(this)
     }
     f.stack.add('restore the share decode budget', () => {
@@ -212,6 +237,9 @@ const runCase = async (scope) => {
         parts,
         collected,
         uncollected,
+        fetchesChecked,
+        fetchCollected,
+        fetchUncollected,
         maxRetained,
         stoppedAfter,
         first,
@@ -227,6 +255,9 @@ const runCase = async (scope) => {
     expect(parts).toBeGreaterThan(0)
     expect(collected).toBeGreaterThan(0)
     expect(uncollected).toBe(0)
+    expect(fetchesChecked).toBeGreaterThan(0)
+    expect(fetchCollected).toBeGreaterThan(0)
+    expect(fetchUncollected).toBe(0)
     expect(numeric([...first, ...second].map(({ offset }) => offset))).toEqual(all)
     expect(first.map(({ deliveryCount }) => deliveryCount)).toEqual(first.map(() => 1))
     expect(new Set(acquiredByFirst).size).toBe(acquiredByFirst.length)
