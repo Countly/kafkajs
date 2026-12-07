@@ -48,7 +48,7 @@ const decodeNodeEndpoints = (tags) => {
 const buildDecode = (options) => {
   const decodeResponse = async (decoder, answer) => {
     const topicId = decoder.readUuid()
-    answer.topic = topicId
+    answer.expansion.topic = topicId
     const partitions = Decoder.requireArray(
       await decoder.readUVarIntArrayAsync(decodePartition, answer),
       'FetchResponse.Responses.Partitions'

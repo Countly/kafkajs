@@ -18222,6 +18222,8 @@
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget lowers the bound to what is left and charges each output",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget judges a batch above the full bound as corrupt, never as deferred",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget grants the turn partition one full-size batch whatever is left",
+        "src/protocol/message/compression/expansionBudget.spec.js › Protocol > ExpansionBudget grants the turn once per answer, even to a partition the answer repeats",
+        "src/protocol/message/compression/expansionBudget.spec.js › Protocol > ExpansionBudget grants no turn to the same partition index of another topic",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget with a codec that throws its own error at the bound defers under a lowered bound, then decodes the batch on its turn",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget with a codec that throws its own error at the bound halts a corrupt batch on its full-bound turn, with reason decompression",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget with a codec that throws its own error at the bound halts a failure under the full bound without a turn",
