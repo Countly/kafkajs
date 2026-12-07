@@ -6,6 +6,7 @@ const { buildRequest } = require('../groupProtocol/heartbeatState')
 const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { KafkaJSConnectionError } = require('../../errors')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { Kafka, logLevel } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
@@ -217,6 +218,7 @@ describe('subscription matching and metadata scope', () => {
     expect(broker.metadata).toHaveBeenCalledWith([], {
       allowAutoTopicCreation: false,
       guard: expect.any(Function),
+      [ON_WRITE]: expect.any(Function),
     })
     expect(scope.evaluate(response).names).toEqual([])
   })
@@ -298,6 +300,7 @@ describe('subscription matching and metadata scope', () => {
       expect(broker.metadata).toHaveBeenLastCalledWith([], {
         allowAutoTopicCreation: false,
         guard: expect.any(Function),
+        [ON_WRITE]: expect.any(Function),
       })
       expect(cluster.brokerPool.metadata).toBe(current)
       cluster.releaseConsumerMetadataScope({})

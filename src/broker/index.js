@@ -918,6 +918,8 @@ module.exports = class Broker {
    * @param {boolean} [options.retainTopicErrors=false] keeps every topic and partition error in
    *   data for the caller to judge, topics first (see the Metadata `checkPartitions`); only a
    *   top-level error throws
+   * @param {() => (() => void)|void} [options[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   immediately before the request is written to the socket
    * @returns {Promise<object>} decoded response; no cache installation
    * @throws {Error} original transport/auth/parse failure or guard refusal
    */
@@ -940,18 +942,17 @@ module.exports = class Broker {
         : undefined
     const metadata = this.lookupRequestWithMax(apiKeys.Metadata, requests.Metadata, cap)
     const shuffledTopics = shuffle(topics)
-    return await this[PRIVATE.SEND_REQUEST](
-      metadata({
-        topics: shuffledTopics,
-        allowAutoTopicCreation,
-        lenient,
-        allowLeaderless,
-        retainTopicErrors,
-        includeTopicAuthorizedOperations,
-        includeClusterAuthorizedOperations,
-      }),
-      guard
-    )
+    const protocolRequest = metadata({
+      topics: shuffledTopics,
+      allowAutoTopicCreation,
+      lenient,
+      allowLeaderless,
+      retainTopicErrors,
+      includeTopicAuthorizedOperations,
+      includeClusterAuthorizedOperations,
+    })
+    if (options[ON_WRITE]) protocolRequest.onWrite = options[ON_WRITE]
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**

@@ -17,6 +17,47 @@ const NODES = [
 /** @returns {object} the Metadata row of `nodeId` at `port`, in `rack` */
 const row = (nodeId, port, rack = null) => ({ nodeId, host: HOST, port, rack })
 
+const NO_TOPIC_ID = '00000000-0000-0000-0000-000000000000'
+
+/**
+ * @param {string} name
+ * @param {{ topicId: string, leaderId: number, leaderEpoch: number }} [topic] absent: unknown
+ * @returns {object} the Metadata answer row of one topic with one partition
+ */
+const topicRow = (name, topic) =>
+  topic
+    ? {
+        errorCode: 0,
+        name,
+        topicId: topic.topicId,
+        isInternal: false,
+        topicAuthorizedOperations: -2147483648,
+        partitions: [
+          {
+            errorCode: 0,
+            partitionIndex: 0,
+            leaderId: topic.leaderId,
+            leaderEpoch: topic.leaderEpoch,
+            replicas: [topic.leaderId],
+            isr: [topic.leaderId],
+            offlineReplicas: [],
+          },
+        ],
+      }
+    : {
+        errorCode: 3,
+        name,
+        topicId: NO_TOPIC_ID,
+        isInternal: false,
+        topicAuthorizedOperations: -2147483648,
+        partitions: [],
+      }
+
+/** Lets the scripted sockets, which answer on `setImmediate`, run a few turns. */
+const turns = async (count = 5) => {
+  for (let i = 0; i < count; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
 describe('Cluster > ordinary topology', () => {
   const clusters = []
 
@@ -28,16 +69,20 @@ describe('Cluster > ordinary topology', () => {
   })
 
   /**
-   * A real `Cluster` over scripted peers. Metadata names the rows in `state.image` and
-   * FindCoordinator answers `state.coordinators[key]`; a test may change both at any time.
+   * A real `Cluster` over scripted peers. Metadata names the rows in `state.image` and the asked
+   * topics of `state.topics` (every one for an all-topics request), and FindCoordinator answers
+   * `state.coordinators[key]`; a test may change them at any time. A Metadata answer is built
+   * when its request arrives, so a held reply keeps the image of that moment.
    */
   const open = ({ nodes = NODES, brokers = [`${HOST}:9092`], retries = 0 } = {}) => {
     const scripted = new ScriptedCluster({ schedule: new Schedule(), nodes })
-    const state = { image: [], coordinators: {} }
-    scripted.answer('Metadata', () => ({
+    const state = { image: [], coordinators: {}, topics: {} }
+    scripted.answer('Metadata', ({ topics }) => ({
       brokers: state.image,
       controllerId: state.image.length > 0 ? state.image[0].nodeId : -1,
-      topics: [],
+      topics: (topics ?? Object.keys(state.topics).map((name) => ({ name }))).map(({ name }) =>
+        topicRow(name, state.topics[name])
+      ),
       errorCode: 0,
     }))
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) => {
@@ -329,6 +374,146 @@ describe('Cluster > ordinary topology', () => {
     expect(cluster.brokerPool.brokers[2]).not.toBe(table[2])
     expect(topology.revision).toBe(revision + 1)
   })
+
+  /** @returns {object[]} the Metadata requests the cluster received, in order */
+  const metadataRequests = (scripted) => scripted.requests().filter(({ api }) => api === 'Metadata')
+
+  /** @returns {string[]|null} the topic names a Metadata request asked for; null for all topics */
+  const askedFor = ({ fields }) => fields.topics && fields.topics.map(({ name }) => name).sort()
+
+  const TOPIC_A = '11111111-1111-4111-8111-111111111111'
+  const TOPIC_A2 = '22222222-2222-4222-8222-222222222222'
+  const TOPIC_B = '33333333-3333-4333-8333-333333333333'
+  const TOPIC_C = '44444444-4444-4444-8444-444444444444'
+
+  test('Outstanding Metadata plus new topic demand and accepted destination-changing hint: stale response cannot roll back, one follow-up covers demand, later fresh move publishes at unchanged epoch', async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 5 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.addTargetTopic('a')
+    await cluster.findBroker({ nodeId: 1 })
+    const { topology } = cluster.brokerPool
+
+    // The outstanding request is executed against the old image; its reply is kept.
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const outstanding = cluster.refreshMetadata()
+    const held = await hold.executed()
+    state.image = [row(1, 9092), row(2, 9096)]
+    state.topics.a.leaderEpoch = 6
+
+    const demand = cluster.addTargetTopic('b')
+    await turns()
+    expect(metadataRequests(scripted)).toHaveLength(2)
+
+    await expect(
+      cluster.applyLeaderHint({
+        topic: 'a',
+        partition: 0,
+        leaderId: 2,
+        leaderEpoch: 6,
+        nodeEndpoints: [row(2, 9096)],
+      })
+    ).resolves.toBe(true)
+    expect(topology.brokers[2].connectionPool.port).toBe(9096)
+    const publish = jest.spyOn(topology, 'publish')
+
+    hold.deliver()
+    await Promise.all([outstanding, demand])
+
+    const published = publish.mock.calls.flatMap(([rows]) =>
+      rows.filter(({ nodeId }) => nodeId === 2)
+    )
+    expect([...new Set(published.map(({ port }) => port))]).toEqual([9096])
+    expect(topology.brokers[2].connectionPool.port).toBe(9096)
+    expect(cluster.metadataCache.leaderEpoch('a', 0)).toBe(6)
+    const requests = metadataRequests(scripted)
+    expect(requests).toHaveLength(3)
+    expect(askedFor(requests[2])).toEqual(['a', 'b'])
+    expect(requests[2].order).toBeGreaterThan(held.answeredOrder)
+    expect(cluster.metadataCache.topicId('b')).toBe(TOPIC_B)
+
+    // A later image moves node 2 again; the partition's epoch does not change.
+    state.image = [row(1, 9092), row(2, 9097)]
+    await cluster.refreshMetadata()
+    expect(topology.brokers[2].connectionPool.port).toBe(9097)
+    expect(cluster.metadataCache.leaderEpoch('a', 0)).toBe(6)
+  })
+
+  test('queued refreshes wait for the outstanding request: named demands share one follow-up, an all-topics demand gets its own, and a cancelled waiter fails alone', async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    await cluster.findBroker({ nodeId: 1 })
+    const pool = cluster.brokerPool
+    const before = metadataRequests(scripted).length
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const first = pool.refreshMetadata(['a'])
+    const held = await hold.executed()
+    let left = null
+    const named = pool.refreshMetadata(['b'])
+    const cancelled = pool.refreshMetadata(['c'], { guard: () => left })
+    const all = pool.refreshMetadata([])
+    await turns()
+    expect(metadataRequests(scripted)).toHaveLength(before + 1)
+
+    left = new Error('the waiter for c left')
+    hold.deliver()
+    await expect(cancelled).rejects.toThrow('the waiter for c left')
+    await Promise.all([first, named, all])
+
+    const followUps = metadataRequests(scripted).slice(before + 1)
+    expect(followUps.map(askedFor)).toEqual([['b'], null])
+    expect(followUps[0].order).toBeGreaterThan(held.answeredOrder)
+    expect(followUps[1].order).toBeGreaterThan(followUps[0].answeredOrder)
+  })
+
+  test('serialized refreshes keep the higher epoch of one incarnation, reset it on recreation and accept an unknown epoch', async () => {
+    const { scripted, cluster, state } = open({ nodes: NODES.slice(0, 1) })
+    state.image = [row(1, 9092)]
+    state.topics = { a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 7 } }
+    await cluster.connect()
+    await cluster.addTargetTopic('a')
+    const cache = cluster.metadataCache
+    expect(cache.leaderEpoch('a', 0)).toBe(7)
+
+    const before = metadataRequests(scripted).length
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    state.topics.a.leaderEpoch = 9
+    const fresh = cluster.refreshMetadata()
+    const held = await hold.executed()
+    // A broker that lags answers the queued refresh with an older epoch of the same topic.
+    state.topics.a.leaderEpoch = 5
+    const lagging = cluster.brokerPool.refreshMetadata(['a'], { guard: () => null })
+    await turns()
+    expect(metadataRequests(scripted)).toHaveLength(before + 1)
+
+    hold.deliver()
+    await Promise.all([fresh, lagging])
+    const queued = metadataRequests(scripted).slice(before + 1)
+    expect(queued).toHaveLength(1)
+    expect(queued[0].order).toBeGreaterThan(held.answeredOrder)
+    expect(cache.leaderEpoch('a', 0)).toBe(9)
+
+    state.topics.a = { topicId: TOPIC_A2, leaderId: 1, leaderEpoch: 0 }
+    await cluster.refreshMetadata()
+    expect(cache.topicId('a')).toBe(TOPIC_A2)
+    expect(cache.leaderEpoch('a', 0)).toBe(0)
+
+    state.topics.a.leaderEpoch = -1
+    await cluster.refreshMetadata()
+    expect(cache.leaderEpoch('a', 0)).toBe(-1)
+  })
 })
 
 describe('OrdinaryTopology', () => {
@@ -387,5 +572,26 @@ describe('OrdinaryTopology', () => {
     expect(topology.brokers).toEqual({})
     expect(topology.clear()).toEqual([])
     expect(topology.revision).toBe(revision + 3)
+  })
+
+  test('a hint stamps the broker it adds or moves, and an image written before the stamp conflicts where it disagrees', () => {
+    const topology = new OrdinaryTopology()
+    topology.publish([row(1, 9092), row(2, 9093)], create)
+    const writtenAt = topology.revision
+    const second = topology.brokers[2]
+
+    expect(topology.hint(row(2, 9093, 'r'), create)).toEqual({ changed: false, replaced: null })
+    expect(topology.conflicts([row(1, 9092)], writtenAt)).toBe(false)
+
+    expect(topology.hint(row(2, 9096), create)).toEqual({ changed: true, replaced: second })
+    expect(topology.hint(row(3, 9094), create)).toEqual({ changed: true, replaced: null })
+    expect(topology.conflicts([row(1, 9092), row(2, 9093), row(3, 9094)], writtenAt)).toBe(true)
+    expect(topology.conflicts([row(1, 9092), row(2, 9096)], writtenAt)).toBe(true)
+    expect(topology.conflicts([row(1, 9092), row(2, 9096), row(3, 9094)], writtenAt)).toBe(false)
+    expect(topology.conflicts([], writtenAt)).toBe(false)
+    expect(topology.conflicts([row(1, 9092)], topology.revision)).toBe(false)
+
+    topology.publish([row(1, 9092), row(2, 9096)], create)
+    expect(topology.conflicts([row(1, 9092), row(2, 9093)], writtenAt)).toBe(false)
   })
 })

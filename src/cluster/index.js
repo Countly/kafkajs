@@ -266,6 +266,11 @@ module.exports = class Cluster {
     this.firstAddTopics = new Set()
     /** Counts the removals of targets, so an answer to an earlier declaration establishes nothing. */
     this.targetRevision = 0
+    /**
+     * Counts the additions of targets: a refresh never joins one that began before a target was
+     * added, since that one's request cannot name it.
+     */
+    this.targetAdditions = 0
     this.mutatingTargetTopics = new Lock({
       description: `updating target topics`,
       timeout: requestTimeout,
@@ -323,7 +328,8 @@ module.exports = class Cluster {
     const fenceOf = ({ fence } = {}) => fence
     // Nor does a call join one started before the pool's last disconnect, which installs nothing.
     const disconnectsOf = () => this.brokerPool.disconnects
-    const recoveriesOf = () => this.brokerPool.recoveries
+    // A refresh asks for the targets as its work starts, so it never covers one added later.
+    const coverageOf = () => `${this.brokerPool.recoveries}/${this.targetAdditions}`
 
     this[PRIVATE.CONNECT] = shareMetadata(
       async ({ fence } = {}) => {
@@ -355,7 +361,7 @@ module.exports = class Cluster {
       },
       shareScopeOf,
       disconnectsOf,
-      recoveriesOf
+      coverageOf
     )
 
     this[PRIVATE.REFRESH_METADATA_IF_NECESSARY] = shareMetadata(
@@ -371,7 +377,7 @@ module.exports = class Cluster {
       },
       shareScopeOf,
       disconnectsOf,
-      recoveriesOf
+      coverageOf
     )
 
     this[PRIVATE.FIND_CONTROLLER_BROKER] = shareMetadata(async () => {
@@ -1079,6 +1085,7 @@ module.exports = class Cluster {
       fence?.check()
       checked(null)
       this.addingTopics = new Set(topics.filter((topic) => !this.targetTopics.has(topic)))
+      if (this.addingTopics.size > 0) this.targetAdditions++
       const hasChanged = this.addingTopics.size > 0 || !this.brokerPool.metadata
       const previousTopics = hasChanged ? new Set(this.targetTopics) : null
       for (const topic of topics) {
@@ -1145,6 +1152,7 @@ module.exports = class Cluster {
           this.firstAddTopics.add(name)
           added.push(name)
         }
+        if (added.length) this.targetAdditions++
       } finally {
         await this.mutatingTargetTopics.release()
       }
@@ -1384,6 +1392,7 @@ module.exports = class Cluster {
       }
       this.targetTopics = next
       this.targetRevision++
+      this.targetAdditions++
       publish?.()
       if (accepted) {
         const topicMetadata = accepted.topicMetadata.filter(({ topic }) => next.has(topic))

@@ -2,6 +2,7 @@ const { inspect } = require('util')
 const Cluster = require('../index')
 const { createErrorFromCode } = require('../../protocol/error')
 const { protocol: metadataProtocol } = require('../../protocol/requests/metadata')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { newLogger, connectionOpts } = require('testHelpers')
@@ -94,7 +95,7 @@ describe('producer metadata idle expiry', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  test('keeps replacement routing and ids when an older refresh finishes last', async () => {
+  test('keeps replacement routing and ids when a re-add waits behind an older refresh', async () => {
     const { cluster, broker } = build()
     await cluster.addTargetTopic('topic')
     const held = gate()
@@ -111,9 +112,13 @@ describe('producer metadata idle expiry', () => {
       await cluster.refreshMetadataIfNecessary()
       expect([...cluster.targetTopics]).toEqual([])
       broker.metadata.mockResolvedValueOnce(answer(['topic'], ID_B, 2))
-      await cluster.addTargetTopic('topic')
+      const readd = cluster.addTargetTopic('topic')
+      for (let i = 0; i < 20; i += 1) await Promise.resolve()
+      expect(broker.metadata).toHaveBeenCalledTimes(2)
       held.release(answer(['topic'], ID_A, 99))
       await old
+      await readd
+      expect(broker.metadata).toHaveBeenCalledTimes(3)
       expect(cluster.topicId('topic')).toBe(ID_B)
       expect(cluster.topicName(ID_A)).toBeUndefined()
       expect(cluster.leaderEpoch('topic', 0)).toBe(2)
@@ -205,7 +210,7 @@ describe('producer metadata idle expiry', () => {
     }
   })
 
-  test('resolves the replacement id after an older refresh finishes last', async () => {
+  test('resolves the replacement id after a re-add waits behind an older refresh', async () => {
     const { cluster, broker } = build()
     await cluster.addTargetTopic('topic')
     const held = gate()
@@ -216,9 +221,10 @@ describe('producer metadata idle expiry', () => {
       await jest.advanceTimersByTimeAsync(5000)
       await cluster.refreshMetadataIfNecessary()
       broker.metadata.mockResolvedValueOnce(answer(['topic'], ID_B, 2))
-      await cluster.addTargetTopic('topic')
+      const readd = cluster.addTargetTopic('topic')
       held.release(answer(['topic'], ID_A, 99))
       await old
+      await readd
       expect(cluster.topicName(ID_B)).toBe('topic')
       expect(cluster.topicName(ID_A)).toBeUndefined()
       expect(cluster.metadataCache.topicIds.size).toBe(1)
@@ -290,7 +296,9 @@ describe('producer metadata idle expiry', () => {
       expect(cluster.targetTopicState.get('valid').incarnation).toBeGreaterThan(incarnation)
       expect(broker.metadata).toHaveBeenLastCalledWith(['valid'], {
         guard: expect.any(Function),
+        allowAutoTopicCreation: false,
         retainTopicErrors: true,
+        [ON_WRITE]: expect.any(Function),
       })
       expect(cluster.topicId('valid')).toBe(ID_A)
     })
@@ -552,7 +560,11 @@ describe('producer metadata idle expiry', () => {
       expect(cluster.targetTopics.has('topic')).toBe(true)
       cluster.targetTopics.clear()
       await cluster.refreshMetadata()
-      expect(broker.metadata).toHaveBeenLastCalledWith([], { guard: expect.any(Function) })
+      expect(broker.metadata).toHaveBeenLastCalledWith([], {
+        guard: expect.any(Function),
+        allowAutoTopicCreation: false,
+        [ON_WRITE]: expect.any(Function),
+      })
       expect(cluster.targetTopicState).toBeNull()
     }
   )
