@@ -1675,9 +1675,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   `bootstrapResolveTimeout`. Now they wait for the bootstrap addresses to resolve, make one pass
   over the listed brokers in shuffled order (or over the next seed while none is listed) per
   attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
-  read also ends at the join deadline. Any failure except a credentials failure moves on to the
-  next broker; a credentials failure ends the read at once with that error (see "When one known
-  broker rejects the client's credentials" below). *What to do:* nothing.
+  read also ends at the join deadline. Any failure of a listed broker except a credentials failure
+  moves on to the next listed broker; a credentials failure ends the read at once with that error
+  (see "When one known broker rejects the client's credentials" below). *What to do:* nothing.
 
 - **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
   its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata
@@ -1692,9 +1692,11 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   *What to do:* nothing with the default; with `'none'`, keep the listed broker addresses
   reachable.
 
-- **When one known broker rejects the client's credentials, the call fails with that
-  authentication error.** The same holds when the OAUTHBEARER token provider fails, also when the
-  retries ended on it. kafkajs 2.2.4 swallowed the error and went on with the next broker or its
+- **When one known broker rejects the client's credentials, the call can fail with that
+  authentication error.** It fails when no broker is connected and the pass reaches the rejecting
+  broker before a healthy one; brokers are tried in shuffled order, so a healthy broker tried first
+  still connects. The same holds when the OAUTHBEARER token provider fails, also when the retries
+  ended on it. kafkajs 2.2.4 swallowed the error and went on with the next broker or its
   seed connection; the Java client treats an authentication failure as fatal, and so does this
   client now. Every other failure to connect still moves on to the next known broker. This
   applies to `connect()` and to every call that needs a connected broker (metadata refreshes, admin

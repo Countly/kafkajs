@@ -930,7 +930,8 @@ module.exports = class BrokerPool {
    * @private
    * @param {object} [options] see `connect`
    * @returns {Promise<Broker>}
-   * @throws {Error} the lifecycle's close error, the caller's refusal or the last setup failure
+   * @throws {Error} the lifecycle's close error, the caller's refusal or the failure the last
+   *   attempt reported (see `connectOrdinary`)
    */
   async connectDiscovery({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
@@ -1131,7 +1132,7 @@ module.exports = class BrokerPool {
    * attempt with that error. A broker another caller connected meanwhile is returned as it is.
    *
    * When every broker failed, the attempt ends with one failure that does not depend on the
-   * shuffle: a retriable one, a connection failure first, else the first.
+   * shuffle (`chooseFailure`). Each skipped broker is logged at warn and that failure at error.
    *
    * Trigger (c) lives here: when every broker of the pass was unreachable (`isBrokerUnreachable`)
    * and `shouldRebootstrapOnAllBrokersUnavailable` allows it, the pass rebootstraps. Once the table
@@ -1179,18 +1180,18 @@ module.exports = class BrokerPool {
         const failed = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        failures.push(failed)
+        const ends = isAuthenticationFailure(failed)
         try {
-          this.logger.error(`Failed to connect to a known broker: ${describeThrown(failed)}`, {
-            nodeId,
-            retryCount,
-            retryTime,
-          })
+          this.logger[ends ? 'error' : 'warn'](
+            `Failed to connect to a known broker: ${describeThrown(failed)}`,
+            { nodeId, retryCount, retryTime }
+          )
         } catch {}
-        if (isAuthenticationFailure(failed)) {
+        if (ends) {
           credentialsFailure = failed
           break
         }
+        failures.push({ nodeId, failure: failed })
       }
     }
     if (credentialsFailure) return this.settleFailure(bail, credentialsFailure)
@@ -1205,7 +1206,7 @@ module.exports = class BrokerPool {
 
     let outcome = this.chooseFailure(failures)
     if (
-      failures.every(isBrokerUnreachable) &&
+      failures.every(({ failure }) => isBrokerUnreachable(failure)) &&
       this.shouldRebootstrapOnAllBrokersUnavailable(pass)
     ) {
       const recovery = await this.rebootstrap('all-brokers-unavailable', { fence }).then(
@@ -1221,22 +1222,37 @@ module.exports = class BrokerPool {
         outcome = recovery.error
       }
     }
-    if (failures.some(isSeedFallback) && keys(this.brokers).length === 0) {
+    if (
+      failures.some(({ failure }) => isSeedFallback(failure)) &&
+      keys(this.brokers).length === 0
+    ) {
       return this.connectBootstrap(bail, attempt)
+    }
+    if (outcome) {
+      try {
+        this.logger.error(`Failed to connect to every known broker: ${describeThrown(outcome)}`, {
+          retryCount,
+          retryTime,
+        })
+      } catch {}
     }
     return this.settleFailure(bail, outcome)
   }
 
   /**
    * The failure a pass that skipped every broker reports, the same whatever the shuffle order: a
-   * retriable one, a connection failure first, else the first failure.
+   * retriable one, a connection failure first, else any; ties go to the lowest node id.
    * @private
-   * @param {Error[]} failures one per broker tried, in the order tried
-   * @returns {Error}
+   * @param {{ nodeId: string, failure: Error }[]} failures one per broker tried
+   * @returns {Error|undefined} undefined when no broker was tried
    */
   chooseFailure(failures) {
-    const retriable = failures.filter((failure) => describeThrown(failure, 'retriable') === 'true')
-    return retriable.find(isConnectionFailure) ?? retriable[0] ?? failures[0]
+    const ordered = failures
+      .slice()
+      .sort((a, b) => Number(a.nodeId) - Number(b.nodeId))
+      .map(({ failure }) => failure)
+    const retriable = ordered.filter((failure) => describeThrown(failure, 'retriable') === 'true')
+    return retriable.find(isConnectionFailure) ?? retriable[0] ?? ordered[0]
   }
 
   /**
@@ -2012,7 +2028,8 @@ module.exports = class BrokerPool {
    * @param {Function} [options.preDialGuard] extra refusal checked before each dial
    * @param {Function} [options.preDialCancel] dial cancellation hook
    * @returns {Promise<Broker>}
-   * @throws {Error} the lifecycle's close error, the caller's refusal or the last setup failure
+   * @throws {Error} the lifecycle's close error, the caller's refusal or the failure the last
+   *   attempt reported (see `connectOrdinary`)
    */
   async findConnectedBroker({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()

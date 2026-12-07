@@ -1318,8 +1318,8 @@ describe('producer metadata idle expiry over the wire', () => {
 
     /**
      * Expects the owned sends rejected within the 20 s delivery budget, none with the topic's own
-     * error, then every pin and reservation released and the refused topic dropped, with another
-     * topic still served. A retried send still waiting to find its broker holds the last pin
+     * error, then every pin and reservation released and the refused topic dropped by a refresh that
+     * takes no longer than the reconnect backoff ceiling, with another topic still served. A retried send still waiting to find its broker holds the last pin
      * until that lookup fails, about 17 s after its send ended, so the release is awaited for up
      * to 40 s of fake time.
      * @param {object} owned the sender, held gate and sends of `owning`
@@ -1338,10 +1338,14 @@ describe('producer metadata idle expiry over the wire', () => {
       }
       expect(w.cluster.topicPins.size).toBe(0)
       expect(w.admission.reserved).toBe(0)
-      // The first dial after an outage waits out the connection's reconnect backoff, up to 1 s.
+      // A dial after an outage may first wait out the address's reconnect backoff, at most its
+      // ceiling; `untilSettled` steps 100 ms.
+      const { waitCeiling } = w.cluster.brokerPool.setupStates.policy
+      const refreshStarted = Date.now()
       const refreshed = watch(w.cluster.refreshMetadata())
       await untilSettled([refreshed])
       expect(refreshed).toMatchObject({ state: 'fulfilled' })
+      expect(Date.now() - refreshStarted).toBeLessThanOrEqual(waitCeiling + 100)
       expect(w.cluster.targetTopics.has('a')).toBe(false)
       const served = watch(sendTo('b', 'again'))
       await untilSettled([served])
