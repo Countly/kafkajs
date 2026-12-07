@@ -17,6 +17,7 @@
  *   [--base-dir <dir of downloaded base artifacts>] [--base-commit <sha>] [--base-note <text>]
  */
 
+const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const { execFileSync } = require('child_process')
@@ -31,7 +32,11 @@ const METRICS = ['statements', 'branches', 'lines', 'functions']
  * @typedef {{total: number, covered: number}} Count
  * @typedef {{statements: Count, branches: Count, lines: Count, functions: Count}} FileCounts
  * @typedef {FileCounts & {missing: boolean}} KeyCounts
- * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>}} Measure
+ * @typedef {{statements: string[], branches: string[]}} Locations uncovered statement and branch
+ *   locations of one file
+ * @typedef {{commit: string, testsPassed: boolean, files: Object<string, FileCounts>,
+ *   locations?: Object<string, Locations>, hashes?: Object<string, string>}} Measure `hashes` holds
+ *   each file's content hash; a base measured before locations were kept has neither field
  * @typedef {{status: string, path: string, from?: string}} Change one `git diff --name-status`
  *   entry: its status letter, new path, and old path for a rename or copy
  * @typedef {{missing: string[], renamed: Map<string, string>}} ChangedCoverage the changed files
@@ -69,6 +74,73 @@ const filesFromSummary = (summary, root = ROOT) =>
         ),
       ])
   )
+
+/**
+ * Reads where each file's uncovered statements and branches are from a Jest `json` report
+ * (`coverage-final.json`). A statement is named `line:column`, a branch `line:column#index`.
+ * @param {object} final parsed `coverage-final.json`, keyed by absolute file path
+ * @param {string} [root] repo root the paths are made relative to
+ * @returns {Object<string, Locations>} uncovered locations keyed by repo-relative path
+ */
+const locationsFromFinal = (final, root = ROOT) =>
+  Object.fromEntries(
+    Object.entries(final).map(([file, data]) => {
+      const at = ({ line, column }) => `${line}:${column}`
+      const statements = Object.keys(data.s)
+        .filter((id) => data.s[id] === 0)
+        .map((id) => at(data.statementMap[id].start))
+      const branches = Object.keys(data.b).flatMap((id) =>
+        data.b[id].flatMap((hits, index) =>
+          hits === 0 ? [`${at(data.branchMap[id].loc.start)}#${index}`] : []
+        )
+      )
+      return [relativeTo(file, root), { statements, branches }]
+    })
+  )
+
+/**
+ * Hashes the source of each file a Jest `json` report covers, so a later run can tell whether the
+ * file changed. A file that cannot be read has no hash.
+ * @param {object} final parsed `coverage-final.json`, keyed by absolute file path
+ * @param {string} [root] repo root the paths are made relative to
+ * @returns {Object<string, string>} SHA-1 of the file's bytes keyed by repo-relative path
+ */
+const hashesFromFinal = (final, root = ROOT) =>
+  Object.fromEntries(
+    Object.keys(final).flatMap((file) => {
+      try {
+        const source = fs.readFileSync(path.resolve(root, file))
+        return [[relativeTo(file, root), crypto.createHash('sha1').update(source).digest('hex')]]
+      } catch {
+        return []
+      }
+    })
+  )
+
+/** Most locations printed per file and metric. */
+const MAX_LOCATIONS = 20
+
+/**
+ * Names what a file left uncovered that its base covered. Locations are `line:column`, so they
+ * mean the same thing in both runs only when the file's content did not change; for a changed
+ * file the lines moved and no location is compared.
+ * @param {string} file repo-relative path, for the message
+ * @param {Locations|undefined} now this run's uncovered locations of the file
+ * @param {Locations|undefined} then the base's uncovered locations of the file (undefined: none)
+ * @param {boolean} unchanged the file's content is the same in the base and this run
+ * @returns {string[]} one line per metric with newly uncovered locations (at most
+ *   {@link MAX_LOCATIONS} each), or one note for a changed file
+ */
+const newLocations = (file, now, then, unchanged) => {
+  if (!unchanged) return [`${file} changed in this change; locations not compared`]
+  return ['statements', 'branches'].flatMap((metric) => {
+    const known = new Set(then?.[metric])
+    const added = (now?.[metric] ?? []).filter((location) => !known.has(location))
+    const shown = added.slice(0, MAX_LOCATIONS).join(', ')
+    const more = added.length > MAX_LOCATIONS ? ` and ${added.length - MAX_LOCATIONS} more` : ''
+    return added.length ? [`${file} ${metric} newly uncovered at ${shown}${more}`] : []
+  })
+}
 
 /**
  * Turns a path threshold key into the prefix Jest matches files against: Jest resolves the key
@@ -337,6 +409,10 @@ const pickBase = (candidates, commit) =>
  * @param {string[]} [input.unreadable] diff header lines whose file could not be read
  * @param {Map<string, Set<number>>|null} [input.uncovered] lines this run left uncovered; null
  *   when there is no lcov report
+ * @param {Object<string, Locations>|null} [input.locations] this run's uncovered locations; when
+ *   both this and the base's are present, a file whose count rose also names its new locations
+ *   if its content hash is the same in both, else a note that they were not compared
+ * @param {Object<string, string>|null} [input.hashes] this run's file content hashes
  * @param {ChangedCoverage} [input.changedFiles] from {@link changedCoverage}; a file missing from
  *   the base counts as zero uncovered there, unless it was renamed or copied: it then takes the
  *   counts of its old path
@@ -356,6 +432,8 @@ const judge = ({
   changed = new Map(),
   unreadable = [],
   uncovered = new Map(),
+  locations = null,
+  hashes = null,
   changedFiles = { missing: [], renamed: new Map() },
 }) => {
   const current = groupCounts(files, thresholds)
@@ -401,11 +479,21 @@ const judge = ({
     problems.push(`${file} is changed and has no coverage data`)
   const uncoveredCount = (count) => count.total - count.covered
   for (const file of Object.keys(files).sort()) {
-    const before = base.files[changedFiles.renamed.get(file) ?? file]
+    const baseFile = changedFiles.renamed.get(file) ?? file
+    const before = base.files[baseFile]
+    let rose = false
     for (const metric of METRICS) {
       const now = uncoveredCount(files[file][metric])
       const then = before ? uncoveredCount(before[metric]) : 0
-      if (now > then) problems.push(`${file} ${metric}: ${now} uncovered, base ${then}`)
+      if (now > then) {
+        rose = true
+        problems.push(`${file} ${metric}: ${now} uncovered, base ${then}`)
+      }
+    }
+    if (rose && locations && base.locations) {
+      const hash = base.hashes?.[baseFile]
+      const unchanged = hash !== undefined && hash === hashes?.[file]
+      problems.push(...newLocations(file, locations[file], base.locations[baseFile], unchanged))
     }
   }
   for (const line of unreadable)
@@ -517,7 +605,16 @@ const run = (argv, env = process.env, root = ROOT) => {
 
   const files = filesFromSummary(JSON.parse(summaryText), root)
   const passed = testsPassed(report)
-  const measure = { commit: git('rev-parse', 'HEAD').trim(), testsPassed: passed, files }
+  const finalText = readText(path.join(root, 'coverage', 'coverage-final.json'))
+  const final = finalText === null ? null : JSON.parse(finalText)
+  const locations = final && locationsFromFinal(final, root)
+  const hashes = final && hashesFromFinal(final, root)
+  const measure = {
+    commit: git('rev-parse', 'HEAD').trim(),
+    testsPassed: passed,
+    files,
+    ...(final && { locations, hashes }),
+  }
   fs.writeFileSync(out, JSON.stringify(measure))
 
   const input = {
@@ -527,6 +624,8 @@ const run = (argv, env = process.env, root = ROOT) => {
     files,
     ratchet,
     baseCommit,
+    locations,
+    hashes,
     baseNote: values['base-note'] || '',
   }
   if (ratchet && baseCommit) {
@@ -565,6 +664,8 @@ const run = (argv, env = process.env, root = ROOT) => {
 
 module.exports = {
   filesFromSummary,
+  locationsFromFinal,
+  hashesFromFinal,
   groupCounts,
   thresholdFailures,
   changedLines,

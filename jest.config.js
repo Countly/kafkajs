@@ -16,7 +16,7 @@ module.exports = {
   testRegex: '(/__tests__/.*\\.spec\\.js|(\\.|/)spec)\\.jsx?$',
   watchman: false,
   coverageDirectory: 'coverage',
-  coverageReporters: ['text-summary', 'lcov', 'json-summary'],
+  coverageReporters: ['text-summary', 'lcov', 'json-summary', 'json'],
   collectCoverageFrom: [
     'src/**/*.js',
     '!src/**/*.spec.js',
