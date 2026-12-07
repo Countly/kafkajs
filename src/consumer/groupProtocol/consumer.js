@@ -2,7 +2,7 @@ const sharedPromiseTo = require('../../utils/sharedPromiseTo')
 const dictionary = require('../../utils/dictionary')
 const HeartbeatBackoff = require('./heartbeatBackoff')
 const apiKeys = require('../../protocol/requests/apiKeys')
-const { COOPERATIVE } = require('./interface')
+const { COOPERATIVE, ConsumerOperation } = require('./interface')
 const { generateMemberId } = require('./memberId')
 const CoordinatorLookup = require('../coordinatorLookup')
 const losesCoordinator = require('../../cluster/coordinatorLoss')
@@ -237,6 +237,8 @@ module.exports = class ConsumerGroupProtocol {
    *   holds a client-side pattern; a reply is current only while its scope is
    * @param {number} [options.metadataMaxAge] how often an unresolved topic id may trigger a refresh
    * @param {object} [options.retry] the client's retry configuration, for the heartbeat backoff
+   * @param {number} [options.requestTimeout=30000] caps a stop's leave lookup when its close has no
+   *   deadline
    * @param {import('../coordinatorLookup')} [options.coordinatorLookup] the membership's one
    *   pending coordinator lookup, shared with its commits; this protocol's own when absent
    * @param {import('../../instrumentation/emitter')} options.instrumentationEmitter
@@ -255,12 +257,14 @@ module.exports = class ConsumerGroupProtocol {
     metadataMaxAge = 300000,
     ownership = null,
     retry = {},
+    requestTimeout = 30000,
     coordinatorLookup = new CoordinatorLookup({ cluster, groupId }),
     instrumentationEmitter,
     logger,
   }) {
     this.cluster = cluster
     this.coordinatorLookup = coordinatorLookup
+    this.requestTimeout = requestTimeout
     this.ownership = ownership
     this.groupId = groupId
     this.groupInstanceId = groupInstanceId
@@ -1293,10 +1297,9 @@ module.exports = class ConsumerGroupProtocol {
       leaveEpoch != null ? Boolean(leaveBinding) : Boolean(this.coordinatorLookup.currentBinding)
 
     if (!hasCoordinator) {
-      // A leave never LOOKS for a coordinator. `connect()` goes through the cluster's retrier, so
-      // waiting for it here would hold `stop()` open for tens of seconds whenever the coordinator
-      // has moved - and the member is going away either way, so an unsent leave costs only the
-      // session timeout. Catching the rejection is not enough: the wait itself is the problem.
+      // A leave never waits on `connect()`: it goes through the cluster's retrier and would hold
+      // the stop open for tens of seconds. The stop's leave has already had its one bounded lookup
+      // (`findLeaveCoordinator`); an unsent leave costs only the session timeout.
       if (leaveEpoch != null) {
         this.logger.debug('Leaving without a heartbeat: no coordinator is known', {
           groupId: this.groupId,
@@ -2051,7 +2054,7 @@ module.exports = class ConsumerGroupProtocol {
       this.emitPartitions(PARTITIONS_LOST, releasing)
     }
 
-    await this.sendLeaveHeartbeat(options?.leaveGroup, operation)
+    await this.sendLeaveHeartbeat(options?.leaveGroup, operation, { lookUp: true })
   }
 
   /**
@@ -2084,7 +2087,7 @@ module.exports = class ConsumerGroupProtocol {
     this.transitionTo(PREPARE_LEAVING)
     this.ownedPartitions = []
 
-    await this.sendLeaveHeartbeat(undefined, operation, true)
+    await this.sendLeaveHeartbeat(undefined, operation, { fenced: true })
   }
 
   /**
@@ -2095,10 +2098,12 @@ module.exports = class ConsumerGroupProtocol {
    * @private
    * @param {boolean} [leaveGroup] the caller's choice, `undefined` for the default
    * @param {import('./interface').ConsumerOperation} [operation] the close that owns this leave
-   * @param {boolean} [fenced] once `operation` refuses, the answer completes nothing
+   * @param {{ fenced?: boolean, lookUp?: boolean }} [options] `fenced`: once `operation` refuses,
+   *   the answer completes nothing. `lookUp`: a coordinator the membership has lost is looked up
+   *   once before the leave is sent (`findLeaveCoordinator`); the stop's leave asks for it
    * @returns {Promise<void>}
    */
-  async sendLeaveHeartbeat(leaveGroup, operation, fenced) {
+  async sendLeaveHeartbeat(leaveGroup, operation, { fenced = false, lookUp = false } = {}) {
     this.#membershipAccepted = false
     this.ownedPartitions = []
     this.clearTarget()
@@ -2119,6 +2124,9 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     this.immediatePending = true
+    if (lookUp && !this.coordinatorLookup.currentBinding) {
+      await this.findLeaveCoordinator(operation)
+    }
 
     // Sent directly, never through the heartbeat manager: by the time a leave runs the chain has
     // already been cancelled, and re-arming it would leave heartbeats running after the member has
@@ -2129,6 +2137,40 @@ module.exports = class ConsumerGroupProtocol {
       guard: operation?.guard,
       fenced,
     })
+  }
+
+  /**
+   * Looks up the coordinator a stop's leave has lost, once. The wait ends at the close deadline
+   * and at most `requestTimeout` from now, so the stop never waits out the cluster's retrier, and
+   * a forced close ends it at once. When no coordinator is found the leave goes on without its
+   * heartbeat after one warning, and the coordinator removes the member when its session expires.
+   * @private
+   * @param {import('./interface').ConsumerOperation} [operation] the close that owns this leave
+   * @returns {Promise<void>} resolves also when the lookup failed
+   */
+  async findLeaveCoordinator(operation) {
+    const now = operation?.now ?? (() => performance.now())
+    const bound = new ConsumerOperation({
+      deadlineAt: Math.min(operation?.deadlineAt ?? Infinity, now() + this.requestTimeout),
+      guard: operation?.guard,
+      now,
+    })
+    const unlink = operation?.register((error) => bound.retire(error))
+    try {
+      await this.coordinatorLookup.resolve({
+        fence: bound,
+        maxRetryTime: this.backoff.maxRetryTime,
+      })
+    } catch (error) {
+      this.logger.warn('Leaving without a heartbeat: no coordinator was found before the close', {
+        groupId: this.groupId,
+        memberId: this.memberId,
+        error: error.message,
+      })
+    } finally {
+      unlink?.()
+      bound.finish()
+    }
   }
 
   /**
