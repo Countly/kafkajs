@@ -34,20 +34,50 @@ describe('Protocol > Requests > Fetch > the decode options of a request', () => 
         Buffer.alloc(4)
       )
 
-      expect(decode).toHaveBeenCalledWith(expect.any(Buffer), {
-        checkCrcs: false,
-        maxDecompressedBatchBytes: 777,
-      })
+      expect(decode).toHaveBeenCalledWith(
+        expect.any(Buffer),
+        { checkCrcs: false, maxDecompressedBatchBytes: 777 },
+        null
+      )
     })
 
     test('leaves the bound to the default when the request names none', async () => {
       await built({}).response.decode(Buffer.alloc(4))
 
-      expect(decode).toHaveBeenCalledWith(expect.any(Buffer), {
-        checkCrcs: true,
-        maxDecompressedBatchBytes: undefined,
-      })
+      expect(decode).toHaveBeenCalledWith(
+        expect.any(Buffer),
+        { checkCrcs: true, maxDecompressedBatchBytes: undefined },
+        null
+      )
     })
+
+    test('hands the full-budget turn to the response decoder, keyed as the answer keys topics', async () => {
+      const topicId = '0123456789abcdef0123456789abcdef'
+      await built({
+        topicIds: new Map([['orders', topicId]]),
+        expansionTurn: { topic: 'orders', partition: 3 },
+      }).response.decode(Buffer.alloc(4))
+
+      expect(decode).toHaveBeenCalledWith(
+        expect.any(Buffer),
+        { checkCrcs: true, maxDecompressedBatchBytes: undefined },
+        { topic: version >= 13 ? topicId : 'orders', partition: 3 }
+      )
+    })
+
+    if (version >= 13) {
+      test('drops the turn of a topic the request has no id for', async () => {
+        await built({ expansionTurn: { topic: 'orders', partition: 3 } }).response.decode(
+          Buffer.alloc(4)
+        )
+
+        expect(decode).toHaveBeenCalledWith(
+          expect.any(Buffer),
+          { checkCrcs: true, maxDecompressedBatchBytes: undefined },
+          null
+        )
+      })
+    }
   })
 
   describe('the reader chains', () => {

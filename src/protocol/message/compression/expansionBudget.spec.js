@@ -9,6 +9,7 @@ const { decodeRecordsBlock } = require('../../requests/fetch/v4/decodeMessages')
 const { ExpansionBudget, ExpansionBudgetExhausted } = require('./expansionBudget')
 const { Types } = require('./index')
 const { KafkaJSCorruptRecordError } = require('../../../errors')
+const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../../constants')
 
 const VALUE = 'x'.repeat(600)
 /** The decompressed size of one batch body built by {@link bigBatch}. */
@@ -54,6 +55,13 @@ const boundsOf = (codec) =>
   codec.decompress.mock.calls.map(([, { maxOutputLength }]) => maxOutputLength)
 
 describe('Protocol > ExpansionBudget', () => {
+  test('starts with the default limit when none is given', () => {
+    const budget = new ExpansionBudget()
+
+    expect(budget.limit).toBe(DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES)
+    expect(budget.remaining).toBe(DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES)
+  })
+
   test('refuses before the codec runs once nothing is left', async () => {
     const budget = new ExpansionBudget(100)
     budget.remaining = 0

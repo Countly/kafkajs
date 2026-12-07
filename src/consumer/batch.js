@@ -20,6 +20,7 @@ module.exports = class Batch {
   #nextBatchOffset
   #nextBatchLeaderEpoch
   #advances
+  #deferred
 
   /**
    * @param {string} topic
@@ -27,7 +28,8 @@ module.exports = class Batch {
    * @param {object} partitionData a decoded Fetch partition. Its `nextBatchOffset` and
    *   `nextBatchLeaderEpoch` (the offset after the last complete record batch and that batch's
    *   leader epoch) let a batch with no record at or after `fetchedOffset` move the position to the
-   *   end of that record batch
+   *   end of that record batch. Its `deferred` (the response's decompression budget ended the block)
+   *   keeps a batch with no such record from resolving any offset
    */
   constructor(topic, fetchedOffset, partitionData) {
     this.fetchedOffset = fetchedOffset
@@ -69,6 +71,7 @@ module.exports = class Batch {
       this.#nextBatchOffset !== undefined &&
       this.messagesWithinOffset.length === 0 &&
       Long.fromValue(this.#nextBatchOffset).compare(longFetchedOffset) > 0
+    this.#deferred = partitionData.deferred === true
   }
 
   /**
@@ -127,7 +130,11 @@ module.exports = class Batch {
    * that still moves the position to the end of an emptied record batch.
    */
   isEmptyDueToFiltering() {
-    return this.isEmpty() && (this.rawMessages.length > 0 || this.#advances)
+    if (!this.isEmpty()) return false
+    if (this.#advances) return true
+    // A budget-deferred block with nothing at or after the fetch offset resolves nothing:
+    // `lastOffset()` would be the fetch offset, which may be the first record left for later.
+    return this.rawMessages.length > 0 && !(this.#deferred && this.isEmptyIncludingFiltered())
   }
 
   isEmptyControlRecord() {
