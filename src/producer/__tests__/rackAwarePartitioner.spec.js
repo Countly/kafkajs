@@ -1,4 +1,4 @@
-const { webcrypto } = require('crypto')
+const crypto = require('crypto')
 const { Kafka, Partitioners, logLevel } = require('../../../index')
 const createProducer = require('../index')
 const { attach } = require('../partitioners/builtIn')
@@ -77,12 +77,12 @@ const FORMS = [
 
 /** Starts every legacy round robin at counter 2, so its first unfiltered pick is the first id. */
 const seedRoundRobin = () => {
-  const original = webcrypto.getRandomValues.bind(webcrypto)
-  jest.spyOn(webcrypto, 'getRandomValues').mockImplementation((view) => {
-    if (!Buffer.isBuffer(view) || view.length !== 32) return original(view)
-    view.fill(0)
-    view.writeUInt32BE(2, 0)
-    return view
+  const original = crypto.randomBytes.bind(crypto)
+  jest.spyOn(crypto, 'randomBytes').mockImplementation((size) => {
+    if (size !== 32) return original(size)
+    const bytes = Buffer.alloc(32)
+    bytes.writeUInt32BE(2, 0)
+    return bytes
   })
 }
 

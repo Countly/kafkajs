@@ -87,6 +87,25 @@ describe('Protocol > Requests > ApiVersions > v3', () => {
     await expect(decode(body)).resolves.toEqual({ errorCode: 35, apiVersions: [] })
   })
 
+  test('reads a null api_keys array and null feature arrays as empty lists', async () => {
+    const Encoder = require('../../../encoder')
+    const nullArray = Buffer.from([0])
+    const body = new Encoder()
+      .writeInt16(0)
+      .writeUVarIntArray(null)
+      .writeInt32(0)
+      .writeTaggedFields([
+        { tag: 0, value: nullArray },
+        { tag: 2, value: nullArray },
+      ]).buffer
+
+    const data = await decode(body)
+
+    expect(data.apiVersions).toEqual([])
+    expect(data.supportedFeatures).toEqual([])
+    expect(data.finalizedFeatures).toEqual([])
+  })
+
   test('a non-35 error still uses the flexible decode', async () => {
     const Encoder = require('../../../encoder')
     // INVALID_REQUEST (42) is returned at the version we asked for, so the body is flexible

@@ -124,7 +124,6 @@ class RefusalEpisode {
    * @returns {void}
    */
   expire() {
-    if (!this.open) return
     const { memberId, reason } = this.last
     const error = new KafkaJSPartialMessageError(
       `Group ${this.groupId} member ${memberId}: no usable assignment within ${this.waitMs} ms of the first refused one: ${reason}`
