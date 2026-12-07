@@ -270,6 +270,50 @@ describe('public instance ID contract', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
+  test('a peer dial that fails for good is tried again at the next backoff, never ending telemetry', async () => {
+    const h = setup()
+    const [candidate] = h.transport.candidates()
+    let connected = false
+    h.transport.candidates = () => (connected ? [candidate] : [])
+    h.transport.connectPeer = jest.fn(async () => {
+      if (h.transport.connectPeer.mock.calls.length === 1) throw new Error('SASL failed')
+      connected = true
+    })
+    h.client.resume()
+    await jest.advanceTimersByTimeAsync(0)
+    await settle()
+    expect(h.transport.connectPeer).toHaveBeenCalledTimes(1)
+    expect(h.client.state).toBe('BACKOFF')
+    expect(h.client.unsupported).toBe(false)
+    h.advance(1000)
+    await jest.advanceTimersByTimeAsync(1000)
+    await settle()
+    expect(h.transport.connectPeer).toHaveBeenCalledTimes(2)
+    expect(h.transport.open).toHaveBeenCalledTimes(1)
+    const result = h.client.clientInstanceId({ timeout: 100 })
+    h.resolveGet(h.answer)
+    await expect(result).resolves.toBe(ID)
+    h.client.suspend()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a peer dial still running when the watchdog fires is refused through its guard', async () => {
+    const h = setup()
+    h.transport.candidates = () => []
+    let guard
+    h.transport.connectPeer = jest.fn((options) => {
+      guard = options.guard
+      return new Promise(() => {})
+    })
+    h.client.resume()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(guard()).toBeNull()
+    await jest.advanceTimersByTimeAsync(30000)
+    expect(guard()).toMatchObject({ reason: 'closed' })
+    h.client.suspend()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
   test('independent waiters detach on expiry without cancelling the shared Get', async () => {
     const h = setup()
     h.client.resume()

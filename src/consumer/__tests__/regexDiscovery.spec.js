@@ -5,7 +5,7 @@ const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
 const { buildRequest } = require('../groupProtocol/heartbeatState')
 const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
-const { KafkaJSConnectionError } = require('../../errors')
+const { KafkaJSConnectionError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { Kafka, logLevel } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
@@ -765,5 +765,121 @@ describe('a discovery read on an empty broker table whose first seed is down', (
     expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
     expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
     expect(asked()).toHaveLength(1)
+  })
+})
+
+describe('discovery reads share one retry budget', () => {
+  const SEEDS = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+  ]
+  const RETRIES = 3
+  let scripted
+  let cluster
+
+  /**
+   * @param {object} [retry] retry options over the one-millisecond default
+   * @returns {void} builds an unconnected cluster over both seeds
+   */
+  const build = (retry = {}) => {
+    scripted = createScriptedCluster({ nodes: SEEDS })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: SEEDS.map(({ host, port }) => `${host}:${port}`),
+      socketFactory: scripted.socketFactory,
+      clientId: 'discovery-budget',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: {
+        initialRetryTime: 1,
+        maxRetryTime: 1,
+        factor: 0,
+        multiplier: 1,
+        retries: RETRIES,
+        ...retry,
+      },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+  }
+
+  /** @returns {Promise<void>} ten event-loop turns, so scripted dials and failures have landed */
+  const turns = async () => {
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  afterEach(async () => {
+    jest.useRealTimers()
+    await cluster.disconnect()
+  })
+
+  test('a staged read with every seed down dials once per attempt and ends as the budget is spent', async () => {
+    build()
+    scripted.down(0).down(1)
+
+    const error = await cluster.stageMetadata({ topics: [] }).catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a group read with every seed down dials once per attempt and ends as the budget is spent', async () => {
+    build()
+    scripted.down(0).down(1)
+
+    const error = await cluster
+      .groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 5000,
+        guard: () => null,
+      })
+      .catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a staged read after a seed connects and then drops stays within one budget', async () => {
+    build()
+    let dropped = false
+    scripted.hook({
+      onExecute: ({ api }) => {
+        if (api !== 'Metadata' || dropped) return
+        dropped = true
+        scripted.down(0).down(1).clientLoss(0, 1)
+      },
+    })
+
+    const error = await cluster.stageMetadata({ topics: [] }).catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a group read leaves no retry timer armed once its deadline passed', async () => {
+    build({ initialRetryTime: 60000, maxRetryTime: 60000 })
+    scripted.down(0).down(1)
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+
+    const read = cluster
+      .groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 500,
+        guard: () => null,
+      })
+      .catch((caught) => caught)
+    await turns()
+    expect(scripted.sockets()).toHaveLength(1)
+    const armed = jest.getTimerCount()
+
+    jest.advanceTimersByTime(500)
+    const error = await read
+
+    expect(error).toMatchObject({ type: 'JOIN_DEADLINE_EXCEEDED' })
+    // The deadline timer fired and the retry delay was cancelled; nothing else changed.
+    expect(jest.getTimerCount()).toBe(armed - 2)
   })
 })

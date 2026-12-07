@@ -164,7 +164,7 @@ describe('connecting a telemetry peer', () => {
     })
     await cluster.connect()
     await cluster.refreshMetadata()
-    return { cluster, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
+    return { cluster, scripted, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
   }
 
   it('offers no candidate after a plain connect, then one ordinary broker once asked', async () => {
@@ -174,6 +174,28 @@ describe('connecting a telemetry peer', () => {
       await transport.connectPeer({ guard: () => null })
       expect(transport.candidates()).toHaveLength(1)
       expect(cluster.brokerPool.seedBroker).toBeFalsy()
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('closes the connection a dial produced after the guard started refusing', async () => {
+    const { cluster, scripted, transport } = await connected()
+    const refusal = new Error('closed')
+    let refusing = false
+    try {
+      scripted.blackhole(0)
+      const pending = transport
+        .connectPeer({ guard: () => (refusing ? refusal : null) })
+        .catch((error) => error)
+      for (let attempt = 0; attempt < 50 && scripted.heldDialsTo(0) === 0; attempt++) await turn()
+      expect(scripted.heldDialsTo(0)).toBe(1)
+      refusing = true
+      scripted.release(0)
+
+      expect(await pending).toBe(refusal)
+      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
+      expect(transport.candidates()).toEqual([])
     } finally {
       await cluster.disconnect()
     }

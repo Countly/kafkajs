@@ -916,9 +916,29 @@ module.exports = class Cluster {
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
     })
+    const naps = new Set()
+    const scope = {
+      guard: refusal,
+      wait: (run) => run(),
+      delay: (ms) =>
+        new Promise((resolve, reject) => {
+          const nap = { reject }
+          nap.timer = setTimeout(() => {
+            naps.delete(nap)
+            resolve()
+          }, ms)
+          naps.add(nap)
+        }),
+    }
+    const discover = () =>
+      createRetry(this.retryOptions)(
+        (bail, retryCount, retryTime) =>
+          this.brokerPool.discoverOnce(bail, { guard: refusal, retryCount, retryTime }),
+        scope
+      )
     const read = async () => {
       check()
-      const broker = known ?? (await this.brokerPool.connectDiscovery({ guard: refusal }))
+      const broker = known ?? (await discover())
       check()
       await broker.connect()
       check()
@@ -935,6 +955,11 @@ module.exports = class Cluster {
     } finally {
       finished = true
       clearTimeout(timer)
+      for (const nap of naps) {
+        clearTimeout(nap.timer)
+        nap.reject(expired)
+      }
+      naps.clear()
     }
   }
 
@@ -1033,10 +1058,12 @@ module.exports = class Cluster {
 
       try {
         const brokers = Object.values(this.brokerPool.brokers)
+        // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
           brokers.find((candidate) => candidate.isConnected()) ||
           brokers[0] ||
-          (await this.brokerPool.connectDiscovery({ guard }))
+          (await this.brokerPool.discoverOnce(bail, { guard }))
+        if (!broker) return undefined
 
         const brokerGuard = guard && (() => guard())
         await broker.connect({ guard: brokerGuard })

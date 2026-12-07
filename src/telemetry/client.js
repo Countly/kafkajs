@@ -210,9 +210,11 @@ module.exports = class ClientTelemetry {
       if (!op.handle) {
         let candidates = this.transport.candidates()
         if (!candidates.length && this.transport.connectPeer) {
+          op.phase = 'connect'
           await this.transport.connectPeer({
             guard: () => (current() ? null : this.error('closed')),
           })
+          op.phase = null
           if (!current()) return null
           candidates = this.transport.candidates()
         }
@@ -381,6 +383,7 @@ module.exports = class ClientTelemetry {
     return (
       this.owns(op) &&
       this.transportRevision === op.transport &&
+      !op.expired &&
       this.clock.now() < op.deadline &&
       (!op.subscription || this.subscription === op.subscription)
     )
@@ -551,7 +554,7 @@ module.exports = class ClientTelemetry {
       this.schedule('get', this.backoff())
       return
     }
-    if (op.phase === 'payload') {
+    if (op.phase === 'payload' || op.phase === 'connect') {
       this.state = 'BACKOFF'
       this.schedule('get', this.backoff())
       return

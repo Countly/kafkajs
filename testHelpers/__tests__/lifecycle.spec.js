@@ -13,12 +13,15 @@ describe('public telemetry round setup', () => {
       expect(round.pushesAnswered()).toBe(1)
       expect(round.clock.pending.has(round.machine.timer)).toBe(true)
       // The first socket is the discovery-only bootstrap one, closed once Metadata named brokers;
-      // it is the only socket closed, and every other one is live.
-      const [bootstrap, ...ordinary] = round.wire.sockets()
-      expect(bootstrap.destroyed).toBe(true)
-      expect(round.wire.sockets().filter((socket) => socket.destroyed)).toHaveLength(1)
-      expect(ordinary.length).toBeGreaterThan(0)
-      expect(ordinary.every((socket) => !socket.destroyed)).toBe(true)
+      // it is the only socket closed. Every other one is live: the one dedicated telemetry socket
+      // and the ordinary ones. A producer or admin connects no ordinary broker of its own, so its
+      // only one is the telemetry peer. A consumer holds both slots of its table broker (Fetch has
+      // its own) and the group coordinator; a share consumer the same, with ShareFetch on slot 1.
+      const LIVE = { producer: 2, admin: 2, consumer: 4, shareConsumer: 4 }
+      const sockets = round.wire.sockets()
+      expect(sockets[0].destroyed).toBe(true)
+      expect(sockets.filter((socket) => socket.destroyed)).toHaveLength(1)
+      expect(sockets.filter((socket) => !socket.destroyed)).toHaveLength(LIVE[kind])
       round.wire.assertClean()
     } finally {
       await round.dispose()

@@ -874,10 +874,11 @@ module.exports = class BrokerPool {
   /**
    * Connects one ordinary broker of the table, in shuffled order, so telemetry has a connected
    * broker to ask. Nothing happens when one is connected already or the table is empty; the
-   * bootstrap broker is never used, since it is discovery-only.
+   * bootstrap broker is never used, since it is discovery-only. A dial that finishes after the
+   * guard started refusing is closed again, so an abandoned attempt leaves no connection behind.
    * @public
    * @param {object} [options]
-   * @param {() => Error|null} [options.guard] caller refusal, checked before each dial
+   * @param {() => Error|null} [options.guard] caller refusal, checked before and after each dial
    * @returns {Promise<void>}
    * @throws {Error} the guard's refusal, or the last connection failure when no broker connected
    */
@@ -886,13 +887,22 @@ module.exports = class BrokerPool {
     for (const nodeId of shuffle(keys(this.brokers))) {
       throwIfRefused(guard)
       if (values(this.brokers).some((broker) => broker.isConnected())) return
+      let broker
       try {
-        await this.findBroker({ nodeId, preDialGuard: guard })
-        return
+        broker = await this.findBroker({ nodeId, preDialGuard: guard })
       } catch (caught) {
         throwIfRefused(guard)
         failure = caught
+        continue
       }
+      try {
+        throwIfRefused(guard)
+      } catch (refusal) {
+        // The caller gave up while the dial ran: close what it produced; the broker stays reusable.
+        await broker.disconnect({ drainTimeout: 0 }).catch(() => {})
+        throw refusal
+      }
+      return
     }
     if (failure) throw failure
   }
@@ -952,6 +962,45 @@ module.exports = class BrokerPool {
       await this.bootstrap.replace(null, { fence, guard })
     }
 
+    return this.retryFor(fence)(
+      (bail, retryCount, retryTime) =>
+        this.discoverOnce(bail, {
+          fence,
+          guard,
+          retryScope,
+          preDialGuard,
+          preDialCancel,
+          retryCount,
+          retryTime,
+        }),
+      retryScope
+    )
+  }
+
+  /**
+   * One pass of discovery, with no retry and no timer: over the ordinary table when Metadata named
+   * brokers (`connectOrdinary`), else over the bootstrap broker, built on the next configured seed
+   * when the slot is empty and rotated to the next seed on a connection failure. It is the single
+   * implementation behind `connectDiscovery`'s retries and behind callers that own their own retry
+   * loop or deadline (`Cluster#stageMetadata`, `Cluster#groupMetadata`).
+   * @public
+   * @param {(error: Error) => any} bail ends the caller's attempt with a final error: the retrier's
+   *   bail, or a function that throws it
+   * @param {object} [options]
+   * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking
+   * @param {() => Error|null} [options.guard] caller refusal, checked before and after every step
+   * @param {object} [options.retryScope] private call scope that owns the dial's cancellation
+   * @param {Function} [options.preDialGuard] extra refusal checked before each dial
+   * @param {Function} [options.preDialCancel] dial cancellation hook
+   * @param {number} [options.retryCount] the caller's attempt number, for log context
+   * @param {number} [options.retryTime] the caller's current backoff, for log context
+   * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
+   * @throws {Error} a retriable failure of this pass, for the caller's retrier to retry
+   */
+  async discoverOnce(
+    bail,
+    { fence, guard, retryScope, preDialGuard, preDialCancel, retryCount = 0, retryTime = 0 } = {}
+  ) {
     const effectivePreDialGuard =
       guard && preDialGuard
         ? (frameLength) =>
@@ -968,89 +1017,87 @@ module.exports = class BrokerPool {
           }
         : null
 
-    return this.retryFor(fence)(async (bail, retryCount, retryTime) => {
+    fence?.check()
+    checked(null)
+    const entryRefusal = evaluateGuard(guard)
+    if (entryRefusal) return bail(entryRefusal)
+    if (keys(this.brokers).length > 0) {
+      return this.connectOrdinary(bail, {
+        fence,
+        guard,
+        preDialGuard: effectivePreDialGuard,
+        preDialCancel: effectivePreDialCancel,
+        retryCount,
+        retryTime,
+      })
+    }
+
+    let seedBroker = this.seedBroker
+    if (!seedBroker) {
+      try {
+        seedBroker = await this.bootstrap.replace(null, { fence, guard })
+      } catch (buildError) {
+        const buildRefusal = evaluateGuard(guard)
+        if (buildRefusal) return bail(buildRefusal)
+        if (describeThrown(buildError, 'retriable') === 'true') throw buildError
+        return bail(buildError)
+      }
+    }
+
+    try {
+      await seedBroker.connect(...(connectOptions ? [connectOptions] : []))
       fence?.check()
       checked(null)
-      const entryRefusal = evaluateGuard(guard)
-      if (entryRefusal) return bail(entryRefusal)
-      if (keys(this.brokers).length > 0) {
-        return this.connectOrdinary(bail, {
-          fence,
-          guard,
-          preDialGuard: effectivePreDialGuard,
-          preDialCancel: effectivePreDialCancel,
-          retryCount,
-          retryTime,
-        })
-      }
-
-      let seedBroker = this.seedBroker
-      if (!seedBroker) {
-        try {
-          seedBroker = await this.bootstrap.replace(null, { fence, guard })
-        } catch (buildError) {
-          const buildRefusal = evaluateGuard(guard)
-          if (buildRefusal) return bail(buildRefusal)
-          if (describeThrown(buildError, 'retriable') === 'true') throw buildError
-          return bail(buildError)
-        }
-      }
-
-      try {
-        await seedBroker.connect(...(connectOptions ? [connectOptions] : []))
-        fence?.check()
-        checked(null)
-        const afterRefusal = evaluateGuard(guard)
-        if (afterRefusal) return bail(afterRefusal)
-      } catch (caught) {
-        fence?.check()
-        checked(null)
-        const catchRefusal = evaluateGuard(guard)
-        if (catchRefusal) return bail(catchRefusal)
-        const e = isNativeError(caught)
-          ? caught
-          : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (isConnectionFailure(e) || isIllegalSaslState(e)) {
-          // The builder rotates to the next seed, unless the slot changed meanwhile
-          if (this.seedBroker === seedBroker) {
-            try {
-              await this.bootstrap.replace(seedBroker, { fence, guard })
-            } catch (rotateError) {
-              const rotateRefusal = evaluateGuard(guard)
-              if (rotateRefusal) return bail(rotateRefusal)
-              throw rotateError
-            }
+      const afterRefusal = evaluateGuard(guard)
+      if (afterRefusal) return bail(afterRefusal)
+    } catch (caught) {
+      fence?.check()
+      checked(null)
+      const catchRefusal = evaluateGuard(guard)
+      if (catchRefusal) return bail(catchRefusal)
+      const e = isNativeError(caught)
+        ? caught
+        : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
+      if (isConnectionFailure(e) || isIllegalSaslState(e)) {
+        // The builder rotates to the next seed, unless the slot changed meanwhile
+        if (this.seedBroker === seedBroker) {
+          try {
+            await this.bootstrap.replace(seedBroker, { fence, guard })
+          } catch (rotateError) {
+            const rotateRefusal = evaluateGuard(guard)
+            if (rotateRefusal) return bail(rotateRefusal)
+            throw rotateError
           }
-          const rotateRefusal = evaluateGuard(guard)
-          if (rotateRefusal) return bail(rotateRefusal)
-          try {
-            this.logger.error(
-              `Failed to connect to seed broker, trying another broker from the list: ${describeThrown(e)}`,
-              { retryCount, retryTime }
-            )
-          } catch {}
-        } else {
-          try {
-            this.logger.error(describeThrown(e), { retryCount, retryTime })
-          } catch {}
         }
+        const rotateRefusal = evaluateGuard(guard)
+        if (rotateRefusal) return bail(rotateRefusal)
+        try {
+          this.logger.error(
+            `Failed to connect to seed broker, trying another broker from the list: ${describeThrown(e)}`,
+            { retryCount, retryTime }
+          )
+        } catch {}
+      } else {
+        try {
+          this.logger.error(describeThrown(e), { retryCount, retryTime })
+        } catch {}
+      }
 
-        if (describeThrown(e, 'retriable') === 'true') throw e
-        return bail(e)
-      }
-      // Replaced or detached while it connected: the next attempt decides again.
-      if (this.seedBroker !== seedBroker) {
-        const replaceRefusal = evaluateGuard(guard)
-        if (replaceRefusal) return bail(replaceRefusal)
-        throw new KafkaJSConnectionError('Bootstrap broker was replaced')
-      }
-      this.versions = seedBroker.versions
-      return seedBroker
-    }, retryScope)
+      if (describeThrown(e, 'retriable') === 'true') throw e
+      return bail(e)
+    }
+    // Replaced or detached while it connected: the next attempt decides again.
+    if (this.seedBroker !== seedBroker) {
+      const replaceRefusal = evaluateGuard(guard)
+      if (replaceRefusal) return bail(replaceRefusal)
+      throw new KafkaJSConnectionError('Bootstrap broker was replaced')
+    }
+    this.versions = seedBroker.versions
+    return seedBroker
   }
 
   /**
-   * One attempt of `connectDiscovery` over the ordinary table: tries every broker in shuffled order
+   * One attempt of `discoverOnce` over the ordinary table: tries every broker in shuffled order
    * and resolves with the first that connects.
    * @private
    * @param {Function} bail the retrier's bail
