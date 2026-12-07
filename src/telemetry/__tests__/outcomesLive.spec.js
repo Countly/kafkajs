@@ -188,8 +188,9 @@ class OrdinaryCorpus {
   }
 
   /**
-   * Consumes exactly the corpus, records each handler entry, commits each partition's processed
-   * next offset explicitly and stops cleanly; an extra delivery stays visible in `handled`.
+   * Consumes exactly the corpus, records each handler entry and commits each partition's processed
+   * next offset explicitly. The consumer keeps running; the caller stops it, and an extra delivery
+   * until then stays visible in `handled`.
    * @param {object} consumer connected ordinary classic consumer
    * @param {function(number,function():Promise<boolean>):Promise<void>} untilDone bounded waiter
    * @returns {Promise<void>} once all records were handled and committed
@@ -217,7 +218,6 @@ class OrdinaryCorpus {
     await untilDone(25000, async () =>
       Object.entries(this.ends).every(([partition, end]) => this.committedNext[partition] === end)
     )
-    await consumer.stop()
   }
 
   /**
@@ -589,7 +589,8 @@ class OutcomeCase {
   /**
    * A telemetry-only failure must retire only its own socket, resume on a new one with the same
    * UUID and a new accepted normal Push, and leave every normal-work socket open, bar a seed the
-   * pool retired after discovery.
+   * pool retired after discovery. Call it while the application still uses every connection (before
+   * a consumer stop, which releases the group coordinator's), so any other close is the fault's.
    * @param {object} member `{ observer }`
    * @param {object} fault the record from `inject`
    * @returns {Promise<object>} compact recovery evidence
@@ -701,6 +702,11 @@ class OutcomeCase {
           pollUntil(inner, ms, check, { delayMs: 100, label: 'All records handled' })
         )
       )
+      if (fault)
+        this.results.faults[name] = await Promise.all(
+          faults.map((f) => this.recover(members[f.owner.split('-').at(-1)], f))
+        )
+      await bounded(scope, 5000, () => consumer.client.stop())
       this.results.arms[name] = await corpus.verify(this.aux)
       this.shapes[name] = {
         rawCommitted: this.results.arms[name].rawCommitted,
@@ -712,10 +718,6 @@ class OutcomeCase {
           ])
         ),
       }
-      if (fault)
-        this.results.faults[name] = await Promise.all(
-          faults.map((f) => this.recover(members[f.owner.split('-').at(-1)], f))
-        )
       if (this.mode === 'configured' && enabled && !fault)
         for (const kind of ['producer', 'consumer']) {
           expect(await members[kind].client.clientInstanceId({ timeout: 0 })).toBe(uuids[kind])
