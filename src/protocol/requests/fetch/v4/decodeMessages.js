@@ -2,6 +2,7 @@ const Decoder = require('../../../decoder')
 const MessageSetDecoder = require('../../../messageSet/decoder')
 const RecordBatchDecoder = require('../../../recordBatch/v0/decoder')
 const { KafkaJSCorruptRecordError } = require('../../../../errors')
+const { ExpansionBudgetExhausted } = require('../../../message/compression/expansionBudget')
 
 // The magic byte is at the same offset for all current message formats, but the 4 bytes
 // between the size and the magic is dependent on the version.
@@ -62,13 +63,18 @@ const nextBatchOf = (last) => {
  *        batch) and to the legacy message set decoder (CRC-32 of each message); see their JSDoc
  * @param {number} [options.maxDecompressedBatchBytes] forwarded to {@link RecordBatchDecoder} and
  *        to the legacy message set decoder
+ * @param {import('../../../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
+ *        the answer's decompression budget, shared by every partition of the answer; a batch
+ *        that does not fit it ends the block like a cut tail and sets `deferred`
  * @param {boolean} [options.compact=false] read the records block as COMPACT_RECORDS (a UVarInt of
  *        length + 1, 0 meaning null) rather than as an INT32 length. Fetch v12+ is flexible; every
  *        earlier version keeps the INT32. Only the size read changes — the record-batch loop, the
  *        CRC check and the partial-tail tolerance are shared.
  * @returns {Promise<{ messages: object[], nextBatchOffset?: string, nextBatchLeaderEpoch?: number,
+ *          deferred?: true,
  *          corruption?: { reason: string, offset: string, error: KafkaJSCorruptRecordError } }>}
- *          the decoded records; `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
+ *          the decoded records; `deferred` when the budget ended the block before a complete
+ *          batch; `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
  *          last complete magic 2 batch and its leader epoch, which a batch emptied by compaction
  *          still carries (see {@link nextBatchOf}); and `corruption` naming the first corrupt
  *          complete batch or legacy message when there was one. Each property is absent
@@ -112,6 +118,10 @@ const decodeMessages = async (decoder, options = {}) => {
       // See https://cwiki.apache.org/confluence/display/KAFKA/A+Guide+To+The+Kafka+Protocol#AGuideToTheKafkaProtocol-FetchAPI
       if (e.name === 'KafkaJSPartialMessageError') {
         break
+      }
+
+      if (e instanceof ExpansionBudgetExhausted) {
+        return { messages, ...nextBatchOf(last), deferred: true }
       }
 
       if (e instanceof KafkaJSCorruptRecordError) {

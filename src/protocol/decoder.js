@@ -451,11 +451,12 @@ module.exports = class Decoder {
   /**
    * `readArray` with each element read through an async reader, awaited one after another.
    * Reserves storage only after count and byte validation; rejects without publishing a partial array.
-   * @param {(decoder: Decoder) => Promise<*>|*} reader reads one element
+   * @param {(decoder: Decoder, context: *) => Promise<*>|*} reader reads one element
+   * @param {*} [context] passed to every `reader` call, so a reader needs no closure per call
    * @returns {Promise<Array>}
    * @throws {KafkaJSPartialMessageError} when the count is above the limit or the bytes are short
    */
-  async readArrayAsync(reader) {
+  async readArrayAsync(reader, context) {
     const length = this.readInt32()
 
     if (length === -1) {
@@ -466,7 +467,7 @@ module.exports = class Decoder {
     this.ensureReadable(length, 'readArrayAsync')
     const array = new Array(length)
     for (let i = 0; i < length; i++) {
-      array[i] = await reader(this)
+      array[i] = await reader(this, context)
     }
 
     return array
@@ -477,11 +478,12 @@ module.exports = class Decoder {
    * element read through an async reader. Used where an element decode itself awaits, such as a
    * Fetch v12+ partition's record batch.
    * Reserves storage only after count and byte validation; rejects without publishing a partial array.
-   * @param {(decoder: Decoder) => Promise<*>} reader
+   * @param {(decoder: Decoder, context: *) => Promise<*>} reader
+   * @param {*} [context] passed to every `reader` call, so a reader needs no closure per call
    * @returns {Promise<Array|null>}
    * @throws {KafkaJSPartialMessageError} when the count is above the limit or the bytes are short
    */
-  async readUVarIntArrayAsync(reader) {
+  async readUVarIntArrayAsync(reader, context) {
     const length = this.readUVarInt()
 
     if (length === 0) {
@@ -493,7 +495,7 @@ module.exports = class Decoder {
     this.ensureReadable(count, 'readUVarIntArrayAsync')
     const array = new Array(count)
     for (let i = 0; i < count; i++) {
-      array[i] = await reader(this)
+      array[i] = await reader(this, context)
     }
 
     return array
