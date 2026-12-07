@@ -493,6 +493,14 @@ consumer.on(consumer.events.POLL_INTERVAL_EXCEEDED, e => {
   void isStatic
   void generationId
 })
+consumer.on(consumer.events.HANDLER_WAIT_EXCEEDED, e => {
+  const inFlight: number = e.payload.inFlightHandlers
+  const waited: number = e.payload.waitedMs
+  const memberId: string | null = e.payload.memberId
+  void inFlight
+  void waited
+  void memberId
+})
 consumer.on(consumer.events.TOPIC_METADATA_STATUS, e => {
   const topic: string = e.payload.topic
   const groupId: string | null = e.payload.groupId

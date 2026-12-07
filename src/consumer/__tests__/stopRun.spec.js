@@ -2070,3 +2070,127 @@ describe('Consumer > a run stopped for good with an error', () => {
     }, 30000)
   })
 })
+
+describe('Consumer > a stop or rebalance that waits on a running handler', () => {
+  const MAX_POLL_INTERVAL = 4000
+  const STILL_RUNNING = 'still running past maxPollInterval'
+
+  /**
+   * Starts a classic run whose eachMessage parks on `held`, and waits until it has entered.
+   * @param {object} [config] consumer options replacing the fixture's defaults
+   * @returns {Promise<object>} the run
+   */
+  const startHeldClassic = async (config) => {
+    let entered = false
+    const run = await startOther('classic', {
+      config,
+      eachMessage: async (_, held) => {
+        entered = true
+        await held.promise
+      },
+    })
+    await advanceUntil(() => entered)
+    expect(entered).toBe(true)
+    return run
+  }
+
+  /**
+   * Listens for HANDLER_WAIT_EXCEEDED and the WARN line of one run.
+   * @param {object} run the started run
+   * @returns {{ events: object[], warns: () => number }} the events, and the WARN lines so far
+   */
+  const watch = (run) => {
+    const events = []
+    run.consumer.on(run.consumer.events.HANDLER_WAIT_EXCEEDED, (event) => events.push(event))
+    const warn = jest.spyOn(run.runner.logger, 'warn')
+    return {
+      events,
+      warns: () => warn.mock.calls.filter(([message]) => message.includes(STILL_RUNNING)).length,
+    }
+  }
+
+  it('a stop that waits on a held handler past maxPollInterval warns and emits once', async () => {
+    const run = await startHeld()
+    const { events, warns } = watch(run)
+
+    const stopping = settled(run.consumer.stop())
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1)
+    expect(events).toHaveLength(0)
+    expect(warns()).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(1)
+    expect(events).toHaveLength(1)
+    expect(warns()).toBe(1)
+    expect(events[0].payload).toMatchObject({
+      groupId: 'loss-driver-group',
+      inFlightHandlers: 1,
+      maxPollInterval: MAX_POLL_INTERVAL,
+    })
+    expect(events[0].payload.waitedMs).toBeGreaterThanOrEqual(MAX_POLL_INTERVAL)
+    expect(stopping.done).toBe(false)
+
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 5)
+    expect(events).toHaveLength(1)
+    expect(warns()).toBe(1)
+    expect(stopping.done).toBe(false)
+
+    run.held.resolve()
+    await advanceUntil(() => stopping.done, 5000)
+    expect(stopping).toMatchObject({ done: true, value: undefined })
+    expect(run.runner.listenerCount(HANDLERS_IDLE)).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 5)
+    expect(events).toHaveLength(1)
+    expect(warns()).toBe(1)
+  }, 30000)
+
+  it('a stop whose handler returns before maxPollInterval says nothing', async () => {
+    const run = await startHeld()
+    const { events, warns } = watch(run)
+
+    const stopping = settled(run.consumer.stop())
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1000)
+    run.held.resolve()
+    await advanceUntil(() => stopping.done, 5000)
+    expect(stopping).toMatchObject({ done: true, value: undefined })
+
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 5)
+    expect(events).toHaveLength(0)
+    expect(warns()).toBe(0)
+  }, 30000)
+
+  it('an eager rebalance that waits on a held handler past maxPollInterval warns and emits once', async () => {
+    const run = await startHeldClassic({ maxPollInterval: MAX_POLL_INTERVAL })
+    const { runner } = run
+    const { events, warns } = watch(run)
+    runner.pollTimer.stop()
+    const resolved = jest.spyOn(runner, 'resolveRebalanceVerdict').mockResolvedValue(undefined)
+
+    const rebalancing = settled(
+      runner.handleRebalanceError({
+        kind: 'revoked',
+        reason: 'revoked',
+        error: protocolError(REBALANCE_IN_PROGRESS),
+      })
+    )
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1)
+    expect(events).toHaveLength(0)
+    expect(warns()).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(1)
+    expect(events).toHaveLength(1)
+    expect(warns()).toBe(1)
+    expect(resolved).not.toHaveBeenCalled()
+    expect(rebalancing.done).toBe(false)
+
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 5)
+    expect(events).toHaveLength(1)
+
+    run.held.resolve()
+    await advanceUntil(() => rebalancing.done, 5000)
+    expect(rebalancing).toMatchObject({ done: true })
+    expect(resolved).toHaveBeenCalledTimes(1)
+    expect(events).toHaveLength(1)
+    expect(runner.listenerCount(HANDLERS_IDLE)).toBe(0)
+  }, 30000)
+})

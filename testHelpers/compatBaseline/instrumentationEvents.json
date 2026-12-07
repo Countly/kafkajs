@@ -83,6 +83,10 @@
       "internalName": "consumer.group_join"
     },
     {
+      "publicName": "consumer.handler_wait_exceeded",
+      "internalName": "consumer.handler_wait_exceeded"
+    },
+    {
       "publicName": "consumer.heartbeat",
       "internalName": "consumer.heartbeat"
     },
@@ -355,6 +359,15 @@
     },
     "consumer.group_join": {
       "type": "consumer.group_join",
+      "keys": [
+        "id",
+        "payload",
+        "timestamp",
+        "type"
+      ]
+    },
+    "consumer.handler_wait_exceeded": {
+      "type": "consumer.handler_wait_exceeded",
       "keys": [
         "id",
         "payload",
