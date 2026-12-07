@@ -7,6 +7,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { createGroupApiBroker } = require('../../../broker/__tests__/fixtures/groupApiHarness')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const offsetFetchV9 = require('../../../../testHelpers/wire/offsetFetchV9')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 const TOPIC_ID = 'id-of-the-topic'
@@ -45,19 +46,22 @@ const offsetFetches = ({ requests }) => requests.filter((r) => r.apiKey === apiK
 const flush = () => new Promise(setImmediate)
 
 /**
- * Replaces the manager's coordinator with one that holds every OffsetFetch until the case answers.
+ * Makes the manager's coordinator discovery find one that holds every OffsetFetch until the case
+ * answers.
  * @param {OffsetManager} manager
  * @returns {((rows: object[]) => void)[]} one answer per request, in send order; each resolves its
  *   request with `rows` for `TOPIC`
  */
 const holdOffsetFetches = (manager) => {
   const answers = []
-  manager.getCoordinator = async () => ({
+  const holding = {
     offsetFetch: () =>
       new Promise((resolve) => {
         answers.push((rows) => resolve({ responses: [{ topic: TOPIC, partitions: rows }] }))
       }),
-  })
+  }
+  manager.cluster.findGroupCoordinator = async () => holding
+  manager.cluster.dropCoordinatorBindings()
   return answers
 }
 
@@ -108,12 +112,14 @@ describe('Consumer > stored committed offsets', () => {
     ])
     const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
     const manager = new OffsetManager({
-      cluster: {
-        committedOffsets: () => cache,
-        topicId: () => TOPIC_ID,
-        fetchTopicsOffset: lookup,
-      },
-      coordinator: harness.broker,
+      cluster: withGroupCoordinator(
+        {
+          committedOffsets: () => cache,
+          topicId: () => TOPIC_ID,
+          fetchTopicsOffset: lookup,
+        },
+        harness.broker
+      ),
       memberAssignment: { [TOPIC]: partitions },
       autoCommit: false,
       autoCommitInterval: null,
@@ -127,7 +133,6 @@ describe('Consumer > stored committed offsets', () => {
       obligations,
       logger,
     })
-    manager.getCoordinator = async () => harness.broker
     obligations.attachTo(operations)
     return { manager, cache, lookup, harness, logger }
   }
@@ -139,7 +144,7 @@ describe('Consumer > stored committed offsets', () => {
    */
   const createReader = (offset) => {
     const harness = coordinatorStoring(offset)
-    const cluster = { findGroupCoordinator: async () => harness.broker }
+    const cluster = withGroupCoordinator({}, harness.broker)
     return { reader: new CommittedOffsetReader({ cluster, groupId: GROUP, retry: {} }), harness }
   }
 

@@ -8,6 +8,7 @@ const SeekOffsets = require('../seekOffsets')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { CLUSTER_TOPIC_RECREATED } = require('../../cluster/instrumentationEvents')
 const { newLogger, waitFor } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const {
   createScheduledOffsetManager,
 } = require('../offsetManager/__tests__/fixtures/scheduledOffsetManager')
@@ -34,7 +35,7 @@ const createFakeLogger = () => {
  */
 const createCluster = ({ topicIds = {} } = {}) => {
   const instrumentationEmitter = new InstrumentationEventEmitter()
-  return {
+  return withCoordinatorLeases({
     instrumentationEmitter,
     committedOffsetsByGroup: new Map(),
     operationsByGroup: new Map(),
@@ -65,7 +66,7 @@ const createCluster = ({ topicIds = {} } = {}) => {
       instrumentationEmitter.addListener(CLUSTER_TOPIC_RECREATED, handler),
     listenerCount: () => instrumentationEmitter.emitter.listenerCount(CLUSTER_TOPIC_RECREATED),
     emitRecreated: (payload) => instrumentationEmitter.emit(CLUSTER_TOPIC_RECREATED, payload),
-  }
+  })
 }
 
 /** A table that owes `topic` a reset for the incarnation `topicId`. */
@@ -263,19 +264,19 @@ describe('Consumer > topic recreation', () => {
         }))
       }
 
+      cluster.findGroupCoordinator = async () => ({
+        isConnected: () => true,
+        offsetFetch: async () => ({
+          responses: [
+            {
+              topic: TOPIC,
+              partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
+            },
+          ],
+        }),
+      })
       const offsetManager = new OffsetManager({
         cluster,
-        coordinator: {
-          isConnected: () => true,
-          offsetFetch: async () => ({
-            responses: [
-              {
-                topic: TOPIC,
-                partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
-              },
-            ],
-          }),
-        },
         memberAssignment: { [TOPIC]: [0] },
         autoCommit: false,
         topicConfigurations: { [TOPIC]: { fromBeginning: true } },
@@ -325,7 +326,6 @@ describe('Consumer > topic recreation', () => {
       if (memberAssignment) {
         consumerGroup.offsetManager = new OffsetManager({
           cluster,
-          coordinator: {},
           memberAssignment,
           autoCommit: false,
           topicConfigurations: { [TOPIC]: { fromBeginning: true } },
@@ -402,19 +402,19 @@ describe('Consumer > topic recreation', () => {
         }))
       }
 
+      cluster.findGroupCoordinator = async () => ({
+        isConnected: () => true,
+        offsetFetch: async () => ({
+          responses: [
+            {
+              topic: TOPIC,
+              partitions: [{ partition: 0, offset: committed, metadata: null, errorCode: 0 }],
+            },
+          ],
+        }),
+      })
       const offsetManager = new OffsetManager({
         cluster,
-        coordinator: {
-          isConnected: () => true,
-          offsetFetch: async () => ({
-            responses: [
-              {
-                topic: TOPIC,
-                partitions: [{ partition: 0, offset: committed, metadata: null, errorCode: 0 }],
-              },
-            ],
-          }),
-        },
         memberAssignment: { [TOPIC]: [0] },
         autoCommit: false,
         topicConfigurations: { [TOPIC]: { fromBeginning: true } },
@@ -500,19 +500,19 @@ describe('Consumer > topic recreation', () => {
         }))
       }
 
+      cluster.findGroupCoordinator = async () => ({
+        isConnected: () => true,
+        offsetFetch: async () => ({
+          responses: [
+            {
+              topic: 'not-assigned',
+              partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
+            },
+          ],
+        }),
+      })
       const assignedManager = new OffsetManager({
         cluster,
-        coordinator: {
-          isConnected: () => true,
-          offsetFetch: async () => ({
-            responses: [
-              {
-                topic: 'not-assigned',
-                partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
-              },
-            ],
-          }),
-        },
         memberAssignment: { 'not-assigned': [0] },
         autoCommit: false,
         topicConfigurations: { 'not-assigned': { fromBeginning: true } },
@@ -546,19 +546,19 @@ describe('Consumer > topic recreation', () => {
     }
 
     // A brand-new OffsetManager, as a sync would build - its constructor clears all offsets.
+    cluster.findGroupCoordinator = async () => ({
+      isConnected: () => true,
+      offsetFetch: async () => ({
+        responses: [
+          {
+            topic: TOPIC,
+            partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
+          },
+        ],
+      }),
+    })
     const offsetManager = new OffsetManager({
       cluster,
-      coordinator: {
-        isConnected: () => true,
-        offsetFetch: async () => ({
-          responses: [
-            {
-              topic: TOPIC,
-              partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
-            },
-          ],
-        }),
-      },
       memberAssignment: { [TOPIC]: [0] },
       autoCommit: false,
       topicConfigurations: { [TOPIC]: { fromBeginning: true } },
@@ -789,7 +789,6 @@ describe('Consumer > topic recreation', () => {
       })
       consumerGroup.offsetManager = new OffsetManager({
         cluster,
-        coordinator: {},
         memberAssignment: { [TOPIC]: [0] },
         autoCommit: false,
         topicConfigurations: { [TOPIC]: { fromBeginning: true } },
@@ -890,22 +889,22 @@ describe('Consumer > topic recreation', () => {
         metadataMaxAge: 300000,
       })
 
+      cluster.findGroupCoordinator = async () => ({
+        isConnected: () => true,
+        offsetFetch: async () => ({
+          responses: [
+            {
+              topic: TOPIC,
+              partitions: [
+                { partition: 0, offset: lastCommittedOffset, metadata: null, errorCode: 0 },
+              ],
+            },
+          ],
+        }),
+        offsetCommit,
+      })
       consumerGroup.offsetManager = new OffsetManager({
         cluster,
-        coordinator: {
-          isConnected: () => true,
-          offsetFetch: async () => ({
-            responses: [
-              {
-                topic: TOPIC,
-                partitions: [
-                  { partition: 0, offset: lastCommittedOffset, metadata: null, errorCode: 0 },
-                ],
-              },
-            ],
-          }),
-          offsetCommit,
-        },
         memberAssignment: { [TOPIC]: [0] },
         autoCommit,
         topicConfigurations: { [TOPIC]: { fromBeginning: true } },

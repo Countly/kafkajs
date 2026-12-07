@@ -171,7 +171,6 @@ describe('Offset manager cache writes go through the ledger', () => {
       memberAssignment: { [TOPIC]: [1] },
       generationId: 2,
       memberId: 'member-a',
-      coordinator: ctx.coordinator,
     })
     expect(ctx.cache[TOPIC][0]).toBeUndefined()
     expect(ctx.operations.durable(TOPIC, 0)).toMatchObject({ offset: '5' })

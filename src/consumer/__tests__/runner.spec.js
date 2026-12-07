@@ -15,6 +15,7 @@ const {
 } = require('../../protocol/requests/fetch/__tests__/fixtures/recordBatchBytes')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { newLogger, secureRandom, waitFor } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const sleep = require('../../utils/sleep')
 const {
   KafkaJSError,
@@ -1837,7 +1838,7 @@ describe('Consumer > Runner > heartbeat through a real group membership', () => 
     }
     group = new ConsumerGroup({
       retry: { retries: 1, initialRetryTime: 1, maxRetryTime: 2 },
-      cluster: {
+      cluster: withCoordinatorLeases({
         connect: jest.fn(async () => {}),
         refreshMetadata: jest.fn(async () => {}),
         refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -1847,7 +1848,7 @@ describe('Consumer > Runner > heartbeat through a real group membership', () => 
         findTopicPartitionMetadata: () => [],
         findGroupCoordinator: jest.fn(async () => wire),
         addMultipleTargetTopics: jest.fn(async () => {}),
-      },
+      }),
       groupId: 'heartbeat-group',
       groupProtocol,
       topics: ['topic-a'],

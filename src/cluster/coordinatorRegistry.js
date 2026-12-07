@@ -10,6 +10,7 @@ const {
 } = require('../network/connectionFailure')
 const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
+const { MAX_DELAY } = require('../producer/deadline')
 const {
   KafkaJSError,
   KafkaJSBrokerNotFound,
@@ -410,13 +411,19 @@ module.exports = class CoordinatorRegistry {
    * @param {(frameLength?: number) => Error|null} [options.guard]
    * @param {(() => (() => void)|void)|null} [options.onWrite]
    * @param {boolean} [options.force=false]
-   * @param {import('../producer/generation')} [options.fence]
+   * @param {import('../producer/generation')} [options.fence] the caller's waiter fence: its
+   *   close rejects the caller at once, and while the work runs (`holdCall`) unless `replyFence`
+   *   is given
+   * @param {import('../producer/generation')|null} [options.replyFence=fence] the fence whose close
+   *   rejects the caller while the work runs (`holdCall`). A work that still reads its reply after
+   *   `fence` closed (an `ON_DECODED` observer) passes one that does not close with it, or `null`
+   *   to wait for the reply as without a fence
    * @returns {Promise<T>}
    */
   async send(
     lease,
     work,
-    { binding = null, guard = null, onWrite = null, force = false, fence } = {}
+    { binding = null, guard = null, onWrite = null, force = false, fence, replyFence = fence } = {}
   ) {
     const fenceGuard = fenceGuardOf(fence)
     const callerGuard = composeGuards(fenceGuard, guard)
@@ -446,7 +453,7 @@ module.exports = class CoordinatorRegistry {
     await ensureReady()
     throwIfRefused(composedGuard)
 
-    return await withRequestAuthority(
+    const sent = withRequestAuthority(
       {
         broker: transport.broker,
         guard: composedGuard,
@@ -457,6 +464,7 @@ module.exports = class CoordinatorRegistry {
       },
       () => work(transport.broker, activeBinding)
     )
+    return await this.holdCall(transport, sent, replyFence)
   }
 
   /**
@@ -524,7 +532,7 @@ module.exports = class CoordinatorRegistry {
     throwIfRefused(batchGuard)
 
     const owners = snapshot.map(({ binding }) => binding)
-    return await withRequestAuthority(
+    const sent = withRequestAuthority(
       {
         broker: transport.broker,
         guard: batchGuard,
@@ -535,6 +543,45 @@ module.exports = class CoordinatorRegistry {
       },
       () => work(transport.broker, snapshot)
     )
+    return await this.holdCall(transport, sent, fence)
+  }
+
+  /**
+   * Gives a call's caller its answer and counts the call as one `transport` must wait for at its
+   * close (`untilIdle`) until the work settles. A closed fence has already rejected its caller: it
+   * rejects the caller at once with its error, as `waitForShared` does, and the call stops
+   * counting, so closing the transport rejects its request. A call without a fence counts until
+   * it settles.
+   * @private
+   * @template T
+   * @param {object} transport the transport the work writes on
+   * @param {Promise<T>|T} sent the started work
+   * @param {import('../producer/generation')|null|undefined} fence the caller's waiter fence
+   * @returns {Promise<T>}
+   */
+  holdCall(transport, sent, fence) {
+    const call = {}
+    transport.calls.add(call)
+    const leave = () => this.endCall(transport, call)
+    const unregister = fence ? fence.register(leave) : null
+    const settle = () => {
+      unregister?.()
+      leave()
+    }
+    const work = Promise.resolve(sent)
+    work.then(settle, settle)
+    return fence ? fence.wait(work) : work
+  }
+
+  /**
+   * Stops counting `call` on `transport`; the last one ends the transport's close wait.
+   * @private
+   * @param {object} transport
+   * @param {object} call a record from `holdCall` or `acquireDirect`
+   * @returns {void}
+   */
+  endCall(transport, call) {
+    if (transport.calls.delete(call) && transport.calls.size === 0) transport.idleWait?.done()
   }
 
   /**
@@ -609,14 +656,7 @@ module.exports = class CoordinatorRegistry {
           requestedTimeout < transport.activeDrainTimeout
         ) {
           transport.activeDrainTimeout = requestedTimeout
-          const complete = this.reserveDrain(transport)
-          const shorten = complete((async () => transport.broker.disconnect(options))())
-          shorten
-            .catch((error) => {
-              transport.drainFailure ??= { reason: error }
-            })
-            .catch(() => {})
-          settlements.push(shorten)
+          transport.idleWait?.shorten(requestedTimeout)
         }
       }
     } finally {
@@ -1178,7 +1218,8 @@ module.exports = class CoordinatorRegistry {
    * coordinator Broker whose destination has no matching ordinary table entry. Overlapping calls
    * to one destination share it; the last release retires it, and releasing twice counts once.
    * Never published into ordinary membership, and revoked with the lifecycle on disconnect or
-   * rebootstrap.
+   * rebootstrap. Each lease is one call its caller waits for, so a close of the transport waits
+   * for it until it is released (`untilIdle`).
    * @param {{ nodeId: number, host: string, port: number }} destination
    * @returns {{ broker: Broker, ready: () => Promise<void>, release: () => void }}
    */
@@ -1186,10 +1227,12 @@ module.exports = class CoordinatorRegistry {
     const transport = this.acquireTransport({ roleSpace: 'direct', nodeId, host, port })
     const ref = {}
     transport.refs.add(ref)
+    transport.calls.add(ref)
     return {
       broker: transport.broker,
       ready: () => this.ensureTransportConnected(transport),
       release: () => {
+        this.endCall(transport, ref)
         transport.refs.delete(ref)
         if (transport.refs.size === 0) this.retireTransport(transport)
       },
@@ -1246,6 +1289,10 @@ module.exports = class CoordinatorRegistry {
       pool,
       broker,
       refs: new Set(),
+      /** @type {Set<object>} calls a caller still waits for (`holdCall`, `acquireDirect`) */
+      calls: new Set(),
+      /** @type {{ done: () => void, shorten: (bound: number) => void }|null} its close's wait */
+      idleWait: null,
       retired: false,
       connectPromise: null,
       drainPromise: null,
@@ -1584,10 +1631,16 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
-   * Retires an unreferenced physical transport once and drains it in the background while
+   * Retires an unreferenced physical transport once and closes it in the background while
    * reserving its drain record BEFORE removing it from the live map or starting `broker.retire`,
    * so any synchronous reentrant `disconnect()` triggered by a drain log sink sees and awaits it.
+   * The close waits only for the calls a caller still waits for (`untilIdle`), for at most
+   * `options.drainTimeout` (the registry's own when omitted), then closes the connection at once:
+   * a request nobody waits for any more, such as a JoinGroup of a retired round, rejects then.
    * @private
+   * @param {object} transport
+   * @param {{ drainTimeout?: number }} [options] the broker retire options
+   * @returns {void}
    */
   retireTransport(transport, options) {
     if (transport.retired) {
@@ -1603,11 +1656,14 @@ module.exports = class CoordinatorRegistry {
     }
     this.cluster.brokerPool.retainSetupEndpoints()
 
-    const drainOptions = options ?? { drainTimeout: this.drainTimeout }
-    const effectiveTimeout =
-      typeof drainOptions?.drainTimeout === 'number' ? drainOptions.drainTimeout : Infinity
-    transport.activeDrainTimeout = Math.min(transport.activeDrainTimeout, effectiveTimeout)
-    const drain = (async () => transport.broker.retire(drainOptions))()
+    const requested = options?.drainTimeout
+    const bound = typeof requested === 'number' ? requested : (this.drainTimeout ?? Infinity)
+    transport.activeDrainTimeout = Math.min(transport.activeDrainTimeout, bound)
+    const retire = () => transport.broker.retire({ ...options, drainTimeout: 0 })
+    const drain =
+      transport.calls.size === 0 || bound <= 0
+        ? (async () => retire())()
+        : this.untilIdle(transport, bound).then(retire)
     transport.drainPromise = drain
     complete(drain)
     drain
@@ -1621,6 +1677,47 @@ module.exports = class CoordinatorRegistry {
         } catch {}
       })
       .catch(() => {})
+  }
+
+  /**
+   * Waits until no call a caller still waits for is left on `transport`, for at most `bound` ms
+   * from now. A later, shorter bound (a `disconnect()` with a smaller `drainTimeout`) counts from
+   * the moment it is given, not from the start of the wait, and ends the wait sooner only when it
+   * ends before the deadline already set. The one timer is cleared whichever way the wait ends.
+   * @private
+   * @param {object} transport
+   * @param {number} bound ms, Infinity for no bound
+   * @returns {Promise<void>} never rejects
+   */
+  untilIdle(transport, bound) {
+    return new Promise((resolve) => {
+      let deadline = Infinity
+      let timer = null
+      const done = () => {
+        clearTimeout(timer)
+        transport.idleWait = null
+        resolve()
+      }
+      const shorten = (cap) => {
+        const now = performance.now()
+        deadline = Math.min(deadline, now + cap)
+        if (deadline === Infinity) return
+        clearTimeout(timer)
+        const left = deadline - now
+        if (left <= 0) return done()
+        timer = setTimeout(done, Math.min(left, MAX_DELAY))
+      }
+      const wait = { done, shorten }
+      transport.idleWait = wait
+      shorten(bound)
+      try {
+        this.logger.debug('Waiting for coordinator requests a caller still waits for', {
+          broker: `${transport.host}:${transport.port}`,
+          pending: transport.calls.size,
+          timeout: bound,
+        })
+      } catch {}
+    })
   }
 
   /**

@@ -6,6 +6,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { createGroupApiBroker } = require('../../../broker/__tests__/fixtures/groupApiHarness')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const offsetCommitV9 = require('../../../../testHelpers/wire/offsetCommitV9')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 const TOPIC_ID = 'id-of-the-topic'
@@ -53,14 +54,16 @@ describe('Consumer > offset commits whose answer does not cover the request', ()
     const committed = jest.fn()
     emitter.addListener('consumer.commit_offsets', committed)
     const manager = new OffsetManager({
-      cluster: {
-        committedOffsets: () => cache,
-        topicId: () => TOPIC_ID,
-        fetchTopicsOffset: jest.fn(async () => [
-          { topic: TOPIC, partitions: [{ partition: 0, offset: '4' }] },
-        ]),
-      },
-      coordinator: harness.broker,
+      cluster: withGroupCoordinator(
+        {
+          committedOffsets: () => cache,
+          topicId: () => TOPIC_ID,
+          fetchTopicsOffset: jest.fn(async () => [
+            { topic: TOPIC, partitions: [{ partition: 0, offset: '4' }] },
+          ]),
+        },
+        harness.broker
+      ),
       memberAssignment: { [TOPIC]: [0, 1] },
       autoCommit: true,
       autoCommitInterval: null,
@@ -73,7 +76,6 @@ describe('Consumer > offset commits whose answer does not cover the request', ()
       operations,
       obligations,
     })
-    manager.getCoordinator = async () => harness.broker
     obligations.attachTo(operations)
     obligations.owe(TOPIC, TOPIC_ID)
     return { manager, cache, obligations, committed }

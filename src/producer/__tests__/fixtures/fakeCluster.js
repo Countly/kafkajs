@@ -1,6 +1,6 @@
 const OffsetOperations = require('../../../consumer/offsetManager/offsetOperations')
 const { partitionResults } = require('../../../protocol/requests/produce/partitionResults')
-const { withCoordinatorLeases } = require('./coordinatorLeases')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 /**
  * The cluster surface a producer reads - its send path, its eosManager and its transactions -

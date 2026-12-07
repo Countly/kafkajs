@@ -1,5 +1,6 @@
 const OffsetManager = require('../index')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 /**
  * End-to-end proof that `groupInstanceId` (KIP-345 static membership) reaches every
@@ -16,12 +17,15 @@ describe('Consumer > OffsetManager > groupInstanceId', () => {
 
   const buildOffsetManager = (groupInstanceId) => {
     const memberAssignment = { [topic]: [0] }
-    const mockCluster = {
-      committedOffsets: jest.fn(() => ({})),
-      defaultOffset: jest.fn(() => '0'),
-      topicId: jest.fn(),
-    }
     const mockCoordinator = { offsetCommit: jest.fn() }
+    const mockCluster = withGroupCoordinator(
+      {
+        committedOffsets: jest.fn(() => ({})),
+        defaultOffset: jest.fn(() => '0'),
+        topicId: jest.fn(),
+      },
+      mockCoordinator
+    )
 
     const offsetManager = new OffsetManager({
       cluster: mockCluster,
@@ -34,7 +38,6 @@ describe('Consumer > OffsetManager > groupInstanceId', () => {
       groupInstanceId,
       instrumentationEmitter: new InstrumentationEventEmitter(),
     })
-    offsetManager.getCoordinator = jest.fn(() => mockCoordinator)
 
     return { offsetManager, mockCoordinator }
   }

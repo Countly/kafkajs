@@ -72,22 +72,9 @@ describe('Manual consumer construction and local protocol', () => {
       jest.useRealTimers()
     }
   })
-  test('keeps no-group offset discovery entirely local', async () => {
-    const { protocol, cluster } = create()
-    await expect(protocol.liveCoordinator()).rejects.toThrow(
-      'Consumer groupId must be a non-empty string.'
-    )
-    expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
-  })
-  test('installs the discovered coordinator and reuses it while connected', async () => {
-    const { protocol, cluster } = create('offset-group')
-    const coordinator = { isConnected: () => true }
-    cluster.findGroupCoordinator.mockResolvedValue(coordinator)
-    expect(await protocol.liveCoordinator()).toBe(coordinator)
-    expect(await protocol.liveCoordinator()).toBe(coordinator)
-    expect(protocol.coordinator).toBe(coordinator)
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: 'offset-group' })
+  test('keeps a no-group consumer without a coordinator lookup', () => {
+    const { protocol } = create()
+    expect(protocol.coordinatorLookup).toBeNull()
   })
   test('answers the membership queries as a local, leaderless eager protocol', () => {
     const { protocol } = create('offset-group')
@@ -109,64 +96,6 @@ describe('Manual consumer construction and local protocol', () => {
     expect(protocol.owned()).toEqual([])
     await expect(protocol.connect()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
     await expect(protocol.heartbeat()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
-  })
-  test('never installs a held coordinator after run retirement', async () => {
-    const { protocol, cluster, retire } = create('offset-group')
-    let answer
-    cluster.findGroupCoordinator.mockReturnValue(
-      new Promise((resolve) => {
-        answer = resolve
-      })
-    )
-    const pending = protocol.liveCoordinator()
-    retire()
-    answer({ isConnected: () => true })
-    await expect(pending).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
-    expect(protocol.coordinator).toBeNull()
-  })
-  describe('offset coordinator on the lease path', () => {
-    /** @returns {object} a protocol whose lookup resolves a leased coordinator binding */
-    const createLeased = () => {
-      let current = true
-      const broker = { isConnected: () => true }
-      const resolve = jest.fn().mockResolvedValue({ transport: { broker } })
-      const cluster = { findGroupCoordinator: jest.fn() }
-      const protocol = new ManualGroupProtocol({
-        cluster,
-        groupId: 'offset-group',
-        coordinatorLookup: { hasLeaseApi: true, resolve, release: jest.fn() },
-        topicPartitions: [{ topic: 'records', partitions: [0] }],
-        runIdentity: { isCurrent: () => current },
-      })
-      return {
-        protocol,
-        cluster,
-        broker,
-        resolve,
-        retire: () => {
-          current = false
-        },
-      }
-    }
-
-    test('resolves the leased broker with the caller fence and never calls the cluster', async () => {
-      const { protocol, cluster, broker, resolve } = createLeased()
-      const operation = { isCurrent: () => true }
-      expect(await protocol.liveCoordinator(operation)).toBe(broker)
-      expect(protocol.coordinator).toBe(broker)
-      expect(resolve).toHaveBeenCalledTimes(1)
-      expect(resolve).toHaveBeenCalledWith({ fence: operation })
-      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
-    })
-    test('never installs a leased broker after the run retires during resolution', async () => {
-      const { protocol, resolve, retire } = createLeased()
-      resolve.mockImplementation(async () => {
-        retire()
-        return { transport: { broker: { isConnected: () => true } } }
-      })
-      await expect(protocol.liveCoordinator()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
-      expect(protocol.coordinator).toBeNull()
-    })
   })
   test('reports no superseded result and drops ownership for a withdraw or a rejoin', () => {
     const { protocol } = create('offset-group')

@@ -12,6 +12,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { CLUSTER_TOPIC_RECREATED } = require('../instrumentationEvents')
 const { KafkaJSCommitFailedError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP = 'retire-group'
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
@@ -138,7 +139,7 @@ const createManager = (
       if (commitError) throw commitError
     }),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     committedOffsets: () => cache,
     topicId: (topic) => topicIds[topic],
     fetchTopicsOffset: jest.fn(async (requests) => {
@@ -153,13 +154,12 @@ const createManager = (
     }),
     findGroupCoordinator: jest.fn(async () => coordinator),
     refreshMetadata: jest.fn(async () => {}),
-  }
+  })
   const topicConfigurations = Object.create(null)
   for (const topic of Object.keys(assignment))
     topicConfigurations[topic] = { resetPolicy: EARLIEST }
   const manager = new OffsetManager({
     cluster,
-    coordinator,
     operations: ledger,
     obligations,
     memberAssignment: assignment,
@@ -197,7 +197,6 @@ const reassign = (manager, next) => {
     memberAssignment: next,
     generationId: manager.generationId + 1,
     memberId: 'member',
-    coordinator: manager.coordinator,
   })
 }
 

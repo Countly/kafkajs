@@ -141,6 +141,7 @@ const Runner = require('../runner')
 const TimingOffsetManager = require('../offsetManager')
 const TimingOffsetOperations = require('../offsetManager/offsetOperations')
 const InstrumentationEmitter = require('../../instrumentation/emitter')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = {
   debug() {},
   debugEnabled() {
@@ -180,7 +181,8 @@ async function runRecreationTiming(mode) {
   const offsetReady = new Promise((resolve) => {
     offsetArrived = resolve
   })
-  const cluster = {
+  const cluster = withCoordinatorLeases({
+    findGroupCoordinator: async () => coordinator,
     committedOffsets: () => cache,
     offsetOperations: () => operations,
     topicId: () => 'new-id',
@@ -200,7 +202,7 @@ async function runRecreationTiming(mode) {
         releaseList = () => resolve(boundary())
       })
     },
-  }
+  })
   const coordinator = {
     isConnected: () => true,
     offsetFetch: async () => {
@@ -216,7 +218,6 @@ async function runRecreationTiming(mode) {
   }
   const options = {
     cluster,
-    coordinator,
     memberAssignment: { topic: [0] },
     autoCommit: false,
     topicConfigurations: { topic: { fromBeginning: true } },
@@ -559,7 +560,6 @@ describe('recreation debt after a confirmed commit', () => {
         memberAssignment: { [TOPIC]: [] },
         generationId: 1,
         memberId: 'member-a',
-        coordinator: revoked.coordinator,
       })
       gate.release()
     })

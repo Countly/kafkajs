@@ -14,7 +14,7 @@
  * a changed file that Jest should cover but the run's summary or lcov report lacks all fail it.
  *
  * Usage: node scripts/ci/coverageRatchet.js --report <jest-json> --run-outcome <success|failure>
- *   [--base-dir <dir of downloaded base artifacts>] [--base-commit <sha>]
+ *   [--base-dir <dir of downloaded base artifacts>] [--base-commit <sha>] [--base-note <text>]
  */
 
 const fs = require('fs')
@@ -331,6 +331,8 @@ const pickBase = (candidates, commit) =>
  * @param {boolean} input.ratchet the temporary ratchet is switched on
  * @param {Measure|null} [input.base] base measurement
  * @param {string|null} [input.baseCommit] base commit
+ * @param {string} [input.baseNote] why the base lookup found no measurement (for example a base run
+ *   that did not finish in time), appended to the missing-base problem
  * @param {Map<string, Set<number>>} [input.changed] lines the change adds or edits
  * @param {string[]} [input.unreadable] diff header lines whose file could not be read
  * @param {Map<string, Set<number>>|null} [input.uncovered] lines this run left uncovered; null
@@ -350,6 +352,7 @@ const judge = ({
   ratchet,
   base = null,
   baseCommit = null,
+  baseNote = '',
   changed = new Map(),
   unreadable = [],
   uncovered = new Map(),
@@ -385,7 +388,7 @@ const judge = ({
   if (!ratchet) return verdict('thresholds', failures)
   if (!base)
     return verdict('ratchet', [
-      `no coverage-frozen measurement with passing tests on the base commit ${baseCommit || '(unknown)'}; run coverage-frozen on it`,
+      `no coverage-frozen measurement with passing tests on the base commit ${baseCommit || '(unknown)'}; run coverage-frozen on it${baseNote ? `; ${baseNote}` : ''}`,
     ])
 
   const problems = []
@@ -494,6 +497,7 @@ const run = (argv, env = process.env, root = ROOT) => {
       'run-outcome': { type: 'string' },
       'base-dir': { type: 'string' },
       'base-commit': { type: 'string' },
+      'base-note': { type: 'string' },
     },
   })
   const summaryText = readText(path.join(root, 'coverage', 'coverage-summary.json'))
@@ -523,6 +527,7 @@ const run = (argv, env = process.env, root = ROOT) => {
     files,
     ratchet,
     baseCommit,
+    baseNote: values['base-note'] || '',
   }
   if (ratchet && baseCommit) {
     input.base = pickBase(readCandidates(values['base-dir']), baseCommit)

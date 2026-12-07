@@ -5,6 +5,7 @@ const { ConsumerOperation } = require('../groupProtocol/interface')
 const { KafkaJSProtocolError, KafkaJSDeliveryTimeout } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /**
  * A real Runner and OffsetManager over a coordinator that fails its first commit retriably.
@@ -17,8 +18,10 @@ const setup = () => {
     .mockResolvedValue({})
   const cache = { t: { 0: '0' } }
   const manager = new OffsetManager({
-    cluster: { committedOffsets: () => cache, topicId: () => undefined },
-    coordinator: { isConnected: () => true, offsetCommit: commit },
+    cluster: withGroupCoordinator(
+      { committedOffsets: () => cache, topicId: () => undefined },
+      { isConnected: () => true, offsetCommit: commit }
+    ),
     memberAssignment: { t: [0] },
     autoCommit: true,
     topicConfigurations: { t: {} },

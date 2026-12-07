@@ -5,6 +5,7 @@ const IdleWait = require('../../consumer/idleWait')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const syncRequest = require('../../protocol/requests/syncGroup/fixtures/java/syncGroupRequest-v5-withProtocol.json')
 const syncAnswer = (name, version = 5) =>
@@ -215,9 +216,9 @@ describe('Broker > the protocol the coordinator reports', () => {
 
     afterEach(() => rounds.splice(0).forEach((round) => round.retire()))
 
-    const protocolFor = (coordinatorOrCluster) =>
+    const protocolFor = (cluster) =>
       new ClassicGroupProtocol({
-        cluster: coordinatorOrCluster,
+        cluster: withCoordinatorLeases(cluster),
         groupId: 'test-group',
         sessionTimeout: 30000,
         rebalanceTimeout: 60000,

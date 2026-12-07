@@ -4,6 +4,7 @@ const { events } = require('../instrumentationEvents')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
 const { COOPERATIVE } = require('../groupProtocol/interface')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const { JOINING } = MEMBER_STATES
 
@@ -118,7 +119,7 @@ const build = ({
     }),
   }
 
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => coordinator),
     topicName: (topicId) => names[topicId],
     refreshMetadataForTopicIds: jest.fn(async (ids) => {
@@ -128,7 +129,7 @@ const build = ({
         unresolved: ids.filter((topicId) => names[topicId] == null),
       }
     }),
-  }
+  })
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
   instrumentationEmitter.addListener(events.HEARTBEAT, ({ payload }) => heartbeats.push(payload))

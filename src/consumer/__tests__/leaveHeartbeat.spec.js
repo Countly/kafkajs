@@ -3,6 +3,7 @@ const requestV1 = require('../../protocol/requests/consumerGroupHeartbeat/v1/req
 const Decoder = require('../../protocol/decoder')
 const Protocol = require('../groupProtocol/consumer')
 const Emitter = require('../../instrumentation/emitter')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /** @returns {object} nonempty membership with pending subscription and assignor changes */
 const membership = () => ({
@@ -114,16 +115,16 @@ describe('Consumer > leave heartbeat', () => {
       }
       const broker = { consumerGroupHeartbeat: jest.fn(async () => ({})) }
       const p = new Protocol({
-        cluster: {},
+        cluster: withGroupCoordinator({}, broker),
         groupId: 'g',
         groupInstanceId,
         rebalanceTimeout: 30000,
         logger,
         instrumentationEmitter: new Emitter(),
       })
+      await p.connect()
       p.state = 'STABLE'
       p.memberEpoch = 3
-      p.coordinator = broker
       p.subscribedTopicNames = ['pending']
       p.subscribedTopicRegex = 'pending.*'
       p.regexUpdated = true

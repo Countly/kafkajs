@@ -3,6 +3,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { KafkaJSNumberOfRetriesExceeded } = require('../../../errors')
 const { ON_WRITE, ON_DECODED } = require('../../../broker/privateOptions')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 const NOT_COORDINATOR_FOR_GROUP_CODE = 16
 
 describe('Consumer > OffsetMananger > commitOffsets', () => {
@@ -28,16 +29,16 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
       [topic2]: [0, 1, 2, 3],
     }
 
-    mockCluster = {
-      committedOffsets: jest.fn(() => ({})),
-      refreshMetadata: jest.fn(() => ({})),
-      topicId: jest.fn(),
-      findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true, nodeId: 2 })),
-    }
-
     mockCoordinator = {
       offsetCommit: jest.fn(),
     }
+
+    mockCluster = withCoordinatorLeases({
+      committedOffsets: jest.fn(() => ({})),
+      refreshMetadata: jest.fn(() => ({})),
+      topicId: jest.fn(),
+      findGroupCoordinator: jest.fn(async () => mockCoordinator),
+    })
 
     offsetManager = new OffsetManager({
       cluster: mockCluster,
@@ -47,8 +48,6 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
       memberId,
       instrumentationEmitter: new InstrumentationEventEmitter(),
     })
-
-    offsetManager.getCoordinator = jest.fn(() => mockCoordinator)
   })
 
   it('commits all the resolved offsets that have not already been committed', async () => {
@@ -165,7 +164,16 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
 
       await expect(offsetManager.commitOffsets(offsets)).rejects.toThrow()
       expect(mockCluster.refreshMetadata).toHaveBeenCalled()
-      expect(mockCluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId })
+      expect(mockCluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+
+      mockCoordinator.offsetCommit.mockReset()
+      await offsetManager.commitOffsets(offsets)
+
+      expect(mockCluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+      expect(mockCluster.findGroupCoordinator).toHaveBeenLastCalledWith(
+        expect.objectContaining({ groupId })
+      )
+      expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
     }
   )
 
@@ -174,12 +182,14 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
     mockCoordinator.offsetCommit.mockImplementation(() => {
       throw originalError
     })
-    mockCluster.findGroupCoordinator.mockImplementation(() => {
-      throw new KafkaJSNumberOfRetriesExceeded(new Error('exhausted'), {
-        retryCount: 5,
-        retryTime: 100,
+    mockCluster.findGroupCoordinator
+      .mockResolvedValueOnce(mockCoordinator)
+      .mockImplementation(() => {
+        throw new KafkaJSNumberOfRetriesExceeded(new Error('exhausted'), {
+          retryCount: 5,
+          retryTime: 100,
+        })
       })
-    })
 
     const offsets = { topics: [{ topic: topic1, partitions: [{ partition: '0', offset: '1' }] }] }
 

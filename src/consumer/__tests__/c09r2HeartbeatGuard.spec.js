@@ -5,6 +5,7 @@ const HeartbeatManager = require('../heartbeatManager')
 const PollTimer = require('../pollTimer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 /** @returns {{promise: Promise<any>, resolve: Function}} a manually settled promise */
 const gate = () => {
@@ -23,9 +24,9 @@ const rig = async () => {
   const lookup = gate()
   const current = { heartbeat: jest.fn(async () => {}), isConnected: () => true }
   const old = { heartbeat: jest.fn(async () => {}), isConnected: () => true }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn().mockResolvedValueOnce(old).mockReturnValue(lookup.promise),
-  }
+  })
   const protocol = new ClassicGroupProtocol({
     cluster,
     groupId: 'g',

@@ -7,7 +7,6 @@ const TOPIC = 'test-topic'
 const createManager = () =>
   new OffsetManager({
     cluster: { committedOffsets: () => ({}), topicId: () => undefined },
-    coordinator: { isConnected: () => true },
     memberAssignment: { [TOPIC]: [0, 1] },
     autoCommit: false,
     autoCommitInterval: null,
