@@ -70,12 +70,14 @@ const nextBatchOf = (last) => {
  *        length + 1, 0 meaning null) rather than as an INT32 length. Fetch v12+ is flexible; every
  *        earlier version keeps the INT32. Only the size read changes — the record-batch loop, the
  *        CRC check and the partial-tail tolerance are shared.
+ * @param {boolean} [options.keepRest=false] return `rest` with a deferred result; only a caller
+ *        that decodes the rest later sets it, so no other result holds a view of the frame
  * @returns {Promise<{ messages: object[], nextBatchOffset?: string, nextBatchLeaderEpoch?: number,
  *          deferred?: true, rest?: Buffer,
  *          corruption?: { reason: string, offset: string, error: KafkaJSCorruptRecordError } }>}
  *          the decoded records; `deferred` when the budget ended the block before a complete
- *          batch, with `rest`, the block's bytes from that batch on (a view of the block, not a
- *          copy), which {@link decodeRecordsBlock} decodes later;
+ *          batch, with `rest` under `keepRest`: the block's bytes from that batch on (a view of
+ *          the block, not a copy), which {@link decodeRecordsBlock} decodes later;
  *          `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
  *          last complete magic 2 batch and its leader epoch, which a batch emptied by compaction
  *          still carries (see {@link nextBatchOf}); and `corruption` naming the first corrupt
@@ -138,7 +140,7 @@ const decodeRecordsBlock = async (messagesBuffer, options) => {
           messages,
           ...nextBatchOf(last),
           deferred: true,
-          rest: messagesBuffer.subarray(start),
+          ...(options.keepRest && { rest: messagesBuffer.subarray(start) }),
         }
       }
 

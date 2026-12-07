@@ -156,7 +156,11 @@ describe('Protocol > ExpansionBudget', () => {
       const field = recordsField(...batches)
       const expansion = new ExpansionBudget(limit)
 
-      const result = await decodeField(field, { maxDecompressedBatchBytes: limit, expansion })
+      const result = await decodeField(field, {
+        maxDecompressedBatchBytes: limit,
+        expansion,
+        keepRest: true,
+      })
 
       expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
       expect(result).toMatchObject({ deferred: true, nextBatchOffset: '1' })
@@ -164,9 +168,20 @@ describe('Protocol > ExpansionBudget', () => {
       expect(result).not.toHaveProperty('corruption')
     })
 
+    test('keeps no view of the block in a deferred result unless asked to', async () => {
+      const field = recordsField(await bigBatch(0n), await bigBatch(1n))
+      const expansion = new ExpansionBudget(limit)
+
+      const result = await decodeField(field, { maxDecompressedBatchBytes: limit, expansion })
+
+      expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
+      expect(result).toMatchObject({ deferred: true, nextBatchOffset: '1' })
+      expect(result).not.toHaveProperty('rest')
+    })
+
     test('resumes a cut block from its rest with a fresh budget', async () => {
       const batches = [await bigBatch(0n), await bigBatch(1n), await bigBatch(2n)]
-      const options = { maxDecompressedBatchBytes: limit }
+      const options = { maxDecompressedBatchBytes: limit, keepRest: true }
       const cut = await decodeField(recordsField(...batches), {
         ...options,
         expansion: new ExpansionBudget(limit),
@@ -192,7 +207,7 @@ describe('Protocol > ExpansionBudget', () => {
 
     test('is shared by every partition decoded with it', async () => {
       const expansion = new ExpansionBudget(limit)
-      const options = { maxDecompressedBatchBytes: limit, expansion }
+      const options = { maxDecompressedBatchBytes: limit, expansion, keepRest: true }
       const later = await bigBatch(7n)
 
       const first = await decodeField(recordsField(await bigBatch(0n)), options)
@@ -225,6 +240,7 @@ describe('Protocol > ExpansionBudget', () => {
       const result = await MessageSetDecoder(set, null, {
         maxDecompressedBatchBytes: bound,
         expansion,
+        keepRest: true,
       })
 
       expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
@@ -235,6 +251,26 @@ describe('Protocol > ExpansionBudget', () => {
         expansion: new ExpansionBudget(bound),
       })
       expect(resumed).toEqual({ messages: [expect.objectContaining({ offset: '1' })] })
+    })
+
+    test('keeps no view of an old-format message set in a deferred result unless asked to', async () => {
+      const message = MessageProtocol({ version: 0 })({ timestamp: 1, key: 'k', value: VALUE })
+      const inner = entryOf(0, message)
+      const second = await wrapperEntry({ magic: 0, inner: entryOf(1, message), offset: '1' })
+      const set = new Decoder(
+        recordsField(await wrapperEntry({ magic: 0, inner, offset: '0' }), second)
+      )
+      const bound = inner.length + Math.floor(inner.length / 2)
+
+      const result = await MessageSetDecoder(set, null, {
+        maxDecompressedBatchBytes: bound,
+        expansion: new ExpansionBudget(bound),
+      })
+
+      expect(result).toEqual({
+        messages: [expect.objectContaining({ offset: '0' })],
+        deferred: true,
+      })
     })
   })
 })
