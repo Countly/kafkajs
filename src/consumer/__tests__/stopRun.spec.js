@@ -1152,7 +1152,7 @@ describe('Consumer > a run stopped for good with an error', () => {
       const stop = runner.heartbeatManager.stop.bind(runner.heartbeatManager)
       jest.spyOn(runner.heartbeatManager, 'stop').mockImplementationOnce(async () => {
         await stop()
-        membership.coordinator = null
+        run.cluster.dropCoordinatorBindings()
       })
       const reset = jest.spyOn(group, 'resetGenerationLocally')
       const rejoin = jest.spyOn(rc, 'requestRejoin')
@@ -1473,20 +1473,32 @@ describe('Consumer > a run stopped for good with an error', () => {
         const { runner, group, coordinator } = run
         const membership = group.groupMembership
         const stop = runner.heartbeatManager.stop.bind(runner.heartbeatManager)
-        const live = membership.liveCoordinator.bind(membership)
+        const lookup = membership.coordinatorLookup
+        const send = lookup.send.bind(lookup)
+        const leave = membership.leave.bind(membership)
         const gate = deferred()
         let armed = false
         let looking = false
+        let leaving = false
         jest.spyOn(runner.heartbeatManager, 'stop').mockImplementationOnce(async () => {
           await stop()
           armed = true
         })
-        jest.spyOn(membership, 'liveCoordinator').mockImplementation(async (operation) => {
-          if (armed && !looking) {
+        // The leave calls send synchronously, so this flag marks exactly the leave's own send.
+        jest.spyOn(membership, 'leave').mockImplementation((...args) => {
+          leaving = true
+          try {
+            return leave(...args)
+          } finally {
+            leaving = false
+          }
+        })
+        jest.spyOn(lookup, 'send').mockImplementation(async (...args) => {
+          if (armed && leaving && !looking) {
             looking = true
             await gate.promise
           }
-          return live(operation)
+          return send(...args)
         })
         const reset = jest.spyOn(group, 'resetGenerationLocally')
         const clear = jest.spyOn(membership, 'clearAssignerState')

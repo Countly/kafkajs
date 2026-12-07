@@ -6,6 +6,7 @@ const { KafkaJSProtocolError, KafkaJSDeliveryTimeout } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { sentOwnership, isStaleMembershipVerdict } = require('../rebalanceErrorContract')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /** @param {number} code @returns {Error} a decoded broker error */
 const brokerError = (code) => new KafkaJSProtocolError(createErrorFromCode(code))
@@ -41,8 +42,10 @@ const setup = ({ kind = 'classic', generation = 7 } = {}) => {
   }
   const lost = []
   const manager = new OffsetManager({
-    cluster: { committedOffsets: () => ({ t: { 0: '0' } }), topicId: () => undefined },
-    coordinator,
+    cluster: withGroupCoordinator(
+      { committedOffsets: () => ({ t: { 0: '0' } }), topicId: () => undefined },
+      coordinator
+    ),
     memberAssignment: { t: [0] },
     autoCommit: true,
     topicConfigurations: { t: {} },

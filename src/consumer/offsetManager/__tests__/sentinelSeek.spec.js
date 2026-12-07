@@ -205,7 +205,6 @@ for (const during of [false, true]) {
       memberAssignment: {},
       generationId: 2,
       memberId: 'next',
-      coordinator: ctx.coordinator,
     })
     expect(ctx.manager.pendingSeeks.size).toBe(0)
     if (held) {
@@ -463,7 +462,6 @@ test('a revocation with a pending sentinel leaves the recreation reset owed', as
     memberAssignment: {},
     generationId: 2,
     memberId: 'next',
-    coordinator: ctx.coordinator,
   })
   expect(ctx.manager.pendingSeeks.size).toBe(0)
   expect(ctx.owed()).toBe(true)

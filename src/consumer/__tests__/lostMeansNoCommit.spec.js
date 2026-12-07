@@ -254,6 +254,10 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
 const { Schedule } = require('../../../testHelpers/schedule')
 const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
+const {
   events: { COMMIT_OFFSETS, HEARTBEAT },
 } = require('../instrumentationEvents')
 
@@ -651,9 +655,9 @@ describe.each([
 
   it('captures before lookup and never transmits after loss during lookup', async () => {
     fixture = ownershipFixture({ kind, isStatic })
-    const { manager, ownership, coordinator, schedule } = fixture
+    const { manager, ownership, coordinator, schedule, cluster } = fixture
     const held = schedule.hold({ api: 'FindCoordinator' })
-    manager.getCoordinator = () => schedule.run({ api: 'FindCoordinator' }, () => coordinator)
+    cluster.findGroupCoordinator = () => schedule.run({ api: 'FindCoordinator' }, () => coordinator)
     const committing = refusalOf(
       manager.commitOffsets({
         topics: [
@@ -1182,8 +1186,17 @@ describe('request identities held across heartbeat answers', () => {
     'an obsolete consumer heartbeat code %i changes no replacement state',
     async (code) => {
       const ownership = new GroupOwnership()
+      const schedule = new Schedule()
+      const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
+      const coordinator = {
+        consumerGroupHeartbeat: (request) => {
+          request.prepareAtWrite?.()
+          request.onSent?.()
+          return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+        },
+      }
       const protocol = new ConsumerGroupProtocol({
-        cluster: {},
+        cluster: withGroupCoordinator({}, coordinator),
         groupId: 'group',
         topics: ['topic'],
         ownership,
@@ -1193,15 +1206,6 @@ describe('request identities held across heartbeat answers', () => {
       })
       protocol.state = 'ACKNOWLEDGING'
       protocol.memberEpoch = 8
-      const schedule = new Schedule()
-      const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
-      protocol.coordinator = {
-        consumerGroupHeartbeat: (request) => {
-          request.prepareAtWrite?.()
-          request.onSent?.()
-          return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
-        },
-      }
       const request = protocol.sendHeartbeat({}).then(
         (value) => ({ value }),
         (error) => ({ error })
@@ -1225,8 +1229,17 @@ describe('request identities held across heartbeat answers', () => {
 
   it('drops an obsolete successful consumer heartbeat before installing fields or acknowledging', async () => {
     const ownership = new GroupOwnership()
+    const schedule = new Schedule()
+    const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
+    const coordinator = {
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+      },
+    }
     const protocol = new ConsumerGroupProtocol({
-      cluster: {},
+      cluster: withGroupCoordinator({}, coordinator),
       groupId: 'group',
       topics: ['topic'],
       ownership,
@@ -1236,15 +1249,6 @@ describe('request identities held across heartbeat answers', () => {
     })
     protocol.state = 'ACKNOWLEDGING'
     protocol.memberEpoch = 8
-    const schedule = new Schedule()
-    const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
-    protocol.coordinator = {
-      consumerGroupHeartbeat: (request) => {
-        request.prepareAtWrite?.()
-        request.onSent?.()
-        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
-      },
-    }
     const request = protocol.sendHeartbeat({})
     await gate.arrived()
     replaceMembership(protocol)
@@ -1278,8 +1282,16 @@ describe('a consumer heartbeat answered after its membership was replaced', () =
     const emitter = new InstrumentationEventEmitter()
     const events = []
     emitter.addListener(HEARTBEAT, () => events.push(HEARTBEAT))
+    const schedule = new Schedule()
+    const coordinator = {
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+      },
+    }
     const protocol = new ConsumerGroupProtocol({
-      cluster: {},
+      cluster: withGroupCoordinator({}, coordinator),
       groupId: 'group',
       topics: ['topic'],
       ownership: group.ownership,
@@ -1289,14 +1301,6 @@ describe('a consumer heartbeat answered after its membership was replaced', () =
     })
     protocol.state = 'STABLE'
     protocol.memberEpoch = 8
-    const schedule = new Schedule()
-    protocol.coordinator = {
-      consumerGroupHeartbeat: (request) => {
-        request.prepareAtWrite?.()
-        request.onSent?.()
-        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
-      },
-    }
     group.heartbeat = (options) => protocol.heartbeat(options)
     expect(runner.outages.heartbeat.absorbs(new KafkaJSConnectionError('lost'), 1)).toBe(true)
     return { runner, protocol, schedule, events }
@@ -1374,14 +1378,24 @@ describe('a consumer heartbeat and the runner that sent it', () => {
   /**
    * A real runner whose group heartbeats through a real consumer protocol, with a heartbeat
    * outage already started by a lost connection and the next heartbeat held on the wire.
-   * @returns {{ runner: object, protocol: object, emitter: object, gate: object, end: object }}
+   * @returns {{ runner: object, protocol: object, coordinator: object, emitter: object,
+   *   gate: object, end: object }}
    */
   const setup = () => {
     fixture = ownershipFixture({ kind: 'consumer' })
     const { group, runner } = fixture
     const emitter = new InstrumentationEventEmitter()
+    const schedule = new Schedule()
+    const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
+    const coordinator = {
+      consumerGroupHeartbeat: (request) => {
+        request.prepareAtWrite?.()
+        request.onSent?.()
+        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
+      },
+    }
     const protocol = new ConsumerGroupProtocol({
-      cluster: { topicName: () => 'topic', topicId: () => 'id' },
+      cluster: withGroupCoordinator({ topicName: () => 'topic', topicId: () => 'id' }, coordinator),
       groupId: 'group',
       topics: ['topic'],
       ownership: group.ownership,
@@ -1391,19 +1405,10 @@ describe('a consumer heartbeat and the runner that sent it', () => {
     })
     protocol.state = 'STABLE'
     protocol.memberEpoch = 8
-    const schedule = new Schedule()
-    const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
-    protocol.coordinator = {
-      consumerGroupHeartbeat: (request) => {
-        request.prepareAtWrite?.()
-        request.onSent?.()
-        return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({}))
-      },
-    }
     group.heartbeat = (options) => protocol.heartbeat(options)
     expect(runner.outages.heartbeat.absorbs(new KafkaJSConnectionError('lost'), 1)).toBe(true)
     const end = jest.spyOn(runner.outages.heartbeat, 'end')
-    return { runner, protocol, emitter, gate, end }
+    return { runner, protocol, coordinator, emitter, gate, end }
   }
 
   it('a success answered after the runner retired has no effect and ends no outage', async () => {
@@ -1470,10 +1475,10 @@ describe('a consumer heartbeat and the runner that sent it', () => {
   )
 
   it('a heartbeat held before its write sends nothing once its membership is reset on the live run', async () => {
-    const { runner, protocol, end } = setup()
+    const { runner, protocol, coordinator, end } = setup()
     const written = []
     let releaseWrite
-    protocol.coordinator.consumerGroupHeartbeat = async (request) => {
+    coordinator.consumerGroupHeartbeat = async (request) => {
       await new Promise((resolve) => (releaseWrite = resolve))
       const refusal = request.guard?.()
       if (refusal) throw refusal
@@ -1481,7 +1486,7 @@ describe('a consumer heartbeat and the runner that sent it', () => {
       return {}
     }
     const call = runner.heartbeat()
-    expect(releaseWrite).toEqual(expect.any(Function))
+    await until(() => releaseWrite, 'the held heartbeat write')
     protocol.resetGeneration()
     expect(runner.retirement).toBeNull()
     releaseWrite()
@@ -1495,11 +1500,11 @@ describe('a consumer heartbeat and the runner that sent it', () => {
   it('a heartbeat whose coordinator lookup outlives its membership publishes no coordinator and sends nothing', async () => {
     const { runner, protocol, end } = setup()
     const coordinator = { consumerGroupHeartbeat: jest.fn(async () => ({})) }
-    protocol.coordinator = null
     let releaseLookup
-    protocol.coordinatorLookup.find = () => new Promise((resolve) => (releaseLookup = resolve))
+    protocol.cluster.findGroupCoordinator = () =>
+      new Promise((resolve) => (releaseLookup = resolve))
     const call = runner.heartbeat()
-    expect(releaseLookup).toEqual(expect.any(Function))
+    await until(() => releaseLookup, 'the held coordinator lookup')
     protocol.resetGeneration()
     releaseLookup(coordinator)
 
@@ -1525,23 +1530,12 @@ describe('a consumer heartbeat flight that outlives its membership', () => {
    * A joining consumer protocol whose real heartbeat timer has its epoch 0 join on the wire and
    * held, then is stopped while the membership is reset and a replacement join is owed, as a poll
    * expiry does.
-   * @returns {Promise<{ protocol: object, schedule: Schedule, gate: object }>}
+   * @returns {Promise<{ protocol: object, coordinator: object, schedule: Schedule, gate: object }>}
    */
   const replaceWhileJoinIsHeld = async () => {
-    const protocol = new ConsumerGroupProtocol({
-      cluster: {},
-      groupId: 'group',
-      topics: ['topic'],
-      rebalanceTimeout: 1000,
-      instrumentationEmitter: new InstrumentationEventEmitter(),
-      logger: newLogger(),
-    })
-    protocol.state = 'JOINING'
-    protocol.memberEpoch = 0
-    protocol.immediatePending = true
     const schedule = new Schedule()
     const gate = schedule.hold({ api: 'ConsumerGroupHeartbeat' })
-    protocol.coordinator = {
+    const coordinator = {
       consumerGroupHeartbeat: (request) => {
         request.prepareAtWrite?.()
         request.onSent?.()
@@ -1552,6 +1546,17 @@ describe('a consumer heartbeat flight that outlives its membership', () => {
         }))
       },
     }
+    const protocol = new ConsumerGroupProtocol({
+      cluster: withGroupCoordinator({}, coordinator),
+      groupId: 'group',
+      topics: ['topic'],
+      rebalanceTimeout: 1000,
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+      logger: newLogger(),
+    })
+    protocol.state = 'JOINING'
+    protocol.memberEpoch = 0
+    protocol.immediatePending = true
     manager = new HeartbeatManager({
       groupMembership: protocol,
       pollTimer: { expired: () => false },
@@ -1569,7 +1574,7 @@ describe('a consumer heartbeat flight that outlives its membership', () => {
     manager.stop()
     protocol.clearTarget()
     protocol.immediatePending = true
-    return { protocol, schedule, gate }
+    return { protocol, coordinator, schedule, gate }
   }
 
   it('the replacement tick after the stopped timer sends its join while the old flight is held, and the old flight arms nothing when it settles', async () => {
@@ -1588,8 +1593,8 @@ describe('a consumer heartbeat flight that outlives its membership', () => {
   })
 
   it('a replacement round joins before its deadline while the stopped timer still holds the old join reply', async () => {
-    const { protocol, schedule, gate } = await replaceWhileJoinIsHeld()
-    protocol.coordinator.consumerGroupHeartbeat = (request) => {
+    const { protocol, coordinator, schedule, gate } = await replaceWhileJoinIsHeld()
+    coordinator.consumerGroupHeartbeat = (request) => {
       request.prepareAtWrite?.()
       request.onSent?.()
       return schedule.run({ api: 'ConsumerGroupHeartbeat' }, () => ({
@@ -1890,18 +1895,7 @@ describe('a lost explicit commit still owes a rejoin', () => {
 describe('current consumer heartbeat identities', () => {
   it('accepts a current successful answer and completes its acknowledgement', async () => {
     const ownership = new GroupOwnership()
-    const protocol = new ConsumerGroupProtocol({
-      cluster: {},
-      groupId: 'group',
-      topics: ['topic'],
-      ownership,
-      rebalanceTimeout: 1000,
-      instrumentationEmitter: new InstrumentationEventEmitter(),
-      logger: newLogger(),
-    })
-    protocol.state = 'ACKNOWLEDGING'
-    protocol.memberEpoch = 8
-    protocol.coordinator = {
+    const coordinator = {
       consumerGroupHeartbeat: async (request) => {
         request.prepareAtWrite?.()
         request.onSent?.()
@@ -1912,6 +1906,17 @@ describe('current consumer heartbeat identities', () => {
         }
       },
     }
+    const protocol = new ConsumerGroupProtocol({
+      cluster: withGroupCoordinator({}, coordinator),
+      groupId: 'group',
+      topics: ['topic'],
+      ownership,
+      rebalanceTimeout: 1000,
+      instrumentationEmitter: new InstrumentationEventEmitter(),
+      logger: newLogger(),
+    })
+    protocol.state = 'ACKNOWLEDGING'
+    protocol.memberEpoch = 8
     await protocol.sendHeartbeat({})
     expect(protocol.state).toBe('STABLE')
     expect(protocol.memberEpoch).toBe(8)
@@ -1921,8 +1926,13 @@ describe('current consumer heartbeat identities', () => {
   it('learns a current failed answer before moving to fenced state', async () => {
     const ownership = new GroupOwnership()
     const cause = brokerError(25)
+    const coordinator = {
+      consumerGroupHeartbeat: async () => {
+        throw cause
+      },
+    }
     const protocol = new ConsumerGroupProtocol({
-      cluster: {},
+      cluster: withGroupCoordinator({}, coordinator),
       groupId: 'group',
       topics: ['topic'],
       ownership,
@@ -1932,11 +1942,6 @@ describe('current consumer heartbeat identities', () => {
     })
     protocol.state = 'STABLE'
     protocol.memberEpoch = 8
-    protocol.coordinator = {
-      consumerGroupHeartbeat: async () => {
-        throw cause
-      },
-    }
     await expect(protocol.sendHeartbeat({})).rejects.toBe(cause)
     expect(protocol.state).toBe('FENCED')
     expectRefusal(ownership.refusal(ownership.token()), cause)
@@ -2052,8 +2057,7 @@ class TransportMember {
     this.runner = spy.mock.instances[0]
     this.group = this.runner.consumerGroup
     this.manager = this.group.offsetManager
-    this.broker =
-      this.group.coordinatorLookup?.currentBinding?.transport.broker ?? this.manager.coordinator
+    this.broker = this.group.coordinatorLookup.currentBinding.transport.broker
     // The wait between two rounds of one chain lasts the broker's heartbeat interval: advanced at
     // once instead of slept, so a chain that owes another round never meets a 5 s guard.
     this.wrap(this.runner.rebalanceCoordinator, 'yieldBetweenRounds', (wait) => () => {
@@ -2141,12 +2145,10 @@ class TransportMember {
     const otherBroker = await this.group.cluster.findBroker({ nodeId: 0 })
     const originalLookup = protocol.coordinatorLookup
     protocol.coordinatorLookup = {
-      hasLeaseApi: true,
       currentBinding: { transport: { broker: otherBroker } },
       send: async (work) => work(otherBroker, null),
       invalidate: () => false,
     }
-    protocol.coordinator = otherBroker
     protocol.lastRequest = 0
     protocol.lastRequestAt = 0
     this.cluster.schedule.once(
@@ -2677,7 +2679,6 @@ describe('real ownership transport on consumer for a heartbeat coordinator looku
     const protocol = group.groupMembership
     const gate = member.hold({ api: 'FindCoordinator' })
     protocol.coordinatorLookup.invalidate(protocol.coordinatorLookup.currentBinding)
-    protocol.coordinator = null
     const token = group.ownership.token()
     const late = member.observe(protocol.sendHeartbeat({}))
     await within(gate.arrived(), 5000, 'the old lookup')
@@ -2717,9 +2718,9 @@ describe('a heartbeat coordinator lookup held across a replacement', () => {
     const schedule = new Schedule()
     const gate = schedule.hold({ api: 'FindCoordinator' })
     const protocol = new ConsumerGroupProtocol({
-      cluster: {
+      cluster: withCoordinatorLeases({
         findGroupCoordinator: () => schedule.run({ api: 'FindCoordinator' }, () => null),
-      },
+      }),
       groupId: 'group',
       topics: ['topic'],
       ownership,
@@ -3050,12 +3051,14 @@ describe.each(['classic', 'consumer'])('commit edges on %s', (kind) => {
   it('never looks up a coordinator for a reset commit that starts after the loss', async () => {
     const fixture = ownershipFixture({ kind })
     const originalLastCommit = fixture.manager.lastCommit
-    const lookup = jest.spyOn(fixture.manager, 'getCoordinator')
+    const lease = jest.spyOn(fixture.cluster, 'acquireCoordinatorLease')
+    const lookup = jest.spyOn(fixture.cluster, 'findGroupCoordinator')
     fixture.ownership.lose(brokerError(25), fixture.ownership.token())
     try {
       await expect(
         fixture.manager.setDefaultOffset({ topic: SCHEDULED_TOPIC, partition: 0 })
       ).resolves.toBeUndefined()
+      expect(lease).not.toHaveBeenCalled()
       expect(lookup).not.toHaveBeenCalled()
       expect(fixture.coordinator.offsetCommit).not.toHaveBeenCalled()
       expect(fixture.manager.lastCommit).toBe(originalLastCommit)

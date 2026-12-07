@@ -767,18 +767,14 @@ module.exports = (params) => {
    * A close and a crash cleanup that overlap emit one DISCONNECT: a close admitted before the
    * crash cleanup's disconnect starts owns the disconnect, and a later close only bounds it.
    * @param {{ leaveGroup?: boolean }} [stopOptions]
-   * @param {{ keepResets?: boolean, preserveSetupState?: boolean, cleanup?: object }}
-   *   [shutDownOptions] `true` and the crash's cleanup record for the crash handler
+   * @param {{ keepResets?: boolean, cleanup?: object }} [shutDownOptions] `true` and the crash's
+   *   cleanup record for the crash handler, whose disconnect keeps the cluster's setup state
    * @param {ConsumerOperation} [operation] the close that bounds this shutdown; absent for the
    *   crash handler, which waits naturally
    * @returns {Promise<{ promise: Promise<void> }|undefined>} for the crash handler, the close it
    *   left the disconnect to, which its report then waits for
    */
-  const shutDown = async (
-    stopOptions,
-    { keepResets = false, preserveSetupState = false, cleanup } = {},
-    operation
-  ) => {
+  const shutDown = async (stopOptions, { keepResets = false, cleanup } = {}, operation) => {
     if (keepResets) telemetry?.suspend()
     noteStop()
     const owned = life
@@ -789,15 +785,16 @@ module.exports = (params) => {
       } else {
         await stopShared(stopOptions)
         if (closing) return closing
+        let spent = false
         if (drainingLookups.size > 0) {
-          await Promise.all([...drainingLookups].map((lookup) => lookup.drain()))
+          spent = await drainLookups()
           if (closing) return closing
         }
+        const disconnectOptions = { preserveSetupState: true, ...(spent && { drainTimeout: 0 }) }
         // Published before its diagnostic and transport run, so a close they start joins it.
         const teardown = Promise.resolve().then(async () => {
           logger.debug('consumer has stopped, disconnecting', { groupId })
-          if (ownsCluster)
-            await cluster.disconnect(...(preserveSetupState ? [{ preserveSetupState }] : []))
+          if (ownsCluster) await cluster.disconnect(disconnectOptions)
         })
         cleanup.teardown = teardown
         await teardown
@@ -859,17 +856,15 @@ module.exports = (params) => {
       await stopShared(stopOptions, operation).catch((error) => {
         if (!forced) throw error
       })
+      let spent = false
       if (!forced && drainingLookups.size > 0) {
-        await operation
-          .wait(() => Promise.all([...drainingLookups].map((lookup) => lookup.drain())))
-          .catch((error) => {
-            if (!forced) throw error
-          })
+        // `drainLookups` never rejects: only the forced close's retirement ends this wait early.
+        spent = await operation.wait(drainLookups).catch(() => false)
       }
       logger.debug('consumer has stopped, disconnecting', { groupId })
       const { deadlineAt } = operation
       if (transport.length === 0)
-        disconnectCluster(deadlineAt === Infinity ? undefined : operation.remaining())
+        disconnectCluster(spent ? 0 : deadlineAt === Infinity ? undefined : operation.remaining())
       const results = await Promise.allSettled(transport)
       // Covers the crash cleanup it overlaps, never the crash report, which may await this close.
       await crashCleanup?.promise
@@ -985,11 +980,40 @@ module.exports = (params) => {
 
   /**
    * Membership coordinator lookups whose graceful stop deferred physical lease release while
-   * already-admitted calls remain in flight; awaited before cluster disconnect and retired on
+   * already-admitted calls remain in flight; drained before cluster disconnect and retired on
    * forced close.
    * @type {Set<import('./coordinatorLookup')>}
    */
   const drainingLookups = new Set()
+
+  /**
+   * Waits, for at most `requestTimeout`, for the coordinator calls of stopped runs that a caller
+   * still waits for (a commit admitted before the stop, a heartbeat already written), then
+   * releases those runs' coordinator leases. A call whose caller has left (a retired round's
+   * JoinGroup, a heartbeat the stop refused before its write) is not waited for: the cluster
+   * disconnect that follows closes its connection at once. When the bound passes, or the lookup's
+   * own stop bound gave up on a call (`enforceRequestTimeout: false`), logs how many calls are
+   * left behind and reports that the bound is spent: the cluster disconnect that follows must
+   * close at once, not wait for them again.
+   * @returns {Promise<boolean>} whether a call was left unanswered; never rejects
+   */
+  const drainLookups = async () => {
+    const lookups = [...drainingLookups]
+    const pending = await Promise.all(lookups.map((lookup) => lookup.drain(requestTimeout)))
+    for (const lookup of lookups) {
+      lookup.release(consumerStoppingError(), { immediate: true })
+      drainingLookups.delete(lookup)
+    }
+    const abandoned = pending.reduce((sum, count) => sum + count, 0)
+    if (abandoned > 0) {
+      logger.warn('Disconnecting with coordinator requests still in flight', {
+        groupId,
+        abandoned,
+        timeout: requestTimeout,
+      })
+    }
+    return abandoned > 0
+  }
 
   /**
    * Tracks a stopped run's coordinator lookup until its deferred in-flight lease work drains.
@@ -997,9 +1021,11 @@ module.exports = (params) => {
    * @returns {void}
    */
   const trackDrainingLookup = (lookup) => {
-    if (!lookup?.hasInFlight) return
+    if (!lookup?.hasUnanswered) return
     drainingLookups.add(lookup)
-    lookup.drain().finally(() => drainingLookups.delete(lookup))
+    lookup.drain().then((unanswered) => {
+      if (unanswered === 0) drainingLookups.delete(lookup)
+    })
   }
 
   /**
@@ -1540,12 +1566,7 @@ module.exports = (params) => {
         // Read after the diagnostic: a crash joins a close admitted before or during it, for one
         // stop and one teardown. That close joins this cleanup, so it is awaited only after.
         joining = closing
-        if (!joining)
-          joining = await shutDown(undefined, {
-            keepResets: true,
-            preserveSetupState: true,
-            cleanup: cleaned,
-          })
+        if (!joining) joining = await shutDown(undefined, { keepResets: true, cleanup: cleaned })
       } catch {
       } finally {
         if (loss) await loss.promise.catch(() => {})

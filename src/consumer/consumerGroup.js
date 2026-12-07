@@ -816,7 +816,8 @@ module.exports = class ConsumerGroup {
    * Tells the membership the consumer is shutting down, so a join waiting on the coordinator is
    * rejected rather than waiting for a heartbeat chain that is about to be cancelled, and the
    * heartbeat stops waiting on the coordinator lookup. Commits already waiting on it finish under
-   * their own fence; only a forced close ends the lookup for them. Cancels pending sentinel
+   * their own fence, within `requestTimeout` when it is not enforced; only a forced close ends the
+   * lookup for them. Cancels pending sentinel
    * resolutions for either group protocol. Queued seeks stay queued, so the final commit still
    * leaves their partitions out; they end with the run.
    * @returns {void}
@@ -1202,7 +1203,7 @@ module.exports = class ConsumerGroup {
     }
     check()
     if (withdrawn() || superseded()) return aborted()
-    const { groupId, generationId, memberId, coordinator } = this
+    const { groupId, generationId, memberId } = this
     const topicsSubscribed = round?.pin ? round.pin.names : this.topicsSubscribed
     const decodedAssignment = result.assignment
     this.logger.debug('Received assignment', {
@@ -1315,11 +1316,10 @@ module.exports = class ConsumerGroup {
     check()
     if (withdrawn() || superseded()) return aborted(revoked)
     this.ownership.renew()
-    this.coordinatorLookup.detach()
     let installed
     try {
       installed = this.publishAssignment(currentMemberAssignment, {
-        identity: { groupId, generationId, memberId, coordinator },
+        identity: { groupId, generationId, memberId },
         rebuildOffsets,
         added,
         revoked,
@@ -1376,7 +1376,7 @@ module.exports = class ConsumerGroup {
    * @private
    * @param {Array<import('./groupProtocol/interface').TopicPartitions>} currentMemberAssignment
    * @param {object} options
-   * @param {{groupId: string, generationId: number, memberId: string, coordinator: object}} options.identity
+   * @param {{groupId: string, generationId: number, memberId: string}} options.identity
    *   the membership the offset manager commits under
    * @param {boolean} options.rebuildOffsets a fresh offset manager instead of an incremental update
    * @param {Array<import('./groupProtocol/interface').TopicPartitions>} options.added
@@ -1394,7 +1394,7 @@ module.exports = class ConsumerGroup {
   publishAssignment(
     currentMemberAssignment,
     {
-      identity: { groupId, generationId, memberId, coordinator },
+      identity: { groupId, generationId, memberId },
       rebuildOffsets,
       added,
       revoked,
@@ -1427,7 +1427,6 @@ module.exports = class ConsumerGroup {
         autoCommit: this.autoCommit,
         autoCommitInterval: this.autoCommitInterval,
         autoCommitThreshold: this.autoCommitThreshold,
-        coordinator,
         groupId,
         generationId,
         memberId,
@@ -1450,15 +1449,9 @@ module.exports = class ConsumerGroup {
         membership: () => ({
           generationId: this.generationId,
           memberId: this.memberId,
-          coordinator: this.coordinator,
           revision: this.groupMembership.membershipRevision,
         }),
         coordinatorLookup: groupId !== undefined ? this.coordinatorLookup : null,
-        findCoordinator: (fence, guard) => {
-          if (this.kind === 'classic') return this.groupMembership.connect({ fence, guard })
-          if (this.kind === 'consumer') return this.groupMembership.connect(undefined, fence, guard)
-          return this.coordinatorLookup.find(fence)
-        },
         isStopping: () => this.isStopping(),
         stopRun: (error) => this.stopRun(error),
         seeks: {
@@ -1484,7 +1477,6 @@ module.exports = class ConsumerGroup {
         memberAssignment,
         generationId,
         memberId,
-        coordinator,
       })
 
       for (const { topic, partitions } of revoked) {
@@ -2772,7 +2764,6 @@ module.exports = class ConsumerGroup {
       manager.useMembership({
         generationId: this.generationId,
         memberId: this.memberId,
-        coordinator: this.coordinator,
       })
 
       try {

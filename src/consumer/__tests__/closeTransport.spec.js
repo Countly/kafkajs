@@ -276,7 +276,7 @@ describe.each([true, false])(
       expect(rig.frames('OffsetCommit').length).toBeGreaterThan(0)
     })
 
-    test('disposal does not wait for an answer it abandoned, and the ticket of that answer ends when it lands', async () => {
+    test('disposal does not wait for an answer it abandoned, and closing the coordinator connection only it used ends the ticket of that answer unanswered', async () => {
       await open()
       const borrowed = rig.consumer({ groupId: GROUP })
       await borrowed.connect()
@@ -288,11 +288,12 @@ describe.each([true, false])(
       const commits = rig.frames('OffsetCommit').length
 
       await disposeConsumer(borrowed)
-      expect(ledger.openTickets).toBe(1)
-
-      fetched.release()
+      // The fetch is still held, yet disposal's own close of the connection only it used ended
+      // its ticket.
       await settled(ledger)
       expect(ledger.openTickets).toBe(0)
+
+      fetched.release()
       expect(rig.frames('OffsetFetch')).toHaveLength(1)
       expect(rig.frames('OffsetCommit')).toHaveLength(commits)
       expect(shared.isConnected()).toBe(true)

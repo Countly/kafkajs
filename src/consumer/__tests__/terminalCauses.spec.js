@@ -3084,18 +3084,29 @@ describe('Consumer > how a classic run ends', () => {
      */
     const parkPollLeave = (run) => {
       const membership = run.group.groupMembership
-      const live = membership.liveCoordinator.bind(membership)
+      const lookup = membership.coordinatorLookup
+      const send = lookup.send.bind(lookup)
+      const leave = membership.leave.bind(membership)
       const gate = deferred()
-      const state = { armed: false, parked: false }
+      const state = { armed: false, parked: false, leaving: false }
       run.consumer.on(run.consumer.events.POLL_INTERVAL_EXCEEDED, () => {
         state.armed = true
       })
-      jest.spyOn(membership, 'liveCoordinator').mockImplementation(async (operation) => {
-        if (state.armed && !state.parked) {
+      // The leave calls send synchronously, so this flag marks exactly the leave's own send.
+      jest.spyOn(membership, 'leave').mockImplementation((...args) => {
+        state.leaving = true
+        try {
+          return leave(...args)
+        } finally {
+          state.leaving = false
+        }
+      })
+      jest.spyOn(lookup, 'send').mockImplementation(async (...args) => {
+        if (state.armed && state.leaving && !state.parked) {
           state.parked = true
           await gate.promise
         }
-        return live(operation)
+        return send(...args)
       })
       return { parked: () => state.parked, release: () => gate.resolve() }
     }
@@ -3110,14 +3121,10 @@ describe('Consumer > how a classic run ends', () => {
       [
         'stop()',
         'before',
-        [
-          'POLL_INTERVAL_EXCEEDED',
-          'final commit',
-          'leave member-1 null',
-          'STOP',
-          'leave member-1 null',
-        ],
-        2,
+        // The expiry leave never reached the lease: stop's own leave had already left the group
+        // and released it, so the parked call is refused instead of leaving a second time.
+        ['POLL_INTERVAL_EXCEEDED', 'final commit', 'leave member-1 null', 'STOP'],
+        1,
       ],
       [
         'disconnect({ timeout: 500 })',

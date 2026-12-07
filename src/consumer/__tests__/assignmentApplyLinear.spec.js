@@ -31,6 +31,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /** The assignment install as it was before it was made linear: the equivalence oracle. */
 class OracleSubscriptionState extends SubscriptionState {
@@ -161,13 +162,22 @@ describe('Consumer > SubscriptionState > assign', () => {
 const createRealRound = ({ mode = EAGER, topics, partitions }) => {
   const metadata = Array.from({ length: partitions }, (_, partitionId) => ({ partitionId }))
   const known = new Set(topics)
-  const cluster = {
-    refreshMetadata: jest.fn(async () => {}),
-    refreshMetadataIfNecessary: async () => {},
-    committedOffsets: () => ({}),
-    topicId: () => undefined,
-    findTopicPartitionMetadata: (topic) => (known.has(topic) ? metadata : []),
+  const broker = {
+    isConnected: () => true,
+    nodeId: 0,
+    offsetFetch: jest.fn(async () => ({ responses: [] })),
+    offsetCommit: jest.fn(async () => {}),
   }
+  const cluster = withGroupCoordinator(
+    {
+      refreshMetadata: jest.fn(async () => {}),
+      refreshMetadataIfNecessary: async () => {},
+      committedOffsets: () => ({}),
+      topicId: () => undefined,
+      findTopicPartitionMetadata: (topic) => (known.has(topic) ? metadata : []),
+    },
+    broker
+  )
   const group = new ConsumerGroup({
     retry: { retries: 0 },
     cluster,
@@ -194,12 +204,7 @@ const createRealRound = ({ mode = EAGER, topics, partitions }) => {
   })
   group.memberId = 'member-1'
   group.generationId = 1
-  group.coordinator = {
-    isConnected: () => true,
-    nodeId: 0,
-    offsetFetch: jest.fn(async () => ({ responses: [] })),
-    offsetCommit: jest.fn(async () => {}),
-  }
+  group.coordinator = broker
   group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
 
   const emitted = []

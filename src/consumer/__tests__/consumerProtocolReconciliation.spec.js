@@ -8,6 +8,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
 const waitFor = require('../../utils/waitFor')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const { KafkaJSProtocolError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const Subscription = require('../subscription')
@@ -103,6 +104,7 @@ const build = ({
     addMultipleTargetTopics: jest.fn(async () => {}),
     registerAssignedTopics: jest.fn(async (names) => names),
   }
+  withCoordinatorLeases(cluster)
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
   for (const name of [
@@ -302,6 +304,7 @@ const buildPattern = (script, { literal = false } = {}) => {
     addMultipleTargetTopics: jest.fn(async () => {}),
     registerAssignedTopics: jest.fn(async (names) => names),
   }
+  withCoordinatorLeases(cluster)
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
   for (const name of [
@@ -1305,6 +1308,7 @@ const buildConsumer = (options = {}) => {
     ),
     retry: {},
   }
+  withCoordinatorLeases(cluster)
   const consumer = createConsumer({
     cluster,
     groupId: GROUP_ID,

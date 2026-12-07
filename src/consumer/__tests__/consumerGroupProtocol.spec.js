@@ -6,6 +6,7 @@ const { COOPERATIVE } = require('../groupProtocol/interface')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSConnectionError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const Generation = require('../../producer/generation')
 const GroupOwnership = require('../groupOwnership')
 const { sentGeneration } = require('../rebalanceErrorContract')
@@ -139,7 +140,7 @@ const build = ({
     }),
   }
 
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => coordinator),
     topicName: (topicId) => names[topicId],
     refreshMetadataForTopicIds: jest.fn(async (ids) => {
@@ -149,7 +150,7 @@ const build = ({
         unresolved: ids.filter((topicId) => names[topicId] == null),
       }
     }),
-  }
+  })
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
   instrumentationEmitter.addListener(events.HEARTBEAT, ({ payload }) => heartbeats.push(payload))
@@ -280,7 +281,9 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
         else protocol.coordinatorLookup.retire(refusal)
         resolve({ nodeId: 'obsolete' })
 
-        expect(await pending).toBe(refusal)
+        const error = await pending
+        if (reason === 'caller fence') expect(error).toBe(refusal)
+        else expect(error).toMatchObject({ name: 'KafkaJSConnectionError' })
         expect(protocol.coordinator).toBeNull()
       }
     )
@@ -289,13 +292,31 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       const { protocol, resolve } = heldLookup()
       const fence = new Generation()
       const refusal = new Error('caller retired before publication')
-      const find = protocol.coordinatorLookup.find.bind(protocol.coordinatorLookup)
-      jest.spyOn(protocol.coordinatorLookup, 'find').mockImplementation(async (caller) => {
-        const coordinator = await find(caller)
+      const resolveLookup = protocol.coordinatorLookup.resolve.bind(protocol.coordinatorLookup)
+      jest.spyOn(protocol.coordinatorLookup, 'resolve').mockImplementation(async (options) => {
+        const binding = await resolveLookup(options)
         fence.close(refusal)
-        return coordinator
+        return binding
       })
       const pending = protocol.connect(undefined, fence).catch((error) => error)
+      resolve({ nodeId: 'obsolete' })
+
+      expect(await pending).toBe(refusal)
+      expect(protocol.coordinator).toBeNull()
+    })
+
+    it('checks the caller guard again after the lookup resolves before publishing', async () => {
+      const { protocol, resolve } = heldLookup()
+      const refusal = new Error('operation retired before publication')
+      let refused = false
+      const resolveLookup = protocol.coordinatorLookup.resolve.bind(protocol.coordinatorLookup)
+      jest.spyOn(protocol.coordinatorLookup, 'resolve').mockImplementation(async (options) => {
+        const binding = await resolveLookup(options)
+        refused = true
+        return binding
+      })
+      const guard = () => (refused ? refusal : null)
+      const pending = protocol.connect(undefined, new Generation(), guard).catch((error) => error)
       resolve({ nodeId: 'obsolete' })
 
       expect(await pending).toBe(refusal)
@@ -2785,7 +2806,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
       await await startStep(h)
       h.manager.stop()
-      h.protocol.coordinator = null
+      h.cluster.dropCoordinatorBindings()
       // A never-settling lookup, which is what the cluster's retrier looks like from here: it
       // retries for tens of seconds. A rejecting double would reject instantly and would pass
       // even if the leave awaited the lookup, so it proves nothing about the wait.
@@ -2804,7 +2825,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
       await await startStep(h)
       h.manager.stop()
-      h.protocol.coordinator = null
+      h.cluster.dropCoordinatorBindings()
       h.cluster.findGroupCoordinator.mockRejectedValue(new KafkaJSConnectionError('nope'))
 
       await expect(h.protocol.leave()).resolves.toBeUndefined()

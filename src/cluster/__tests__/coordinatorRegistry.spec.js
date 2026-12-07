@@ -1774,7 +1774,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     const wrapLogger = (inner) => ({
       ...inner,
       debug: (msg, extra) => {
-        if (triggerReentrantDisconnect && msg === 'Waiting for pending requests' && clusterRef) {
+        if (
+          triggerReentrantDisconnect &&
+          msg === 'Waiting for coordinator requests a caller still waits for' &&
+          clusterRef
+        ) {
           triggerReentrantDisconnect = false
           reentrantDisconnect = clusterRef.disconnect({ drainTimeout: 0 })
         }
@@ -1816,9 +1820,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     triggerReentrantDisconnect = true
     lease.release()
 
-    expect(retireSpy).toHaveBeenCalledTimes(1)
     expect(reentrantDisconnect).not.toBeNull()
     await reentrantDisconnect
+    expect(retireSpy).toHaveBeenCalledTimes(1)
     await expect(writtenSend).rejects.toThrow()
     expect(cluster.coordinatorRegistry.draining.size).toBe(0)
 
@@ -3388,6 +3392,74 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(leaseOuter.slot.activeAttempts.size).toBe(0)
   })
 
+  test('cancels discovery before its retry backoff starts when the last lease is released after a failed try, arming no timer and sending no further FindCoordinator', async () => {
+    jest.useFakeTimers()
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({
+        key: coordinatorKeys[0],
+        nodeId: -1,
+        host: '',
+        port: -1,
+        errorCode: GROUP_COORDINATOR_NOT_AVAILABLE,
+      })
+    )
+
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      connectionsMaxIdle: 0,
+      retry: { retries: 5, initialRetryTime: 60000, maxRetryTime: 60000, factor: 0 },
+    })
+    clusters.push(cluster)
+
+    const connectP = cluster.connect()
+    await jest.advanceTimersByTimeAsync(10)
+    await connectP
+    const refreshP = cluster.refreshMetadata()
+    await jest.advanceTimersByTimeAsync(10)
+    await refreshP
+    expect(jest.getTimerCount()).toBe(0)
+
+    // The retry log line runs synchronously after the failed try and before the retrier asks
+    // for its backoff, so releasing there lands exactly in that window.
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const slot = lease.slot
+    const releaseInWindow = jest.fn(() => lease.release())
+    jest.spyOn(cluster.coordinatorRegistry.logger, 'debug').mockImplementation((message) => {
+      if (message === 'Group coordinator not available, retrying...') releaseInWindow()
+    })
+
+    const resolveP = cluster.resolveCoordinator(lease).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(10)
+    const findCoordinatorCalls = () =>
+      scripted.requests().filter(({ api }) => api === 'FindCoordinator').length
+
+    const error = await resolveP
+    expect(error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(error.message).toBe(`Coordinator lease for group "${GROUP_G}" was released`)
+    expect(releaseInWindow).toHaveBeenCalledTimes(1)
+    expect(findCoordinatorCalls()).toBe(1)
+    expect(slot.activeAttempts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(120000)
+    expect(findCoordinatorCalls()).toBe(1)
+    expect(releaseInWindow).toHaveBeenCalledTimes(1)
+  })
+
   test('releasing the last discovery lease during a held seed dial preserves shared setup for a waiting ordinary caller without recording endpoint failure backoff', async () => {
     const schedule = new Schedule()
     const scripted = new ScriptedCluster({
@@ -4582,5 +4654,264 @@ describe('Cluster > CoordinatorRegistry', () => {
     starter.release()
     loose.release()
     tight.release()
+  })
+})
+
+describe('Cluster > CoordinatorRegistry closing a transport', () => {
+  const clusters = []
+
+  afterEach(async () => {
+    await Promise.all(
+      clusters.splice(0).map((cluster) => cluster.disconnect({ drainTimeout: 0 }).catch(() => {}))
+    )
+  })
+
+  /**
+   * @param {Promise<unknown>} promise
+   * @returns {Promise<boolean>} whether `promise` settled within a few event-loop turns
+   */
+  const settlesSoon = async (promise) => {
+    let settled = false
+    promise.then(
+      () => (settled = true),
+      () => (settled = true)
+    )
+    await flushMicrotasks(10)
+    return settled
+  }
+
+  /**
+   * A connected cluster with a lease on group G, whose coordinator is node 1. The request timeout
+   * is longer than any test, so a close that waited for a request nobody waits for would hang.
+   * @returns {Promise<{ cluster: Cluster, schedule: Schedule, lease: object, binding: object }>}
+   */
+  const connected = async () => {
+    const schedule = new Schedule()
+    const scripted = new ScriptedCluster({
+      schedule,
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+    scripted.answer('OffsetCommit', ({ topics }) => ({
+      throttleTime: 0,
+      topics: topics.map(({ topic, partitions }) => ({
+        topic,
+        partitions: partitions.map(({ partition }) => ({ partition, errorCode: 0 })),
+      })),
+    }))
+    const cluster = createTestCluster({
+      scripted,
+      brokers: ['127.0.0.1:9092'],
+      maxInFlightRequests: 4,
+      requestTimeout: 600000,
+    })
+    clusters.push(cluster)
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const binding = await cluster.resolveCoordinator(lease)
+    return { cluster, schedule, lease, binding }
+  }
+
+  const commitOn = (broker) =>
+    broker.offsetCommit({
+      groupId: GROUP_G,
+      groupGenerationId: 1,
+      memberId: 'member-1',
+      topics: [{ topic: 'topic-a', partitions: [{ partition: 0, offset: '3' }] }],
+    })
+
+  const heartbeatOn = (broker) =>
+    broker.heartbeat({ groupId: GROUP_G, groupGenerationId: 1, memberId: 'member-1' })
+
+  test('a disconnect waits for the commit a caller still waits for, then closes at once and the parked JoinGroup of a retired round rejects', async () => {
+    const { cluster, schedule, lease, binding } = await connected()
+    const joinHeld = schedule.hold({ api: 'JoinGroup' })
+    const commitHeld = schedule.hold({ api: 'OffsetCommit' })
+    const round = new Generation()
+    const retired = new Error('the round was retired')
+    let joinRequest = null
+    const join = cluster
+      .sendToCoordinator(
+        lease,
+        (broker) =>
+          (joinRequest = broker.joinGroup({
+            groupId: GROUP_G,
+            sessionTimeout: 30000,
+            rebalanceTimeout: 60000,
+            memberId: '',
+            groupProtocols: [{ name: 'a', metadata: Buffer.alloc(0) }],
+          })),
+        { fence: round }
+      )
+      .catch((error) => error)
+    const commit = cluster.sendToCoordinator(lease, commitOn)
+    await joinHeld.arrived()
+    await commitHeld.arrived()
+    const joinOutcome = joinRequest.catch((error) => error)
+
+    round.close(retired)
+    expect(await join).toBe(retired)
+    const closing = cluster.disconnect()
+    expect(await settlesSoon(closing)).toBe(false)
+    expect(await settlesSoon(joinOutcome)).toBe(false)
+    expect(binding.transport.broker.isConnected()).toBe(true)
+
+    commitHeld.release()
+    await expect(commit).resolves.toMatchObject({ responses: [{ topic: 'topic-a' }] })
+    expect(await settlesSoon(closing)).toBe(true)
+    await closing
+    expect(await joinOutcome).toBeInstanceOf(KafkaJSConnectionError)
+    expect(binding.transport.broker.isConnected()).toBe(false)
+  })
+
+  test('a call without a fence keeps its released transport open until it settles', async () => {
+    const { cluster, schedule, lease, binding } = await connected()
+    const held = schedule.hold({ api: 'Heartbeat' })
+    const heartbeat = cluster.sendToCoordinator(lease, heartbeatOn)
+    await held.arrived()
+
+    lease.release()
+    expect(binding.transport.retired).toBe(true)
+    const draining = cluster.coordinatorRegistry.draining.get(binding.transport)
+    expect(await settlesSoon(draining)).toBe(false)
+    expect(binding.transport.broker.isConnected()).toBe(true)
+
+    held.release()
+    await expect(heartbeat).resolves.toBeDefined()
+    await draining
+    expect(binding.transport.broker.isConnected()).toBe(false)
+  })
+
+  test('a fence closing while its transport waits rejects the caller and closes the transport at once', async () => {
+    const { cluster, schedule, lease, binding } = await connected()
+    const held = schedule.hold({ api: 'Heartbeat' })
+    const fence = new Generation()
+    const left = new Error('the caller left')
+    let request = null
+    const call = cluster
+      .sendToCoordinator(lease, (broker) => (request = heartbeatOn(broker)), { fence })
+      .catch((error) => error)
+    await held.arrived()
+    const outcome = request.catch((error) => error)
+
+    lease.release()
+    const draining = cluster.coordinatorRegistry.draining.get(binding.transport)
+    expect(await settlesSoon(draining)).toBe(false)
+
+    fence.close(left)
+    expect(await call).toBe(left)
+    expect(await settlesSoon(draining)).toBe(true)
+    expect(await outcome).toBeInstanceOf(KafkaJSConnectionError)
+    expect(binding.transport.broker.isConnected()).toBe(false)
+  })
+
+  test('a call that observes its reply is still answered after its fence closed, and the close waits for it', async () => {
+    const { cluster, schedule, lease } = await connected()
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const fence = new Generation()
+    const commit = cluster.sendToCoordinator(lease, commitOn, { fence, replyFence: null })
+    await held.arrived()
+
+    fence.close(new Error('the close was forced'))
+    const closing = cluster.disconnect()
+    expect(await settlesSoon(commit)).toBe(false)
+    expect(await settlesSoon(closing)).toBe(false)
+
+    held.release()
+    await expect(commit).resolves.toMatchObject({ responses: [{ topic: 'topic-a' }] })
+    await closing
+  })
+
+  test('a shorter disconnect bound ends the wait for a call a caller still waits for', async () => {
+    const { cluster, schedule, lease, binding } = await connected()
+    const held = schedule.hold({ api: 'Heartbeat' })
+    const heartbeat = cluster.sendToCoordinator(lease, heartbeatOn).catch((error) => error)
+    await held.arrived()
+
+    lease.release()
+    expect(await settlesSoon(cluster.coordinatorRegistry.draining.get(binding.transport))).toBe(
+      false
+    )
+    await cluster.disconnect({ drainTimeout: 0 })
+
+    expect(await heartbeat).toBeInstanceOf(KafkaJSConnectionError)
+    expect(binding.transport.broker.isConnected()).toBe(false)
+  })
+
+  test('a disconnect without a time bound waits for a call a caller still waits for until it settles', async () => {
+    const { cluster, schedule, lease, binding } = await connected()
+    const held = schedule.hold({ api: 'Heartbeat' })
+    const heartbeat = cluster.sendToCoordinator(lease, heartbeatOn)
+    await held.arrived()
+
+    const closing = cluster.disconnect({ drainTimeout: Infinity })
+    expect(await settlesSoon(closing)).toBe(false)
+    expect(binding.transport.broker.isConnected()).toBe(true)
+
+    held.release()
+    await expect(heartbeat).resolves.toBeDefined()
+    await closing
+    expect(binding.transport.broker.isConnected()).toBe(false)
+  })
+
+  describe('a shorter disconnect bound given after the wait began', () => {
+    const FIRST_BOUND = 30000
+    const LATER_MS = 25000
+
+    afterEach(() => jest.useRealTimers())
+
+    /**
+     * A heartbeat a caller waits for, parked on a transport whose first close, with a bound of
+     * `FIRST_BOUND`, began `LATER_MS` ago.
+     */
+    const parkedFor25s = async () => {
+      const { cluster, schedule, lease, binding } = await connected()
+      const held = schedule.hold({ api: 'Heartbeat' })
+      const heartbeat = cluster.sendToCoordinator(lease, heartbeatOn).catch((error) => error)
+      await held.arrived()
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const first = cluster.disconnect({ drainTimeout: FIRST_BOUND })
+      await jest.advanceTimersByTimeAsync(LATER_MS)
+      expect(await settlesSoon(first)).toBe(false)
+      return { cluster, held, heartbeat, binding, first }
+    }
+
+    test('counts from that disconnect and never ends the wait before the earlier deadline', async () => {
+      const { cluster, held, heartbeat, binding, first } = await parkedFor25s()
+
+      const later = cluster.disconnect({ drainTimeout: 10000 })
+      await jest.advanceTimersByTimeAsync(3000)
+      expect(await settlesSoon(later)).toBe(false)
+      expect(binding.transport.broker.isConnected()).toBe(true)
+
+      held.release()
+      expect(await heartbeat).not.toBeInstanceOf(Error)
+      await Promise.all([first, later])
+      expect(binding.transport.broker.isConnected()).toBe(false)
+    })
+
+    test('closes the transport once it has passed, when that comes before the earlier deadline', async () => {
+      const { cluster, heartbeat, binding, first } = await parkedFor25s()
+
+      const later = cluster.disconnect({ drainTimeout: 3000 })
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(await settlesSoon(later)).toBe(false)
+      expect(binding.transport.broker.isConnected()).toBe(true)
+
+      await jest.advanceTimersByTimeAsync(1100)
+      await Promise.all([first, later])
+      expect(await heartbeat).toBeInstanceOf(KafkaJSConnectionError)
+      expect(binding.transport.broker.isConnected()).toBe(false)
+    })
   })
 })

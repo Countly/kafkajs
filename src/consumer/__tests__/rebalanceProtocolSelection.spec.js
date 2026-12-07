@@ -5,6 +5,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { MemberMetadata } = require('../assignerProtocol')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const assigner = (name, supportedProtocols, extra = {}) => ({
   name,
@@ -98,7 +99,7 @@ describe('Consumer > rebalance protocol selection', () => {
 describe('Consumer > JoinGroup protocol entry list', () => {
   const build = (assigners, mode) =>
     new ClassicGroupProtocol({
-      cluster: { findGroupCoordinator: async () => coordinator },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => coordinator }),
       groupId: 'entries-group',
       groupInstanceId: null,
       sessionTimeout: 30000,
@@ -240,7 +241,6 @@ describe('Consumer > onAssignment', () => {
     protocol.generationId = 4
     protocol.groupProtocol = 'with'
     protocol.memberId = 'm1'
-    protocol.coordinator = { leaveGroup: async () => {}, isConnected: () => true }
 
     protocol.notifyAssignment({
       partitions: [{ topic: 't', partitions: [0] }],
