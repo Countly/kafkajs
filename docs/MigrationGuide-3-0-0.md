@@ -1640,7 +1640,19 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   kafkajs 2.2.4 emptied its broker list on such an answer, which closed every broker connection.
   A reconnect or rebootstrap reads `brokers` again and dials the next seed in turn. *What to do:*
   nothing, unless a firewall allows only the seed address: every advertised broker address must
-  be reachable.
+  be reachable. With client telemetry on (`enableMetricsPush`, the default), `connect()` is
+  followed, with no application traffic, by one Metadata request that names no topic (so no topic is
+  read or cached), after which the bootstrap connection closes and one listed broker is dialled for
+  telemetry. If that read lists no broker yet, telemetry tries again on its own backoff; a dial it
+  abandons never closes the broker's connection, since the application's requests share it.
+
+- **A consumer's subscription check and its group leader's topic read retry like every other
+  discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every
+  attempt, so one dead broker used up the whole retry budget, and these reads did not wait for
+  `bootstrapResolveTimeout`. Now they wait for the bootstrap addresses to resolve, make one pass
+  over the listed brokers in shuffled order (or over the next seed while none is listed) per
+  attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
+  read also ends at the join deadline. *What to do:* nothing.
 
 - **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
   its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata
