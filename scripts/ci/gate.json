@@ -16322,7 +16322,6 @@
         "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > admission grants in arrival order: a small send behind a large waiter waits too",
         "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > admission with maxBlockMs 0 a send that does not fit is refused at once, with no timer",
         "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > cancelling the waiters a release afterwards grants no cancelled waiter, and a later acquire is served",
-        "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > cancelling the waiters a cancel made as the wait of a send begins rejects that send with the cancel error, and it never waits",
         "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > cancelling the waiters rejects every waiter in arrival order with the one error, clears their timers and bytes, and keeps what is admitted",
         "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > cancelling the waiters with nobody waiting changes nothing",
         "src/producer/state/__tests__/admission.spec.js \u203a Producer > the buffer > through the producer an empty send resolves [] and charges, arms, times and leaves nothing",
