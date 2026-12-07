@@ -58,6 +58,7 @@ const run = (overrides = {}) => ({
   status: 'completed',
   conclusion: 'success',
   created_at: '2026-11-10T10:00:00Z',
+  run_attempt: 1,
   ...overrides,
 })
 const runs = (count, overrides) => Array.from({ length: count }, () => run(overrides))
@@ -361,7 +362,7 @@ describe('verifyRelease', () => {
     )
   })
 
-  describe('rule 4: ci.yml and gate.yml push runs', () => {
+  describe('rule 4: ci.yml, gate.yml and decoder-drift.yml push runs', () => {
     test.each(['ci.yml', 'gate.yml', 'decoder-drift.yml'])(
       'rejects a missing %s run',
       async (workflow) => {
@@ -382,6 +383,20 @@ describe('verifyRelease', () => {
         new RegExp(`decoder-drift\\.yml run ${red.id} is completed/failure`)
       )
       await expectRule(verifyWith({ 'decoder-drift.yml': [dispatched] }), 4, /decoder-drift\.yml/)
+    })
+
+    test('rejects a decoder-drift.yml push run that is green only after a rerun', async () => {
+      const rerun = at(11, { run_attempt: 2 })
+      await expectRule(
+        verifyWith({ 'decoder-drift.yml': [rerun] }),
+        4,
+        new RegExp(`decoder-drift\\.yml run ${rerun.id} is attempt 2`)
+      )
+      const reruns = {
+        'ci.yml': [at(11, { run_attempt: 2 })],
+        'gate.yml': [at(11, { run_attempt: 3 })],
+      }
+      await expect(verifyWith(reruns)).resolves.toBeDefined()
     })
 
     test('rejects a dispatch-only success', async () => {

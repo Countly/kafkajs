@@ -20,6 +20,7 @@ const path = require('node:path')
  * @property {string} status
  * @property {string|null} conclusion
  * @property {string} created_at ISO 8601 timestamp
+ * @property {number} run_attempt 1 for the first attempt, higher after a rerun
  */
 
 /**
@@ -59,8 +60,9 @@ const MAX_PAGES = 10
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9a-zA-Z.-]+)?$/
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/
 const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/
-/** `decoder-drift.yml` compares the decoder rows with the fixed release baseline. */
 const PUSH_WORKFLOWS = ['ci.yml', 'gate.yml', 'decoder-drift.yml']
+/** Push workflows whose run must be green on its first attempt: a noisy measurement is not rerun until green. */
+const FIRST_ATTEMPT_WORKFLOWS = ['decoder-drift.yml']
 const MAIN_NAME = '@countly/kafkajs'
 const OTEL_NAME = '@countly/opentelemetry-instrumentation-kafkajs'
 /** The only tag whose release run publishes the OTel package. */
@@ -176,8 +178,8 @@ const succeeded = (run) => run.status === 'completed' && run.conclusion === 'suc
 /**
  * Checks, in order, that a tag may be released: it is `v` + the package version (1), its commit is on
  * master (2), the changelog has the version's heading (3), the newest push run on master of `ci.yml`,
- * `gate.yml` and `decoder-drift.yml` for that commit succeeded (4), and some `weekly.yml` run for that
- * commit succeeded (5).
+ * `gate.yml` and `decoder-drift.yml` for that commit succeeded (4; the drift run on its first attempt,
+ * never after a rerun), and some `weekly.yml` run for that commit succeeded (5).
  * Dispatch and pull-request runs never count for rules 4 and 5's push workflows.
  * @param {object} input
  * @param {string} input.tag for example `v3.0.0-rc.1`
@@ -207,6 +209,12 @@ const verifyRelease = async ({ tag, sha, packageJson, changelog, isOnMaster, lis
       fail(
         4,
         `the newest ${workflow} run ${newest.id} is ${newest.status}/${newest.conclusion}, not completed/success`
+      )
+    }
+    if (FIRST_ATTEMPT_WORKFLOWS.includes(workflow) && newest.run_attempt !== 1) {
+      fail(
+        4,
+        `the ${workflow} run ${newest.id} is attempt ${newest.run_attempt}; a rerun does not count`
       )
     }
   }

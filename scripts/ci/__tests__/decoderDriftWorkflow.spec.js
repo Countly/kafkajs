@@ -20,7 +20,7 @@ describe('decoder release-drift workflow', () => {
     expect(workflow.permissions).toEqual({ contents: 'read' })
   })
 
-  test('queues instead of cancelling, with one group per pushed commit', () => {
+  test('runs pushes in parallel, one group per pushed commit, and never cancels a run', () => {
     expect(workflow.concurrency['cancel-in-progress']).toBe(false)
     for (const key of ['github.ref', 'github.sha', 'inputs.baseline'])
       expect(workflow.concurrency.group).toContain(expr(key))

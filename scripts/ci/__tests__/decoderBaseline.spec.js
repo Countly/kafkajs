@@ -1,7 +1,8 @@
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { chooseBaseline, main } = require('../decoderBaseline')
+const yaml = require('js-yaml')
+const { chooseBaseline, main, BASE_BRANCHES } = require('../decoderBaseline')
 
 const root = path.join(__dirname, '..', '..', '..')
 const gateText = fs.readFileSync(path.join(__dirname, '..', 'gate.json'), 'utf8')
@@ -62,6 +63,51 @@ describe('scripts > ci > decoderBaseline', () => {
     })
     expect(chooseBaseline({ role: 'pr', env, exec, gate })).toEqual({ role: 'pr', baseline: BASE })
     expect(exec.calls).toContain('git merge-base HEAD origin/p11/int')
+  })
+
+  describe('a dispatch with no pull request to judge', () => {
+    const repo = 'owner/repo'
+    const prList = (ref) =>
+      `gh pr list --repo ${repo} --head ${ref} --state open --json baseRefName --jq .[0].baseRefName // empty`
+    const dispatch = (ref) => ({
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_REF_NAME: ref,
+      GITHUB_REPOSITORY: repo,
+    })
+
+    test('on a branch without an open pull request is refused, not compared with its parent', () => {
+      const exec = fakeExec({ [prList('feature')]: '\n' })
+      expect(() => chooseBaseline({ role: 'pr', env: dispatch('feature'), exec, gate })).toThrow(
+        /feature has no open pull request.*decoder-drift workflow/
+      )
+      expect(exec.calls).toEqual([prList('feature')])
+    })
+
+    test.each(BASE_BRANCHES)('on the base branch %s is refused before any lookup', (branch) => {
+      const exec = fakeExec({})
+      expect(() => chooseBaseline({ role: 'pr', env: dispatch(branch), exec, gate })).toThrow(
+        new RegExp(`${branch} is a base branch.*decoder-drift workflow`)
+      )
+      expect(exec.calls).toEqual([])
+    })
+
+    test('whose pull request holds no commit beyond its base is refused', () => {
+      const exec = fakeExec({
+        [prList('feature')]: 'p11/int\n',
+        'git merge-base HEAD origin/p11/int': `${HEAD}\n`,
+        'git rev-parse HEAD': `${HEAD}\n`,
+      })
+      expect(() => chooseBaseline({ role: 'pr', env: dispatch('feature'), exec, gate })).toThrow(
+        /no commit beyond origin\/p11\/int/
+      )
+    })
+
+    test('the refused base branches are the push branches of the drift workflow', () => {
+      const workflow = yaml.load(
+        fs.readFileSync(path.join(root, '.github', 'workflows', 'decoder-drift.yml'), 'utf8')
+      )
+      expect(BASE_BRANCHES).toEqual(workflow.on.push.branches)
+    })
   })
 
   test('a push has no pull request base', () => {
