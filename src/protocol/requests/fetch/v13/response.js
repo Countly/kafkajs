@@ -1,5 +1,6 @@
 const Decoder = require('../../../decoder')
-const { buildDecodePartition } = require('../v12/response')
+const { decodePartition } = require('../v12/response')
+const AnswerRecords = require('../answerRecords')
 const { parse } = require('../v12/parse')
 const decoderCache = require('../decoderCache')
 
@@ -12,25 +13,24 @@ const decoderCache = require('../decoderCache')
  * @see clients/src/main/resources/common/message/FetchResponse.json (Apache Kafka 4.3.1)
  */
 const buildDecode = (options) => {
-  const decodePartition = buildDecodePartition(options)
-
-  const decodeResponse = async (decoder) => {
+  const decodeResponse = async (decoder, answer) => {
     const topicId = decoder.readUuid()
+    answer.topic = topicId
     const partitions = Decoder.requireArray(
-      await decoder.readUVarIntArrayAsync(decodePartition),
+      await decoder.readUVarIntArrayAsync(decodePartition, answer),
       'FetchResponse.Responses.Partitions'
     )
     decoder.readTaggedFields()
     return { topicId, partitions }
   }
 
-  return async (rawData) => {
+  return async (rawData, turn = null) => {
     const decoder = new Decoder(rawData)
     const clientSideThrottleTime = decoder.readInt32()
     const errorCode = decoder.readInt16()
     const sessionId = decoder.readInt32()
     const responses = Decoder.requireArray(
-      await decoder.readUVarIntArrayAsync(decodeResponse),
+      await decoder.readUVarIntArrayAsync(decodeResponse, new AnswerRecords(options, turn, true)),
       'FetchResponse.Responses'
     )
     decoder.readTaggedFields()
@@ -43,11 +43,15 @@ const buildDecode = (options) => {
 const decoderFor = decoderCache(buildDecode)
 
 /**
+ * Decodes one answer; all its compressed batches share one decompression budget (see
+ * {@link AnswerRecords}).
  * @param {Buffer} rawData
  * @param {{ checkCrcs?: boolean, maxDecompressedBatchBytes?: number }} [options]
+ * @param {{ topic: string, partition: number }|null} [turn] the partition, by topic id, whose
+ *   first compressed batch gets the full `maxDecompressedBatchBytes` whatever the answer has left
  * @returns {Promise<object>}
  */
-const decode = (rawData, options = {}) => decoderFor(options)(rawData)
+const decode = (rawData, options = {}, turn = null) => decoderFor(options)(rawData, turn)
 
 module.exports = {
   decode,

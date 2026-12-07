@@ -1,4 +1,6 @@
+const zlib = require('zlib')
 const { KafkaJSCorruptRecordError } = require('../../errors')
+const gzipCodec = require('../../protocol/message/compression/gzip')
 const RecordBatchDecoder = require('../../protocol/recordBatch/v0/decoder')
 const {
   batch: recordBatch,
@@ -431,5 +433,301 @@ describe('Consumer > a batch past the header ceiling', () => {
 
     expect(harness.fetchRequestPartitions()).toEqual([1])
     expect(events).toHaveLength(1)
+  })
+})
+
+describe('Consumer > one decompression budget per Fetch answer', () => {
+  const VALUE_BYTES = 4096
+  /** The decompressed size of a batch of {@link valueBatch} with the default value size. */
+  const RECORD_BYTES = record({ value: Buffer.alloc(VALUE_BYTES, 'a') }).length
+  /** Room for two default batches and half of a third. */
+  const TWO_AND_A_HALF = 2 * RECORD_BYTES + Math.floor(RECORD_BYTES / 2)
+
+  /** One gzip batch at `offset` of one record whose value is `size` bytes of `a`. */
+  const valueBatch = (offset, size = VALUE_BYTES) =>
+    recordBatch({
+      baseOffset: BigInt(offset),
+      attributes: 1,
+      records: [zlib.gzipSync(record({ value: Buffer.alloc(size, 'a') }))],
+      count: 1,
+    })
+
+  /** An answer at `apiVersion` from `[partition, batches]` pairs, in that order. */
+  const answer = (blocks, apiVersion = 12) =>
+    fetchResponse(
+      blocks.map(([partition, batches]) => ({
+        partition,
+        errorCode: 0,
+        records: Buffer.concat(batches),
+      })),
+      { apiVersion }
+    )
+
+  const fetchOf = (partitions, extra) => ({
+    topics: [
+      {
+        topic: TOPIC,
+        partitions: partitions.map((partition) => ({
+          partition,
+          fetchOffset: '0',
+          maxBytes: 1048576,
+        })),
+      },
+    ],
+    maxVersion: 12,
+    ...extra,
+  })
+
+  /** The decoded partitions of one answer, after a Fetch of `partitions` with `extra` fields. */
+  const decoded = async (blocks, partitions, extra, { apiVersion = 12 } = {}) => {
+    const harness = await createFetchGroup({ partitions, fetchMaxVersion: apiVersion })
+    harness.setResponse(answer(blocks, apiVersion))
+    const { responses } = await harness.broker.fetch(fetchOf(partitions, extra))
+    return responses[0].partitions
+  }
+
+  let decompress
+
+  beforeEach(() => {
+    decompress = jest.spyOn(gzipCodec, 'decompress')
+  })
+
+  afterEach(() => {
+    decompress.mockRestore()
+  })
+
+  test('stops a partition at the batch that would exceed the budget, with no marker', async () => {
+    const [partition] = await decoded(
+      [[0, [0, 1, 2, 3].map((offset) => valueBatch(offset))]],
+      [0],
+      { maxDecompressedBatchBytes: TWO_AND_A_HALF }
+    )
+
+    expect(offsetsOf(partition)).toEqual(['0', '1'])
+    expect(partition.deferred).toBe(true)
+    expect(partition.nextBatchOffset).toBe('2')
+    expect(partition).not.toHaveProperty('corruption')
+  })
+
+  test('shares the budget across partitions', async () => {
+    const partitions = await decoded(
+      [0, 1, 2, 3].map((partition) => [partition, [valueBatch(0)]]),
+      [0, 1, 2, 3],
+      { maxDecompressedBatchBytes: TWO_AND_A_HALF }
+    )
+
+    expect(partitions.map(offsetsOf)).toEqual([['0'], ['0'], [], []])
+    expect(partitions.map(({ deferred }) => deferred === true)).toEqual([false, false, true, true])
+    expect(partitions.every((partition) => !('corruption' in partition))).toBe(true)
+  })
+
+  test('defers at an exact zero remainder without calling the codec, in one partition', async () => {
+    const [partition] = await decoded([[0, [0, 1, 2].map((offset) => valueBatch(offset))]], [0], {
+      maxDecompressedBatchBytes: 2 * RECORD_BYTES,
+    })
+
+    expect(offsetsOf(partition)).toEqual(['0', '1'])
+    expect(partition.deferred).toBe(true)
+    expect(partition).not.toHaveProperty('corruption')
+    expect(decompress).toHaveBeenCalledTimes(2)
+  })
+
+  test('defers at an exact zero remainder without calling the codec, across two partitions', async () => {
+    const [first, second] = await decoded(
+      [
+        [0, [valueBatch(0), valueBatch(1)]],
+        [1, [valueBatch(0)]],
+      ],
+      [0, 1],
+      { maxDecompressedBatchBytes: 2 * RECORD_BYTES }
+    )
+
+    expect(offsetsOf(first)).toEqual(['0', '1'])
+    expect(first).not.toHaveProperty('deferred')
+    expect(offsetsOf(second)).toEqual([])
+    expect(second.deferred).toBe(true)
+    expect(second).not.toHaveProperty('corruption')
+    expect(decompress).toHaveBeenCalledTimes(2)
+  })
+
+  test('builds the budget from the default limit when the request names none', async () => {
+    const [partition] = await decoded([[0, [0, 1, 2, 3].map((offset) => valueBatch(offset))]], [0])
+
+    expect(offsetsOf(partition)).toEqual(['0', '1', '2', '3'])
+    expect(partition).not.toHaveProperty('deferred')
+    expect(partition).not.toHaveProperty('corruption')
+  })
+
+  test('lets the first compressed batch use the whole limit', async () => {
+    const [partition] = await decoded([[0, [valueBatch(0)]]], [0], {
+      maxDecompressedBatchBytes: RECORD_BYTES,
+    })
+
+    expect(offsetsOf(partition)).toEqual(['0'])
+    expect(partition).not.toHaveProperty('deferred')
+  })
+
+  test.each([12, 18])(
+    'gives the turn partition its first batch at the full limit, at Fetch v%d',
+    async (apiVersion) => {
+      const blocks = [
+        [0, [valueBatch(0), valueBatch(1)]],
+        [1, [valueBatch(0), valueBatch(1)]],
+      ]
+      const byId = { maxVersion: apiVersion, topicIds: new Map([[TOPIC, TOPIC_ID]]) }
+      const extra = {
+        maxDecompressedBatchBytes: 2 * RECORD_BYTES,
+        ...(apiVersion >= 13 ? byId : {}),
+      }
+
+      const plain = await decoded(blocks, [0, 1], extra, { apiVersion })
+      const turned = await decoded(
+        blocks,
+        [0, 1],
+        { ...extra, expansionTurn: { topic: TOPIC, partition: 1 } },
+        { apiVersion }
+      )
+
+      expect(offsetsOf(plain[1])).toEqual([])
+      expect(plain[1].deferred).toBe(true)
+      expect(offsetsOf(turned[0])).toEqual(['0', '1'])
+      expect(offsetsOf(turned[1])).toEqual(['0'])
+      expect(turned[1].deferred).toBe(true)
+    }
+  )
+
+  test('halts a turn batch above the limit with decompressed-size instead of deferring it', async () => {
+    const [, partition] = await decoded(
+      [
+        [0, [valueBatch(0)]],
+        [1, [valueBatch(0, 3 * VALUE_BYTES)]],
+      ],
+      [0, 1],
+      {
+        maxDecompressedBatchBytes: RECORD_BYTES + VALUE_BYTES,
+        expansionTurn: { topic: TOPIC, partition: 1 },
+      }
+    )
+
+    expect(offsetsOf(partition)).toEqual([])
+    expect(partition).not.toHaveProperty('deferred')
+    expect(partition.corruption).toMatchObject({ reason: 'decompressed-size', offset: '0' })
+    expect(partition.corruption.error).toMatchObject({ limit: RECORD_BYTES + VALUE_BYTES })
+  })
+
+  describe('in the consumer group', () => {
+    const BOUND = 16 * VALUE_BYTES
+    /** Partition 0 sends nearly the whole bound in every answer. */
+    const SUSTAINED_BYTES = BOUND - VALUE_BYTES / 2
+
+    /** A v12 answer from `[partition, batches]` pairs; with sessions it keeps session 7. */
+    const answerWith = (blocks, sessions) =>
+      fetchResponse(
+        blocks.map(([partition, batches]) => ({
+          partition,
+          errorCode: 0,
+          records: Buffer.concat(batches),
+        })),
+        { apiVersion: 12, sessionId: sessions ? 7 : 0 }
+      )
+
+    /**
+     * Answers each Fetch with both partitions from offset 0: partition 0 nearly fills the budget,
+     * partition 1 holds one batch of `held` value bytes.
+     * @param {number} held
+     * @param {boolean} sessions whether the answer opens and keeps a Fetch session
+     */
+    const sustained = (held, sessions) =>
+      answerWith(
+        [
+          [0, [valueBatch(0, SUSTAINED_BYTES)]],
+          [1, [valueBatch(0, held)]],
+        ],
+        sessions
+      )
+
+    const groupWith = async (held, sessions) => {
+      const harness = await createFetchGroup({
+        partitions: [0, 1],
+        fetchMaxVersion: 12,
+        maxDecompressedBatchBytes: BOUND,
+        fetchSessions: sessions,
+      })
+      harness.setResponse(sustained(held, sessions))
+      const fetch = jest.spyOn(harness.broker, 'fetch')
+      const events = []
+      harness.group.instrumentationEmitter.addListener('consumer.partition_halted', (event) =>
+        events.push(event)
+      )
+      return { harness, fetch, events }
+    }
+
+    const offsetsAt = (fetched, partition) =>
+      fetched.find((batch) => batch.partition === partition).messages.map(({ offset }) => offset)
+
+    test.each([false, true])(
+      'names a deferred partition as the next Fetch turn and delivers it under sustained traffic, with fetch sessions %s',
+      async (sessions) => {
+        const { harness, fetch } = await groupWith(2 * VALUE_BYTES, sessions)
+
+        const first = await harness.group.fetch(NODE_ID)
+        const second = await harness.group.fetch(NODE_ID)
+
+        expect(fetch).toHaveBeenCalledTimes(2)
+        expect(fetch.mock.calls[0][0].expansionTurn).toBeNull()
+        expect(fetch.mock.calls[1][0].expansionTurn).toEqual({ topic: TOPIC, partition: 1 })
+        expect(offsetsAt(first, 0)).toEqual(['0'])
+        expect(offsetsAt(first, 1)).toEqual([])
+        expect(first.find((batch) => batch.partition === 1).isEmptyDueToFiltering()).toBe(false)
+        expect(offsetsAt(second, 0)).toEqual(['0'])
+        expect(offsetsAt(second, 1)).toEqual(['0'])
+        expect(harness.group.deferredPartitions.size).toBe(0)
+      }
+    )
+
+    test('halts a deferred batch above the limit on its turn, not deferring it again', async () => {
+      const { harness, fetch, events } = await groupWith(BOUND + 1, false)
+
+      await harness.group.fetch(NODE_ID)
+      const deferredAfterFirst = [...harness.group.deferredPartitions.keys()]
+      await harness.group.fetch(NODE_ID)
+
+      expect(deferredAfterFirst).toEqual([`${TOPIC}|1`])
+      expect(fetch.mock.calls[1][0].expansionTurn).toEqual({ topic: TOPIC, partition: 1 })
+      expect(events).toHaveLength(1)
+      expect(events[0].payload).toMatchObject({
+        topic: TOPIC,
+        partition: 1,
+        offset: '0',
+        reason: 'decompressed-size',
+        limit: BOUND,
+      })
+      expect(harness.group.deferredPartitions.size).toBe(0)
+    })
+
+    test('resumes a cut-short partition at the deferred batch once the delivered records resolve', async () => {
+      const harness = await createFetchGroup({
+        partitions: [0],
+        fetchMaxVersion: 12,
+        maxDecompressedBatchBytes: 2 * RECORD_BYTES,
+      })
+      harness.setResponse(() => {
+        const from = Number(harness.fetchRequestOffsets()[0])
+        return answerWith(
+          [[0, [0, 1, 2, 3].filter((offset) => offset >= from).map((o) => valueBatch(o))]],
+          false
+        )
+      })
+
+      const first = await harness.group.fetch(NODE_ID)
+      const [cut] = first
+      harness.group.resolveOffset({ topic: TOPIC, partition: 0, offset: cut.lastOffset() })
+      const second = await harness.group.fetch(NODE_ID)
+
+      expect(offsetsAt(first, 0)).toEqual(['0', '1'])
+      expect(cut.lastOffset()).toBe('1')
+      expect(harness.fetchRequestOffsets()).toEqual(['2'])
+      expect(offsetsAt(second, 0)).toEqual(['2', '3'])
+    })
   })
 })
