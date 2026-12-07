@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const { laneSelector } = require('../testLanes')
 
 const root = path.join(__dirname, '..', '..', '..')
 const gate = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'gate.json'), 'utf8'))
@@ -43,21 +44,6 @@ const HEAVY = [
   'scripts/soak/__tests__/originalSharePriming.spec.js',
 ]
 
-/**
- * @param {string} command a package script
- * @param {string} flag a Jest array option
- * @returns {RegExp[]} the quoted or bare values that follow the flag, up to the next option
- */
-const valuesOf = (command, flag) => {
-  const words = command.match(/'[^']*'|\S+/g).map((word) => word.replace(/^'|'$/g, ''))
-  const from = words.indexOf(flag)
-  if (from < 0) return []
-  const values = []
-  for (let at = from + 1; at < words.length && !words[at].startsWith('--'); at++)
-    values.push(new RegExp(words[at]))
-  return values
-}
-
 describe('exit gate manifest', () => {
   test('decoder performance uses three parallel capped partitions and a combined check with the original id', () => {
     const yaml = require('js-yaml')
@@ -69,6 +55,7 @@ describe('exit gate manifest', () => {
     expect(check.command).toMatch(/\|\| exit 1$/)
     const planStep = jobs.plan.steps.find(({ id }) => id === 'plan')
     expect(planStep.env.ONLY).toBe('$' + '{{ steps.scope.outputs.only }}')
+    expect(planStep.env.SKIP).toBe('$' + '{{ steps.scope.outputs.skip }}')
     const plan = planStep.run
     expect(plan).toContain('process.env.ONLY')
     expect(jobs.check.env).toMatchObject({
@@ -182,25 +169,23 @@ describe('exit gate manifest', () => {
     const filesOf = (check) => [...new Set(check.titles.map((title) => title.split(' › ')[0]))]
     const heavy = byId('unit-heavy')
     expect(heavy.jestScript).toBe('test:unit:heavy')
-    expect(scripts['test:unit:heavy']).toMatch(/^jest --runInBand /)
+    expect(scripts['test:unit:heavy']).toBe(
+      'KAFKAJS_TEST_LANE=heavy jest --runInBand --filter ./scripts/ci/laneFilter.js'
+    )
     expect(filesOf(heavy).sort()).toEqual(HEAVY)
-    const selected = valuesOf(scripts['test:unit:heavy'], '--testPathPatterns')
+    const unit = byId('unit')
+    expect(scripts[unit.jestScript]).toMatch(/^KAFKAJS_TEST_LANE=unit /)
+    const [inHeavy, inUnit] = ['heavy', 'unit'].map(laneSelector)
     for (const file of [
       ...HEAVY,
       'scripts/soak/__tests__/soak.spec.js',
       'scripts/soak/__tests__/sharePriming.spec.js',
     ])
-      expect([file, selected.some((pattern) => pattern.test(file))]).toEqual([
+      expect([file, inHeavy(file), inUnit(file)]).toEqual([
         file,
         HEAVY.includes(file),
+        !HEAVY.includes(file),
       ])
-
-    const unit = byId('unit')
-    const ignored = valuesOf(scripts[unit.jestScript], '--testPathIgnorePatterns')
-    expect(HEAVY.filter((file) => !ignored.some((pattern) => pattern.test(file)))).toEqual([])
-    expect(ignored.some((pattern) => pattern.test('scripts/soak/__tests__/soak.spec.js'))).toBe(
-      false
-    )
     expect(filesOf(unit).filter((file) => HEAVY.includes(file))).toEqual([])
 
     const frozen = byId('coverage-frozen')
@@ -224,13 +209,23 @@ describe('exit gate manifest', () => {
       repo = null
     })
 
+    /** A `gh` stand-in that logs its arguments and answers `pr list` with `$STUB_PR`. */
+    const FAKE_GH = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$GH_LOG"
+printf '%s' "$STUB_PR"
+`
+    /** The `gh` calls of the last `scope` run, one argument string each. */
+    let ghCalls
+
     /**
      * Runs the plan job's scope step in a repository whose last commit changes `files`.
      * @param {object} env event variables
      * @param {string[]} files paths the last commit adds
+     * @param {string} [pr] the number of the open pull request `gh pr list` finds, if any
      * @returns {object} the step outputs
      */
-    const scope = (env, files) => {
+    const scope = (env, files, pr = '') => {
+      if (repo) fs.rmSync(repo, { recursive: true, force: true })
       repo = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-scope-'))
       const git = (...args) =>
         execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
@@ -248,18 +243,28 @@ describe('exit gate manifest', () => {
       git('add', '.')
       git('commit', '--quiet', '-m', 'change')
       const output = path.join(repo, 'output')
+      const bin = path.join(repo, '.bin')
+      const log = path.join(repo, 'gh.log')
+      fs.mkdirSync(bin)
+      fs.writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 })
+      fs.writeFileSync(log, '')
       const step = jobs.plan.steps.find(({ id }) => id === 'scope')
       execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
         cwd: repo,
         env: {
-          PATH: process.env.PATH,
+          PATH: `${bin}:${process.env.PATH}`,
           HOME: process.env.HOME,
           GITHUB_OUTPUT: output,
+          GITHUB_REPOSITORY: 'owner/repo',
+          GITHUB_REF_TYPE: 'branch',
+          GH_LOG: log,
+          STUB_PR: pr,
           DRAFT: 'false',
           ONLY_INPUT: '',
           ...env,
         },
       })
+      ghCalls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean)
       return Object.fromEntries(
         fs
           .readFileSync(output, 'utf8')
@@ -277,6 +282,7 @@ describe('exit gate manifest', () => {
     ])('a draft pull request that changes %s runs coverage-frozen alone', (file) => {
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, [file])).toEqual({
         only: 'coverage-frozen',
+        skip: '',
         run: 'true',
         telemetry: 'false',
       })
@@ -286,25 +292,129 @@ describe('exit gate manifest', () => {
       const files = ['docs/Testing.md', 'scripts/ci/x.js']
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, files)).toEqual({
         only: 'coverage-frozen',
+        skip: '',
         run: 'false',
         telemetry: 'false',
       })
     })
 
-    test('a ready pull request and a push to master run every check, a push elsewhere coverage-frozen alone', () => {
-      const full = { only: '', run: 'true', telemetry: 'true' }
+    test('a ready pull request runs every check, a push to master every check but the decoder rows, a push elsewhere coverage-frozen and the coordinator cache check', () => {
+      const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request' }, ['docs/x.md'])).toEqual(full)
       expect(
         scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'master' }, ['docs/x.md'])
-      ).toEqual(full)
-      expect(scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'next' }, ['docs/x.md'])).toEqual({
-        only: 'coverage-frozen',
+      ).toEqual({ ...full, skip: 'decoder-count-performance' })
+      const pushed = scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'p11/int' }, ['docs/x.md'])
+      expect(pushed).toEqual({
+        only: 'coverage-frozen,e2e-consumer-protocol-states',
+        skip: 'decoder-count-performance',
         run: 'true',
         telemetry: 'false',
       })
+      const coordinator = gate.checks.find(({ id }) => id === 'e2e-consumer-protocol-states')
+      expect(coordinator.compose).toBe('testHelpers/consumerGroupStates/compose.yml')
       expect(
         scope({ GITHUB_EVENT_NAME: 'workflow_dispatch', ONLY_INPUT: 'unit' }, ['docs/x.md'])
-      ).toEqual({ only: 'unit', run: 'true', telemetry: 'true' })
+      ).toEqual({ only: 'unit', skip: '', run: 'true', telemetry: 'true' })
+    })
+
+    test('a full dispatch on a base branch or a tag leaves the decoder rows to the drift workflow', () => {
+      const full = { only: '', skip: 'decoder-count-performance', run: 'true', telemetry: 'true' }
+      const refs = [
+        ['branch', 'master'],
+        ['branch', 'p11/int'],
+        ['tag', 'v3.0.0-rc.1'],
+      ]
+      for (const [type, name] of refs) {
+        const dispatch = {
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          GITHUB_REF_TYPE: type,
+          GITHUB_REF_NAME: name,
+        }
+        expect(scope(dispatch, ['docs/x.md'], '12')).toEqual(full)
+        expect(ghCalls).toEqual([])
+        expect(scope({ ...dispatch, ONLY_INPUT: ' , ' }, ['docs/x.md'])).toEqual({
+          ...full,
+          only: ' , ',
+        })
+        expect(scope({ ...dispatch, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
+          ...full,
+          only: 'unit',
+          skip: '',
+        })
+      }
+    })
+
+    test('a full dispatch on a branch plans the decoder rows only when it has an open pull request', () => {
+      const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
+      const feature = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_NAME: 'feature' }
+      expect(scope(feature, ['docs/x.md'], '12')).toEqual(full)
+      expect(ghCalls).toEqual([
+        expect.stringMatching(/^pr list --repo owner\/repo --head feature --state open /),
+      ])
+      expect(scope(feature, ['docs/x.md'])).toEqual({
+        ...full,
+        skip: 'decoder-count-performance',
+      })
+      expect(scope({ ...feature, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
+        ...full,
+        only: 'unit',
+      })
+      expect(ghCalls).toEqual([])
+    })
+
+    test('the scope step reads pull requests with a token that may', () => {
+      const step = jobs.plan.steps.find(({ id }) => id === 'scope')
+      expect(step.env.GH_TOKEN).toBe('$' + '{{ github.token }}')
+      expect(jobs.plan.permissions).toEqual({ contents: 'read', 'pull-requests': 'read' })
+    })
+
+    test('a dispatch is named by its selection, so a full run reads as "Exit gate: full"', () => {
+      const { FULL_GATE_TITLE } = require('../../release/verify')
+      expect(FULL_GATE_TITLE).toBe('Exit gate: full')
+      expect(yaml.load(workflow)['run-name']).toBe(
+        '$' +
+          "{{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}"
+      )
+    })
+
+    test('a push plans no decoder rows, and a pull request or dispatch compares them with its own base', () => {
+      const vm = require('vm')
+      const plan = jobs.plan.steps.find(({ id }) => id === 'plan').run
+      const planned = (env) => {
+        let output = ''
+        vm.runInNewContext(plan.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1], {
+          process: { env: { ...env, GITHUB_OUTPUT: 'output' } },
+          require: () => ({
+            readFileSync: () => JSON.stringify(gate),
+            appendFileSync: (_file, text) => {
+              output += text
+            },
+          }),
+        })
+        const line = (key) => output.split('\n').find((text) => text.startsWith(`${key}=`))
+        const ids = JSON.parse(line('matrix').slice('matrix='.length)).include.map(({ id }) => id)
+        return { decoder: line('decoder'), ids }
+      }
+      const pushed = planned({ ONLY: '', SKIP: 'decoder-count-performance' })
+      expect(pushed.decoder).toBe('decoder=false')
+      expect(pushed.ids.filter((id) => id.startsWith('decoder-'))).toEqual([])
+      expect(pushed.ids).toContain('coverage-frozen')
+      const ready = planned({ ONLY: '', SKIP: '' })
+      expect(ready.decoder).toBe('decoder=true')
+      expect(ready.ids.length).toBe(pushed.ids.length + 3)
+      expect(() => planned({ ONLY: '', SKIP: 'no-such-check' })).toThrow('Unknown check')
+
+      const steps = jobs.check.steps
+      const choose = steps.find(({ name }) => name === 'Choose the decoder baseline')
+      expect(choose).toMatchObject({
+        if: "matrix.checkId == 'decoder-count-performance'",
+        env: { GH_TOKEN: '$' + '{{ github.token }}' },
+        run: 'node scripts/ci/decoderBaseline.js pr',
+      })
+      expect(steps.indexOf(choose)).toBeLessThan(steps.findIndex(({ id }) => id === 'run'))
+      const checkout = steps.find(({ uses }) => uses?.startsWith('actions/checkout'))
+      expect(checkout.with['fetch-depth']).toBe(0)
     })
 
     test('the jobs follow the scope, and a run without telemetry does not wait for it', () => {
@@ -376,13 +486,20 @@ describe('exit gate manifest', () => {
   })
 
   test('every expected title names an existing spec that its check selects', () => {
+    const { scripts } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
     for (const check of gate.checks) {
-      if (!check.jest || !check.titles) continue
-      const patterns = patternsOf(check)
-      for (const title of check.titles) {
-        const file = title.split(' › ')[0]
-        expect(fs.existsSync(path.join(root, file))).toBe(true)
+      const lane = /^KAFKAJS_TEST_LANE=(\S+) /.exec(scripts[check.jestScript] ?? '')?.[1]
+      if (!check.titles || !(check.jest || lane)) continue
+      const patterns = check.jest ? patternsOf(check) : []
+      const selects = lane ? laneSelector(lane) : () => true
+      for (const file of new Set(check.titles.map((title) => title.split(' › ')[0]))) {
+        expect([check.id, file, fs.existsSync(path.join(root, file))]).toEqual([
+          check.id,
+          file,
+          true,
+        ])
         if (patterns.length) expect(patterns.some((pattern) => pattern.test(file))).toBe(true)
+        expect([check.id, file, selects(file)]).toEqual([check.id, file, true])
       }
     }
   })

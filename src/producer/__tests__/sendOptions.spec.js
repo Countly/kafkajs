@@ -4751,8 +4751,8 @@ describe('Producer > send options', () => {
         const own = producer.send({ topic: TOPIC, messages: [{ value: 'independent' }] })
         continueCodec()
 
-        const deliveries = await outcome(Promise.all([sent, committed, own]))
-        expect(deliveries.status).toBe('fulfilled')
+        const deliveries = await settled(Promise.all([sent, committed, own]))
+        expect(deliveries).toMatchObject({ status: 'fulfilled' })
         const refusals = await results
         expect(refusals).toHaveLength(11)
         for (const result of refusals) {
