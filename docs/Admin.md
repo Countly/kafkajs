@@ -1113,7 +1113,7 @@ try {
 }
 ```
 
-On brokers supporting DeleteGroups v3, each result includes `errorMessage: string | null`. Failed results in `KafkaJSDeleteGroupsError` retain the broker's per-group message. Older versions omit this optional field. The existing rejection and retry contracts are unchanged, except that a retry sends only the groups no coordinator has answered yet, so a group that was deleted is never sent again.
+On brokers supporting DeleteGroups v3, each result includes `errorMessage: string | null`. Failed results in `KafkaJSDeleteGroupsError` retain the broker's per-group message. Older versions omit this optional field. A retry sends only the groups no coordinator has settled yet, so a group that was deleted is never sent again. A group whose row says its coordinator did not handle it is sent again within the `retry` budget and the call's deadline: to the same coordinator for `COORDINATOR_LOAD_IN_PROGRESS` (14), to a newly looked-up one for `COORDINATOR_NOT_AVAILABLE` (15) and `NOT_COORDINATOR` (16). When the retries run out it is reported in `KafkaJSDeleteGroupsError` with its last row. A group id listed twice is sent once and has one row. An answer that leaves a sent group out, repeats one or names one that was not sent rejects with `KafkaJSInvariantViolation` and is not sent again.
 
 ## <a name="describe-share-groups"></a> Describe share groups
 

@@ -1375,7 +1375,7 @@ Group visibility and the admin client.
   `deleteOffsets` and `removeMembersFromConsumerGroup` send again a request the group coordinator
   answered with a top-level `COORDINATOR_LOAD_IN_PROGRESS`. Both stay within the `retry` budget and the call's
   deadline. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE` stay final for these calls, and a
-  loading coordinator stays final for `deleteGroups`, `alterShareGroupOffsets` and
+  loading coordinator stays final for `alterShareGroupOffsets` and
   `deleteShareGroupOffsets`, whose broker can report it after part of the change ran. Pre-write
   failures keep their existing retry policy; for `deleteTopics` that covers the metadata refresh
   and controller lookup before an ID resend too, where `NOT_CONTROLLER` and
@@ -1386,6 +1386,21 @@ Group visibility and the admin client.
   `deleteTopicRecords`); they no longer retry them. These methods and `deleteGroups` now report
   lost replies as `KafkaJSUnknownOutcomeError`. In 2.2.4, `deleteTopicRecords` could instead
   surface a `TypeError` after a lost reply.
+- **`deleteGroups` sends a group again when its row says the coordinator did not handle it.** A
+  group answered `COORDINATOR_LOAD_IN_PROGRESS` (14) is sent again to the same coordinator, and
+  one answered `COORDINATOR_NOT_AVAILABLE` (15) or `NOT_COORDINATOR` (16) to a newly looked-up
+  one, within the `retry` budget and the call's deadline. A group another row already settled is
+  never sent again. When the retries run out, the group is reported in `KafkaJSDeleteGroupsError`
+  with its last row. A group id listed twice is sent once and has one row. In kafkajs 2.2.4 such a
+  row failed the call at once, and a repeated id was sent, and answered, twice. *What to do:*
+  code that retried `deleteGroups` itself on these codes can stop.
+- **A per-item admin answer must have exactly one row per item sent.** `createTopics`,
+  `createPartitions`, `deleteTopics`, `deleteTopicRecords`, `alterPartitionReassignments`,
+  `deleteGroups` and `incrementalAlterConfigs` reject with `KafkaJSInvariantViolation`, and send
+  nothing again, when a broker's answer leaves a sent item out, answers one twice or answers one
+  that was not sent. kafkajs 2.2.4 read a missing row as success, and `incrementalAlterConfigs`
+  now never lets a second success row hide a failure. A correct broker always answers every item,
+  so *what to do:* nothing, unless a proxy rewrites answers.
 - **`deleteTopicRecords` retries connection errors before sending.** In 2.2.4 a connection error
   hit a `TypeError` in the method's own error handling and ended the call at once as
   `KafkaJSNonRetriableError`. A failure before a leader's request is written is now retried for

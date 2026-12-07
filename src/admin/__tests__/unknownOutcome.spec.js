@@ -90,6 +90,16 @@ it('a DeleteTopics quota refusal permits a resend only by the topic ids it refus
   expect(resendable(apiKeys.DeleteTopics, refusal(['a', 'id-t', 0], ['t', 'id-t', 89]))).toBeNull()
 })
 
+it('a DeleteGroups answer permits a resend only of the groups its coordinator did not handle', () => {
+  const rows = (...codes) => ({
+    results: codes.map(([groupId, errorCode]) => ({ groupId, errorCode })),
+  })
+  expect(
+    resendable(apiKeys.DeleteGroups, rows(['a', 0], ['b', 14], ['c', 15], ['d', 16], ['e', 69]))
+  ).toEqual(new Set(['"b"', '"c"', '"d"']))
+  expect(resendable(apiKeys.DeleteGroups, rows(['a', 0], ['e', 69]))).toBeNull()
+})
+
 it('validateOnly exempts a request only when its version encodes the flag', () => {
   for (const api of ['AlterConfigs', 'IncrementalAlterConfigs', 'AlterClientQuotas']) {
     expect(isMutation(apiKeys[api], 0, { validateOnly: true })).toBe(false)
