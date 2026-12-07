@@ -278,6 +278,7 @@ describe('Producer > send path edges', () => {
     })
 
     test('a pass whose metadata refresh outlives the producer lifecycle sends nothing more', async () => {
+      jest.useFakeTimers({ now: 0, ...FAKE_TIME })
       const generation = new Generation()
       const refreshed = deferred()
       const { sender, cluster, eosManager } = createSender({
@@ -296,7 +297,7 @@ describe('Producer > send path edges', () => {
       await until(() => cluster.refreshMetadata.mock.calls.length === 1)
       generation.close(new Error('The producer was closed'))
       refreshed.resolve()
-      await new Promise((resolve) => setTimeout(resolve, 50))
+      await jest.advanceTimersByTimeAsync(50)
 
       expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
       sender.forceClose()
@@ -427,7 +428,9 @@ describe('Producer > send path edges', () => {
         },
       })
 
-      const outcome = send(sender, [batch(0)], { acks: 1 }).catch((error) => error)
+      const refused = batch(0, { messages: [{ value: 'first' }, { value: 'second' }] })
+
+      const outcome = send(sender, [refused], { acks: 1 }).catch((error) => error)
       await jest.advanceTimersByTimeAsync(DELIVERY_TIMEOUT)
       const error = await outcome
       expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
@@ -436,6 +439,7 @@ describe('Producer > send path edges', () => {
       await jest.advanceTimersByTimeAsync(100)
 
       expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+      expect(refused.messages).toHaveLength(2)
     })
 
     test('late answers to settled batches apply best-effort routing and stop once the producer closes', async () => {

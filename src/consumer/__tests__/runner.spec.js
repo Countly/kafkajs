@@ -1950,11 +1950,14 @@ describe('Consumer > Runner', () => {
     it('a stop ignores the background round failing with the refusal the run ended on', async () => {
       runner.running = true
       runner.refusal.end(new Error('refused'))
-      jest.spyOn(runner.rebalanceCoordinator, 'idle').mockRejectedValueOnce(runner.refusal.error)
+      const idle = jest
+        .spyOn(runner.rebalanceCoordinator, 'idle')
+        .mockRejectedValueOnce(runner.refusal.error)
       const error = jest.spyOn(runner.logger, 'error')
 
       await runner.stop()
 
+      expect(idle).toHaveBeenCalledTimes(1)
       expect(error).not.toHaveBeenCalledWith(
         'Error while stopping the consumer group',
         expect.anything()

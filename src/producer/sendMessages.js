@@ -278,7 +278,7 @@ const rejectSettler = (settler, error, projected, settlement) => {
 }
 
 /**
- * Settles every caller of a batch with `error`, once, as `resolveBatch` does. Only a settlement
+ * Settles every caller of a batch with `error`, once (its settled check). Only a settlement
  * given the answer occurrence it settles with can give each accumulator send its own error,
  * carrying the records that send owns (see `Accumulator.projectionsFor`); every other settler, and
  * every settler of any other settlement, gets `error` itself.
@@ -1972,8 +1972,10 @@ class DrainLoop {
    * A batch the broker did not accept: the manager decides, and the loop acts on its verdict. A
    * re-send waits out its backoff in its queue, where a pass expires it once its deadline passes:
    * the deadline bounds every re-send, and no other failure. Its callers pass only a batch whose
-   * delivery has not settled, and the manager's verdict settles none. A re-sent batch keeps the answer's occurrence with its error, for a deadline that ends it; a batch that
-   * fails for good passes it on only when it rejects with the answer itself.
+   * delivery has not settled, and the manager's verdict settles none: a caller that waits between
+   * its settled check and this call would requeue a settled batch. A re-sent batch keeps the
+   * answer's occurrence with its error, for a deadline that ends it; a batch that fails for good
+   * passes it on only when it rejects with the answer itself.
    * @param {import('./state')} manager
    * @param {import('./state/partitionSequencer').PartitionBatch} batch
    * @param {Error} error
