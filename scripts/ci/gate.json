@@ -18236,6 +18236,8 @@
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget in a records block is shared by every partition decoded with it",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget in a records block leaves a block without a budget as before",
         "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget in a records block ends an old-format message set at the compressed message that does not fit",
+        "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget in a records block keeps no view of the block in a deferred result unless asked to",
+        "src/protocol/message/compression/expansionBudget.spec.js \u203a Protocol > ExpansionBudget in a records block keeps no view of an old-format message set in a deferred result unless asked to",
         "src/protocol/message/compression/compressionLevels.spec.js \u203a Producer compression levels a custom codec still receives the optional level",
         "src/protocol/message/compression/compressionLevels.spec.js \u203a Producer compression levels accepts gzip level -1",
         "src/protocol/message/compression/compressionLevels.spec.js \u203a Producer compression levels accepts gzip level 1",
