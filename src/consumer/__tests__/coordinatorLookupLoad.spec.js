@@ -55,17 +55,17 @@ describe('Consumer > coordinator lookups under a lost coordinator', () => {
         const { schedule } = episode.cluster
         schedule.once({ api: 'Heartbeat' }, () => new Error('The scripted connection was cut'))
         const lookup = schedule.hold({ api: 'FindCoordinator' })
-        const held = await lookup.arrived()
+        const held = await episode.drive(lookup.arrived(), 'the held lookup')
         const from = episode.trace.findIndex(
           ({ api, node, correlationId }) =>
             api === 'FindCoordinator' && node === held.node && correlationId === held.correlationId
         )
 
-        await pause(HELD_MS)
+        await episode.pass(HELD_MS)
         const during = episode.trace.slice(from).map(({ api }) => api)
         lookup.release()
         const sinceHeld = () => episode.trace.slice(from).map(({ api }) => api)
-        await until(() => sinceHeld().includes('Heartbeat'), 'a heartbeat after the answer')
+        await episode.until(() => sinceHeld().includes('Heartbeat'), 'a heartbeat after the answer')
         const after = sinceHeld()
 
         expect(HELD_MS / HEARTBEAT_INTERVAL_MS).toBeGreaterThan(20)

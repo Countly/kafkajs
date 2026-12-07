@@ -42,6 +42,29 @@ test('Java vectors independently match every prescribed case', async () => {
   }
 })
 
+test('layout v2 writes transaction version 0 for a marker that names none', async () => {
+  const vector = layout.find(
+    (other) => other.message.endsWith('Request') && other.version === 2 && other.case === 'basic'
+  )
+  const codec = require('./v2/request')
+  const named = {
+    ...vector.fields,
+    markers: vector.fields.markers.map((marker) => ({ ...marker, transactionVersion: 0 })),
+  }
+  const unnamed = {
+    ...vector.fields,
+    markers: vector.fields.markers.map((marker) => {
+      const copy = { ...marker }
+      delete copy.transactionVersion
+      return copy
+    }),
+  }
+
+  const expected = (await codec(named).encode()).buffer.toString('hex')
+
+  expect((await codec(unnamed).encode()).buffer.toString('hex')).toBe(expected)
+})
+
 test('layout pairs preserve every independent layout field', () => {
   for (const vector of layout) {
     const pair = require('../../../../testHelpers/wire/writeTxnMarkersV' + vector.version)

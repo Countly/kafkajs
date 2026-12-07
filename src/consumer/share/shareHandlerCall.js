@@ -295,7 +295,7 @@ class ShareHandlerCall {
    */
   complete(failed = false) {
     if (!this.open) return null
-    this.open = false
+    this.close()
     if (!this.authority.current()) return null
     const stopping = this.authority.stopping()
     const release = failed || (this.batch && stopping) || this.mode === 'explicit'
@@ -335,9 +335,22 @@ class ShareHandlerCall {
    */
   freeze() {
     if (!this.open) return
-    this.open = false
+    this.close()
     if (!this.authority.current() || this.decided === 0) return
     this.ledger.complete(this.offsetsWhere(true), 'release')
+  }
+
+  /**
+   * Ends the call and lets go of the delivered records and their identity index. Every later
+   * decision or renewal is refused by `check` before it reads either, and the offsets it needs are
+   * the acquired ones, so a payload a handler kept pins no record through this call.
+   * @private
+   * @returns {void}
+   */
+  close() {
+    this.open = false
+    this.records = null
+    this.identities = null
   }
 }
 

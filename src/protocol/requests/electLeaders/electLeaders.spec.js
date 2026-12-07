@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const layout = require('./layout.json')
 const { requestHeaderVersion, responseHeaderVersion } = require('../../headers')
+const { KafkaJSNonRetriableError } = require('../../../errors')
 /** Verifies independent literal bytes in both directions. @param {object} vector case @returns {Promise<void>} assertions @throws {Error} mismatch */
 const check = async (vector) => {
   const direction = vector.message.endsWith('Request') ? 'request' : 'response'
@@ -72,4 +73,24 @@ test('layout required strings reject a null wire sentinel', async () => {
   value.replicaElectionResults[0].topic = null
   const bytes = require('../../../../testHelpers/wire/electLeadersV2').buildResponse(value)
   await expect(require('./v2/response').decode(bytes)).rejects.toThrow('must not be null')
+})
+
+test.each([0, 1, 2])(
+  'layout v%i refuses a null partitions list of a topic, which the schema does not allow',
+  async (version) => {
+    const request = require(`./v${version}/request`)({
+      topicPartitions: [{ topic: 't', partitions: null }],
+    })
+    await expect(request.encode()).rejects.toThrow(KafkaJSNonRetriableError)
+    await expect(request.encode()).rejects.toThrow(
+      'ElectLeaders partitions of topic "t" must be an array'
+    )
+  }
+)
+
+test('layout v0 has no call-level error, so its parse returns the decoded outcomes unchanged', async () => {
+  const vector = layout.find((v) => v.message.endsWith('Response') && v.version === 0)
+  const { decode, parse } = require('./v0/response')
+  const decoded = await decode(Buffer.from(vector.hex, 'hex'))
+  await expect(parse(decoded)).resolves.toBe(decoded)
 })

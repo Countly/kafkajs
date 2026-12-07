@@ -26,4 +26,12 @@ describe('Protocol > Requests > JoinGroup > v0', () => {
       /The version of API is not supported/
     )
   })
+
+  test('parse rejects a failed answer with the error its code names', async () => {
+    await expect(parse({ errorCode: 5 })).rejects.toMatchObject({
+      name: 'KafkaJSProtocolError',
+      type: 'LEADER_NOT_AVAILABLE',
+      code: 5,
+    })
+  })
 })

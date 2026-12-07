@@ -110,6 +110,33 @@ describe('Loggers', () => {
       },
     })
   })
+  describe('level from the environment', () => {
+    const previous = process.env.KAFKAJS_LOG_LEVEL
+
+    afterEach(() => {
+      if (previous === undefined) delete process.env.KAFKAJS_LOG_LEVEL
+      else process.env.KAFKAJS_LOG_LEVEL = previous
+    })
+
+    it('replaces the configured level with a known name in any case', () => {
+      process.env.KAFKAJS_LOG_LEVEL = 'DeBuG'
+      const creator = jest.fn(() => () => {})
+
+      createLogger({ level: LEVELS.ERROR, logCreator: creator })
+
+      expect(creator).toHaveBeenCalledWith(LEVELS.DEBUG)
+    })
+
+    it('keeps the configured level for an unknown name', () => {
+      process.env.KAFKAJS_LOG_LEVEL = 'chatty'
+      const creator = jest.fn(() => () => {})
+
+      createLogger({ level: LEVELS.ERROR, logCreator: creator })
+
+      expect(creator).toHaveBeenCalledWith(LEVELS.ERROR)
+    })
+  })
+
   describe('debugEnabled', () => {
     const previousEnvLogLevel = process.env.KAFKAJS_LOG_LEVEL
 

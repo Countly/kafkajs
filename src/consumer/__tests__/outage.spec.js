@@ -1,4 +1,5 @@
 const Outage = require('../outage')
+const { FetchOutage } = Outage
 const { isConnectionLoss } = require('../../network/connectionFailure')
 const {
   KafkaJSConnectionError,
@@ -103,5 +104,33 @@ describe('Consumer > Outage', () => {
     expect(outage.absorbs(refused(), 900)).toBe(true)
     expect(outage.absorbs(refused(), 1800)).toBe(true)
     expect(outage.absorbs(refused(), 1900)).toBe(false)
+  })
+})
+
+describe('Consumer > FetchOutage', () => {
+  it('reads the monotonic clock when no time is passed and keeps one clock per broker', () => {
+    const outage = new FetchOutage(Infinity)
+
+    expect(outage.absorbs(refused(), undefined, 7)).toBe(true)
+    expect(outage.absorbs(refused(), undefined, 7)).toBe(true)
+    expect(outage.nodes.size).toBe(1)
+    outage.end(7)
+    expect(outage.nodes.size).toBe(0)
+  })
+
+  it('does not create a clock for an error it cannot ride out', () => {
+    const outage = new FetchOutage(1000)
+
+    expect(outage.absorbs(new Error('other'), 0, 7)).toBe(false)
+    expect(outage.nodes.size).toBe(0)
+  })
+
+  it('keeps the deadline of one broker apart from another', () => {
+    const outage = new FetchOutage(1000)
+
+    expect(outage.absorbs(refused(), 0, 1)).toBe(true)
+    expect(outage.absorbs(refused(), 900, 2)).toBe(true)
+    expect(outage.absorbs(refused(), 1000, 1)).toBe(false)
+    expect(outage.absorbs(refused(), 1000, 2)).toBe(true)
   })
 })

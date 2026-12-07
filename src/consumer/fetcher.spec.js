@@ -58,6 +58,16 @@ describe('Fetcher', () => {
     expect(handler).toHaveBeenCalledTimes(0)
   })
 
+  it('ignores a second start() while the loop is running', async () => {
+    const running = fetcher.start()
+
+    await expect(fetcher.start()).resolves.toBeUndefined()
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    await fetcher.stop()
+    await running
+  })
+
   describe('once stop() has resolved', () => {
     /** Lets `count` event-loop turns pass; setImmediate stays real under these fake timers. */
     const turns = async (count) => {

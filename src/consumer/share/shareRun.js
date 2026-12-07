@@ -607,6 +607,7 @@ class ShareRun {
       onFatal: (error) => this.crash(error),
       onReset: (open, reason) => this.onSessionReset(node, reason),
       dispatch: (cohorts) => this.dispatch(node, cohorts),
+      admitting: () => this.ordinaryRefusal(node.issued) === null && !this.stopRequested,
       authority: { membershipToken: node.issued },
       retry: options.retry,
       checkCrcs: options.checkCrcs,

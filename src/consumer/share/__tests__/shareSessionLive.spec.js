@@ -477,11 +477,37 @@ const decisionOffsets = (batches, type) => {
   return offsets
 }
 
+/** Reads what an acquisition delivered, before the loop lets its records go.
+ * @param {object} cohort Original acquisition.
+ * @returns {{tag: string, identities: Map<string, string>, records: object[], deliveryCounts: number[]}}
+ *   Its delivery as adopted: the count array's type, each record's identity by offset, the
+ *   serialized records and the counts.
+ */
+const deliveryOf = (cohort) => {
+  const { records, deliveryCounts } = cohort.walk.deliver
+  return {
+    tag: Object.prototype.toString.call(deliveryCounts),
+    identities: new Map(
+      records.map((record) => [
+        record.offset,
+        shareRecordIdentity({ ...record, topic: cohort.topic, partition: cohort.partition }),
+      ])
+    ),
+    records: records.map(({ offset, key, value }) => ({
+      offset,
+      key: key?.toString('base64'),
+      value: value?.toString('base64'),
+    })),
+    deliveryCounts: [...deliveryCounts],
+  }
+}
+
 /** Observes original authority and public results; every wrapper calls the original unchanged. */
 class SettlementCapture {
   /** @param {SessionCase} owner Owning isolated arm. */
   constructor(owner) {
     this.owner = owner
+    this.delivery = new WeakMap()
     this.context = new AsyncLocalStorage()
     this.labels = new Map()
     this.restores = []
@@ -497,6 +523,15 @@ class SettlementCapture {
     this.faults = []
     this.rounds = []
     this.sequence = 0
+  }
+
+  /**
+   * @param {object} cohort Original acquisition.
+   * @returns {ReturnType<typeof deliveryOf>} What it delivered when it was adopted, or what its
+   *   walk still holds for an acquisition the test built itself.
+   */
+  deliveredBy(cohort) {
+    return this.delivery.get(cohort) ?? deliveryOf(cohort)
   }
 
   /** @param {*} original Original object or token. @returns {string|null} Stable local label. */
@@ -554,6 +589,7 @@ class SettlementCapture {
     this.watch(ShareFetchLoop.prototype, 'adopt', (loop, [exchange], next) => {
       const cohort = next()
       if (Object.values(this.owner.groups).includes(loop.groupId)) {
+        this.delivery.set(cohort, deliveryOf(cohort))
         this.acquisitions.push({
           cohort,
           exchange,
@@ -2254,11 +2290,9 @@ class SessionCase {
     expect(ranges[0].deliveryCount).toBe(handler.deliveryCount)
     expect(cohort.topicId).toBe(this.topicId)
     expect(cohort.partition).toBe(0)
-    const original = cohort.walk.deliver.records.filter((record) => record.offset === offset)
-    expect(original).toHaveLength(1)
-    expect(
-      shareRecordIdentity({ ...original[0], topic: cohort.topic, partition: cohort.partition })
-    ).toBe(handler.identity)
+    const { identities } = this.capture.deliveredBy(cohort)
+    expect(identities.has(offset)).toBe(true)
+    expect(identities.get(offset)).toBe(handler.identity)
     expect(write.response.sequence).toBeLessThan(adopted[0].sequence)
     expect(adopted[0].sequence).toBeLessThan(handler.sequence)
   }
@@ -2555,10 +2589,8 @@ class SessionCase {
       })),
       assignments: capture.assignments.map(({ run, ...fact }) => ({ ...fact, run: id(run) })),
       acquisitions: capture.acquisitions.map(({ cohort, exchange, ...fact }) => {
-        if (this.action === 'leader')
-          expect(Object.prototype.toString.call(cohort.walk.deliver.deliveryCounts)).toBe(
-            '[object Uint16Array]'
-          )
+        const delivered = capture.deliveredBy(cohort)
+        if (this.action === 'leader') expect(delivered.tag).toBe('[object Uint16Array]')
         return {
           ...fact,
           cohort: id(cohort),
@@ -2568,12 +2600,8 @@ class SessionCase {
           topicId: cohort.topicId,
           partition: cohort.partition,
           groupId: capture.writes.find((write) => write.exchange === exchange)?.fields.groupId,
-          records: cohort.walk.deliver.records.map(({ offset, key, value }) => ({
-            offset,
-            key: key?.toString('base64'),
-            value: value?.toString('base64'),
-          })),
-          deliveryCounts: [...cohort.walk.deliver.deliveryCounts],
+          records: delivered.records,
+          deliveryCounts: delivered.deliveryCounts,
         }
       }),
       handlers: capture.handlers.map(({ run, node, cohort, call, ...fact }) => ({

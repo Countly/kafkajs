@@ -415,6 +415,12 @@ const COMPRESSION_REFUSED = [
     '{ [Symbol.toPrimitive]: () => undefined }',
     () => ({ compression: { [Symbol.toPrimitive]: () => undefined } }),
   ],
+  [
+    'a number that converts to a registry key only as an object',
+    () => ({
+      compression: { [Symbol.toPrimitive]: (hint) => (hint === 'number' ? 1 : {}) },
+    }),
+  ],
 ]
 
 const distinct = () => require('../../protocol/message/compression/gzip')
