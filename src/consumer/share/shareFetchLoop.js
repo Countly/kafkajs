@@ -528,8 +528,7 @@ class ShareFetchLoop {
       this.releaseRemainder()
       return []
     }
-    const rows = typeof this.wanted === 'function' ? this.wanted() : this.wanted
-    const wanted = new Set(rows.map((row) => keyOf(row.topicId, row.partition)))
+    const wanted = new Set(this.wanted().map((row) => keyOf(row.topicId, row.partition)))
     for (const [key, tail] of remainder.tails) {
       if (wanted.has(key)) continue
       remainder.tails.delete(key)
@@ -1251,7 +1250,6 @@ class ShareFetchLoop {
    * @param {Map<string, UndecodedTail>} tails The answer's undecoded tails, filled here.
    * @returns {Cohort} The registered acquisition.
    * @throws {KafkaJSNonRetriableError} For a malformed acquisition or lock.
-   * @throws {KafkaJSInvariantViolation} For a cut block without its undecoded bytes.
    */
   adopt(exchange, topicId, partition, lockDuration, tails) {
     const index = partition.partitionIndex
@@ -1278,8 +1276,6 @@ class ShareFetchLoop {
     const identity = { topic, topicId, partition: index, token }
     const row = this.register(identity, { sentAt: exchange.sentAt, lockDuration }, walk)
     if (walk.undecoded?.length) {
-      if (!partition.rest)
-        throw new KafkaJSInvariantViolation('A cut share fetch block has no undecoded bytes')
       const key = keyOf(topicId, index)
       tails.set(key, {
         key,

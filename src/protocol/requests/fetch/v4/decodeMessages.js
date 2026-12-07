@@ -103,10 +103,10 @@ const decodeMessages = async (decoder, options = {}) => {
  * Decodes a records block already read whole, without its length prefix, under the rules of
  * {@link decodeMessages}; the `rest` a budget cut returned is such a block.
  * @param {Buffer} messagesBuffer the block's bytes, not empty
- * @param {object} [options] the {@link decodeMessages} options; `compact` is not read
+ * @param {object} options the {@link decodeMessages} options; `compact` is not read
  * @returns {Promise<object>} what {@link decodeMessages} returns
  */
-const decodeRecordsBlock = async (messagesBuffer, options = {}) => {
+const decodeRecordsBlock = async (messagesBuffer, options) => {
   const messagesDecoder = new Decoder(messagesBuffer)
 
   if (isLegacy(messagesBuffer, 0)) {

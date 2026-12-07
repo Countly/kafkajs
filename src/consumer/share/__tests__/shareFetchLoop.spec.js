@@ -36,6 +36,7 @@ const { ShareSession } = require('../shareSession')
 const { ShareFetchLoop } = require('../shareFetchLoop')
 const { ShareAckLedger } = require('../shareAckLedger')
 const { ShareRecordWalk } = require('../shareRecordWalk')
+const { ExpansionBudget } = require('../../../protocol/message/compression/expansionBudget')
 
 /** @param {object} [options] Planner overrides. @returns {object} A planner with no transport and a fixed clock. */
 const planner = (options = {}) => {
@@ -2725,6 +2726,106 @@ describe('share node socket integration', () => {
       expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
       expect(waiting(m)).toEqual([])
       expect(m.loop.remainder).toBeNull()
+    })
+
+    test('leaves a partition that retired meanwhile to its own outcome when a later partition of the part fails to decode', async () => {
+      const m = await twoCutPartitions()
+      const walk = ShareRecordWalk.walk
+      let calls = 0
+      jest.spyOn(ShareRecordWalk, 'walk').mockImplementation((...args) => {
+        if (++calls === 4) {
+          m.loop.retireKey(`${A}:0`, 'session-lost')
+          throw new Error('walk failed')
+        }
+        return walk.apply(ShareRecordWalk, args)
+      })
+
+      await expect(m.loop.poll()).rejects.toThrow('walk failed')
+
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', 'session-lost'],
+        ['1', '1', 'release', 'session-lost'],
+      ])
+      expect(waiting(m)).toEqual([])
+      expect(m.loop.remainder).toBeNull()
+    })
+
+    /**
+     * @param {object} m The member whose first handed-over part arms the hook.
+     * @param {() => void} hook Runs once, inside the first decompression after that part, so while
+     *   the next part decodes.
+     * @returns {void}
+     */
+    const duringNextDecode = (m, hook) => {
+      const base = m.dispatch
+      let state = 'idle'
+      m.dispatch = async (rows) => {
+        await base(rows)
+        if (state === 'idle') state = 'armed'
+      }
+      const decompress = ExpansionBudget.prototype.decompress
+      jest.spyOn(ExpansionBudget.prototype, 'decompress').mockImplementation(function (...args) {
+        if (state === 'armed') {
+          state = 'done'
+          hook()
+        }
+        return decompress.apply(this, args)
+      })
+    }
+
+    test('skips a tail whose partition retires while it decodes and hands over the other partition', async () => {
+      const m = await twoCutPartitions()
+      let retired = false
+      duringNextDecode(m, () => {
+        retired = true
+        m.loop.retireKey(`${A}:0`, 'session-lost')
+      })
+
+      await m.loop.poll()
+
+      expect(retired).toBe(true)
+      expect(m.handled.map(({ partition, offset }) => [partition, offset])).toEqual([
+        [0, '0'],
+        [1, '0'],
+        [1, '1'],
+        [1, '2'],
+      ])
+      expect(outcomesOf(m)).toEqual([['0', '0', 'accept', 'session-lost']])
+      expect(m.loop.cohorts.has(`${A}:0`)).toBe(false)
+      expect(m.loop.remainder).toBeNull()
+      expect(waiting(m)).toEqual([])
+    })
+
+    test('decodes nothing more once the node closes during a part, and its final releases the undecoded rest', async () => {
+      const { m } = await cutAnswer()
+      let closing = null
+      duringNextDecode(m, () => {
+        closing = m.loop.finishNode()
+      })
+      const walks = jest.spyOn(ShareRecordWalk, 'walk')
+
+      await settled(m.loop.poll())
+      await closing
+
+      expect(walks).toHaveBeenCalledTimes(1)
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(m.loop.remainder).toBeNull()
+      expect(fetchFrames(h)).toHaveLength(1)
+      const finals = frames(h.cluster, 79)
+      expect(finals.map(({ fields }) => fields.shareSessionEpoch)).toEqual([-1])
+      expect(finals[0].fields.topics).toEqual([
+        {
+          topicId: A,
+          partitions: [
+            { partitionIndex: 0, acknowledgementBatches: [batchOf(0, 0, 1), batchOf(1, 2, 2)] },
+          ],
+        },
+      ])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', null],
+        ['1', '2', 'release', null],
+      ])
     })
 
     describe('with a registered codec that throws its own error at the bound', () => {
