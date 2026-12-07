@@ -1,6 +1,8 @@
 const Cluster = require('../index')
 const { runWithDeadline, currentDeadline } = require('../../admin/deadline')
 const BrokerPool = require('../brokerPool')
+const ClientTelemetry = require('../../telemetry/client')
+const TelemetryMetrics = require('../../telemetry/metrics')
 const builderFactory = require('../connectionPoolBuilder')
 const {
   newLogger,
@@ -197,6 +199,53 @@ describe('connecting a telemetry peer', () => {
       expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
       expect(transport.candidates()).toEqual([])
     } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('closes the connection a peer dial produced after the 30 second watchdog expired it', async () => {
+    const { cluster, scripted } = await connected()
+    let now = 0
+    const timers = []
+    const clock = {
+      now: () => now,
+      random: () => 0.5,
+      setTimeout: (fn, delay) => {
+        const timer = { fn, delay, cleared: false }
+        timers.push(timer)
+        return timer
+      },
+      clearTimeout: (timer) => {
+        if (timer) timer.cleared = true
+      },
+    }
+    const transport = cluster.createTelemetryTransport(clock)
+    let dial
+    const connectPeer = transport.connectPeer
+    transport.connectPeer = (options) => (dial = connectPeer(options))
+    const client = new ClientTelemetry({
+      kind: 'producer',
+      metrics: new TelemetryMetrics({ kind: 'producer' }),
+      transport,
+      clock,
+      config: { enableMetricsPush: true },
+    })
+    try {
+      scripted.blackhole(0)
+      client.resume()
+      timers.find((timer) => timer.delay === 0 && !timer.cleared).fn()
+      for (let attempt = 0; attempt < 50 && scripted.heldDialsTo(0) === 0; attempt++) await turn()
+      expect(scripted.heldDialsTo(0)).toBe(1)
+
+      now = 30000
+      timers.find((timer) => timer.delay === 30000 && !timer.cleared).fn()
+      scripted.release(0)
+      await dial.catch(() => {})
+
+      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
+      expect(transport.candidates()).toEqual([])
+    } finally {
+      client.suspend()
       await cluster.disconnect()
     }
   })

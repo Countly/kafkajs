@@ -939,19 +939,7 @@ module.exports = class BrokerPool {
     fence?.check()
     checked(null)
     throwIfRefused(guard)
-    if (this.bootstrapResolution) {
-      try {
-        await this.bootstrapResolution.wait()
-      } catch (error) {
-        fence?.check()
-        checked(null)
-        throwIfRefused(guard)
-        throw error
-      }
-      fence?.check()
-      checked(null)
-      throwIfRefused(guard)
-    }
+    await this.awaitBootstrapReady({ fence, guard })
     const connected = this.connectedBroker()
     if (connected) return connected
 
@@ -975,6 +963,33 @@ module.exports = class BrokerPool {
         }),
       retryScope
     )
+  }
+
+  /**
+   * Waits until the bootstrap addresses are resolved, so no discovery dial runs before DNS is
+   * ready. It does nothing without a resolution (`bootstrapResolveTimeout` 0). Once open the gate
+   * stays open, so later calls return at once.
+   * @public
+   * @param {object} [options]
+   * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking
+   * @param {() => Error|null} [options.guard] caller refusal, checked before and after the wait
+   * @returns {Promise<void>}
+   * @throws {Error} the cached `KafkaJSBootstrapResolutionError`, or the lifecycle's close error or
+   *   the caller's refusal when either ended the wait
+   */
+  async awaitBootstrapReady({ fence, guard } = {}) {
+    if (!this.bootstrapResolution) return
+    try {
+      await this.bootstrapResolution.wait()
+    } catch (error) {
+      fence?.check()
+      checked(null)
+      throwIfRefused(guard)
+      throw error
+    }
+    fence?.check()
+    checked(null)
+    throwIfRefused(guard)
   }
 
   /**

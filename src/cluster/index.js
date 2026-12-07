@@ -930,12 +930,14 @@ module.exports = class Cluster {
           naps.add(nap)
         }),
     }
-    const discover = () =>
-      createRetry(this.retryOptions)(
+    const discover = async () => {
+      await this.brokerPool.awaitBootstrapReady({ guard: refusal })
+      return createRetry(this.retryOptions)(
         (bail, retryCount, retryTime) =>
           this.brokerPool.discoverOnce(bail, { guard: refusal, retryCount, retryTime }),
         scope
       )
+    }
     const read = async () => {
       check()
       const broker = known ?? (await discover())
@@ -1049,9 +1051,12 @@ module.exports = class Cluster {
    *   attempt, broker connection and request write and after the answer; its refusal replaces the
    *   answer and any failure of the attempt, so a refused caller never reconnects or retries
    * @returns {Promise<import("../../types").BrokerMetadata>} the decoded snapshot
-   * @throws {Error} the guard's refusal, or the last broker error once the retry budget is spent
+   * @throws {Error} the guard's refusal, the cached `KafkaJSBootstrapResolutionError` when the
+   *   bootstrap addresses never resolve (not retried), or the last broker error once the retry
+   *   budget is spent
    */
   async stageMetadata({ topics, guard }) {
+    await this.brokerPool.awaitBootstrapReady({ guard })
     return this.retrier(async (bail) => {
       const before = guard?.()
       if (before) return bail(before)
