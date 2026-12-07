@@ -1,12 +1,14 @@
 const Encoder = require('../../../encoder')
 const { ElectLeaders: apiKey } = require('../../apiKeys')
+const assertPartitionLists = require('../assertPartitionLists')
 /** Builds a versioned body; capability validation is owned by Broker. @param {object} options wire fields @returns {object} protocol request @throws {Error} invalid encoding */
 module.exports = ({ electionType = 0, topicPartitions = [], timeoutMs = 60000 } = {}) => ({
   apiKey,
   apiVersion: 1,
   apiName: 'ElectLeaders',
-  encode: async () =>
-    new Encoder()
+  encode: async () => {
+    assertPartitionLists(topicPartitions)
+    return new Encoder()
       .writeInt8(electionType)
       .writeEncoder(
         topicPartitions === null
@@ -19,7 +21,8 @@ module.exports = ({ electionType = 0, topicPartitions = [], timeoutMs = 60000 } 
               )
             )
       )
-      .writeInt32(timeoutMs),
+      .writeInt32(timeoutMs)
+  },
 })
 
 module.exports.schema = {

@@ -68,6 +68,7 @@ describe('Producer > PartitionOrder', () => {
     const first = order.enqueue(delivery())
     const middle = order.enqueue(delivery())
     const last = order.enqueue(delivery())
+    const emptiedQueue = first.queue
 
     order.release(middle)
     expect(order.isHead(last)).toBe(false)
@@ -76,6 +77,7 @@ describe('Producer > PartitionOrder', () => {
     order.release(last)
 
     const fresh = order.enqueue(delivery())
+    expect(fresh.queue).not.toBe(emptiedQueue)
     expect(order.isHead(fresh)).toBe(true)
     const behind = order.enqueue(delivery())
     expect(order.isHead(behind)).toBe(false)

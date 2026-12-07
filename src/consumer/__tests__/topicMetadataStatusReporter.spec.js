@@ -1,4 +1,8 @@
 const topicMetadataStatusReporter = require('../topicMetadataStatus')
+const { events } = require('../instrumentationEvents')
+
+const UNAVAILABLE = 'Subscribed topic unavailable; continuing healthy topics and retrying metadata'
+const AVAILABLE = 'Subscribed topic metadata available again'
 
 describe('Consumer > topicMetadataStatusReporter', () => {
   const unavailable = {
@@ -26,9 +30,11 @@ describe('Consumer > topicMetadataStatusReporter', () => {
 
     report(unavailable)
 
-    expect(logger.warn).toHaveBeenCalledWith(expect.any(String), { groupId: 'g', ...unavailable })
+    const payload = { groupId: 'g', ...unavailable }
+    expect(logger.warn).toHaveBeenCalledWith(UNAVAILABLE, payload)
     expect(logger.info).not.toHaveBeenCalled()
     expect(instrumentationEmitter.emit).toHaveBeenCalledTimes(1)
+    expect(instrumentationEmitter.emit).toHaveBeenCalledWith(events.TOPIC_METADATA_STATUS, payload)
   })
 
   test('informs and emits for an available topic, naming no group as null', () => {
@@ -36,12 +42,10 @@ describe('Consumer > topicMetadataStatusReporter', () => {
 
     report(available)
 
-    expect(logger.info).toHaveBeenCalledWith(expect.any(String), { groupId: null, ...available })
+    const payload = { groupId: null, ...available }
+    expect(logger.info).toHaveBeenCalledWith(AVAILABLE, payload)
     expect(logger.warn).not.toHaveBeenCalled()
-    expect(instrumentationEmitter.emit).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ groupId: null })
-    )
+    expect(instrumentationEmitter.emit).toHaveBeenCalledWith(events.TOPIC_METADATA_STATUS, payload)
   })
 
   test('logs a failing log call and still emits', () => {

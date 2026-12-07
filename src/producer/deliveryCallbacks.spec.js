@@ -52,11 +52,20 @@ describe('Producer > DeliveryCallbacks', () => {
     })
 
     test('keeps a rejecting promise from becoming an unhandled rejection', async () => {
-      const result = callbacks.partitioner(() => Promise.reject(new Error('late')))({
-        message: {},
-      })
+      const unhandled = []
+      const onUnhandled = (reason) => unhandled.push(reason)
+      process.on('unhandledRejection', onUnhandled)
+      try {
+        const result = callbacks.partitioner(() => Promise.reject(new Error('late')))({
+          message: {},
+        })
+        expect(result).toBeInstanceOf(Promise)
+        await new Promise((resolve) => setImmediate(resolve))
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
 
-      await expect(result).rejects.toThrow('late')
+      expect(unhandled).toEqual([])
     })
   })
 

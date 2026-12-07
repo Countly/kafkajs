@@ -140,6 +140,11 @@ describe('Consumer > FetchManager stop', () => {
     await expect(manager.stop()).resolves.toBeUndefined()
     await expect(started).resolves.toBeUndefined()
   })
+})
+
+describe('Consumer > FetchManager stop on a controlled clock', () => {
+  beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] }))
+  afterEach(() => jest.useRealTimers())
 
   it('logs a fetcher that fails to stop after another fetcher failed, and still rethrows the first failure', async () => {
     const boom = new Error('boom')
@@ -161,7 +166,10 @@ describe('Consumer > FetchManager stop', () => {
       handler: async () => {},
     })
 
-    const started = manager.start()
+    const outcome = manager.start().then(
+      () => 'resolved',
+      (error) => error
+    )
     const survivor = manager.getFetchers()[1]
     const realStop = survivor.stop.bind(survivor)
     survivor.stop = async () => {
@@ -169,47 +177,47 @@ describe('Consumer > FetchManager stop', () => {
       throw new Error('stop failed')
     }
     failFirst()
+    await jest.advanceTimersByTimeAsync(5)
 
-    await expect(started).rejects.toBe(boom)
-    await waitFor(
-      () =>
-        debug.mock.calls.some(
-          ([message, extra]) =>
-            message === 'Error while stopping fetchers' && extra.error === 'stop failed'
-        ),
-      {
-        ignoreTimeout: false,
-        maxWait: 5000,
-        timeoutMessage: 'the failed stop was never logged',
-      }
-    )
+    expect(await outcome).toBe(boom)
+    expect(debug).toHaveBeenCalledWith('Error while stopping fetchers', { error: 'stop failed' })
   })
 
   it('replaces a fetcher whose node left for a different node of the same count', async () => {
     let nodeIds = [1, 2]
-    const asked = new Set()
+    const calls = new Map()
+    const retired = []
     const manager = createFetchManager({
       logger: newLogger(),
       getNodeIds: () => nodeIds,
       fetch: async (nodeId) => {
-        asked.add(nodeId)
+        calls.set(nodeId, (calls.get(nodeId) || 0) + 1)
         if (nodeId === 1) nodeIds = [1, 3]
         await sleep(1)
         return []
       },
+      onRetire: (nodeId) => retired.push(nodeId),
       handler: async () => {},
     })
 
     const started = manager.start()
-    await waitFor(() => asked.has(3), {
-      ignoreTimeout: false,
-      maxWait: 5000,
-      timeoutMessage: 'the fetcher of the replacing node never fetched',
-    })
+    const [fetcherOfNode1, fetcherOfNode2] = manager.getFetchers()
+    await jest.advanceTimersByTimeAsync(5)
 
-    expect(manager.getFetchers()).toHaveLength(2)
-    await manager.stop()
+    const after = manager.getFetchers()
+    expect(after).toHaveLength(2)
+    expect(after[0]).toBe(fetcherOfNode1)
+    expect(after).not.toContain(fetcherOfNode2)
+    expect(retired).toEqual([2])
+    expect(calls.get(2)).toBe(1)
+    expect(calls.get(1)).toBeGreaterThan(1)
+    expect(calls.get(3)).toBeGreaterThan(1)
+
+    const stopping = manager.stop()
+    await jest.advanceTimersByTimeAsync(5)
+    await stopping
     await started
+    expect(retired).toEqual([2, 1, 3])
   })
 })
 

@@ -40,10 +40,11 @@ describe('Consumer > GroupOwnership refusal verdict', () => {
   test('gives an older held identity no verdict when the abandonment carried none', () => {
     const ownership = new GroupOwnership()
     const held = ownership.token()
-    ownership.retain(held)
+    const release = ownership.retain(held)
     ownership.renew()
     ownership.abandon(cause, ownership.token())
 
     expect(ownership.refusalVerdict(held)).toBeNull()
+    release()
   })
 })

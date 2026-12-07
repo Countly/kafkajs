@@ -119,7 +119,7 @@ describe('Loggers', () => {
     })
 
     it('replaces the configured level with a known name in any case', () => {
-      process.env.KAFKAJS_LOG_LEVEL = 'debug'
+      process.env.KAFKAJS_LOG_LEVEL = 'DeBuG'
       const creator = jest.fn(() => () => {})
 
       createLogger({ level: LEVELS.ERROR, logCreator: creator })

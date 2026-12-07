@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const layout = require('./layout.json')
 const { requestHeaderVersion, responseHeaderVersion } = require('../../headers')
+const { KafkaJSNonRetriableError } = require('../../../errors')
 /** Verifies independent literal bytes in both directions. @param {object} vector case @returns {Promise<void>} assertions @throws {Error} mismatch */
 const check = async (vector) => {
   const direction = vector.message.endsWith('Request') ? 'request' : 'response'
@@ -80,7 +81,10 @@ test.each([0, 1, 2])(
     const request = require(`./v${version}/request`)({
       topicPartitions: [{ topic: 't', partitions: null }],
     })
-    await expect(request.encode()).rejects.toThrow(TypeError)
+    await expect(request.encode()).rejects.toThrow(KafkaJSNonRetriableError)
+    await expect(request.encode()).rejects.toThrow(
+      'ElectLeaders partitions of topic "t" must be an array'
+    )
   }
 )
 
