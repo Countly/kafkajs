@@ -306,7 +306,7 @@ class TelemetryFaults {
 
   /**
    * Records the socket's issue ordinal and starts classifying its request frames. The first
-   * socket of a client is its discovery-only bootstrap, which the pool closes on its own.
+   * socket of a client is its seed; the pool may retire it once it has answered Metadata.
    * @param {object} socket the chaos socket just issued
    * @returns {object} the same socket
    */
@@ -358,9 +358,9 @@ class TelemetryFaults {
     return this.records.filter((r) => r.telemetry && !r.closed)
   }
 
-  /** @returns {object[]} open sockets with no 71/72 frame, bar the bootstrap: the normal-work transports */
+  /** @returns {object[]} open sockets with no 71/72 frame, seed included: the normal-work transports */
   normal() {
-    return this.records.filter((r) => r !== this.bootstrap && !r.telemetry && !r.closed)
+    return this.records.filter((r) => !r.telemetry && !r.closed)
   }
 
   /**
@@ -565,8 +565,9 @@ class OutcomeCase {
   }
 
   /**
-   * The client's first socket is its discovery-only bootstrap. When the pool has retired it, that
-   * close must follow a Metadata answer on it, so the application and not the fault ended it.
+   * The client's first socket is its seed. When the pool has retired it, that close must follow a
+   * Metadata answer on it, so the application and not the fault ended it. A seed that never
+   * discovered (an idle share client's) stays open and counts as normal work.
    * @param {object} observer the member's wire observer
    * @param {object} bootstrap the client's first chaos record
    * @returns {void}
@@ -587,7 +588,8 @@ class OutcomeCase {
 
   /**
    * A telemetry-only failure must retire only its own socket, resume on a new one with the same
-   * UUID and a new accepted normal Push, and leave every normal-work socket open.
+   * UUID and a new accepted normal Push, and leave every normal-work socket open, bar a seed the
+   * pool retired after discovery.
    * @param {object} member `{ observer }`
    * @param {object} fault the record from `inject`
    * @returns {Promise<object>} compact recovery evidence
@@ -633,10 +635,11 @@ class OutcomeCase {
     )
     await observer.decodeAccepted(push)
     this.pushes.push({ owner: fault.owner, requestKey: push.requestKey })
-    const { normalAtFault } = fault.record
-    expect(normalAtFault.length).toBeGreaterThan(0)
-    expect(normalAtFault.every((r) => !r.closed && !r.socket.destroyed)).toBe(true)
-    this.expectDiscoveryOnly(observer, member.faults.bootstrap)
+    const { bootstrap } = member.faults
+    this.expectDiscoveryOnly(observer, bootstrap)
+    const kept = fault.record.normalAtFault.filter((r) => !(r === bootstrap && bootstrap.closed))
+    expect(kept.length).toBeGreaterThan(0)
+    expect(kept.every((r) => !r.closed && !r.socket.destroyed)).toBe(true)
     return {
       injectedPush: injected?.requestKey ?? null,
       attempted,
