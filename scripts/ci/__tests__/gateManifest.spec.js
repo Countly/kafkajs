@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const { laneSelector } = require('../testLanes')
 
 const root = path.join(__dirname, '..', '..', '..')
 const gate = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'gate.json'), 'utf8'))
@@ -42,21 +43,6 @@ const HEAVY = [
   'scripts/soak/__tests__/finalSoakRehearsal.spec.js',
   'scripts/soak/__tests__/originalSharePriming.spec.js',
 ]
-
-/**
- * @param {string} command a package script
- * @param {string} flag a Jest array option
- * @returns {RegExp[]} the quoted or bare values that follow the flag, up to the next option
- */
-const valuesOf = (command, flag) => {
-  const words = command.match(/'[^']*'|\S+/g).map((word) => word.replace(/^'|'$/g, ''))
-  const from = words.indexOf(flag)
-  if (from < 0) return []
-  const values = []
-  for (let at = from + 1; at < words.length && !words[at].startsWith('--'); at++)
-    values.push(new RegExp(words[at]))
-  return values
-}
 
 describe('exit gate manifest', () => {
   test('decoder performance uses three parallel capped partitions and a combined check with the original id', () => {
@@ -183,25 +169,23 @@ describe('exit gate manifest', () => {
     const filesOf = (check) => [...new Set(check.titles.map((title) => title.split(' › ')[0]))]
     const heavy = byId('unit-heavy')
     expect(heavy.jestScript).toBe('test:unit:heavy')
-    expect(scripts['test:unit:heavy']).toMatch(/^jest --runInBand /)
+    expect(scripts['test:unit:heavy']).toBe(
+      'KAFKAJS_TEST_LANE=heavy jest --runInBand --filter ./scripts/ci/laneFilter.js'
+    )
     expect(filesOf(heavy).sort()).toEqual(HEAVY)
-    const selected = valuesOf(scripts['test:unit:heavy'], '--testPathPatterns')
+    const unit = byId('unit')
+    expect(scripts[unit.jestScript]).toMatch(/^KAFKAJS_TEST_LANE=unit /)
+    const [inHeavy, inUnit] = ['heavy', 'unit'].map(laneSelector)
     for (const file of [
       ...HEAVY,
       'scripts/soak/__tests__/soak.spec.js',
       'scripts/soak/__tests__/sharePriming.spec.js',
     ])
-      expect([file, selected.some((pattern) => pattern.test(file))]).toEqual([
+      expect([file, inHeavy(file), inUnit(file)]).toEqual([
         file,
         HEAVY.includes(file),
+        !HEAVY.includes(file),
       ])
-
-    const unit = byId('unit')
-    const ignored = valuesOf(scripts[unit.jestScript], '--testPathIgnorePatterns')
-    expect(HEAVY.filter((file) => !ignored.some((pattern) => pattern.test(file)))).toEqual([])
-    expect(ignored.some((pattern) => pattern.test('scripts/soak/__tests__/soak.spec.js'))).toBe(
-      false
-    )
     expect(filesOf(unit).filter((file) => HEAVY.includes(file))).toEqual([])
 
     const frozen = byId('coverage-frozen')
@@ -443,13 +427,20 @@ describe('exit gate manifest', () => {
   })
 
   test('every expected title names an existing spec that its check selects', () => {
+    const { scripts } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
     for (const check of gate.checks) {
-      if (!check.jest || !check.titles) continue
-      const patterns = patternsOf(check)
-      for (const title of check.titles) {
-        const file = title.split(' › ')[0]
-        expect(fs.existsSync(path.join(root, file))).toBe(true)
+      const lane = /^KAFKAJS_TEST_LANE=(\S+) /.exec(scripts[check.jestScript] ?? '')?.[1]
+      if (!check.titles || !(check.jest || lane)) continue
+      const patterns = check.jest ? patternsOf(check) : []
+      const selects = lane ? laneSelector(lane) : () => true
+      for (const file of new Set(check.titles.map((title) => title.split(' › ')[0]))) {
+        expect([check.id, file, fs.existsSync(path.join(root, file))]).toEqual([
+          check.id,
+          file,
+          true,
+        ])
         if (patterns.length) expect(patterns.some((pattern) => pattern.test(file))).toBe(true)
+        expect([check.id, file, selects(file)]).toEqual([check.id, file, true])
       }
     }
   })

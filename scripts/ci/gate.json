@@ -449,7 +449,7 @@
         "scripts/__tests__/packSmokeOtel.spec.js \u203a scripts/assertCleanTarball.sh fails on a mutation record report",
         "scripts/__tests__/packSmokeOtel.spec.js \u203a scripts/assertCleanTarball.sh fails on the local run-state directory alone",
         "scripts/__tests__/testingDoc.spec.js \u203a Floor command registration documents each floor variant and its nonlocal execution owner",
-        "scripts/__tests__/testingDoc.spec.js \u203a Floor command registration retains the OAuth wildcard and registers each other sibling once in both unit lanes",
+        "scripts/__tests__/testingDoc.spec.js \u203a Floor command registration registers every floor spec in both unit lanes",
         "scripts/__tests__/testingDoc.spec.js \u203a Floor command registration routes every floor script directly through the shared guard",
         "scripts/__tests__/testingDoc.spec.js \u203a docs/Testing.md canary section keeps the export names Countly calls on the request-queue stand-in",
         "scripts/__tests__/testingDoc.spec.js \u203a docs/Testing.md canary section leaves out the timeout test of the patches",
