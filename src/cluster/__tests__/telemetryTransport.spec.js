@@ -363,7 +363,9 @@ describe('connecting a telemetry peer', () => {
       config: { enableMetricsPush: true },
     })
     let listed = false
-    scripted.answer('Metadata', () => (listed ? {} : { brokers: [] }))
+    const node = { nodeId: 0, host: 'node0', port: 9092, rack: null }
+    // An answerer replaces the cluster's node list, so the listed answer names the node itself.
+    scripted.answer('Metadata', () => ({ brokers: listed ? [node] : [] }))
     const armed = () => timers.filter((timer) => !timer.cleared && timer.delay !== 30000)
     try {
       client.resume()

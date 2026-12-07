@@ -712,6 +712,8 @@ class PublicTelemetryRound {
     this.bindings = []
     this.node = 1
     this.armed = false
+    /** Set at the first dedicated open after `arm`; S02 and S03 hold only from then on. */
+    this.dedicatedArmed = false
     this.held = null
     this.foregroundSockets = 0
     this.closeEntry = 0
@@ -1485,6 +1487,7 @@ class PublicTelemetryRound {
           transport.open = async (candidate, options) => {
             round.opensAttempted += 1
             round.setupCalls.push('open')
+            if (round.armed && !round.dedicatedArmed) round.armDedicated()
             const selected = round.armed && round.held?.boundary === 'S01'
             if (selected && round.held.position === 'before') await round.enter('S01')
             let allocation = null
@@ -1833,7 +1836,7 @@ class PublicTelemetryRound {
     )
     this.provider = async () => {
       const hold = this.armed ? this.held?.boundary : null
-      if (hold === 'S03' || hold === 'S19b') await this.enter(hold)
+      if ((hold === 'S03' && this.dedicatedArmed) || hold === 'S19b') await this.enter(hold)
       const token = { value: 'telemetry-token' }
       if (hold === 'S19f') await this.enter(hold)
       return token
@@ -2125,9 +2128,19 @@ class PublicTelemetryRound {
     await this.until(() => this.foregroundReady)
   }
 
-  /** @returns {void} activates the hold and, for S02, blackholes the next dial */
+  /** @returns {void} activates the hold; S02 and S03 wait for the dedicated open (`armDedicated`) */
   arm() {
     this.armed = true
+  }
+
+  /**
+   * Starts the dedicated-transport holds once telemetry opens its own transport, so the ordinary
+   * broker telemetry may dial first (a client with no connected broker) passes unheld. For S02 it
+   * blackholes the node, so the dedicated dial is the one held.
+   * @returns {void}
+   */
+  armDedicated() {
+    this.dedicatedArmed = true
     if (this.held?.gate instanceof DialGate) this.wire.blackhole(this.node)
   }
 
