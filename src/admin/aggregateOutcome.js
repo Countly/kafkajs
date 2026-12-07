@@ -97,7 +97,9 @@ const ANSWERED_ITEMS = {
 /**
  * Wraps a request definition whose answer has one row per item, so every built request checks
  * `exactCoverage` on its decoded answer before the version's own `parse` reads the rows. An
- * answer refused as a whole reaches `parse` unchecked, which throws its error.
+ * answer refused as a whole reaches `parse` unchecked, which throws its error. The sent items are
+ * read from the arguments when an answer is parsed, so a request built only to read its shape
+ * (no items) still builds.
  * @param {number} apiKey
  * @param {{ versions: string[], protocol: Function }} definition
  * @returns {{ versions: string[], protocol: Function }} the definition, or a wrapped copy for an
@@ -113,13 +115,13 @@ const coveredDefinition = (apiKey, definition) => {
       if (!build) return build
       return (args, ...rest) => {
         const built = build(args, ...rest)
-        const { sent, answered } = itemsOf(args)
         const { response } = built
         return {
           ...built,
           response: {
             ...response,
             parse: async (data) => {
+              const { sent, answered } = itemsOf(args)
               const rows = answered(data)
               if (rows !== null) exactCoverage(sent, rows, `${built.request.apiName} response`)
               return response.parse(data)
