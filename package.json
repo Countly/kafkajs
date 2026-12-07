@@ -65,7 +65,7 @@
     "test:group:share-shutdown": "SHARE_SHUTDOWN_E2E=1 jest --detectOpenHandles --runInBand --reporters=./testHelpers/quietReporter.js --runTestsByPath src/consumer/share/__tests__/shareShutdownLive.spec.js",
     "test:group:share-soak": "SHARE_SOAK_E2E=1 node --expose-gc node_modules/jest/bin/jest.js --detectOpenHandles --runInBand --reporters=./testHelpers/quietReporter.js --runTestsByPath src/consumer/share/__tests__/shareSoakLive.spec.js",
     "test:group:share-limit": "SHARE_SESSION_E2E=1 SHARE_SESSION_LIMIT_E2E=1 jest --forceExit --runInBand --testPathPatterns 'src/consumer/share/__tests__/shareSessionLive\\.spec\\.js'",
-    "test:group:share-budget": "SHARE_BUDGET_E2E=1 jest --forceExit --runInBand --testPathPatterns 'src/consumer/share/__tests__/shareBudgetLive\\.spec\\.js'",
+    "test:group:share-budget": "SHARE_KAFKA44_SETUP=1 SHARE_BUDGET_E2E=1 node --expose-gc node_modules/jest/bin/jest.js --forceExit --runInBand --testPathPatterns 'src/consumer/share/__tests__/shareBudgetLive\\.spec\\.js'",
     "test:group:telemetry-reporter": "TELEMETRY_E2E=1 jest --detectOpenHandles --runInBand --testPathPatterns 'src/telemetry/__tests__/reporterLive\\.spec\\.js' --testNamePattern '^(reporter export|reporter no-resource control)$'",
     "test:group:telemetry-base": "TELEMETRY_E2E=1 jest --detectOpenHandles --runInBand --testPathPatterns 'src/telemetry/__tests__/reporterLive\\.spec\\.js' --testNamePattern '^reporter no-plugin control$'",
     "test:group:telemetry-prefix": "TELEMETRY_E2E=1 jest --detectOpenHandles --runInBand --testPathPatterns 'src/telemetry/__tests__/subscriptionLive\\.spec\\.js' --testNamePattern '^subscription updates$'",

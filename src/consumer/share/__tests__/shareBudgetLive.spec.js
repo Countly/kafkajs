@@ -56,31 +56,59 @@ const offsetsOf = (ranges) =>
  * undecoded rest; a second member then reads what is left. Every record reaches a handler exactly
  * once, the wire carries no release except the stopped member's final, every released record comes
  * back with delivery count 2, no offset is acquired twice by the first member, and the decoded
- * records the fetch loops retain never exceed one budget.
+ * records the fetch loops retain never exceed one budget: before each later part is decoded, the
+ * first record of every earlier part of that loop has been garbage collected.
  * @param {AbortSignal} scope the case scope
  * @returns {Promise<void>}
+ * @throws {Error} When the process runs without `--expose-gc`.
  */
 const runCase = async (scope) => {
+  if (typeof globalThis.gc !== 'function')
+    throw new Error('The retention proof collects garbage: run node with --expose-gc')
   const f = new ShareKafka44Fixture('share-budget', { evidence: 'share-budget' })
   await f.run(async () => {
     const loops = new Set()
+    const tracked = new Map()
     let parts = 0
+    let collected = 0
+    let uncollected = 0
     const send = ShareFetchLoop.prototype.send
     const decodePart = ShareFetchLoop.prototype.decodePart
+    const register = ShareFetchLoop.prototype.register
+    // A plain wrapper, not a spy: a spy keeps every argument and result, which would hold the records.
+    ShareFetchLoop.prototype.register = function (...args) {
+      const row = register.apply(this, args)
+      const [first] = row.walk.deliver.records
+      if (first) {
+        if (!tracked.has(this)) tracked.set(this, [])
+        tracked.get(this).push(new WeakRef(first))
+      }
+      return row
+    }
     const spies = [
       jest.spyOn(ShareFetchLoop.prototype, 'send').mockImplementation(function (exchange) {
         loops.add(this)
         this.decode.maxDecompressedBatchBytes = BUDGET
         return send.call(this, exchange)
       }),
-      jest.spyOn(ShareFetchLoop.prototype, 'decodePart').mockImplementation(function () {
+      jest.spyOn(ShareFetchLoop.prototype, 'decodePart').mockImplementation(async function () {
         parts += 1
+        // A WeakRef target stays alive until its job ends, so the check waits for a later turn.
+        await new Promise((resolve) => setImmediate(resolve))
+        globalThis.gc()
+        globalThis.gc()
+        for (const ref of tracked.get(this) ?? []) {
+          if (ref.deref() === undefined) collected += 1
+          else uncollected += 1
+        }
         return decodePart.call(this)
       }),
     ]
     f.stack.add('restore the share decode budget', () => {
       for (const spy of spies) spy.mockRestore()
+      ShareFetchLoop.prototype.register = register
       loops.clear()
+      tracked.clear()
     })
     let maxRetained = 0
     /** @returns {void} Raises `maxRetained` to the record value bytes the fetch loops hold now. */
@@ -185,6 +213,8 @@ const runCase = async (scope) => {
         batches: BATCHES,
         records: RECORDS,
         parts,
+        collected,
+        uncollected,
         maxRetained,
         stoppedAfter,
         first,
@@ -198,6 +228,8 @@ const runCase = async (scope) => {
     const all = Array.from({ length: RECORDS }, (_, n) => String(n))
     expect(cutAtStop).toBe(true)
     expect(parts).toBeGreaterThan(0)
+    expect(collected).toBeGreaterThan(0)
+    expect(uncollected).toBe(0)
     expect(numeric([...first, ...second].map(({ offset }) => offset))).toEqual(all)
     expect(first.map(({ deliveryCount }) => deliveryCount)).toEqual(first.map(() => 1))
     expect(new Set(acquiredByFirst).size).toBe(acquiredByFirst.length)
