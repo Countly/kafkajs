@@ -872,19 +872,29 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * The broker a one-off discovery read uses when the caller knows no broker to ask: an ordinary
-   * one when Metadata named any, else the attached bootstrap broker, else a new one built on the next
-   * configured seed. Nothing connects here.
+   * Connects one ordinary broker of the table, in shuffled order, so telemetry has a connected
+   * broker to ask. Nothing happens when one is connected already or the table is empty; the
+   * bootstrap broker is never used, since it is discovery-only.
    * @public
    * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking
-   * @param {() => Error|null} [options.guard] caller refusal checked around the build
-   * @returns {Promise<Broker>}
-   * @throws {Error} the caller's refusal, or a retriable error when the build was superseded
+   * @param {() => Error|null} [options.guard] caller refusal, checked before each dial
+   * @returns {Promise<void>}
+   * @throws {Error} the guard's refusal, or the last connection failure when no broker connected
    */
-  async bootstrapBroker({ fence, guard } = {}) {
-    const ordinary = values(this.brokers)
-    return ordinary[0] ?? this.seedBroker ?? this.bootstrap.replace(null, { fence, guard })
+  async connectTelemetryPeer({ guard } = {}) {
+    let failure = null
+    for (const nodeId of shuffle(keys(this.brokers))) {
+      throwIfRefused(guard)
+      if (values(this.brokers).some((broker) => broker.isConnected())) return
+      try {
+        await this.findBroker({ nodeId, preDialGuard: guard })
+        return
+      } catch (caught) {
+        throwIfRefused(guard)
+        failure = caught
+      }
+    }
+    if (failure) throw failure
   }
 
   /**

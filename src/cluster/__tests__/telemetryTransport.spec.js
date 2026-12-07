@@ -8,6 +8,7 @@ const {
   readRequestHeader,
   respondWithFrame,
 } = require('testHelpers')
+const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const apiPair = require('../../../testHelpers/wire/apiVersionsV4')
 const getPair = require('../../../testHelpers/wire/getTelemetrySubscriptionsV0')
 /** @returns {Promise<void>} finite event-loop turn */
@@ -142,6 +143,51 @@ describe('dedicated telemetry transport', () => {
     expect(b[0].endpointRevision > a[0].endpointRevision).toBe(true)
     broker.versionsGeneration = 0
     expect(pool.telemetryCandidates()).toEqual([])
+  })
+})
+
+describe('connecting a telemetry peer', () => {
+  /** @returns {{ cluster: Cluster, transport: object }} a connected cluster whose first image detached the bootstrap broker */
+  const connected = async () => {
+    const scripted = createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
+    const cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'telemetry-peer',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { retries: 0 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    return { cluster, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
+  }
+
+  it('offers no candidate after a plain connect, then one ordinary broker once asked', async () => {
+    const { cluster, transport } = await connected()
+    try {
+      expect(transport.candidates()).toEqual([])
+      await transport.connectPeer({ guard: () => null })
+      expect(transport.candidates()).toHaveLength(1)
+      expect(cluster.brokerPool.seedBroker).toBeFalsy()
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('dials nothing once the guard refuses', async () => {
+    const { cluster, transport } = await connected()
+    const refusal = new Error('closed')
+    try {
+      await expect(transport.connectPeer({ guard: () => refusal })).rejects.toBe(refusal)
+      expect(transport.candidates()).toEqual([])
+    } finally {
+      await cluster.disconnect()
+    }
   })
 })
 

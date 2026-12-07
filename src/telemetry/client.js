@@ -208,7 +208,14 @@ module.exports = class ClientTelemetry {
     const current = () => this.current(op)
     const work = async () => {
       if (!op.handle) {
-        const candidates = this.transport.candidates()
+        let candidates = this.transport.candidates()
+        if (!candidates.length && this.transport.connectPeer) {
+          await this.transport.connectPeer({
+            guard: () => (current() ? null : this.error('closed')),
+          })
+          if (!current()) return null
+          candidates = this.transport.candidates()
+        }
         this.refused = new Set(
           [...this.refused].filter((revision) =>
             candidates.some((c) => c.endpointRevision === revision)
@@ -223,6 +230,9 @@ module.exports = class ClientTelemetry {
         )
         if (!candidate) {
           this.state = 'DORMANT'
+          // No connected broker is not an answer: wait for one, and call it unsupported only when a
+          // connected broker lacks the APIs.
+          if (!candidates.length) return null
           this.unsupported = true
           this.metrics.pauseObservation()
           this.settleWaiters('unsupported')

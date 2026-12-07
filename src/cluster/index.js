@@ -449,6 +449,13 @@ module.exports = class Cluster {
     return {
       /** @returns {ReadonlyArray<object>} ready foreground hints, with no discovery */
       candidates: () => source.telemetryCandidates(),
+      /**
+       * Connects one ordinary broker through the pool's normal path when none is connected.
+       * @param {{guard:Function}} options captured authority
+       * @returns {Promise<void>} resolves once a broker is connected or the table names none
+       * @throws {Error} the guard's refusal, or the last connection failure
+       */
+      connectPeer: ({ guard }) => sharedSetup(() => source.connectTelemetryPeer({ guard })),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
         source.telemetryAdvertisementListener = listener ? () => sharedSetup(listener) : null
@@ -904,21 +911,15 @@ module.exports = class Cluster {
     }
     check()
     const brokers = Object.values(this.brokerPool.brokers)
-    const known =
-      brokers.find((candidate) => candidate.isConnected()) ||
-      brokers[0] ||
-      this.brokerPool.seedBroker
+    const known = brokers.find((candidate) => candidate.isConnected()) || brokers[0]
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
     })
     const read = async () => {
       check()
-      let broker = known
-      if (!broker) {
-        broker = await this.brokerPool.bootstrapBroker({ guard: refusal })
-        check()
-      }
+      const broker = known ?? (await this.brokerPool.connectDiscovery({ guard: refusal }))
+      check()
       await broker.connect()
       check()
       const result = await broker.metadata(topics, {
@@ -1035,8 +1036,7 @@ module.exports = class Cluster {
         const broker =
           brokers.find((candidate) => candidate.isConnected()) ||
           brokers[0] ||
-          this.brokerPool.seedBroker ||
-          (await this.brokerPool.bootstrapBroker({ guard }))
+          (await this.brokerPool.connectDiscovery({ guard }))
 
         const brokerGuard = guard && (() => guard())
         await broker.connect({ guard: brokerGuard })

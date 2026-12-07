@@ -1853,6 +1853,13 @@ describe('Producer > send options', () => {
     /** @returns {boolean} whether the end closes the producer and its connections with it */
     const closes = (action) => action.endsWith('close')
 
+    /**
+     * Timers left after an end that keeps the producer open, relative to the count before it: the
+     * bootstrap connection closes with the first image (-1), and the leader connection opens only
+     * when a send is written (+1), which abort never does and commit always does.
+     */
+    const timerChange = { abort: -1, commit: 0 }
+
     test.each([
       ['explicit plain', { idempotent: false }, -1, false],
       ['downgraded', {}, 1, false],
@@ -4901,10 +4908,7 @@ describe('Producer > send options', () => {
           expect(records[index].body.includes(Buffer.from(marker.repeat(1500)))).toBe(true)
         })
         await expectReleased()
-        // The baseline holds the bootstrap connection that the first image closes; the leader
-        // connection opens only once a request is written.
-        const leader = produceRequests().length > 0 ? 1 : 0
-        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected - 1 + leader)
+        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected + timerChange[action])
       }
     )
 
@@ -4946,10 +4950,7 @@ describe('Producer > send options', () => {
             expect(produceRequests()).toHaveLength(1)
           }
           await expectReleased()
-          // The baseline holds the bootstrap connection that the first image closes; the leader
-          // connection opens only once a request is written.
-          const leader = produceRequests().length > 0 ? 1 : 0
-          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected - 1 + leader)
+          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected + timerChange[action])
         } finally {
           release()
         }

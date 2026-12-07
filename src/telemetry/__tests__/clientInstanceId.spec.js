@@ -222,13 +222,50 @@ describe('public instance ID contract', () => {
 
   test('an established unsupported outcome refuses without opening a transport', async () => {
     const h = setup()
-    h.transport.candidates = () => []
+    h.transport.candidates = () => [
+      { nodeId: 1, host: 'a', port: 1, endpointRevision: 1n, versions: {} },
+    ]
     h.client.resume()
     await jest.advanceTimersByTimeAsync(0)
     await expect(h.client.clientInstanceId({ timeout: 100 })).rejects.toMatchObject({
       reason: 'unsupported',
     })
     expect(h.transport.open).not.toHaveBeenCalled()
+    h.client.suspend()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('no connected broker is no answer: the getter waits and times out, never unsupported', async () => {
+    const h = setup()
+    h.transport.candidates = () => []
+    h.client.resume()
+    await jest.advanceTimersByTimeAsync(0)
+    const result = h.client.clientInstanceId({ timeout: 100 }).catch((error) => error)
+    h.advance(100)
+    await jest.advanceTimersByTimeAsync(100)
+    expect(await result).toMatchObject({ reason: 'timeout' })
+    expect(h.client.unsupported).toBe(false)
+    expect(h.transport.open).not.toHaveBeenCalled()
+    h.client.suspend()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('with no connected broker it asks the transport to connect one and decides from that broker', async () => {
+    const h = setup()
+    const [candidate] = h.transport.candidates()
+    let connected = false
+    h.transport.candidates = () => (connected ? [candidate] : [])
+    h.transport.connectPeer = jest.fn(async () => {
+      connected = true
+    })
+    h.client.resume()
+    await jest.advanceTimersByTimeAsync(0)
+    await settle()
+    const result = h.client.clientInstanceId({ timeout: 100 })
+    h.resolveGet(h.answer)
+    await expect(result).resolves.toBe(ID)
+    expect(h.transport.connectPeer).toHaveBeenCalledTimes(1)
+    expect(h.transport.open).toHaveBeenCalledTimes(1)
     h.client.suspend()
     expect(jest.getTimerCount()).toBe(0)
   })

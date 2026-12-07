@@ -714,3 +714,56 @@ describe.each(lanes())('a topic created after a pattern subscription on the %s l
     )
   }
 })
+
+describe('a discovery read on an empty broker table whose first seed is down', () => {
+  const SEEDS = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(() => {
+    scripted = createScriptedCluster({ nodes: SEEDS }).down(0)
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: SEEDS.map(({ host, port }) => `${host}:${port}`),
+      socketFactory: scripted.socketFactory,
+      clientId: 'dead-first-seed',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {object[]} the Metadata requests the cluster wrote */
+  const asked = () => scripted.requests().filter(({ api }) => api === 'Metadata')
+
+  test('a staged read rotates to the second seed instead of retrying the dead one', async () => {
+    const result = await cluster.stageMetadata({ topics: [] })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
+    expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
+    expect(asked()).toHaveLength(1)
+  })
+
+  test('a group read rotates to the second seed instead of retrying the dead one', async () => {
+    const result = await cluster.groupMetadata({
+      topics: [],
+      allowAutoTopicCreation: false,
+      deadlineAt: performance.now() + 5000,
+      guard: () => null,
+    })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
+    expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
+    expect(asked()).toHaveLength(1)
+  })
+})
