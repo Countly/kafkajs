@@ -475,7 +475,7 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.value.buffer.byteLength).toBe(6)
   })
 
-  test('an owned view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
+  test('an owned view that becomes out of bounds over a still-large store skips copying instead of throwing in set, and routing refuses it', () => {
     const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
     const view = new Uint8Array(store, 20000, 1)
     Object.setPrototypeOf(view, Buffer.prototype)
@@ -487,19 +487,78 @@ describe('Producer > the buffer > small views of large stores', () => {
     copies.note(record, 'value')
     expect(() => copies.copy()).not.toThrow()
     expect(record.value).toBe(owned)
+    expect(ownedBuffer(owned)).toBe(owned)
 
-    const exposed = routingBuffer(owned)
-    expect(exposed).not.toBe(owned)
-    expect(Buffer.isBuffer(exposed)).toBe(true)
-    let thrown
-    try {
-      exposed.at(Infinity)
-    } catch (error) {
-      thrown = error
+    expect(() => routingBuffer(owned)).toThrow(
+      new KafkaJSInvalidConfigurationError('A Buffer changed size while its send was being read')
+    )
+    expect(() => routingBuffer(owned)).toThrow(KafkaJSInvalidConfigurationError)
+  })
+
+  test.each([
+    [
+      'detached',
+      () => {
+        const store = new ArrayBuffer(8)
+        const view = new Uint8Array(store, 2, 4)
+        structuredClone(store, { transfer: [store] })
+        return view
+      },
+    ],
+    [
+      'out of bounds, fixed length',
+      () => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const view = new Uint8Array(store, 4, 4)
+        store.resize(6)
+        return view
+      },
+    ],
+    [
+      'out of bounds, length tracking',
+      () => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const view = new Uint8Array(store, 8)
+        store.resize(4)
+        return view
+      },
+    ],
+  ])(
+    'ownedBuffer, SendCopy and routingBuffer refuse an unowned %s view and keep no view of it',
+    (_, make) => {
+      const view = make()
+      Object.setPrototypeOf(view, Buffer.prototype)
+      const refusal = new KafkaJSInvalidConfigurationError(
+        'A Buffer changed size while its send was being read'
+      )
+
+      expect(() => ownedBuffer(view)).toThrow(refusal)
+      expect(() => ownedBuffer(view)).toThrow(KafkaJSInvalidConfigurationError)
+      expect(() => routingBuffer(view)).toThrow(KafkaJSInvalidConfigurationError)
+      const record = { value: view }
+      expect(() => new SendCopy().note(record, 'value')).toThrow(KafkaJSInvalidConfigurationError)
+      expect(record.value).toBe(view)
     }
-    expect(thrown).toBeDefined()
-    expect(thrown.name).toBe('TypeError')
-    expect(thrown.message).toMatch(/detached|out-of-bounds/)
+  )
+
+  test('loading the package entry and creating its clients detaches no ArrayBuffer', () => {
+    const detaches = [
+      jest.spyOn(globalThis, 'structuredClone'),
+      jest.spyOn(ArrayBuffer.prototype, 'transfer'),
+      jest.spyOn(ArrayBuffer.prototype, 'transferToFixedLength'),
+    ]
+    try {
+      jest.isolateModules(() => {
+        const { Kafka: Fresh } = require('../../../../index')
+        const kafka = new Fresh({ brokers: ['localhost:9092'], logLevel: 0 })
+        kafka.producer()
+        kafka.consumer({ groupId: 'no-detach' })
+        kafka.admin()
+      })
+      for (const spy of detaches) expect(spy).not.toHaveBeenCalled()
+    } finally {
+      for (const spy of detaches) spy.mockRestore()
+    }
   })
 
   test('non-Uint8Array Buffer spoofs and Buffer proxies are rejected by sizing and skipped by ownedBuffer and SendCopy', () => {

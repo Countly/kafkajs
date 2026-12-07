@@ -2,6 +2,7 @@ const { types } = require('node:util')
 const { KafkaJSNonRetriableError, KafkaJSRecordTooLargeError } = require('../../errors')
 const { Codecs, BUILT_IN, Types } = require('../../protocol/message/compression')
 const snappy = require('../../protocol/message/compression/snappy')
+const { probe, CHANGED } = require('../../protocol/recordBatch/entries')
 
 /**
  * The sizes the producer charges against `bufferMemory`. A record's wire size is the Java client's
@@ -89,31 +90,15 @@ const fixedView = (view) => {
 }
 
 /**
- * Creates a permanently detached Buffer view whose backing store can never become readable again.
- * @returns {Buffer}
- */
-const detachedBuffer = () => {
-  const store = new ArrayBuffer(1)
-  const view = new Uint8Array(store, 0, 1)
-  Object.setPrototypeOf(view, Buffer.prototype)
-  // eslint-disable-next-line no-restricted-syntax -- runs at load; invalidates the protector
-  structuredClone(store, { transfer: [store] })
-  return view
-}
-
-/** Permanently detached sentinel replacing unowned views already unreadable at capture or join. */
-const REVOKED_BUFFER = detachedBuffer()
-OWNED_BUFFERS.add(REVOKED_BUFFER)
-
-/**
  * Captures the extent of a genuine Buffer in a library-owned fixed view without reading own
  * properties of the view or its backing store. An already owned view is returned as-is so its
  * captured extent survives a transient shrink; an object without typed-array internal slots is
  * returned untouched so intrinsic sizing rejects it before admission; an unowned genuine view
- * whose store is already detached or out of bounds is replaced with a permanently detached
- * sentinel so a later regrow cannot expose uncharged bytes.
+ * whose store is already detached or out of bounds is refused, so no later regrow can expose
+ * uncharged bytes.
  * @param {Buffer} view
  * @returns {Buffer}
+ * @throws {KafkaJSInvalidConfigurationError} when an unowned genuine view cannot be read
  */
 const ownedBuffer = (view) => {
   if (OWNED_BUFFERS.has(view)) {
@@ -122,9 +107,7 @@ const ownedBuffer = (view) => {
   if (!isGenuineBuffer(view)) {
     return view
   }
-  if (!isReadableView(view)) {
-    return REVOKED_BUFFER
-  }
+  probe(view)
   const copy = fixedView(view)
   OWNED_BUFFERS.add(copy)
   return copy
@@ -132,12 +115,15 @@ const ownedBuffer = (view) => {
 
 /**
  * Creates a fresh, unbranded Buffer view over the same bytes for user-facing callbacks such as a
- * custom partitioner, so no view in `OWNED_BUFFERS` ever escapes the producer. Returns a fresh
- * detached Buffer when `view` is currently detached or out of bounds.
+ * custom partitioner, so no view in `OWNED_BUFFERS` ever escapes the producer.
  * @param {Buffer} view
  * @returns {Buffer}
+ * @throws {KafkaJSInvalidConfigurationError} when `view` is detached or out of bounds
  */
-const routingBuffer = (view) => (isReadableView(view) ? fixedView(view) : detachedBuffer())
+const routingBuffer = (view) => {
+  probe(view)
+  return fixedView(view)
+}
 
 /**
  * Java's `ByteUtils.sizeOfVarint` of a length: the bytes of its zigzag varint.
@@ -420,6 +406,7 @@ class SendCopy {
    * @param {object} container the producer's own record, header object or header-value array
    * @param {string|number} key
    * @returns {void}
+   * @throws {KafkaJSInvalidConfigurationError} when the Buffer is detached or out of bounds
    */
   note(container, key) {
     const view = container[key]
@@ -453,7 +440,7 @@ class SendCopy {
       const view = slots[i + 2]
       const length = slots[i + 3]
       if (lengthOf.call(view) !== length) {
-        throw new KafkaJSNonRetriableError('A Buffer changed size while its send was being read')
+        throw new KafkaJSNonRetriableError(CHANGED)
       }
       store.set(view, offset)
       const slice = store.subarray(offset, offset + length)

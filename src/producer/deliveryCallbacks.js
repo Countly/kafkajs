@@ -12,7 +12,12 @@ const codecError = (error) =>
 /** Copies the Buffer view while keeping its shared bytes. */
 const routingValue = (value) => (Buffer.isBuffer(value) ? routingBuffer(value) : value)
 
-/** Isolates a custom partitioner's record, including repeated header values. */
+/**
+ * Isolates a custom partitioner's record, including repeated header values.
+ * @param {object} message
+ * @returns {object} a frozen copy
+ * @throws {KafkaJSInvalidConfigurationError} when one of its Buffers is detached or out of bounds
+ */
 const routingRecord = (message) => {
   const { headers } = message
   const copy = { ...message }
@@ -72,9 +77,11 @@ class DeliveryCallbacks {
   }
 
   /**
-   * Gives the partitioner private routing inputs and refuses reentry while it runs.
+   * Gives the partitioner private routing inputs and refuses reentry while it runs. A record with
+   * a Buffer that can no longer be read is refused before the partitioner runs, as a partitioner
+   * failure of that send.
    * @param {Function} partitioner
-   * @returns {Function}
+   * @returns {Function} which throws `KafkaJSInvalidConfigurationError` for such a record
    */
   partitioner(partitioner) {
     return (routing) => {

@@ -562,7 +562,8 @@ class ProduceAttempt {
 class CodecFailure extends ProduceAttemptRefused {
   /**
    * @param {object} batch the batch whose compression failed
-   * @param {Error} cause what the caller's factory or compressor threw or rejected with
+   * @param {Error} cause what the caller's factory or compressor threw or rejected with, or the
+   *   refusal of an unreadable Buffer its compressor returned
    */
   constructor(batch, cause) {
     super('A custom compression codec failed', { cause })
@@ -582,7 +583,8 @@ const isFatalCodecError = (error) => localTransactionStateFor(error) === 'FATAL_
  * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
  * identity for batching and bounds; only the encoder gets this wrapper, which gives the caller's
  * factory and compressor their original receivers, refuses a revoked attempt, and turns what they
- * throw into that batch's `CodecFailure` on the producer side of the revocation race.
+ * throw, or a compressed Buffer that is already detached or out of bounds, into that batch's
+ * `CodecFailure` on the producer side of the revocation race.
  * @param {Function} codec the caller's pinned factory
  * @param {number} compression
  * @param {ProduceAttempt} attempt
@@ -602,10 +604,11 @@ const codecFor = (codec, compression, attempt, callbacks, batch) => {
       throw wrapError(error)
     }
     return {
-      compress: async (...args) => {
-        const result = await attempt.compress(() => implementation.compress(...args), wrapError)
-        return Buffer.isBuffer(result) ? ownedBuffer(result) : result
-      },
+      compress: (...args) =>
+        attempt.compress(async () => {
+          const result = await implementation.compress(...args)
+          return Buffer.isBuffer(result) ? ownedBuffer(result) : result
+        }, wrapError),
     }
   }
 }

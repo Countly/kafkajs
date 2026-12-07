@@ -1,4 +1,5 @@
 const DeliveryCallbacks = require('./deliveryCallbacks')
+const { KafkaJSInvalidConfigurationError } = require('../errors')
 
 describe('Producer > DeliveryCallbacks', () => {
   let callbacks
@@ -41,6 +42,35 @@ describe('Producer > DeliveryCallbacks', () => {
       expect(seen.headers.one.equals(header)).toBe(true)
       expect(seen.headers.many[0].equals(header)).toBe(true)
     })
+
+    test.each(['key', 'value', 'header', 'header list'])(
+      'refuses a record whose %s Buffer is out of bounds before the partitioner runs',
+      (field) => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const dead = new Uint8Array(store, 4, 4)
+        Object.setPrototypeOf(dead, Buffer.prototype)
+        store.resize(2)
+        const message = {
+          key: field === 'key' ? dead : 'k',
+          value: field === 'value' ? dead : 'v',
+          headers: {
+            one: field === 'header' ? dead : 'h',
+            many: [field === 'header list' ? dead : 'h'],
+          },
+        }
+        const partitioner = jest.fn(() => 0)
+        const route = callbacks.partitioner(partitioner)
+
+        expect(() => route({ message })).toThrow(
+          new KafkaJSInvalidConfigurationError(
+            'A Buffer changed size while its send was being read'
+          )
+        )
+        expect(() => route({ message })).toThrow(KafkaJSInvalidConfigurationError)
+        expect(partitioner).not.toHaveBeenCalled()
+        expect(callbacks.check()).toBeUndefined()
+      }
+    )
 
     test('refuses reentry while it runs and lifts the refusal after a throw', () => {
       const route = callbacks.partitioner(() => {

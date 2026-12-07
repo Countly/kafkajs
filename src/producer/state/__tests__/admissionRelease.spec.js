@@ -1746,12 +1746,13 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
     )
     await flushAll()
-    await jest.advanceTimersByTimeAsync(LINGER)
-    await flushAll()
 
     expect(alreadyShrunk.state).toBe('rejected')
     expect(alreadyShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
     expect(alreadyShrunk.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
     expect(calls).toHaveLength(0)
 
     const regrownStore = new ArrayBuffer(16, { maxByteLength: 32 })
@@ -1786,7 +1787,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await producer.disconnect()
   })
 
-  test('an initially out-of-bounds length-tracking or fixed Buffer that regrows before linger expires is still refused as changed-size without copying uncharged bytes', async () => {
+  test('an initially out-of-bounds length-tracking or fixed Buffer is refused at the call with nothing charged, and a regrow before linger expires sends nothing', async () => {
     const { producer, cluster, admission } = bufferedProducer({
       capacity: 8192,
       linger: LINGER,
@@ -1805,12 +1806,13 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: trackingView }] })
     )
     await flushAll()
+    expect(trackingSend.state).toBe('rejected')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
     trackingStore.resize(32768)
     trackingView.fill(0x61)
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
-    expect(trackingSend.state).toBe('rejected')
     expect(trackingSend.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
     expect(trackingSend.value.message).toBe('A Buffer changed size while its send was being read')
     expect(calls).toHaveLength(0)
@@ -1824,12 +1826,13 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: fixedView }] })
     )
     await flushAll()
+    expect(fixedSend.state).toBe('rejected')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
     fixedStore.resize(32768)
     fixedView.fill(0x62)
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
-    expect(fixedSend.state).toBe('rejected')
     expect(fixedSend.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
     expect(fixedSend.value.message).toBe('A Buffer changed size while its send was being read')
     expect(calls).toHaveLength(0)
@@ -1890,6 +1893,43 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     )
     await expectEarlierWrittenAlone(fixture)
   })
+
+  test.each([
+    [
+      'a detached',
+      () => {
+        const store = new ArrayBuffer(4)
+        const view = new Uint8Array(store)
+        structuredClone(store, { transfer: [store] })
+        return view
+      },
+    ],
+    [
+      'an out-of-bounds',
+      () => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const view = new Uint8Array(store, 4, 4)
+        store.resize(2)
+        return view
+      },
+    ],
+  ])(
+    '%s Buffer the partitioner puts in a record refuses that send alone before its batch changes, and the earlier send sharing its batch is written without it',
+    async (_, make) => {
+      const view = make()
+      Object.setPrototypeOf(view, Buffer.prototype)
+      const fixture = await shareBatch((message) => {
+        message.value = view
+      })
+
+      expect(fixture.changed.state).toBe('rejected')
+      expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(fixture.changed.value.message).toBe(
+        'A Buffer changed size while its send was being read'
+      )
+      await expectEarlierWrittenAlone(fixture)
+    }
+  )
 
   test('a Uint16Array with Buffer.prototype is rejected before copying, admission or adoption and leaves a healthy coalesced send deliverable', async () => {
     const smallU16 = new Uint16Array(new ArrayBuffer(8), 0, 2)

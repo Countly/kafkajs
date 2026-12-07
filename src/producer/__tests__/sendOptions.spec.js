@@ -2019,7 +2019,7 @@ describe('Producer > send options', () => {
       await expectReleased()
     })
 
-    test('keeps partitioner Buffer views unbranded across prototype mutation, resubmission, and revoked views', async () => {
+    test('keeps partitioner Buffer views unbranded across prototype mutation and resubmission, and refuses an unreadable view before the partitioner', async () => {
       const views = []
       rig = await Rig.start({
         linger: 60000,
@@ -2076,20 +2076,18 @@ describe('Producer > send options', () => {
       const revokedView = new Uint8Array(revokedStore, 4, 4)
       Object.setPrototypeOf(revokedView, Buffer.prototype)
       revokedStore.resize(2)
-      const revokedSent = rig.producer
+      const revokedError = await rig.producer
         .send({
           topic: TOPIC,
           messages: [{ value: revokedView, timestamp: 1000 }],
         })
         .catch((error) => error)
-      await waitFor(() => views.length === 4)
-      expect(views[3].value).not.toBe(revokedView)
-      expect(Buffer.isBuffer(views[3].value)).toBe(true)
-      Object.setPrototypeOf(views[3].value, Uint8Array.prototype)
-      await rig.producer.flush()
-      const revokedError = await revokedSent
       expect(revokedError).toBeInstanceOf(KafkaJSInvalidConfigurationError)
       expect(revokedError.message).toBe('A Buffer changed size while its send was being read')
+      expect(views).toHaveLength(3)
+      revokedStore.resize(32)
+      await rig.producer.flush()
+      expect(views).toHaveLength(3)
 
       const batches = rig.produced().flatMap(({ partitions }) => partitions)
       expect(batches).toHaveLength(3)
@@ -2234,6 +2232,48 @@ describe('Producer > send options', () => {
         const batches = rig.produced().flatMap(({ partitions }) => partitions)
         expect(batches.map(({ partition, count }) => [partition, count])).toEqual([[0, 1]])
         expect(await carriesValue(batches[0].body, CompressionTypes.GZIP)).toBe(true)
+        await expectReleased()
+      }
+    )
+
+    test.each(PATHS)(
+      'on %s a codec returning a detached Buffer fails only its own batch; the batch sharing its request is written once',
+      async (_, options) => {
+        const seen = []
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          async compress(encoder, ...rest) {
+            const bad = encoder.buffer.includes(Buffer.from('bad-record'))
+            seen.push(bad ? 'bad' : 'good')
+            const result = await gzip.compress(encoder, ...rest)
+            if (!bad) return result
+            const store = new ArrayBuffer(result.length)
+            const detached = Buffer.from(store)
+            result.copy(detached)
+            structuredClone(store, { transfer: [store] })
+            return detached
+          },
+        })
+        const produce = jest.spyOn(Broker.prototype, 'produce')
+        rig = await Rig.start({ ...options, linger: 60000 })
+        const send = (value, partition) =>
+          rig.producer.send({ topic: TOPIC, messages: [{ value, partition }], ...compressed })
+        const good = send(VALUE, 0)
+        const bad = send('bad-record', 1).catch((error) => error)
+        await waitFor(() => debit.mock.calls.length === 2)
+        await rig.producer.flush()
+
+        const refusal = await bad
+        expect(refusal).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+        expect(refusal.message).toBe('A Buffer changed size while its send was being read')
+        await expect(good).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        const attempts = produce.mock.calls.map(([{ topicData }]) =>
+          topicData.flatMap(({ partitions }) => partitions.map(({ partition }) => partition))
+        )
+        expect(attempts).toEqual([[0, 1], [0]])
+        expect(seen).toEqual(['good', 'bad', 'good'])
+        const batches = rig.produced().flatMap(({ partitions }) => partitions)
+        expect(batches.map(({ partition, count }) => [partition, count])).toEqual([[0, 1]])
         await expectReleased()
       }
     )

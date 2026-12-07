@@ -32,6 +32,7 @@ const { at, set } = TypedArray
 const getTime = Date.prototype.getTime
 const Bytes = Uint8Array
 
+/** What a caller's Buffer that is detached or out of bounds when the client reads it is refused with. */
 const CHANGED = 'A Buffer changed size while its send was being read'
 /** Marks a `RecordEntries` in every loaded copy of this module. */
 const BRAND = Symbol.for('@countly/kafkajs.RecordEntries')
@@ -553,4 +554,5 @@ module.exports = {
   assertWritten,
   writeTimestamp,
   OWNED_RECORDS,
+  CHANGED,
 }
