@@ -8,11 +8,13 @@ const NODE = { id: 0, host: 'node0', port: 9092 }
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 
 /**
- * A real admin over a one-node scripted cluster whose FindCoordinator refuses every key with `code`.
+ * A real admin over a one-node scripted cluster whose FindCoordinator refuses the keys `refuses`
+ * accepts with `code` and answers the others with the node.
  * @param {number} code the FindCoordinator error code
- * @returns {{ cluster: object, admin: object }}
+ * @param {(key: string) => boolean} [refuses] which keys are refused, every key by default
+ * @returns {{ cluster: object, admin: object, kafka: object }}
  */
-const refusingCluster = (code) => {
+const refusingCluster = (code, refuses = () => true) => {
   const cluster = createScriptedCluster({
     nodes: [NODE],
     profile: 'transactions',
@@ -24,17 +26,21 @@ const refusingCluster = (code) => {
     topics: [],
   }))
   cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
-    coordinators: coordinatorKeys.map((key) => ({
-      key,
-      nodeId: -1,
-      host: '',
-      port: -1,
-      errorCode: code,
-      errorMessage: null,
-    })),
+    coordinators: coordinatorKeys.map((key) =>
+      refuses(key)
+        ? { key, nodeId: -1, host: '', port: -1, errorCode: code, errorMessage: null }
+        : {
+            key,
+            nodeId: NODE.id,
+            host: NODE.host,
+            port: NODE.port,
+            errorCode: 0,
+            errorMessage: null,
+          }
+    ),
   }))
-  const admin = new Kafka(cluster.kafkaOptions({ retry, logLevel: 0 })).admin({ retry })
-  return { cluster, admin }
+  const kafka = new Kafka(cluster.kafkaOptions({ retry, logLevel: 0 }))
+  return { cluster, kafka, admin: kafka.admin({ retry }) }
 }
 
 /**
@@ -57,7 +63,7 @@ const run = async ({ cluster, admin }, work) => {
 }
 
 describe('Admin > a coordinator lookup the broker refuses', () => {
-  test('describeGroups rejects with KafkaJSGroupCoordinatorNotFound carrying GROUP_AUTHORIZATION_FAILED, as 2.2.4 did', async () => {
+  test('describeGroups rejects with KafkaJSGroupCoordinatorNotFound, as 2.2.4 did, with GROUP_AUTHORIZATION_FAILED as its cause', async () => {
     const fixture = refusingCluster(GROUP_AUTHORIZATION_FAILED)
 
     const { error } = await run(fixture, (admin) =>
@@ -73,6 +79,43 @@ describe('Admin > a coordinator lookup the broker refuses', () => {
     const apis = fixture.cluster.requests().map(({ api }) => api)
     expect(apis).toContain('FindCoordinator')
     expect(apis).not.toContain('ConsumerGroupDescribe')
+    expect(apis).not.toContain('DescribeGroups')
+  })
+
+  test('describeGroups with several ids rejects the whole call when one id lookup is refused, as 2.2.4 did', async () => {
+    const fixture = refusingCluster(GROUP_AUTHORIZATION_FAILED, (key) => key === 'refused')
+
+    const { value, error } = await run(fixture, (admin) =>
+      admin.describeGroups(['described', 'refused'])
+    )
+
+    expect(value).toBeUndefined()
+    expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error.cause).toMatchObject({ code: GROUP_AUTHORIZATION_FAILED })
+  })
+
+  test('consumer.describeGroup rejects with KafkaJSGroupCoordinatorNotFound, not a KafkaJSNonRetriableError wrapper', async () => {
+    const { cluster, kafka } = refusingCluster(GROUP_AUTHORIZATION_FAILED)
+    const consumer = kafka.consumer({ groupId: 'g', retry })
+
+    let error
+    try {
+      await consumer.connect()
+      await consumer.describeGroup().catch((e) => {
+        error = e
+      })
+    } finally {
+      await consumer.disconnect()
+      cluster.assertClean()
+    }
+
+    expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error).toMatchObject({
+      name: 'KafkaJSGroupCoordinatorNotFound',
+      cause: { code: GROUP_AUTHORIZATION_FAILED, type: 'GROUP_AUTHORIZATION_FAILED' },
+    })
+    const apis = cluster.requests().map(({ api }) => api)
+    expect(apis).toContain('FindCoordinator')
     expect(apis).not.toContain('DescribeGroups')
   })
 
