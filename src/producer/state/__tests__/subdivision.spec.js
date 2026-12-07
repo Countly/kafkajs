@@ -124,6 +124,30 @@ describe('Producer > Accumulator.cut', () => {
       expect(seen).toEqual({ resolved: [], rejected: [failure] })
     })
 
+    test('rejects an outside settler with the first error and the settlement outcome that half was given', () => {
+      const calls = []
+      const settler = {
+        resolve: (value) => calls.push(['resolve', value]),
+        reject: (...args) => calls.push(['reject', ...args]),
+      }
+      const [head, tail] = Accumulator.cut(
+        { messages: owned([record(0), record(1)]), settlers: [settler] },
+        1
+      )
+      const failure = new Error('tail failed')
+      const settlement = { written: false }
+
+      tail.settlers[0].reject(failure, { projected: true }, settlement)
+      head.settlers[0].resolve({ topicName: TOPIC, partition: 0, baseOffset: '10' })
+
+      expect(calls).toHaveLength(1)
+      const [[kind, error, projected, outcome]] = calls
+      expect(kind).toBe('reject')
+      expect(error).toBe(failure)
+      expect(projected).toBeUndefined()
+      expect(outcome).toBe(settlement)
+    })
+
     test.each([null, undefined])(
       'rejects an outside settler with %p when the first half failed with it, though the second fails with an error',
       (first) => {

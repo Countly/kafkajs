@@ -732,4 +732,30 @@ describe('Producer > the buffer > cancelling the waiters', () => {
     expect(later).toBeInstanceOf(Reservation)
     expect(admission.reserved).toBe(900)
   })
+
+  test('a cancel made as the wait of a send begins rejects that send with the cancel error, and it never waits', async () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    const held = admission.acquire(1000, noDeadline())
+    const timers = jest.getTimerCount()
+    const closed = new Error('closed')
+    let reads = 0
+    const signal = {
+      get error() {
+        reads += 1
+        if (reads === 2) admission.cancel(closed)
+        return null
+      },
+      add: jest.fn(),
+      delete: jest.fn(),
+    }
+
+    await expect(admission.acquire(10, noDeadline(), signal)).rejects.toBe(closed)
+
+    expect(reads).toBe(2)
+    expect(signal.add).not.toHaveBeenCalled()
+    expect(admission.waitingBytes).toBe(0)
+    expect(jest.getTimerCount()).toBe(timers)
+    held.releaseAll()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
 })

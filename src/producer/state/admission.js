@@ -199,7 +199,7 @@ class Admission {
         abortSignal.add(onAbort)
       }
       const timer = setTimeout(() => {
-        if (!this.#waiters.remove(waiter)) return
+        this.#waiters.remove(waiter)
         waiter.resolve = null
         this.#detachAbort(waiter)
         this.#waitingBytes -= bytes
