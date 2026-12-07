@@ -521,3 +521,69 @@ describe('Retry > the budget on a late or stepped clock', () => {
     }
   )
 })
+
+describe('Retry > a fence that fires before a queued attempt runs', () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ now: 0 })
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+    jest.useRealTimers()
+  })
+
+  test('the first attempt is never called and the retry rejects with the fence error', async () => {
+    let cancel
+    const fence = {
+      register: (callback) => {
+        cancel = callback
+        return () => {}
+      },
+    }
+    const fn = jest.fn(async () => 'done')
+    const fenceError = new Error('fenced')
+
+    const settled = createRetry({ ...STEADY, retries: 3, fence })(fn).then(
+      (value) => ({ value }),
+      (error) => ({ error })
+    )
+    cancel(fenceError)
+
+    const outcome = await settled
+    await jest.advanceTimersByTimeAsync(1000)
+
+    expect(outcome.error).toBe(fenceError)
+    expect(fn).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a retried attempt is never called when the fence fires after its timer', async () => {
+    const fenceError = new Error('fenced')
+    let registrations = 0
+    const fence = {
+      register: (callback) => {
+        registrations += 1
+        // Queued before the retried attempt's own microtask, so it settles the retry first.
+        if (registrations === 3) Promise.resolve().then(() => callback(fenceError))
+        return () => {}
+      },
+    }
+    const fn = jest.fn(async () => {
+      throw createErrorFromCode(REQUEST_TIMED_OUT)
+    })
+
+    const settled = createRetry({ ...STEADY, retries: 3, fence })(fn).then(
+      (value) => ({ value }),
+      (error) => ({ error })
+    )
+    await jest.advanceTimersByTimeAsync(0)
+    expect(fn).toHaveBeenCalledTimes(1)
+    await jest.advanceTimersByTimeAsync(100)
+
+    const outcome = await settled
+    expect(registrations).toBe(3)
+    expect(fn).toHaveBeenCalledTimes(1)
+    expect(outcome.error).toBe(fenceError)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+})
