@@ -298,18 +298,21 @@ printf '%s' "$STUB_PR"
       })
     })
 
-    test('a ready pull request runs every check, a push to master every check but the decoder rows, a push elsewhere coverage-frozen alone', () => {
+    test('a ready pull request runs every check, a push to master every check but the decoder rows, a push elsewhere coverage-frozen and the coordinator cache check', () => {
       const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request' }, ['docs/x.md'])).toEqual(full)
       expect(
         scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'master' }, ['docs/x.md'])
       ).toEqual({ ...full, skip: 'decoder-count-performance' })
-      expect(scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'next' }, ['docs/x.md'])).toEqual({
-        only: 'coverage-frozen',
+      const pushed = scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'p11/int' }, ['docs/x.md'])
+      expect(pushed).toEqual({
+        only: 'coverage-frozen,e2e-consumer-protocol-states',
         skip: 'decoder-count-performance',
         run: 'true',
         telemetry: 'false',
       })
+      const coordinator = gate.checks.find(({ id }) => id === 'e2e-consumer-protocol-states')
+      expect(coordinator.compose).toBe('testHelpers/consumerGroupStates/compose.yml')
       expect(
         scope({ GITHUB_EVENT_NAME: 'workflow_dispatch', ONLY_INPUT: 'unit' }, ['docs/x.md'])
       ).toEqual({ only: 'unit', skip: '', run: 'true', telemetry: 'true' })

@@ -101,11 +101,15 @@ class GroupDescriptions {
    * @returns {Promise<{ groups: object[] }>} rows in first-requested wire-id order, each carrying
    *          every field 2.2.4 returned plus the additive ones. An id a coordinator leaves out of
    *          its answer is described through the older API rather than dropped
-   * @throws {KafkaJSNonRetriableError} carrying the code, when a lookup or request fails in a way
-   *         that is not retried: for an id that fell back to DescribeGroups, any group-level code
-   *         that API reports but GROUP_ID_NOT_FOUND (v6), 14, 15 and 16 (an authorization failure,
-   *         say). Such a failure ends the call as soon as it arrives. A group-level error the newer
-   *         API reports stays on that group's row
+   * @throws {Error} the original error, unwrapped, when a metadata refresh or coordinator lookup
+   *         fails in a way that is not retried (a refused lookup is a `KafkaJSGroupCoordinatorNotFound`
+   *         with the broker's code as its `cause`; an authentication failure arrives as it is). As in
+   *         2.2.4, where lookups ran outside the retrier, the call ends at once with that error
+   * @throws {KafkaJSNonRetriableError} carrying the code, when a request fails in a way that is not
+   *         retried: for an id that fell back to DescribeGroups, any group-level code that API
+   *         reports but GROUP_ID_NOT_FOUND (v6), 14, 15 and 16 (an authorization failure, say). Such
+   *         a failure ends the call as soon as it arrives. A group-level error the newer API
+   *         reports stays on that group's row
    * @throws {KafkaJSNumberOfRetriesExceeded} when ids are still unresolved once the retry budget
    *         for an id on its current API is spent; the cause is its last attempt's failure
    *
