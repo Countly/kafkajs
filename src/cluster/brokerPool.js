@@ -813,9 +813,8 @@ module.exports = class BrokerPool {
    */
   telemetryCandidates() {
     const result = []
-    const known = new Set([this.seedBroker, ...Object.values(this.brokers)])
-    for (const broker of known) {
-      if (!broker || broker.retired || !broker.isConnected()) continue
+    for (const broker of new Set(Object.values(this.brokers))) {
+      if (broker.retired || !broker.isConnected()) continue
       const pool = broker.connectionPool
       if (pool.retired || broker.versionsGeneration !== pool.generation) continue
       let entry = this.telemetryAdvertisements.get(broker)
@@ -870,6 +869,22 @@ module.exports = class BrokerPool {
     const ordinary = values(this.brokers).find((broker) => broker.isConnected())
     if (ordinary) return ordinary
     return this.seedBroker?.isConnected() ? this.seedBroker : null
+  }
+
+  /**
+   * The broker a one-off discovery read uses when the caller knows no broker to ask: an ordinary
+   * one when Metadata named any, else the attached bootstrap broker, else a new one built on the next
+   * configured seed. Nothing connects here.
+   * @public
+   * @param {object} [options]
+   * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking
+   * @param {() => Error|null} [options.guard] caller refusal checked around the build
+   * @returns {Promise<Broker>}
+   * @throws {Error} the caller's refusal, or a retriable error when the build was superseded
+   */
+  async bootstrapBroker({ fence, guard } = {}) {
+    const ordinary = values(this.brokers)
+    return ordinary[0] ?? this.seedBroker ?? this.bootstrap.replace(null, { fence, guard })
   }
 
   /**

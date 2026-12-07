@@ -904,17 +904,21 @@ module.exports = class Cluster {
     }
     check()
     const brokers = Object.values(this.brokerPool.brokers)
-    const broker =
+    const known =
       brokers.find((candidate) => candidate.isConnected()) ||
       brokers[0] ||
       this.brokerPool.seedBroker
-    if (!broker) throw new KafkaJSBrokerNotFound('No broker available for group metadata')
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
     })
     const read = async () => {
       check()
+      let broker = known
+      if (!broker) {
+        broker = await this.brokerPool.bootstrapBroker({ guard: refusal })
+        check()
+      }
       await broker.connect()
       check()
       const result = await broker.metadata(topics, {
@@ -1031,8 +1035,8 @@ module.exports = class Cluster {
         const broker =
           brokers.find((candidate) => candidate.isConnected()) ||
           brokers[0] ||
-          this.brokerPool.seedBroker
-        if (!broker) throw new KafkaJSBrokerNotFound('No broker available for staged metadata')
+          this.brokerPool.seedBroker ||
+          (await this.brokerPool.bootstrapBroker({ guard }))
 
         const brokerGuard = guard && (() => guard())
         await broker.connect({ guard: brokerGuard })
