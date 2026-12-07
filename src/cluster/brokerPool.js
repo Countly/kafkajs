@@ -749,12 +749,16 @@ module.exports = class BrokerPool {
    * led by it.
    *
    * A hinted address is not bound to its epoch: a later image that names the broker elsewhere
-   * moves it, even when the image is behind on the hinted partition's epoch, which the cache keeps.
-   * A broker reads an answer's broker list after its topic rows, each from its then current
-   * metadata, so an older epoch in the rows does not make the broker list older than the hint. The
-   * Java client lets every image set node addresses too.
+   * moves it, even when the image is behind on the hinted partition's epoch. The cache never
+   * installs that lower epoch; when such an image does not name the hinted leader at all, the
+   * partition's leader becomes unknown until an image at that epoch or later. A broker reads an
+   * answer's broker list after its topic rows, each from its then current metadata, so an older
+   * epoch in the rows does not make the broker list older than the hint. The Java client lets
+   * every image set node addresses too.
    *
-   * Allocates per call one map of endpoints, one of partitions and the accepted list.
+   * Cost: per call one map of endpoints, one of hints per partition, the distinct-hint array, a
+   * key string per hint and the accepted and retired lists. The sweep for hint-only brokers runs
+   * only while some exist and scans every cached partition once for each of them.
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
    * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} hints
    * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [nodeEndpoints]

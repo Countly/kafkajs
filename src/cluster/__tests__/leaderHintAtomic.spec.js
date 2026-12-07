@@ -201,7 +201,12 @@ describe('Cluster > leader hints of one Produce answer', () => {
       ],
     })
 
-    expect(notes).toEqual([{ brokers: { 1: 9092, 2: 9096 }, a0: [2, 6], a1: [2, 6] }])
+    // One note for the answer's hints, then one for the refresh the leadership error asks for: that
+    // image lags on the epochs, so it keeps them, and names node 2 at 9093.
+    expect(notes).toEqual([
+      { brokers: { 1: 9092, 2: 9096 }, a0: [2, 6], a1: [2, 6] },
+      { brokers: { 1: 9092, 2: 9093 }, a0: [2, 6], a1: [2, 6] },
+    ])
     expect(topology.brokers[2].connectionPool.port).toBe(9093)
     expect(produceTo(scripted)).toEqual([1, 2])
 
@@ -219,7 +224,8 @@ describe('Cluster > leader hints of one Produce answer', () => {
 
     expect(state.produce[2]).toEqual([])
     expect(state.portsAtMetadata.at(-1)).toBe(9093)
-    expect(notes).toHaveLength(1)
+    // The same-epoch hint is refused and tells no one; only the refresh does.
+    expect(notes.slice(2)).toEqual([{ brokers: { 1: 9092, 2: 9096 }, a0: [2, 6], a1: [2, 6] }])
     expect(topology.brokers[2].connectionPool.port).toBe(9096)
     expect(view(cluster)).toMatchObject({ a0: [2, 6], a1: [2, 6] })
     expect(produceTo(scripted)).toEqual([1, 2, 12])
@@ -405,6 +411,18 @@ describe('Cluster > leader hint publication', () => {
 
     expect(publish([hint(1, 2, 7)], [])).toBe(1)
     expect(topology.brokers[3]).toBeUndefined()
+    expect(cluster.brokerPool.retiredBrokers.has(added)).toBe(true)
     expect(view(cluster)).toEqual({ brokers: { 1: 9092, 2: 9093 }, a0: [2, 7], a1: [2, 7] })
+  })
+
+  test('a lagging image that leaves out a broker only a hint added keeps the hinted epoch and leaves the leader unknown', async () => {
+    const { cluster, publish } = await ready()
+
+    expect(publish([hint(0, 3, 6)], [row(3, 9094)])).toBe(1)
+    expect(view(cluster)).toMatchObject({ a0: [3, 6], a1: [1, 5] })
+
+    await cluster.refreshMetadata()
+
+    expect(view(cluster)).toMatchObject({ a0: [-1, 6], a1: [1, 5] })
   })
 })

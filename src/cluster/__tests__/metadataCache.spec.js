@@ -199,15 +199,32 @@ describe('Cluster > MetadataCache', () => {
     expect(events).toEqual([]) // clear() forgets the id, so this is a first sighting, not a recreation
   })
 
-  test('a cached leader whose node id is absent from the fresh broker list is not re-written', () => {
+  test('a lower epoch is never installed: a cached leader the fresh broker list does not name keeps its epoch and becomes unknown', () => {
     cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
-    // node 7 is gone; the fresh response has a lower epoch, which would normally be re-written
+    // node 7 is gone and the fresh response is behind: the epoch stays, the leader is cleared
     const fresh = response({ leader: 2, leaderEpoch: 3, brokers: [0, 1, 2] })
     cache.update(fresh)
 
-    expect(partition0(fresh).leader).toEqual(2)
-    expect(partition0(fresh).leaderEpoch).toEqual(3)
-    expect(cache.leaderEpoch('test-topic', 0)).toEqual(3)
+    expect(partition0(fresh).leader).toEqual(-1)
+    expect(partition0(fresh).leaderEpoch).toEqual(9)
+    expect(cache.leader('test-topic', 0)).toEqual(-1)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+
+    const elected = response({ leader: 2, leaderEpoch: 9, brokers: [0, 1, 2] })
+    cache.update(elected)
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+  })
+
+  test('a scoped refresh that is behind on the epoch and does not name the cached leader clears the leader, keeps the epoch and tells routing', () => {
+    cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
+    const told = jest.fn()
+    cache.onRoutingChange(told)
+
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 3, brokers: [0, 1, 2] }))
+
+    expect(cache.leader('test-topic', 0)).toEqual(-1)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+    expect(told).toHaveBeenCalledTimes(1)
   })
 
   test('an update carrying a lower epoch does not clobber the cached leader', () => {

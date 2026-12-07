@@ -160,15 +160,15 @@ module.exports = class MetadataCache {
           continue
         }
 
-        // Step 2 - never defend a positive leader the cluster no longer advertises.
-        // Step 3 - compare only when both sides know their epoch.
-        if (this.isStale(cached, partition, liveBrokerIds)) {
-          this.logger.debug('Ignoring stale metadata for partition, keeping the cached leader', {
+        // Step 2 - compare only when both sides know their epoch; a lower epoch is never installed.
+        if (this.isStale(cached, partition)) {
+          this.logger.debug('Ignoring stale metadata for partition, keeping the cached epoch', {
             topic: name,
             partition: partition.partitionId,
             cachedLeaderEpoch: cached.leaderEpoch,
             decodedLeaderEpoch: partition.leaderEpoch,
           })
+          this.releaseUnnamedLeader(cached, liveBrokerIds)
           partition.leader = cached.leader
           partition.leaderEpoch = cached.leaderEpoch
         } else {
@@ -358,7 +358,8 @@ module.exports = class MetadataCache {
           continue
         }
 
-        if (this.isStale(cached, partition, liveBrokerIds)) {
+        if (this.isStale(cached, partition)) {
+          changed = this.releaseUnnamedLeader(cached, liveBrokerIds) || changed
           continue
         }
 
@@ -401,25 +402,39 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Whether a response's partition is provably behind what the cache already accepted: the cached
-   * leader is still advertised or is `-1` (an election the cache has seen, which a lagging
-   * response must not undo), both sides know their epoch, and the response's is older. A cached
-   * positive leader the response no longer advertises is not defended. Shared by `update()` and
-   * `updateTopicsById()` so the monotonic rule cannot drift between them.
+   * Whether a response's partition is provably behind what the cache already accepted: both sides
+   * know their epoch and the response's is older, whichever brokers either names. A lower epoch is
+   * never installed, as in the Java client's `Metadata#updateLatestMetadata`. Shared by `update()`
+   * and `updateTopicsById()` so the monotonic rule cannot drift between them.
    *
    * @private
    * @param {{ leader: number, leaderEpoch: number }} cached
    * @param {{ leader: number, leaderEpoch: number }} partition
-   * @param {Set<number>} liveBrokerIds
    * @returns {boolean}
    */
-  isStale(cached, partition, liveBrokerIds) {
+  isStale(cached, partition) {
     return (
-      (cached.leader === NO_LEADER_ID || liveBrokerIds.has(cached.leader)) &&
       cached.leaderEpoch > UNKNOWN_EPOCH &&
       partition.leaderEpoch > UNKNOWN_EPOCH &&
       partition.leaderEpoch < cached.leaderEpoch
     )
+  }
+
+  /**
+   * Makes a defended partition's leader unknown (`-1`, epoch kept) when the response that is
+   * behind it does not advertise that leader: the client cannot route to a broker the cluster
+   * does not name, and the next response at the cached epoch or later sets the leader. In the
+   * cache and in the routing copy.
+   *
+   * @private
+   * @param {{ leader: number, leaderEpoch: number, decoded: object|null }} cached
+   * @param {Set<number>} liveBrokerIds
+   * @returns {boolean} true when the leader was cleared
+   */
+  releaseUnnamedLeader(cached, liveBrokerIds) {
+    if (cached.leader === NO_LEADER_ID || liveBrokerIds.has(cached.leader)) return false
+    this.writeLeader(cached, NO_LEADER_ID, cached.leaderEpoch)
+    return true
   }
 
   /**
