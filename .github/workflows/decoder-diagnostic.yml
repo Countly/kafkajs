@@ -55,8 +55,8 @@ jobs:
       - name: Check out both trees with this checkout's benchmark script
         timeout-minutes: 5
         env:
-          REF_A: ${{ inputs.ref_a || 'fecc6d97bb7ed29f6db0bc3697772c1805cc594e' }}
-          REF_B: ${{ inputs.ref_b || github.sha }}
+          REF_A: ${{ inputs.ref_a || '55b148c0b4b78f65776851029354f6176211d54c' }}
+          REF_B: ${{ inputs.ref_b || 'a04b65509f390260e19a65a66136dc8cf0b74da6' }}
         run: |
           set -euo pipefail
           prepare() {
@@ -70,7 +70,7 @@ jobs:
       - name: Run the arm
         timeout-minutes: 45
         env:
-          MODE: ${{ inputs.mode || 'profile' }}
+          MODE: ${{ inputs.mode || 'plain' }}
           ARM: ${{ inputs.arm || 'readUVarIntArrayAsync' }}
           RUNS: ${{ inputs.runs || '30' }}
           EXTRA_FLAGS: ${{ inputs.extra_flags }}
