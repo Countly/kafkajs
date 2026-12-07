@@ -407,6 +407,7 @@ module.exports = class ConsumerGroup {
             subscription,
             metadataMaxAge,
             retry,
+            requestTimeout,
           })
         : new ClassicGroupProtocol({
             ...membershipOptions,
