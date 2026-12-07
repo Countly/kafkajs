@@ -6,5 +6,5 @@ const requestV4 = require('../v4/request')
  *   allow_auto_topic_creation => BOOLEAN
  */
 
-module.exports = ({ topics, allowAutoTopicCreation = true, brokersOnly }) =>
-  Object.assign(requestV4({ topics, allowAutoTopicCreation, brokersOnly }), { apiVersion: 5 })
+module.exports = ({ topics, allowAutoTopicCreation = true }) =>
+  Object.assign(requestV4({ topics, allowAutoTopicCreation }), { apiVersion: 5 })

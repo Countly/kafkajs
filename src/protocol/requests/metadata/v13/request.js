@@ -29,21 +29,18 @@ const { Metadata: apiKey } = require('../../apiKeys')
  *   object carrying a `topicId`; no other value is accepted
  * @param {boolean} [options.allowAutoTopicCreation=true]
  * @param {boolean} [options.includeTopicAuthorizedOperations=false]
- * @param {boolean} [options.brokersOnly=false] ask for no topic: the empty array, which the broker
- *   answers with its brokers only
  */
 module.exports = ({
   topics,
   allowAutoTopicCreation = true,
   includeTopicAuthorizedOperations = false,
-  brokersOnly = false,
 }) => ({
   apiKey,
   apiVersion: 13,
   apiName: 'Metadata',
   encode: async () => {
     return new Encoder()
-      .writeUVarIntArray(brokersOnly ? [] : topics.length === 0 ? null : topics.map(encodeTopic))
+      .writeUVarIntArray(topics.length === 0 ? null : topics.map(encodeTopic))
       .writeBoolean(allowAutoTopicCreation && !isTopicIdOnly(topics))
       .writeBoolean(includeTopicAuthorizedOperations)
       .writeTaggedFields()

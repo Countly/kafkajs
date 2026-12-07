@@ -918,8 +918,6 @@ module.exports = class Broker {
    * @param {boolean} [options.retainTopicErrors=false] keeps every topic and partition error in
    *   data for the caller to judge, topics first (see the Metadata `checkPartitions`); only a
    *   top-level error throws
-   * @param {boolean} [options.brokersOnly=false] with no topics, asks for the brokers and no topic
-   *   instead of every topic (from Metadata v1)
    * @returns {Promise<object>} decoded response; no cache installation
    * @throws {Error} original transport/auth/parse failure or guard refusal
    */
@@ -932,7 +930,6 @@ module.exports = class Broker {
       includeTopicAuthorizedOperations = false,
       includeClusterAuthorizedOperations = false,
       allowAutoTopicCreation = this.allowAutoTopicCreation,
-      brokersOnly = false,
     } = options
     this.throwIfRefused(guard)
     const cap =
@@ -952,7 +949,6 @@ module.exports = class Broker {
         retainTopicErrors,
         includeTopicAuthorizedOperations,
         includeClusterAuthorizedOperations,
-        brokersOnly,
       }),
       guard
     )

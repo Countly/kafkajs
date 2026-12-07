@@ -8,10 +8,9 @@ const requestV6 = require('../v6/request')
  * @param {object} options
  * @param {string[]} options.topics
  * @param {boolean} [options.allowAutoTopicCreation=true]
- * @param {boolean} [options.brokersOnly=false] ask for no topic (the empty array, not null)
  */
-module.exports = ({ topics, allowAutoTopicCreation = true, brokersOnly }) =>
-  Object.assign(requestV6({ topics, allowAutoTopicCreation, brokersOnly }), { apiVersion: 7 })
+module.exports = ({ topics, allowAutoTopicCreation = true }) =>
+  Object.assign(requestV6({ topics, allowAutoTopicCreation }), { apiVersion: 7 })
 
 module.exports.schema = {
   api: 'Metadata',
