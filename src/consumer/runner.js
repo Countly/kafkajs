@@ -1,5 +1,6 @@
 const { EventEmitter } = require('events')
 const Long = require('../utils/long')
+const { assertOffsets } = require('../utils/offset')
 const createRetry = require('../retry')
 const sleep = require('../utils/sleep')
 const describeThrown = require('../network/describeThrown')
@@ -2075,9 +2076,11 @@ module.exports = class Runner extends EventEmitter {
    * @param {object} batch the calling handler's batch
    * @returns {Promise<void>}
    * @throws {KafkaJSCommitFailedError} when the batch or the membership no longer owns the commit
-   * @throws {KafkaJSNonRetriableError} when this consumer has no group: an explicit payload is group-only
+   * @throws {KafkaJSNonRetriableError} when this consumer has no group: an explicit payload is
+   *   group-only, or when an offset of the payload is not a valid offset (nothing is sent)
    */
   async commitOwnedOffsets(offsets, batch) {
+    if (Array.isArray(offsets.topics)) assertOffsets(offsets.topics)
     if (this.consumerGroup.groupId === undefined) {
       throw new KafkaJSNonRetriableError('Consumer groupId must be a non-empty string.')
     }

@@ -1714,12 +1714,7 @@ module.exports = (params) => {
           )
         }
 
-        let commitOffset
-        try {
-          commitOffset = Long.fromValue(offset)
-        } catch (_) {
-          throw new KafkaJSNonRetriableError(`Invalid offset, expected a long received ${offset}`)
-        }
+        const commitOffset = parseOffset(offset)
 
         if (commitOffset.lessThan(0)) {
           throw new KafkaJSNonRetriableError('Offset must not be a negative number')

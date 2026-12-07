@@ -38,4 +38,16 @@ const parseOffset = (offset) => {
   return new Long(value)
 }
 
-module.exports = { parseOffset }
+/**
+ * Checks every offset of a caller-supplied commit payload with `parseOffset` and changes nothing.
+ * Entries without a `partitions` list are skipped, as the commit path skips them.
+ * @param {{ partitions?: { offset?: unknown }[] }[]} topics
+ * @throws {KafkaJSNonRetriableError} for the first offset `parseOffset` refuses
+ */
+const assertOffsets = (topics) => {
+  for (const { partitions } of topics) {
+    for (const { offset } of partitions || []) parseOffset(offset)
+  }
+}
+
+module.exports = { parseOffset, assertOffsets }
