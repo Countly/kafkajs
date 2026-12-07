@@ -1,6 +1,3 @@
-// eslint-disable-next-line n/no-unsupported-features/node-builtins -- test-only failure diagnostics
-const { createHook } = require('node:async_hooks')
-const { performance } = require('node:perf_hooks')
 const { Kafka, logLevel } = require('../../../../index')
 const { createScriptedCluster, groupScript } = require('../../../../testHelpers/scriptedCluster')
 const { createResourceProbe } = require('../../../../testHelpers/resourceProbe')
@@ -16,9 +13,8 @@ const MEMBER_ID = 'member-1'
 const MEMBER_ID_REQUIRED = 79
 const WAIT_MS = 12000
 const QUIET_MS = 250
-const POLL_MS = 5
-/** Polls in a row that must see no new activity: each is its own event-loop turn. */
-const QUIET_POLLS = QUIET_MS / POLL_MS
+/** Real event-loop turns one settle may take before time moves on anyway: a count, not a time. */
+const SETTLE_TURNS = 100
 const BACKOFF_FLOOR_MS = 50
 const REQUEST_TIMEOUT_MS = 300
 const ROUND_TIMEOUT_MS = 400
@@ -26,86 +22,184 @@ const REBALANCE_TIMEOUT_MS = 30000
 const CLOSE_TIMEOUT_MS = 400
 const DATA_PLANE = ['Fetch', 'ListOffsets', 'OffsetFetch', 'Metadata', 'ApiVersions']
 
-/** @param {number} ms @returns {Promise<void>} resolves after the real delay */
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** @param {number} ms @returns {Promise<void>} resolves after the delay on the episode's clock */
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-/** A frame inside Jest's own packages. */
-const JEST_OWN = /[\\/]node_modules[\\/](@jest[\\/]|jest-)/
+/** @returns {string} where a timer was created, with `@` so Jest keeps the frames it would strip */
+const creationStack = () => {
+  const limit = Error.stackTraceLimit
+  Error.stackTraceLimit = 40
+  const { stack } = new Error('timer created')
+  Error.stackTraceLimit = limit
+  return stack.replace(/^(\s+)at /gm, '$1@ ')
+}
 
-/**
- * @param {string} stack a creation stack taken inside the async hook
- * @returns {string} the first frame outside the hook, Node's internals and the timers module: the
- *   code that asked for the timer
- */
-const callerOf = (stack) =>
-  stack
-    .split('\n')
-    .slice(1)
-    .find((frame) => !/AsyncHook\.init|\(node:/.test(frame)) ?? ''
-
-/** Tracers still on; a test that hangs before `close` must not leave its hook on for the next. */
-const tracers = new Set()
+/** Clocks still installed; a test that hangs before `close` must not leave fake timers on. */
+const clocks = new Set()
 afterEach(() => {
-  for (const tracer of [...tracers]) tracer.disable()
+  for (const clock of [...clocks]) clock.uninstall()
 })
 
 /**
- * Records where each timer created while tracing is on was made, until the timer ends. Only
- * timers created while the episode is traced are judged, so timers left elsewhere in a
- * long-lived Jest worker cannot fail it, and a leaked timer cannot hide behind one that ended.
- * A timer whose direct caller is Jest itself is not the episode's: run in band, Jest's reporter
- * shares the test process and debounces its status output with a 100 ms timer.
- * @returns {{ outliving: () => Promise<string[]>, disable: () => void }} for each traced timer
- *   still active, its delay, callback and creation stack; and a stop
+ * Virtual time for one episode. Jest's modern fake timers own `setTimeout`, `setInterval`, `Date`
+ * and `performance`, for the consumer and the harness alike; `setImmediate`, `process.nextTick` and
+ * `queueMicrotask` stay real, so the scripted sockets hand frames over as they do in production.
+ * Time moves one millisecond at a time and only once those real hand-offs have settled, so the
+ * runner's speed changes how long an episode takes, never what it does or which deadline fires.
  */
-const traceTimers = () => {
-  const live = new Map()
-  const hook = createHook({
-    init(id, type, triggerId, timer) {
-      if (type !== 'Timeout') return
-      const limit = Error.stackTraceLimit
-      Error.stackTraceLimit = 40
-      const stack = new Error('timer created').stack
-      Error.stackTraceLimit = limit
-      if (!JEST_OWN.test(callerOf(stack))) live.set(id, { timer, stack })
-    },
-    destroy(id) {
-      live.delete(id)
-    },
-  }).enable()
-  const tracer = {
-    outliving: async () => {
-      // Node reports a timer's end to `destroy` from a later check phase.
-      await new Promise(setImmediate)
-      await new Promise(setImmediate)
-      // `@` instead of `at`, so Jest keeps the internal frames it would strip from a stack.
-      return [...live.values()].map(
-        ({ timer, stack }) =>
-          `${timer._idleTimeout} ms, ${String(timer._onTimeout).slice(0, 300)}\n` +
-          stack.replace(/^(\s+)at /gm, '$1@ ')
-      )
-    },
-    disable: () => {
-      hook.disable()
-      tracers.delete(tracer)
-    },
+class EpisodeClock {
+  constructor() {
+    this.installed = false
+    this.immediates = new Set()
+    this.timers = new Map()
+    this.restore = []
+    this.realSetImmediate = null
   }
-  tracers.add(tracer)
-  return tracer
-}
 
-/**
- * @param {() => boolean} predicate
- * @param {string} label what is awaited, for the failure
- * @param {number} [budget=WAIT_MS] the most the wait may last
- * @returns {Promise<void>} when the predicate holds
- * @throws {Error} naming `label` when it does not hold within the budget
- */
-const until = async (predicate, label, budget = WAIT_MS) => {
-  const deadline = Date.now() + budget
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`Did not happen in time: ${label}`)
-    await pause(POLL_MS)
+  /**
+   * Fakes the timers, then wraps `setImmediate` to count pending real hand-offs and the fake
+   * timer functions to record where each timer was created.
+   * @returns {void}
+   */
+  install() {
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
+    })
+    this.installed = true
+    clocks.add(this)
+    const original = Object.fromEntries(
+      [
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'setInterval',
+        'clearTimeout',
+        'clearInterval',
+      ].map((name) => [name, globalThis[name]])
+    )
+    // Restored by hand: Jest's own uninstall leaves the real `setImmediate` as it finds it.
+    this.restore.push(() => Object.assign(globalThis, original))
+    const { immediates, timers } = this
+    this.realSetImmediate = original.setImmediate
+
+    globalThis.setImmediate = (callback, ...args) => {
+      const handle = original.setImmediate(() => {
+        immediates.delete(handle)
+        callback(...args)
+      })
+      immediates.add(handle)
+      return handle
+    }
+    globalThis.clearImmediate = (handle) => {
+      immediates.delete(handle)
+      original.clearImmediate(handle)
+    }
+    globalThis.setTimeout = (callback, ms, ...args) => {
+      const handle = original.setTimeout(
+        (...given) => {
+          timers.delete(handle)
+          callback(...given)
+        },
+        ms,
+        ...args
+      )
+      timers.set(handle, { ms, callback, stack: creationStack() })
+      return handle
+    }
+    globalThis.setInterval = (callback, ms, ...args) => {
+      const handle = original.setInterval(callback, ms, ...args)
+      timers.set(handle, { ms, callback, stack: creationStack() })
+      return handle
+    }
+    globalThis.clearTimeout = (handle) => {
+      timers.delete(handle)
+      original.clearTimeout(handle)
+    }
+    globalThis.clearInterval = (handle) => {
+      timers.delete(handle)
+      original.clearInterval(handle)
+    }
+  }
+
+  /**
+   * Restores the real timers; safe to call more than once.
+   * @returns {void}
+   */
+  uninstall() {
+    if (!this.installed) return
+    this.installed = false
+    clocks.delete(this)
+    for (const undo of this.restore.splice(0)) undo()
+    jest.useRealTimers()
+  }
+
+  /**
+   * Runs real event-loop turns until no counted `setImmediate` is pending, at most `SETTLE_TURNS`.
+   * Every turn also drains the microtasks and next-tick callbacks queued before it.
+   * @returns {Promise<void>}
+   */
+  async settle() {
+    let turns = 0
+    do {
+      await new Promise((resolve) => this.realSetImmediate(resolve))
+    } while (this.immediates.size > 0 && ++turns < SETTLE_TURNS)
+  }
+
+  /**
+   * @param {() => boolean} predicate
+   * @param {string} label what is awaited, for the failure
+   * @param {number} [budget=WAIT_MS] the most virtual time the wait may take
+   * @returns {Promise<void>} when the predicate holds
+   * @throws {Error} naming `label` when it does not hold within the budget
+   */
+  async until(predicate, label, budget = WAIT_MS) {
+    const deadline = performance.now() + budget
+    await this.settle()
+    while (!predicate()) {
+      if (performance.now() >= deadline) throw new Error(`Did not happen in time: ${label}`)
+      jest.advanceTimersByTime(1)
+      await this.settle()
+    }
+  }
+
+  /**
+   * @param {number} ms virtual milliseconds to let pass, firing every timer due on the way
+   * @returns {Promise<void>}
+   */
+  async pass(ms) {
+    const end = performance.now() + ms
+    await this.until(() => performance.now() >= end, `${ms} ms to pass`, ms + 1)
+  }
+
+  /**
+   * Moves time until a promise settles.
+   * @template T
+   * @param {Promise<T>} promise
+   * @param {string} label what is awaited, for the failure
+   * @returns {Promise<T>} the promise's own outcome
+   * @throws {Error} its rejection, or naming `label` when it does not settle within `WAIT_MS`
+   */
+  async drive(promise, label) {
+    let done = false
+    const settled = Promise.resolve(promise).finally(() => {
+      done = true
+    })
+    settled.catch(() => {})
+    await this.until(() => done, label)
+    return settled
+  }
+
+  /**
+   * @returns {string[]} for each fake timer still pending, its delay, callback and creation stack;
+   *   a count alone for a pending timer created before the wrappers
+   */
+  outliving() {
+    const count = this.installed ? jest.getTimerCount() : 0
+    if (count === 0) return []
+    const known = [...this.timers.values()].map(
+      ({ ms, callback, stack }) => `${ms} ms, ${String(callback).slice(0, 300)}\n${stack}`
+    )
+    return known.length === count ? known : [...known, `${count - known.length} without a stack`]
   }
 }
 
@@ -164,7 +258,8 @@ const answerWithCode = (api, code) => {
  * handler. It is test support, not a replacement consumer: it holds no group state, and the
  * expectations it checks are the row's named contract, never a snapshot of what the client did.
  * The independent commit store is advanced only by OffsetCommit frames the cluster answers
- * without an error.
+ * without an error. From `open` to `close` the episode runs on its own `EpisodeClock`: a spec that
+ * waits inside an episode uses `until`, `pass` and `drive`, never a real timer.
  *
  * Order of use: `open`, `execute`, `recover`, `verify`, always followed by `close`.
  */
@@ -206,7 +301,36 @@ class ClassicFaultEpisode {
     this.cluster = null
     this.consumer = null
     this.probe = null
-    this.timers = null
+    this.clock = new EpisodeClock()
+  }
+
+  /**
+   * @param {() => boolean} predicate
+   * @param {string} label what is awaited, for the failure
+   * @param {number} [budget=WAIT_MS] the most virtual time the wait may take
+   * @returns {Promise<void>} when the predicate holds on the episode's clock
+   * @throws {Error} naming `label` when it does not hold within the budget
+   */
+  until(predicate, label, budget) {
+    return this.clock.until(predicate, label, budget)
+  }
+
+  /**
+   * @param {number} ms virtual milliseconds to let pass
+   * @returns {Promise<void>}
+   */
+  pass(ms) {
+    return this.clock.pass(ms)
+  }
+
+  /**
+   * @template T
+   * @param {Promise<T>} promise work of the consumer or the cluster that needs time to move
+   * @param {string} label what is awaited, for the failure
+   * @returns {Promise<T>} the promise's own outcome
+   */
+  drive(promise, label) {
+    return this.clock.drive(promise, label)
   }
 
   /**
@@ -248,7 +372,7 @@ class ClassicFaultEpisode {
           records: batches.get(`${partition}|${fetchOffset}`) ?? false,
           abortedTransactions: [],
         }))
-        if (entries.every(({ records }) => records === false)) await pause(maxWaitMs)
+        if (entries.every(({ records }) => records === false)) await delay(maxWaitMs)
         return { partitions: entries }
       })
       .answer('OffsetCommit', ({ topics, memberId, groupGenerationId }) => {
@@ -272,8 +396,8 @@ class ClassicFaultEpisode {
         destroyed: this.cluster.sockets().filter((socket) => socket.destroyed).length,
       }),
     })
-    this.timers = traceTimers()
     this.baseline = await this.probe.snapshot()
+    this.clock.install()
 
     const { retry, groupProtocol, requestTimeout = REQUEST_TIMEOUT_MS } = this.row.config
     this.consumer = new Kafka(
@@ -414,7 +538,10 @@ class ClassicFaultEpisode {
    * @returns {Promise<void>} when the consumer has joined and the handler has seen every record
    */
   async stable() {
-    await until(() => this.joins.length >= 1 && this.allDelivered(), 'a joined, delivering group')
+    await this.until(
+      () => this.joins.length >= 1 && this.allDelivered(),
+      'a joined, delivering group'
+    )
   }
 
   /**
@@ -424,8 +551,11 @@ class ClassicFaultEpisode {
    * @returns {Promise<void>}
    */
   async start() {
-    await this.consumer.subscribe({ topic: TOPIC, fromBeginning: true })
-    await this.consumer.run({
+    await this.drive(
+      this.consumer.subscribe({ topic: TOPIC, fromBeginning: true }),
+      'the subscription'
+    )
+    const running = this.consumer.run({
       autoCommit: false,
       eachMessage: async ({ topic, partition, message }) => {
         const key = `${topic}|${partition}`
@@ -433,10 +563,11 @@ class ClassicFaultEpisode {
         this.inFlight.add(key)
         const value = message.value.toString()
         this.deliveries.push({ id: `${topic}|${partition}|${value}`, at: performance.now() })
-        await pause(1)
+        await delay(1)
         this.inFlight.delete(key)
       },
     })
+    await this.drive(running, 'the run to start')
   }
 
   /**
@@ -452,10 +583,10 @@ class ClassicFaultEpisode {
     const { api, fault } = this.row
     const early = api === 'JoinGroup' || api === 'SyncGroup'
     if (early) this.arm()
-    await this.consumer.connect()
+    await this.drive(this.consumer.connect(), 'the consumer to connect')
     if (early) {
       await this.start()
-      if (fault !== 'none') await until(() => this.faulted !== null, `the faulted ${api}`)
+      if (fault !== 'none') await this.until(() => this.faulted !== null, `the faulted ${api}`)
       if (this.stale) {
         await this.stable()
         await this.quiet()
@@ -466,7 +597,8 @@ class ClassicFaultEpisode {
     await this.stable()
     this.arm()
     if (api === 'Heartbeat') {
-      if (fault === 'none') await until(() => this.frames('Heartbeat').length >= 2, 'heartbeats')
+      if (fault === 'none')
+        await this.until(() => this.frames('Heartbeat').length >= 2, 'heartbeats')
     } else if (api === 'OffsetCommit') {
       this.commitOutcome = this.consumer
         .commitOffsets([{ topic: TOPIC, partition: 0, offset: '3' }])
@@ -482,7 +614,7 @@ class ClassicFaultEpisode {
           (error) => ({ ok: false, name: error.name, message: error.message })
         )
     }
-    if (fault !== 'none') await until(() => this.faulted !== null, `the faulted ${api}`)
+    if (fault !== 'none') await this.until(() => this.faulted !== null, `the faulted ${api}`)
     if (this.stale) await this.replace()
   }
 
@@ -497,14 +629,14 @@ class ClassicFaultEpisode {
   async replace() {
     const joined = this.joins.length
     if (this.row.api === 'LeaveGroup') {
-      this.leaveResult = await this.leaveOutcome
-      await this.consumer.connect()
+      this.leaveResult = await this.drive(this.leaveOutcome, 'the bounded leave')
+      await this.drive(this.consumer.connect(), 'the consumer to reconnect')
     } else {
-      await this.consumer.stop()
+      await this.drive(this.consumer.stop(), 'the consumer to stop')
     }
     this.deliveries.length = 0
     await this.start()
-    await until(() => this.joins.length > joined, 'the replacement join')
+    await this.until(() => this.joins.length > joined, 'the replacement join')
     await this.stable()
     await this.quiet()
   }
@@ -528,24 +660,13 @@ class ClassicFaultEpisode {
   }
 
   /**
-   * Waits until the group did nothing for `QUIET_POLLS` polls in a row. Quiet is counted in
-   * event-loop turns, not wall time: a process the machine did not schedule runs no turn, so a
-   * stall cannot pass for quiet while the answer it delayed still waits in the queue.
+   * Waits until the group did nothing for `QUIET_MS` of virtual time. That time moves only once
+   * the real hand-offs settled, so a delayed answer cannot pass for quiet.
    * @private
    * @returns {Promise<void>} when the group did nothing for a quiet interval
    */
   async quiet() {
-    let last = this.lastActivity()
-    let polls = 0
-    await until(() => {
-      const latest = this.lastActivity()
-      if (latest !== last) {
-        last = latest
-        polls = 0
-      }
-      polls += 1
-      return polls > QUIET_POLLS
-    }, 'a quiet wire')
+    await this.until(() => performance.now() - this.lastActivity() >= QUIET_MS, 'a quiet wire')
   }
 
   /**
@@ -588,9 +709,9 @@ class ClassicFaultEpisode {
       entry.generation === generation &&
       entry.correlationId === correlationId
 
-    await until(() => this.settled.some(heldAnswer), 'the held heartbeat answer to be settled')
+    await this.until(() => this.settled.some(heldAnswer), 'the held heartbeat answer to be settled')
     this.heldAnswer = this.settled.find(heldAnswer)
-    await until(
+    await this.until(
       () =>
         this.frames('Heartbeat').some(
           (frame) =>
@@ -611,7 +732,7 @@ class ClassicFaultEpisode {
   }
 
   /**
-   * Releases the one fault and drives the real event loop until the group is settled again: a
+   * Releases the one fault and moves the episode's clock until the group is settled again: a
    * timed-out request is seen to have closed its connection and its held answer is let go, a stale
    * answer is let go after its replacement completed, and the wire stays quiet while every record
    * has been delivered.
@@ -622,14 +743,15 @@ class ClassicFaultEpisode {
     const { api, fault } = this.row
     if (this.stale) {
       if (this.heldHeartbeat)
-        await until(() => this.heldTimeouts().length > 0, 'the held heartbeat to time out')
+        await this.until(() => this.heldTimeouts().length > 0, 'the held heartbeat to time out')
       this.sentBeforeRelease = this.trace.length
       const late = typeof fault === 'number' ? answerWithCode(api, fault) : undefined
       this.gate.release(typeof late === 'function' ? late(this.gate.call) : late)
       this.released = performance.now()
       if (this.heldHeartbeat) await this.settleHeldHeartbeat()
-      else await pause(QUIET_MS * 2)
-      if (api === 'OffsetCommit') this.commitResult = await this.commitOutcome
+      else await this.pass(QUIET_MS * 2)
+      if (api === 'OffsetCommit')
+        this.commitResult = await this.drive(this.commitOutcome, 'the commit outcome')
       return
     }
     if (fault === 'timeout') {
@@ -641,17 +763,18 @@ class ClassicFaultEpisode {
                   node === this.faulted.node && generation > this.faulted.generation
               )
           : () => this.timeouts.length >= 1
-      await until(closed, 'the held request to close its connection', 9000)
+      await this.until(closed, 'the held request to close its connection', 9000)
       this.gate.release()
     }
     if (api === 'LeaveGroup') {
-      this.leaveResult = await this.leaveOutcome
-      await pause(QUIET_MS)
+      this.leaveResult = await this.drive(this.leaveOutcome, 'the leave outcome')
+      await this.pass(QUIET_MS)
       return
     }
-    if (api === 'OffsetCommit') this.commitResult = await this.commitOutcome
+    if (api === 'OffsetCommit')
+      this.commitResult = await this.drive(this.commitOutcome, 'the commit outcome')
     if (api === 'Heartbeat' && fault !== 'none')
-      await until(
+      await this.until(
         () => this.after().some((frame) => frame.api === 'Heartbeat'),
         'a later heartbeat'
       )
@@ -750,31 +873,31 @@ class ClassicFaultEpisode {
   /**
    * Releases every held gate, closes the consumer, removes the listeners, compares open sockets
    * with the baseline `open` took before building the consumer and requires every timer created
-   * while the episode was traced to have ended. Runs in a `finally`, so a failed episode still
-   * leaves nothing behind.
+   * on the episode's clock to have ended. Runs in a `finally`, so a failed episode still leaves
+   * nothing behind, real timers included.
    * @returns {Promise<void>}
    * @throws {Error} when the consumer cannot be closed, the cluster refused a request, a socket
-   *   outlives the episode, or a timer it created is still active (named by its creation stack)
+   *   outlives the episode, or a timer it created is still pending (named by its creation stack)
    */
   async close() {
     try {
       try {
         if (this.gate?.settle) this.gate.release()
       } finally {
-        if (this.consumer) await this.consumer.disconnect()
+        if (this.consumer) await this.drive(this.consumer.disconnect(), 'the consumer to close')
       }
       this.cluster.assertClean()
-      await pause(50)
+      if (this.clock.installed) await this.pass(50)
       const after = await this.probe.snapshot()
       expect(after.sockets.open).toBe(this.baseline.sockets.open)
-      const outliving = await this.timers.outliving()
+      const outliving = this.clock.outliving()
       if (outliving.length > 0) {
         throw new Error(
-          `${outliving.length} timer(s) created by the episode outlive it:\n${outliving.join('\n\n')}`
+          `${jest.getTimerCount()} timer(s) created by the episode outlive it:\n${outliving.join('\n\n')}`
         )
       }
     } finally {
-      this.timers?.disable()
+      this.clock.uninstall()
       for (const off of this.cleanup.splice(0)) off()
     }
   }
