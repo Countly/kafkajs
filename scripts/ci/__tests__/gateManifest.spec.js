@@ -69,6 +69,7 @@ describe('exit gate manifest', () => {
     expect(check.command).toMatch(/\|\| exit 1$/)
     const planStep = jobs.plan.steps.find(({ id }) => id === 'plan')
     expect(planStep.env.ONLY).toBe('$' + '{{ steps.scope.outputs.only }}')
+    expect(planStep.env.SKIP).toBe('$' + '{{ steps.scope.outputs.skip }}')
     const plan = planStep.run
     expect(plan).toContain('process.env.ONLY')
     expect(jobs.check.env).toMatchObject({
@@ -277,6 +278,7 @@ describe('exit gate manifest', () => {
     ])('a draft pull request that changes %s runs coverage-frozen alone', (file) => {
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, [file])).toEqual({
         only: 'coverage-frozen',
+        skip: '',
         run: 'true',
         telemetry: 'false',
       })
@@ -286,25 +288,66 @@ describe('exit gate manifest', () => {
       const files = ['docs/Testing.md', 'scripts/ci/x.js']
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, files)).toEqual({
         only: 'coverage-frozen',
+        skip: '',
         run: 'false',
         telemetry: 'false',
       })
     })
 
-    test('a ready pull request and a push to master run every check, a push elsewhere coverage-frozen alone', () => {
-      const full = { only: '', run: 'true', telemetry: 'true' }
+    test('a ready pull request runs every check, a push to master every check but the decoder rows, a push elsewhere coverage-frozen alone', () => {
+      const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request' }, ['docs/x.md'])).toEqual(full)
       expect(
         scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'master' }, ['docs/x.md'])
-      ).toEqual(full)
+      ).toEqual({ ...full, skip: 'decoder-count-performance' })
       expect(scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'next' }, ['docs/x.md'])).toEqual({
         only: 'coverage-frozen',
+        skip: 'decoder-count-performance',
         run: 'true',
         telemetry: 'false',
       })
       expect(
         scope({ GITHUB_EVENT_NAME: 'workflow_dispatch', ONLY_INPUT: 'unit' }, ['docs/x.md'])
-      ).toEqual({ only: 'unit', run: 'true', telemetry: 'true' })
+      ).toEqual({ only: 'unit', skip: '', run: 'true', telemetry: 'true' })
+    })
+
+    test('a push plans no decoder rows, and a pull request or dispatch compares them with its own base', () => {
+      const vm = require('vm')
+      const plan = jobs.plan.steps.find(({ id }) => id === 'plan').run
+      const planned = (env) => {
+        let output = ''
+        vm.runInNewContext(plan.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1], {
+          process: { env: { ...env, GITHUB_OUTPUT: 'output' } },
+          require: () => ({
+            readFileSync: () => JSON.stringify(gate),
+            appendFileSync: (_file, text) => {
+              output += text
+            },
+          }),
+        })
+        const line = (key) => output.split('\n').find((text) => text.startsWith(`${key}=`))
+        const ids = JSON.parse(line('matrix').slice('matrix='.length)).include.map(({ id }) => id)
+        return { decoder: line('decoder'), ids }
+      }
+      const pushed = planned({ ONLY: '', SKIP: 'decoder-count-performance' })
+      expect(pushed.decoder).toBe('decoder=false')
+      expect(pushed.ids.filter((id) => id.startsWith('decoder-'))).toEqual([])
+      expect(pushed.ids).toContain('coverage-frozen')
+      const ready = planned({ ONLY: '', SKIP: '' })
+      expect(ready.decoder).toBe('decoder=true')
+      expect(ready.ids.length).toBe(pushed.ids.length + 3)
+      expect(() => planned({ ONLY: '', SKIP: 'no-such-check' })).toThrow('Unknown check')
+
+      const steps = jobs.check.steps
+      const choose = steps.find(({ name }) => name === 'Choose the decoder baseline')
+      expect(choose).toMatchObject({
+        if: "matrix.checkId == 'decoder-count-performance'",
+        env: { GH_TOKEN: '$' + '{{ github.token }}' },
+        run: 'node scripts/ci/decoderBaseline.js pr',
+      })
+      expect(steps.indexOf(choose)).toBeLessThan(steps.findIndex(({ id }) => id === 'run'))
+      const checkout = steps.find(({ uses }) => uses?.startsWith('actions/checkout'))
+      expect(checkout.with['fetch-depth']).toBe(0)
     })
 
     test('the jobs follow the scope, and a run without telemetry does not wait for it', () => {

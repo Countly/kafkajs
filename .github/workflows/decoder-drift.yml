@@ -1,0 +1,87 @@
+# Compares the decoder rows of every commit pushed to master or the integration branch with the fixed
+# release baseline (decoderReleaseBaseline in scripts/ci/gate.json), with the same three partitions and
+# statistics as the exit gate's pull request check. A dispatch may name another 40-hex baseline. A red
+# run never blocks a pull request; the release verifier requires a green push run on master for the
+# tagged commit.
+name: Decoder release drift
+on:
+  push:
+    branches: [master, p11/int]
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: 40-hex commit to compare with; empty uses the release baseline in scripts/ci/gate.json
+        required: false
+        default: ''
+permissions:
+  contents: read
+# One group per pushed commit: a later push neither cancels nor replaces the run of an earlier one,
+# so every merge gets its own verdict.
+concurrency:
+  group: decoder-drift-${{ github.ref }}-${{ github.sha }}-${{ inputs.baseline }}
+  cancel-in-progress: false
+jobs:
+  measure:
+    name: decoder-drift-${{ matrix.partition }}
+    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [frame-1m, frame-other, batch-array]
+    env:
+      PARTITION: ${{ matrix.partition }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Choose the decoder baseline
+        env:
+          BASELINE_INPUT: ${{ inputs.baseline }}
+        run: node scripts/ci/decoderBaseline.js release-drift
+      - name: Compare decoder rows
+        run: node scripts/benchmarks/compareDecoderBounds.js --run --role "$DECODER_ROLE" --baseline "$DECODER_BASELINE" --partition "$PARTITION" || exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decoder-partition-${{ matrix.partition }}
+          retention-days: 14
+          include-hidden-files: true
+          path: |
+            .tmp/decoder-comparison.json
+            .tmp/decoder-comparison/raw/
+
+  verdict:
+    needs: measure
+    if: always()
+    name: decoder-release-drift
+    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: decoder-partition-*
+          path: .tmp/decoder-partitions
+      - name: Combine decoder partitions
+        run: |
+          node scripts/benchmarks/compareDecoderBounds.js --combine \
+            --input .tmp/decoder-partitions/decoder-partition-frame-1m/decoder-comparison.json \
+            --input .tmp/decoder-partitions/decoder-partition-frame-other/decoder-comparison.json \
+            --input .tmp/decoder-partitions/decoder-partition-batch-array/decoder-comparison.json \
+            --out .tmp/decoder-combined.json || exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decoder-combined
+          retention-days: 90
+          include-hidden-files: true
+          path: .tmp/decoder-combined.json

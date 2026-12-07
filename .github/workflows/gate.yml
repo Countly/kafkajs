@@ -15,8 +15,9 @@ on:
         default: ''
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  # A push to master runs every check; a push to the integration branch runs coverage-frozen only,
-  # which records the base measurement the coverage ratchet compares pull requests with.
+  # A push to master runs every check but the decoder rows, which decoder-drift.yml compares with
+  # the release baseline; a push to the integration branch runs coverage-frozen only, which records
+  # the base measurement the coverage ratchet compares pull requests with.
   push:
     branches: [master, p11/int]
 permissions:
@@ -57,19 +58,23 @@ jobs:
         with:
           node-version: 26
       # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
-      # push to a branch other than master runs coverage-frozen alone; telemetry runs only with the
-      # full gate or a dispatch.
+      # push to a branch other than master runs coverage-frozen alone; a push skips the decoder rows;
+      # telemetry runs only with the full gate or a dispatch.
       - id: scope
         env:
           DRAFT: ${{ github.event.pull_request.draft == true }}
           ONLY_INPUT: ${{ inputs.only }}
         run: |
           only=''
+          skip=''
           run=true
           telemetry=true
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch) only="$ONLY_INPUT" ;;
-            push) [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen; telemetry=false; } ;;
+            push)
+              skip=decoder-count-performance
+              [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen; telemetry=false; }
+              ;;
             pull_request)
               if [ "$DRAFT" = true ]; then
                 only=coverage-frozen
@@ -83,11 +88,12 @@ jobs:
               ;;
           esac
           [ "$run" = true ] || telemetry=false
-          { echo "only=$only"; echo "run=$run"; echo "telemetry=$telemetry"; } >> "$GITHUB_OUTPUT" || exit 1
+          { echo "only=$only"; echo "skip=$skip"; echo "run=$run"; echo "telemetry=$telemetry"; } >> "$GITHUB_OUTPUT" || exit 1
       - id: plan
         if: steps.scope.outputs.run == 'true'
         env:
           ONLY: ${{ steps.scope.outputs.only }}
+          SKIP: ${{ steps.scope.outputs.skip }}
         run: |
           node <<'NODE'
           const fs = require('fs')
@@ -96,10 +102,11 @@ jobs:
           const ids = gate.checks.map(check => check.id)
           if (new Set(ids).size !== ids.length) throw new Error('Duplicate check ids')
           const only = (process.env.ONLY || '').split(',').map(id => id.trim()).filter(Boolean)
-          for (const id of only) {
+          const skip = (process.env.SKIP || '').split(',').map(id => id.trim()).filter(Boolean)
+          for (const id of [...only, ...skip]) {
             if (!ids.includes(id)) throw new Error(`Unknown check: ${id}`)
           }
-          const include = gate.checks.filter(check => !only.length || only.includes(check.id))
+          const include = gate.checks.filter(check => (!only.length || only.includes(check.id)) && !skip.includes(check.id))
             .flatMap(({ id, capMinutes, partitions }) => {
               if (!/^[a-z0-9][a-z0-9-]*$/.test(id) || !Number.isInteger(capMinutes) || capMinutes < 1) {
                 throw new Error(`Invalid matrix entry: ${id}`)
@@ -306,6 +313,12 @@ jobs:
           [ -s "$jar" ] || curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 --max-time 120 https://repo.maven.apache.org/maven2/org/apache/kafka/kafka-storage/4.4.0/kafka-storage-4.4.0-test-fixtures.jar -o "$jar"
           printf '%s  %s\n' "$TIERED_JAR_SHA256" "$jar" | sha256sum --check -
           echo "TIERED_REMOTE_DIR=$RUNNER_TEMP/tiered-remote" >> "$GITHUB_ENV"
+      # The decoder rows judge the change against the base it was made on (see decoderBaseline.js).
+      - name: Choose the decoder baseline
+        if: matrix.checkId == 'decoder-count-performance'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/decoderBaseline.js pr
       # coverage-frozen's Jest exit also fails on a missed coverage threshold; its verdict step
       # below decides the check instead.
       - name: Run check

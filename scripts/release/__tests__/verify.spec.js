@@ -82,6 +82,7 @@ const fakeListRuns = (byWorkflow) => {
 const green = () => ({
   'ci.yml': [run()],
   'gate.yml': [run()],
+  'decoder-drift.yml': [run()],
   'weekly.yml': [run({ event: 'workflow_dispatch' })],
 })
 
@@ -361,8 +362,26 @@ describe('verifyRelease', () => {
   })
 
   describe('rule 4: ci.yml and gate.yml push runs', () => {
-    test.each(['ci.yml', 'gate.yml'])('rejects a missing %s run', async (workflow) => {
-      await expectRule(verifyWith({ [workflow]: [] }), 4, new RegExp(workflow.replace('.', '\\.')))
+    test.each(['ci.yml', 'gate.yml', 'decoder-drift.yml'])(
+      'rejects a missing %s run',
+      async (workflow) => {
+        await expectRule(
+          verifyWith({ [workflow]: [] }),
+          4,
+          new RegExp(workflow.replace('.', '\\.'))
+        )
+      }
+    )
+
+    test('rejects a release whose newest decoder-drift.yml push run on master is red, whatever a dispatch says', async () => {
+      const red = at(11, { conclusion: 'failure' })
+      const dispatched = at(12, { event: 'workflow_dispatch' })
+      await expectRule(
+        verifyWith({ 'decoder-drift.yml': [at(9), red, dispatched] }),
+        4,
+        new RegExp(`decoder-drift\\.yml run ${red.id} is completed/failure`)
+      )
+      await expectRule(verifyWith({ 'decoder-drift.yml': [dispatched] }), 4, /decoder-drift\.yml/)
     })
 
     test('rejects a dispatch-only success', async () => {
@@ -472,12 +491,13 @@ describe('verifyRelease', () => {
     ).resolves.toEqual({ version: '3.0.0', distTag: 'latest' })
   })
 
-  test('asks ci.yml and gate.yml for push runs on master of the tagged SHA, and weekly.yml for the SHA only', async () => {
+  test('asks ci.yml, gate.yml and decoder-drift.yml for push runs on master of the tagged SHA, and weekly.yml for the SHA only', async () => {
     const listRuns = fakeListRuns(green())
     await verify({ listRuns })
     expect(listRuns.calls).toEqual([
       ['ci.yml', { event: 'push', branch: 'master', head_sha: SHA }],
       ['gate.yml', { event: 'push', branch: 'master', head_sha: SHA }],
+      ['decoder-drift.yml', { event: 'push', branch: 'master', head_sha: SHA }],
       ['weekly.yml', { head_sha: SHA }],
     ])
   })
@@ -843,6 +863,7 @@ describe('createListRuns', () => {
     const fetch = stubFetch({
       'ci.yml': pages([run()]),
       'gate.yml': pages([run()]),
+      'decoder-drift.yml': pages([run()]),
       'weekly.yml': pages(runs(100, { conclusion: 'failure' }), [run()]),
     })
     await expect(verify({ listRuns: listRunsOver(fetch) })).resolves.toBeDefined()
