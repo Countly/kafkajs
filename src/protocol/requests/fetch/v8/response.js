@@ -54,7 +54,7 @@ const buildDecode = (options) => {
     return { topicName, partitions: await decoder.readArrayAsync(decodePartition, answer) }
   }
 
-  return async (rawData, turn = null) => {
+  return async (rawData, turn) => {
     const decoder = new Decoder(rawData)
     const clientSideThrottleTime = decoder.readInt32()
     const errorCode = decoder.readInt16()

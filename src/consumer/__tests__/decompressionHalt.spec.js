@@ -857,6 +857,22 @@ describe('Consumer > one decompression budget per Fetch answer', () => {
         expect(harness.group.deferredPartitions.size).toBe(0)
       })
 
+      test('names no turn for queued partitions the request does not carry', async () => {
+        const { group } = await createFetchGroup({ partitions: [0, 1] })
+        group.deferPartition(TOPIC, 1)
+        group.deferPartition('other-topic', 4)
+        const entry = (topic, ...partitions) => ({
+          topic,
+          partitions: partitions.map((partition) => ({ partition })),
+        })
+
+        expect(group.expansionTurnFor([entry(TOPIC, 0)])).toBeNull()
+        expect(group.expansionTurnFor([entry('other-topic', 4)])).toEqual({
+          topic: 'other-topic',
+          partition: 4,
+        })
+      })
+
       describe('on an applied assignment', () => {
         const assigned = async () => {
           const { group } = await createFetchGroup({ partitions: [0, 1] })
