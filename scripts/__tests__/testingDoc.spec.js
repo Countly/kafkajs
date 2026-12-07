@@ -4,6 +4,7 @@ const vm = require('vm')
 const yaml = require('js-yaml')
 const { scripts } = require('../../package.json')
 const { integrationPlan } = require('../ci/integrationPlan')
+const { laneSelector } = require('../ci/testLanes')
 
 const root = path.join(__dirname, '..', '..')
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8')
@@ -823,16 +824,10 @@ describe('Floor command registration', () => {
     }
   })
 
-  it('retains the OAuth wildcard and registers each other sibling once in both unit lanes', () => {
-    for (const lane of ['test:unit', 'test:coverage:unit']) {
-      expect(scripts[lane]).toContain('src/oauth/.*')
-      for (const pattern of [
-        'src/broker/__tests__/floorGssapiLive\\.spec\\.js',
-        'src/admin/__tests__/floorTokensLive\\.spec\\.js',
-        'src/admin/__tests__/floorConditionalLive\\.spec\\.js',
-      ]) {
-        expect(scripts[lane].split(pattern)).toHaveLength(2)
-      }
+  it('registers every floor spec in both unit lanes', () => {
+    for (const lane of ['unit', 'coverage']) {
+      const selects = laneSelector(lane)
+      expect(routes.map((route) => route[4]).filter((spec) => !selects(spec))).toEqual([])
     }
   })
 

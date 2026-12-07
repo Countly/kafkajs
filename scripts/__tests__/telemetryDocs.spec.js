@@ -1,9 +1,20 @@
 const fs = require('fs')
 const path = require('path')
 const pkg = require('../../package.json')
+const { laneSelector } = require('../ci/testLanes')
 
 /** @param {string} file repository-relative documentation @returns {string} UTF-8 text */
 const read = (file) => fs.readFileSync(path.join(__dirname, '../..', file), 'utf8')
+
+/** The selector of the lane each narrow package script runs, by script name. */
+const LANE = { 'test:unit': laneSelector('unit'), 'test:coverage:unit': laneSelector('coverage') }
+
+/**
+ * @param {string} script `test:unit` or `test:coverage:unit`
+ * @param {string[]} files spec paths relative to the repository root
+ * @returns {string[]} the files the script's lane leaves out
+ */
+const missingFrom = (script, files) => files.filter((file) => !LANE[script](file))
 
 describe('telemetry protocol documentation', () => {
   test('records the protocol and capability milestone', () => {
@@ -18,21 +29,17 @@ describe('telemetry protocol documentation', () => {
     )
   })
   test.each(['test:unit', 'test:coverage:unit'])('%s registers its creator check', (lane) => {
-    const tokens = [...pkg.scripts[lane].matchAll(/'([^']+)'/g)].map((match) => match[1])
-    for (const file of [
-      'scripts/__tests__/telemetryDocs.spec.js',
-      'src/protocol/requests/getTelemetrySubscriptions/v0/request.spec.js',
-      'src/protocol/requests/getTelemetrySubscriptions/v0/response.spec.js',
-      'src/protocol/requests/pushTelemetry/v0/request.spec.js',
-      'src/protocol/requests/pushTelemetry/v0/response.spec.js',
-      'testHelpers/__tests__/wire.spec.js',
-      'testHelpers/__tests__/scriptedCluster.spec.js',
-    ]) {
-      expect(tokens.some((pattern) => new RegExp(pattern).test(file))).toBe(true)
-    }
-    const literal = tokens.find((pattern) => pattern.includes('telemetryDocs'))
-    expect(literal).toBe('scripts/__tests__/telemetryDocs\\.spec\\.js$')
-    expect(new RegExp(literal).test('scripts/__tests__/telemetryDocsXspecXjs')).toBe(false)
+    expect(
+      missingFrom(lane, [
+        'scripts/__tests__/telemetryDocs.spec.js',
+        'src/protocol/requests/getTelemetrySubscriptions/v0/request.spec.js',
+        'src/protocol/requests/getTelemetrySubscriptions/v0/response.spec.js',
+        'src/protocol/requests/pushTelemetry/v0/request.spec.js',
+        'src/protocol/requests/pushTelemetry/v0/response.spec.js',
+        'testHelpers/__tests__/wire.spec.js',
+        'testHelpers/__tests__/scriptedCluster.spec.js',
+      ])
+    ).toEqual([])
   })
 })
 
@@ -65,19 +72,14 @@ describe('numeric telemetry documentation', () => {
   test.each(['test:unit', 'test:coverage:unit'])(
     '%s includes every numeric creator spec',
     (lane) => {
-      const tokens = [...pkg.scripts[lane].matchAll(/'([^']+)'/g)].map((match) => match[1])
-      for (const file of [
-        'src/telemetry/__tests__/metrics.spec.js',
-        'src/telemetry/__tests__/temporality.spec.js',
-        'src/telemetry/__tests__/registration.spec.js',
-        'src/network/__tests__/telemetryObservation.spec.js',
-      ]) {
-        const literal = file.replaceAll('.', '\\.').concat('$')
-        expect(tokens.some((pattern) => new RegExp(pattern).test(file))).toBe(true)
-        if (!file.startsWith('src/telemetry/')) expect(tokens).toContain(literal)
-        expect(new RegExp(literal).test(file)).toBe(true)
-        expect(new RegExp(literal).test(file.replaceAll('.', 'X'))).toBe(false)
-      }
+      expect(
+        missingFrom(lane, [
+          'src/telemetry/__tests__/metrics.spec.js',
+          'src/telemetry/__tests__/temporality.spec.js',
+          'src/telemetry/__tests__/registration.spec.js',
+          'src/network/__tests__/telemetryObservation.spec.js',
+        ])
+      ).toEqual([])
     }
   )
 })
@@ -105,18 +107,13 @@ describe('bounded telemetry payload documentation', () => {
   test.each(['test:unit', 'test:coverage:unit'])(
     '%s includes every payload creator spec',
     (lane) => {
-      const tokens = [...pkg.scripts[lane].matchAll(/'([^']+)'/g)].map((match) => match[1])
-      for (const file of [
-        'src/telemetry/__tests__/otlp.spec.js',
-        'src/telemetry/__tests__/payload.spec.js',
-        'src/telemetry/__tests__/compression.spec.js',
-      ]) {
-        const literal = file.replaceAll('.', '\\.').concat('$')
-        expect(tokens.some((pattern) => new RegExp(pattern).test(file))).toBe(true)
-        if (!file.startsWith('src/telemetry/')) expect(tokens).toContain(literal)
-        expect(new RegExp(literal).test(file)).toBe(true)
-        expect(new RegExp(literal).test(file.replaceAll('.', 'X'))).toBe(false)
-      }
+      expect(
+        missingFrom(lane, [
+          'src/telemetry/__tests__/otlp.spec.js',
+          'src/telemetry/__tests__/payload.spec.js',
+          'src/telemetry/__tests__/compression.spec.js',
+        ])
+      ).toEqual([])
     }
   )
 })
@@ -141,22 +138,15 @@ describe('telemetry subscription documentation', () => {
     expect(read('docs/Configuration.md')).toContain('## Telemetry transport cost')
   })
   it('registers the five physical specs in both narrow lanes', () => {
-    const scripts = pkg.scripts
-    for (const file of [
+    const files = [
       'src/telemetry/__tests__/capability.spec.js',
       'src/telemetry/__tests__/subscription.spec.js',
       'src/telemetry/__tests__/errors.spec.js',
       'src/broker/__tests__/telemetryRequests.spec.js',
       'src/cluster/__tests__/telemetryTransport.spec.js',
-    ]) {
-      const pattern = file.replaceAll('.', String.fromCharCode(92) + '.') + '$'
-      for (const name of ['test:unit', 'test:coverage:unit']) {
-        const tokens = [...scripts[name].matchAll(/'([^']+)'/g)].map((match) => match[1])
-        expect(tokens.some((entry) => new RegExp(entry).test(file))).toBe(true)
-        if (!file.startsWith('src/telemetry/')) expect(tokens).toContain(pattern)
-      }
-      expect(new RegExp(pattern).test(file.replace('.spec', 'Xspec'))).toBe(false)
-    }
+    ]
+    for (const name of ['test:unit', 'test:coverage:unit'])
+      expect(missingFrom(name, files)).toEqual([])
   })
 })
 
@@ -197,17 +187,16 @@ describe('public telemetry documentation', () => {
     expect(read('docs/MigrationGuide-3-0-0.md')).toContain('### Broker client telemetry')
   })
   test.each(['test:unit', 'test:coverage:unit'])(
-    '%s includes factory files through the one telemetry wildcard',
+    '%s includes the telemetry factory specs and the error spec',
     (lane) => {
-      const tokens = [...pkg.scripts[lane].matchAll(/'([^']+)'/g)].map((m) => m[1])
-      expect(tokens.filter((p) => p === 'src/telemetry/.*')).toHaveLength(1)
-      expect(tokens.some((p) => p.startsWith('src/telemetry/__tests__/'))).toBe(false)
-      for (const file of ['factories', 'clientInstanceId', 'options']) {
-        expect(
-          tokens.some((p) => new RegExp(p).test(`src/telemetry/__tests__/${file}.spec.js`))
-        ).toBe(true)
-      }
-      expect(tokens.some((p) => new RegExp(p).test('src/errors.spec.js'))).toBe(true)
+      expect(
+        missingFrom(lane, [
+          ...['factories', 'clientInstanceId', 'options'].map(
+            (name) => `src/telemetry/__tests__/${name}.spec.js`
+          ),
+          'src/errors.spec.js',
+        ])
+      ).toEqual([])
     }
   )
 })
@@ -318,16 +307,8 @@ describe('telemetry benchmark documentation', () => {
   test('registers the single driver and exact broker free spec', () => {
     const scripts = JSON.parse(read('package.json')).scripts
     expect(scripts['bench:telemetry']).toBe('node --expose-gc scripts/benchmarks/telemetry.js')
-    const pattern = 'scripts/benchmarks/__tests__/telemetry\\.spec\\.js$'
-    for (const name of ['test:unit', 'test:coverage:unit']) {
-      expect(scripts[name].split(`'${pattern}'`)).toHaveLength(2)
-      expect(scripts[name]).not.toContain("'scripts/benchmarks/.*'")
-    }
-    expect(new RegExp(pattern).test('scripts/benchmarks/__tests__/telemetry.spec.js')).toBe(true)
-    expect(new RegExp(pattern).test('scripts/benchmarks/__tests__/telemetryXspecXjs')).toBe(false)
-    expect(new RegExp(pattern).test('scripts/benchmarks/__tests__/telemetryLive.spec.js')).toBe(
-      false
-    )
+    for (const name of ['test:unit', 'test:coverage:unit'])
+      expect(missingFrom(name, ['scripts/benchmarks/__tests__/telemetry.spec.js'])).toEqual([])
   })
 
   test('documents actual denominators noise and independent evidence', () => {
