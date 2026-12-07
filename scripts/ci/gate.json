@@ -3212,6 +3212,8 @@
         "src/admin/__tests__/unknownOutcome.spec.js \u203a a DeleteGroups answer permits a resend only of the groups its coordinator is still loading",
         "src/admin/__tests__/unknownOutcome.spec.js \u203a a DeleteGroups group id that is not a string makes the request unnamed",
         "src/admin/__tests__/unknownOutcome.spec.js \u203a a DeleteGroups group id with a lone surrogate is named as the broker echoes it",
+        "src/admin/__tests__/refusedCoordinatorLookup.spec.js \u203a Admin > a coordinator lookup the broker refuses describeGroups rejects with KafkaJSGroupCoordinatorNotFound carrying GROUP_AUTHORIZATION_FAILED, as 2.2.4 did",
+        "src/admin/__tests__/refusedCoordinatorLookup.spec.js \u203a Admin > a coordinator lookup the broker refuses describeTransactions reports KafkaJSGroupCoordinatorNotFound carrying TRANSACTIONAL_ID_AUTHORIZATION_FAILED on the id row",
         "src/admin/__tests__/responseCoverage.spec.js \u203a per-item mutation answers are checked for exact coverage CreateTopics an answer with one row per sent item parses as before",
         "src/admin/__tests__/responseCoverage.spec.js \u203a per-item mutation answers are checked for exact coverage CreateTopics an answer that leaves a sent item out is rejected",
         "src/admin/__tests__/responseCoverage.spec.js \u203a per-item mutation answers are checked for exact coverage CreateTopics an answer that repeats a sent item is rejected",

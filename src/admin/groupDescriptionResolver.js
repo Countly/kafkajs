@@ -97,6 +97,7 @@ class GroupDescriptionResolver {
    */
   #resolveApi(entry, api) {
     return this.retrier(async () => {
+      let lookup = true
       try {
         this.scope.check()
         const fence = this.consumerOperation
@@ -107,9 +108,10 @@ class GroupDescriptionResolver {
         if (entry.relocating) this.routes.relocate(entry.id)
         entry.route = await this.routes.locate(entry.id)
         this.scope.check()
+        lookup = false
         return await this.#enqueue(api, entry)
       } catch (error) {
-        if (!this.#stopOnTerminal(error)) {
+        if (!this.#stopOnTerminal(error, lookup)) {
           if (isStaleCoordinator(error)) entry.relocating = true
           if (error instanceof KafkaJSBrokerNotFound) this.routes.relocate(entry.id)
         }
@@ -206,16 +208,21 @@ class GroupDescriptionResolver {
   }
 
   /**
-   * Refuses queued writes and late continuations as soon as an error cannot be retried.
+   * Refuses queued writes and late continuations as soon as an error cannot be retried. A lookup
+   * failure ends the call unchanged, as 2.2.4 surfaced it (`KafkaJSGroupCoordinatorNotFound` for a
+   * refused FindCoordinator); a request failure that is not retried ends it as a
+   * `KafkaJSNonRetriableError` carrying the original, as 2.2.4's request retrier did.
    * @param {Error} error original lookup, request or row failure
+   * @param {boolean} [lookup=false] whether the error came from metadata refresh or coordinator lookup
    * @returns {boolean} whether the call is closed
    */
-  #stopOnTerminal(error) {
+  #stopOnTerminal(error, lookup = false) {
     if (this.scope.guard()) return true
     if (
       endsCall(error) ||
       isAnsweredError(error) ||
-      error instanceof KafkaJSNumberOfRetriesExceeded
+      error instanceof KafkaJSNumberOfRetriesExceeded ||
+      (lookup && error != null && !isRetriable(error))
     ) {
       this.scope.stop(error)
     } else if (error == null || !isRetriable(error)) {
