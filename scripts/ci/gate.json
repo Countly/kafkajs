@@ -1142,7 +1142,7 @@
         "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling a draft pull request that changes src/a.js runs coverage-frozen alone",
         "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling a draft pull request that changes testHelpers/x.js runs coverage-frozen alone",
         "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling only a push to the integration branch is grouped by its commit, so master keeps cancel-on-newer",
-        "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling a ready pull request and a push to master run every check, a push elsewhere coverage-frozen alone",
+        "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling a ready pull request and a push to master run every check, a push elsewhere coverage-frozen and the coordinator cache check",
         "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling coverage-frozen is decided by its verdict, which can read the base run and is kept for later runs",
         "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest coverage-frozen scheduling the jobs follow the scope, and a run without telemetry does not wait for it",
         "scripts/ci/__tests__/gateManifest.spec.js \u203a exit gate manifest every check has a unique kebab-case id and a whole number of minutes",

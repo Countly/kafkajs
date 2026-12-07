@@ -15,8 +15,10 @@ on:
         default: ''
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  # A push to master runs every check; a push to the integration branch runs coverage-frozen only,
-  # which records the base measurement the coverage ratchet compares pull requests with.
+  # A push to master runs every check; a push to the integration branch runs coverage-frozen, which
+  # records the base measurement the coverage ratchet compares pull requests with, and the consumer
+  # protocol states check, which saves the coordinator jar cache. A cache saved on a pull request's
+  # base branch is the only one its sibling branches and dispatch runs can restore.
   push:
     branches: [master, p11/int]
 permissions:
@@ -57,8 +59,8 @@ jobs:
         with:
           node-version: 26
       # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
-      # push to a branch other than master runs coverage-frozen alone; telemetry runs only with the
-      # full gate or a dispatch.
+      # push to a branch other than master runs coverage-frozen and the coordinator cache check;
+      # telemetry runs only with the full gate or a dispatch.
       - id: scope
         env:
           DRAFT: ${{ github.event.pull_request.draft == true }}
@@ -69,7 +71,7 @@ jobs:
           telemetry=true
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch) only="$ONLY_INPUT" ;;
-            push) [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen; telemetry=false; } ;;
+            push) [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen,e2e-consumer-protocol-states; telemetry=false; } ;;
             pull_request)
               if [ "$DRAFT" = true ]; then
                 only=coverage-frozen
@@ -230,7 +232,8 @@ jobs:
         if: fromJSON(steps.entry.outputs.check).needs.lz4
         run: node -e "require('lz4-napi')"
       # The patched coordinator jar is built from the Kafka source tarball with Gradle; a cache hit
-      # skips the downloads, and a miss retries them.
+      # skips the downloads, and a miss retries them with a growing pause, so a rate limit from
+      # Maven Central can lift. Pushes to master and the integration branch save the cache.
       - uses: actions/cache@v4
         if: fromJSON(steps.entry.outputs.check).needs.consumerGroupStates || fromJSON(steps.entry.outputs.check).compose == 'testHelpers/consumerGroupStates/compose.yml'
         with:
@@ -243,7 +246,7 @@ jobs:
           for attempt in 1 2 3; do
             [ -s "$jar" ] && break
             rm -rf "$RUNNER_TEMP/coordinator-build"
-            bash ./testHelpers/consumerGroupStates/build.sh "$KAFKA_VERSION" "$RUNNER_TEMP/coordinator-build" || { [ "$attempt" = 3 ] && exit 1; sleep 30; }
+            bash ./testHelpers/consumerGroupStates/build.sh "$KAFKA_VERSION" "$RUNNER_TEMP/coordinator-build" || { [ "$attempt" = 3 ] && exit 1; sleep $((attempt * 90)); }
           done
           test -s "$jar"
           mkdir -p testHelpers/consumerGroupStates/runtime

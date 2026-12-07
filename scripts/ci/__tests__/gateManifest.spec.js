@@ -275,17 +275,20 @@ describe('exit gate manifest', () => {
       })
     })
 
-    test('a ready pull request and a push to master run every check, a push elsewhere coverage-frozen alone', () => {
+    test('a ready pull request and a push to master run every check, a push elsewhere coverage-frozen and the coordinator cache check', () => {
       const full = { only: '', run: 'true', telemetry: 'true' }
       expect(scope({ GITHUB_EVENT_NAME: 'pull_request' }, ['docs/x.md'])).toEqual(full)
       expect(
         scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'master' }, ['docs/x.md'])
       ).toEqual(full)
-      expect(scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'next' }, ['docs/x.md'])).toEqual({
-        only: 'coverage-frozen',
+      const pushed = scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'p11/int' }, ['docs/x.md'])
+      expect(pushed).toEqual({
+        only: 'coverage-frozen,e2e-consumer-protocol-states',
         run: 'true',
         telemetry: 'false',
       })
+      const coordinator = gate.checks.find(({ id }) => id === 'e2e-consumer-protocol-states')
+      expect(coordinator.compose).toBe('testHelpers/consumerGroupStates/compose.yml')
       expect(
         scope({ GITHUB_EVENT_NAME: 'workflow_dispatch', ONLY_INPUT: 'unit' }, ['docs/x.md'])
       ).toEqual({ only: 'unit', run: 'true', telemetry: 'true' })
