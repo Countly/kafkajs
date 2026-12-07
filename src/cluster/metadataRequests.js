@@ -1,9 +1,11 @@
 const { sharedSetup } = require('../admin/deadline')
 const { ON_WRITE } = require('../broker/privateOptions')
 const {
+  KafkaJSConnectionError,
   KafkaJSMetadataNotLoaded,
   KafkaJSNonRetriableError,
   KafkaJSProtocolError,
+  KafkaJSRequestTimeoutError,
 } = require('../errors')
 
 /** @type {WeakSet<Error>} the failures `MetadataRequests.retry` made */
@@ -47,11 +49,8 @@ class Round {
     this.entries = new Set()
     this.started = false
     this.settled = false
-    /** Set when nobody waited for the request any more and its bound passed. */
-    this.abandoned = false
-    /** @type {ReturnType<typeof setTimeout>|null} */
-    this.abandonTimer = null
-    this.startedAt = 0
+    /** @type {ReturnType<typeof setTimeout>|null} ends the request when its bound passes */
+    this.boundTimer = null
     /** @type {import('../broker')|null} the broker the request went out on */
     this.sender = null
     /** The endpoint revision when the request was written; null before. */
@@ -72,9 +71,9 @@ class Round {
     return this.unwanted
   }
 
-  /** @returns {boolean} settled or abandoned, and every demand took its answer or left */
+  /** @returns {boolean} settled, and every demand took its outcome or left */
   done() {
-    return (this.settled || this.abandoned) && this.idle()
+    return this.settled && this.idle()
   }
 }
 
@@ -114,8 +113,9 @@ class Entry {
  * others wait for the next request on another broker. The endpoint revision is read when the
  * request is written, so the publisher can tell an image a later leader hint overtook. The next
  * request starts once every demand of the previous one has taken its answer or left, so a demand
- * that discards an overtaken image joins the very next request; a written request nobody waits
- * for holds the line at most `bound` milliseconds from its start.
+ * that discards an overtaken image joins the very next request. Whether or not anyone waits, a
+ * request holds the line at most `bound` milliseconds from its write (or from its start while it
+ * is not written): then it fails as a failed send on its broker and a late answer is discarded.
  */
 class MetadataRequests {
   /**
@@ -153,13 +153,15 @@ class MetadataRequests {
    * @param {(preferred: import('../broker')[], avoided: Set<import('../broker')>) =>
    *   import('../broker')|null} options.select a current broker to send on, preferring the
    *   demands' own selections and never one in `avoided`; null when there is none
-   * @param {number} options.bound how long, from its start, a request nobody waits for may hold
-   *   the line, in milliseconds
+   * @param {number} options.bound how long a request may hold the line without an outcome, in
+   *   milliseconds
    */
   constructor({ revision, select, bound }) {
     this.revision = revision
     this.select = select
     this.bound = bound
+    /** @type {Error|null} set once the line is closed: nothing starts on it any more */
+    this.closed = null
     /** @type {Round|null} the request on the wire, or settled and not yet taken */
     this.current = null
     /** @type {Round[]} follow-ups, at most one per shape, in arrival order */
@@ -211,9 +213,8 @@ class MetadataRequests {
   }
 
   /**
-   * Ends one enrolment: a follow-up not started drops it, a settled request whose demands have all
-   * left lets the next one start, and a written request whose demands have all left starts its
-   * bound.
+   * Ends one enrolment: a follow-up not started drops it, and a settled request whose demands have
+   * all left lets the next one start. A started request that is not settled keeps its bound.
    * @private
    * @param {Entry} entry
    * @returns {void}
@@ -223,25 +224,44 @@ class MetadataRequests {
     entry.released = true
     const { round } = entry
     if (!round.started) round.entries.delete(entry)
-    else if (!round.settled && !round.abandonTimer && round.idle()) this.abandonLater(round)
     this.advance()
   }
 
   /**
-   * Lets the line move past a request nobody waits for once `bound` passed since it started.
-   * Its answer, if any, publishes nothing.
+   * (Re)starts a request's bound; the timer is unref'd and cleared when the request settles.
    * @private
    * @param {Round} round
    * @returns {void}
    */
-  abandonLater(round) {
-    const delay = Math.max(0, round.startedAt + this.bound - Date.now())
-    round.abandonTimer = setTimeout(() => {
-      round.abandonTimer = null
-      round.abandoned = true
+  armBound(round) {
+    if (round.settled) return
+    clearTimeout(round.boundTimer)
+    round.boundTimer = setTimeout(() => {
+      round.boundTimer = null
+      this.fail(
+        round,
+        new KafkaJSRequestTimeoutError(
+          `Metadata request to broker ${round.sender?.nodeId} timed out after ${this.bound} ms`,
+          { broker: round.sender?.nodeId }
+        )
+      )
+    }, this.bound)
+    round.boundTimer.unref?.()
+  }
+
+  /**
+   * Closes the line: the request on the wire fails every demand that still waits for it, and every
+   * follow-up is refused when its turn comes, so no timer outlives the line's owner. A late answer
+   * is discarded.
+   * @returns {void}
+   */
+  close() {
+    this.closed = new KafkaJSConnectionError('The metadata line was closed')
+    if (this.current && !this.current.settled) {
+      this.settle(this.current, (entry) => entry.reject(this.closed))
+    } else {
       this.advance()
-    }, delay)
-    round.abandonTimer.unref?.()
+    }
   }
 
   /**
@@ -272,7 +292,7 @@ class MetadataRequests {
     const avoided = new Set()
     for (const entry of round.entries) {
       if (entry.released) continue
-      const refusal = refusalOf(entry.demand)
+      const refusal = this.closed ?? refusalOf(entry.demand)
       if (refusal) {
         entry.reject(refusal)
         continue
@@ -300,7 +320,6 @@ class MetadataRequests {
     }
     this.current = round
     round.sender = sender
-    round.startedAt = Date.now()
     for (const entry of live) {
       entry.sentBefore = entry.demand.sent
       entry.demand.sent = true
@@ -308,17 +327,20 @@ class MetadataRequests {
     const named = round.shape.startsWith('named')
     const topics = named ? [...new Set(live.flatMap(({ demand }) => demand.topics))] : []
     const options = {
-      guard: () => round.refusal(),
+      guard: () => (round.settled ? round.unwanted : round.refusal()),
       allowAutoTopicCreation: round.shape.endsWith('true'),
       ...(named && { retainTopicErrors: true }),
       [ON_WRITE]: () => {
         round.writtenAt = this.revision()
+        this.armBound(round)
       },
     }
+    this.armBound(round)
     sharedSetup(() => sender.metadata(topics, options)).then(
       (response) =>
+        round.settled ||
         this.settle(round, (entry) => entry.resolve({ response, writtenAt: round.writtenAt })),
-      (error) => this.fail(round, error)
+      (error) => round.settled || this.fail(round, error)
     )
     return true
   }
@@ -359,10 +381,8 @@ class MetadataRequests {
    */
   settle(round, hand) {
     round.settled = true
-    if (round.abandonTimer) {
-      clearTimeout(round.abandonTimer)
-      round.abandonTimer = null
-    }
+    clearTimeout(round.boundTimer)
+    round.boundTimer = null
     for (const entry of round.entries) if (!entry.released) hand(entry)
     this.advance()
   }

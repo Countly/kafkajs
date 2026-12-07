@@ -335,6 +335,7 @@ module.exports = class BrokerPool {
           throw new KafkaJSConnectionError('Recovery routing was superseded')
         }
         this.recoveries++
+        this.closeMetadataLine()
         this.metadata = null
         this.metadataExpireAt = null
         for (const broker of values(table)) brokers.add(broker)
@@ -1089,6 +1090,7 @@ module.exports = class BrokerPool {
     const bootstrap = this.bootstrap.take()
     if (bootstrap) brokers.add(bootstrap)
     this.disconnects++
+    this.closeMetadataLine()
     this.metadata = null
     this.versions = null
 
@@ -1391,6 +1393,17 @@ module.exports = class BrokerPool {
   }
 
   /**
+   * Closes this lifecycle's line, so its request on the wire and its timer end with the lifecycle;
+   * the next refresh starts a new line.
+   * @private
+   * @returns {void}
+   */
+  closeMetadataLine() {
+    this.metadataLine?.requests.close()
+    this.metadataLine = null
+  }
+
+  /**
    * The broker a Metadata request goes out on when it starts. A broker is eligible while it is not
    * retired and no send of these demands failed on it; the one rule serves both choices, so a
    * broker `findConnectedBroker` hands a demand is never refused here unless it was retired or
@@ -1522,25 +1535,26 @@ module.exports = class BrokerPool {
    * Judges a plain refresh's own topics as a request naming only them would have been parsed: the
    * first topic error in wire order, then the first partition error, a partition without a leader
    * passing only with `allowLeaderless`. A shared request also carried other refreshes' topics;
-   * their rows install only when healthy, so a topic error of another refresh never reaches the
-   * routing of this one.
+   * this refresh installs none of their rows, healthy or not: each of those refreshes installs
+   * its own from the same answer.
    * @private
    * @param {object} response decoded answer, topic and partition errors retained
    * @param {string[]} topics this refresh's names
    * @param {{ allowLeaderless?: boolean }} options
-   * @returns {object} the response, or a copy without the other refreshes' failed topic rows
+   * @returns {object} the response, or a copy that carries only this refresh's rows
    * @throws {import('../errors').KafkaJSProtocolError} this refresh's first topic or partition error
    */
   ownTopics(response, topics, { allowLeaderless }) {
-    const failed = ({ topicErrorCode }) => topicErrorCode != null && failure(topicErrorCode)
     const own = new Set(topics)
     const mine = response.topicMetadata.filter(({ topic }) => own.has(topic))
-    const refused = mine.find(failed)
+    const refused = mine.find(
+      ({ topicErrorCode }) => topicErrorCode != null && failure(topicErrorCode)
+    )
     if (refused) throw createErrorFromCode(refused.topicErrorCode)
     checkPartitions(mine, { allowLeaderless })
-    return response.topicMetadata.some(failed)
-      ? { ...response, topicMetadata: response.topicMetadata.filter((row) => !failed(row)) }
-      : response
+    return mine.length === response.topicMetadata.length
+      ? response
+      : { ...response, topicMetadata: mine }
   }
 
   /**

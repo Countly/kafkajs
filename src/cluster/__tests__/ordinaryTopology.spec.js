@@ -6,6 +6,7 @@ const {
   KafkaJSMetadataNotLoaded,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -27,8 +28,9 @@ const NO_TOPIC_ID = '00000000-0000-0000-0000-000000000000'
 
 /**
  * @param {string} name
- * @param {{ topicId: string, leaderId: number, leaderEpoch: number }|{ errorCode: number }} [topic]
- *   absent: unknown; with only an `errorCode`: refused with it
+ * @param {{ topicId: string, leaderId: number, leaderEpoch: number, partitionErrorCode?: number }|{ errorCode: number }} [topic]
+ *   absent: unknown; with only an `errorCode`: refused with it; `partitionErrorCode` is the error
+ *   of its one partition
  * @returns {object} the Metadata answer row of one topic with one partition
  */
 const topicRow = (name, topic) =>
@@ -41,7 +43,7 @@ const topicRow = (name, topic) =>
         topicAuthorizedOperations: -2147483648,
         partitions: [
           {
-            errorCode: 0,
+            errorCode: topic.partitionErrorCode ?? 0,
             partitionIndex: 0,
             leaderId: topic.leaderId,
             leaderEpoch: topic.leaderEpoch,
@@ -795,6 +797,40 @@ describe('Cluster > ordinary topology', () => {
     expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).not.toContain('y')
     expect(statuses).toEqual([])
   })
+
+  test("a plain refresh installs only its own topics' rows, so another refresh's leaderless row is never installed", async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092)]
+    state.topics = {
+      x: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      y: { topicId: TOPIC_B, leaderId: -1, leaderEpoch: -1, partitionErrorCode: 5 },
+    }
+    await cluster.connect()
+    await cluster.addTargetTopic('x')
+    const pool = cluster.brokerPool
+    const before = metadataRequests(scripted).length
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const outstanding = pool.refreshMetadata(['x'], { guard: () => null })
+    await hold.executed()
+    const older = pool.refreshMetadata(['x'], { guard: () => null })
+    const leaderless = pool.refreshMetadata(['y'], { guard: () => null }).then(
+      () => null,
+      (error) => error
+    )
+    await turns(20)
+    hold.deliver()
+
+    await expect(older).resolves.toBeUndefined()
+    const error = await leaderless
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(error.cause).toMatchObject({ type: 'LEADER_NOT_AVAILABLE' })
+    await outstanding
+    const requests = metadataRequests(scripted).slice(before)
+    expect(requests.map(askedFor)).toEqual([['x'], ['x', 'y']])
+    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['x'])
+    expect(cluster.topicId('y')).toBeUndefined()
+  })
 })
 
 describe('MetadataRequests', () => {
@@ -921,6 +957,114 @@ describe('MetadataRequests', () => {
     replies[1]({ brokers: [], topicMetadata: [] })
     await expect(next.answer).resolves.toMatchObject({ response: { topicMetadata: [] } })
     next.release()
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a silent broker holds the line no longer than its bound from the write, even while a demand waits; the next demand goes out on another broker and the late answer is discarded', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const late = []
+    const silent = {
+      metadata: jest.fn((topics, options) => {
+        options[ON_WRITE]()
+        return new Promise((resolve) => {
+          late.push(resolve)
+        })
+      }),
+    }
+    const healthy = {
+      metadata: jest.fn(async (topics, options) => {
+        options[ON_WRITE]()
+        return { brokers: [], topicMetadata: [] }
+      }),
+    }
+    const select = (preferred, avoided) => preferred.find((broker) => !avoided.has(broker)) ?? null
+    const line = new MetadataRequests({ revision: () => 0, select, bound: 5000 })
+
+    const waiting = line.enroll(demandOf(['a'], silent))
+    const next = line.enroll(demandOf(['b'], healthy))
+    jest.advanceTimersByTime(4999)
+    expect(healthy.metadata).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(line.current.settled).toBe(true)
+
+    await expect(waiting.answer).rejects.toMatchObject({ name: 'KafkaJSRequestTimeoutError' })
+    waiting.release()
+    await expect(next.answer).resolves.toMatchObject({ response: { topicMetadata: [] } })
+    expect(healthy.metadata).toHaveBeenCalledTimes(1)
+    next.release()
+
+    late[0]({ brokers: [], topicMetadata: [{ topic: 'a' }] })
+    await Promise.resolve()
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a request whose waiters all refuse between its start and its write is refused by the guard, and each waiter fails with its own refusal', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const writes = []
+    const broker = {
+      metadata: jest.fn(
+        (topics, options) =>
+          new Promise((resolve, reject) => {
+            writes.push(() => {
+              const refused = options.guard()
+              if (refused) {
+                reject(refused)
+                return
+              }
+              options[ON_WRITE]()
+              resolve({ brokers: [], topicMetadata: [] })
+            })
+          })
+      ),
+    }
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+    const refusals = { a: null, b: null }
+
+    const opener = line.enroll(demandOf(['z'], broker))
+    const a = line.enroll(demandOf(['a'], broker, () => refusals.a))
+    const b = line.enroll(demandOf(['b'], broker, () => refusals.b))
+    writes[0]()
+    await opener.answer
+    opener.release()
+    expect(broker.metadata).toHaveBeenCalledTimes(2)
+    expect([...broker.metadata.mock.calls[1][0]].sort()).toEqual(['a', 'b'])
+
+    refusals.a = new Error('a left')
+    refusals.b = new Error('b left')
+    writes[1]()
+    await expect(a.answer).rejects.toBe(refusals.a)
+    await expect(b.answer).rejects.toBe(refusals.b)
+    a.release()
+    b.release()
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('closing the line fails the request on the wire, refuses every follow-up and leaves no timer', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const broker = {
+      metadata: jest.fn((topics, options) => {
+        options[ON_WRITE]()
+        return new Promise(() => {})
+      }),
+    }
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+
+    const onWire = line.enroll(demandOf(['a'], broker))
+    const queued = line.enroll(demandOf(['b'], broker))
+    expect(jest.getTimerCount()).toBe(1)
+    line.close()
+
+    await expect(onWire.answer).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    onWire.release()
+    await expect(queued.answer).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    queued.release()
+    expect(broker.metadata).toHaveBeenCalledTimes(1)
     expect(line.current).toBeNull()
     expect(line.pending).toEqual([])
     expect(jest.getTimerCount()).toBe(0)
