@@ -2,7 +2,7 @@ const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
-const { COOPERATIVE } = require('../groupProtocol/interface')
+const { COOPERATIVE, ConsumerOperation } = require('../groupProtocol/interface')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSConnectionError } = require('../../errors')
 const { newLogger } = require('testHelpers')
@@ -2802,23 +2802,78 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-1)
     })
 
-    it('completes the leave without ever looking for a coordinator', async () => {
+    it('looks a lost coordinator up once and completes the leave at the request timeout with one warning', async () => {
       const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
       await await startStep(h)
       h.manager.stop()
       h.cluster.dropCoordinatorBindings()
       // A never-settling lookup, which is what the cluster's retrier looks like from here: it
       // retries for tens of seconds. A rejecting double would reject instantly and would pass
-      // even if the leave awaited the lookup, so it proves nothing about the wait.
+      // even if the leave waited on the lookup unbounded, so it proves nothing about the wait.
       h.cluster.findGroupCoordinator.mockImplementation(() => new Promise(() => {}))
       h.cluster.findGroupCoordinator.mockClear()
       const before = h.sent.length
+      let done = false
+      const leaving = h.protocol.leave().then(() => {
+        done = true
+      })
 
-      await expect(h.protocol.leave()).resolves.toBeUndefined()
+      await jest.advanceTimersByTimeAsync(29990)
+      expect(done).toBe(false)
+      await jest.advanceTimersByTimeAsync(10)
+      await leaving
 
-      expect(h.cluster.findGroupCoordinator).not.toHaveBeenCalled()
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       expect(h.sent).toHaveLength(before)
       expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+      expect(h.logged.warn).toHaveBeenCalledWith(
+        'Leaving without a heartbeat: no coordinator was found before the close',
+        expect.objectContaining({ groupId: GROUP_ID })
+      )
+    })
+
+    it('sends the leave to the coordinator its one lookup finds, at -2 for a static member', async () => {
+      const h = build({
+        answers: [heartbeatResponse({ memberEpoch: 3 })],
+        groupInstanceId: 'static-member',
+      })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      h.cluster.findGroupCoordinator.mockClear()
+
+      await h.protocol.leave()
+
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-2)
+      expect(h.logged.warn).not.toHaveBeenCalled()
+    })
+
+    it('ends the lookup at the close deadline when that comes before the request timeout', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      h.cluster.findGroupCoordinator.mockImplementation(() => new Promise(() => {}))
+      h.cluster.findGroupCoordinator.mockClear()
+      const before = h.sent.length
+      const operation = new ConsumerOperation({ deadlineAt: performance.now() + 500 })
+      let done = false
+      const leaving = h.protocol.leave({ operation }).then(() => {
+        done = true
+      })
+
+      await jest.advanceTimersByTimeAsync(490)
+      expect(done).toBe(false)
+      await jest.advanceTimersByTimeAsync(10)
+      await leaving
+
+      expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(h.sent).toHaveLength(before)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+      operation.finish()
     })
 
     it('leaves the same way when the coordinator lookup would fail outright', async () => {
@@ -2828,9 +2883,39 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       h.cluster.dropCoordinatorBindings()
       h.cluster.findGroupCoordinator.mockRejectedValue(new KafkaJSConnectionError('nope'))
 
+      const before = h.sent.length
+
       await expect(h.protocol.leave()).resolves.toBeUndefined()
 
       expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.sent).toHaveLength(before)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+    })
+
+    it('writes the leave only after the calls in flight at its lookup have settled', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      let settleInFlight
+      const drain = jest
+        .spyOn(h.protocol.coordinatorLookup, 'drain')
+        .mockImplementation(() => new Promise((resolve) => (settleInFlight = resolve)))
+      const before = h.sent.length
+      const leaving = h.protocol.leave()
+
+      await jest.advanceTimersByTimeAsync(100)
+
+      expect(drain).toHaveBeenCalledTimes(1)
+      expect(drain.mock.calls[0][0]).toBeGreaterThan(0)
+      expect(drain.mock.calls[0][0]).toBeLessThanOrEqual(30000)
+      expect(h.sent).toHaveLength(before)
+
+      settleInFlight(0)
+      await leaving
+
+      expect(h.sent).toHaveLength(before + 1)
+      expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-1)
     })
 
     it('leaves anyway when the leave heartbeat itself fails', async () => {

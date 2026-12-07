@@ -1,6 +1,6 @@
 const Decoder = require('../../../decoder')
 const { parse: parseV4 } = require('../v4/response')
-const decodeMessages = require('../v4/decodeMessages')
+const AnswerRecords = require('../answerRecords')
 const decoderCache = require('../decoderCache')
 
 /**
@@ -33,25 +33,29 @@ const decodeAbortedTransactions = (decoder) => ({
  * @returns {(rawData: Buffer) => Promise<object>}
  */
 const buildDecode = (options) => {
-  const decodePartition = async (decoder) => ({
-    partition: decoder.readInt32(),
-    errorCode: decoder.readInt16(),
-    highWatermark: decoder.readInt64().toString(),
-    lastStableOffset: decoder.readInt64().toString(),
-    lastStartOffset: decoder.readInt64().toString(),
-    abortedTransactions: decoder.readArray(decodeAbortedTransactions),
-    ...(await decodeMessages(decoder, options)),
-  })
+  const decodePartition = async (decoder, answer) => {
+    const partition = decoder.readInt32()
+    return {
+      partition,
+      errorCode: decoder.readInt16(),
+      highWatermark: decoder.readInt64().toString(),
+      lastStableOffset: decoder.readInt64().toString(),
+      lastStartOffset: decoder.readInt64().toString(),
+      abortedTransactions: decoder.readArray(decodeAbortedTransactions),
+      ...(await answer.decode(decoder, partition)),
+    }
+  }
 
-  const decodeResponse = async (decoder) => ({
-    topicName: decoder.readString(),
-    partitions: await decoder.readArrayAsync(decodePartition),
-  })
+  const decodeResponse = async (decoder, answer) => {
+    const topicName = decoder.readString()
+    answer.topic = topicName
+    return { topicName, partitions: await decoder.readArrayAsync(decodePartition, answer) }
+  }
 
-  return async (rawData) => {
+  return async (rawData, turn) => {
     const decoder = new Decoder(rawData)
     const throttleTime = decoder.readInt32()
-    const responses = await decoder.readArrayAsync(decodeResponse)
+    const responses = await decoder.readArrayAsync(decodeResponse, new AnswerRecords(options, turn))
 
     return { throttleTime, responses }
   }
@@ -60,11 +64,15 @@ const buildDecode = (options) => {
 const decoderFor = decoderCache(buildDecode)
 
 /**
+ * Decodes one answer; all its compressed batches share one decompression budget (see
+ * {@link AnswerRecords}).
  * @param {Buffer} rawData
  * @param {{ checkCrcs?: boolean, maxDecompressedBatchBytes?: number }} [options]
+ * @param {{ topic: string, partition: number }|null} [turn] the partition whose first compressed
+ *   batch gets the full `maxDecompressedBatchBytes` whatever the answer has left
  * @returns {Promise<object>}
  */
-const decode = (rawData, options = {}) => decoderFor(options)(rawData)
+const decode = (rawData, options = {}, turn = null) => decoderFor(options)(rawData, turn)
 
 module.exports = {
   decode,
