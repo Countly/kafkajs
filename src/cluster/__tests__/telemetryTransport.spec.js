@@ -260,6 +260,58 @@ describe('connecting a telemetry peer', () => {
       await cluster.disconnect()
     }
   })
+
+  /** @returns {Promise<{ cluster: Cluster, scripted: object, transport: object }>} a producer-shaped cluster after a plain connect: no Metadata sent, so the table is empty */
+  const plainlyConnected = async () => {
+    const scripted = createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
+    const cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'telemetry-peer',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { retries: 0 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+      metadataMaxIdle: 300000,
+    })
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    return { cluster, scripted, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
+  }
+  const metadataReads = (scripted) => scripted.requests().filter(({ api }) => api === 'Metadata')
+
+  it('fills an empty table with one brokers-only Metadata read, then connects an ordinary broker', async () => {
+    const { cluster, scripted, transport } = await plainlyConnected()
+    try {
+      expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+      expect(metadataReads(scripted)).toHaveLength(0)
+      const installed = cluster.brokerPool.metadata
+      await transport.connectPeer({ guard: () => null })
+      expect(metadataReads(scripted)).toHaveLength(1)
+      expect(metadataReads(scripted)[0].fields.topics).toEqual([])
+      expect(cluster.brokerPool.metadata).toBe(installed)
+      expect(cluster.brokerPool.seedBroker).toBeFalsy()
+      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(true)
+      expect(transport.candidates()).toHaveLength(1)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('reads no Metadata for an empty table once the guard refuses', async () => {
+    const { cluster, scripted, transport } = await plainlyConnected()
+    const refusal = new Error('closed')
+    try {
+      await expect(transport.connectPeer({ guard: () => refusal })).rejects.toBe(refusal)
+      expect(metadataReads(scripted)).toHaveLength(0)
+      expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+    } finally {
+      await cluster.disconnect()
+    }
+  })
 })
 
 describe('captured transport retirement', () => {

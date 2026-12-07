@@ -873,16 +873,20 @@ module.exports = class BrokerPool {
 
   /**
    * Connects one ordinary broker of the table, in shuffled order, so telemetry has a connected
-   * broker to ask. Nothing happens when one is connected already or the table is empty; the
-   * bootstrap broker is never used, since it is discovery-only. A dial that finishes after the
-   * guard started refusing is closed again, so an abandoned attempt leaves no connection behind.
+   * broker to ask. Nothing happens when one is connected already. An empty table (a plain
+   * `connect()` reads no Metadata) is first filled by `readBrokers`, so telemetry never waits for
+   * foreground work. The bootstrap broker is never offered, since it is discovery-only. A dial that
+   * finishes after the guard started refusing is closed again, so an abandoned attempt leaves no
+   * connection behind.
    * @public
    * @param {object} [options]
-   * @param {() => Error|null} [options.guard] caller refusal, checked before and after each dial
+   * @param {() => Error|null} [options.guard] caller refusal, checked before and after each step
    * @returns {Promise<void>}
-   * @throws {Error} the guard's refusal, or the last connection failure when no broker connected
+   * @throws {Error} the guard's refusal, or the last discovery or connection failure
    */
   async connectTelemetryPeer({ guard } = {}) {
+    throwIfRefused(guard)
+    if (keys(this.brokers).length === 0) await this.readBrokers({ guard })
     let failure = null
     for (const nodeId of shuffle(keys(this.brokers))) {
       throwIfRefused(guard)
@@ -905,6 +909,33 @@ module.exports = class BrokerPool {
       return
     }
     if (failure) throw failure
+  }
+
+  /**
+   * Fills an empty ordinary table from one Metadata read that names no topic: the broker answers
+   * with its brokers only, so no topic is read or cached, as the Java client's metadata bootstrap
+   * does. The read goes through discovery (the bootstrap broker while the table is empty). Its
+   * brokers are published only while the table is still empty and no disconnect or rebootstrap
+   * happened since the read began; a full refresh that published meanwhile wins.
+   * @private
+   * @param {object} options
+   * @param {() => Error|null} [options.guard] caller refusal, checked before and after each step
+   * @returns {Promise<void>}
+   * @throws {Error} the guard's refusal, or the discovery or Metadata failure
+   */
+  async readBrokers({ guard }) {
+    const disconnects = this.disconnects
+    const recoveries = this.recoveries
+    const broker = await this.connectDiscovery({ guard })
+    if (keys(this.brokers).length > 0) return
+    const { brokers } = await broker.metadata([], {
+      guard,
+      brokersOnly: true,
+      allowAutoTopicCreation: false,
+    })
+    throwIfRefused(guard)
+    if (this.disconnects !== disconnects || this.recoveries !== recoveries) return
+    if (keys(this.brokers).length === 0) this.publishOrdinary(brokers)
   }
 
   /**

@@ -5,4 +5,5 @@ const requestV1 = require('../v1/request')
  *   topics => STRING
  */
 
-module.exports = ({ topics }) => Object.assign(requestV1({ topics }), { apiVersion: 3 })
+module.exports = ({ topics, brokersOnly }) =>
+  Object.assign(requestV1({ topics, brokersOnly }), { apiVersion: 3 })

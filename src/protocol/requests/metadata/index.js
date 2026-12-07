@@ -3,125 +3,36 @@ const { checkPartitions: checkPartitionsV0 } = require('./v0/response')
 
 const LEADER_NOT_AVAILABLE = 5
 
+/**
+ * The builder of one version from v1 on. Its request reads only the options that version encodes,
+ * `brokersOnly` among them.
+ * @param {number} version
+ * @returns {(options: object) => { request: object, response: object }}
+ */
+const versioned = (version) => (options) => ({
+  request: require(`./v${version}/request`)(options),
+  response: require(`./v${version}/response`),
+})
+
 const versions = {
   0: ({ topics }) => {
     const request = require('./v0/request')
     const response = require('./v0/response')
     return { request: request({ topics }), response }
   },
-  1: ({ topics }) => {
-    const request = require('./v1/request')
-    const response = require('./v1/response')
-    return { request: request({ topics }), response }
-  },
-  2: ({ topics }) => {
-    const request = require('./v2/request')
-    const response = require('./v2/response')
-    return { request: request({ topics }), response }
-  },
-  3: ({ topics }) => {
-    const request = require('./v3/request')
-    const response = require('./v3/response')
-    return { request: request({ topics }), response }
-  },
-  4: ({ topics, allowAutoTopicCreation }) => {
-    const request = require('./v4/request')
-    const response = require('./v4/response')
-    return { request: request({ topics, allowAutoTopicCreation }), response }
-  },
-  5: ({ topics, allowAutoTopicCreation }) => {
-    const request = require('./v5/request')
-    const response = require('./v5/response')
-    return { request: request({ topics, allowAutoTopicCreation }), response }
-  },
-  6: ({ topics, allowAutoTopicCreation }) => {
-    const request = require('./v6/request')
-    const response = require('./v6/response')
-    return { request: request({ topics, allowAutoTopicCreation }), response }
-  },
-  7: ({ topics, allowAutoTopicCreation }) => {
-    const request = require('./v7/request')
-    const response = require('./v7/response')
-    return { request: request({ topics, allowAutoTopicCreation }), response }
-  },
-  8: ({
-    topics,
-    allowAutoTopicCreation,
-    includeTopicAuthorizedOperations,
-    includeClusterAuthorizedOperations,
-  }) => {
-    const request = require('./v8/request')
-    const response = require('./v8/response')
-    return {
-      request: request({
-        topics,
-        allowAutoTopicCreation,
-        includeTopicAuthorizedOperations,
-        includeClusterAuthorizedOperations,
-      }),
-      response,
-    }
-  },
-  9: ({
-    topics,
-    allowAutoTopicCreation,
-    includeTopicAuthorizedOperations,
-    includeClusterAuthorizedOperations,
-  }) => {
-    const request = require('./v9/request')
-    const response = require('./v9/response')
-    return {
-      request: request({
-        topics,
-        allowAutoTopicCreation,
-        includeTopicAuthorizedOperations,
-        includeClusterAuthorizedOperations,
-      }),
-      response,
-    }
-  },
-  10: ({
-    topics,
-    allowAutoTopicCreation,
-    includeTopicAuthorizedOperations,
-    includeClusterAuthorizedOperations,
-  }) => {
-    const request = require('./v10/request')
-    const response = require('./v10/response')
-    return {
-      request: request({
-        topics,
-        allowAutoTopicCreation,
-        includeTopicAuthorizedOperations,
-        includeClusterAuthorizedOperations,
-      }),
-      response,
-    }
-  },
-  11: ({ topics, allowAutoTopicCreation, includeTopicAuthorizedOperations }) => {
-    const request = require('./v11/request')
-    const response = require('./v11/response')
-    return {
-      request: request({ topics, allowAutoTopicCreation, includeTopicAuthorizedOperations }),
-      response,
-    }
-  },
-  12: ({ topics, allowAutoTopicCreation, includeTopicAuthorizedOperations }) => {
-    const request = require('./v12/request')
-    const response = require('./v12/response')
-    return {
-      request: request({ topics, allowAutoTopicCreation, includeTopicAuthorizedOperations }),
-      response,
-    }
-  },
-  13: ({ topics, allowAutoTopicCreation, includeTopicAuthorizedOperations }) => {
-    const request = require('./v13/request')
-    const response = require('./v13/response')
-    return {
-      request: request({ topics, allowAutoTopicCreation, includeTopicAuthorizedOperations }),
-      response,
-    }
-  },
+  1: versioned(1),
+  2: versioned(2),
+  3: versioned(3),
+  4: versioned(4),
+  5: versioned(5),
+  6: versioned(6),
+  7: versioned(7),
+  8: versioned(8),
+  9: versioned(9),
+  10: versioned(10),
+  11: versioned(11),
+  12: versioned(12),
+  13: versioned(13),
 }
 
 /**
@@ -198,9 +109,11 @@ const checkPartitions = (topicMetadata, { allowLeaderless = false } = {}) =>
  * the null array, is parsed by `parseAllTopics`; a request that names topics keeps its version's
  * own parse, which throws the first topic, then partition, error code, unless `allowLeaderless`
  * lets a partition without a leader through and `retainTopicErrors` leaves topic and partition
- * errors to the caller (see `checkPartitions`).
+ * errors to the caller (see `checkPartitions`). `brokersOnly` with an empty `topics` list writes the
+ * empty array from v1 on, which asks for the brokers and no topic; v0 cannot ask that and still
+ * asks for every topic.
  * @param {number|string} version
- * @param {{ topics?: Array<string|{ topicId: string }>, allowAutoTopicCreation?: boolean, lenient?: boolean, allowLeaderless?: boolean, retainTopicErrors?: boolean }} options
+ * @param {{ topics?: Array<string|{ topicId: string }>, allowAutoTopicCreation?: boolean, lenient?: boolean, allowLeaderless?: boolean, retainTopicErrors?: boolean, brokersOnly?: boolean }} options
  *   `topics` is absent only when a request is built for its api key and version alone
  * @returns {{ request: object, response: { decode: Function, parse: Function } }}
  */
