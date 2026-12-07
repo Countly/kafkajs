@@ -129,6 +129,7 @@ module.exports = class MetadataCache {
       // Step 1 - topic-id diff, before any epoch comparison. A recreation drops this topic's
       // partition entries entirely, so the new incarnation's epoch 0 is accepted.
       const recreation = this.diffTopicId(name, entry, topicMetadata.topicId)
+      const idAdopted = this.adoptsTopicId(entry, topicMetadata.topicId)
 
       if (!entry || recreation) {
         entry = { topicId: null, seenAt: 0, decodedReleased: false, partitions: new Map() }
@@ -160,8 +161,9 @@ module.exports = class MetadataCache {
           continue
         }
 
-        // Step 2 - compare only when both sides know their epoch; a lower epoch is never installed.
-        if (this.isStale(cached, partition)) {
+        // Step 2 - compare only when both sides know their epoch; a lower epoch is never installed,
+        // unless the topic's id was unknown until now (its epochs are not comparable).
+        if (!idAdopted && this.isStale(cached, partition)) {
           this.logger.debug('Ignoring stale metadata for partition, keeping the cached epoch', {
             topic: name,
             partition: partition.partitionId,
@@ -329,6 +331,7 @@ module.exports = class MetadataCache {
       const name = topicMetadata.topic
       let entry = this.topics.get(name)
       const recreation = this.diffTopicId(name, entry, topicMetadata.topicId)
+      const idAdopted = this.adoptsTopicId(entry, topicMetadata.topicId)
 
       if (!entry || recreation) {
         entry = { topicId: null, seenAt: 0, decodedReleased: false, partitions: new Map() }
@@ -358,7 +361,7 @@ module.exports = class MetadataCache {
           continue
         }
 
-        if (this.isStale(cached, partition)) {
+        if (!idAdopted && this.isStale(cached, partition)) {
           changed = this.releaseUnnamedLeader(cached, liveBrokerIds) || changed
           continue
         }
@@ -424,7 +427,9 @@ module.exports = class MetadataCache {
    * Makes a defended partition's leader unknown (`-1`, epoch kept) when the response that is
    * behind it does not advertise that leader: the client cannot route to a broker the cluster
    * does not name, and the next response at the cached epoch or later sets the leader. In the
-   * cache and in the routing copy.
+   * cache and in the routing copy. An image that names no broker at all changes nothing, as it
+   * changes no broker table. A later image that names the broker again does not give the leader
+   * back until its epoch reaches the cached one.
    *
    * @private
    * @param {{ leader: number, leaderEpoch: number, decoded: object|null }} cached
@@ -432,6 +437,7 @@ module.exports = class MetadataCache {
    * @returns {boolean} true when the leader was cleared
    */
   releaseUnnamedLeader(cached, liveBrokerIds) {
+    if (liveBrokerIds.size === 0) return false
     if (cached.leader === NO_LEADER_ID || liveBrokerIds.has(cached.leader)) return false
     this.writeLeader(cached, NO_LEADER_ID, cached.leaderEpoch)
     return true
@@ -457,6 +463,21 @@ module.exports = class MetadataCache {
    */
   isHealthyRow({ topic, topicErrorCode }) {
     return topic != null && !topicErrorCode
+  }
+
+  /**
+   * Whether a row gives a usable id to a cached topic that had none (it was first seen while being
+   * created). Its epochs cannot be compared with the new incarnation's, so the row is accepted as
+   * it stands; this is not a recreation and emits nothing. As Java 4.0.0 `Metadata#updateLatestMetadata`
+   * (`topicId != null && !topicId.equals(oldTopicId)`, where `oldTopicId` may be null).
+   *
+   * @private
+   * @param {{ topicId: string|null }|undefined} entry
+   * @param {string|null|undefined} topicId the id the fresh response carries
+   * @returns {boolean}
+   */
+  adoptsTopicId(entry, topicId) {
+    return entry != null && entry.topicId == null && this.usableTopicId(topicId) != null
   }
 
   /**

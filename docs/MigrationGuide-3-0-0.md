@@ -1489,6 +1489,17 @@ Transaction diagnostics and recovery are available through `describeProducers`, 
 Error classes and categories, new instrumentation events and the payload keys they gain, and what is
 now logged.
 
+- **A lagging Metadata answer no longer lowers a partition's leader epoch.** kafkajs 2.2.4
+  installed every Metadata answer as it came, so an answer from a broker that was behind moved a
+  partition back to an older leader, which replied `NOT_LEADER_OR_FOLLOWER`. The client now keeps the
+  highest leader epoch it has seen for a partition and ignores a lower one, as the Java client does.
+  When such an answer does not name the leader the client knows, the partition has no leader until
+  the next answer at that epoch or later: requests for it fail with the retriable
+  `LEADER_NOT_AVAILABLE` and are retried after a refresh. An answer that names no broker changes no
+  leader, and a recreated topic (a new topic id) starts again from the answer's epochs.
+  *What to do:* nothing; a retry policy that treats `LEADER_NOT_AVAILABLE` as retriable, the default,
+  covers it.
+
 - **A version range that does not overlap fails with `KafkaJSServerDoesNotSupportApiKey`.**
   Version negotiation now rejects an API whose broker range and client range share no version,
   and the error message names both ranges, where 2.2.4 sent a version the broker rejected or chose

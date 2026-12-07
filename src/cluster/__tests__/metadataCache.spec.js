@@ -176,6 +176,30 @@ describe('Cluster > MetadataCache', () => {
     expect(cache.topicId('test-topic')).toEqual(ID_A)
   })
 
+  test('a topic whose cached entry has no id accepts the epochs of the row that brings its id, so a recreated topic at a lower epoch installs its leader', () => {
+    cache.update(response({ topicId: NO_TOPIC_ID, leader: 1, leaderEpoch: 9 }))
+    const fresh = response({ topicId: ID_A, leader: 2, leaderEpoch: 0 })
+    cache.update(fresh)
+
+    expect(events).toEqual([])
+    expect(partition0(fresh).leader).toEqual(2)
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(0)
+
+    cache.update(response({ topicId: ID_A, leader: 1, leaderEpoch: 0 }))
+    expect(cache.leader('test-topic', 0)).toEqual(1)
+  })
+
+  test('a by-ID write-through gives the same: the row that brings the id of an id-less entry installs its lower epoch and leader', () => {
+    cache.update(response({ topicId: NO_TOPIC_ID, leader: 1, leaderEpoch: 9 }))
+    cache.updateTopicsById(response({ topicId: ID_A, leader: 2, leaderEpoch: 0 }))
+
+    expect(events).toEqual([])
+    expect(cache.topicId('test-topic')).toEqual(ID_A)
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(0)
+  })
+
   test('a topic-id change resets that topic epochs, so epoch 0 on the new incarnation is accepted', () => {
     cache.update(response({ topicId: ID_A, leader: 1, leaderEpoch: 9 }))
     const fresh = response({ topicId: ID_B, leader: 2, leaderEpoch: 0 })
@@ -225,6 +249,33 @@ describe('Cluster > MetadataCache', () => {
     expect(cache.leader('test-topic', 0)).toEqual(-1)
     expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
     expect(told).toHaveBeenCalledTimes(1)
+  })
+
+  test('a by-ID write-through that left the leader unknown gives it back to the next image at the cached epoch', () => {
+    cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 3, brokers: [0, 1, 2] }))
+    expect(cache.leader('test-topic', 0)).toEqual(-1)
+
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 9, brokers: [0, 1, 2] }))
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+  })
+
+  test('an image that names no broker leaves a defended leader alone, as it leaves the broker table alone', () => {
+    cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
+    const told = jest.fn()
+    cache.onRoutingChange(told)
+
+    const behind = response({ leader: 2, leaderEpoch: 3, brokers: [] })
+    cache.update(behind)
+    expect(partition0(behind).leader).toEqual(7)
+    expect(cache.leader('test-topic', 0)).toEqual(7)
+
+    told.mockClear()
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 3, brokers: [] }))
+    expect(cache.leader('test-topic', 0)).toEqual(7)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+    expect(told).not.toHaveBeenCalled()
   })
 
   test('an update carrying a lower epoch does not clobber the cached leader', () => {

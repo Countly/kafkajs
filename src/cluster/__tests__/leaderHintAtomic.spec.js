@@ -319,11 +319,14 @@ describe('Cluster > leader hint publication', () => {
    */
   const ready = async () => {
     const scripted = new ScriptedCluster({ schedule: new Schedule(), nodes: LISTENERS })
-    const state = { image: [row(1, 9092), row(2, 9093)] }
+    const state = {
+      image: [row(1, 9092), row(2, 9093)],
+      topic: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 5 },
+    }
     scripted.answer('Metadata', () => ({
       brokers: state.image,
       controllerId: 1,
-      topics: [topicRow({ topicId: TOPIC_A, leaderId: 1, leaderEpoch: 5 })],
+      topics: [topicRow(state.topic)],
       errorCode: 0,
     }))
     const cluster = new Cluster({
@@ -415,14 +418,23 @@ describe('Cluster > leader hint publication', () => {
     expect(view(cluster)).toEqual({ brokers: { 1: 9092, 2: 9093 }, a0: [2, 7], a1: [2, 7] })
   })
 
-  test('a lagging image that leaves out a broker only a hint added keeps the hinted epoch and leaves the leader unknown', async () => {
-    const { cluster, publish } = await ready()
+  test('a lagging image that leaves out a broker only a hint added keeps the hinted epoch and leaves the leader unknown until an image at that epoch names one', async () => {
+    const { cluster, state, publish } = await ready()
+    const { topology } = cluster.brokerPool
 
     expect(publish([hint(0, 3, 6)], [row(3, 9094)])).toBe(1)
     expect(view(cluster)).toMatchObject({ a0: [3, 6], a1: [1, 5] })
+    const added = topology.brokers[3]
 
     await cluster.refreshMetadata()
 
     expect(view(cluster)).toMatchObject({ a0: [-1, 6], a1: [1, 5] })
+    expect(topology.brokers[3]).toBeUndefined()
+    expect(cluster.brokerPool.retiredBrokers.has(added)).toBe(true)
+
+    state.topic = { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 6 }
+    await cluster.refreshMetadata()
+
+    expect(view(cluster)).toMatchObject({ a0: [2, 6], a1: [2, 6] })
   })
 })
