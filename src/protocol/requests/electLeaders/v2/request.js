@@ -14,11 +14,7 @@ module.exports = ({ electionType = 0, topicPartitions = [], timeoutMs = 60000 } 
           : topicPartitions.map((item) =>
               new Encoder()
                 .writeUVarIntString(item.topic)
-                .writeUVarIntArray(
-                  item.partitions === null
-                    ? null
-                    : item.partitions.map((item) => new Encoder().writeInt32(item))
-                )
+                .writeUVarIntArray(item.partitions.map((item) => new Encoder().writeInt32(item)))
                 .writeTaggedFields()
             )
       )

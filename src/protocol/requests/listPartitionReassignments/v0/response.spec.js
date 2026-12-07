@@ -109,4 +109,11 @@ describe('Protocol > Requests > AlterPartitionReassignments > v0', () => {
     expect(data.errorCode).toEqual(0)
     expect(Array.isArray(data.topics)).toBe(true)
   })
+
+  test('parse rejects a failed answer with the error its code names', async () => {
+    await expect(parse({ errorCode: 5, topics: [] })).rejects.toMatchObject({
+      name: 'KafkaJSProtocolError',
+      type: 'LEADER_NOT_AVAILABLE',
+    })
+  })
 })

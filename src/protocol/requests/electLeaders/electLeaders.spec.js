@@ -73,3 +73,20 @@ test('layout required strings reject a null wire sentinel', async () => {
   const bytes = require('../../../../testHelpers/wire/electLeadersV2').buildResponse(value)
   await expect(require('./v2/response').decode(bytes)).rejects.toThrow('must not be null')
 })
+
+test.each([0, 1, 2])(
+  'layout v%i refuses a null partitions list of a topic, which the schema does not allow',
+  async (version) => {
+    const request = require(`./v${version}/request`)({
+      topicPartitions: [{ topic: 't', partitions: null }],
+    })
+    await expect(request.encode()).rejects.toThrow(TypeError)
+  }
+)
+
+test('layout v0 has no call-level error, so its parse returns the decoded outcomes unchanged', async () => {
+  const vector = layout.find((v) => v.message.endsWith('Response') && v.version === 0)
+  const { decode, parse } = require('./v0/response')
+  const decoded = await decode(Buffer.from(vector.hex, 'hex'))
+  await expect(parse(decoded)).resolves.toBe(decoded)
+})
