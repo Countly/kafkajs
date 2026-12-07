@@ -1,0 +1,119 @@
+# Runs the full exit gate on the integration branch head once a night, unless that commit already
+# has a full run that is still going, passed on its first attempt or ended red in any attempt. A red
+# commit is fixed by a new commit, never rerun or dispatched again. One tracking issue stays open while full
+# gate runs on the integration branch are red, until a full run on a commit with no red full run
+# passes. GitHub starts schedule and workflow_run events only from the workflow file on the default
+# branch.
+name: Nightly full gate
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Exit gate]
+    types: [completed]
+    # The integration branch; keep it equal to INTEGRATION_BRANCH below.
+    branches: [p11/int]
+permissions: {}
+env:
+  INTEGRATION_BRANCH: p11/int
+  # The run name gate.yml gives a dispatch with an empty selection.
+  FULL_GATE_TITLE: 'Exit gate: full'
+  TRACKING_LABEL: nightly-gate
+  # Both jobs eval this. The run list shows only a run's latest attempt, so a run rerun to green hides
+  # a red earlier attempt; is_red id attempt conclusion succeeds when any attempt ended red.
+  IS_RED_FUNCTION: |
+    is_red() {
+      local id="$1" attempt="$2" conclusion="$3" n earlier
+      case "$conclusion" in failure|timed_out) return 0 ;; esac
+      for ((n = 1; n < attempt; n++)); do
+        earlier="$(gh api "repos/$GH_REPO/actions/runs/$id/attempts/$n" --jq .conclusion)" || exit 1
+        case "$earlier" in failure|timed_out) return 0 ;; esac
+      done
+      return 1
+    }
+jobs:
+  dispatch:
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: nightly-gate-dispatch
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Dispatch the full gate on the integration head
+        run: |
+          head="$(gh api "repos/$GH_REPO/git/ref/heads/$INTEGRATION_BRANCH" --jq .object.sha)" || exit 1
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "No commit for $INTEGRATION_BRANCH" >&2; exit 1; }
+          eval "$IS_RED_FUNCTION"
+          runs="$(gh api "repos/$GH_REPO/actions/workflows/gate.yml/runs?event=workflow_dispatch&head_sha=$head&per_page=100" \
+            --jq ".workflow_runs[] | select(.display_title == \"$FULL_GATE_TITLE\") | [.id, .status, .run_attempt, .conclusion // \"\"] | @tsv")" || exit 1
+          while IFS=$'\t' read -r id status attempt conclusion; do
+            [ -n "$id" ] || continue
+            if [ "$status" != completed ] || is_red "$id" "$attempt" "$conclusion" \
+              || { [ "$conclusion" = success ] && [ "$attempt" = 1 ]; }; then
+              echo "$head already has a full gate run that is running, red in any attempt or passed on its first attempt"
+              exit 0
+            fi
+          done <<< "$runs"
+          gh workflow run gate.yml --ref "$INTEGRATION_BRANCH" -f only= || exit 1
+          echo "Dispatched the full gate on $INTEGRATION_BRANCH at $head"
+
+  track:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.display_title == 'Exit gate: full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: nightly-gate-track
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+    steps:
+      # A first-attempt pass on a commit with no red attempt of any full run closes the issue; a cancelled or skipped
+      # run decides nothing; any other end opens the issue or adds to it.
+      - name: Update the tracking issue
+        run: |
+          [ "$HEAD_BRANCH" = "$INTEGRATION_BRANCH" ] || exit 0
+          issue="$(gh issue list --label "$TRACKING_LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')" || exit 1
+          case "$CONCLUSION" in
+            cancelled|skipped) exit 0 ;;
+            success)
+              [ "$ATTEMPT" = 1 ] && [ -n "$issue" ] || exit 0
+              eval "$IS_RED_FUNCTION"
+              runs="$(gh api "repos/$GH_REPO/actions/workflows/gate.yml/runs?event=workflow_dispatch&head_sha=$HEAD_SHA&per_page=100" \
+                --jq ".workflow_runs[] | select(.display_title == \"$FULL_GATE_TITLE\") | [.id, .run_attempt, .conclusion // \"\"] | @tsv")" || exit 1
+              while IFS=$'\t' read -r id attempt conclusion; do
+                [ -n "$id" ] || continue
+                if is_red "$id" "$attempt" "$conclusion"; then exit 0; fi
+              done <<< "$runs"
+              gh issue close "$issue" --comment "The full gate passed on $HEAD_SHA: $RUN_URL" || exit 1
+              ;;
+            *)
+              note="The full gate on $INTEGRATION_BRANCH ended $CONCLUSION on $HEAD_SHA (attempt $ATTEMPT): $RUN_URL"
+              if [ -n "$issue" ]; then
+                gh issue comment "$issue" --body "$note" || exit 1
+              else
+                gh label create "$TRACKING_LABEL" --force --color B60205 --description 'Full gate on the integration branch is red' || exit 1
+                gh issue create --title "Full gate is red on $INTEGRATION_BRANCH" --label "$TRACKING_LABEL" \
+                  --body "$note. A release, a phase tag and the merge to master wait for a green full gate on the exact commit; this issue closes when a full run passes on its first attempt on a commit where no attempt of any full run ended red." || exit 1
+              fi
+              ;;
+          esac
