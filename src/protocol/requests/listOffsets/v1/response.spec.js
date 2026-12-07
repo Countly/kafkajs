@@ -14,4 +14,24 @@ describe('Protocol > Requests > ListOffsets > v1', () => {
 
     await expect(parse(data)).resolves.toBeTruthy()
   })
+
+  test('parse rejects with the error of the first failed partition', async () => {
+    const answer = {
+      responses: [
+        { topic: 't', partitions: [{ partition: 0, errorCode: 0 }] },
+        {
+          topic: 'u',
+          partitions: [
+            { partition: 0, errorCode: 5 },
+            { partition: 1, errorCode: 3 },
+          ],
+        },
+      ],
+    }
+
+    await expect(parse(answer)).rejects.toMatchObject({
+      name: 'KafkaJSProtocolError',
+      type: 'LEADER_NOT_AVAILABLE',
+    })
+  })
 })

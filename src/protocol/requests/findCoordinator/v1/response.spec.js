@@ -18,4 +18,12 @@ describe('Protocol > Requests > FindCoordinator > v1', () => {
       decode(Buffer.from(require('../fixtures/v1_response_version_error.json')))
     ).rejects.toThrow(/The version of API is not supported/)
   })
+
+  test('parse rejects a failed answer with the error its code names', async () => {
+    await expect(parse({ errorCode: 5 })).rejects.toMatchObject({
+      name: 'KafkaJSProtocolError',
+      type: 'LEADER_NOT_AVAILABLE',
+      code: 5,
+    })
+  })
 })

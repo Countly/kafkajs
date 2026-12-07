@@ -9,11 +9,7 @@ const {
   isMalformedGroupAnswer,
   INVALID_ASSIGNER_OUTPUT,
 } = require('../../protocol/requests/groupProtocolCheck')
-const {
-  KafkaJSError,
-  KafkaJSNonRetriableError,
-  KafkaJSPartialMessageError,
-} = require('../../errors')
+const { KafkaJSError, KafkaJSNonRetriableError } = require('../../errors')
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const {
   events: { HEARTBEAT },
@@ -107,15 +103,12 @@ const assertNoNullTopicWithPartitions = (memberId, decoded) => {
  *    nullish `memberAssignment`, freezing each row and the array (`TypeError` on any violation).
  * 2. Assignment row decoding and null-topic check (O(total assignment bytes) single pass): decodes
  *    each non-null `memberAssignment` once and refuses any null topic carrying partitions with
- *    `TypeError` in both eager and cooperative modes. In eager mode (`requireDecodable: false`),
- *    opaque bytes that are not valid `ConsumerProtocolAssignment` frames are preserved; in
- *    cooperative mode (`requireDecodable: true`), truncated assignments throw
- *    `KafkaJSPartialMessageError`. The decoded rows are returned for reuse by
+ *    `TypeError`. A row that cannot be decoded gets a null decoded row here and is refused by
+ *    `readAssignerOutput`. The decoded rows are returned for reuse by
  *    {@link OwnedPartitionClaims#assertPlan} so cooperative R1/R2 validation never decodes twice.
  *
  * @param {Array<{ memberId: string, memberAssignment: Buffer|string|null|undefined }>} rows as
  *   returned by the assigner
- * @param {{ requireDecodable?: boolean }} [options]
  * @returns {{
  *   plan: ReadonlyArray<Readonly<{ memberId: string, memberAssignment: Buffer }>>,
  *   decodedRows: Array<{ version: number, topics: Array<{ topic: string|null, partitions: number[]|null }>|null, userData: Buffer|null }|null>
@@ -123,10 +116,8 @@ const assertNoNullTopicWithPartitions = (memberId, decoded) => {
  * @throws {TypeError} when `rows` is not a real Array, has an invalid length, contains a hole or
  *   inherited slot, has a non-object row, has a non-string `memberId`, has an unsupported
  *   `memberAssignment`, or assigns partitions under a null topic name
- * @throws {KafkaJSPartialMessageError} in cooperative mode (`requireDecodable: true`) when an
- *   assignment buffer is truncated
  */
-const ownPlan = (rows, { requireDecodable = false } = {}) => {
+const ownPlan = (rows) => {
   if (!Array.isArray(rows)) {
     throw new TypeError('A partition assigner must return an array of member assignments')
   }
@@ -155,10 +146,8 @@ const ownPlan = (rows, { requireDecodable = false } = {}) => {
     if (memberAssignment.length > 0) {
       try {
         decoded = readAssignmentRows(memberAssignment)
-      } catch (error) {
-        if (requireDecodable || !(error instanceof KafkaJSPartialMessageError)) {
-          throw error
-        }
+      } catch {
+        // A truncated row: `readAssignerOutput` refuses it as INVALID_ASSIGNER_OUTPUT.
       }
     }
     assertNoNullTopicWithPartitions(memberId, decoded)
@@ -170,16 +159,16 @@ const ownPlan = (rows, { requireDecodable = false } = {}) => {
 
 /**
  * Reads a peer subscription's topic list for the leader union, returning an empty list when the
- * peer's topic list cannot be decoded so eager rounds are never blocked by opaque peer metadata.
+ * peer's topic list cannot be decoded (`readTopics` throws only `KafkaJSPartialMessageError`) so
+ * eager rounds are never blocked by opaque peer metadata.
  * @param {Buffer|null|undefined} memberMetadata
  * @returns {string[]}
  */
 const readPeerTopics = (memberMetadata) => {
   try {
     return readTopics(memberMetadata)
-  } catch (error) {
-    if (error instanceof KafkaJSPartialMessageError) return []
-    throw error
+  } catch {
+    return []
   }
 }
 
@@ -317,8 +306,6 @@ module.exports = class ClassicGroupProtocol {
               usedBinding = binding
               this.coordinator = broker
               this.coordinatorUnknown = false
-              const refusal = guard?.()
-              if (refusal) throw refusal
               await broker.heartbeat(guard ? { ...payload, guard } : payload)
             },
             {
@@ -665,9 +652,6 @@ module.exports = class ClassicGroupProtocol {
       }
 
       attempt = this.prepareSubscriptions(topicsSubscribed, joinToken, joinRefusal)
-      if (this.activeJoin !== joinToken || joinRefusal()) {
-        throw joinRefusal() || joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout })
-      }
       this.pendingJoin = attempt
       const joinRequest = {
         groupId,
@@ -683,7 +667,7 @@ module.exports = class ClassicGroupProtocol {
         onMemberIdRequired: (assigned) => {
           onJoinAnswer?.(null)
           if (this.activeJoin !== joinToken || joinRefusal()) return
-          if (!this.keepPendingMemberId(assigned, membershipRevision)) return
+          this.keepPendingMemberId(assigned, membershipRevision)
           attempt = this.prepareResendAttempt(attempt, joinToken, joinRefusal)
         },
         onResponse: onJoinAnswer,
@@ -711,12 +695,11 @@ module.exports = class ClassicGroupProtocol {
       if (this.activeJoin !== joinToken) {
         throw joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout })
       }
-      const installed = this.changeIdentity(membershipRevision, {
+      this.changeIdentity(membershipRevision, {
         memberId: groupData.memberId,
         pendingMemberId: null,
         generationId: groupData.generationId,
       })
-      if (!installed) throw joinDeadlineError({ rebalanceTimeoutMs: rebalanceTimeout })
       this.joinCount += 1
       this.installJoined(groupData, attempt.sentOffers || attempt.owned)
       // JoinGroup v5's response carries no group_instance_id for this member: it only appears
@@ -810,7 +793,7 @@ module.exports = class ClassicGroupProtocol {
    * @param {import('./interface').TopicPartitions[]} ownedSnapshot
    * @param {number} revisionBefore
    * @param {number|null} generationId
-   * @param {() => boolean} [stillCurrent] optional extra check after each assigner call
+   * @param {() => boolean} stillCurrent the caller's extra check after each assigner call
    * @returns {AssignerOffers|null} null when ownership or identity changed during preparation
    * @throws {KafkaJSNonRetriableError} when two different offered names are written as the same bytes
    */
@@ -819,7 +802,7 @@ module.exports = class ClassicGroupProtocol {
     ownedSnapshot,
     revisionBefore,
     generationId,
-    stillCurrent = () => true
+    stillCurrent
   ) {
     return AssignerOffers.collect(
       this.assigners,
@@ -841,14 +824,15 @@ module.exports = class ClassicGroupProtocol {
    * @private
    * @param {string[]} topicsSubscribed
    * @param {symbol} joinToken identity of the live join invocation
-   * @param {() => Error|null} [joinRefusal] round/membership refusal check
+   * @param {() => Error|null} joinRefusal round/membership refusal check
    * @returns {{ joinToken: symbol, guard: () => Error|null, topicsSubscribed: string[],
    *   revision: number, owned: AssignerOffers, empty: AssignerOffers|null,
    *   emptyRevision: number|null, sentOffers: AssignerOffers|null, preparing: boolean }}
-   * @throws {KafkaJSError} retriable, when ownership changed during assigner preparation
+   * @throws {KafkaJSError} retriable, when ownership changed or the join was refused during
+   *   assigner preparation
    * @throws {KafkaJSNonRetriableError} when two different offered names are written as the same bytes
    */
-  prepareSubscriptions(topicsSubscribed, joinToken, joinRefusal = () => null) {
+  prepareSubscriptions(topicsSubscribed, joinToken, joinRefusal) {
     const revision = this.ownedRevision
     const generationId = this.generationId
     const ownedSnapshot = this.ownedPartitions
@@ -880,11 +864,11 @@ module.exports = class ClassicGroupProtocol {
   }
 
   /**
-   * Creates a fresh pending attempt for the `MEMBER_ID_REQUIRED` handshake resend when this join
-   * invocation and round are still live, reusing the prior attempt's immutable offers when the
-   * owned set still matches (or is empty with a valid empty snapshot for the current revision). If
-   * the owned set was emptied while waiting for the first response, prepares the empty-ownership
-   * variant now, outside the queue.
+   * Creates a fresh pending attempt for the `MEMBER_ID_REQUIRED` handshake resend of the live join
+   * invocation (the caller has checked it is live and unrefused), reusing the prior attempt's
+   * immutable offers when the owned set still matches (or is empty with a valid empty snapshot for
+   * the current revision). If the owned set was emptied while waiting for the first response,
+   * prepares the empty-ownership variant now, outside the queue.
    * @private
    * @param {{ joinToken: symbol, guard?: () => Error|null, topicsSubscribed: string[],
    *   revision: number, owned: AssignerOffers, empty: AssignerOffers|null,
@@ -893,10 +877,9 @@ module.exports = class ClassicGroupProtocol {
    * @param {() => Error|null} joinRefusal round/membership refusal check
    * @returns {{ joinToken: symbol, guard: () => Error|null, topicsSubscribed: string[],
    *   revision: number, owned: AssignerOffers, empty: AssignerOffers|null,
-   *   emptyRevision: number|null, sentOffers: AssignerOffers|null, preparing: boolean }|null}
+   *   emptyRevision: number|null, sentOffers: AssignerOffers|null, preparing: boolean }}
    */
   prepareResendAttempt(previous, joinToken, joinRefusal) {
-    if (!previous || this.activeJoin !== joinToken || joinRefusal()) return null
     const validEmpty = previous.empty && previous.emptyRevision === this.ownedRevision
     const next = {
       joinToken,
@@ -920,29 +903,26 @@ module.exports = class ClassicGroupProtocol {
    * Chooses, at a JoinGroup's write, the prepared immutable metadata that states what the member
    * owns then: the owned entries while the owned set is the one they were prepared for, the empty
    * ones once it was emptied at their matching revision. Records the selected `AssignerOffers`
-   * snapshot on `prepared.sentOffers` and clears this attempt's pending slot so a withdrawal while
-   * awaiting the broker's response does not prepare an unnecessary variant. A write for a
-   * superseded invocation, any other owned set, or with no matching empty entries prepared, is
-   * refused unwritten with a retriable error.
+   * snapshot on `prepared.sentOffers` and clears the pending slot (which holds `prepared` or
+   * nothing) so a withdrawal while awaiting the broker's response does not prepare an unnecessary
+   * variant. A write for a superseded invocation, any other owned set, or with no matching empty
+   * entries prepared, is refused unwritten with a retriable error. The round's refusal is not
+   * checked here: the request queue checks the request's guard just before this runs.
    * @private
-   * @param {{ joinToken: symbol, guard?: () => Error|null, revision: number, owned: AssignerOffers,
-   *   empty: AssignerOffers|null, emptyRevision: number|null,
-   *   sentOffers: AssignerOffers|null }|null} prepared
-   * @param {symbol} joinToken identity of the live join invocation
+   * @param {{ revision: number, owned: AssignerOffers, empty: AssignerOffers|null,
+   *   emptyRevision: number|null, sentOffers: AssignerOffers|null }} prepared the join's
+   *   current attempt
+   * @param {symbol} joinToken identity of the join invocation that prepared it
    * @returns {ReadonlyArray<{ name: string, metadata?: Buffer }>} the immutable entries to write
    * @throws {KafkaJSError} retriable, when the attempt was superseded or no prepared entry matches
    */
   selectSubscriptions(prepared, joinToken) {
-    if (!prepared || this.activeJoin !== joinToken || prepared.joinToken !== joinToken) {
+    if (this.activeJoin !== joinToken) {
       throw new KafkaJSError('The JoinGroup attempt was superseded before it was written', {
         retriable: true,
       })
     }
-    const refusal = prepared.guard?.()
-    if (refusal) throw refusal
-    if (this.pendingJoin === prepared) {
-      this.pendingJoin = null
-    }
+    this.pendingJoin = null
     if (this.ownedRevision === prepared.revision) {
       prepared.sentOffers = prepared.owned
       return prepared.owned.rows
@@ -978,7 +958,6 @@ module.exports = class ClassicGroupProtocol {
     ) {
       return
     }
-    if (pending.empty && pending.emptyRevision === this.ownedRevision) return
     const revisionBefore = this.ownedRevision
     const generationId = this.generationId
     pending.preparing = true
@@ -1033,7 +1012,6 @@ module.exports = class ClassicGroupProtocol {
     this.ownedRevision += 1
     const pending = this.pendingJoin
     if (!pending || pending.preparing || this.activeJoin !== pending.joinToken) return
-    if (pending.empty && pending.emptyRevision === this.ownedRevision) return
     pending.empty = null
     pending.emptyRevision = null
     this.prepareEmptyVariant(pending)
@@ -1333,7 +1311,7 @@ module.exports = class ClassicGroupProtocol {
         const subject = `its output for member ${memberId}`
         return { memberId, assignment: readSyncAssignment(memberAssignment, subject).assignment }
       } catch (error) {
-        if (!isMalformedGroupAnswer(error)) throw error
+        // `readSyncAssignment` refuses a `Buffer` only with MALFORMED_GROUP_ANSWER.
         const failure = new KafkaJSNonRetriableError(
           `Partition assigner "${assigner.name}" produced an unusable assignment: ${error.message}`
         )
@@ -1368,7 +1346,8 @@ module.exports = class ClassicGroupProtocol {
         memberId: Encoder.sentForm(memberId),
         memberMetadata,
       }))
-      .sort((a, b) => (a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0))
+      // The JoinGroup answer was refused if it listed one member id twice.
+      .sort((a, b) => (a.memberId < b.memberId ? -1 : 1))
 
     const claims = new Array(ordered.length)
     for (let i = 0; i < ordered.length; i++) {
@@ -1379,7 +1358,7 @@ module.exports = class ClassicGroupProtocol {
           ownedPartitions: readOwnedPartitions(memberMetadata),
         }
       } catch (error) {
-        if (!(error instanceof KafkaJSPartialMessageError)) throw error
+        // `readOwnedPartitions` throws only `KafkaJSPartialMessageError`.
         const reason = String(error.message)
         const refusal = new KafkaJSError(
           `Cannot read owned partitions from subscription of member "${memberId}": ${reason}`,

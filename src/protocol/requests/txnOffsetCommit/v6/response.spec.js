@@ -149,6 +149,18 @@ describe('Protocol > Requests > TxnOffsetCommit > v6 response', () => {
       expect(() => validate(data, [])).not.toThrow()
     })
 
+    test('a failure that is not an identity violation is not reported as an abortable mismatch', () => {
+      const failure = new RangeError('a row could not be read')
+      const unreadable = {
+        get topic() {
+          throw failure
+        },
+        partitions: [],
+      }
+
+      expect(() => validate({ topics: [unreadable] }, REQUESTED)).toThrow(failure)
+    })
+
     test.each([
       [
         'a topic id the request never carried',

@@ -1370,14 +1370,15 @@ Group visibility and the admin client.
   may already have applied. The call's own deadline (`KafkaJSTimeout`) and close errors take
   precedence. An unknown outcome takes precedence over ordinary result rows.
 - A broker error after sending is final, including moved-controller, coordinator, leader and
-  request-timeout errors, with two exceptions where the broker refuses before it applies anything:
+  request-timeout errors, with three exceptions where the broker refuses before it applies anything:
   `deleteTopics` sends again, by topic ID, only the topics a controller-mutation quota refused
   (`THROTTLING_QUOTA_EXCEEDED`, when every topic that failed was refused that way and the answer
-  gives each one's ID), and
+  gives each one's ID);
   `deleteOffsets` and `removeMembersFromConsumerGroup` send again a request the group coordinator
-  answered with a top-level `COORDINATOR_LOAD_IN_PROGRESS`. Both stay within the `retry` budget and the call's
-  deadline. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE` stay final for these calls, and a
-  loading coordinator stays final for `deleteGroups`, `alterShareGroupOffsets` and
+  answered with a top-level `COORDINATOR_LOAD_IN_PROGRESS`; and `deleteGroups` sends again, to the
+  same coordinator, a group whose row is `COORDINATOR_LOAD_IN_PROGRESS`. All three stay within the
+  `retry` budget and the call's deadline. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE` stay final for these calls, and a
+  loading coordinator stays final for `alterShareGroupOffsets` and
   `deleteShareGroupOffsets`, whose broker can report it after part of the change ran. Pre-write
   failures keep their existing retry policy; for `deleteTopics` that covers the metadata refresh
   and controller lookup before an ID resend too, where `NOT_CONTROLLER` and
@@ -1388,6 +1389,23 @@ Group visibility and the admin client.
   `deleteTopicRecords`); they no longer retry them. These methods and `deleteGroups` now report
   lost replies as `KafkaJSUnknownOutcomeError`. In 2.2.4, `deleteTopicRecords` could instead
   surface a `TypeError` after a lost reply.
+- **`deleteGroups` sends a group again when its coordinator is still loading it.** A group
+  answered `COORDINATOR_LOAD_IN_PROGRESS` (14) is sent again to the same coordinator within the
+  `retry` budget and the call's deadline. A group another row already settled is never sent
+  again. When the retries run out, the group is reported in `KafkaJSDeleteGroupsError` with its
+  last row. A row with `COORDINATOR_NOT_AVAILABLE` (15), `NOT_COORDINATOR` (16) or any other code
+  stays final and is reported in `KafkaJSDeleteGroupsError`, as in 2.2.4, because the coordinator
+  may already have deleted the group. A group id listed twice is sent once and has one row. In
+  kafkajs 2.2.4 a row with code 14 failed the call at once, and a repeated id was sent, and
+  answered, twice. *What to do:* code that retried `deleteGroups` itself on code 14 can stop; keep
+  handling 15 and 16 yourself, after checking the group's state.
+- **A per-item admin answer must have exactly one row per item sent.** `createTopics`,
+  `createPartitions`, `deleteTopics`, `deleteTopicRecords`, `alterPartitionReassignments`,
+  `deleteGroups` and `incrementalAlterConfigs` reject with `KafkaJSInvariantViolation`, and send
+  nothing again, when a broker's answer leaves a sent item out, answers one twice or answers one
+  that was not sent. kafkajs 2.2.4 read a missing row as success, and `incrementalAlterConfigs`
+  now never lets a second success row hide a failure. A correct broker always answers every item,
+  so *what to do:* nothing, unless a proxy rewrites answers.
 - **`deleteTopicRecords` retries connection errors before sending.** In 2.2.4 a connection error
   hit a `TypeError` in the method's own error handling and ended the call at once as
   `KafkaJSNonRetriableError`. A failure before a leader's request is written is now retried for

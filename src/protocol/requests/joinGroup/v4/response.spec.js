@@ -24,4 +24,20 @@ describe('Protocol > Requests > JoinGroup > v4', () => {
 
     await expect(parse(data)).resolves.toBeTruthy()
   })
+
+  test('parse rejects a failed answer with the error its code names', async () => {
+    await expect(parse({ errorCode: 5 })).rejects.toMatchObject({
+      name: 'KafkaJSProtocolError',
+      type: 'LEADER_NOT_AVAILABLE',
+      code: 5,
+    })
+  })
+
+  test('parse rejects MEMBER_ID_REQUIRED with the member id the broker assigned', async () => {
+    await expect(parse({ errorCode: 79, memberId: 'assigned-member' })).rejects.toMatchObject({
+      name: 'KafkaJSMemberIdRequired',
+      type: 'MEMBER_ID_REQUIRED',
+      memberId: 'assigned-member',
+    })
+  })
 })

@@ -45,15 +45,13 @@ describe('Broker > configuration APIs', () => {
     })
 
     test('falls back to the v0 codec against a broker that offers nothing newer', async () => {
-      const { fields } = incremental('Request', 0, 'twoResources')
+      const { fields } = incremental('Request', 0, 'set')
       harness = build(apiKeys.IncrementalAlterConfigs, 0, incremental('Response', 0, 'ok').hex)
 
       await harness.broker.incrementalAlterConfigs(fields)
 
       expect(harness.requests[0]).toMatchObject({ apiKey: 44, apiVersion: 0 })
-      expect(harness.requests[0].body.toString('hex')).toEqual(
-        incremental('Request', 0, 'twoResources').hex
-      )
+      expect(harness.requests[0].body.toString('hex')).toEqual(incremental('Request', 0, 'set').hex)
     })
 
     test.each([
@@ -71,10 +69,11 @@ describe('Broker > configuration APIs', () => {
     })
 
     test('resolves a response that carries a failed resource instead of throwing', async () => {
-      const { fields } = incremental('Request', 1, 'twoResources')
+      const [first] = incremental('Request', 1, 'set').fields.resources
+      const resources = [first, { ...first, name: 'other-topic' }]
       harness = build(apiKeys.IncrementalAlterConfigs, 1, incremental('Response', 1, 'error').hex)
 
-      const response = await harness.broker.incrementalAlterConfigs(fields)
+      const response = await harness.broker.incrementalAlterConfigs({ resources })
 
       expect(response.resources.map(({ errorCode }) => errorCode)).toEqual([0, 40])
     })

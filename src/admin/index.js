@@ -609,7 +609,7 @@ const assertIncrementalEntries = (resources) => {
 
 /**
  * Puts per-broker `incrementalAlterConfigs` results back in the order the caller gave the
- * resources. A resource the brokers did not answer gets an `UNKNOWN` result, never a success. A
+ * resources. The response check has already proved that each resource has exactly one result. A
  * broker names a resource as the bytes it read (a lone surrogate is written as U+FFFD), so results
  * are matched by that name and returned under the name the caller gave.
  * @param {{ type: number, name: string }[]} resources the request, in the caller's order
@@ -625,15 +625,6 @@ const inRequestOrder = (resources, results) => {
 
   return resources.map(({ type, name }) => {
     const result = answered.get(`${type}/${Encoder.sentForm(name)}`)
-
-    if (result === undefined) {
-      return {
-        errorCode: -1,
-        errorMessage: 'The broker did not answer for this resource',
-        resourceType: type,
-        resourceName: name,
-      }
-    }
 
     return result.resourceName === name ? result : { ...result, resourceName: name }
   })
@@ -751,6 +742,8 @@ module.exports = ({
    * @throws {KafkaJSTimeout|Error} with `waitForLeaders`, a metadata error or a leader-wait timeout
    *   rejects the call directly, not as an aggregate; a call whose attempts fail never enters
    *   that wait
+   * @throws {KafkaJSInvariantViolation} when an answer leaves a sent topic out, repeats one or
+   *   names one that was not sent; such an answer is not retried
    */
   const createTopics = async ({ topics, validateOnly, timeout, waitForLeaders = true }) => {
     if (!topics || !Array.isArray(topics)) {
@@ -879,6 +872,8 @@ module.exports = ({
    * @param {boolean} [validateOnly=false]
    * @param {number} [timeout=5000]
    * @return {Promise<void>}
+   * @throws {KafkaJSInvariantViolation} when an answer leaves a sent topic out, repeats one or
+   *   names one that was not sent; such an answer is not retried
    */
   const createPartitions = async ({ topicPartitions, validateOnly, timeout }) => {
     if (!topicPartitions || !Array.isArray(topicPartitions)) {
@@ -1003,6 +998,8 @@ module.exports = ({
    * `KafkaJSUnknownOutcomeError`.
    * @param {object} options exclusive topics or topicIds, with optional broker timeout
    * @returns {Promise<void>} deletion and follow-up metadata refresh completed
+   * @throws {KafkaJSInvariantViolation} when an answer leaves a sent topic out, repeats one or
+   *   names one that was not sent, by name or by id; such an answer is not retried
    * @throws {Error} validation, protocol, discovery or invocation failure
    */
   const deleteTopics = async ({ topics, topicIds, timeout } = {}) => {
@@ -1720,6 +1717,9 @@ module.exports = ({
    * @returns {Promise<{ resources: Array<IncrementalAlterResult> }>} one result per resource
    * @throws {KafkaJSNonRetriableError} before anything is sent, for an invalid argument
    * @throws {KafkaJSNumberOfRetriesExceeded} when `NOT_CONTROLLER` persists
+   * @throws {KafkaJSInvariantViolation} when a broker's answer leaves a sent resource out, repeats
+   *   one (so a failure can never be hidden by a second success row) or names one that was not
+   *   sent; such an answer is not retried
    *
    * @typedef {Object} IncrementalResourceConfig
    * @property {ConfigResourceType} type
@@ -2045,17 +2045,23 @@ module.exports = ({
    * (`null` when the broker sent none, `''` when it sent an empty one) on each result and on each
    * failed group of the `KafkaJSDeleteGroupsError` that rejects the call; older brokers omit the
    * property. A group that failed rejects the call once, with every failed group, and is not
-   * retried.
+   * retried, except for a row that says the coordinator is still loading it (below).
    *
    * Every coordinator's request settles before a retry. When one coordinator is stale or
    * unavailable, the retry resends only the groups no coordinator has answered, so a group that was
-   * deleted is never sent again, and its row is kept for the result. Rows come back by attempt,
-   * then by coordinator.
+   * deleted is never sent again, and its row is kept for the result. A group whose row says its
+   * coordinator is still loading it (`COORDINATOR_LOAD_IN_PROGRESS`) is sent again to the same
+   * coordinator within the `retry` budget. Any other row, including `COORDINATOR_NOT_AVAILABLE` and
+   * `NOT_COORDINATOR`, is final, as the coordinator may already have deleted the group. Rows come
+   * back by attempt, then by coordinator. A group id listed twice is sent once and has one row.
    *
    * @param {string[]} [groupIds]
    * @return {Promise<DeleteGroups>}
    * @throws {KafkaJSDeleteGroupsError} `groups` holds `{ groupId, errorCode, error, errorMessage? }`
-   *   for each group that failed
+   *   for each group that failed, including one its coordinator was still loading when the
+   *   retries ran out
+   * @throws {KafkaJSInvariantViolation} when an answer leaves a sent group out, repeats one or
+   *   names one that was not sent; such an answer is not retried
    *
    * @typedef {Array} DeleteGroups
    * @property {string} groupId
@@ -2074,14 +2080,30 @@ module.exports = ({
     }
 
     const retrier = retrierOf(retry)
-    const requested = groupIds.slice()
+    // One id per name a broker can echo: a lone surrogate is sent as U+FFFD.
+    const requested = [...new Map(groupIds.map((id) => [Encoder.sentForm(id), id])).values()]
     const rowsByTarget = new Map()
     const answered = new Set()
+    /** @type {Map<string, object>} the latest row of each group its coordinator is still loading */
+    const unhandled = new Map()
+    /** @type {Error|null} what the last attempt threw for its unhandled groups */
+    let unhandledError = null
     const routes = new CoordinatorRoutes(cluster)
 
-    return retrier(async (bail, retryCount, retryTime) => {
+    const failedRows = (rows) =>
+      rows
+        .map(({ groupId, errorCode, error, errorMessage }) => ({
+          groupId,
+          errorCode,
+          error,
+          ...(errorMessage !== undefined && { errorMessage }),
+        }))
+        .filter(({ errorCode }) => errorCode !== 0)
+
+    const attempts = retrier(async (bail, retryCount, retryTime) => {
       try {
         const pending = requested.filter((groupId) => !answered.has(groupId))
+        unhandledError = null
 
         if (pending.length > 0) {
           checked(await waitOf(async () => cluster.refreshMetadata()))
@@ -2115,40 +2137,73 @@ module.exports = ({
                     nodeId: batch[0].broker.nodeId,
                     rows: [],
                   }
-                  node.rows.push(...value.results)
+                  const requestedAs = new Map(batch.map(({ key }) => [Encoder.sentForm(key), key]))
+                  for (const row of value.results) {
+                    const groupId = requestedAs.get(row.groupId)
+                    if (row.errorCode === COORDINATOR_LOAD_IN_PROGRESS_CODE) {
+                      unhandled.set(groupId, row)
+                    } else {
+                      unhandled.delete(groupId)
+                      answered.add(groupId)
+                      node.rows.push(row)
+                    }
+                  }
                   rowsByTarget.set(target, node)
-                  for (const { key } of batch) answered.add(key)
                 }
               )
             )
           )
         }
 
-        // Rows keep coordinator order, as a single attempt returns them, whichever attempt answered.
-        const results = [...rowsByTarget.values()]
-          .sort((a, b) => a.nodeId - b.nodeId)
-          .flatMap(({ rows }) => rows)
-        const errors = results
-          .map(({ groupId, errorCode, error, errorMessage }) => ({
-            groupId,
-            errorCode,
-            error,
-            ...(errorMessage !== undefined && { errorMessage }),
-          }))
-          .filter(({ errorCode }) => errorCode !== 0)
-
-        if (errors.length > 0) throw new KafkaJSDeleteGroupsError('Error in DeleteGroups', errors)
-
-        return results
+        const retried = pending.filter((groupId) => unhandled.has(groupId))
+        if (retried.length > 0) {
+          unhandledError = unhandled.get(retried[0]).error
+          logger.warn('A coordinator is still loading some groups', {
+            groupIds: retried,
+            retryCount,
+            retryTime,
+          })
+          throw unhandledError
+        }
       } catch (e) {
-        if (e.type === 'NOT_CONTROLLER' || isStaleCoordinator(e) || routes.bindingMoved(e)) {
-          logger.warn('Could not delete groups', { error: e.message, retryCount, retryTime })
+        if (
+          e === unhandledError ||
+          e.type === 'NOT_CONTROLLER' ||
+          isStaleCoordinator(e) ||
+          routes.bindingMoved(e)
+        ) {
+          if (e !== unhandledError) {
+            logger.warn('Could not delete groups', { error: e.message, retryCount, retryTime })
+          }
           throw e
         }
 
         bail(e)
       }
-    }).finally(() => routes.releaseAll())
+    })
+
+    let outstanding = null
+    try {
+      await attempts
+    } catch (e) {
+      outstanding = e
+    } finally {
+      routes.releaseAll()
+    }
+
+    // Unhandled groups end as failed rows only when retrying them is what ran out.
+    const ranOut = unhandledError !== null && outstanding?.cause === unhandledError
+    if (outstanding !== null && !ranOut) throw outstanding
+
+    // Rows keep coordinator order, as a single attempt returns them, whichever attempt answered.
+    const results = [...rowsByTarget.values()]
+      .sort((a, b) => a.nodeId - b.nodeId)
+      .flatMap(({ rows }) => rows)
+    const errors = failedRows(ranOut ? [...results, ...unhandled.values()] : results)
+
+    if (errors.length > 0) throw new KafkaJSDeleteGroupsError('Error in DeleteGroups', errors)
+
+    return results
   }
 
   /**
@@ -2311,6 +2366,8 @@ module.exports = ({
    *   partitions of all leaders), or when the offsets read fails, as for a partition that stays
    *   without a leader (`type` `LEADER_NOT_AVAILABLE`)
    * @throws {KafkaJSUnknownOutcomeError} when a written request got no answer
+   * @throws {KafkaJSInvariantViolation} when a leader's answer leaves a sent partition out,
+   *   repeats one or names one that was not sent; such an answer is not retried
    *
    * @typedef {Object} SeekEntry
    * @property {number} partition
@@ -2760,6 +2817,8 @@ module.exports = ({
    *   reaches no request
    * @throws {KafkaJSAggregateError} the broker's per-partition errors, one child per partition
    * @throws {KafkaJSUnknownOutcomeError} when the written request got no answer
+   * @throws {KafkaJSInvariantViolation} when the answer leaves a sent partition out, repeats one or
+   *   names one that was not sent
    * @throws {KafkaJSNumberOfRetriesExceeded|Error} what ended the retries before the request was
    *   written, unchanged
    */

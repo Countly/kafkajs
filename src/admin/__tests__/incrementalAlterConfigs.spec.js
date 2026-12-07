@@ -288,24 +288,6 @@ describe('Admin > incrementalAlterConfigs > results', () => {
     }
   )
 
-  test('answers UNKNOWN for a resource the broker left out, never a success', async () => {
-    const answer = async ({ resources }) => ({ resources: [resultFor(resources[0])] })
-    const { admin } = adminOverStubs(answer)
-    const resources = [topicResource({ name: 'answered' }), topicResource({ name: 'forgotten' })]
-
-    const response = await admin.incrementalAlterConfigs({ resources })
-
-    expect(response.resources).toEqual([
-      resultFor(resources[0]),
-      {
-        errorCode: -1,
-        errorMessage: 'The broker did not answer for this resource',
-        resourceType: TOPIC,
-        resourceName: 'forgotten',
-      },
-    ])
-  })
-
   // A lone surrogate is written as U+FFFD, so a broker echoes that and not the string that was asked.
   describe('a resource name with a lone surrogate', () => {
     const echoing = (overrides = {}) =>
@@ -341,24 +323,6 @@ describe('Admin > incrementalAlterConfigs > results', () => {
 
       expect(response.resources).toEqual([
         resultFor(resources[0], { errorCode: INVALID_CONFIG, errorMessage: 'not a list' }),
-      ])
-    })
-
-    test('is still answered UNKNOWN when the broker answered only for a different name', async () => {
-      const { admin } = adminOverStubs(async () => ({
-        resources: [resultFor({ type: GROUP, name: 'team-��' })],
-      }))
-      const resources = [topicResource({ type: GROUP, name: 'team-\uD800' })]
-
-      const response = await admin.incrementalAlterConfigs({ resources })
-
-      expect(response.resources).toEqual([
-        {
-          errorCode: -1,
-          errorMessage: 'The broker did not answer for this resource',
-          resourceType: GROUP,
-          resourceName: 'team-\uD800',
-        },
       ])
     })
   })

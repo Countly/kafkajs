@@ -171,6 +171,23 @@ describe('grouping semantics', () => {
     expect(keys).toEqual(valid.map((value) => [String(value)]))
   })
 
+  it('rethrows what the partitioner throws, with or without a send to mark', () => {
+    const failure = new Error('partitioner failed')
+    const params = {
+      topic: 't',
+      partitionMetadata: [{ partitionId: 0, leader: 0 }],
+      messages: [{ value: 'a' }],
+      partitioner: () => {
+        throw failure
+      },
+    }
+    const send = {}
+
+    expect(() => groupMessagesPerPartition(params)).toThrow(failure)
+    expect(() => groupMessagesPerPartition({ ...params, send })).toThrow(failure)
+    expect(send.refused).toBe(true)
+  })
+
   it('accepts an in-range integer above the partition count', () => {
     expect(Object.keys(group(() => 3))).toEqual(['3'])
     expect(Object.keys(group(() => 1000))).toEqual(['1000'])

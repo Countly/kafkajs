@@ -2,8 +2,136 @@ const {
   KafkaJSAggregateError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSDeliveryTimeout,
+  KafkaJSInvariantViolation,
 } = require('../errors')
+const apiKeys = require('../protocol/requests/apiKeys')
+const Encoder = require('../protocol/encoder')
+const { failure } = require('../protocol/error')
 const { endsCall, isAnsweredError } = require('./deadline')
+
+/**
+ * Checks that an answer has exactly one row for each item its request sent: no item without a
+ * row, no row twice, and no row for an item that was not sent.
+ * @param {Iterable<string>} sent the key of every item sent; a key listed twice counts once,
+ *   since a broker answers a repeated item once
+ * @param {string[]} answered the key of every row of the answer, in answer order
+ * @param {string} what names the answer in the error
+ * @returns {void}
+ * @throws {KafkaJSInvariantViolation} when a row is missing, repeated or foreign
+ */
+const exactCoverage = (sent, answered, what) => {
+  const expected = new Set(sent)
+  const seen = new Set()
+  for (const key of answered) {
+    if (!expected.has(key)) throw new KafkaJSInvariantViolation(`${what} answers an item not sent`)
+    if (seen.has(key)) throw new KafkaJSInvariantViolation(`${what} answers an item twice`)
+    seen.add(key)
+  }
+  if (seen.size !== expected.size)
+    throw new KafkaJSInvariantViolation(`${what} leaves a sent item unanswered`)
+}
+
+/** @param {string} topic @param {number} partition @returns {string} one partition's key */
+const partitionKey = (topic, partition) => JSON.stringify([topic, partition])
+
+/** @param {string} name @returns {string} the name a broker echoes for it */
+const wire = (name) => Encoder.sentForm(name)
+
+/**
+ * The items each per-item mutation sends and the items its decoded answer has rows for, as keys.
+ * `answered` returns null for an answer refused as a whole, which has no rows to check.
+ * @type {Record<number, (args: any) => { sent: string[], answered: (data: object) => string[]|null }>}
+ */
+const ANSWERED_ITEMS = {
+  [apiKeys.CreateTopics]: ({ topics }) => ({
+    sent: topics.map(({ topic }) => wire(topic)),
+    answered: ({ topicErrors }) => topicErrors.map(({ topic }) => topic),
+  }),
+  [apiKeys.CreatePartitions]: ({ topicPartitions }) => ({
+    sent: topicPartitions.map(({ topic }) => wire(topic)),
+    answered: ({ topicErrors }) => topicErrors.map(({ topic }) => topic),
+  }),
+  [apiKeys.DeleteTopics]: ({ topics, topicIds }) =>
+    topicIds === undefined
+      ? {
+          sent: topics.map(wire),
+          answered: ({ topicErrors }) => topicErrors.map(({ topic }) => topic),
+        }
+      : {
+          sent: topicIds,
+          answered: ({ topicErrors }) => topicErrors.map(({ topicId }) => topicId),
+        },
+  [apiKeys.DeleteRecords]: ({ topics }) => ({
+    sent: topics.flatMap(({ topic, partitions }) =>
+      partitions.map(({ partition }) => partitionKey(wire(topic), partition))
+    ),
+    answered: (data) =>
+      data.topics.flatMap(({ topic, partitions }) =>
+        partitions.map(({ partition }) => partitionKey(topic, partition))
+      ),
+  }),
+  [apiKeys.AlterPartitionReassignments]: ({ topics }) => ({
+    sent: topics.flatMap(({ topic, partitionAssignment }) =>
+      partitionAssignment.map(({ partition }) => partitionKey(wire(topic), partition))
+    ),
+    answered: ({ errorCode, responses }) =>
+      failure(errorCode)
+        ? null
+        : responses.flatMap(({ topic, partitions }) =>
+            partitions.map(({ partition }) => partitionKey(topic, partition))
+          ),
+  }),
+  [apiKeys.DeleteGroups]: (groupIds) => ({
+    sent: groupIds.map(wire),
+    answered: ({ results }) => results.map(({ groupId }) => groupId),
+  }),
+  [apiKeys.IncrementalAlterConfigs]: ({ resources }) => ({
+    sent: resources.map(({ type, name }) => JSON.stringify([type, wire(name)])),
+    answered: ({ resources }) =>
+      resources.map(({ resourceType, resourceName }) =>
+        JSON.stringify([resourceType, resourceName])
+      ),
+  }),
+}
+
+/**
+ * Wraps a request definition whose answer has one row per item, so every built request checks
+ * `exactCoverage` on its decoded answer before the version's own `parse` reads the rows. An
+ * answer refused as a whole reaches `parse` unchecked, which throws its error. The sent items are
+ * read from the arguments when an answer is parsed, so a request built only to read its shape
+ * (no items) still builds.
+ * @param {number} apiKey
+ * @param {{ versions: string[], protocol: Function }} definition
+ * @returns {{ versions: string[], protocol: Function }} the definition, or a wrapped copy for an
+ *   API listed in `ANSWERED_ITEMS`
+ */
+const coveredDefinition = (apiKey, definition) => {
+  const itemsOf = ANSWERED_ITEMS[apiKey]
+  if (!itemsOf) return definition
+  return {
+    ...definition,
+    protocol(options) {
+      const build = definition.protocol(options)
+      if (!build) return build
+      return (args, ...rest) => {
+        const built = build(args, ...rest)
+        const { response } = built
+        return {
+          ...built,
+          response: {
+            ...response,
+            parse: async (data) => {
+              const { sent, answered } = itemsOf(args)
+              const rows = answered(data)
+              if (rows !== null) exactCoverage(sent, rows, `${built.request.apiName} response`)
+              return response.parse(data)
+            },
+          },
+        }
+      }
+    },
+  }
+}
 
 /**
  * Whether a failure names the items it is about: an aggregate with a list of children, at least
@@ -136,13 +264,19 @@ class AggregateOutcome {
    *   omitted when it resolved
    * @returns {boolean} true when every item went through; false when the only terminal children
    *   were benign
-   * @throws {Error} `outstanding` itself when no terminal child was kept; otherwise a
-   *   non-retriable `KafkaJSAggregateError` of the terminal children, followed by the children
-   *   `outstanding` left behind, so no terminal outcome is lost
+   * @throws {Error} `outstanding` itself when no terminal child was kept, or when it is a
+   *   coverage violation, which is never folded into an aggregate; otherwise a non-retriable
+   *   `KafkaJSAggregateError` of the terminal children, followed by the children `outstanding`
+   *   left behind, so no terminal outcome is lost
    */
   finish(outstanding) {
     if (outstanding) {
-      if (endsCall(outstanding) || isAnsweredError(outstanding) || this.terminal.length === 0) {
+      if (
+        endsCall(outstanding) ||
+        isAnsweredError(outstanding) ||
+        outstanding instanceof KafkaJSInvariantViolation ||
+        this.terminal.length === 0
+      ) {
         throw outstanding
       }
       throw new KafkaJSAggregateError(this.message, [...this.terminal, ...childrenOf(outstanding)])
@@ -156,4 +290,10 @@ class AggregateOutcome {
   }
 }
 
-module.exports = { isPerItemFailure, settleAggregate, AggregateOutcome }
+module.exports = {
+  isPerItemFailure,
+  settleAggregate,
+  AggregateOutcome,
+  exactCoverage,
+  coveredDefinition,
+}

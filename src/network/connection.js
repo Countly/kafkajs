@@ -897,11 +897,12 @@ module.exports = class Connection {
    * Waits for the requests of this connection to finish, for at most `drainTimeout` when given.
    * The one timer is cleared whichever way the wait ends.
    * @private
-   * @param {number} [drainTimeout] ms; unbounded when omitted, none when 0
+   * @param {number} [drainTimeout] ms; unbounded when omitted or Infinity, none when 0; a bound
+   *   past the largest timer delay waits that delay
    * @returns {Promise<void>}
    */
   async drain(drainTimeout) {
-    if (drainTimeout === undefined) {
+    if (drainTimeout === undefined || drainTimeout === Infinity) {
       return this.requestQueue.waitForPendingRequests()
     }
 
@@ -911,7 +912,7 @@ module.exports = class Connection {
 
     let timer
     const bound = new Promise((resolve) => {
-      timer = setTimeout(resolve, drainTimeout)
+      timer = setTimeout(resolve, Math.min(drainTimeout, INT_32_MAX_VALUE))
     })
 
     try {
