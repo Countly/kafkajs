@@ -744,11 +744,17 @@ describe('Producer > a send larger than one request', () => {
       ).toEqual([[0, 1], [0, 1], [0], [1]])
       expect(Math.max(...frames)).toBeLessThanOrEqual(CAP)
       expect(log.written.map(({ errorCode }) => errorCode)).toEqual([19, 19, 0, 0])
+      // The plain path keeps its batches out of the sequencer: only the drain loop requeues them.
       const uncounted = requeue.mock.calls.filter(([, , options]) => options?.counted === false)
-      expect(uncounted.map(([batch, backoffUntil]) => [batch.partition, backoffUntil])).toEqual([
-        [0, 0],
-        [1, 0],
-      ])
+      expect(uncounted.map(([batch, backoffUntil]) => [batch.partition, backoffUntil])).toEqual(
+        path.idempotent
+          ? [
+              [0, 0],
+              [1, 0],
+            ]
+          : []
+      )
+      if (!path.idempotent) expect(requeue).not.toHaveBeenCalled()
       expect(restoreUnsent).not.toHaveBeenCalled()
     }
   )
