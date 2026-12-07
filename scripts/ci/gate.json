@@ -21614,6 +21614,8 @@
         "src/protocol/uuid.spec.js \u203a Protocol > uuid writes 16 raw big-endian bytes from the canonical string",
         "src/protocol/uuid.spec.js \u203a Protocol > uuid writes a Buffer unchanged",
         "src/protocol/uuid.spec.js \u203a Protocol > uuid writes null as the all-zero sentinel",
+        "src/retry/__tests__/deadline.spec.js \u203a Retry > a fence that fires before a queued attempt runs a retried attempt is never called when the fence fires after its timer",
+        "src/retry/__tests__/deadline.spec.js \u203a Retry > a fence that fires before a queued attempt runs the first attempt is never called and the retry rejects with the fence error",
         "src/retry/__tests__/deadline.spec.js \u203a Retry > maxTotalTime, the delay clamp and the shared backoff a factor above 1 never schedules a negative delay",
         "src/retry/__tests__/deadline.spec.js \u203a Retry > maxTotalTime, the delay clamp and the shared backoff a maxTotalTime is accepted up to 2147483647 ms, the longest timer delay, and refused above it",
         "src/retry/__tests__/deadline.spec.js \u203a Retry > maxTotalTime, the delay clamp and the shared backoff a maxTotalTime of \"5000\" is refused when the retrier is built",
