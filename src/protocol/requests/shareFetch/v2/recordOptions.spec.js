@@ -28,24 +28,24 @@ describe('ShareFetch v2 Records options', () => {
     const options = { checkCrcs: false, maxDecompressedBatchBytes: 5120 }
     await codec.decode(bytes, options)
     expect(forwarded()).toEqual([
-      { ...options, expansion: budget, compact: true },
-      { ...options, expansion: budget, compact: true },
+      { ...options, expansion: budget, compact: true, keepRest: true },
+      { ...options, expansion: budget, compact: true, keepRest: true },
     ])
   })
 
   test('reads Records as compact when the caller asks for the classic form', async () => {
     await codec.decode(bytes, { compact: false })
     expect(forwarded()).toEqual([
-      { expansion: budget, compact: true },
-      { expansion: budget, compact: true },
+      { expansion: budget, compact: true, keepRest: true },
+      { expansion: budget, compact: true, keepRest: true },
     ])
   })
 
-  test('forwards only compact and the budget when the caller passes no options', async () => {
+  test('forwards only compact, keepRest and the budget when the caller passes no options', async () => {
     await codec.decode(bytes)
     expect(forwarded()).toEqual([
-      { expansion: budget, compact: true },
-      { expansion: budget, compact: true },
+      { expansion: budget, compact: true, keepRest: true },
+      { expansion: budget, compact: true, keepRest: true },
     ])
   })
 
