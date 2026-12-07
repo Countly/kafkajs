@@ -512,8 +512,11 @@ class ShareFetchLoop {
    * handles, or a partition no longer wanted, is released instead of decoded.
    * @private
    * @returns {Promise<Cohort[]>} The part's acquisitions, empty when nothing is left to hand over
-   *   or a reset or close took the remainder over meanwhile.
-   * @throws {Error} A decode or walk failure.
+   *   or a reset or close took the remainder over meanwhile. A partition retired while the part
+   *   decodes ends the remainder, and the acquisitions already registered still come back to be
+   *   handed over.
+   * @throws {Error} A decode or walk failure, after the acquisitions the part registered were
+   *   released.
    */
   async decodePart() {
     const remainder = this.remainder
@@ -539,26 +542,32 @@ class ShareFetchLoop {
       expansion: new ExpansionBudget(maxDecompressedBatchBytes),
     }
     const part = []
-    for (const tail of [...remainder.tails.values()]) {
-      const block = await decodeRecordsBlock(tail.rest, options)
-      if (this.remainder !== remainder || this.finishing) return []
-      if (!remainder.tails.has(tail.key)) continue
-      const walk = ShareRecordWalk.walk(
-        {
-          acquiredRecords: tail.ranges,
-          messages: block.messages,
-          corruption: block.corruption,
-          deferred: block.deferred,
-          nextBatchOffset: block.nextBatchOffset,
-        },
-        this.logger
-      )
-      if (walk.undecoded?.length) {
-        tail.ranges = walk.undecoded
-        tail.rest = block.rest
-      } else remainder.tails.delete(tail.key)
-      if (walk.deliver.records.length || walk.gaps.length || walk.release.length)
-        part.push(this.register(tail, remainder, walk))
+    try {
+      for (const tail of [...remainder.tails.values()]) {
+        const block = await decodeRecordsBlock(tail.rest, options)
+        if (this.finishing) return []
+        if (this.remainder !== remainder) return part.filter((row) => this.isLive(row))
+        if (!remainder.tails.has(tail.key)) continue
+        const walk = ShareRecordWalk.walk(
+          {
+            acquiredRecords: tail.ranges,
+            messages: block.messages,
+            corruption: block.corruption,
+            deferred: block.deferred,
+            nextBatchOffset: block.nextBatchOffset,
+          },
+          this.logger
+        )
+        if (walk.undecoded?.length) {
+          tail.ranges = walk.undecoded
+          tail.rest = block.rest
+        } else remainder.tails.delete(tail.key)
+        if (walk.deliver.records.length || walk.gaps.length || walk.release.length)
+          part.push(this.register(tail, remainder, walk))
+      }
+    } catch (error) {
+      for (const row of part) if (this.isLive(row)) this.releaseUndelivered(row)
+      throw error
     }
     if (!remainder.tails.size) this.remainder = null
     return part

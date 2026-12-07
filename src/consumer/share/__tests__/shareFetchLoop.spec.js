@@ -5,7 +5,8 @@ const {
 const {
   compressedBatch,
 } = require('../../../protocol/message/compression/fixtures/compressedBatch')
-const { gzipSync } = require('zlib')
+const { gzipSync, gunzipSync } = require('zlib')
+const { Codecs, Types } = require('../../../protocol/message/compression')
 const { Schedule } = require('../../../../testHelpers/schedule')
 const {
   A,
@@ -2657,6 +2658,109 @@ describe('share node socket integration', () => {
       expect(m.loop.cohorts.size).toBe(0)
       expect(m.resets.map(({ reason }) => reason)).toEqual(['session-not-found'])
       expect(outcomesOf(m)).toEqual([['0', '0', 'accept', 'session-lost']])
+    })
+
+    /**
+     * @returns {Promise<object>} A member wanting A0 and A1 whose answer cuts both partitions:
+     *   A0 holds offsets 0 and 1, A1 holds offsets 0 to 2, one batch each. The first part decodes
+     *   only A0's first batch; the second part decodes A0's last batch and then reaches A1.
+     */
+    const twoCutPartitions = async () => {
+      const log = keepLog()
+      h = await harness({ loop: { maxDecompressedBatchBytes: BUDGET, logger: log } })
+      const [m] = h.members
+      m.want = [A0, A1]
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 1)], records: await gzipBlock(2) }),
+          part({ partition: 1, acquire: [acquired(0, 2)], records: await gzipBlock(3) }),
+        ]),
+      ])
+      return m
+    }
+
+    /**
+     * @param {(row: object) => void} between Runs once the part's first partition is registered
+     *   with its records and its tail is gone, so the part still has to decode the second one.
+     * @returns {void}
+     */
+    const afterFirstRegistration = (between) => {
+      const register = ShareFetchLoop.prototype.register
+      jest.spyOn(ShareFetchLoop.prototype, 'register').mockImplementation(function (...args) {
+        const row = register.apply(this, args)
+        if (row.walk.deliver.records.some(({ offset }) => offset === '1')) between(row)
+        return row
+      })
+    }
+
+    /**
+     * @param {object} m A member.
+     * @returns {object[]} The acquisitions its loop holds that still wait for a handler.
+     */
+    const waiting = (m) =>
+      [...m.loop.cohorts.values()].flat().filter(({ pendingHandlers }) => pendingHandlers)
+
+    test('hands over the partitions a part registered when the last other partition retires meanwhile', async () => {
+      const m = await twoCutPartitions()
+      afterFirstRegistration(() => m.loop.retireKey(`${A}:1`, 'session-lost'))
+
+      await m.loop.poll()
+
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1'])
+      expect(m.loop.remainder).toBeNull()
+      expect(waiting(m)).toEqual([])
+    })
+
+    test('releases the partitions a part registered when a later partition of the part fails to decode', async () => {
+      const m = await twoCutPartitions()
+      const walk = ShareRecordWalk.walk
+      let calls = 0
+      jest.spyOn(ShareRecordWalk, 'walk').mockImplementation((...args) => {
+        if (++calls === 4) throw new Error('walk failed')
+        return walk.apply(ShareRecordWalk, args)
+      })
+
+      await expect(m.loop.poll()).rejects.toThrow('walk failed')
+
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(waiting(m)).toEqual([])
+      expect(m.loop.remainder).toBeNull()
+    })
+
+    describe('with a registered codec that throws its own error at the bound', () => {
+      const registered = Codecs[Types.GZIP]
+      afterEach(() => {
+        Codecs[Types.GZIP] = registered
+      })
+
+      test('defers the batch that does not fit, so no record is released for the budget', async () => {
+        Codecs[Types.GZIP] = () => ({
+          decompress: async (buffer, { maxOutputLength }) => {
+            const plain = gunzipSync(buffer)
+            if (plain.length > maxOutputLength) throw new Error('output too large')
+            return plain
+          },
+        })
+        const log = keepLog()
+        h = await harness({ loop: { maxDecompressedBatchBytes: BUDGET, logger: log } })
+        const [m] = h.members
+        m.want = [A0]
+        h.script('ShareFetch', [
+          fetchAnswer([
+            part({ partition: 0, acquire: [acquired(0, 1)], records: await gzipBlock(2) }),
+          ]),
+        ])
+
+        await m.loop.poll()
+        await m.loop.poll()
+
+        expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1'])
+        expect(outcomesOf(m)).toEqual([
+          ['0', '0', 'accept', null],
+          ['1', '1', 'accept', null],
+        ])
+        expect(log.lines.filter(({ level }) => level === 'error')).toEqual([])
+      })
     })
   })
 })
