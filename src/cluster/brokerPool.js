@@ -37,6 +37,12 @@ const { checkPartitions } = require('../protocol/requests/metadata')
 const UNKNOWN_TOPIC_OR_PARTITION = 3
 /** How long an isolated target counts as known before it is asked for again, at most. */
 const ISOLATED_RECHECK_MS = 1000
+/**
+ * How far the Metadata line's bound passes the request timeout. A connection that enforces the
+ * request timeout checks every `min(requestTimeout, 100)` ms, so its own, more detailed timeout
+ * error always comes first; the line's bound only ends a request the connection does not time out.
+ */
+const METADATA_BOUND_MARGIN_MS = 200
 
 /** Topic errors that drop an earlier producer target the broker no longer serves. */
 const DROPPED_TOPIC_ERRORS = new Set([
@@ -147,8 +153,8 @@ module.exports = class BrokerPool {
    * @param {import("../instrumentation/emitter")|null} [options.instrumentationEmitter]
    * @param {import("../../types").RetryOptions} [options.retry]
    * @param {number} [options.drainTimeout] obsolete-resource drain bound in milliseconds
-   * @param {number} [options.requestTimeout=30000] how long a Metadata request nobody waits for
-   *   may hold this lifecycle's line of Metadata requests, in milliseconds
+   * @param {number} [options.requestTimeout=30000] how long a Metadata request may hold this
+   *   lifecycle's line of Metadata requests, in milliseconds, plus a short margin
    * @param {boolean} [options.allowAutoTopicCreation]
    * @param {number} [options.authenticationTimeout]
    * @param {number} [options.metadataMaxAge]
@@ -1330,6 +1336,18 @@ module.exports = class BrokerPool {
           } catch (e) {
             fence?.check()
             if (guard?.()) return bail(e)
+            if (
+              !dispatched &&
+              !demand.sent &&
+              this.disconnects === disconnects &&
+              this.recoveries !== recoveries &&
+              reselects++ === 0
+            ) {
+              // A rebootstrap closed the line while this refresh waited and nothing was sent: the
+              // new lifecycle's broker asks anew, as after a rebootstrap during the selection.
+              recoveries = this.recoveries
+              continue
+            }
             if (!applicable() && !this.recoveredFailures.has(e)) return
             if (MetadataRequests.isReselect(e)) {
               if (reselects++ === 0) continue
@@ -1385,7 +1403,7 @@ module.exports = class BrokerPool {
         requests: new MetadataRequests({
           revision: () => this.topology.revision,
           select: (preferred, avoided) => this.metadataSender(preferred, avoided),
-          bound: this.requestTimeout,
+          bound: this.requestTimeout + METADATA_BOUND_MARGIN_MS,
         }),
       }
     }

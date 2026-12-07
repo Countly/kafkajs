@@ -5,6 +5,7 @@ const {
   KafkaJSConnectionError,
   KafkaJSMetadataNotLoaded,
   KafkaJSNumberOfRetriesExceeded,
+  KafkaJSRequestTimeoutError,
 } = require('../../errors')
 const { ON_WRITE } = require('../../broker/privateOptions')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
@@ -71,6 +72,7 @@ describe('Cluster > ordinary topology', () => {
   const clusters = []
 
   afterEach(async () => {
+    jest.useRealTimers()
     jest.restoreAllMocks()
     await Promise.all(
       clusters.splice(0).map((cluster) => cluster.disconnect({ drainTimeout: 0 }).catch(() => {}))
@@ -831,6 +833,140 @@ describe('Cluster > ordinary topology', () => {
     expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['x'])
     expect(cluster.topicId('y')).toBeUndefined()
   })
+
+  test('a refresh that waited behind another request, and so sent nothing, asks again on the new lifecycle when a rebootstrap closes the line', async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    const pool = cluster.brokerPool
+    const before = metadataRequests(scripted).length
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const first = pool.refreshMetadata(['a']).then(
+      () => null,
+      (error) => error
+    )
+    const held = await hold.executed()
+    const queued = pool.refreshMetadata(['b'])
+    await turns(20)
+    expect(pool.metadataLine.requests.pending).toHaveLength(1)
+
+    await pool.rebootstrap('timeout')
+
+    await expect(queued).resolves.toBeUndefined()
+    const overtaken = await first
+    expect(overtaken).toBeInstanceOf(KafkaJSConnectionError)
+    expect(overtaken.message).toBe('Metadata refresh was overtaken by a rebootstrap')
+    const sent = metadataRequests(scripted).slice(before)
+    expect(sent.map(askedFor)).toEqual([['a'], ['b']])
+    expect([sent[1].node, sent[1].generation]).not.toEqual([held.node, held.generation])
+    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['b'])
+  })
+
+  test('with the request timeout not enforced, a silent broker holds the line only until its bound; the refresh that selected another broker goes out there and the late answer installs nothing', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const { scripted, schedule, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    const pool = cluster.brokerPool
+    const one = await cluster.findBroker({ nodeId: 1 })
+    const two = await cluster.findBroker({ nodeId: 2 })
+    expect(cluster.metadataCache.leaderEpoch('a', 0)).toBe(0)
+    jest
+      .spyOn(pool, 'findConnectedBroker')
+      .mockResolvedValueOnce(one)
+      .mockResolvedValueOnce(one)
+      .mockResolvedValueOnce(two)
+    const before = metadataRequests(scripted).length
+    const baseline = jest.getTimerCount()
+    const silent = [
+      schedule.hold({ api: 'Metadata', node: 1 }),
+      schedule.hold({ api: 'Metadata', node: 1 }),
+    ]
+    const outcomes = {}
+    const track = (name, refresh) =>
+      refresh
+        .then(
+          () => null,
+          (error) => error
+        )
+        .then((outcome) => {
+          outcomes[name] = outcome
+          return outcome
+        })
+
+    const a = track('a', pool.refreshMetadata(['a']))
+    await silent[0].arrived()
+    const b = track('b', pool.refreshMetadata(['b']))
+    const c = track('c', pool.refreshMetadata(['c']))
+    await turns(20)
+    expect(pool.metadataLine.requests.pending).toHaveLength(1)
+    expect(pool.metadataLine.requests.pending[0].entries.size).toBe(2)
+
+    await jest.advanceTimersByTimeAsync(5199)
+    expect(outcomes).toEqual({})
+    expect(metadataRequests(scripted)).toHaveLength(before + 1)
+    await jest.advanceTimersByTimeAsync(1)
+    const timedOut = await a
+    expect(timedOut).toBeInstanceOf(KafkaJSRequestTimeoutError)
+    expect(timedOut.message).toBe('Metadata request to broker 1 timed out after 5200 ms')
+
+    await silent[1].arrived()
+    await jest.advanceTimersByTimeAsync(5199)
+    expect(Object.keys(outcomes)).toEqual(['a'])
+    await jest.advanceTimersByTimeAsync(1)
+    expect(await b).toBeInstanceOf(KafkaJSRequestTimeoutError)
+    expect(await c).toBeNull()
+    const sent = metadataRequests(scripted).slice(before)
+    expect(sent.map(askedFor)).toEqual([['a'], ['b', 'c'], ['c']])
+    expect(sent.map(({ node }) => node)).toEqual([1, 1, 2])
+
+    state.topics.a.leaderEpoch = 7
+    silent[0].release()
+    silent[1].release()
+    await turns(20)
+    expect(cluster.metadataCache.leaderEpoch('a', 0)).toBe(0)
+    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['c'])
+    expect(pool.metadataLine.requests.current).toBeNull()
+    expect(jest.getTimerCount()).toBe(baseline)
+  })
+
+  test('with the request timeout enforced, the connection times a silent Metadata request out before the line bound does, so the caller sees the connection error', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const { schedule, cluster, state } = open({ options: { enforceRequestTimeout: true } })
+    state.image = [row(1, 9092)]
+    state.topics = { a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 } }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    const pool = cluster.brokerPool
+    await cluster.findBroker({ nodeId: 1 })
+
+    const silent = schedule.hold({ api: 'Metadata' })
+    const refresh = pool.refreshMetadata(['a']).then(
+      () => null,
+      (error) => error
+    )
+    await silent.arrived()
+    for (let elapsed = 0; elapsed < 5300; elapsed += 100) {
+      await jest.advanceTimersByTimeAsync(100)
+    }
+
+    const error = await refresh
+    expect(error).toBeInstanceOf(KafkaJSRequestTimeoutError)
+    expect(error.message).not.toContain('Metadata request to broker')
+    expect(typeof error.correlationId).toBe('number')
+  })
 })
 
 describe('MetadataRequests', () => {
@@ -1067,6 +1203,32 @@ describe('MetadataRequests', () => {
     expect(broker.metadata).toHaveBeenCalledTimes(1)
     expect(line.current).toBeNull()
     expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('closing the line gives a demand whose request was never written its earlier `sent` back, and keeps it for a request that was written', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const unwrittenBroker = { metadata: jest.fn(() => new Promise(() => {})) }
+    const writtenBroker = {
+      metadata: jest.fn((topics, options) => {
+        options[ON_WRITE]()
+        return new Promise(() => {})
+      }),
+    }
+
+    const closeWith = async (broker) => {
+      const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+      const demand = demandOf(['a'], broker)
+      const enrolled = line.enroll(demand)
+      expect(demand.sent).toBe(true)
+      line.close()
+      await expect(enrolled.answer).rejects.toBeInstanceOf(KafkaJSConnectionError)
+      enrolled.release()
+      return demand.sent
+    }
+
+    await expect(closeWith(unwrittenBroker)).resolves.toBeUndefined()
+    await expect(closeWith(writtenBroker)).resolves.toBe(true)
     expect(jest.getTimerCount()).toBe(0)
   })
 })

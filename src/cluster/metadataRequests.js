@@ -251,14 +251,20 @@ class MetadataRequests {
 
   /**
    * Closes the line: the request on the wire fails every demand that still waits for it, and every
-   * follow-up is refused when its turn comes, so no timer outlives the line's owner. A late answer
-   * is discarded.
+   * follow-up is refused when its turn comes, so no timer outlives the line's owner. A demand
+   * whose request was never written gets its earlier `sent` back. A late answer is discarded.
    * @returns {void}
    */
   close() {
     this.closed = new KafkaJSConnectionError('The metadata line was closed')
-    if (this.current && !this.current.settled) {
-      this.settle(this.current, (entry) => entry.reject(this.closed))
+    const { current } = this
+    if (current && !current.settled) {
+      if (current.writtenAt === null) {
+        for (const entry of current.entries) {
+          if (!entry.released) entry.demand.sent = entry.sentBefore
+        }
+      }
+      this.settle(current, (entry) => entry.reject(this.closed))
     } else {
       this.advance()
     }
