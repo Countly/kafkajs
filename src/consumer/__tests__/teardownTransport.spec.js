@@ -389,7 +389,8 @@ describe('Consumer > teardown over real coordinator connections', () => {
   test('an untimed disconnect waits requestTimeout, no less and not forever, for a heartbeat already written that the broker never answers', async () => {
     const lines = []
     build({
-      script: { batches: 1 },
+      // No committed offset: the run starts from the beginning, at the one record the Fetch carries.
+      script: { batches: 1, committed: {} },
       consumer: {
         logger: newLogger({ level: LEVELS.WARN, logCreator: () => (entry) => lines.push(entry) }),
       },
@@ -397,14 +398,16 @@ describe('Consumer > teardown over real coordinator connections', () => {
     const held = schedule.hold({ api: 'Heartbeat' })
     await advanceUntil(settled(consumer.connect()), 5000)
     await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
-    // The message's handler returns once the heartbeat is on the wire, so the eachMessage loop's
-    // own heartbeat joins it.
+    // The handler holds the message until a heartbeat is on the wire, then returns.
+    let handled = 0
     const eachMessage = async () => {
       await held.arrived()
+      handled++
     }
     await advanceUntil(settled(consumer.run({ eachMessage })), 5000)
     await advanceUntil(() => held.call !== null, 10000)
     await jest.advanceTimersByTimeAsync(1000)
+    expect(handled).toBe(1)
     expect(requests('Heartbeat')).toHaveLength(1)
 
     const closing = consumer.disconnect()
