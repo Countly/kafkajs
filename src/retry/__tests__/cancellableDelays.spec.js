@@ -35,18 +35,4 @@ describe('CancellableDelays', () => {
     expect(jest.getTimerCount()).toBe(0)
     expect(delays.naps.size).toBe(0)
   })
-
-  it.each([true, false])(
-    'lets a sleeping timer keep the process open exactly when unref is not %s',
-    async (unref) => {
-      const delays = new CancellableDelays({ unref })
-      const pending = delays.delay(60000).catch(() => {})
-      const [nap] = delays.naps
-
-      expect(nap.timer.hasRef()).toBe(!unref)
-
-      delays.cancel(new Error('stopped'))
-      await pending
-    }
-  )
 })

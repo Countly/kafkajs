@@ -209,14 +209,13 @@ module.exports = class ClientTelemetry {
     const work = async () => {
       if (!op.handle) {
         let candidates = this.transport.candidates()
-        if (!candidates.length && this.transport.connectPeer) {
+        if (!candidates.length && this.transport.discover) {
           op.phase = 'connect'
-          await this.transport.connectPeer({
+          candidates = await this.transport.discover({
             guard: () => (current() ? null : this.error('closed')),
           })
           op.phase = null
           if (!current()) return null
-          candidates = this.transport.candidates()
         }
         this.refused = new Set(
           [...this.refused].filter((revision) =>

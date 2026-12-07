@@ -3,12 +3,7 @@
  * of sleeping out its last delay.
  */
 class CancellableDelays {
-  /**
-   * @param {object} [options]
-   * @param {boolean} [options.unref=false] whether a sleeping timer may let the process exit
-   */
-  constructor({ unref = false } = {}) {
-    this.unref = unref
+  constructor() {
     /** @type {Set<{ timer: ReturnType<typeof setTimeout>, reject: (error: Error) => void }>} */
     this.naps = new Set()
   }
@@ -24,7 +19,6 @@ class CancellableDelays {
         this.naps.delete(nap)
         resolve()
       }, ms)
-      if (this.unref) nap.timer.unref?.()
       this.naps.add(nap)
     })
   }

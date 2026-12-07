@@ -250,45 +250,73 @@ describe('public instance ID contract', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  test('with no connected broker it asks the transport to connect one and decides from that broker', async () => {
+  test('with no connected broker it opens an endpoint the transport discovers', async () => {
     const h = setup()
     const [candidate] = h.transport.candidates()
-    let connected = false
-    h.transport.candidates = () => (connected ? [candidate] : [])
-    h.transport.connectPeer = jest.fn(async () => {
-      connected = true
-    })
+    h.transport.candidates = () => []
+    h.transport.discover = jest.fn(async () => [candidate])
     h.client.resume()
     await jest.advanceTimersByTimeAsync(0)
     await settle()
     const result = h.client.clientInstanceId({ timeout: 100 })
     h.resolveGet(h.answer)
     await expect(result).resolves.toBe(ID)
-    expect(h.transport.connectPeer).toHaveBeenCalledTimes(1)
+    expect(h.transport.discover).toHaveBeenCalledTimes(1)
     expect(h.transport.open).toHaveBeenCalledTimes(1)
+    expect(h.transport.open.mock.calls[0][0]).toBe(candidate)
     h.client.suspend()
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  test('a peer dial that fails for good is tried again at the next backoff, never ending telemetry', async () => {
+  test('a discovered advertisement without the telemetry APIs is unsupported and opens nothing', async () => {
+    const h = setup()
+    h.transport.candidates = () => []
+    h.transport.discover = jest.fn(async () => [
+      { nodeId: null, host: 'a', port: 1, endpointRevision: 1n, versions: {} },
+    ])
+    h.client.resume()
+    await jest.advanceTimersByTimeAsync(0)
+    await settle()
+    await expect(h.client.clientInstanceId({ timeout: 100 })).rejects.toMatchObject({
+      reason: 'unsupported',
+    })
+    expect(h.transport.open).not.toHaveBeenCalled()
+    h.client.suspend()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a discovery that finds nothing waits, never unsupported', async () => {
+    const h = setup()
+    h.transport.candidates = () => []
+    h.transport.discover = jest.fn(async () => [])
+    h.client.resume()
+    await jest.advanceTimersByTimeAsync(0)
+    await settle()
+    expect(h.client.state).toBe('DORMANT')
+    expect(h.client.unsupported).toBe(false)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(h.transport.open).not.toHaveBeenCalled()
+    h.client.suspend()
+  })
+
+  test('a discovery that fails is tried again at the next backoff, never ending telemetry', async () => {
     const h = setup()
     const [candidate] = h.transport.candidates()
-    let connected = false
-    h.transport.candidates = () => (connected ? [candidate] : [])
-    h.transport.connectPeer = jest.fn(async () => {
-      if (h.transport.connectPeer.mock.calls.length === 1) throw new Error('SASL failed')
-      connected = true
+    h.transport.candidates = () => []
+    h.transport.discover = jest.fn(async () => {
+      if (h.transport.discover.mock.calls.length === 1) throw new Error('Metadata failed')
+      return [candidate]
     })
     h.client.resume()
     await jest.advanceTimersByTimeAsync(0)
     await settle()
-    expect(h.transport.connectPeer).toHaveBeenCalledTimes(1)
+    expect(h.transport.discover).toHaveBeenCalledTimes(1)
     expect(h.client.state).toBe('BACKOFF')
     expect(h.client.unsupported).toBe(false)
     h.advance(1000)
     await jest.advanceTimersByTimeAsync(1000)
     await settle()
-    expect(h.transport.connectPeer).toHaveBeenCalledTimes(2)
+    expect(h.transport.discover).toHaveBeenCalledTimes(2)
     expect(h.transport.open).toHaveBeenCalledTimes(1)
     const result = h.client.clientInstanceId({ timeout: 100 })
     h.resolveGet(h.answer)
@@ -297,11 +325,11 @@ describe('public instance ID contract', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  test('a peer dial still running when the watchdog fires is refused through its guard', async () => {
+  test('a discovery still running when the watchdog fires is refused through its guard', async () => {
     const h = setup()
     h.transport.candidates = () => []
     let guard
-    h.transport.connectPeer = jest.fn((options) => {
+    h.transport.discover = jest.fn((options) => {
       guard = options.guard
       return new Promise(() => {})
     })

@@ -2134,8 +2134,8 @@ class PublicTelemetryRound {
   }
 
   /**
-   * Starts the dedicated-transport holds once telemetry opens its own transport, so the ordinary
-   * broker telemetry may dial first (a client with no connected broker) passes unheld. For S02 it
+   * Starts the dedicated-transport holds once telemetry opens its own transport, so what telemetry
+   * does first (a brokers-only read on the bootstrap connection) passes unheld. For S02 it
    * blackholes the node, so the dedicated dial is the one held.
    * @returns {void}
    */

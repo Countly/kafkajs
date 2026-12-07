@@ -21703,8 +21703,6 @@
         "src/protocol/uuid.spec.js \u203a Protocol > uuid writes a Buffer unchanged",
         "src/protocol/uuid.spec.js \u203a Protocol > uuid writes null as the all-zero sentinel",
         "src/retry/__tests__/cancellableDelays.spec.js \u203a CancellableDelays cancels every pending delay with the given error and leaves no timer armed",
-        "src/retry/__tests__/cancellableDelays.spec.js \u203a CancellableDelays lets a sleeping timer keep the process open exactly when unref is not false",
-        "src/retry/__tests__/cancellableDelays.spec.js \u203a CancellableDelays lets a sleeping timer keep the process open exactly when unref is not true",
         "src/retry/__tests__/cancellableDelays.spec.js \u203a CancellableDelays resolves a delay once its time has passed",
         "src/retry/__tests__/deadline.spec.js \u203a Retry > a fence that fires before a queued attempt runs a retried attempt is never called when the fence fires after its timer",
         "src/retry/__tests__/deadline.spec.js \u203a Retry > a fence that fires before a queued attempt runs the first attempt is never called and the retry rejects with the fence error",

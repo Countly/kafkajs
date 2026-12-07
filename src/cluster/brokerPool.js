@@ -15,7 +15,6 @@ const MetadataCache = require('./metadataCache')
 const OrdinaryTopology = require('./ordinaryTopology')
 const BootstrapTransport = require('./bootstrapTransport')
 const createRetry = require('../retry')
-const CancellableDelays = require('../retry/cancellableDelays')
 const shuffle = require('../utils/shuffle')
 const { CLUSTER_REBOOTSTRAP } = require('./instrumentationEvents')
 const {
@@ -45,6 +44,13 @@ const DROPPED_TOPIC_ERRORS = new Set([
 ])
 
 const { keys, assign, values } = Object
+
+/**
+ * @param {object} versions an ApiVersions table, keyed by API key
+ * @returns {boolean} whether it offers GetTelemetrySubscriptions and PushTelemetry at version 0
+ */
+const advertisesTelemetry = (versions) =>
+  [71, 72].every((key) => versions[key]?.minVersion <= 0 && versions[key]?.maxVersion >= 0)
 
 /**
  * @typedef {object} TopicMetadataStatus
@@ -269,8 +275,8 @@ module.exports = class BrokerPool {
     this.topology = new OrdinaryTopology()
     this.telemetryEndpointRevision = 0n
     this.telemetryAdvertisements = new WeakMap()
-    /** Backoff sleeps of telemetry's discovery; `disconnect` ends them, and they hold no process open. */
-    this.telemetryDelays = new CancellableDelays({ unref: true })
+    /** Endpoint revision of each broker telemetry's last brokers-only read listed; see `telemetryTargets`. */
+    this.telemetryTargetRevisions = new Map()
     /** The discovery-only bootstrap broker; see `seedBroker`. */
     this.bootstrap = new BootstrapTransport(this)
     /** @type {import("../../types").BrokerMetadata | null} */
@@ -817,42 +823,52 @@ module.exports = class BrokerPool {
   telemetryCandidates() {
     const result = []
     for (const broker of new Set(Object.values(this.brokers))) {
-      if (broker.retired || !broker.isConnected()) continue
-      const pool = broker.connectionPool
-      if (pool.retired || broker.versionsGeneration !== pool.generation) continue
-      let entry = this.telemetryAdvertisements.get(broker)
-      if (
-        !entry ||
-        entry.pool !== pool ||
-        entry.generation !== pool.generation ||
-        entry.nodeId !== broker.nodeId ||
-        entry.versions !== broker.versions
-      ) {
-        entry = {
-          pool,
-          generation: pool.generation,
-          nodeId: broker.nodeId,
-          versions: broker.versions,
-          revision: ++this.telemetryEndpointRevision,
-        }
-        this.telemetryAdvertisements.set(broker, entry)
-      }
-      const versions = Object.freeze(
-        Object.fromEntries(
-          Object.entries(broker.versions).map(([key, range]) => [key, Object.freeze({ ...range })])
-        )
-      )
-      result.push(
-        Object.freeze({
-          nodeId: broker.nodeId,
-          host: pool.host,
-          port: pool.port,
-          versions,
-          endpointRevision: entry.revision,
-        })
-      )
+      const advertisement = this.advertisementOf(broker)
+      if (advertisement) result.push(advertisement)
     }
     return Object.freeze(result)
+  }
+
+  /**
+   * Copies one connected broker's current advertisement. Revisions are issued on
+   * pool/generation/node changes and never reused on this owner.
+   * @private
+   * @param {Broker} broker
+   * @returns {Readonly<object>|null} the immutable advertisement, null while the broker is not ready
+   */
+  advertisementOf(broker) {
+    if (broker.retired || !broker.isConnected()) return null
+    const pool = broker.connectionPool
+    if (pool.retired || broker.versionsGeneration !== pool.generation) return null
+    let entry = this.telemetryAdvertisements.get(broker)
+    if (
+      !entry ||
+      entry.pool !== pool ||
+      entry.generation !== pool.generation ||
+      entry.nodeId !== broker.nodeId ||
+      entry.versions !== broker.versions
+    ) {
+      entry = {
+        pool,
+        generation: pool.generation,
+        nodeId: broker.nodeId,
+        versions: broker.versions,
+        revision: ++this.telemetryEndpointRevision,
+      }
+      this.telemetryAdvertisements.set(broker, entry)
+    }
+    const versions = Object.freeze(
+      Object.fromEntries(
+        Object.entries(broker.versions).map(([key, range]) => [key, Object.freeze({ ...range })])
+      )
+    )
+    return Object.freeze({
+      nodeId: broker.nodeId,
+      host: pool.host,
+      port: pool.port,
+      versions,
+      endpointRevision: entry.revision,
+    })
   }
 
   /**
@@ -875,71 +891,49 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Connects one ordinary broker of the table, in shuffled order, so telemetry has a connected
-   * broker to ask. Nothing happens when one is connected already. An empty table (a plain
-   * `connect()` reads no Metadata) is first filled by `readBrokers`, so telemetry never waits for
-   * foreground work. The bootstrap broker is never offered, since it is discovery-only. The dialled
-   * broker is an ordinary table broker the foreground shares, so a dial that finishes after the
-   * guard started refusing is left connected: closing it would cut the foreground's requests.
+   * Lists where telemetry may open its own connection, with no application connection and no
+   * broker-table change, so a client sends the same application traffic with telemetry on or off:
+   *
+   * - an ordinary broker is connected: the `telemetryCandidates` advertisements;
+   * - else the bootstrap broker is connected but lacks the telemetry APIs: its advertisement alone,
+   *   which tells the caller the cluster offers no telemetry without any request;
+   * - else the bootstrap broker is connected: the brokers one Metadata read naming no topic lists, in
+   *   shuffled order, each carrying the bootstrap broker's advertisement (the caller's own connection
+   *   checks the broker it opens); no topic is read and nothing is published;
+   * - else none: the caller waits for the application to connect a broker.
+   *
+   * A listed broker keeps its endpoint revision across reads while it stays listed.
    * @public
    * @param {object} [options]
-   * @param {() => Error|null} [options.guard] caller refusal, checked before and after each step
-   * @returns {Promise<void>}
-   * @throws {Error} the guard's refusal, or the last discovery or connection failure, or a retriable
-   *   `KafkaJSBrokerNotFound` when no broker is listed, so the caller tries again on its own backoff
+   * @param {() => Error|null} [options.guard] caller refusal, checked before and after the read
+   * @returns {Promise<ReadonlyArray<object>>} immutable endpoints in the `telemetryCandidates` shape
+   * @throws {Error} the guard's refusal, the Metadata failure, or a retriable `KafkaJSBrokerNotFound`
+   *   when the answer lists no broker, so the caller tries again on its own backoff
    */
-  async connectTelemetryPeer({ guard } = {}) {
+  async telemetryTargets({ guard } = {}) {
     throwIfRefused(guard)
-    if (keys(this.brokers).length === 0) await this.readBrokers({ guard })
-    let failure = null
-    for (const nodeId of shuffle(keys(this.brokers))) {
-      throwIfRefused(guard)
-      if (values(this.brokers).some((broker) => broker.isConnected())) return
-      try {
-        await this.findBroker({ nodeId, preDialGuard: guard })
-      } catch (caught) {
-        throwIfRefused(guard)
-        failure = caught
-        continue
-      }
-      throwIfRefused(guard)
-      return
-    }
-    throw failure ?? new KafkaJSBrokerNotFound('No broker is listed yet')
-  }
-
-  /**
-   * Fills an empty ordinary table from one Metadata read that names no topic: the broker answers
-   * with its brokers only, so no topic is read or cached, as the Java client's metadata bootstrap
-   * does. The read goes through discovery (the bootstrap broker while the table is empty). Its
-   * brokers are published only while the table is still empty and no disconnect or rebootstrap
-   * happened since the read began; a full refresh that published meanwhile wins. The discovery's
-   * backoff sleeps end with `disconnect` and hold no process open, so an abandoned read leaves no
-   * timer behind.
-   * @private
-   * @param {object} options
-   * @param {() => Error|null} [options.guard] caller refusal, checked before and after each step
-   * @returns {Promise<void>}
-   * @throws {Error} the guard's refusal, or the discovery or Metadata failure
-   */
-  async readBrokers({ guard }) {
-    const disconnects = this.disconnects
-    const recoveries = this.recoveries
-    const retryScope = {
-      guard: () => evaluateGuard(guard),
-      wait: (run) => run(),
-      delay: (ms) => this.telemetryDelays.delay(ms),
-    }
-    const broker = await this.connectDiscovery({ guard, retryScope })
-    if (keys(this.brokers).length > 0) return
-    const { brokers } = await broker.metadata([], {
+    const ready = this.telemetryCandidates()
+    const bootstrap = this.seedBroker
+    const advertisement = ready.length === 0 && bootstrap ? this.advertisementOf(bootstrap) : null
+    if (!advertisement) return ready
+    if (!advertisesTelemetry(advertisement.versions)) return Object.freeze([advertisement])
+    const { brokers } = await bootstrap.metadata([], {
       guard,
       brokersOnly: true,
       allowAutoTopicCreation: false,
     })
     throwIfRefused(guard)
-    if (this.disconnects !== disconnects || this.recoveries !== recoveries) return
-    if (keys(this.brokers).length === 0) this.publishOrdinary(brokers)
+    if (brokers.length === 0) throw new KafkaJSBrokerNotFound('No broker is listed yet')
+    const revisions = new Map()
+    const targets = shuffle(OrdinaryTopology.distinct(brokers)).map(({ nodeId, host, port }) => {
+      const key = `${nodeId}|${host}:${port}`
+      const revision = this.telemetryTargetRevisions.get(key) ?? ++this.telemetryEndpointRevision
+      revisions.set(key, revision)
+      const { versions } = advertisement
+      return Object.freeze({ nodeId, host, port, versions, endpointRevision: revision })
+    })
+    this.telemetryTargetRevisions = revisions
+    return Object.freeze(targets)
   }
 
   /**
@@ -1230,7 +1224,6 @@ module.exports = class BrokerPool {
     const bootstrap = this.bootstrap.take()
     if (bootstrap) brokers.add(bootstrap)
     this.disconnects++
-    this.telemetryDelays.cancel(new KafkaJSConnectionError('The broker pool disconnected'))
     this.metadata = null
     this.versions = null
     this.authenticationBlackout.clear()

@@ -175,7 +175,7 @@ describe('dedicated telemetry transport', () => {
   })
 })
 
-describe('connecting a telemetry peer', () => {
+describe('discovering telemetry endpoints', () => {
   /** @returns {{ cluster: Cluster, transport: object }} a connected cluster whose first image detached the bootstrap broker */
   const connected = async () => {
     const scripted = createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
@@ -196,98 +196,49 @@ describe('connecting a telemetry peer', () => {
     return { cluster, scripted, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
   }
 
-  it('offers no candidate after a plain connect, then one ordinary broker once asked', async () => {
-    const { cluster, transport } = await connected()
-    try {
-      expect(transport.candidates()).toEqual([])
-      await transport.connectPeer({ guard: () => null })
-      expect(transport.candidates()).toHaveLength(1)
-      expect(cluster.brokerPool.seedBroker).toBeFalsy()
-    } finally {
-      await cluster.disconnect()
-    }
-  })
-
-  it('leaves the shared broker connected, with its request in flight, when the guard started refusing during the dial', async () => {
+  it('lists the connected ordinary brokers and reads nothing when one is connected', async () => {
     const { cluster, scripted, transport } = await connected()
-    const refusal = new Error('closed')
-    let refusing = false
     try {
-      const broker = cluster.brokerPool.brokers[0]
-      scripted.blackhole(0)
-      const pending = transport
-        .connectPeer({ guard: () => (refusing ? refusal : null) })
-        .catch((error) => error)
-      await until(() => scripted.heldDialsTo(0) === 1)
-      const hold = scripted.holdReply({ api: 'Metadata' })
-      const foreground = broker.connect().then(() => broker.metadata([]))
-      const outcome = foreground.then(
-        (answer) => answer,
-        (error) => error
-      )
-      refusing = true
-      scripted.up(0).release(0)
+      await cluster.brokerPool.brokers[0].connect()
+      const requests = scripted.requests().length
 
-      expect(await pending).toBe(refusal)
-      const executed = await Promise.race([hold.executed(), outcome.then(() => null)])
-      expect(executed).not.toBeNull()
-      hold.deliver()
-      expect(await outcome).toMatchObject({ brokers: expect.any(Array) })
-      expect(broker.isConnected()).toBe(true)
+      const found = await transport.discover({ guard: () => null })
+
+      expect(found).toEqual(transport.candidates())
+      expect(found).toHaveLength(1)
+      expect(scripted.requests()).toHaveLength(requests)
     } finally {
-      scripted.cancelReplyHolds()
       await cluster.disconnect()
     }
   })
 
-  it('leaves the connection a peer dial produced after the 30 second watchdog expired it to the foreground', async () => {
-    const { cluster, scripted } = await connected()
-    const { clock, timers } = fakeClock()
-    const transport = cluster.createTelemetryTransport(clock)
-    let dial
-    const connectPeer = transport.connectPeer
-    transport.connectPeer = (options) => (dial = connectPeer(options))
-    const client = new ClientTelemetry({
-      kind: 'producer',
-      metrics: new TelemetryMetrics({ kind: 'producer' }),
-      transport,
-      clock,
-      config: { enableMetricsPush: true },
+  it('lists nothing and dials nothing when no broker is connected', async () => {
+    const { cluster, scripted, transport } = await connected()
+    try {
+      expect(cluster.brokerPool.seedBroker).toBeFalsy()
+      const sockets = scripted.sockets().length
+
+      await expect(transport.discover({ guard: () => null })).resolves.toEqual([])
+
+      expect(scripted.sockets()).toHaveLength(sockets)
+      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  /**
+   * @param {object} [options]
+   * @param {string} [options.profile] what the scripted cluster advertises
+   * @returns {Promise<{ cluster: Cluster, scripted: object, transport: object }>} a producer-shaped
+   *   cluster after a plain connect: no Metadata sent, so the table is empty and the bootstrap
+   *   broker is connected
+   */
+  const plainlyConnected = async ({ profile } = {}) => {
+    const scripted = createScriptedCluster({
+      nodes: [{ id: 0, host: 'node0', port: 9092 }],
+      profile,
     })
-    try {
-      const broker = cluster.brokerPool.brokers[0]
-      scripted.blackhole(0)
-      client.resume()
-      timers.find((timer) => timer.delay === 0 && !timer.cleared).fn()
-      await until(() => scripted.heldDialsTo(0) === 1)
-
-      clock.time = 30000
-      timers.find((timer) => timer.delay === 30000 && !timer.cleared).fn()
-      scripted.up(0).release(0)
-      await dial.catch(() => {})
-
-      expect(broker.isConnected()).toBe(true)
-      await expect(broker.metadata([])).resolves.toMatchObject({ brokers: expect.any(Array) })
-    } finally {
-      client.suspend()
-      await cluster.disconnect()
-    }
-  })
-
-  it('dials nothing once the guard refuses', async () => {
-    const { cluster, transport } = await connected()
-    const refusal = new Error('closed')
-    try {
-      await expect(transport.connectPeer({ guard: () => refusal })).rejects.toBe(refusal)
-      expect(transport.candidates()).toEqual([])
-    } finally {
-      await cluster.disconnect()
-    }
-  })
-
-  /** @returns {Promise<{ cluster: Cluster, scripted: object, transport: object }>} a producer-shaped cluster after a plain connect: no Metadata sent, so the table is empty */
-  const plainlyConnected = async () => {
-    const scripted = createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
     const cluster = new Cluster({
       logger: newLogger(),
       brokers: ['node0:9092'],
@@ -307,41 +258,99 @@ describe('connecting a telemetry peer', () => {
   }
   const metadataReads = (scripted) => scripted.requests().filter(({ api }) => api === 'Metadata')
 
-  it('fills an empty table with one brokers-only Metadata read, then connects an ordinary broker', async () => {
+  it("gives the bootstrap broker's advertisement alone, with no request and no dial, when it lacks the telemetry APIs", async () => {
     const { cluster, scripted, transport } = await plainlyConnected()
     try {
+      const requests = scripted.requests().length
+      const sockets = scripted.sockets().length
+
+      const found = await transport.discover({ guard: () => null })
+
+      expect(found).toHaveLength(1)
+      expect(found[0]).toMatchObject({ nodeId: null, host: 'node0', port: 9092 })
+      expect(found[0].versions[71]).toBeUndefined()
+      expect(scripted.requests()).toHaveLength(requests)
+      expect(scripted.sockets()).toHaveLength(sockets)
       expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
-      expect(metadataReads(scripted)).toHaveLength(0)
-      const installed = cluster.brokerPool.metadata
-      await transport.connectPeer({ guard: () => null })
-      expect(metadataReads(scripted)).toHaveLength(1)
-      expect(metadataReads(scripted)[0].fields.topics).toEqual([])
-      expect(cluster.brokerPool.metadata).toBe(installed)
-      expect(cluster.brokerPool.seedBroker).toBeFalsy()
-      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(true)
-      expect(transport.candidates()).toHaveLength(1)
+      expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
     } finally {
       await cluster.disconnect()
     }
   })
 
-  it('reads no Metadata for an empty table once the guard refuses', async () => {
-    const { cluster, scripted, transport } = await plainlyConnected()
+  it('lists the brokers a brokers-only read names and changes neither the table nor the bootstrap broker', async () => {
+    const { cluster, scripted, transport } = await plainlyConnected({ profile: 'telemetry' })
+    try {
+      const sockets = scripted.sockets().length
+      const installed = cluster.brokerPool.metadata
+
+      const found = await transport.discover({ guard: () => null })
+
+      expect(metadataReads(scripted)).toHaveLength(1)
+      expect(metadataReads(scripted)[0].fields.topics).toEqual([])
+      expect(found).toEqual([expect.objectContaining({ nodeId: 0, host: 'node0', port: 9092 })])
+      expect(found[0].versions[71]).toMatchObject({ minVersion: 0, maxVersion: 0 })
+      expect(found[0].versions[72]).toMatchObject({ minVersion: 0, maxVersion: 0 })
+      expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+      expect(cluster.brokerPool.metadata).toBe(installed)
+      expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+      expect(scripted.sockets()).toHaveLength(sockets)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it("keeps a listed broker's endpoint revision across reads", async () => {
+    const { cluster, transport } = await plainlyConnected({ profile: 'telemetry' })
+    try {
+      const [first] = await transport.discover({ guard: () => null })
+      const [second] = await transport.discover({ guard: () => null })
+
+      expect(second).not.toBe(first)
+      expect(second.endpointRevision).toBe(first.endpointRevision)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('reads no Metadata once the guard refuses', async () => {
+    const { cluster, scripted, transport } = await plainlyConnected({ profile: 'telemetry' })
     const refusal = new Error('closed')
     try {
-      await expect(transport.connectPeer({ guard: () => refusal })).rejects.toBe(refusal)
+      await expect(transport.discover({ guard: () => refusal })).rejects.toBe(refusal)
       expect(metadataReads(scripted)).toHaveLength(0)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('refuses a read the guard started refusing while it was in flight', async () => {
+    const { cluster, scripted, transport } = await plainlyConnected({ profile: 'telemetry' })
+    const refusal = new Error('closed')
+    let refusing = false
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    try {
+      const pending = transport
+        .discover({ guard: () => (refusing ? refusal : null) })
+        .catch((error) => error)
+      expect(await hold.executed()).not.toBeNull()
+
+      refusing = true
+      hold.deliver()
+
+      expect(await pending).toBe(refusal)
       expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
     } finally {
+      scripted.cancelReplyHolds()
       await cluster.disconnect()
     }
   })
 
   it('rejects retriably when the answer names no broker, so the caller retries', async () => {
-    const { cluster, scripted, transport } = await plainlyConnected()
+    const { cluster, scripted, transport } = await plainlyConnected({ profile: 'telemetry' })
     scripted.answer('Metadata', () => ({ brokers: [] }))
     try {
-      const error = await transport.connectPeer({ guard: () => null }).catch((caught) => caught)
+      const error = await transport.discover({ guard: () => null }).catch((caught) => caught)
 
       expect(error).toBeInstanceOf(KafkaJSBrokerNotFound)
       expect(error.retriable).toBe(true)
@@ -351,141 +360,58 @@ describe('connecting a telemetry peer', () => {
     }
   })
 
-  it('retries on its own backoff after an answer that names no broker, without foreground traffic', async () => {
-    const { cluster, scripted } = await plainlyConnected()
+  /**
+   * @param {Cluster} cluster the connected cluster
+   * @returns {{ client: ClientTelemetry, timers: object[] }} a producer telemetry client on the
+   *   cluster's transport and a manual clock, its first Get armed but not yet run
+   */
+  const telemetryOn = (cluster) => {
     const { clock, timers } = fakeClock()
-    const transport = cluster.createTelemetryTransport(clock)
     const client = new ClientTelemetry({
       kind: 'producer',
       metrics: new TelemetryMetrics({ kind: 'producer' }),
-      transport,
+      transport: cluster.createTelemetryTransport(clock),
       clock,
       config: { enableMetricsPush: true },
     })
-    let listed = false
-    const node = { nodeId: 0, host: 'node0', port: 9092, rack: null }
-    // An answerer replaces the cluster's node list, so the listed answer names the node itself.
-    scripted.answer('Metadata', () => ({ brokers: listed ? [node] : [] }))
-    const armed = () => timers.filter((timer) => !timer.cleared && timer.delay !== 30000)
-    try {
-      client.resume()
-      armed()
-        .find((timer) => timer.delay === 0)
-        .fn()
-      await until(() => client.state === 'BACKOFF')
-      const retry = armed().find((timer) => timer.delay > 0)
-      expect(retry.delay).toBe(1000)
+    client.resume()
+    return { client, timers }
+  }
 
-      listed = true
-      clock.time = retry.delay
-      retry.fn()
-      await until(() => cluster.brokerPool.brokers[0]?.isConnected() === true)
+  it('a client with telemetry on against a cluster without the telemetry APIs is unsupported with no request and no dial', async () => {
+    const { cluster, scripted } = await plainlyConnected()
+    const requests = scripted.requests().length
+    const sockets = scripted.sockets().length
+    const { client, timers } = telemetryOn(cluster)
+    try {
+      timers.find((timer) => timer.delay === 0 && !timer.cleared).fn()
+      await until(() => client.unsupported)
+
+      expect(scripted.requests()).toHaveLength(requests)
+      expect(scripted.sockets()).toHaveLength(sockets)
+      expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
     } finally {
       client.suspend()
       await cluster.disconnect()
     }
   })
 
-  describe('while its discovery sleeps between attempts', () => {
-    afterEach(() => {
-      jest.useRealTimers()
-    })
-
-    it('ends the sleep and the loop when the client disconnects', async () => {
-      const scripted = createScriptedCluster({
-        nodes: [{ id: 0, host: 'node0', port: 9092 }],
-      }).down(0)
-      const cluster = new Cluster({
-        logger: newLogger(),
-        brokers: ['node0:9092'],
-        socketFactory: scripted.socketFactory,
-        clientId: 'telemetry-peer',
-        connectionTimeout: 1000,
-        requestTimeout: 1000,
-        enforceRequestTimeout: false,
-        retry: {
-          initialRetryTime: 60000,
-          maxRetryTime: 60000,
-          factor: 0,
-          multiplier: 1,
-          retries: 3,
-        },
-        allowAutoTopicCreation: false,
-        maxInFlightRequests: 5,
-      })
-      const transport = cluster.createTelemetryTransport({ now: () => 0 })
-      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
-
-      let settled = false
-      const pending = transport.connectPeer({ guard: () => null }).catch((error) => error)
-      pending.then(() => {
-        settled = true
-      })
-      await until(() => scripted.sockets().length === 1)
+  it('a client with telemetry on opens only its own connection after a plain connect and adds no broker to the table', async () => {
+    const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry' })
+    const sockets = scripted.sockets().length
+    const { client, timers } = telemetryOn(cluster)
+    try {
+      timers.find((timer) => timer.delay === 0 && !timer.cleared).fn()
+      await until(() => scripted.sockets().length === sockets + 1)
       for (let attempt = 0; attempt < 10; attempt++) await turn()
-      expect(settled).toBe(false)
 
+      expect(scripted.sockets()).toHaveLength(sockets + 1)
+      expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+      expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+    } finally {
+      client.suspend()
       await cluster.disconnect()
-      await until(() => settled)
-      expect(await pending).toMatchObject({ message: 'The broker pool disconnected' })
-
-      jest.advanceTimersByTime(60000)
-      for (let attempt = 0; attempt < 10; attempt++) await turn()
-      expect(scripted.sockets()).toHaveLength(1)
-    })
-  })
-
-  describe('a brokers-only read that was overtaken while it was in flight', () => {
-    const stale = { nodeId: 7, host: 'stale', port: 9092, rack: null }
-    const cases = [
-      [
-        'a disconnect',
-        {
-          start: (cluster) => cluster.disconnect(),
-          ready: (cluster) => cluster.brokerPool.disconnects === 1,
-          listed: [],
-        },
-      ],
-      [
-        'a rebootstrap',
-        {
-          start: (cluster) => cluster.brokerPool.rebootstrap('required'),
-          ready: (cluster) => cluster.brokerPool.recoveries === 1,
-          listed: [],
-        },
-      ],
-      [
-        'a full refresh',
-        {
-          start: (cluster) => cluster.brokerPool.refreshMetadata([]),
-          ready: (cluster) => Object.keys(cluster.brokerPool.brokers).length > 0,
-          listed: ['0'],
-        },
-      ],
-    ]
-
-    it.each(cases)('publishes nothing after %s', async (_name, { start, ready, listed }) => {
-      const { cluster, scripted, transport } = await plainlyConnected()
-      scripted.answer('Metadata', ({ topics }) =>
-        topics?.length === 0 ? { brokers: [stale] } : {}
-      )
-      const hold = scripted.holdReply({ api: 'Metadata' })
-      try {
-        const pending = transport.connectPeer({ guard: () => null }).catch((error) => error)
-        expect(await hold.executed()).not.toBeNull()
-
-        const overtaking = start(cluster)
-        await until(() => ready(cluster))
-        hold.deliver()
-        await overtaking
-        await pending
-
-        expect(Object.keys(cluster.brokerPool.brokers)).toEqual(listed)
-      } finally {
-        scripted.cancelReplyHolds()
-        await cluster.disconnect()
-      }
-    })
+    }
   })
 })
 

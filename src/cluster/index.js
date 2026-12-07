@@ -451,14 +451,13 @@ module.exports = class Cluster {
       /** @returns {ReadonlyArray<object>} ready foreground hints, with no discovery */
       candidates: () => source.telemetryCandidates(),
       /**
-       * Connects one ordinary broker through the pool's normal path when none is connected. A
-       * table that names no broker yet (a plain connect sends no Metadata) is first filled by a
-       * Metadata read that names no topic, so telemetry never waits on foreground work.
+       * Lists endpoints when `candidates` has none, with no application connection and no broker
+       * table change; see `BrokerPool#telemetryTargets`.
        * @param {{guard:Function}} options captured authority
-       * @returns {Promise<void>} resolves once a broker is connected or the table names none
-       * @throws {Error} the guard's refusal, or the last discovery or connection failure
+       * @returns {Promise<ReadonlyArray<object>>} immutable endpoints in the `candidates` shape
+       * @throws {Error} the guard's refusal, the Metadata failure, or a retriable not-found
        */
-      connectPeer: ({ guard }) => sharedSetup(() => source.connectTelemetryPeer({ guard })),
+      discover: ({ guard }) => sharedSetup(() => source.telemetryTargets({ guard })),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
         source.telemetryAdvertisementListener = listener ? () => sharedSetup(listener) : null
