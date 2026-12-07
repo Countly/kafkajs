@@ -96,6 +96,50 @@ describe('Protocol > ExpansionBudget', () => {
     expect(boundsOf(codec)).toEqual([10, 100])
   })
 
+  describe('with a codec that throws its own error at the bound', () => {
+    const strictCodec = (output) => ({
+      decompress: jest.fn(async (buffer, { maxOutputLength }) => {
+        if (output > maxOutputLength) throw new Error('output too large')
+        return Buffer.alloc(output)
+      }),
+    })
+
+    test('defers under a lowered bound, then decodes the batch on its turn', async () => {
+      const budget = new ExpansionBudget(100, { topic: 't', partition: 1 })
+      budget.remaining = 10
+      const codec = strictCodec(80)
+
+      budget.enter('t', 0)
+      await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
+      budget.enter('t', 1)
+      const output = await inflate(budget, codec)
+
+      expect(output.length).toBe(80)
+      expect(boundsOf(codec)).toEqual([10, 100])
+    })
+
+    test('halts a corrupt batch on its full-bound turn, with reason decompression', async () => {
+      const budget = new ExpansionBudget(100, { topic: 't', partition: 1 })
+      budget.remaining = 10
+      const corrupt = { decompress: jest.fn(async () => Promise.reject(new Error('bad data'))) }
+
+      budget.enter('t', 0)
+      await expect(inflate(budget, corrupt)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
+      budget.enter('t', 1)
+      const failure = inflate(budget, corrupt)
+
+      await expect(failure).rejects.toBeInstanceOf(KafkaJSCorruptRecordError)
+      await expect(failure).rejects.toMatchObject({ reason: 'decompression', limit: 100 })
+    })
+
+    test('halts a failure under the full bound without a turn', async () => {
+      const failure = inflate(new ExpansionBudget(100), strictCodec(101))
+
+      await expect(failure).rejects.toBeInstanceOf(KafkaJSCorruptRecordError)
+      await expect(failure).rejects.toMatchObject({ reason: 'decompression' })
+    })
+  })
+
   describe('in a records block', () => {
     const limit = BODY + Math.floor(BODY / 2)
 

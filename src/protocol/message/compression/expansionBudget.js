@@ -19,10 +19,11 @@ class ExpansionBudgetExhausted extends Error {
  * answer expands to about `maxDecompressedBatchBytes` at most, not that much per batch. It is
  * charged before each decompression by lowering the codec's output bound to what is left.
  *
- * A batch that does not fit the remainder is deferred, never treated as corrupt. Only a batch
- * decompressed under the full bound (the first compressed batch of the answer, or the first one
- * of the turn partition) is judged against the per-batch limit, so a batch above
- * `maxDecompressedBatchBytes` still fails with reason `decompressed-size`, never defers forever.
+ * A batch that fails under a bound lowered to the remainder is deferred, whatever the codec's
+ * failure was, never treated as corrupt. Only a batch decompressed under the full bound (the
+ * first compressed batch of the answer, or the first one of the turn partition) is judged against
+ * the per-batch limit, so a batch above `maxDecompressedBatchBytes`, or real corruption, still
+ * fails there with its own reason, and nothing defers forever.
  * The turn gives a partition that was deferred earlier one full-size batch whatever the
  * remainder, so an answer holds at most about twice the limit.
  *
@@ -62,7 +63,7 @@ class ExpansionBudget {
    * @param {number} limit the per-batch bound, `maxDecompressedBatchBytes`
    * @returns {Promise<Buffer>} the decompressed bytes
    * @throws {ExpansionBudgetExhausted} when nothing is left, before any codec runs, or when the
-   *   output passes a bound lowered below `limit`
+   *   codec fails under a bound lowered below `limit`
    * @throws {KafkaJSCorruptRecordError} what {@link decompressBounded} throws under the full bound
    */
   async decompress(codec, attributes, body, limit) {
@@ -79,11 +80,10 @@ class ExpansionBudget {
     try {
       output = await decompressBounded(codec, attributes, body, bound)
     } catch (error) {
-      if (
-        bound < limit &&
-        error instanceof KafkaJSCorruptRecordError &&
-        error.reason === 'decompressed-size'
-      ) {
+      // Under a lowered bound any codec failure may only mean the batch does not fit the
+      // remainder (a registered codec can throw its own error at the bound), so the batch is
+      // judged on its turn, under the full bound.
+      if (bound < limit && error instanceof KafkaJSCorruptRecordError) {
         throw new ExpansionBudgetExhausted()
       }
       throw error
