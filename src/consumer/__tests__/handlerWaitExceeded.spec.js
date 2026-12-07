@@ -7,7 +7,6 @@ const {
 const { newLogger } = require('testHelpers')
 
 const MAX_POLL_INTERVAL = 60000
-const HANDLERS_IDLE = 'handlers-idle'
 
 /**
  * A real Runner whose group has handlers running, with the log and the event captured.
@@ -41,13 +40,17 @@ const setup = () => {
 }
 
 /**
- * Ends the handlers the way the last one returning does.
- * @param {Runner} runner
- * @returns {void}
+ * A wait the test ends by hand.
+ * @returns {{ wait: () => Promise<string>, end: () => void, fail: (error: Error) => void }}
  */
-const handlersReturn = (runner) => {
-  runner.inFlightHandlers = 0
-  runner.emit(HANDLERS_IDLE)
+const manualWait = () => {
+  let end
+  let fail
+  const promise = new Promise((resolve, reject) => {
+    end = () => resolve('ended')
+    fail = reject
+  })
+  return { wait: () => promise, end, fail }
 }
 
 describe('Consumer > Runner > a handler that outlasts the wait for it', () => {
@@ -56,8 +59,9 @@ describe('Consumer > Runner > a handler that outlasts the wait for it', () => {
 
   it('warns and emits once when the wait passes maxPollInterval, and keeps waiting', async () => {
     const { runner, warn, events } = setup()
-    let settled = false
-    const waiting = runner.waitForHandlers().then(() => (settled = true))
+    const { wait, end } = manualWait()
+    let result = null
+    const watching = runner.watchHandlerWait(wait).then((value) => (result = value))
 
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1)
     expect(events).toHaveLength(0)
@@ -71,28 +75,30 @@ describe('Consumer > Runner > a handler that outlasts the wait for it', () => {
       memberId: 'm',
       inFlightHandlers: 1,
       maxPollInterval: MAX_POLL_INTERVAL,
-      waitedMs: expect.any(Number),
+      waitedMs: MAX_POLL_INTERVAL,
     })
-    expect(settled).toBe(false)
+    expect(result).toBeNull()
 
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 5)
     expect(events).toHaveLength(1)
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(settled).toBe(false)
+    expect(result).toBeNull()
 
-    handlersReturn(runner)
-    await waiting
-    expect(settled).toBe(true)
+    end()
+    await watching
+    expect(result).toBe('ended')
     expect(jest.getTimerCount()).toBe(0)
   })
 
   it('says nothing about a handler that returns before maxPollInterval', async () => {
     const { runner, warn, events } = setup()
-    const waiting = runner.waitForHandlers()
+    const { wait, end } = manualWait()
+    const watching = runner.watchHandlerWait(wait)
 
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1)
-    handlersReturn(runner)
-    await waiting
+    runner.inFlightHandlers = 0
+    end()
+    await watching
     expect(jest.getTimerCount()).toBe(0)
 
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 2)
@@ -100,30 +106,73 @@ describe('Consumer > Runner > a handler that outlasts the wait for it', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
+  it('says nothing when no handler is running as the timer fires', async () => {
+    const { runner, warn, events } = setup()
+    const { wait, end } = manualWait()
+    const watching = runner.watchHandlerWait(wait)
+
+    runner.inFlightHandlers = 0
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL)
+    expect(events).toHaveLength(0)
+    expect(warn).not.toHaveBeenCalled()
+
+    end()
+    await watching
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
   it('reports each wait once, counting from its own start', async () => {
     const { runner, warn, events } = setup()
 
-    const first = runner.waitForHandlers()
+    const first = manualWait()
+    const firstWatching = runner.watchHandlerWait(first.wait)
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL)
-    handlersReturn(runner)
-    await first
+    first.end()
+    await firstWatching
 
-    runner.inFlightHandlers = 1
-    const second = runner.waitForHandlers()
+    const second = manualWait()
+    const secondWatching = runner.watchHandlerWait(second.wait)
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1)
     expect(events).toHaveLength(1)
 
     await jest.advanceTimersByTimeAsync(1)
     expect(events).toHaveLength(2)
     expect(warn).toHaveBeenCalledTimes(2)
-    handlersReturn(runner)
-    await second
+    second.end()
+    await secondWatching
+  })
+
+  it('reports two overlapping waits once each, from their own starts', async () => {
+    const { runner, warn, events } = setup()
+    const first = manualWait()
+    const second = manualWait()
+    const firstWatching = runner.watchHandlerWait(first.wait)
+    await jest.advanceTimersByTimeAsync(1000)
+    const secondWatching = runner.watchHandlerWait(second.wait)
+
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL - 1000)
+    expect(events.map(({ payload }) => payload.waitedMs)).toEqual([MAX_POLL_INTERVAL])
+
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(events.map(({ payload }) => payload.waitedMs)).toEqual([
+      MAX_POLL_INTERVAL,
+      MAX_POLL_INTERVAL,
+    ])
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 5)
+    expect(events).toHaveLength(2)
+    expect(warn).toHaveBeenCalledTimes(2)
+
+    first.end()
+    second.end()
+    await Promise.all([firstWatching, secondWatching])
+    expect(jest.getTimerCount()).toBe(0)
   })
 
   it('stops counting when the close that bounds the wait retires it', async () => {
     const { runner, warn, events } = setup()
     const operation = new ConsumerOperation()
-    runner.waitForHandlers(operation)
+    const { wait, end } = manualWait()
+    const watching = runner.watchHandlerWait(wait, operation)
     expect(jest.getTimerCount()).toBe(1)
 
     operation.retire(new Error('closed'))
@@ -132,13 +181,29 @@ describe('Consumer > Runner > a handler that outlasts the wait for it', () => {
     await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 2)
     expect(events).toHaveLength(0)
     expect(warn).not.toHaveBeenCalled()
+    end()
+    await watching
   })
 
-  it('does not wait, and starts no timer, when no handler is running', async () => {
+  it('stops counting when the wait throws, and passes the error on', async () => {
+    const { runner, events } = setup()
+    const { wait, fail } = manualWait()
+    const watching = runner.watchHandlerWait(wait)
+    expect(jest.getTimerCount()).toBe(1)
+
+    fail(new Error('stop failed'))
+    await expect(watching).rejects.toThrow('stop failed')
+    expect(jest.getTimerCount()).toBe(0)
+
+    await jest.advanceTimersByTimeAsync(MAX_POLL_INTERVAL * 2)
+    expect(events).toHaveLength(0)
+  })
+
+  it('starts no timer, and runs the wait, when no handler is running', async () => {
     const { runner, events } = setup()
     runner.inFlightHandlers = 0
 
-    await runner.waitForHandlers()
+    await expect(runner.watchHandlerWait(async () => 'ran')).resolves.toBe('ran')
     expect(jest.getTimerCount()).toBe(0)
     expect(events).toHaveLength(0)
   })
