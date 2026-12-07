@@ -2101,6 +2101,67 @@ describe('Producer > send options', () => {
       await expectReleased()
     })
 
+    test('refuses a Buffer that becomes unreadable after the call when routing reads it, before the partitioner runs, and releases its charge', async () => {
+      const seen = []
+      rig = await Rig.start({
+        linger: 60000,
+        createPartitioner:
+          () =>
+          ({ message }) => {
+            seen.push(message)
+            return 0
+          },
+      })
+      const store = new ArrayBuffer(16, { maxByteLength: 32 })
+      const view = new Uint8Array(store, 4, 4)
+      Object.setPrototypeOf(view, Buffer.prototype)
+
+      const sent = rig.producer.send({ topic: TOPIC, messages: [{ value: view, timestamp: 1000 }] })
+      store.resize(2)
+      const refusal = await sent.catch((error) => error)
+
+      expect(refusal).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(refusal.message).toBe('A Buffer changed size while its send was being read')
+      expect(seen).toEqual([])
+      store.resize(32)
+      await rig.producer.flush()
+      expect(rig.produced()).toEqual([])
+      await expectReleased()
+    })
+
+    test('reports an unreadable Buffer ahead of the disconnected-producer refusal, as it does a throwing getter, but not an unencodable value', async () => {
+      rig = await Rig.start()
+      await rig.producer.disconnect()
+      const store = new ArrayBuffer(16, { maxByteLength: 32 })
+      const view = new Uint8Array(store, 4, 4)
+      Object.setPrototypeOf(view, Buffer.prototype)
+      store.resize(2)
+
+      const unreadable = await rig.producer
+        .send({ topic: TOPIC, messages: [{ value: view }] })
+        .catch((error) => error)
+      expect(unreadable).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(unreadable.message).toBe('A Buffer changed size while its send was being read')
+
+      const throwing = new Error('getter threw')
+      await expect(
+        rig.producer.send({
+          topic: TOPIC,
+          messages: [
+            {
+              get value() {
+                throw throwing
+              },
+            },
+          ],
+        })
+      ).rejects.toBe(throwing)
+
+      await expect(rig.producer.send({ topic: TOPIC, messages: [{ value: 42 }] })).rejects.toThrow(
+        'The producer is disconnected'
+      )
+    })
+
     test.each(['partitioner throw', 'partitioner rejection', 'codec throw', 'codec rejection'])(
       'isolates a %s between successful sends to the same partition',
       async (failure) => {

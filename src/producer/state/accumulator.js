@@ -1417,7 +1417,8 @@ class Accumulator {
    *   invoked for each unencodable record field encountered during capture
    * @returns {{ topic: string, messages: object[] }[]}
    * @throws {KafkaJSInvalidConfigurationError} for a Buffer already detached or out of bounds
-   * @throws {KafkaJSNonRetriableError} for a copied Buffer that changed size during the capture
+   * @throws {KafkaJSInvalidConfigurationError} also for a Buffer that became unreadable during the
+   *   capture, before its copy
    */
   static snapshot(topicMessages, captureError) {
     const copies = new SendCopy()

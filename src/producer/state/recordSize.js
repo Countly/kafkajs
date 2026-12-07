@@ -1,5 +1,5 @@
 const { types } = require('node:util')
-const { KafkaJSNonRetriableError, KafkaJSRecordTooLargeError } = require('../../errors')
+const { KafkaJSInvalidConfigurationError, KafkaJSRecordTooLargeError } = require('../../errors')
 const { Codecs, BUILT_IN, Types } = require('../../protocol/message/compression')
 const snappy = require('../../protocol/message/compression/snappy')
 const { probe, CHANGED } = require('../../protocol/recordBatch/entries')
@@ -427,7 +427,8 @@ class SendCopy {
   /**
    * Copies every remembered Buffer into one store and puts its slice in its place.
    * @returns {void}
-   * @throws {KafkaJSNonRetriableError} when a Buffer's length changed since it was remembered
+   * @throws {KafkaJSInvalidConfigurationError} when a Buffer became unreadable or changed length
+   *   since it was remembered
    */
   copy() {
     const slots = this.#slots
@@ -439,8 +440,8 @@ class SendCopy {
     for (let i = 0; i < slots.length; i += 4) {
       const view = slots[i + 2]
       const length = slots[i + 3]
-      if (lengthOf.call(view) !== length) {
-        throw new KafkaJSNonRetriableError(CHANGED)
+      if (!isReadableView(view) || lengthOf.call(view) !== length) {
+        throw new KafkaJSInvalidConfigurationError(CHANGED)
       }
       store.set(view, offset)
       const slice = store.subarray(offset, offset + length)

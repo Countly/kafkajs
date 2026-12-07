@@ -524,7 +524,7 @@ describe('Producer > the buffer > small views of large stores', () => {
       },
     ],
   ])(
-    'ownedBuffer, SendCopy and routingBuffer refuse an unowned %s view and keep no view of it',
+    'ownedBuffer, SendCopy and routingBuffer refuse an unowned %s view and leave the record holding the caller view',
     (_, make) => {
       const view = make()
       Object.setPrototypeOf(view, Buffer.prototype)
@@ -538,6 +538,51 @@ describe('Producer > the buffer > small views of large stores', () => {
       const record = { value: view }
       expect(() => new SendCopy().note(record, 'value')).toThrow(KafkaJSInvalidConfigurationError)
       expect(record.value).toBe(view)
+    }
+  )
+
+  test.each([
+    [
+      'empty view whose store was detached',
+      () => {
+        const store = new ArrayBuffer(32768)
+        return [new Uint8Array(store, 100, 0), () => structuredClone(store, { transfer: [store] })]
+      },
+    ],
+    [
+      'view whose store was detached',
+      () => {
+        const store = new ArrayBuffer(32768)
+        return [new Uint8Array(store, 100, 4), () => structuredClone(store, { transfer: [store] })]
+      },
+    ],
+    [
+      'empty view left out of bounds',
+      () => {
+        const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
+        return [new Uint8Array(store, 20000, 0), () => store.resize(19000)]
+      },
+    ],
+    [
+      'view left out of bounds',
+      () => {
+        const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
+        return [new Uint8Array(store, 20000, 4), () => store.resize(19000)]
+      },
+    ],
+  ])(
+    'SendCopy.copy refuses a noted %s with the invalid-configuration error, not a raw TypeError',
+    (_, make) => {
+      const [view, spoil] = make()
+      Object.setPrototypeOf(view, Buffer.prototype)
+      const copies = new SendCopy()
+      copies.note({ value: view }, 'value')
+      spoil()
+
+      expect(() => copies.copy()).toThrow(KafkaJSInvalidConfigurationError)
+      expect(() => copies.copy()).toThrow(
+        new KafkaJSInvalidConfigurationError('A Buffer changed size while its send was being read')
+      )
     }
   )
 
