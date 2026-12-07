@@ -10,8 +10,10 @@ const CoordinatorRoutes = require('./coordinatorRoutes')
 
 /**
  * Resolves both group description APIs for one call. An id's retrier owns its only outstanding
- * attempt. Attempts that have a coordinator route join the next dispatch for that route's physical
- * destination and API. Each id holds its coordinator lease until the call ends.
+ * attempt. Located attempts wait until no id of the call is still locating on that API, then go in
+ * one request per coordinator destination, as 2.2.4 sent them. An id in retry backoff or whose
+ * lookup failed holds no one; its next attempt joins a later request. Each id holds its
+ * coordinator lease until the call ends.
  */
 class GroupDescriptionResolver {
   /**
@@ -32,8 +34,8 @@ class GroupDescriptionResolver {
       this.parent ? { guard: this.parent.guard } : null
     )
     this.retrier = operation ? (work) => operation.retry(work, retry) : this.scope.retrier(retry)
-    this.consumer = { ...consumer, ready: new Map() }
-    this.classic = { ...classic, ready: new Map() }
+    this.consumer = { ...consumer, ready: new Map(), locating: 0 }
+    this.classic = { ...classic, ready: new Map(), locating: 0 }
     this.flushHandle = null
     this.routes = new CoordinatorRoutes(cluster, { fence: operation })
     this.scope.own(() => {
@@ -89,7 +91,8 @@ class GroupDescriptionResolver {
   }
 
   /**
-   * Uses the existing counted retry executor for one id on one API. A refresh failure leaves
+   * Uses the existing counted retry executor for one id on one API. The attempt counts as locating
+   * on `api` from its start until it is located or its lookup fails. A refresh failure leaves
    * relocation pending, including when the refresh succeeded earlier but discovery failed.
    * @param {object} entry wire id and its route state
    * @param {object} api request and outcome readers
@@ -98,6 +101,7 @@ class GroupDescriptionResolver {
   #resolveApi(entry, api) {
     return this.retrier(async () => {
       let lookup = true
+      api.locating++
       try {
         this.scope.check()
         const fence = this.consumerOperation
@@ -109,8 +113,13 @@ class GroupDescriptionResolver {
         entry.route = await this.routes.locate(entry.id)
         this.scope.check()
         lookup = false
+        api.locating--
         return await this.#enqueue(api, entry)
       } catch (error) {
+        if (lookup) {
+          api.locating--
+          this.#scheduleFlush()
+        }
         if (!this.#stopOnTerminal(error, lookup)) {
           if (isStaleCoordinator(error)) entry.relocating = true
           if (error instanceof KafkaJSBrokerNotFound) this.routes.relocate(entry.id)
@@ -121,8 +130,9 @@ class GroupDescriptionResolver {
   }
 
   /**
-   * Queues one located attempt. The next turn batches ready ids without waiting for other
-   * discovery or request promises. A call for one id can dispatch right away.
+   * Queues one located attempt for its coordinator's next request on `api`. A call for one id
+   * dispatches right away; otherwise the flush runs on a later turn, so ids located together go
+   * together.
    * @param {object} api owning API
    * @param {object} entry located id and its route
    * @returns {Promise<object|undefined>} this id's outcome from its batch
@@ -146,22 +156,29 @@ class GroupDescriptionResolver {
           reject(error)
         },
       })
-      if (!this.batchRequests) {
-        this.#flush()
-      } else if (this.flushHandle === null) {
-        this.flushHandle = setImmediate(() => this.#flush())
-      }
+      if (!this.batchRequests) this.#flush()
+      else this.#scheduleFlush()
     })
   }
 
   /**
-   * Hands off all ready batches to independent requests and leaves later arrivals a fresh queue.
+   * Arms one flush on a later turn unless one is already armed.
+   * @returns {void}
+   */
+  #scheduleFlush() {
+    if (this.flushHandle === null) this.flushHandle = setImmediate(() => this.#flush())
+  }
+
+  /**
+   * Hands off each API's ready batches, one request per coordinator destination, once no id of the
+   * call is still locating on that API. Later arrivals get a fresh queue.
    * @returns {void}
    */
   #flush() {
     this.flushHandle = null
     if (this.scope.guard()) return
     for (const api of [this.consumer, this.classic]) {
+      if (api.locating > 0) continue
       for (const [target, batch] of api.ready) {
         api.ready.delete(target)
         this.#send(api, batch)

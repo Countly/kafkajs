@@ -387,10 +387,12 @@ class AdminLedgerScenario {
         })
       )
     const independentGroupMasks = []
+    const coordinatorOf = new Map()
     for (const groupId of this.groupIds) {
       const { coordinator } = await p.invoke(() =>
         this.seed.findGroupCoordinator({ groupId, coordinatorType: 0 })
       )
+      coordinatorOf.set(groupId, `${coordinator.host}:${coordinator.port}`)
       const broker = await this.raw(coordinator.host, coordinator.port)
       const response = await p.invoke(() =>
         broker.describeGroups({ groupIds: [groupId], includeAuthorizedOperations: true })
@@ -422,9 +424,22 @@ class AdminLedgerScenario {
     await p.invoke(() => observedCluster.addTargetTopic(this.topic))
     const targetBaseline = [...observedCluster.targetTopics].sort()
     p.requests.length = 0
-    const descriptions = await p.invoke(() =>
-      admin.describeGroups(this.groupIds, { includeAuthorizedOperations: true })
-    )
+    const consumerDescribe = jest.spyOn(Broker.prototype, 'consumerGroupDescribe')
+    let descriptions
+    let askedAt
+    try {
+      descriptions = await p.invoke(() =>
+        admin.describeGroups(this.groupIds, { includeAuthorizedOperations: true })
+      )
+    } finally {
+      const { calls, contexts } = consumerDescribe.mock
+      askedAt = calls.flatMap(([{ groupIds }], index) =>
+        groupIds.map((groupId) => [groupId, contexts[index].brokerAddress])
+      )
+      consumerDescribe.mockRestore()
+    }
+    // Each id once, to its own coordinator.
+    expect(askedAt.sort()).toEqual([...coordinatorOf].sort())
     expect(descriptions.groups.map(({ groupId }) => groupId).sort()).toEqual(
       [...this.groupIds].sort()
     )
