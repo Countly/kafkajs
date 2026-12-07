@@ -4780,6 +4780,22 @@ describe('Cluster > CoordinatorRegistry closing a transport', () => {
     expect(binding.transport.broker.isConnected()).toBe(false)
   })
 
+  test('a disconnect without a time bound waits for a call a caller still waits for until it settles', async () => {
+    const { cluster, schedule, lease, binding } = await connected()
+    const held = schedule.hold({ api: 'Heartbeat' })
+    const heartbeat = cluster.sendToCoordinator(lease, heartbeatOn)
+    await held.arrived()
+
+    const closing = cluster.disconnect({ drainTimeout: Infinity })
+    expect(await settlesSoon(closing)).toBe(false)
+    expect(binding.transport.broker.isConnected()).toBe(true)
+
+    held.release()
+    await expect(heartbeat).resolves.toBeDefined()
+    await closing
+    expect(binding.transport.broker.isConnected()).toBe(false)
+  })
+
   describe('a shorter disconnect bound given after the wait began', () => {
     const FIRST_BOUND = 30000
     const LATER_MS = 25000

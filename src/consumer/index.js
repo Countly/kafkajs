@@ -767,18 +767,14 @@ module.exports = (params) => {
    * A close and a crash cleanup that overlap emit one DISCONNECT: a close admitted before the
    * crash cleanup's disconnect starts owns the disconnect, and a later close only bounds it.
    * @param {{ leaveGroup?: boolean }} [stopOptions]
-   * @param {{ keepResets?: boolean, preserveSetupState?: boolean, cleanup?: object }}
-   *   [shutDownOptions] `true` and the crash's cleanup record for the crash handler
+   * @param {{ keepResets?: boolean, cleanup?: object }} [shutDownOptions] `true` and the crash's
+   *   cleanup record for the crash handler, whose disconnect keeps the cluster's setup state
    * @param {ConsumerOperation} [operation] the close that bounds this shutdown; absent for the
    *   crash handler, which waits naturally
    * @returns {Promise<{ promise: Promise<void> }|undefined>} for the crash handler, the close it
    *   left the disconnect to, which its report then waits for
    */
-  const shutDown = async (
-    stopOptions,
-    { keepResets = false, preserveSetupState = false, cleanup } = {},
-    operation
-  ) => {
+  const shutDown = async (stopOptions, { keepResets = false, cleanup } = {}, operation) => {
     if (keepResets) telemetry?.suspend()
     noteStop()
     const owned = life
@@ -794,17 +790,11 @@ module.exports = (params) => {
           spent = await drainLookups()
           if (closing) return closing
         }
-        const disconnectOptions = {
-          ...(preserveSetupState ? { preserveSetupState } : {}),
-          ...(spent ? { drainTimeout: 0 } : {}),
-        }
+        const disconnectOptions = { preserveSetupState: true, ...(spent && { drainTimeout: 0 }) }
         // Published before its diagnostic and transport run, so a close they start joins it.
         const teardown = Promise.resolve().then(async () => {
           logger.debug('consumer has stopped, disconnecting', { groupId })
-          if (ownsCluster)
-            await cluster.disconnect(
-              ...(Object.keys(disconnectOptions).length > 0 ? [disconnectOptions] : [])
-            )
+          if (ownsCluster) await cluster.disconnect(disconnectOptions)
         })
         cleanup.teardown = teardown
         await teardown
@@ -868,10 +858,8 @@ module.exports = (params) => {
       })
       let spent = false
       if (!forced && drainingLookups.size > 0) {
-        spent = await operation.wait(drainLookups).catch((error) => {
-          if (!forced) throw error
-          return false
-        })
+        // `drainLookups` never rejects: only the forced close's retirement ends this wait early.
+        spent = await operation.wait(drainLookups).catch(() => false)
       }
       logger.debug('consumer has stopped, disconnecting', { groupId })
       const { deadlineAt } = operation
@@ -1578,12 +1566,7 @@ module.exports = (params) => {
         // Read after the diagnostic: a crash joins a close admitted before or during it, for one
         // stop and one teardown. That close joins this cleanup, so it is awaited only after.
         joining = closing
-        if (!joining)
-          joining = await shutDown(undefined, {
-            keepResets: true,
-            preserveSetupState: true,
-            cleanup: cleaned,
-          })
+        if (!joining) joining = await shutDown(undefined, { keepResets: true, cleanup: cleaned })
       } catch {
       } finally {
         if (loss) await loss.promise.catch(() => {})

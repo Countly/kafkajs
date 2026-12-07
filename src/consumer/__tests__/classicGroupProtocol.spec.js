@@ -895,6 +895,25 @@ describe('Consumer > classic group protocol > coordinator publication', () => {
     expect(protocol.coordinatorUnknown).toBe(true)
   })
 
+  it('checks the round guard again after the lookup resolves before publishing', async () => {
+    const { protocol, resolve } = heldLookup()
+    const refusal = new Error('operation retired before publication')
+    let refused = false
+    const resolveCoordinator = protocol.cluster.resolveCoordinator
+    jest.spyOn(protocol.cluster, 'resolveCoordinator').mockImplementation(async (...args) => {
+      const binding = await resolveCoordinator(...args)
+      refused = true
+      return binding
+    })
+    const guard = () => (refused ? refusal : null)
+    const pending = protocol.connect({ fence: new Generation(), guard }).catch((error) => error)
+    resolve({ nodeId: 'obsolete' })
+
+    expect(await pending).toBe(refusal)
+    expect(protocol.coordinator).toBeNull()
+    expect(protocol.coordinatorUnknown).toBe(true)
+  })
+
   it.each(['membership retirement', 'ownership replacement'])(
     'keeps the replacement coordinator when %s overtakes a lookup',
     async (reason) => {

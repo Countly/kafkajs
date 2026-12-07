@@ -305,6 +305,24 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(protocol.coordinator).toBeNull()
     })
 
+    it('checks the caller guard again after the lookup resolves before publishing', async () => {
+      const { protocol, resolve } = heldLookup()
+      const refusal = new Error('operation retired before publication')
+      let refused = false
+      const resolveLookup = protocol.coordinatorLookup.resolve.bind(protocol.coordinatorLookup)
+      jest.spyOn(protocol.coordinatorLookup, 'resolve').mockImplementation(async (options) => {
+        const binding = await resolveLookup(options)
+        refused = true
+        return binding
+      })
+      const guard = () => (refused ? refusal : null)
+      const pending = protocol.connect(undefined, new Generation(), guard).catch((error) => error)
+      resolve({ nodeId: 'obsolete' })
+
+      expect(await pending).toBe(refusal)
+      expect(protocol.coordinator).toBeNull()
+    })
+
     it('keeps the replacement coordinator when ownership replacement overtakes a lookup', async () => {
       const { protocol, ownership, resolve } = heldLookup()
       const pending = protocol.connect(undefined, new Generation())

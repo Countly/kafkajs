@@ -1695,7 +1695,7 @@ module.exports = class CoordinatorRegistry {
       let timer = null
       const done = () => {
         clearTimeout(timer)
-        if (transport.idleWait === wait) transport.idleWait = null
+        transport.idleWait = null
         resolve()
       }
       const shorten = (cap) => {

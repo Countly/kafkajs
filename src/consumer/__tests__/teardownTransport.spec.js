@@ -25,6 +25,8 @@ const RETRY = { retries: 0, initialRetryTime: 100, maxRetryTime: 200 }
 const ROUND_MS = 60000
 /** Longer than any case runs, so a close that waited for an unanswered request would show. */
 const REQUEST_TIMEOUT = 30000
+/** A close bound well under `REQUEST_TIMEOUT`, and well past the time a leave takes. */
+const CLOSE_BOUND_MS = 5000
 /** Room past a deadline for the restart backoff and the 100 ms steps of the fake clock. */
 const RESTART_SLACK_MS = 2000
 
@@ -224,6 +226,56 @@ describe('Consumer > teardown over real coordinator connections', () => {
       abandoned: 1,
       timeout: REQUEST_TIMEOUT,
     })
+  })
+
+  test('a disconnect bounded below requestTimeout stops waiting for a commit nobody answers at its own deadline and still resolves', async () => {
+    build()
+    await runUntilFetching()
+    const held = schedule.hold({ api: 'OffsetCommit' })
+    const commit = consumer
+      .commitOffsets([{ topic: TOPIC, partition: 0, offset: '7' }])
+      .catch((error) => error)
+    await advanceUntil(() => held.call !== null, 5000)
+
+    const closing = consumer.disconnect({ timeout: CLOSE_BOUND_MS })
+    const closedAfter = await advanceUntil(settled(closing), REQUEST_TIMEOUT)
+    await closing
+    consumer = null
+
+    expect(closedAfter).toBeGreaterThanOrEqual(CLOSE_BOUND_MS - 100)
+    expect(closedAfter).toBeLessThanOrEqual(CLOSE_BOUND_MS + RESTART_SLACK_MS)
+    expect(await commit).toMatchObject({ type: 'CONSUMER_STOPPING', retriable: false })
+  })
+
+  test('a crash while a heartbeat is unanswered waits requestTimeout for it, then closes the cluster at once and warns once', async () => {
+    const lines = []
+    build({
+      script: { batches: 1 },
+      consumer: {
+        retry: { ...RETRY, restartOnFailure: async () => false },
+        logger: newLogger({ level: LEVELS.WARN, logCreator: () => (entry) => lines.push(entry) }),
+      },
+    })
+    const held = schedule.hold({ api: 'Heartbeat' })
+    await advanceUntil(settled(consumer.connect()), 5000)
+    await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
+    // The handler fails once the heartbeat is on the wire, so the crash stops a run whose caller
+    // still waits for that heartbeat.
+    const eachMessage = async () => {
+      await held.arrived()
+      throw new Error('the handler failed')
+    }
+    await advanceUntil(settled(consumer.run({ eachMessage })), 5000)
+    await advanceUntil(() => held.call !== null, 10000)
+
+    const crashedAfter = await advanceUntil(() => crashes.length === 1, REQUEST_TIMEOUT + 5000)
+
+    expect(crashes[0].restart).toBe(false)
+    expect(crashedAfter).toBeGreaterThanOrEqual(REQUEST_TIMEOUT - 100)
+    expect(crashedAfter).toBeLessThanOrEqual(REQUEST_TIMEOUT + RESTART_SLACK_MS)
+    const warnings = lines.filter(({ log }) => log.message.startsWith('Disconnecting with'))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0].log).toMatchObject({ groupId: GROUP, abandoned: 1 })
   })
 
   test('a heartbeat already written when the stop comes is given up on exactly requestTimeout later when its answer never comes, and counts as left behind', async () => {
