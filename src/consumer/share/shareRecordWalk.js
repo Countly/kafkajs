@@ -185,6 +185,9 @@ class ShareRecordWalk {
    * Walks normalized ranges and ascending records once; delivery references original records.
    * With a halt, only offsets through the last decoded record are classified. Failed-batch
    * coordinates cannot supply a boundary; remaining acquired offsets are released, never rejected.
+   * A block the answer's decompression budget ended (`deferred`) is classified through the end of
+   * its last complete batch (`nextBatchOffset - 1`, else the last decoded record); the acquired
+   * offsets after it are released so the broker redelivers them, and nothing is logged as an error.
    *
    * Deliveries are two parallel arrays of equal length, ascending and once-only: index i pairs the
    * original record reference (never cloned or mutated) with its acquisition count. The counts are
@@ -197,21 +200,26 @@ class ShareRecordWalk {
    * @param {object[]} input.acquiredRecords Raw acquisition ranges.
    * @param {object[]} input.messages Complete decoded prefix, including flagged control records.
    * @param {object} [input.corruption] Existing reason/offset/error marker; presence means halted.
+   * @param {boolean} [input.deferred] The decompression budget ended the block.
+   * @param {string} [input.nextBatchOffset] The offset after the last complete batch decoded.
    * @param {object} [logger] Existing logger with warn().
    * @returns {{deliver:{records:object[],deliveryCounts:Uint16Array},gaps:object[],release:object[],reject:object[]}}
    * Compact classification; no delivery is `{records:[],deliveryCounts:new Uint16Array(0)}`.
    * @throws {KafkaJSNonRetriableError} For malformed acquisitions or malformed or descending record
    * offsets, including records past the last acquired range; each offset is parsed once.
    */
-  static walk({ acquiredRecords, messages, corruption }, logger) {
+  static walk({ acquiredRecords, messages, corruption, deferred, nextBatchOffset }, logger) {
     const ranges = ShareRecordWalk.normalize(acquiredRecords, logger)
     if (corruption && logger)
       logger.error('Share fetch decoding halted', { error: corruption.error })
-    const frontier = !corruption
-      ? MAX_OFFSET
-      : messages.length
-        ? parseOffset(messages[messages.length - 1].offset)
-        : -1n
+    const frontier =
+      !corruption && !deferred
+        ? MAX_OFFSET
+        : deferred && nextBatchOffset !== undefined
+          ? parseOffset(nextBatchOffset) - 1n
+          : messages.length
+            ? parseOffset(messages[messages.length - 1].offset)
+            : -1n
     const records = new RecordCursor(messages)
     const delivered = []
     const counts = new Uint16Array(messages.length)

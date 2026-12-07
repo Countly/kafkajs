@@ -131,6 +131,35 @@ describe('deterministic acquired record walk', () => {
     expect(logger.error).toHaveBeenCalledTimes(1)
     expect(logger.error.mock.calls[0][1].error).toBe(error)
   })
+  describe('a block the decompression budget ended', () => {
+    test('classifies through the last complete batch and releases the rest without an error', () => {
+      const logger = { warn: jest.fn(), error: jest.fn() }
+      const output = ShareRecordWalk.walk(
+        {
+          acquiredRecords: [range(10, 30)],
+          messages: [record(10), record(11)],
+          deferred: true,
+          nextBatchOffset: '14',
+        },
+        logger
+      )
+      expect(output.deliver.records.map((e) => e.offset)).toEqual(['10', '11'])
+      expect(output.gaps).toEqual([span(12, 13)])
+      expect(output.release).toEqual([span(14, 30)])
+      expect(logger.error).not.toHaveBeenCalled()
+    })
+
+    test('releases every acquired offset when no batch was complete', () => {
+      const output = ShareRecordWalk.walk({
+        acquiredRecords: [range(10, 30)],
+        messages: [],
+        deferred: true,
+      })
+      expect(output.deliver).toEqual(EMPTY_DELIVERY())
+      expect(output.gaps).toEqual([])
+      expect(output.release).toEqual([span(10, 30)])
+    })
+  })
   test('earliest input row wins conflicting overlaps even when rows arrive unsorted', () => {
     const logger = { warn: jest.fn() }
     expect(

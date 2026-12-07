@@ -215,6 +215,197 @@ describe('public share range contract', () => {
     )
   })
 
+  describe('one decompression budget per fetch answer', () => {
+    // One record of 600 bytes per batch; the budget fits one such batch and half of another.
+    const BODY = record({ key: 'k', value: 'x'.repeat(600) }).length
+    const BUDGET = BODY + Math.floor(BODY / 2)
+    const HALTED = 'Share fetch decoding halted'
+    const DEFERRED = 'Share fetch answer reached its decompression budget'
+
+    /**
+     * @param {bigint} baseOffset
+     * @param {number} [records=1] Records in the batch, each with a 600-byte value.
+     * @param {number} [size=600] The value size of each record.
+     * @returns {Promise<Buffer>} A gzip batch.
+     */
+    const gzipBatch = (baseOffset, records = 1, size = 600) =>
+      compressedBatch({
+        codec: 'gzip',
+        records,
+        baseOffset,
+        body: gzipSync(
+          Buffer.concat(
+            Array.from({ length: records }, (_, n) =>
+              record({ offsetDelta: n, key: 'k', value: 'x'.repeat(size) })
+            )
+          )
+        ),
+      })
+
+    /**
+     * @param {...Promise<Buffer>} batches
+     * @returns {Promise<string>} The batches as one records block, in hex.
+     */
+    const block = async (...batches) => Buffer.concat(await Promise.all(batches)).toString('hex')
+
+    /**
+     * Starts a client whose share decode uses `limit` as `maxDecompressedBatchBytes`.
+     * @param {number} limit The per-batch bound, also the answer's budget.
+     * @param {object} [options] More `shareClient` options.
+     * @returns {Promise<object[]>} The log entries the client writes, filled as it runs.
+     */
+    const startWithBudget = async (limit, options) => {
+      const logs = []
+      const original = ShareFetchLoop.prototype.send
+      jest.spyOn(ShareFetchLoop.prototype, 'send').mockImplementation(function (exchange) {
+        this.decode.maxDecompressedBatchBytes = limit
+        return original.call(this, exchange)
+      })
+      await start({
+        ...options,
+        kafka: {
+          logLevel: logLevel.DEBUG,
+          logCreator:
+            () =>
+            ({ log }) =>
+              logs.push(log),
+        },
+      })
+      return logs
+    }
+
+    /**
+     * @param {object[]} logs
+     * @param {string} message
+     * @returns {object[]} The entries with that message.
+     */
+    const logged = (logs, message) => logs.filter((log) => log.message === message)
+
+    test('delivers the batches before the cut and releases the acquired remainder on the next request', async () => {
+      const logs = await startWithBudget(BUDGET)
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({
+            partition: 0,
+            acquire: [acquired(0, 1000)],
+            records: await block(gzipBatch(0n), gzipBatch(1n)),
+          }),
+        ]),
+      ])
+      const handled = []
+      await run({ eachMessage: async ({ message }) => handled.push(message.offset) })
+      await until(() => h.frames(78).length >= 2 && h.seen.acks.length === 2, 'the settlement')
+      expect(handled).toEqual(['0'])
+      expect(batchesOf(h.frames(78)[1])).toEqual([
+        { firstOffset: '0', lastOffset: '0', acknowledgeTypes: [1] },
+        { firstOffset: '1', lastOffset: '1000', acknowledgeTypes: [2] },
+      ])
+      expect(outcomes()).toEqual([
+        ['accept', '0', '0', null],
+        ['release', '1', '1000', null],
+      ])
+      expect(logged(logs, HALTED)).toEqual([])
+      expect(logged(logs, DEFERRED)).toEqual([
+        expect.objectContaining({ partition: 0, released: 1 }),
+      ])
+      expect(h.seen.crashes).toEqual([])
+    })
+
+    test('shares the budget across partitions and gives a cut partition a full-size turn in the next answer', async () => {
+      await startWithBudget(BUDGET, { topics: TWO_PARTITIONS })
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 0)], records: await block(gzipBatch(0n)) }),
+          part({ partition: 1, acquire: [acquired(0, 0)], records: await block(gzipBatch(0n)) }),
+        ]),
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(1, 1)], records: await block(gzipBatch(1n)) }),
+          part({ partition: 1, acquire: [acquired(0, 0, 2)], records: await block(gzipBatch(0n)) }),
+        ]),
+      ])
+      const handled = []
+      await run({
+        eachMessage: async ({ partition, message }) => handled.push([partition, message.offset]),
+      })
+      await until(() => h.frames(78).length >= 3 && h.seen.acks.length === 4, 'both answers')
+      expect(handled).toEqual([
+        [0, '0'],
+        [0, '1'],
+        [1, '0'],
+      ])
+      expect(
+        h.seen.acks.map(({ partition, type, firstOffset }) => [partition, type, firstOffset])
+      ).toEqual([
+        [0, 'accept', '0'],
+        [1, 'release', '0'],
+        [0, 'accept', '1'],
+        [1, 'accept', '0'],
+      ])
+      expect(h.seen.crashes).toEqual([])
+    })
+
+    test('halts a single batch above the per-batch bound on its full-size turn instead of deferring it again', async () => {
+      const logs = await startWithBudget(BUDGET)
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({
+            partition: 0,
+            acquire: [acquired(0, 1)],
+            records: await block(gzipBatch(0n), gzipBatch(1n, 1, 4 * BODY)),
+          }),
+        ]),
+        fetchAnswer([
+          part({
+            partition: 0,
+            acquire: [acquired(1, 1, 2)],
+            records: await block(gzipBatch(1n, 1, 4 * BODY)),
+          }),
+        ]),
+      ])
+      const handled = []
+      await run({ eachMessage: async ({ message }) => handled.push(message.offset) })
+      await until(() => h.frames(78).length >= 3 && h.seen.acks.length === 3, 'both answers')
+      expect(handled).toEqual(['0'])
+      expect(outcomes()).toEqual([
+        ['accept', '0', '0', null],
+        ['release', '1', '1', null],
+        ['release', '1', '1', null],
+      ])
+      expect(logged(logs, DEFERRED)).toHaveLength(1)
+      const halts = logged(logs, HALTED)
+      expect(halts).toHaveLength(1)
+      expect(halts[0].error).toMatchObject({
+        name: 'KafkaJSCorruptRecordError',
+        reason: 'decompressed-size',
+        codec: 'gzip',
+        limit: BUDGET,
+      })
+      expect(h.seen.crashes).toEqual([])
+    })
+
+    test('leaves an answer under the budget unchanged', async () => {
+      const logs = await startWithBudget(3 * BODY)
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({
+            partition: 0,
+            acquire: [acquired(0, 1)],
+            records: await block(gzipBatch(0n), gzipBatch(1n)),
+          }),
+        ]),
+      ])
+      const handled = []
+      await run({ eachMessage: async ({ message }) => handled.push(message.offset) })
+      await until(() => h.frames(78).length >= 2, 'the acknowledging fetch')
+      expect(handled).toEqual(['0', '1'])
+      expect(batchesOf(h.frames(78)[1])).toEqual([
+        { firstOffset: '0', lastOffset: '1', acknowledgeTypes: [1] },
+      ])
+      expect(logged(logs, DEFERRED)).toEqual([])
+      expect(logged(logs, HALTED)).toEqual([])
+    })
+  })
+
   describe('int64 endpoints', () => {
     test.each(['9007199254740993', '9223372036854775807'])(
       'preserves int64 endpoints through bytes and results (%s)',

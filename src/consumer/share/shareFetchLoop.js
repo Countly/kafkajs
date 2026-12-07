@@ -58,6 +58,8 @@ const keyOf = (topicId, partition) => `${topicId}:${partition}`
  * @property {Array<{ledger: ShareAckLedger, ticket: object, row: Cohort}>} prepared Tickets sent.
  * @property {object|null} descriptor Frozen `{token, apiKey, epoch, topics, forgottenTopicsData}`.
  * @property {object|null} fields The wire fields.
+ * @property {{topic: string, partition: number}|null} turn Fetch only: the partition granted a
+ *   full-size first compressed batch when the answer is decoded.
  * @property {number|undefined} sentAt Monotonic time of the last guard check that saw a frame length.
  * @property {Error|null} refused The last refusal the guard returned.
  * @property {boolean} stale True once a reset or disposal took the request over.
@@ -200,6 +202,12 @@ class ShareFetchLoop {
     this.dispatch = dispatch
     this.authority = authority
     this.decode = { checkCrcs, maxDecompressedBatchBytes }
+    /**
+     * Partitions whose last answer the decompression budget cut, oldest first, by key. The head
+     * gets a full-size first compressed batch in the next fetch answer.
+     * @type {Map<string, {topic: string, partition: number}>}
+     */
+    this.turns = new Map()
     this.schedule = createRetry.backoff(retry)
     this.retryTime = null
     this.cohorts = new Map()
@@ -511,6 +519,7 @@ class ShareFetchLoop {
       prepared: [],
       descriptor: null,
       fields: null,
+      turn: null,
       sentAt: undefined,
       refused: null,
       stale: false,
@@ -645,6 +654,7 @@ class ShareFetchLoop {
         fields = this.buildFetch(rows, prepared, this.holding())
         const nothing = !rows.length && !prepared.length && !fields.forgottenTopicsData.length
         if (nothing) fields = null
+        else exchange.turn = this.nextTurn(rows)
       } else {
         if (kind === 'final') this.releaseUndelivered()
         if (kind === 'renew') prepared.push(...this.prepareRenewals(options.renew))
@@ -765,6 +775,7 @@ class ShareFetchLoop {
           ...fields,
           ...(checkCrcs !== undefined && { checkCrcs }),
           ...(maxDecompressedBatchBytes !== undefined && { maxDecompressedBatchBytes }),
+          ...(exchange.turn && { expansionTurn: exchange.turn }),
         },
         { guard }
       )
@@ -1015,6 +1026,7 @@ class ShareFetchLoop {
         }
         const { action, error } = fetchAction(partition.errorCode)
         if (action === 'ok') {
+          this.trackTurn(exchange, topic.topicId, partition)
           const acquired =
             (partition.acquiredRecords?.length ?? 0) + (partition.messages?.length ?? 0)
           if (acquired > 0 || partition.corruption) {
@@ -1047,6 +1059,43 @@ class ShareFetchLoop {
   }
 
   /**
+   * Picks the partition granted the full-size turn in the next fetch answer: the oldest deferred
+   * partition still wanted. Partitions no longer wanted leave the queue here, so it never holds
+   * more than the node's wanted set and a stale head never blocks the others.
+   * @private
+   * @param {Array<{topicId: string, partition: number}>} wanted The node's wanted partitions.
+   * @returns {{topic: string, partition: number}|null} The turn, by topic id, or null.
+   */
+  nextTurn(wanted) {
+    if (!this.turns.size) return null
+    const keys = new Set(wanted.map((row) => keyOf(row.topicId, row.partition)))
+    for (const key of this.turns.keys()) if (!keys.has(key)) this.turns.delete(key)
+    return this.turns.values().next().value ?? null
+  }
+
+  /**
+   * Keeps the turn queue in step with one successful partition of a fetch answer. A deferred
+   * partition joins the back of the queue; when it was this answer's turn it made progress and
+   * goes to the back again. A partition that acquired records and was not deferred leaves it.
+   * @private
+   * @param {Exchange} exchange The fetch request, with the turn it was sent with.
+   * @param {string} topicId Topic UUID.
+   * @param {object} partition The decoded partition.
+   * @returns {void}
+   */
+  trackTurn(exchange, topicId, partition) {
+    const index = partition.partitionIndex
+    const key = keyOf(topicId, index)
+    if (!partition.deferred) {
+      if (partition.acquiredRecords?.length) this.turns.delete(key)
+      return
+    }
+    const { turn } = exchange
+    if (turn && turn.topic === topicId && turn.partition === index) this.turns.delete(key)
+    if (!this.turns.has(key)) this.turns.set(key, { topic: topicId, partition: index })
+  }
+
+  /**
    * Walks one partition's answer exactly once and registers its acquisition: one ledger, built
    * from the answer's own walk and the pre-write time, with no per-record copy.
    * @private
@@ -1065,9 +1114,17 @@ class ShareFetchLoop {
         acquiredRecords: partition.acquiredRecords ?? [],
         messages: partition.messages ?? [],
         corruption: partition.corruption,
+        deferred: partition.deferred,
+        nextBatchOffset: partition.nextBatchOffset,
       },
       this.logger
     )
+    if (partition.deferred)
+      this.logger.debug('Share fetch answer reached its decompression budget', {
+        topic,
+        partition: index,
+        released: walk.release.length,
+      })
     const token = this.authority.acquire
       ? this.authority.acquire({
           topic,
@@ -1537,6 +1594,7 @@ class ShareFetchLoop {
     if (this.disposed) return
     this.disposed = true
     this.finishing = true
+    this.turns.clear()
     const unanswered = new Set()
     if (closeSockets)
       for (const binding of this.writtenBindings()) unanswered.add(binding.connection)

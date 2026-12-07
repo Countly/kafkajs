@@ -1,0 +1,97 @@
+const { decompressBounded } = require('./index')
+const { KafkaJSCorruptRecordError } = require('../../../errors')
+const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../../constants')
+
+/**
+ * Internal signal: a compressed batch does not fit what is left of its answer's budget. The
+ * records block decoders end the block there, like a cut tail, and mark the partition `deferred`.
+ * It never reaches a caller of a response decoder.
+ */
+class ExpansionBudgetExhausted extends Error {
+  constructor() {
+    super('Decompression budget of the answer is used up')
+    this.name = 'ExpansionBudgetExhausted'
+  }
+}
+
+/**
+ * One decompression budget shared by every compressed batch of one fetch answer, so a whole
+ * answer expands to about `maxDecompressedBatchBytes` at most, not that much per batch. It is
+ * charged before each decompression by lowering the codec's output bound to what is left.
+ *
+ * A batch that does not fit the remainder is deferred, never treated as corrupt. Only a batch
+ * decompressed under the full bound (the first compressed batch of the answer, or the first one
+ * of the turn partition) is judged against the per-batch limit, so a batch above
+ * `maxDecompressedBatchBytes` still fails with reason `decompressed-size`, never defers forever.
+ * The turn gives a partition that was deferred earlier one full-size batch whatever the
+ * remainder, so an answer holds at most about twice the limit.
+ *
+ * Uncompressed batches are not charged: their bytes are already inside the response frame.
+ */
+class ExpansionBudget {
+  /**
+   * @param {number} [limit] `maxDecompressedBatchBytes`; omitted means the default bound
+   * @param {{ topic: string, partition: number }|null} [turn] the partition granted a full-size
+   *   first compressed batch in this answer; `topic` is whatever the answer identifies topics by
+   *   (a name or a topic id)
+   */
+  constructor(limit = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES, turn = null) {
+    this.limit = limit
+    this.remaining = limit
+    this.turn = turn
+    this.fullTurn = false
+  }
+
+  /**
+   * Marks the start of one partition's records block; grants the full-size turn when it is the
+   * turn partition. Call it before the block is decoded.
+   * @param {string} topic topic name or id, as the turn names it
+   * @param {number} partition partition index
+   * @returns {void}
+   */
+  enter(topic, partition) {
+    this.fullTurn =
+      this.turn !== null && this.turn.topic === topic && this.turn.partition === partition
+  }
+
+  /**
+   * Decompresses one compressed body within what is left of the budget, then charges it.
+   * @param {object} codec the batch's codec
+   * @param {number} attributes the batch attributes
+   * @param {Buffer} body the compressed bytes
+   * @param {number} limit the per-batch bound, `maxDecompressedBatchBytes`
+   * @returns {Promise<Buffer>} the decompressed bytes
+   * @throws {ExpansionBudgetExhausted} when nothing is left, before any codec runs, or when the
+   *   output passes a bound lowered below `limit`
+   * @throws {KafkaJSCorruptRecordError} what {@link decompressBounded} throws under the full bound
+   */
+  async decompress(codec, attributes, body, limit) {
+    let bound
+    if (this.fullTurn) {
+      this.fullTurn = false
+      bound = limit
+    } else {
+      if (this.remaining === 0) throw new ExpansionBudgetExhausted()
+      bound = Math.min(limit, this.remaining)
+    }
+
+    let output
+    try {
+      output = await decompressBounded(codec, attributes, body, bound)
+    } catch (error) {
+      if (
+        bound < limit &&
+        error instanceof KafkaJSCorruptRecordError &&
+        error.reason === 'decompressed-size'
+      ) {
+        throw new ExpansionBudgetExhausted()
+      }
+      throw error
+    }
+
+    this.remaining = Math.max(0, this.remaining - output.length)
+    return output
+  }
+}
+
+module.exports = { ExpansionBudget, ExpansionBudgetExhausted }

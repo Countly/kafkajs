@@ -1,9 +1,18 @@
 const { ShareDecoder: Decoder } = require('../../shareFetch/codec')
 const decodeMessages = require('../../fetch/v4/decodeMessages')
 const { KafkaJSPartialMessageError } = require('../../../../errors')
+const { ExpansionBudget } = require('../../../message/compression/expansionBudget')
 
-/** @param {Decoder} decoder @param {object} options @returns {Promise<object>} Validated compact Records envelope with inherited messages/corruption result. */
-const readRecords = async (decoder, options) => {
+/**
+ * @param {Decoder} decoder
+ * @param {object} options Record decoder options, with the answer's `expansion` budget.
+ * @param {string} topicId The partition's topic id.
+ * @param {number} partitionIndex The partition's index.
+ * @returns {Promise<object>} Validated compact Records envelope with inherited messages,
+ *   corruption and deferral result.
+ */
+const readRecords = async (decoder, options, topicId, partitionIndex) => {
+  options.expansion?.enter(topicId, partitionIndex)
   const start = decoder.offset
   const length = decoder.readUVarInt()
   if (length === 0) throw new KafkaJSPartialMessageError('Null required Records')
@@ -35,16 +44,17 @@ const decodeAcquiredRecords = (decoder, options) => {
   return value
 }
 
-/** @param {Decoder} decoder @param {object} [options] @returns {Promise<object>} Decoded structure. */
-const decodePartitions = async (decoder, options) => {
+/** @param {Decoder} decoder @param {object} options @param {string} topicId @returns {Promise<object>} Decoded structure. */
+const decodePartitions = async (decoder, options, topicId) => {
+  const partitionIndex = decoder.readInt32()
   const value = {
-    partitionIndex: decoder.readInt32(),
+    partitionIndex,
     errorCode: decoder.readInt16(),
     errorMessage: decoder.readCompactString(true),
     acknowledgeErrorCode: decoder.readInt16(),
     acknowledgeErrorMessage: decoder.readCompactString(true),
     currentLeader: decodeCurrentLeader(decoder, options),
-    ...(await readRecords(decoder, options)),
+    ...(await readRecords(decoder, options, topicId, partitionIndex)),
     acquiredRecords: decoder.readCompactArray((decoder) => decodeAcquiredRecords(decoder, options)),
   }
   decoder.readTaggedFields()
@@ -53,10 +63,11 @@ const decodePartitions = async (decoder, options) => {
 
 /** @param {Decoder} decoder @param {object} [options] @returns {Promise<object>} Decoded structure. */
 const decodeResponses = async (decoder, options) => {
+  const topicId = decoder.readUuid()
   const value = {
-    topicId: decoder.readUuid(),
+    topicId,
     partitions: await decoder.readCompactArrayAsync(
-      async (decoder) => await decodePartitions(decoder, options)
+      async (decoder) => await decodePartitions(decoder, options, topicId)
     ),
   }
   decoder.readTaggedFields()
@@ -92,15 +103,23 @@ const decodeBody = async (decoder, options) => {
 }
 
 /**
- * Decode a released flexible response without classifying broker errors.
+ * Decode a released flexible response without classifying broker errors. Every call gets its own
+ * decompression budget, shared by all partitions of the answer (see {@link ExpansionBudget}); a
+ * partition whose block the budget ended carries `deferred: true` and its records before that
+ * point.
  * @param {Buffer} rawData Message body after the response header.
- * @param {{checkCrcs?: boolean}} [options] Inherited record decoder options.
+ * @param {object} [options] Inherited record decoder options.
+ * @param {boolean} [options.checkCrcs] Validate record batch checksums.
+ * @param {number} [options.maxDecompressedBatchBytes] Per-batch bound, also the answer's budget.
+ * @param {{topic: string, partition: number}|null} [options.expansionTurn] The partition, by topic
+ *   id, whose first compressed batch gets the full per-batch bound whatever is left.
  * @returns {Promise<object>} Exact field domains; int64 offsets/lag remain decimal strings.
  * @throws {KafkaJSPartialMessageError} on malformed or truncated fields.
  */
-const decode = async (rawData, options = {}) => {
+const decode = async (rawData, { expansionTurn = null, ...options } = {}) => {
   const decoder = new Decoder(rawData)
-  const { throttleTimeMs, ...data } = await decodeBody(decoder, options)
+  const expansion = new ExpansionBudget(options.maxDecompressedBatchBytes, expansionTurn)
+  const { throttleTimeMs, ...data } = await decodeBody(decoder, { ...options, expansion })
   decoder.finish()
   return { throttleTime: 0, clientSideThrottleTime: throttleTimeMs, ...data }
 }

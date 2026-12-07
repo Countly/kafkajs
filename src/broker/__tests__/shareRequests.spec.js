@@ -392,6 +392,23 @@ describe('share broker requests', () => {
     ])
   })
 
+  test('hands the full-size decompression turn to the decoder and never to the wire', async () => {
+    f = await fixture()
+    const protocol = requests.ShareFetch.protocol({ version: 2 })
+    const decode = jest.spyOn(protocol().response, 'decode')
+    const { request, requestHex } = literal.shareFetchV2
+    const turn = { topic: request.topics[0].topicId, partition: 0 }
+    await f.broker.shareFetch({ ...request, expansionTurn: turn })
+    await f.broker.shareFetch(request)
+    expect(decode.mock.calls.map(([, options]) => options.expansionTurn)).toEqual([turn, undefined])
+    const written = f.cluster
+      .sockets()
+      .flatMap((socket) => socket.writes)
+      .find((bytes) => readRequestHeader(bytes).apiKey === 78)
+    const header = readRequestHeader(written)
+    expect(written).toEqual(frame(78, 2, header.correlationId, requestHex))
+  })
+
   test('refuses preview ShareFetch before a share frame is written', async () => {
     f = await fixture()
     f.broker.versions[78] = { minVersion: 1, maxVersion: 1 }
