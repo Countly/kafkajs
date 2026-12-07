@@ -9,10 +9,17 @@ const retries = process.env.TEST_RETRIES != null ? parseInt(process.env.TEST_RET
 jest.retryTimes(retries)
 
 require('./socketOwners').installSocketOwners(expect.getState)
+const { harnessGuard } = require('./harnessGuard')
 
 require('./asyncStorageTracker').forFile()
 
 require('jest-extended/all')
+
+// Restore any clock a spec file that ended abnormally left on the shared worker, then guard this
+// file's own tests: abandoned rounds are disposed and harness clocks restored whatever happened.
+harnessGuard().restoreGlobals()
+afterEach(() => harnessGuard().afterTest())
+afterAll(() => harnessGuard().afterFile())
 
 // Close the connections `createTopic` keeps open to watch topic propagation across all brokers.
 afterAll(async () => {
