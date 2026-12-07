@@ -110,6 +110,16 @@ describe('Protocol > response coverage', () => {
     )
   })
 
+  test('an unnamed entry is not counted against the request entries of a topic when the rule skips it', () => {
+    const rows = [entry('t', 0, 1), { topic: null, partitions: [{ partition: 9 }] }]
+    const rule = { topicEntries: 'asSent', skipUnnamed: true }
+
+    expect(requireCoverage('Sample', SENT, rows, rule)).toBeUndefined()
+    expect(() => requireCoverage('Sample', SENT, rows, { topicEntries: 'asSent' })).toThrow(
+      /topic null that the request did not carry/
+    )
+  })
+
   test('reads the topic and partition from the fields the rule names', () => {
     const sent = [{ topic: 'id-1', partitions: [{ partition: 0 }] }]
     const rule = { rowTopic: 'topicId', rowPartition: 'partitionIndex' }

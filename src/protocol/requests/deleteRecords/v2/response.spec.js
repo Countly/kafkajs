@@ -66,6 +66,17 @@ describe('Protocol > Requests > DeleteRecords > v2 response', () => {
     expect((await decode(body)).topics.map(({ topic }) => topic)).toEqual(['a', 'b'])
   })
 
+  test('sorts a null topic name before every named topic and keeps it null', async () => {
+    const row = (name) =>
+      new Encoder().writeUVarIntString(name).writeUVarIntArray([]).writeTaggedFields()
+    const body = new Encoder()
+      .writeInt32(0)
+      .writeUVarIntArray([row(null), row('b'), row(null), row('a')])
+      .writeTaggedFields().buffer
+
+    expect((await decode(body)).topics.map(({ topic }) => topic)).toEqual([null, null, 'a', 'b'])
+  })
+
   test('keeps an empty topic name as an empty string, never as null', async () => {
     const body = new Encoder()
       .writeInt32(25)

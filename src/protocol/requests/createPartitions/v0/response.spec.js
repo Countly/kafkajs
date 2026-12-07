@@ -1,3 +1,4 @@
+const Encoder = require('../../../encoder')
 const { decode, parse } = require('./response')
 
 describe('Protocol > Requests > CreatePartitions > v0', () => {
@@ -20,5 +21,16 @@ describe('Protocol > Requests > CreatePartitions > v0', () => {
     })
 
     await expect(parse(data)).resolves.toBeTruthy()
+  })
+
+  test('sorts the topics by name, a null name first', async () => {
+    const row = (topic) => new Encoder().writeString(topic).writeInt16(0).writeString(null)
+    const { buffer } = new Encoder()
+      .writeInt32(0)
+      .writeArray([row(null), row('b'), row(null), row('a')])
+
+    const { topicErrors } = await decode(buffer)
+
+    expect(topicErrors.map(({ topic }) => topic)).toEqual([null, null, 'a', 'b'])
   })
 })
