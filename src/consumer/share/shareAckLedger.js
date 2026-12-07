@@ -191,7 +191,6 @@ class ShareAckLedger {
       entries.push({
         first,
         last: first,
-        record,
         deliveryCount: deliveryCounts[i],
         automatic: false,
         state: 'held',
@@ -521,29 +520,41 @@ class ShareAckLedger {
   }
 
   /**
-   * Groups prepared tickets for a single session request, refusing multiple acquisitions per partition.
+   * Groups prepared tickets for a single session request, refusing multiple acquisitions per
+   * partition. Ledgers of one acquisition (the same token, as the decoded parts of one answer are)
+   * may share a partition when each ticket starts after the previous one ends: their batches are
+   * joined in that order.
    * @param {{ledger:ShareAckLedger,ticket:object}[]} prepared Current prepared terminal or renew tickets.
    * @returns {object[]} Wire Topics; session caller separately guards node, membership and generation.
-   * @throws {KafkaJSNonRetriableError} For foreign tickets, mixed request kinds or duplicate partitions.
+   * @throws {KafkaJSNonRetriableError} For foreign tickets, mixed request kinds, or a partition
+   *   repeated by another acquisition or by overlapping or descending tickets.
    */
   static requestTopics(prepared) {
     const topics = new Map()
-    const seen = new Set()
+    const seen = new Map()
     let kind
     for (const { ledger, ticket } of prepared) {
       if (!ledger.#pending.has(ticket) || (kind !== undefined && kind !== ticket.isRenewAck))
         throw new KafkaJSNonRetriableError('Invalid acknowledgement ticket group')
       kind = ticket.isRenewAck
       const key = `${ledger.topicId}:${ledger.partition}`
-      if (seen.has(key))
-        throw new KafkaJSNonRetriableError('One acquisition per partition per request is required')
-      seen.add(key)
+      const batches = ticket.acknowledgementBatches
+      const earlier = seen.get(key)
+      if (earlier) {
+        const joined = earlier.entry.acknowledgementBatches
+        const last = BigInt(joined[joined.length - 1].lastOffset)
+        if (earlier.token !== ledger.#token || BigInt(batches[0].firstOffset) <= last)
+          throw new KafkaJSNonRetriableError(
+            'One acquisition per partition per request is required'
+          )
+        earlier.entry.acknowledgementBatches = [...joined, ...batches]
+        continue
+      }
       if (!topics.has(ledger.topicId))
         topics.set(ledger.topicId, { topicId: ledger.topicId, partitions: [] })
-      topics.get(ledger.topicId).partitions.push({
-        partitionIndex: ledger.partition,
-        acknowledgementBatches: ticket.acknowledgementBatches,
-      })
+      const entry = { partitionIndex: ledger.partition, acknowledgementBatches: batches }
+      topics.get(ledger.topicId).partitions.push(entry)
+      seen.set(key, { token: ledger.#token, entry })
     }
     return [...topics.values()]
   }

@@ -187,7 +187,8 @@ class ShareRecordWalk {
    * coordinates cannot supply a boundary; remaining acquired offsets are released, never rejected.
    * A block the answer's decompression budget ended (`deferred`) is classified through the end of
    * its last complete batch (`nextBatchOffset - 1`, else the last decoded record); the acquired
-   * offsets after it are released so the broker redelivers them, and nothing is logged as an error.
+   * offsets after it are returned as `undecoded`, still acquired and with their delivery counts,
+   * for the next decoded part, never released, and nothing is logged as an error.
    *
    * Deliveries are two parallel arrays of equal length, ascending and once-only: index i pairs the
    * original record reference (never cloned or mutated) with its acquisition count. The counts are
@@ -203,8 +204,10 @@ class ShareRecordWalk {
    * @param {boolean} [input.deferred] The decompression budget ended the block.
    * @param {string} [input.nextBatchOffset] The offset after the last complete batch decoded.
    * @param {object} [logger] Existing logger with warn().
-   * @returns {{deliver:{records:object[],deliveryCounts:Uint16Array},gaps:object[],release:object[],reject:object[]}}
+   * @returns {{deliver:{records:object[],deliveryCounts:Uint16Array},gaps:object[],release:object[],reject:object[],undecoded?:object[]}}
    * Compact classification; no delivery is `{records:[],deliveryCounts:new Uint16Array(0)}`.
+   * `undecoded`, present only for a deferred block, holds acquired-range rows (with
+   * `deliveryCount`) that a later walk takes as its `acquiredRecords`.
    * @throws {KafkaJSNonRetriableError} For malformed acquisitions or malformed or descending record
    * offsets, including records past the last acquired range; each offset is parsed once.
    */
@@ -224,6 +227,7 @@ class ShareRecordWalk {
     const delivered = []
     const counts = new Uint16Array(messages.length)
     const output = { gaps: [], release: [], reject: [] }
+    if (deferred) output.undecoded = []
     for (const range of ranges) {
       const first = BigInt(range.firstOffset)
       const last = BigInt(range.lastOffset)
@@ -243,7 +247,9 @@ class ShareRecordWalk {
         cursor = at + 1n
       }
       appendRange(output.gaps, cursor, end)
-      appendRange(output.release, end < first ? first : end + 1n, last)
+      const after = end < first ? first : end + 1n
+      if (deferred) appendRange(output.undecoded, after, last, range.deliveryCount)
+      else appendRange(output.release, after, last)
     }
     while (!records.done) records.advance()
     const deliveryCounts =

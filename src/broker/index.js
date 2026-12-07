@@ -1418,9 +1418,7 @@ module.exports = class Broker {
    * @param {object} request Camel-case wire fields of the selected codec.
    * @param {boolean} [request.checkCrcs=true] Validate record batch checksums.
    * @param {number} [request.maxDecompressedBatchBytes] Decompression ceiling for one batch, in
-   *   bytes, and for the whole answer across its compressed batches.
-   * @param {{topic: string, partition: number}} [request.expansionTurn] The partition, by topic id,
-   *   whose first compressed batch gets the full ceiling whatever the answer has left.
+   *   bytes, and for each decoded part of the answer across its compressed batches.
    * @param {object} [options] Private send context, never serialized.
    * @param {(frameLength?: number) => Error|null} [options.guard] The caller's pre-write refusal.
    * @returns {Promise<object>} The decoded response, with acquired ranges, hints and endpoints intact.
@@ -1428,11 +1426,11 @@ module.exports = class Broker {
    */
   async shareFetch(request, { guard } = {}) {
     this.throwIfRefused(guard)
-    const { checkCrcs = true, maxDecompressedBatchBytes, expansionTurn, ...fields } = request
+    const { checkCrcs = true, maxDecompressedBatchBytes, ...fields } = request
     const build = this.lookupRequest(apiKeys.ShareFetch, requests.ShareFetch)
     const built = build(fields)
     const response = built.response
-    const decodeOptions = { checkCrcs, maxDecompressedBatchBytes, expansionTurn }
+    const decodeOptions = { checkCrcs, maxDecompressedBatchBytes }
     built.response = { ...response, decode: (bytes) => response.decode(bytes, decodeOptions) }
     return await this[PRIVATE.SEND_REQUEST](built, guard)
   }

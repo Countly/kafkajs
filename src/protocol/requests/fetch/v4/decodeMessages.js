@@ -71,10 +71,12 @@ const nextBatchOf = (last) => {
  *        earlier version keeps the INT32. Only the size read changes — the record-batch loop, the
  *        CRC check and the partial-tail tolerance are shared.
  * @returns {Promise<{ messages: object[], nextBatchOffset?: string, nextBatchLeaderEpoch?: number,
- *          deferred?: true,
+ *          deferred?: true, rest?: Buffer,
  *          corruption?: { reason: string, offset: string, error: KafkaJSCorruptRecordError } }>}
  *          the decoded records; `deferred` when the budget ended the block before a complete
- *          batch; `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
+ *          batch, with `rest`, the block's bytes from that batch on (a view of the block, not a
+ *          copy), which {@link decodeRecordsBlock} decodes later;
+ *          `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
  *          last complete magic 2 batch and its leader epoch, which a batch emptied by compaction
  *          still carries (see {@link nextBatchOf}); and `corruption` naming the first corrupt
  *          complete batch or legacy message when there was one. Each property is absent
@@ -94,17 +96,28 @@ const decodeMessages = async (decoder, options = {}) => {
   }
 
   decoder.ensureReadable(messagesSize, 'FetchResponse.Records')
-  const messagesBuffer = decoder.readBytes(messagesSize)
+  return decodeRecordsBlock(decoder.readBytes(messagesSize), options)
+}
+
+/**
+ * Decodes a records block already read whole, without its length prefix, under the rules of
+ * {@link decodeMessages}; the `rest` a budget cut returned is such a block.
+ * @param {Buffer} messagesBuffer the block's bytes, not empty
+ * @param {object} [options] the {@link decodeMessages} options; `compact` is not read
+ * @returns {Promise<object>} what {@link decodeMessages} returns
+ */
+const decodeRecordsBlock = async (messagesBuffer, options = {}) => {
   const messagesDecoder = new Decoder(messagesBuffer)
 
   if (isLegacy(messagesBuffer, 0)) {
-    return MessageSetDecoder(messagesDecoder, messagesSize, options)
+    return MessageSetDecoder(messagesDecoder, messagesBuffer.length, options)
   }
 
   const messages = []
   let last
 
   while (messagesDecoder.canReadBytes(1) && !isLegacy(messagesBuffer, messagesDecoder.offset)) {
+    const start = messagesDecoder.offset
     try {
       const recordBatch = await RecordBatchDecoder(messagesDecoder, options)
       last = recordBatch
@@ -121,7 +134,12 @@ const decodeMessages = async (decoder, options = {}) => {
       }
 
       if (e instanceof ExpansionBudgetExhausted) {
-        return { messages, ...nextBatchOf(last), deferred: true }
+        return {
+          messages,
+          ...nextBatchOf(last),
+          deferred: true,
+          rest: messagesBuffer.subarray(start),
+        }
       }
 
       if (e instanceof KafkaJSCorruptRecordError) {
@@ -140,3 +158,4 @@ const decodeMessages = async (decoder, options = {}) => {
 }
 
 module.exports = decodeMessages
+module.exports.decodeRecordsBlock = decodeRecordsBlock
