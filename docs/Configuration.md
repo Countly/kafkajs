@@ -559,6 +559,17 @@ new Kafka({
   2. a broker responds with `REBOOTSTRAP_REQUIRED` (protocol error code 129); or
   3. every broker the client currently knows about has become unreachable.
 
+  Trigger 3 counts only connection failures: a broker that refuses the connection, times out
+  while connecting, has a host name that does not resolve, closes the socket before it answers
+  or sends an invalid frame. A broker that rejects the credentials, fails the TLS handshake or
+  answers with any other error is reachable and never counts, because rebuilding from the same
+  list cannot fix it. It fires only once metadata has succeeded since the last rebootstrap, and
+  not when another caller connected a broker or received new metadata while the brokers were
+  tried. That last-success condition is a deliberate difference from the Java client, which
+  rebootstraps whenever no broker is available: a cluster that stays unreachable costs one
+  rebootstrap per successful metadata answer, never one per retry, and trigger 1 covers a
+  cluster that never answers.
+
   With `'none'`, none of the above happen: a `REBOOTSTRAP_REQUIRED` response surfaces as the
   non-retriable `KafkaJSProtocolError` it already is, restoring the pre-3.0 behavior.
 

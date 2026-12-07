@@ -121,6 +121,8 @@ describe('rebootstrap and the producer lifecycle that asked for it', () => {
     const { cluster, pool, builds } = await rebootstrappingCluster()
     const stalePool = poolDouble('stale')
     const generation = new Generation()
+    // A Metadata image detached the bootstrap broker when it named these brokers.
+    pool.bootstrap.take()
     pool.brokers = {
       1: { isConnected: () => false, retire: jest.fn(async () => {}), disconnect: async () => {} },
     }
@@ -128,7 +130,6 @@ describe('rebootstrap and the producer lifecycle that asked for it', () => {
     pool.findBroker = async () => {
       throw new KafkaJSConnectionError('down')
     }
-    const seed = pool.seedBroker
     const refreshing = watch(cluster.refreshMetadata({ fence: generation }))
     try {
       await flushAll()
@@ -137,7 +138,7 @@ describe('rebootstrap and the producer lifecycle that asked for it', () => {
       builds[0].resolve(stalePool)
       await flushAll()
       expect(refreshing.state).toBe('rejected')
-      expect(pool.seedBroker).toBe(seed)
+      expect(pool.seedBroker).toBeUndefined()
       expect(stalePool.retire).toHaveBeenCalledTimes(1)
       expect(stalePool.destroy).toHaveBeenCalledTimes(1)
     } finally {

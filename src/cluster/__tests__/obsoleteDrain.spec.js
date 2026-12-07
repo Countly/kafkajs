@@ -1292,6 +1292,8 @@ describe('Metadata answers across a rebootstrap', () => {
     let fail
     old.isConnected = () => false
     old.connect = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: old }
     pool.rebootstrapArmed = true
     const finding = outcome(pool.findConnectedBroker())
@@ -1426,6 +1428,8 @@ describe('Metadata answers across a rebootstrap', () => {
       await pool.onApiVersionsFailure(error, { broker: node, pool: node.connectionPool })
       throw error
     })
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: node }
     const connect = jest.spyOn(pool, 'connect')
 
@@ -1442,6 +1446,8 @@ describe('Metadata answers across a rebootstrap', () => {
     let fail
     old.isConnected = () => false
     old.connect = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: old }
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()

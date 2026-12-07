@@ -23,6 +23,7 @@ const {
   KafkaJSNonRetriableError,
 } = require('../errors')
 const {
+  isBrokerUnreachable,
   isConnectionFailure,
   isIllegalSaslState,
   illegalSaslStateFailure,
@@ -157,7 +158,8 @@ module.exports = class BrokerPool {
    * @param {number} [options.authenticationTimeout]
    * @param {number} [options.metadataMaxAge]
    * @param {'rebootstrap'|'none'} [options.metadataRecoveryStrategy='rebootstrap'] KIP-899/1102:
-   *   `'rebootstrap'` enables all three triggers in `refreshMetadata`/`findConnectedBroker`, and
+   *   `'rebootstrap'` enables all three triggers, in `refreshMetadata` and in the discovery pass
+   *   (`discoverOnce`), and
    *   the same recovery on a `REBOOTSTRAP_REQUIRED` answer to ApiVersions (KIP-1242);
    *   `'none'` disables them, sends no cluster or node id in ApiVersions and leaves
    *   `REBOOTSTRAP_REQUIRED` (129) as a plain protocol error.
@@ -376,11 +378,12 @@ module.exports = class BrokerPool {
    * joins only calls of the same lifecycle. Once that lifecycle closed, its rebootstrap tears
    * nothing down, retires a pool built meanwhile unused, and publishes no clock reset or event.
    *
-   * **Re-entrancy invariant**: this is awaited from two places - the whole-body catch in
-   * `refreshMetadata`, and `findConnectedBroker()` inside that method's retry callback - which
-   * are different promises, so there is no deadlock. It must stay that way: nothing this method
-   * calls (the bootstrap build included) may call back into `findConnectedBroker` or
-   * `refreshMetadata`, because a caller re-entering its own shared promise would await itself.
+   * **Re-entrancy invariant**: this is awaited from the whole-body catch in `refreshMetadata`, from
+   * a discovery pass (`connectOrdinary`, which a refresh reaches through `findConnectedBroker`) and
+   * from `onApiVersionsFailure`. A caller never awaits a promise it shares, so there is no
+   * deadlock. It must stay that way: nothing this method calls (the bootstrap build included) may
+   * call back into discovery or `refreshMetadata`, because a caller re-entering its own shared
+   * promise would await itself.
    *
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-899%3A+Allow+producer+and+consumer+clients+to+rebootstrap
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-1102%3A+Enable+clients+to+rebootstrap+based+on+timeout+or+error+code
@@ -984,13 +987,13 @@ module.exports = class BrokerPool {
    * implementation behind `connectDiscovery`'s retries and behind callers that own their own retry
    * loop or deadline (`Cluster#stageMetadata`, `Cluster#groupMetadata`).
    *
-   * When every ordinary broker fails to connect, the pass applies trigger (c) under the same gate
-   * as `findConnectedBroker` (KIP-899): it rebootstraps and goes on to the new bootstrap broker, so
-   * a client whose whole cluster moved reaches the configured list instead of retrying brokers
-   * that are gone. Without the gate the failure is thrown for the caller's retrier.
+   * It is the one place of trigger (c), KIP-899's "all brokers unavailable": when every ordinary
+   * broker is unreachable, the pass rebootstraps under `shouldRebootstrapOnAllBrokersUnavailable`
+   * and goes on to the new bootstrap broker, so a client whose whole cluster moved reaches the
+   * configured list instead of retrying brokers that are gone (see `connectOrdinary`).
    * @public
-   * @param {(error: Error) => any} bail ends the caller's attempt with a final error: the retrier's
-   *   bail, or a function that throws it
+   * @param {(error: Error) => any} bail the caller retrier's bail: ends the attempt with a final
+   *   error and returns
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking
    * @param {() => Error|null} [options.guard] caller refusal, checked before and after every step
@@ -1026,42 +1029,30 @@ module.exports = class BrokerPool {
     checked(null)
     const entryRefusal = evaluateGuard(guard)
     if (entryRefusal) return bail(entryRefusal)
-    if (keys(this.brokers).length > 0) {
-      const nodeIds = keys(this.brokers)
-      const recoveries = this.recoveries
-      try {
-        return await this.connectOrdinary(bail, {
-          fence,
-          guard,
-          preDialGuard: effectivePreDialGuard,
-          preDialCancel: effectivePreDialCancel,
-          retryCount,
-          retryTime,
-        })
-      } catch (failure) {
-        // connectOrdinary tries every broker unless one fails otherwise than by connecting
-        const unreachable = isConnectionFailure(failure) || isIllegalSaslState(failure)
-        if (
-          !unreachable ||
-          this.recoveries !== recoveries ||
-          !this.shouldRebootstrapOnAllBrokersUnavailable(nodeIds, false)
-        ) {
-          throw failure
-        }
-        const recovery = await this.rebootstrap('all-brokers-unavailable', { fence }).then(
-          () => ({}),
-          (error) => ({ error })
-        )
-        fence?.check()
-        checked(null)
-        const recoveryRefusal = evaluateGuard(guard)
-        if (recoveryRefusal) return bail(recoveryRefusal)
-        if ('error' in recovery) throw recovery.error
-        // A Metadata image published meanwhile: the next attempt tries its brokers
-        if (keys(this.brokers).length > 0) throw failure
-      }
-    }
+    const attempt = { fence, guard, connectOptions, retryCount, retryTime }
+    if (keys(this.brokers).length === 0) return this.connectBootstrap(bail, attempt)
+    return this.connectOrdinary(bail, {
+      ...attempt,
+      preDialGuard: effectivePreDialGuard,
+      preDialCancel: effectivePreDialCancel,
+    })
+  }
 
+  /**
+   * One attempt of `discoverOnce` over the bootstrap broker, built on the next configured seed when
+   * the slot is empty and rotated to the next seed on a connection failure.
+   * @private
+   * @param {Function} bail the retrier's bail
+   * @param {object} options
+   * @param {import('../producer/generation')} [options.fence]
+   * @param {() => Error|null} [options.guard] caller refusal
+   * @param {object|null} options.connectOptions what the bootstrap broker's `connect` gets
+   * @param {number} options.retryCount
+   * @param {number} options.retryTime
+   * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
+   * @throws {Error} a retriable failure, for the caller's retrier
+   */
+  async connectBootstrap(bail, { fence, guard, connectOptions, retryCount, retryTime }) {
     let seedBroker = this.seedBroker
     if (!seedBroker) {
       try {
@@ -1128,28 +1119,38 @@ module.exports = class BrokerPool {
    * resolves with the first that connects. Only a connection failure moves on to the next broker,
    * as the seed rotation does; any other failure (authentication, for one) is not one broker's
    * alone, so it ends the attempt at once.
+   *
+   * Trigger (c) lives here: when every broker of the pass was unreachable (`isBrokerUnreachable`)
+   * and `shouldRebootstrapOnAllBrokersUnavailable` allows it, the pass rebootstraps. Once the table
+   * is empty, by this rebootstrap or by another one, the same attempt goes on to the bootstrap
+   * broker; a Metadata image published meanwhile leaves the failure for the next attempt.
    * @private
    * @param {Function} bail the retrier's bail
-   * @param {object} options
-   * @param {import('../producer/generation')} [options.fence]
-   * @param {() => Error|null} [options.guard] caller refusal
-   * @param {Function} [options.preDialGuard]
-   * @param {Function} [options.preDialCancel]
-   * @param {number} options.retryCount
-   * @param {number} options.retryTime
-   * @returns {Promise<Broker>}
-   * @throws {Error} the last failure when it is retriable
+   * @param {object} attempt
+   * @param {import('../producer/generation')} [attempt.fence]
+   * @param {() => Error|null} [attempt.guard] caller refusal
+   * @param {Function} [attempt.preDialGuard]
+   * @param {Function} [attempt.preDialCancel]
+   * @param {object|null} attempt.connectOptions see `connectBootstrap`
+   * @param {number} attempt.retryCount
+   * @param {number} attempt.retryTime
+   * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
+   * @throws {Error} the last failure, or a failed rebootstrap, when it is retriable
    */
-  async connectOrdinary(
-    bail,
-    { fence, guard, preDialGuard, preDialCancel, retryCount, retryTime }
-  ) {
+  async connectOrdinary(bail, attempt) {
+    const { fence, guard, preDialGuard, preDialCancel, retryCount, retryTime } = attempt
     const preDial = {
       ...(preDialGuard ? { preDialGuard } : null),
       ...(preDialCancel ? { preDialCancel } : null),
     }
+    const pass = {
+      nodeIds: shuffle(keys(this.brokers)),
+      recoveries: this.recoveries,
+      publications: this.metadataPublications,
+    }
     let failure = null
-    for (const nodeId of shuffle(keys(this.brokers))) {
+    let unreachable = true
+    for (const nodeId of pass.nodeIds) {
       try {
         const broker = await this.findBroker({ nodeId, fence, ...preDial })
         const refusal = evaluateGuard(guard)
@@ -1164,6 +1165,7 @@ module.exports = class BrokerPool {
         failure = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
+        if (!isBrokerUnreachable(failure)) unreachable = false
         if (!isConnectionFailure(failure) && !isIllegalSaslState(failure)) break
       }
     }
@@ -1173,6 +1175,23 @@ module.exports = class BrokerPool {
         retryTime,
       })
     } catch {}
+    if (unreachable && this.shouldRebootstrapOnAllBrokersUnavailable(pass)) {
+      const recovery = await this.rebootstrap('all-brokers-unavailable', { fence }).then(
+        () => null,
+        (error) => ({ error })
+      )
+      fence?.check()
+      checked(null)
+      const refusal = evaluateGuard(guard)
+      if (refusal) return bail(refusal)
+      if (recovery) {
+        if (describeThrown(recovery.error, 'retriable') === 'true') throw recovery.error
+        return bail(recovery.error)
+      }
+    }
+    if (isConnectionFailure(failure) && keys(this.brokers).length === 0) {
+      return this.connectBootstrap(bail, attempt)
+    }
     if (describeThrown(failure, 'retriable') === 'true') throw failure
     return bail(failure)
   }
@@ -1274,9 +1293,9 @@ module.exports = class BrokerPool {
    * the order their replies are read.
    *
    * `findConnectedBroker()` is called **inside** the retry callback: a rebootstrap partway
-   * through this method (trigger (c), fired from inside `findConnectedBroker()`, or a concurrent
-   * direct `rebootstrap()` call) retires the broker table and the bootstrap broker, so
-   * re-resolving on every iteration is what keeps an attempt from calling a retired object. A
+   * through this method (trigger (c), fired by the discovery pass `findConnectedBroker()` runs,
+   * or a concurrent direct `rebootstrap()` call) retires the broker table and the bootstrap
+   * broker, so re-resolving on every iteration is what keeps an attempt from calling a retired object. A
    * rebootstrap during the first selection lets the request
    * go to a current broker; once a request was sent, a rebootstrap stops the refresh, which
    * rejects as retriable instead of trying again. `findConnectedBroker()`'s own throw is `bail()`ed
@@ -1925,12 +1944,19 @@ module.exports = class BrokerPool {
   }
 
   /**
+   * A connected ordinary broker when there is one, else the broker discovery connects
+   * (`connectDiscovery`), under the retry policy; discovery owns the all-brokers-unavailable
+   * rebootstrap.
    * @public
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
    *   it closed, no broker is tried, no socket opens, and a rebootstrap it started installs no pool
+   * @param {() => Error|null} [options.guard] caller refusal
+   * @param {object} [options.retryScope] private call scope that owns the dial's cancellation
+   * @param {Function} [options.preDialGuard] extra refusal checked before each dial
+   * @param {Function} [options.preDialCancel] dial cancellation hook
    * @returns {Promise<Broker>}
-   * @throws {Error} the lifecycle's close error
+   * @throws {Error} the lifecycle's close error, the caller's refusal or the last setup failure
    */
   async findConnectedBroker({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
     fence?.check()
@@ -1943,59 +1969,13 @@ module.exports = class BrokerPool {
             ...(preDialCancel ? { preDialCancel } : null),
           }
         : null
-    const nodeIds = shuffle(keys(this.brokers))
-    const connectedBrokerId = nodeIds.find((nodeId) => this.brokers[nodeId].isConnected())
-
+    const connectedBrokerId = shuffle(keys(this.brokers)).find((nodeId) =>
+      this.brokers[nodeId].isConnected()
+    )
     if (connectedBrokerId) {
       return await this.findBroker({ nodeId: connectedBrokerId, fence, ...brokerPreDial })
     }
 
-    // Cycle through the nodes until one connects. Tracked alongside: whether every failure seen
-    // was a SASL authentication failure - trigger (c) below must never fire off the back of
-    // blacked-out credentials alone (the cluster is reachable; only this client's credentials are
-    // bad), so a single non-auth failure is what allows it to fire at all.
-    let allFailuresWereAuthentication = nodeIds.length > 0
-    const recoveries = this.recoveries
-    for (const nodeId of nodeIds) {
-      fence?.check()
-      checked(null)
-      throwIfRefused(guard)
-      try {
-        return await this.findBroker({ nodeId, fence, ...brokerPreDial })
-      } catch (e) {
-        fence?.check()
-        checked(null)
-        throwIfRefused(guard)
-        // A 129 its own recovery already handled reaches the caller as it is.
-        if (this.recoveredFailures.has(e)) throw e
-        if (!isAuthenticationFailure(e)) {
-          allFailuresWereAuthentication = false
-        }
-      }
-    }
-
-    // Every cached broker failed to connect. Under the rebootstrap strategy this is KIP-899's
-    // "all brokers unavailable": rebuild the seed from the configured list instead of retrying
-    // on top of metadata we now have every reason to distrust. Bounded three ways - it needs a
-    // non-empty broker table (an empty one makes "every broker failed" vacuously true, which is
-    // exactly the state a rebootstrap leaves behind), a successful metadata response since the
-    // last rebootstrap (which is what stops one unreachable cluster producing a teardown per
-    // retrier iteration), and at least one failure that was not purely an authentication failure.
-    fence?.check()
-    checked(null)
-    throwIfRefused(guard)
-    if (
-      this.recoveries === recoveries &&
-      this.shouldRebootstrapOnAllBrokersUnavailable(nodeIds, allFailuresWereAuthentication)
-    ) {
-      await this.rebootstrap('all-brokers-unavailable', { fence })
-      fence?.check()
-      checked(null)
-      throwIfRefused(guard)
-    }
-
-    // Failed to connect to all known brokers: keep trying them, or the bootstrap broker when a
-    // rebootstrap emptied the table, under the retry policy.
     const broker = await this.connectDiscovery({
       ...(fence ? { fence } : null),
       ...(guard ? { guard } : null),
@@ -2113,23 +2093,30 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Gate for trigger (c) (KIP-899's "all brokers unavailable"): true only when the strategy
-   * allows it, there was actually a broker table to exhaust, a success since the last rebootstrap
-   * armed this cycle, and at least one of the failures was not purely a SASL authentication
-   * failure - a cluster that is fully reachable but rejecting this client's credentials is not
-   * "unavailable", and no rebootstrap can fix a bad credential.
+   * Gate for trigger (c) (KIP-899's "all brokers unavailable"), asked once every broker of a
+   * discovery pass was unreachable. True only when the strategy allows it, the pass had brokers to
+   * exhaust, a Metadata success since the last rebootstrap armed it, and the pass is still current:
+   * no rebootstrap, no published Metadata image and no connected broker since it began. A pass
+   * that outlived a recovery must not tear down the healthy table that recovery built.
+   *
+   * The arm is a deliberate difference from the Java client, which rebootstraps whenever no broker
+   * is available or connecting: here a cluster that stays unreachable costs one rebootstrap per
+   * Metadata success, never one per retry, and trigger (a) covers a cluster that never answers.
    * @private
-   * @param {string[]} nodeIds the cached broker ids that were all just tried
-   * @param {boolean} allFailuresWereAuthentication true when every failed attempt above was a
-   *        SASL authentication failure
+   * @param {object} pass captured when the pass began
+   * @param {string[]} pass.nodeIds the broker ids it tried
+   * @param {number} pass.recoveries `this.recoveries` then
+   * @param {number} pass.publications `this.metadataPublications` then
    * @returns {boolean}
    */
-  shouldRebootstrapOnAllBrokersUnavailable(nodeIds, allFailuresWereAuthentication) {
+  shouldRebootstrapOnAllBrokersUnavailable({ nodeIds, recoveries, publications }) {
     return (
       this.metadataRecoveryStrategy === 'rebootstrap' &&
       nodeIds.length > 0 &&
       this.rebootstrapArmed &&
-      !allFailuresWereAuthentication
+      this.recoveries === recoveries &&
+      this.metadataPublications === publications &&
+      this.connectedBroker() === null
     )
   }
 

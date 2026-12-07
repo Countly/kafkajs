@@ -1390,9 +1390,12 @@ describe('producer metadata idle expiry over the wire', () => {
           const released = Date.now()
           owned.blocked.release()
           await untilSettled([owned.inFlight, owned.queued])
+          // Every known broker refused, so the reconnect rebootstrapped once and the retried send
+          // found no metadata until the end.
+          expect(w.cluster.brokerPool.recoveries).toBe(1)
           w.scripted.up(0)
           await expectEnded(owned, released, [
-            ['KafkaJSDeliveryTimeout', 'KafkaJSConnectionError'],
+            ['KafkaJSDeliveryTimeout', 'KafkaJSMetadataNotLoaded'],
             ['KafkaJSDeliveryTimeout'],
           ])
         } finally {

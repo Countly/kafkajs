@@ -1751,7 +1751,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   least `1`. With the default strategy the client rebuilds its connections and its metadata from
   the broker list you configured when any of three things happen: metadata has been failing
   *continuously* for the trigger window, a broker answers `REBOOTSTRAP_REQUIRED` (error code 129),
-  or every broker the client knows about has become unreachable. "Continuously" is measured from
+  or every broker the client knows about has become unreachable (fails to connect; a broker that
+  rejects the credentials, fails the TLS handshake or answers with an error is reachable and
+  never counts; see [Configuration](Configuration.md)). "Continuously" is measured from
   the first failure that follows a success, and any success clears it — so an idle client that hits
   one transient metadata failure and then succeeds never rebootstraps, however long it has been
   running. A rebootstrap does not wait for the connections it replaces: they take no new request
