@@ -21,6 +21,7 @@ const path = require('node:path')
  * @property {string|null} conclusion
  * @property {string} created_at ISO 8601 timestamp
  * @property {number} run_attempt 1 for the first attempt, higher after a rerun
+ * @property {string} [display_title] the run's name
  */
 
 /**
@@ -86,6 +87,8 @@ const OPERATORS = {
 }
 const COMPARATOR = /^(>=|<=|>|<|=)?(.+)$/
 const GATE_WORKFLOW = 'gate.yml'
+/** The run name `gate.yml` gives a dispatch with an empty `only`, the one selection of every check. */
+const FULL_GATE_TITLE = 'Exit gate: full'
 /** The gate artifact that holds a run's coverage measurement and verdict. */
 const COVERAGE_ARTIFACT = 'gate-evidence-coverage-frozen'
 const COVERAGE_MEASURE_FILE = 'coverage-ratchet.json'
@@ -149,13 +152,14 @@ const hasChangelogHeading = (changelog, version) =>
 /**
  * The run that was created last; the higher run id breaks a timestamp tie.
  * @param {WorkflowRun[]} runs
+ * @param {number} [rule] the rule an unreadable timestamp fails
  * @returns {WorkflowRun|undefined} undefined for no runs
  * @throws {ReleaseVerificationError} when a run's `created_at` cannot be read
  */
-const newestRun = (runs) => {
+const newestRun = (runs, rule = 4) => {
   const dated = runs.map((run) => ({ run, time: Date.parse(run.created_at) }))
   const unreadable = dated.find(({ time }) => Number.isNaN(time))
-  if (unreadable) fail(4, `run ${unreadable.run.id} has no readable created_at`)
+  if (unreadable) fail(rule, `run ${unreadable.run.id} has no readable created_at`)
   const newer = (a, b) => (b.time > a.time || (b.time === a.time && b.run.id > a.run.id) ? b : a)
   return dated.reduce(newer, dated[0])?.run
 }
@@ -321,6 +325,39 @@ const verifyCoverageEvidence = async ({ sha, gateWorkflow, listRuns, readEvidenc
     fail(
       12,
       `run ${newest.id}: the coverage verdict is ok=${ok} decided by ${decidedBy ?? 'nothing'}; a release needs a pass decided by the thresholds`
+    )
+  }
+}
+
+/**
+ * Rule 13: the newest full `gate.yml` dispatch (run name `Exit gate: full`, so `only` was empty) for the
+ * tagged commit completed successfully on its first attempt. A run of named checks, a push or pull
+ * request run, or a run green only after a rerun never counts; a missing run fails.
+ * @param {object} input
+ * @param {string} input.sha the tagged commit
+ * @param {ListRuns} input.listRuns
+ * @returns {Promise<void>}
+ * @throws {ReleaseVerificationError} rule 13, naming the missing or failing run
+ */
+const verifyFullGate = async ({ sha, listRuns }) => {
+  const query = { event: 'workflow_dispatch', head_sha: sha }
+  const full = (await matchingRuns(listRuns, GATE_WORKFLOW, query)).filter(
+    (run) => run.display_title === FULL_GATE_TITLE
+  )
+  const newest = newestRun(full, 13)
+  if (!newest) {
+    fail(13, `no full ${GATE_WORKFLOW} dispatch ("${FULL_GATE_TITLE}") for commit ${sha}`)
+  }
+  if (!succeeded(newest)) {
+    fail(
+      13,
+      `the newest full ${GATE_WORKFLOW} run ${newest.id} is ${newest.status}/${newest.conclusion}, not completed/success`
+    )
+  }
+  if (newest.run_attempt !== 1) {
+    fail(
+      13,
+      `the full ${GATE_WORKFLOW} run ${newest.id} is attempt ${newest.run_attempt}; a rerun does not count`
     )
   }
 }
@@ -706,7 +743,7 @@ const postPack = (need, workspace, files) => {
 
 /**
  * Command line. With no argument, verifies the tag that triggered the workflow in the checked-out
- * repository, its memory-gates and coverage evidence and the OTel manifest, then appends `version=`, `dist-tag=`,
+ * repository, its memory-gates, coverage and full gate evidence and the OTel manifest, then appends `version=`, `dist-tag=`,
  * `sha=` (the commit that was judged) and `otel-version=` to `$GITHUB_OUTPUT`; nothing is written when
  * verification fails. With `--post-pack <main tgz> <otel tgz>`, runs the post-pack checks instead
  * (needs GITHUB_REF_NAME and MAIN_SRI).
@@ -753,6 +790,7 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
     listRuns,
     readEvidence: createReadCoverageEvidence({ repository, token }),
   })
+  await verifyFullGate({ sha, listRuns })
   const { otelVersion } = await verifyOtelManifest({
     tag,
     mainVersion: version,
@@ -788,6 +826,8 @@ module.exports = {
   verifyMemoryEvidence,
   verifyCoverageEvidence,
   createReadCoverageEvidence,
+  verifyFullGate,
+  FULL_GATE_TITLE,
   verifyOtelManifest,
   verifyPackedTarballs,
   ReleaseVerificationError,

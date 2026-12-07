@@ -6,6 +6,9 @@
 # DEFAULT_KAFKA_VERSION below. javaClientsVersion optionally selects a verified Java client release;
 # absent means the check's broker release. The live specs run against the job's own Compose cluster, without a guard.
 name: Exit gate
+# A dispatch is named by its selection, so a full run can be told apart from a run of named checks;
+# other events keep their default name.
+run-name: ${{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}
 on:
   workflow_dispatch:
     inputs:
@@ -59,7 +62,8 @@ jobs:
           node-version: 26
       # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
       # push to a branch other than master runs coverage-frozen alone; a push skips the decoder rows;
-      # telemetry runs only with the full gate or a dispatch.
+      # telemetry runs only with the full gate or a dispatch. A full dispatch on master or the
+      # integration branch skips the decoder rows, which decoder-drift.yml judges there.
       - id: scope
         env:
           DRAFT: ${{ github.event.pull_request.draft == true }}
@@ -70,7 +74,10 @@ jobs:
           run=true
           telemetry=true
           case "$GITHUB_EVENT_NAME" in
-            workflow_dispatch) only="$ONLY_INPUT" ;;
+            workflow_dispatch)
+              only="$ONLY_INPUT"
+              case "$GITHUB_REF_NAME" in master|p11/int) [ -n "$only" ] || skip=decoder-count-performance ;; esac
+              ;;
             push)
               skip=decoder-count-performance
               [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen; telemetry=false; }

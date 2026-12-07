@@ -13,6 +13,8 @@ const {
   verifyMemoryEvidence,
   verifyCoverageEvidence,
   createReadCoverageEvidence,
+  verifyFullGate,
+  FULL_GATE_TITLE,
   ReleaseVerificationError,
   main,
 } = require('../verify')
@@ -174,6 +176,13 @@ const checkCoverage = ({
   check.readEvidence = readEvidence
   return check
 }
+
+/** A full gate dispatch: green on its first attempt unless overridden. */
+const fullGateRun = (overrides = {}) =>
+  run({ event: 'workflow_dispatch', display_title: FULL_GATE_TITLE, ...overrides })
+
+const checkFullGate = (gateRuns) =>
+  verifyFullGate({ sha: SHA, listRuns: fakeListRuns({ 'gate.yml': gateRuns }) })
 
 const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
   let value = n
@@ -650,6 +659,65 @@ describe('coverage evidence', () => {
   })
 })
 
+describe('full gate evidence', () => {
+  test('accepts a full dispatch on the tagged commit that passed on its first attempt', async () => {
+    const listRuns = fakeListRuns({ 'gate.yml': [run(), fullGateRun()] })
+    await expect(verifyFullGate({ sha: SHA, listRuns })).resolves.toBeUndefined()
+    expect(listRuns.calls).toEqual([['gate.yml', { event: 'workflow_dispatch', head_sha: SHA }]])
+  })
+
+  test('rejects a commit with no full dispatch, whatever push, pull request or named-check runs say', async () => {
+    await expectRule(checkFullGate([]), 13, /no full gate\.yml dispatch \("Exit gate: full"\)/)
+    const others = [
+      run(),
+      run({ event: 'pull_request', display_title: FULL_GATE_TITLE }),
+      fullGateRun({ display_title: 'Exit gate: only unit' }),
+      fullGateRun({ display_title: 'Exit gate' }),
+      fullGateRun({ head_sha: OTHER_SHA }),
+    ]
+    await expectRule(checkFullGate(others), 13, new RegExp(`for commit ${SHA}`))
+  })
+
+  test.each([
+    ['completed', 'failure'],
+    ['completed', 'cancelled'],
+    ['completed', 'timed_out'],
+    ['in_progress', null],
+  ])('rejects a newest full run that is %s/%s', async (status, conclusion) => {
+    const newest = at(12, {
+      event: 'workflow_dispatch',
+      display_title: FULL_GATE_TITLE,
+      status,
+      conclusion,
+    })
+    await expectRule(
+      checkFullGate([fullGateRun(), newest]),
+      13,
+      new RegExp(`run ${newest.id} is ${status}/${conclusion}`)
+    )
+  })
+
+  test('rejects a full run that went green only after a rerun', async () => {
+    const rerun = fullGateRun({ run_attempt: 2 })
+    await expectRule(
+      checkFullGate([rerun]),
+      13,
+      new RegExp(`run ${rerun.id} is attempt 2; a rerun does not count`)
+    )
+  })
+
+  test('the newest full run decides, and an unreadable timestamp fails rule 13', async () => {
+    const red = at(9, {
+      event: 'workflow_dispatch',
+      display_title: FULL_GATE_TITLE,
+      conclusion: 'failure',
+    })
+    const green = at(11, { event: 'workflow_dispatch', display_title: FULL_GATE_TITLE })
+    await expect(checkFullGate([green, red])).resolves.toBeUndefined()
+    await expectRule(checkFullGate([fullGateRun({ created_at: 'soon' })]), 13, /created_at/)
+  })
+})
+
 describe('createReadCoverageEvidence', () => {
   /** A `fetch` serving the run's artifact list and, for any other path, the archive bytes. */
   const artifactFetch = ({
@@ -1063,13 +1131,15 @@ describe('main', () => {
 
   /**
    * Answers GitHub and the registry: green CI runs for the queried commit, `memory(sha)` as the
-   * memory-gates runs (returned unfiltered, as a server might), `jobs` as every run's jobs and
-   * `evidence(sha)` as the coverage measurement every gate run holds (null for none).
+   * memory-gates runs (returned unfiltered, as a server might), `jobs` as every run's jobs,
+   * `evidence(sha)` as the coverage measurement every gate run holds (null for none) and
+   * `fullGate(sha)` as the full gate dispatches beside the gate push run.
    */
   const fakeGitHub = ({
     memory = (sha) => [memoryRun({ head_sha: sha })],
     jobs = memoryJobs(),
     evidence = (sha) => measurement({ commit: sha }),
+    fullGate = (sha) => [fullGateRun({ head_sha: sha })],
   } = {}) => {
     let tagged
     return async (url) => {
@@ -1084,7 +1154,8 @@ describe('main', () => {
       const sha = parsed.searchParams.get('head_sha')
       tagged = sha
       if (parsed.pathname.includes(`/${MEMORY}/`)) return respond({ workflow_runs: memory(sha) })
-      return respond({ workflow_runs: [run({ head_sha: sha })] })
+      const full = parsed.pathname.includes('/gate.yml/') ? fullGate(sha) : []
+      return respond({ workflow_runs: [run({ head_sha: sha }), ...full] })
     }
   }
 
@@ -1224,6 +1295,22 @@ describe('main', () => {
     const env = environment(repo)
     await expectRule(main(env, []), 12, /COVERAGE_RATCHET_UNTIL_GREEN/)
     expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+  })
+
+  test('rejects a tagged commit with no first-attempt green full gate dispatch, and writes nothing', async () => {
+    const repo = makeRepo()
+    const cases = [
+      () => [],
+      (sha) => [fullGateRun({ head_sha: sha, display_title: 'Exit gate: only unit' })],
+      (sha) => [fullGateRun({ head_sha: sha, conclusion: 'failure' })],
+      (sha) => [fullGateRun({ head_sha: sha, run_attempt: 2 })],
+    ]
+    for (const fullGate of cases) {
+      globalThis.fetch.mockImplementation(fakeGitHub({ fullGate }))
+      const env = environment(repo)
+      await expectRule(main(env, []), 13)
+      expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+    }
   })
 
   test('writes nothing when verification fails', async () => {

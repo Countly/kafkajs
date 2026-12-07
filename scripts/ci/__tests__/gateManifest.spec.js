@@ -311,6 +311,30 @@ describe('exit gate manifest', () => {
       ).toEqual({ only: 'unit', skip: '', run: 'true', telemetry: 'true' })
     })
 
+    test('a full dispatch on master or the integration branch leaves the decoder rows to the drift workflow', () => {
+      const full = { only: '', skip: 'decoder-count-performance', run: 'true', telemetry: 'true' }
+      for (const branch of ['master', 'p11/int']) {
+        const dispatch = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_NAME: branch }
+        expect(scope(dispatch, ['docs/x.md'])).toEqual(full)
+        expect(scope({ ...dispatch, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
+          ...full,
+          only: 'unit',
+          skip: '',
+        })
+      }
+      const feature = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_NAME: 'feature' }
+      expect(scope(feature, ['docs/x.md'])).toEqual({ ...full, skip: '' })
+    })
+
+    test('a dispatch is named by its selection, so a full run reads as "Exit gate: full"', () => {
+      const { FULL_GATE_TITLE } = require('../../release/verify')
+      expect(FULL_GATE_TITLE).toBe('Exit gate: full')
+      expect(yaml.load(workflow)['run-name']).toBe(
+        '$' +
+          "{{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}"
+      )
+    })
+
     test('a push plans no decoder rows, and a pull request or dispatch compares them with its own base', () => {
       const vm = require('vm')
       const plan = jobs.plan.steps.find(({ id }) => id === 'plan').run
