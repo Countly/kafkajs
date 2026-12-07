@@ -530,6 +530,7 @@ describe('Consumer > OffsetManager > a fetch round preparation', () => {
       const stopping = new Error('stopping')
       prepared.state.refusal = stopping
       prepared.close(stopping)
+      await new Promise(setImmediate)
       expect(discoveryFence.closed).toBe(true)
       discovery.release(coordinator)
       expect(await pending).toBe(stopping)

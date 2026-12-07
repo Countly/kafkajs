@@ -1891,8 +1891,10 @@ describe('Admin > describeGroups > a DescribeGroups answer read row by row', () 
     harness.broker.nodeId = 0
     const cluster = withCoordinatorLeases({
       refreshMetadata: jest.fn(async () => {}),
+      // The registry connects a discovered coordinator before it returns the binding.
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         found.push(groupId)
+        if (!harness.connection.isConnected()) await harness.connection.connect()
         return harness.broker
       }),
     })
