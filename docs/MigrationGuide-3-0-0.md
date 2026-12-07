@@ -1648,7 +1648,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   KIP-1102), which starts after `metadataRecoveryRebootstrapTriggerMs` of failures, when every
   known broker is unavailable (once Metadata has worked since the last rebootstrap), or when the
   cluster asks for it. With
-  `metadataRecoveryStrategy: 'none'` the client never dials a seed again, as in the Java client.
+  `metadataRecoveryStrategy: 'none'` the client dials no seed while it still holds a known broker;
+  once connection errors have removed every known broker, the next discovery starts again from
+  the seed list.
   *What to do:* nothing with the default; with `'none'`, keep the listed broker addresses
   reachable.
 
