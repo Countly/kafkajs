@@ -54,7 +54,6 @@ const build = (
   const cluster = withGroupCoordinator(
     {
       refreshMetadata: async () => {},
-      withCoordinatorBroker: (_nodeId, work) => work(harness.broker),
       onTopicRecreated: () => () => {},
     },
     harness.broker
@@ -204,7 +203,6 @@ describe('Consumer > describeGroup > routing', () => {
         cluster: withGroupCoordinator(
           {
             refreshMetadata: async () => {},
-            withCoordinatorBroker: (_nodeId, work) => work(coordinator),
             onTopicRecreated: () => () => {},
           },
           coordinator

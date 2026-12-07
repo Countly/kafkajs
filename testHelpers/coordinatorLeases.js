@@ -18,6 +18,8 @@ const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../src/err
  * - one transport per broker object, so keys whose discoveries name the same broker share it and
  *   can be batched, as keys on one physical destination do; a binding is `active` while it is its
  *   slot's
+ * - only the slot's current discovery publishes a binding: one that a forced discovery replaced
+ *   follows the replacement's answer when it settles, as the registry does
  * - a discovery has its own `fence`, passed to `findGroupCoordinator`: it closes only when the
  *   last caller waiting on the discovery has left, so one caller's closed fence ends that caller's
  *   wait and never fails the callers that joined it
@@ -26,8 +28,9 @@ const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../src/err
  *   `KafkaJSConnectionError` the registry's guard raises; a `Generation` reply fence (`replyFence`,
  *   by default the `fence`) that closes while the work runs rejects the caller at once with its
  *   error, as the registry does
- * - `sendCoordinatorBatch` refuses entries on different transports with the registry's
- *   `KafkaJSNonRetriableError`, then checks and writes as `sendToCoordinator` does for every entry,
+ * - `sendCoordinatorBatch` refuses an empty batch, and entries on different transports, with the
+ *   registry's `KafkaJSNonRetriableError`, an entry without a binding with its
+ *   `KafkaJSConnectionError`, then checks and writes as `sendToCoordinator` does for every entry,
  *   with the `fence` as the reply fence
  * - `invalidateCoordinatorBinding` forgets a binding only while it is still the slot's
  *
@@ -74,6 +77,11 @@ const withCoordinatorLeases = (cluster) => {
         coordinatorType: slot.coordinatorType,
         fence: discovery.scope,
       })
+      if (slot.discovery !== discovery) {
+        if (slot.discovery) return slot.discovery.promise
+        if (slot.binding) return slot.binding
+        throw new KafkaJSConnectionError('Coordinator discovery was superseded')
+      }
       const transport = transportOf(broker)
       const { binding: existing } = slot
       if (!slot.closed && existing?.transport === transport && !broker?.retired) {
@@ -197,7 +205,11 @@ const withCoordinatorLeases = (cluster) => {
   }
 
   cluster.sendCoordinatorBatch = async (entries, work, { fence, guard, onWrite = null } = {}) => {
-    const { transport } = entries[0].binding
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new KafkaJSNonRetriableError('Coordinator batch send requires at least one entry')
+    }
+    const transport = entries[0].binding?.transport
+    if (!transport) throw new KafkaJSConnectionError('Coordinator batch entry has no transport')
     if (entries.some(({ binding }) => binding?.transport !== transport)) {
       throw new KafkaJSNonRetriableError(
         'Coordinator batch entries must share the same physical transport'

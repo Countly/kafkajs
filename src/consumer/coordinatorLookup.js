@@ -482,16 +482,6 @@ class CoordinatorLookup {
   }
 }
 
-/**
- * Whether `cluster` exposes the coordinator lease API. Kept only for the admin coordinator route,
- * the last caller with a fallback for doubles without it.
- * @param {object|null|undefined} cluster
- * @returns {boolean}
- */
-CoordinatorLookup.hasLeaseApi = (cluster) =>
-  typeof cluster?.acquireCoordinatorLease === 'function' &&
-  typeof cluster?.resolveCoordinator === 'function' &&
-  typeof cluster?.sendToCoordinator === 'function'
 CoordinatorLookup.adaptWaiterFence = adaptWaiterFence
 
 module.exports = CoordinatorLookup

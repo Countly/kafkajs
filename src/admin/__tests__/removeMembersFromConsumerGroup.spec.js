@@ -85,9 +85,12 @@ describe('Admin > removeMembersFromConsumerGroup', () => {
         members: [{ groupInstanceId: 'a' }, { groupInstanceId: 'b' }, { groupInstanceId: 'a' }],
       })
 
-      expect(cluster.findGroupCoordinator.mock.calls.map(([{ groupId }]) => groupId)).toEqual([
-        GROUP,
-      ])
+      expect(
+        cluster.findGroupCoordinator.mock.calls.map(([{ groupId, coordinatorType }]) => ({
+          groupId,
+          coordinatorType,
+        }))
+      ).toEqual([{ groupId: GROUP, coordinatorType: 0 }])
       expect(coordinator.leaveGroup).toHaveBeenCalledTimes(1)
       expect(coordinator.leaveGroup.mock.calls[0][0]).toEqual({
         [require('../../broker/privateOptions').ADMIN_MUTATION]:

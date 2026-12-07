@@ -181,7 +181,6 @@ const adminRegistry = (
   }
   // A prototype-only double has no coordinator registry, so the lease fixture stands in for it.
   withGroupCoordinator(cluster, coordinator)
-  cluster.brokerPool.withCoordinatorBroker = (_nodeId, work) => work(coordinator)
   const logger = {
     namespace() {
       return this
