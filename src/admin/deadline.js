@@ -41,6 +41,26 @@ const unknownOutcome = (method, requests, cause) =>
     cause,
   })
 
+/**
+ * The earlier write of the same API that forbids sending a request, if any. A named request is
+ * checked item by item: an item sent before may go again only when the earlier answer listed it
+ * as resendable. An unnamed request, or any request after an unnamed one, goes again only when
+ * `mayResend` allows it.
+ * @param {{ first: object|null, unnamed: object|null, byKey: Map<string, object> }} history
+ * @param {string[]|undefined} keys the item keys of the request, absent when it has none
+ * @param {object} args the request's arguments
+ * @returns {object|null} the record of the blocking write, or null when the request may go
+ */
+const blockerOf = (history, keys, args) => {
+  const earlier = history.unnamed ?? (keys ? null : history.first)
+  if (earlier) return mayResend(earlier.resendable, args) ? null : earlier
+  for (const key of keys ?? []) {
+    const record = history.byKey.get(key)
+    if (record && !(record.resendable instanceof Set && record.resendable.has(key))) return record
+  }
+  return null
+}
+
 /** The writes of one public invocation, independent of its deadline. */
 class MutationHistory {
   /** @param {string} method invocation name @param {AdminDeadline} deadline its deadline */
@@ -85,10 +105,8 @@ class MutationHistory {
             history = { first: null, unnamed: null, byKey: new Map() }
             this.apis.set(apiKey, history)
           }
-          const blocked =
-            history.unnamed ||
-            (keys ? keys.map((key) => history.byKey.get(key)).find(Boolean) : history.first)
-          if (blocked && !mayResend(blocked.resendable, protocolRequest.args)) {
+          const blocked = blockerOf(history, keys, protocolRequest.args)
+          if (blocked) {
             if (!blocked.decoded) {
               blocked.failure ??= unknownOutcome(this.method, [blocked.description], blocked.cause)
               throw blocked.failure
@@ -126,7 +144,8 @@ class MutationHistory {
           (responseSourceOf(error) === apiKey && error instanceof KafkaJSProtocolError)
         ) {
           record.decoded = true
-          if (record.resendable && error.code === REFUSED_BEFORE_APPLYING.get(apiKey)) return error
+          const refusal = REFUSED_BEFORE_APPLYING.get(apiKey)
+          if (record.resendable && refusal !== undefined && error.code === refusal) return error
           record.resendable = null
           answered.add(error)
           return error
