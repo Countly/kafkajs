@@ -3931,7 +3931,7 @@ describe('Consumer > classic group protocol > a failed heartbeat and the current
     expect(protocol.coordinator).toBe(current)
     fail(createErrorFromCode(16))
 
-    expect(await outcome).toMatchObject({ type: 'NOT_COORDINATOR' })
+    expect(await outcome).toMatchObject({ type: 'NOT_COORDINATOR_FOR_GROUP', code: 16 })
     expect(lookup.invalidate).toHaveBeenCalledWith(oldBinding, expect.anything())
     expect(protocol.coordinatorUnknown).toBe(true)
     expect(protocol.coordinator).toBe(current)
@@ -3973,7 +3973,8 @@ describe('Consumer > classic group protocol > a repeated SyncGroup', () => {
     Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
 
     await expect(protocol.syncAgain({ round: realRound() })).rejects.toMatchObject({
-      type: 'NOT_COORDINATOR',
+      type: 'NOT_COORDINATOR_FOR_GROUP',
+      code: 16,
     })
     expect(protocol.coordinatorUnknown).toBe(true)
     const answer = await protocol.syncAgain({ round: realRound() })
