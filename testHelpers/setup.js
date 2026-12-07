@@ -10,6 +10,8 @@ jest.retryTimes(retries)
 
 require('./socketOwners').installSocketOwners(expect.getState)
 
+require('./asyncStorageTracker').forFile()
+
 require('jest-extended/all')
 
 // Close the connections `createTopic` keeps open to watch topic propagation across all brokers.
