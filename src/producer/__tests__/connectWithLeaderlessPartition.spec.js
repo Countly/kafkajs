@@ -89,11 +89,6 @@ const createCluster = () => {
     rack,
     destroy: async () => {},
   })
-  pool.connectionPoolBuilder.buildAddressed = ({ host, port }) => ({
-    host,
-    port,
-    destroy: async () => {},
-  })
 
   pool.createBroker = ({ connectionPool, nodeId }) => {
     let connected = false

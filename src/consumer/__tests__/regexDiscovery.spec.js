@@ -373,7 +373,7 @@ describe('discovery refreshes and their scope', () => {
       connectionPool: { host: 'localhost', port: 9092, rack: null },
       metadata: jest.fn(async () => metadata(['orders-1', 'payments-1'])),
     }
-    pool.findConnectedBroker = async () => pool.seedBroker
+    pool.findConnectedBroker = async () => pool.seedBroker ?? broker
     pool.bootstrap.replace = async () => {
       pool.seedBroker = next
       return next

@@ -284,7 +284,8 @@ class InitialDialRig extends DialRig {
           ],
         },
       },
-      kafka: { connectionTimeout: 10000 },
+      // One seed, so a new bootstrap connection never rotates onto the node whose dial is held.
+      kafka: { connectionTimeout: 10000, brokers: ['node0:9092'] },
       share: { maxPollInterval: 1000 },
     })
     this.runs = []

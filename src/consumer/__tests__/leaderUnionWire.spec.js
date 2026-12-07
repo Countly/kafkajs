@@ -184,6 +184,9 @@ const rig = async ({
     // The image detached the bootstrap broker, so the table holds every broker left.
     const everyBroker = Object.values(cluster.brokerPool.brokers)
     await Promise.all(everyBroker.map((broker) => broker.disconnect()))
+  } else {
+    // Node 0, the first configured seed, is the one connected broker, as a warmed client has it.
+    await cluster.findBroker({ nodeId: 0 })
   }
 
   const connected = () => Object.values(cluster.brokerPool.brokers).find((b) => b.isConnected())

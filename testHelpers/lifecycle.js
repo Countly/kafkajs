@@ -2065,6 +2065,7 @@ class PublicTelemetryRound {
     if (this.kind === 'producer' || this.kind === 'admin') {
       await this.client.connect()
       await this.cluster.refreshMetadata()
+      await this.cluster.findBroker({ nodeId: this.node })
       return
     }
     if (this.kind === 'shareConsumer') {

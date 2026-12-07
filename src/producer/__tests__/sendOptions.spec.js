@@ -4901,7 +4901,10 @@ describe('Producer > send options', () => {
           expect(records[index].body.includes(Buffer.from(marker.repeat(1500)))).toBe(true)
         })
         await expectReleased()
-        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected)
+        // The baseline holds the bootstrap connection that the first image closes; the leader
+        // connection opens only once a request is written.
+        const leader = produceRequests().length > 0 ? 1 : 0
+        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected - 1 + leader)
       }
     )
 
@@ -4943,7 +4946,10 @@ describe('Producer > send options', () => {
             expect(produceRequests()).toHaveLength(1)
           }
           await expectReleased()
-          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected)
+          // The baseline holds the bootstrap connection that the first image closes; the leader
+          // connection opens only once a request is written.
+          const leader = produceRequests().length > 0 ? 1 : 0
+          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected - 1 + leader)
         } finally {
           release()
         }

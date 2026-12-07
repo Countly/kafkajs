@@ -12,7 +12,10 @@ describe('public telemetry round setup', () => {
       expect(round.machine.uuid).toBe(TELEMETRY_UUID)
       expect(round.pushesAnswered()).toBe(1)
       expect(round.clock.pending.has(round.machine.timer)).toBe(true)
-      expect(round.wire.sockets().every((socket) => !socket.destroyed)).toBe(true)
+      // The first socket is the discovery-only bootstrap one, closed once Metadata named brokers.
+      const [, ...ordinary] = round.wire.sockets()
+      expect(ordinary.length).toBeGreaterThan(0)
+      expect(ordinary.every((socket) => !socket.destroyed)).toBe(true)
       round.wire.assertClean()
     } finally {
       await round.dispose()

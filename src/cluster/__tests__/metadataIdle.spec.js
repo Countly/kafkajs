@@ -884,6 +884,15 @@ describe('producer metadata idle expiry over the wire', () => {
 
   test('a send waiting for the producer id keeps its active topic', async () => {
     w = start()
+    // The ordinary broker is connected first, so the held InitProducerId is written on a broker
+    // the first image keeps, not on the bootstrap broker that image detaches.
+    expect(await settle(w.cluster.connect())).toMatchObject({ state: 'fulfilled' })
+    expect(await settle(w.cluster.brokerPool.refreshMetadata())).toMatchObject({
+      state: 'fulfilled',
+    })
+    expect(await settle(w.cluster.findBroker({ nodeId: '0' }))).toMatchObject({
+      state: 'fulfilled',
+    })
     const blocked = w.schedule.hold({ api: 'InitProducerId' })
     try {
       const connecting = watch(w.producer.connect())
@@ -1383,7 +1392,7 @@ describe('producer metadata idle expiry over the wire', () => {
           await untilSettled([owned.inFlight, owned.queued])
           w.scripted.up(0)
           await expectEnded(owned, released, [
-            ['KafkaJSDeliveryTimeout', 'KafkaJSBrokerNotFound'],
+            ['KafkaJSDeliveryTimeout', 'KafkaJSConnectionError'],
             ['KafkaJSDeliveryTimeout'],
           ])
         } finally {

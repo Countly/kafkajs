@@ -177,6 +177,8 @@ it('enumerates every event order for both queue shapes', () => {
 const NODES = [{ id: 0, host: 'node0', port: 9092 }]
 /** The coordinators' own listener, so the leader's connections keep their generations. */
 const COORDINATOR = { id: 1, host: 'node0', port: 19092 }
+/** The discovery-only bootstrap connection is the leader node's first; leader numbering follows it. */
+const BOOTSTRAP_CONNECTIONS = 1
 /** Fake milliseconds per pump step: every timer of a row falls on a multiple of it. */
 const STEP = 50
 const BACKOFF = 100
@@ -253,7 +255,8 @@ const SHAPES = {
 /**
  * A retained schedule: the producer kind and profile, a script of commands and everything it must
  * leave behind, all of it literal. Wire rows are `[api, partition, producer id, epoch, sequence,
- * connection generation]` for Produce and `[api, ...]` for the control requests. Settlements are
+ * leader connection]` for Produce, numbered from 1 after the discovery-only bootstrap connection,
+ * and `[api, ...]` for the control requests. Settlements are
  * `[id, 'fulfilled', baseOffset]` or `[id, 'rejected', error name, outcome]`; logs are `[partition,
  * producer id, epoch, sequence, offset]`. A row of shape `inflight-and-queued` or `two-inflight`
  * is its events after the shape's prelude, then `finish` and, for a transaction, `end`.
@@ -794,7 +797,7 @@ class ProducerScheduleCase {
               Number(batch.producerId),
               batch.producerEpoch,
               batch.baseSequence,
-              record.generation,
+              record.generation - BOOTSTRAP_CONNECTIONS,
             ])
           )
         )
@@ -2926,7 +2929,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [1, 1],
+    expectedSockets: [2, 2],
   },
   {
     name: 'during encoder await under tv1',
@@ -2950,7 +2953,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [2, 2],
+    expectedSockets: [3, 3],
   },
   {
     name: 'during encoder await under tv2',
@@ -2974,7 +2977,7 @@ const FAULT_ROWS = [
     expectedLog: [],
     expectedNoops: [],
     expectedCommitted: [],
-    expectedSockets: [2, 2],
+    expectedSockets: [3, 3],
   },
   {
     name: 'after write before answer under default',
@@ -3373,7 +3376,7 @@ const FAULT_ROWS = [
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
     expectedBrokerOffsets: { 'input/0': '1' },
-    expectedSockets: [3, 3],
+    expectedSockets: [4, 4],
   },
   {
     name: 'unknown commit under tv2',
@@ -3403,7 +3406,7 @@ const FAULT_ROWS = [
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
     expectedBrokerOffsets: { 'input/0': '1' },
-    expectedSockets: [3, 3],
+    expectedSockets: [4, 4],
   },
 ]
 
@@ -3434,7 +3437,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [1, 2],
+    expectedSockets: [1, 3],
   },
   {
     name: 'a late 90 after the replacement connected under default',
@@ -3460,7 +3463,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [1, 2],
+    expectedSockets: [1, 3],
   },
   {
     name: 'a late 47 after the replacement connected under tv1',
@@ -3489,7 +3492,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [2, 4],
+    expectedSockets: [2, 5],
   },
   {
     name: 'a late 90 after the replacement connected under tv1',
@@ -3518,7 +3521,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [2, 4],
+    expectedSockets: [2, 5],
   },
   {
     name: 'a late 47 after the replacement connected under tv2',
@@ -3547,7 +3550,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [2, 4],
+    expectedSockets: [2, 5],
   },
   {
     name: 'a late 90 after the replacement connected under tv2',
@@ -3576,7 +3579,7 @@ const LATE_FENCE_ROWS = [
     expectedNoops: [],
     expectedCommitted: [[0, 1000, 0, 0, 0]],
     expectedPublished: [],
-    expectedSockets: [2, 4],
+    expectedSockets: [2, 5],
   },
 ]
 

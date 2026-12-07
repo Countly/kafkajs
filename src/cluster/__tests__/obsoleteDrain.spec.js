@@ -682,7 +682,7 @@ describe('a closed producer lifecycle and a leader hint', () => {
   })
 
   /**
-   * An offline cluster with its bootstrap broker built and t-0 cached at epoch 1.
+   * An offline cluster whose ordinary table holds node 0 and with t-0 cached at epoch 1.
    * @returns {Promise<{ cluster: Cluster, generation: Generation }>}
    */
   const lateCluster = async () => {
@@ -695,7 +695,7 @@ describe('a closed producer lifecycle and a leader hint', () => {
       allowAutoTopicCreation: false,
       metadataMaxAge: 1000,
     })
-    await cluster.brokerPool.bootstrap.replace(null)
+    cluster.brokerPool.publishOrdinary([{ nodeId: 0, host: 'seed', port: 9092, rack: null }])
     cluster.metadataCache.update(metadata())
     return { cluster, generation: new Generation() }
   }

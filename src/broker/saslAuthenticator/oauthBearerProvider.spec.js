@@ -477,7 +477,7 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       pool.findBroker = async () => {
         throw error
       }
-      pool.connect = async () => {}
+      pool.connectDiscovery = async () => down
       pool.rebootstrap = jest.fn(async () => {})
       return pool
     }

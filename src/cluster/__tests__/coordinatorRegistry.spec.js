@@ -393,6 +393,9 @@ describe('Cluster > CoordinatorRegistry', () => {
     const resolvingG = cluster.resolveCoordinator(leaseG)
     await holdG.arrived()
 
+    // The refresh must use node 1: the reversed order would pick connected node 3, whose only
+    // in-flight slot the held lookup occupies.
+    mockPeerOrder = (items) => items
     image = [1, 4]
     await cluster.refreshMetadata()
     expect(Object.keys(cluster.brokerPool.brokers)).toEqual(['1', '4'])
@@ -400,6 +403,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     const bindingG = await resolvingG
 
     // H's lookup is written after the rotation, on the new node 4.
+    mockPeerOrder = (items) => [...items].reverse()
     const leaseH = cluster.acquireCoordinatorLease({
       coordinatorType: COORDINATOR_TYPES.GROUP,
       key: GROUP_H,
