@@ -80,6 +80,9 @@ class Admission {
   #used = 0
   #debts = 0
   #waitingBytes = 0
+  #cancels = 0
+  /** @type {?Error} */
+  #lastCancel = null
   /** @type {Fifo<Waiter>} */
   #waiters = new Fifo()
   /** @type {?Map<Waiter, () => void>} lazily allocated only when a waiter carries an abort signal */
@@ -169,7 +172,17 @@ class Admission {
       )
     }
 
+    const cancels = this.#cancels
+    // An async hook runs application code as this promise is created, which may abort or cancel.
     return new Promise((resolve, reject) => {
+      if (abortSignal?.error != null) {
+        reject(abortSignal.error)
+        return
+      }
+      if (this.#cancels !== cancels) {
+        reject(this.#lastCancel)
+        return
+      }
       const waiter = { bytes, since: Date.now(), timer: null, resolve, reject }
       this.#waiters.push(waiter)
       this.#waitingBytes += bytes
@@ -221,6 +234,8 @@ class Admission {
    * @returns {void}
    */
   cancel(error) {
+    this.#cancels += 1
+    this.#lastCancel = error
     while (this.#waiters.size > 0) {
       const waiter = this.#waiters.shift()
       waiter.resolve = null
