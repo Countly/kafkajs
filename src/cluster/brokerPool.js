@@ -1276,7 +1276,9 @@ module.exports = class BrokerPool {
     let dispatched = false
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
-        // One attempt selects again, uncharged, when the line had no broker to send on for it.
+        // One attempt selects again once, uncharged, when the line had no broker to send on for it;
+        // a second such failure is a charged retry, so the backoff and the budget end the loop.
+        let reselects = 0
         for (;;) {
           if (!applicable()) return
           let broker
@@ -1327,7 +1329,10 @@ module.exports = class BrokerPool {
             fence?.check()
             if (guard?.()) return bail(e)
             if (!applicable() && !this.recoveredFailures.has(e)) return
-            if (MetadataRequests.isReselect(e)) continue
+            if (MetadataRequests.isReselect(e)) {
+              if (reselects++ === 0) continue
+              throw MetadataRequests.retry('No current broker can send metadata')
+            }
             if (
               MetadataRequests.isRetry(e) ||
               e.type === 'LEADER_NOT_AVAILABLE' ||
@@ -1386,12 +1391,14 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * The broker a Metadata request goes out on when it starts. The first broker one of its demands
-   * selected that is still current comes first: it connected and negotiated when selected, and
-   * reconnects on send if it must. Otherwise any connected ordinary broker, as the Java client's
-   * least loaded node, or the connected bootstrap broker while the ordinary table is empty. The
-   * bootstrap broker never serves once the table has a broker, and a broker that never connected
-   * is not chosen, since its request versions are unknown.
+   * The broker a Metadata request goes out on when it starts. A broker is eligible while it is not
+   * retired and no send of these demands failed on it; the one rule serves both choices, so a
+   * broker `findConnectedBroker` hands a demand is never refused here unless it was retired or
+   * failed since. The first eligible broker one of the demands selected comes first: it connected
+   * and negotiated when selected, and reconnects on send if it must. Otherwise any eligible
+   * connected ordinary broker, as the Java client's least loaded node, or the connected bootstrap
+   * broker while the ordinary table is empty. A broker that never connected is not chosen on the
+   * line's own, since its request versions are unknown.
    * @private
    * @param {Broker[]} preferred the brokers the request's demands selected, in arrival order
    * @param {Set<Broker>} avoided brokers a send of these demands already failed on
@@ -1401,10 +1408,7 @@ module.exports = class BrokerPool {
     const ordinary = values(this.brokers)
     const seed = this.seedBroker
     const eligible = (broker) =>
-      !broker.retired &&
-      !this.retiredBrokers.has(broker) &&
-      !avoided.has(broker) &&
-      (broker !== seed || ordinary.length === 0)
+      !broker.retired && !this.retiredBrokers.has(broker) && !avoided.has(broker)
     const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
     return (
       preferred.find(eligible) ??

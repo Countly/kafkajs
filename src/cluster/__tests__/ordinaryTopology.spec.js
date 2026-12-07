@@ -608,6 +608,72 @@ describe('Cluster > ordinary topology', () => {
     expect(sent.map(({ node }) => node)).toEqual([1, 1, 2])
   })
 
+  /**
+   * Wraps the pool's broker selection so a loop that never yields ends the test with an error
+   * instead of hanging it.
+   * @returns {{ calls: () => number }} the number of selections made
+   */
+  const capSelections = (pool, pick, limit = 20) => {
+    const original = pool.findConnectedBroker.bind(pool)
+    let calls = 0
+    jest.spyOn(pool, 'findConnectedBroker').mockImplementation(async (...args) => {
+      calls += 1
+      if (calls > limit) throw new Error('metadata selection did not end')
+      return pick ? pick() : original(...args)
+    })
+    return { calls: () => calls }
+  }
+
+  test('a connected bootstrap broker beside a table is accepted as the sender the pool handed back, and the refresh goes out on it', async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = { a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 } }
+    await cluster.connect()
+    const pool = cluster.brokerPool
+    const seed = pool.seedBroker
+    pool.topology.publish([row(1, 9092), row(2, 9093)], (endpoint) =>
+      pool.createOrdinaryBroker(endpoint)
+    )
+    expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    expect(seed.isConnected()).toBe(true)
+    expect(pool.metadataSender([seed], new Set())).toBe(seed)
+    const selections = capSelections(pool)
+    const before = metadataRequests(scripted).length
+
+    await pool.refreshMetadata(['a'])
+
+    expect(selections.calls()).toBe(1)
+    expect(metadataRequests(scripted)).toHaveLength(before + 1)
+  })
+
+  test.each([0, 1])(
+    'a refresh that no broker can send for selects once more uncharged, then spends a retry and ends (retries: %i)',
+    async (retries) => {
+      const { scripted, cluster, state } = open({ retries })
+      state.image = [row(1, 9092), row(2, 9093)]
+      state.topics = { a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 } }
+      await cluster.connect()
+      await cluster.refreshMetadata()
+      const pool = cluster.brokerPool
+      expect(Object.values(pool.brokers).some((broker) => broker.isConnected())).toBe(false)
+      const retired = { retired: true, isConnected: () => false, allowAutoTopicCreation: false }
+      const selections = capSelections(pool, () => retired)
+      const before = metadataRequests(scripted).length
+
+      const error = await pool.refreshMetadata(['a']).then(
+        () => null,
+        (rejected) => rejected
+      )
+
+      expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+      expect(error.retryCount).toBe(retries)
+      expect(error.cause).toBeInstanceOf(KafkaJSMetadataNotLoaded)
+      expect(error.cause.message).toBe('No current broker can send metadata')
+      expect(selections.calls()).toBe(2 * (retries + 1))
+      expect(metadataRequests(scripted)).toHaveLength(before)
+    }
+  )
+
   test.each([0, 1])(
     'an image that leader hints overtake twice spends one retry of its refresh (retries: %i)',
     async (retries) => {
@@ -733,6 +799,93 @@ describe('Cluster > ordinary topology', () => {
 
 describe('MetadataRequests', () => {
   afterEach(() => jest.useRealTimers())
+
+  const demandOf = (topics, broker, refusal = () => null) => ({
+    topics,
+    allowAutoTopicCreation: false,
+    broker,
+    refusal,
+  })
+
+  test('a request whose demands were all refused leaves no timer behind', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const replies = []
+    const broker = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            replies.push(resolve)
+          })
+      ),
+    }
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+    let refusal = null
+    const first = line.enroll(demandOf(['a'], broker))
+    const refused = line.enroll(demandOf(['b'], broker, () => refusal))
+    refusal = new Error('refused before its request started')
+
+    replies[0]({ brokers: [], topicMetadata: [] })
+    await first.answer
+    first.release()
+    await expect(refused.answer).rejects.toBe(refusal)
+    refused.release()
+
+    expect(broker.metadata).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+  })
+
+  test('a demand moved off a failed send takes its follow-up ahead of the other shapes and gets its earlier `sent` back', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const replies = []
+    const failures = []
+    const opening = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            replies.push(resolve)
+          })
+      ),
+    }
+    const failing = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve, reject) => {
+            failures.push(reject)
+          })
+      ),
+    }
+    const healthy = { metadata: jest.fn(() => new Promise(() => {})) }
+    const select = (preferred, avoided) => preferred.find((broker) => !avoided.has(broker)) ?? null
+    const line = new MetadataRequests({ revision: () => 0, select, bound: 5000 })
+    const [onFailing, moved, everything, later] = [
+      demandOf(['a'], failing),
+      demandOf(['b'], healthy),
+      demandOf(null, healthy),
+      demandOf(['c'], healthy),
+    ]
+
+    const opener = line.enroll(demandOf(['z'], opening))
+    const failed = line.enroll(onFailing)
+    line.enroll(moved)
+    line.enroll(everything)
+    replies[0]({ brokers: [], topicMetadata: [] })
+    await opener.answer
+    opener.release()
+    expect(failing.metadata).toHaveBeenCalledTimes(1)
+    line.enroll(later)
+    expect(line.pending.map(({ shape }) => shape)).toEqual(['all:false', 'named:false'])
+
+    failures[0](new Error('Connection lost'))
+    await expect(failed.answer).rejects.toThrow('Connection lost')
+    expect(moved.sent).toBeUndefined()
+    expect(line.pending.map(({ shape }) => shape)).toEqual(['named:false', 'all:false'])
+    failed.release()
+
+    expect(healthy.metadata).toHaveBeenCalledTimes(1)
+    expect([...healthy.metadata.mock.calls[0][0]].sort()).toEqual(['b', 'c'])
+  })
 
   test('a written request nobody waits for holds the line no longer than its bound from the send', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })

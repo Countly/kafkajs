@@ -18,7 +18,8 @@ const RESELECT = new WeakSet()
  * @property {boolean} allowAutoTopicCreation whether its named topics may be created
  * @property {import('../broker')} broker the broker it selected; a failed send there is its own
  * @property {() => Error|null} refusal why it no longer wants an answer; null while it does
- * @property {boolean} [sent] set by the line once a request carrying the demand went out
+ * @property {boolean} [sent] set by the line when a request carrying the demand starts, and
+ *   restored when that request fails before it was written and the demand goes to another one
  */
 
 /**
@@ -90,6 +91,8 @@ class Entry {
     this.round = null
     /** @type {Set<import('../broker')>|null} brokers a send failed on that the demand did not select */
     this.avoided = null
+    /** @type {boolean|undefined} the demand's `sent` before the request it waits on started */
+    this.sentBefore = undefined
     this.answer = new Promise((resolve, reject) => {
       this.resolve = resolve
       this.reject = reject
@@ -180,8 +183,9 @@ class MetadataRequests {
   }
 
   /**
-   * Puts an entry in the follow-up of its shape: a new follow-up goes last, or first for an entry
-   * whose request failed on another broker's account.
+   * Puts an entry in the follow-up of its shape: a new follow-up goes last. An entry whose request
+   * failed on another broker's account has waited longest, so its follow-up goes first, with the
+   * demands already in it, ahead of the follow-ups of other shapes.
    * @private
    * @param {Entry} entry
    * @param {boolean} first
@@ -190,8 +194,14 @@ class MetadataRequests {
   place(entry, first) {
     const { topics, allowAutoTopicCreation } = entry.demand
     const shape = `${topics ? 'named' : 'all'}:${Boolean(allowAutoTopicCreation)}`
-    let round = this.pending.find((pending) => pending.shape === shape)
-    if (!round) {
+    const at = this.pending.findIndex((pending) => pending.shape === shape)
+    let round = this.pending[at]
+    if (round) {
+      if (first && at > 0) {
+        this.pending.splice(at, 1)
+        this.pending.unshift(round)
+      }
+    } else {
       round = new Round(shape)
       if (first) this.pending.unshift(round)
       else this.pending.push(round)
@@ -271,7 +281,10 @@ class MetadataRequests {
       for (const broker of entry.avoided ?? []) avoided.add(broker)
     }
     round.entries = new Set(live)
-    if (live.length === 0) return false
+    if (live.length === 0) {
+      round.settled = true
+      return false
+    }
     const sender = this.select(
       live.map(({ demand }) => demand.broker),
       avoided
@@ -288,7 +301,10 @@ class MetadataRequests {
     this.current = round
     round.sender = sender
     round.startedAt = Date.now()
-    for (const { demand } of live) demand.sent = true
+    for (const entry of live) {
+      entry.sentBefore = entry.demand.sent
+      entry.demand.sent = true
+    }
     const named = round.shape.startsWith('named')
     const topics = named ? [...new Set(live.flatMap(({ demand }) => demand.topics))] : []
     const options = {
@@ -325,6 +341,7 @@ class MetadataRequests {
       for (const entry of round.entries) {
         if (entry.released || entry.demand.broker === round.sender) continue
         round.entries.delete(entry)
+        if (round.writtenAt === null) entry.demand.sent = entry.sentBefore
         entry.avoided ??= new Set()
         entry.avoided.add(round.sender)
         this.place(entry, true)
