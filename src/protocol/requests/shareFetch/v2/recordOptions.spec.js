@@ -58,12 +58,4 @@ describe('ShareFetch v2 Records options', () => {
     expect(c).not.toBe(a)
     expect(a.limit).toBe(5120)
   })
-
-  test('keeps the full-size turn out of the record decoder options', async () => {
-    const turn = { topic: 'some-topic-id', partition: 0 }
-    await codec.decode(bytes, { expansionTurn: turn })
-    const [first] = forwarded()
-    expect(first).not.toHaveProperty('expansionTurn')
-    expect(first.expansion.turn).toBe(turn)
-  })
 })

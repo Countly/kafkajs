@@ -2,6 +2,10 @@ const {
   batch,
   record,
 } = require('../../../protocol/requests/fetch/__tests__/fixtures/recordBatchBytes')
+const {
+  compressedBatch,
+} = require('../../../protocol/message/compression/fixtures/compressedBatch')
+const { gzipSync } = require('zlib')
 const { Schedule } = require('../../../../testHelpers/schedule')
 const {
   A,
@@ -2502,6 +2506,157 @@ describe('share node socket integration', () => {
       expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
         batchOf(0, 0, 0),
       ])
+    })
+  })
+
+  describe('an answer decoded in parts', () => {
+    // One 600-byte record per gzip batch; a part's budget fits one batch and half of another.
+    const BODY = record({ key: 'k', value: 'x'.repeat(600) }).length
+    const BUDGET = BODY + Math.floor(BODY / 2)
+    const LAPSED = 'Share fetch records lost their acquisition lock before they were decoded'
+
+    /**
+     * @param {number} count Batches, at offsets 0 to count - 1.
+     * @returns {Promise<string>} One records block of single-record gzip batches, in hex.
+     */
+    const gzipBlock = async (count) => {
+      const batches = []
+      for (let offset = 0; offset < count; offset++)
+        batches.push(
+          await compressedBatch({
+            codec: 'gzip',
+            records: 1,
+            baseOffset: BigInt(offset),
+            body: gzipSync(record({ key: 'k', value: 'x'.repeat(600) })),
+          })
+        )
+      return Buffer.concat(batches).toString('hex')
+    }
+
+    /**
+     * @param {object} [loop] More loop options.
+     * @returns {Promise<{m: object, log: object}>} A member wanting A0 whose answer is three
+     *   batches acquired as offsets 0 to 2, so each part decodes one batch.
+     */
+    const cutAnswer = async (loop = {}) => {
+      const log = keepLog()
+      h = await harness({ loop: { maxDecompressedBatchBytes: BUDGET, logger: log, ...loop } })
+      const [m] = h.members
+      m.want = [A0]
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 2)], records: await gzipBlock(3) }),
+        ]),
+      ])
+      return { m, log }
+    }
+
+    /**
+     * @param {object} m A member.
+     * @returns {Array<Array<string>>} Every settled outcome as [first, last, type, failure reason].
+     */
+    const outcomesOf = (m) =>
+      m.results.map(({ firstOffset, lastOffset, type, error }) => [
+        firstOffset,
+        lastOffset,
+        type,
+        error?.reason ?? null,
+      ])
+
+    test('lets go of each part before it decodes the next and fetches again only at the end', async () => {
+      const { m } = await cutAnswer()
+      const base = m.dispatch
+      const dispatched = []
+      const atDecode = []
+      m.dispatch = async (rows) => {
+        dispatched.push(...rows)
+        expect(fetchFrames(h)).toHaveLength(1)
+        await base(rows)
+      }
+      const decodePart = ShareFetchLoop.prototype.decodePart
+      jest.spyOn(ShareFetchLoop.prototype, 'decodePart').mockImplementation(function () {
+        atDecode.push(dispatched.map((row) => row.walk.deliver.records.length))
+        return decodePart.call(this)
+      })
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1', '2'])
+      expect(atDecode).toEqual([[0], [0, 0]])
+      expect(m.loop.remainder).toBeNull()
+      await m.loop.poll()
+      expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
+        batchOf(0, 0, 1),
+        batchOf(1, 1, 1),
+        batchOf(2, 2, 1),
+      ])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', null],
+        ['1', '1', 'accept', null],
+        ['2', '2', 'accept', null],
+      ])
+    })
+
+    test('drops a part whose lock lapsed before it was decoded, with one warning and no acknowledgement', async () => {
+      const { m, log } = await cutAnswer()
+      const base = m.dispatch
+      m.dispatch = async (rows) => {
+        await base(rows)
+        h.clock.time += 15000
+      }
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(log.lines.filter(({ level }) => level === 'warn')).toEqual([
+        {
+          level: 'warn',
+          message: LAPSED,
+          partitions: [{ topic: 'topic-a', partition: 0, firstOffset: '1', lastOffset: '2' }],
+        },
+      ])
+      expect(m.loop.remainder).toBeNull()
+      await m.loop.poll()
+      expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
+        batchOf(0, 0, 1),
+      ])
+      expect(outcomesOf(m)).toEqual([['0', '0', 'accept', null]])
+    })
+
+    test('releases the undecoded tail of a partition revoked during a part, as unstarted records', async () => {
+      const { m, log } = await cutAnswer()
+      m.want = [A0, A1]
+      const base = m.dispatch
+      m.dispatch = async (rows) => {
+        await base(rows)
+        m.want = [A1]
+      }
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(m.loop.remainder).toBeNull()
+      await m.loop.poll()
+      const [, second] = fetchFrames(h)
+      expect(
+        second.fields.topics[0].partitions.find(({ partitionIndex }) => partitionIndex === 0)
+          .acknowledgementBatches
+      ).toEqual([batchOf(0, 0, 1), batchOf(1, 2, 2)])
+      expect(second.fields.forgottenTopicsData).toEqual([{ topicId: A, partitions: [0] }])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', null],
+        ['1', '2', 'release', null],
+      ])
+      expect(log.lines.filter(({ level }) => level === 'warn')).toEqual([])
+    })
+
+    test('forgets the undecoded tail on a session reset without acknowledging it', async () => {
+      const { m } = await cutAnswer()
+      const base = m.dispatch
+      m.dispatch = async (rows) => {
+        await base(rows)
+        m.session.reset('session-not-found')
+      }
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(m.loop.remainder).toBeNull()
+      expect(m.loop.cohorts.size).toBe(0)
+      expect(m.resets.map(({ reason }) => reason)).toEqual(['session-not-found'])
+      expect(outcomesOf(m)).toEqual([['0', '0', 'accept', 'session-lost']])
     })
   })
 })

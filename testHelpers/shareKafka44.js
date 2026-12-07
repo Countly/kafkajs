@@ -428,8 +428,11 @@ const CLEANUP_MS = 40000
 class ShareKafka44Fixture {
   /**
    * @param {string} scenario lower-case kebab-case scenario name, part of every topic name
+   * @param {object} [options]
+   * @param {string} [options.evidence] the evidence file the rows go to; by default the Kafka 4.4
+   *   share file the scenario belongs to
    */
-  constructor(scenario) {
+  constructor(scenario, { evidence } = {}) {
     this.scenario = scenario
     this.nonce = secureRandom(4)
     this.tap = new ShareWireTap({ apiKeys: [...SHARE_API_KEYS, METADATA_API_KEY] })
@@ -437,7 +440,8 @@ class ShareKafka44Fixture {
     this.groups = []
     this.topics = []
     this.admin = null
-    this.evidence = scenario.startsWith('dlq-') ? 'share-dlq-kafka44' : 'share-kafka44'
+    this.evidence =
+      evidence ?? (scenario.startsWith('dlq-') ? 'share-dlq-kafka44' : 'share-kafka44')
     this.features = null
     this.cleanup = { groupsAbsent: false, topicsAbsent: false, adminDisconnected: false }
   }

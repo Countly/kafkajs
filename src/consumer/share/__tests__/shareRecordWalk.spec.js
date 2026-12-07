@@ -132,11 +132,11 @@ describe('deterministic acquired record walk', () => {
     expect(logger.error.mock.calls[0][1].error).toBe(error)
   })
   describe('a block the decompression budget ended', () => {
-    test('classifies through the last complete batch and releases the rest without an error', () => {
+    test('classifies through the last complete batch and keeps the rest undecoded, never released', () => {
       const logger = { warn: jest.fn(), error: jest.fn() }
       const output = ShareRecordWalk.walk(
         {
-          acquiredRecords: [range(10, 30)],
+          acquiredRecords: [range(10, 20, 2), range(21, 30, 3)],
           messages: [record(10), record(11)],
           deferred: true,
           nextBatchOffset: '14',
@@ -145,11 +145,12 @@ describe('deterministic acquired record walk', () => {
       )
       expect(output.deliver.records.map((e) => e.offset)).toEqual(['10', '11'])
       expect(output.gaps).toEqual([span(12, 13)])
-      expect(output.release).toEqual([span(14, 30)])
+      expect(output.release).toEqual([])
+      expect(output.undecoded).toEqual([range(14, 20, 2), range(21, 30, 3)])
       expect(logger.error).not.toHaveBeenCalled()
     })
 
-    test('releases every acquired offset when no batch was complete', () => {
+    test('keeps every acquired offset undecoded when no batch was complete', () => {
       const output = ShareRecordWalk.walk({
         acquiredRecords: [range(10, 30)],
         messages: [],
@@ -157,7 +158,25 @@ describe('deterministic acquired record walk', () => {
       })
       expect(output.deliver).toEqual(EMPTY_DELIVERY())
       expect(output.gaps).toEqual([])
-      expect(output.release).toEqual([span(10, 30)])
+      expect(output.release).toEqual([])
+      expect(output.undecoded).toEqual([range(10, 30)])
+    })
+
+    test('takes its own undecoded ranges as the acquisition of the next part', () => {
+      const first = ShareRecordWalk.walk({
+        acquiredRecords: [range(10, 30, 2)],
+        messages: [record(10)],
+        deferred: true,
+        nextBatchOffset: '11',
+      })
+      const next = ShareRecordWalk.walk({
+        acquiredRecords: first.undecoded,
+        messages: [record(11), record(12)],
+      })
+      expect(next.deliver.records.map((e) => e.offset)).toEqual(['11', '12'])
+      expect([...next.deliver.deliveryCounts]).toEqual([2, 2])
+      expect(next.gaps).toEqual([span(13, 30)])
+      expect(next).not.toHaveProperty('undecoded')
     })
   })
   test('earliest input row wins conflicting overlaps even when rows arrive unsorted', () => {
