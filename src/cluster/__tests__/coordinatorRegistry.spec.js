@@ -4655,6 +4655,42 @@ describe('Cluster > CoordinatorRegistry', () => {
     loose.release()
     tight.release()
   })
+
+  test('invalidating through a released lease or without a lease or binding changes nothing, and the live lease still invalidates', async () => {
+    const scripted = new ScriptedCluster({
+      schedule: new Schedule(),
+      nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+    })
+    scripted.answer('Metadata', () => ({
+      brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+      controllerId: 1,
+      topics: [],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+    const cluster = createTestCluster({ scripted, brokers: ['127.0.0.1:9092'] })
+    clusters.push(cluster)
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    const live = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const released = cluster.acquireCoordinatorLease({ key: GROUP_G })
+    const binding = await cluster.resolveCoordinator(live)
+    released.release()
+
+    expect(cluster.invalidateCoordinatorBinding(released, binding)).toBe(false)
+    expect(cluster.invalidateCoordinatorBinding(null, binding)).toBe(false)
+    expect(cluster.invalidateCoordinatorBinding(live, null)).toBe(false)
+    expect(cluster.invalidateCoordinatorBinding(live, undefined)).toBe(false)
+    expect(binding.active).toBe(true)
+    expect(cluster.coordinatorRegistry.currentBinding({ key: GROUP_G })).toBe(binding)
+
+    expect(cluster.invalidateCoordinatorBinding(live, binding)).toBe(true)
+    expect(cluster.coordinatorRegistry.currentBinding({ key: GROUP_G })).toBeNull()
+    live.release()
+  })
 })
 
 describe('Cluster > CoordinatorRegistry closing a transport', () => {

@@ -1989,10 +1989,9 @@ module.exports = class BrokerPool {
    * @param {Broker} broker
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] see `findBroker`
-   * @param {boolean} [options.retry=true] whether the pool owns retries for this connection
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, retry = true, preDialGuard, preDialCancel } = {}) {
+  async connectBroker(broker, { fence, preDialGuard, preDialCancel } = {}) {
     if (broker.isConnected()) {
       return
     }
@@ -2086,14 +2085,7 @@ module.exports = class BrokerPool {
       }
     }
 
-    if (retry) return this.retryFor(fence)(connect)
-    return connect(
-      (error) => {
-        throw error
-      },
-      0,
-      0
-    )
+    return this.retryFor(fence)(connect)
   }
 
   /**
