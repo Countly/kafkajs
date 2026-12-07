@@ -98,8 +98,8 @@ module.exports = {
 
 const telemetryAssert = require('node:assert/strict')
 const { Schedule: TelemetrySchedule } = require('./schedule')
+const { CLOCK_PATCH, harnessGuard } = require('./harnessGuard')
 const realHrtime = process.hrtime.bind(process)
-const CLOCK_PATCH = Symbol.for('kafkajs:test:telemetry-clock')
 
 /** @returns {bigint} real monotonic nanoseconds, independent of a round's patched bigint clock */
 const realMonotonicNs = () => {
@@ -737,6 +737,7 @@ class PublicTelemetryRound {
     this.core = { handlers: [], commits: [], leaves: [], losses: [], joins: [] }
     this.listener = (reason) => this.unhandled.push(reason)
     process.on('unhandledRejection', this.listener)
+    harnessGuard().track(this)
   }
 
   /**
@@ -2872,6 +2873,7 @@ class PublicTelemetryRound {
    * @returns {Promise<void>} @throws {Error} the first cleanup failure or deadline expiry
    */
   async dispose(timeout = 10000) {
+    harnessGuard().release(this)
     let failure = null
     const restore = (call) => {
       try {
