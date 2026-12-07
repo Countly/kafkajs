@@ -1147,8 +1147,10 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * One attempt of `discoverOnce` over the ordinary table: tries every broker in shuffled order
-   * and resolves with the first that connects.
+   * One attempt of `discoverOnce` over the ordinary table: tries the brokers in shuffled order and
+   * resolves with the first that connects. Only a connection failure moves on to the next broker,
+   * as the seed rotation does; any other failure (authentication, for one) is not one broker's
+   * alone, so it ends the attempt at once.
    * @private
    * @param {Function} bail the retrier's bail
    * @param {object} options
@@ -1186,11 +1188,12 @@ module.exports = class BrokerPool {
         failure = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
+        if (!isConnectionFailure(failure) && !isIllegalSaslState(failure)) break
       }
     }
     if (!failure) throw new KafkaJSConnectionError('No broker available, the table was emptied')
     try {
-      this.logger.error(`Failed to connect to any known broker: ${describeThrown(failure)}`, {
+      this.logger.error(`Failed to connect to a known broker: ${describeThrown(failure)}`, {
         retryCount,
         retryTime,
       })

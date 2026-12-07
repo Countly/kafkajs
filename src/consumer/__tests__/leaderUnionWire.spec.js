@@ -252,6 +252,20 @@ const drain = async () => {
 }
 
 /**
+ * @param {object} env the rig
+ * @param {number} from how many requests the wire had recorded before the step under test
+ * @returns {number[]} the distinct nodes asked since then
+ */
+const askedNodes = (env, from) => [
+  ...new Set(
+    env.wire
+      .requests()
+      .slice(from)
+      .map(({ node }) => node)
+  ),
+]
+
+/**
  * @param {{ state: string }} watched a watched promise
  * @returns {Promise<void>} resolves once it settled, after at most 50 turns of the event loop
  */
@@ -613,6 +627,7 @@ describe('leader union over the real transport', () => {
         { api: 'SaslAuthenticate' },
         { errorCode: 58, errorMessage: 'bad credentials', authBytes: null }
       )
+      const from = env.wire.requests().length
 
       const result = env.snapshot()
       await drain()
@@ -620,7 +635,7 @@ describe('leader union over the real transport', () => {
       expect(result.state).toBe('rejected')
       expect(result.value).toMatchObject({ name: 'KafkaJSSASLAuthenticationError' })
       expect(env.snapshots()).toEqual([])
-      expect(env.wire.requests().filter((r) => r.node === 1)).toEqual([])
+      expect(askedNodes(env, from)).toHaveLength(1)
       await env.finish()
     })
   })
@@ -766,6 +781,7 @@ describe('leader union over the real transport', () => {
         sasl: stage === 'auth',
         redial: REDIAL.includes(stage),
       })
+      const from = env.wire.requests().length
       const held = env.hold(stage)
       const result = env.snapshot()
       await held.arrived()
@@ -780,7 +796,7 @@ describe('leader union over the real transport', () => {
       await drain()
 
       expect(env.snapshots()).toHaveLength(stage === 'response' ? 1 : 0)
-      expect(env.wire.requests().filter((r) => r.node === 1)).toEqual([])
+      expect(askedNodes(env, from)).toHaveLength(1)
       await env.finish()
     })
 

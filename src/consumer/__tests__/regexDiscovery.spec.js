@@ -10,6 +10,7 @@ const { createPatternGroup } = require('./fixtures/patternGroup')
 const { Kafka, logLevel } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { metadataV13 } = require('../../../testHelpers/wire/expected')
+const { Schedule } = require('../../../testHelpers/schedule')
 const { lanes } = require('../../../testHelpers/lane')
 const {
   liveCase,
@@ -829,6 +830,82 @@ describe('a discovery read on a listed broker table with no connected broker', (
     expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
     expect(connectedIds()).toHaveLength(1)
     expect(connectedIds()).not.toContain('0')
+  })
+})
+
+describe('a discovery read on a listed broker table whose first dial fails authentication', () => {
+  const NODES = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+    { id: 2, host: 'node2', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(async () => {
+    const schedule = new Schedule()
+    scripted = createScriptedCluster({ nodes: NODES, schedule, profile: 'sasl' })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'refused-credentials',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      sasl: { mechanism: 'plain', username: 'u', password: 'p' },
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+    schedule.once(
+      { api: 'SaslAuthenticate' },
+      { errorCode: 58, errorMessage: 'bad credentials', authBytes: null }
+    )
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {number} the SaslAuthenticate requests written so far */
+  const authentications = () =>
+    scripted.requests().filter(({ api }) => api === 'SaslAuthenticate').length
+
+  test('a group read keeps the failure and dials no other broker', async () => {
+    const before = authentications()
+
+    await expect(
+      cluster.groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 5000,
+        guard: () => null,
+      })
+    ).rejects.toMatchObject({ name: 'KafkaJSSASLAuthenticationError' })
+
+    expect(authentications()).toBe(before + 1)
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+  })
+
+  test('a staged read keeps the failure and dials no other broker', async () => {
+    const before = authentications()
+
+    await expect(cluster.stageMetadata({ topics: [] })).rejects.toMatchObject({
+      name: 'KafkaJSSASLAuthenticationError',
+    })
+
+    expect(authentications()).toBe(before + 1)
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
   })
 })
 

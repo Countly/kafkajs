@@ -1652,7 +1652,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   `bootstrapResolveTimeout`. Now they wait for the bootstrap addresses to resolve, make one pass
   over the listed brokers in shuffled order (or over the next seed while none is listed) per
   attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
-  read also ends at the join deadline. *What to do:* nothing.
+  read also ends at the join deadline. Only a connection failure moves on to the next broker: an
+  authentication failure still ends the read at once with that error, as in kafkajs 2.2.4.
+  *What to do:* nothing.
 
 - **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
   its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata

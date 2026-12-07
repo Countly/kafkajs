@@ -10720,6 +10720,8 @@
         "src/consumer/__tests__/rebalanceProtocolSelection.spec.js \u203a Consumer > rebalance protocol selection throws naming every assigner and its protocols when the intersection is empty",
         "src/consumer/__tests__/recoverFromOffsetOutOfRange.spec.js \u203a Consumer > ConsumerGroup > recoverFromOffsetOutOfRange resets the offset when there is no preferred read replica",
         "src/consumer/__tests__/recoverFromOffsetOutOfRange.spec.js \u203a Consumer > ConsumerGroup > recoverFromOffsetOutOfRange retries from the leader when a preferred read replica is active (KIP-392)",
+        "src/consumer/__tests__/regexDiscovery.spec.js \u203a a discovery read on a listed broker table whose first dial fails authentication a group read keeps the failure and dials no other broker",
+        "src/consumer/__tests__/regexDiscovery.spec.js \u203a a discovery read on a listed broker table whose first dial fails authentication a staged read keeps the failure and dials no other broker",
         "src/consumer/__tests__/regexDiscovery.spec.js \u203a a discovery read on a listed broker table with no connected broker a group read skips the dead first broker instead of retrying it",
         "src/consumer/__tests__/regexDiscovery.spec.js \u203a a discovery read on a listed broker table with no connected broker a staged read skips the dead first broker instead of retrying it",
         "src/consumer/__tests__/regexDiscovery.spec.js \u203a a discovery read on an empty broker table whose first seed is down a group read rotates to the second seed instead of retrying the dead one",
