@@ -488,7 +488,7 @@ describe('Producer > the buffer > small views of large stores', () => {
     copies.note(record, 'value')
     expect(() => copies.copy()).not.toThrow()
     expect(record.value.buffer).not.toBe(store)
-    expect(() => record.value.at(Infinity)).toThrow(TypeError)
+    expect(() => record.value.at(Infinity)).toThrow(/detached|out-of-bounds/)
 
     const exposed = routingBuffer(owned)
     expect(exposed).not.toBe(owned)
