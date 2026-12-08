@@ -1271,15 +1271,24 @@ module.exports = class ConsumerGroupProtocol {
    * epoch and moves no state, except that a leave completes as it does without a coordinator.
    *
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractHeartbeatRequestManager.java
-   * @param {{ sendAllFields?: boolean, leaveEpoch?: number|null, guard?: () => Error|null,
-   *   onAccepted?: () => void, fenced?: boolean }} options `guard` is the caller's pre-write and
-   *   effect refusal; it never reaches the request. `onAccepted` runs once on an accepted success
-   *   that is not a leave. `fenced`: a leave `guard` refused also completes nothing
+   * @param {{ sendAllFields?: boolean, leaveEpoch?: number|null, leaveBinding?: object|null,
+   *   guard?: () => Error|null, onAccepted?: () => void, fenced?: boolean }} options `guard` is the
+   *   caller's pre-write and effect refusal; it never reaches the request. `leaveBinding`: the
+   *   binding a leave is sent on, never looked up again; without one the leave is not sent.
+   *   `onAccepted` runs once on an accepted success that is not a leave. `fenced`: a leave `guard`
+   *   refused also completes nothing
    * @returns {Promise<boolean>} true only for a success answered to the membership the member still
    *   holds (never for a leave); false when nothing was sent or the answer had no effect
    * @throws {Error} the classified error, for every path except a leave, whose errors are swallowed
    */
-  async sendHeartbeat({ sendAllFields = false, leaveEpoch = null, guard, onAccepted, fenced }) {
+  async sendHeartbeat({
+    sendAllFields = false,
+    leaveEpoch = null,
+    leaveBinding = null,
+    guard,
+    onAccepted,
+    fenced,
+  }) {
     const ownershipToken = this.ownership?.token()
     const membershipAtRequest = this.membershipRevision
     const current = () => membershipAtRequest === this.membershipRevision && !guard?.()
@@ -1292,7 +1301,6 @@ module.exports = class ConsumerGroupProtocol {
               ? (guard?.() ?? null)
               : assignmentChangedError()
         : guard
-    const leaveBinding = leaveEpoch != null ? this.coordinatorLookup.currentBinding : null
     const hasCoordinator =
       leaveEpoch != null ? Boolean(leaveBinding) : Boolean(this.coordinatorLookup.currentBinding)
 
@@ -2099,8 +2107,10 @@ module.exports = class ConsumerGroupProtocol {
    * @param {boolean} [leaveGroup] the caller's choice, `undefined` for the default
    * @param {import('./interface').ConsumerOperation} [operation] the close that owns this leave
    * @param {{ fenced?: boolean, lookUp?: boolean }} [options] `fenced`: once `operation` refuses,
-   *   the answer completes nothing. `lookUp`: a coordinator the membership has lost is looked up
-   *   once before the leave is sent (`findLeaveCoordinator`); the stop's leave asks for it
+   *   the answer completes nothing. `lookUp`: a coordinator the membership has no connected binding
+   *   for (`CoordinatorLookup#connectedBinding`) is looked up once before the leave is sent
+   *   (`findLeaveCoordinator`), and the leave goes out only on a connected binding; the stop's
+   *   leave asks for it
    * @returns {Promise<void>}
    */
   async sendLeaveHeartbeat(leaveGroup, operation, { fenced = false, lookUp = false } = {}) {
@@ -2124,7 +2134,8 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     this.immediatePending = true
-    if (lookUp && !this.coordinatorLookup.currentBinding) {
+    // A heartbeat lookup the stop cut short publishes its binding before the connection opens.
+    if (lookUp && !this.coordinatorLookup.connectedBinding) {
       await this.findLeaveCoordinator(operation)
     }
 
@@ -2134,6 +2145,9 @@ module.exports = class ConsumerGroupProtocol {
     await this.sendHeartbeat({
       sendAllFields: false,
       leaveEpoch: this.memberEpoch,
+      leaveBinding: lookUp
+        ? this.coordinatorLookup.connectedBinding
+        : this.coordinatorLookup.currentBinding,
       guard: operation?.guard,
       fenced,
     })

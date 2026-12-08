@@ -193,6 +193,20 @@ class CoordinatorLookup {
   }
 
   /**
+   * The current binding only while it can carry a request now: active, on a transport that is not
+   * retired, with an open connection, the test the registry uses to keep a binding. A lookup
+   * publishes its binding before the connection opens, and one the stop cut short may never open
+   * it, so a published binding alone does not mean the coordinator is reachable.
+   * @returns {object|null} the connected coordinator binding, or null
+   */
+  get connectedBinding() {
+    const binding = this.currentBinding
+    return binding?.active && !binding.transport.retired && binding.transport.broker.isConnected()
+      ? binding
+      : null
+  }
+
+  /**
    * Lazily acquires this membership's group coordinator lease when none is active.
    * Refuses once this membership owner has been released.
    * @returns {object} active `CoordinatorLease`

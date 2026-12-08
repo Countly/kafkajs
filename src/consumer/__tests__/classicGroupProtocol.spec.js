@@ -1034,6 +1034,68 @@ describe('Consumer > classic group protocol > a heartbeat that loses its coordin
     expect(protocol.memberId).toBeNull()
   })
 
+  /**
+   * A joined member whose heartbeat lost its coordinator, after which a later lookup published a
+   * binding on `next`, as a heartbeat lookup the stop cut short does before its connection opens.
+   * @param {{ isConnected: () => boolean }} next the broker the later lookup found
+   */
+  const republishedAfterLoss = async (next) => {
+    const lost = {
+      heartbeat: jest.fn(async () =>
+        Promise.reject(new KafkaJSConnectionError('Connection error: read ECONNRESET'))
+      ),
+      isConnected: () => true,
+    }
+    const found = [lost, next]
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => found.shift() ?? next),
+    })
+    const protocol = buildProtocol({ cluster })
+    await protocol.connect()
+    Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
+    await expect(protocol.heartbeat({ interval: 0 })).rejects.toThrow(KafkaJSConnectionError)
+    expect(protocol.coordinatorUnknown).toBe(true)
+    await protocol.coordinatorLookup.resolve()
+    expect(protocol.coordinatorLookup.currentBinding.transport.broker).toBe(next)
+    return { protocol, cluster }
+  }
+
+  it('sends no leave, and looks for no coordinator, while the binding published after its heartbeat lost the coordinator has no open connection', async () => {
+    const unopened = { leaveGroup: jest.fn(async () => {}), isConnected: () => false }
+    const { protocol, cluster } = await republishedAfterLoss(unopened)
+    const debug = jest.spyOn(protocol.logger, 'debug')
+
+    await protocol.leave()
+
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(unopened.leaveGroup).not.toHaveBeenCalled()
+    expect(debug).toHaveBeenCalledWith(
+      'Leaving without a LeaveGroup: no coordinator is known',
+      expect.any(Object)
+    )
+    expect(protocol.memberId).toBeNull()
+  })
+
+  it('leaves on the binding found again after its heartbeat lost the coordinator once its connection is open, without another lookup', async () => {
+    const opened = { leaveGroup: jest.fn(async () => {}), isConnected: jest.fn(() => true) }
+    const { protocol, cluster } = await republishedAfterLoss(opened)
+    const found = protocol.coordinatorLookup.currentBinding
+    // Open when the leave checks it, closed after: a send without that binding would look again.
+    opened.isConnected.mockReturnValueOnce(true).mockReturnValue(false)
+    const sends = jest.spyOn(cluster, 'sendToCoordinator')
+
+    await protocol.leave()
+
+    expect(sends).toHaveBeenCalledTimes(1)
+    expect(sends.mock.calls[0][2].binding).toBe(found)
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(opened.leaveGroup).toHaveBeenCalledTimes(1)
+    expect(opened.leaveGroup).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: 'seam-group', memberId: 'seam-member' })
+    )
+    expect(protocol.memberId).toBeNull()
+  })
+
   it('sends its leave to a coordinator it looks up again when the cached one was retired', async () => {
     const old = { retired: true, leaveGroup: jest.fn(async () => {}), isConnected: () => true }
     const current = { leaveGroup: jest.fn(async () => {}), isConnected: () => true }
