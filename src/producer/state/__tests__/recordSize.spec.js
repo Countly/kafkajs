@@ -476,7 +476,7 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.value.buffer.byteLength).toBe(6)
   })
 
-  test('an owned view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
+  test('a view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
     const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
     const view = new Uint8Array(store, 20000, 1)
     Object.setPrototypeOf(view, Buffer.prototype)
@@ -1268,6 +1268,30 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await sent
 
     expect(seen).toEqual([{ value: 'v', routing: 'eu-1' }])
+    await producer.disconnect()
+  })
+
+  test('a custom partitioner that replaces a field of its record changes neither the bytes sent nor the charge', async () => {
+    const { producer, admission, written, release } = await heldProducer({
+      createPartitioner:
+        () =>
+        ({ message }) => {
+          Reflect.set(message, 'value', Buffer.alloc(4096, 'r'))
+          return 0
+        },
+    })
+    const expectedCharge = chargeOf(
+      [{ topic: TOPIC, messages: [{ value: 'before' }] }],
+      admission.capacity
+    ).total
+
+    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'before' }] }))
+    await flushAll()
+    expect(admission.reserved).toBe(expectedCharge)
+    await release()
+
+    expect(sent.state).toBe('fulfilled')
+    expect(String(written[0].messages[0].value)).toBe('before')
     await producer.disconnect()
   })
 })

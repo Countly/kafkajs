@@ -98,7 +98,7 @@ const detachedBuffer = () => {
   return view
 }
 
-/** Permanently detached sentinel replacing unowned views already unreadable at capture or join. */
+/** Permanently detached sentinel replacing views already unreadable at capture or join. */
 const REVOKED_BUFFER = detachedBuffer()
 
 /**
