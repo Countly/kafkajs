@@ -1,16 +1,20 @@
 const { KafkaJSInvalidFrameError } = require('../errors')
 
-/**
- * The first allocation of the buffer a frame spanning several chunks is assembled in, in bytes.
- */
-const INITIAL_CAPACITY = 64 * 1024
+/** A frame of at most this many bytes that spans chunks is assembled in one buffer of its size. */
+const SMALL_FRAME = 64 * 1024
+
+/** The size of the staging blocks small pieces of a larger frame are copied into. */
+const STAGING_SIZE = 16 * 1024
+
+/** The smallest piece of a chunk kept by reference instead of copied. */
+const KEEP_MIN = 4 * 1024
+
+/** The stores kept pieces may keep alive beyond twice their bytes: one socket read slab. */
+const PIN_ALLOWANCE = 64 * 1024
 
 const LENGTH_PREFIX_SIZE = 4
 
-/** Detaches an `ArrayBuffer`, freeing its memory at once; absent where the runtime disables it. */
-const { transfer } = ArrayBuffer.prototype
-
-/** Node's own copy, called on chunks so a chunk's own `copy` never sees the frame's store. */
+/** Node's own copy, called on chunks so a chunk's own `copy` is never used. */
 const { copy } = Buffer.prototype
 
 /** The four size bytes of an HTTP response (`HTTP`) read as a signed int32. */
@@ -33,15 +37,143 @@ const looksLike = (prefix) => {
 }
 
 /**
+ * Holds the bytes received of a large frame before its body is allocated, in order, without a
+ * buffer of the frame's size. A piece of at least 4 KiB is kept by reference while the stores the
+ * kept pieces keep alive stay within 64 KiB plus twice their bytes; any other piece is copied into
+ * 16 KiB staging blocks. So it holds at most 80 KiB plus twice its bytes, and at most two objects
+ * per kept piece plus one per staging block, however small the pieces.
+ */
+class Gathering {
+  constructor() {
+    /** @type {Buffer[]} the pieces and staged runs, in order */
+    this.parts = []
+    this.clear()
+  }
+
+  /**
+   * Drops every piece and staging block.
+   * @returns {void}
+   */
+  clear() {
+    this.parts.length = 0
+    this.kept = 0
+    this.pinned = 0
+    this.lastStore = null
+    this.staging = null
+    this.stagedFrom = 0
+    this.stagedTo = 0
+    this.stagingBytes = 0
+  }
+
+  /** @returns {number} the bytes of the stores kept alive and the staging blocks allocated */
+  get held() {
+    return this.pinned + this.stagingBytes
+  }
+
+  /**
+   * Adds the bytes of `chunk` from `start` to `end`.
+   * @param {Buffer} chunk
+   * @param {number} start
+   * @param {number} end
+   * @returns {number} the bytes copied: none for a piece kept by reference
+   */
+  add(chunk, start, end) {
+    const taken = end - start
+    if (taken >= KEEP_MIN && this.canKeep(chunk.buffer, taken)) {
+      this.closeRun()
+      if (chunk.buffer !== this.lastStore) {
+        this.pinned += chunk.buffer.byteLength
+        this.lastStore = chunk.buffer
+      }
+      this.kept += taken
+      this.parts.push(chunk.subarray(start, end))
+      return 0
+    }
+
+    this.stage(chunk, start, end)
+    return taken
+  }
+
+  /**
+   * @private
+   * @param {ArrayBuffer} store
+   * @param {number} taken
+   * @returns {boolean} whether keeping `taken` bytes of `store` stays within the bound
+   */
+  canKeep(store, taken) {
+    return (
+      store === this.lastStore ||
+      this.pinned + store.byteLength <= PIN_ALLOWANCE + 2 * (this.kept + taken)
+    )
+  }
+
+  /**
+   * Copies the bytes into the staging block, starting a new one when it is full.
+   * @private
+   * @param {Buffer} chunk
+   * @param {number} start
+   * @param {number} end
+   * @returns {void}
+   */
+  stage(chunk, start, end) {
+    while (start < end) {
+      if (this.staging === null || this.stagedTo === STAGING_SIZE) {
+        this.closeRun()
+        this.staging = Buffer.allocUnsafeSlow(STAGING_SIZE)
+        this.stagingBytes += STAGING_SIZE
+        this.stagedFrom = this.stagedTo = 0
+      }
+      const count = Math.min(end - start, STAGING_SIZE - this.stagedTo)
+      copy.call(chunk, this.staging, this.stagedTo, start, start + count)
+      this.stagedTo += count
+      start += count
+    }
+  }
+
+  /**
+   * Lists the bytes staged since the last listed run, so a kept piece after them stays in order.
+   * @private
+   * @returns {void}
+   */
+  closeRun() {
+    if (this.stagedTo > this.stagedFrom) {
+      this.parts.push(this.staging.subarray(this.stagedFrom, this.stagedTo))
+      this.stagedFrom = this.stagedTo
+    }
+  }
+
+  /**
+   * Copies every byte held, in order, to the start of `target`, then drops them.
+   * @param {Buffer} target large enough for every byte held
+   * @returns {number} the bytes copied
+   */
+  moveTo(target) {
+    this.closeRun()
+    let at = 0
+    for (const part of this.parts) {
+      at += copy.call(part, target, at)
+    }
+    this.clear()
+    return at
+  }
+}
+
+/**
  * Splits a byte stream into Kafka response frames and validates each one before it waits for or
  * allocates its body. One per connection; `reset()` on every connect and every close.
  *
  * A frame is a 4-byte signed length, then that many bytes whose first four are the correlation id
  * of the request it answers. A frame that arrives whole inside one chunk is delivered as a
- * `subarray` of it, with no copy. A frame that spans chunks is assembled in one buffer that starts
- * at `min(size, 64 KiB)` (or the first chunk, when larger) and doubles up to `size`, so its
- * capacity never exceeds `size` or `max(64 KiB, 2 × bytes received)`, and the bytes copied in total
- * stay below three times `size`. A peer that announces 100 MiB and sends one byte holds 64 KiB.
+ * `subarray` of it, with no copy. A frame of at most 64 KiB that spans chunks is assembled in one
+ * buffer of its size. A larger one is held in a `Gathering` until half of it has arrived; then its
+ * body is allocated once, at its size, the bytes held are copied in, and the rest is copied in as
+ * it arrives. So a frame in progress holds at most 80 KiB plus twice the bytes received, and a
+ * peer that announces 100 MiB and sends one byte holds one 16 KiB staging block. The one
+ * exception is the moment the body is allocated: the pieces and the new body then exist together,
+ * up to about twice the frame's size, until the copy ends and the pieces are dropped. A byte staged
+ * before the body exists is copied twice, every other byte once, so at most 1.5 times the frame.
+ * No store is ever detached: on Node 26 detaching any `ArrayBuffer` invalidates V8's
+ * `ArrayBufferDetaching` protector and slows typed-array code in the whole process.
  */
 class FrameBuffer {
   /**
@@ -60,7 +192,9 @@ class FrameBuffer {
     this.onFrame = onFrame
     this.minBodyOf = minBodyOf
     this.broker = broker
+    /** The four bytes being read across chunks: a frame's size, then its correlation id. */
     this.prefix = Buffer.alloc(LENGTH_PREFIX_SIZE)
+    this.gathering = new Gathering()
     this.copied = 0
     this.reset()
   }
@@ -73,6 +207,7 @@ class FrameBuffer {
     this.prefixLength = 0
     this.size = -1
     this.body = null
+    this.gathering.clear()
     this.received = 0
     this.headerChecked = false
     this.copied = 0
@@ -80,13 +215,14 @@ class FrameBuffer {
 
   /**
    * What the buffer holds and has moved, for diagnostics: the bytes of the frame in progress, the
-   * capacity of the buffer it is assembled in, and the bytes copied since the last reset.
+   * bytes of storage it holds (its body, or the stores and staging blocks of its `Gathering`), and
+   * the bytes copied since the last reset.
    * @returns {{ received: number, capacity: number, copied: number }}
    */
   get usage() {
     return {
       received: this.received,
-      capacity: this.body === null ? 0 : this.body.length,
+      capacity: this.body === null ? this.gathering.held : this.body.length,
       copied: this.copied,
     }
   }
@@ -183,8 +319,9 @@ class FrameBuffer {
   }
 
   /**
-   * Copies what the chunk holds of the frame in progress into its buffer, and delivers the frame
-   * when that completes it.
+   * Takes what the chunk holds of the frame in progress: into its body once that is allocated,
+   * else into the `Gathering`. Allocates the body, at the frame's size, when the frame is small or
+   * half of it has arrived, and delivers the frame when this completes it.
    * @private
    * @param {Buffer} chunk
    * @param {number} offset
@@ -192,14 +329,28 @@ class FrameBuffer {
    */
   accumulate(chunk, offset) {
     const taken = Math.min(this.size - this.received, chunk.length - offset)
-    this.grow(this.received + taken, taken)
-    copy.call(chunk, this.body, this.received, offset, offset + taken)
-    this.received += taken
-    this.copied += taken
-
-    if (!this.headerChecked && this.received >= 4) {
-      this.checkHeader(this.body.readInt32BE(0))
+    const end = offset + taken
+    if (!this.headerChecked) {
+      this.takeCorrelationId(chunk, offset, end)
     }
+
+    if (
+      this.body === null &&
+      (this.size <= SMALL_FRAME || 2 * (this.received + taken) >= this.size)
+    ) {
+      this.body = Buffer.allocUnsafe(this.size)
+      if (this.received > 0) {
+        this.copied += this.gathering.moveTo(this.body)
+      }
+    }
+
+    if (this.body === null) {
+      this.copied += this.gathering.add(chunk, offset, end)
+    } else {
+      copy.call(chunk, this.body, this.received, offset, end)
+      this.copied += taken
+    }
+    this.received += taken
 
     if (this.received === this.size) {
       const body = this.body
@@ -207,41 +358,24 @@ class FrameBuffer {
       this.deliver(body)
     }
 
-    return offset + taken
+    return end
   }
 
   /**
-   * Makes the buffer hold `needed` bytes: allocated on first use, and replaced by one twice as
-   * large (up to `size`) when it is too small. A buffer that can still grow owns its store (never a
-   * slice of Node's pool), and when outgrown it is released at once by detaching it, so the growth
-   * of a large frame does not leave external memory for V8 to count until a collection: that count
-   * starts full (mark-compact) collections when it passes V8's limit. A buffer of the full `size`
-   * never grows, is allocated as any Buffer and is never detached.
+   * Collects the correlation id's bytes in `prefix`, and checks the header once all four are in.
    * @private
-   * @param {number} needed
-   * @param {number} first the bytes of the chunk, which size the first allocation when large
+   * @param {Buffer} chunk
+   * @param {number} offset
+   * @param {number} end
+   * @throws {KafkaJSInvalidFrameError} from `checkHeader`
    */
-  grow(needed, first) {
-    if (this.body === null) {
-      this.body = this.allocate(Math.max(INITIAL_CAPACITY, first))
-    } else if (needed > this.body.length) {
-      const outgrown = this.body
-      this.body = this.allocate(Math.max(outgrown.length * 2, needed))
-      copy.call(outgrown, this.body, 0, 0, this.received)
-      this.copied += this.received
-      if (transfer !== undefined) {
-        transfer.call(outgrown.buffer, 0)
-      }
+  takeCorrelationId(chunk, offset, end) {
+    const count = Math.min(LENGTH_PREFIX_SIZE - this.prefixLength, end - offset)
+    copy.call(chunk, this.prefix, this.prefixLength, offset, offset + count)
+    this.prefixLength += count
+    if (this.prefixLength === LENGTH_PREFIX_SIZE) {
+      this.checkHeader(this.prefix.readInt32BE(0))
     }
-  }
-
-  /**
-   * @private
-   * @param {number} capacity wanted, capped at `size`
-   * @returns {Buffer} a store of its own when it can still grow, any Buffer when it is final
-   */
-  allocate(capacity) {
-    return capacity >= this.size ? Buffer.allocUnsafe(this.size) : Buffer.allocUnsafeSlow(capacity)
   }
 
   /**
@@ -265,7 +399,8 @@ class FrameBuffer {
 
   /**
    * Ends the frame in progress: forgets its size, body and prefix bytes, and keeps the cumulative
-   * copy counter, which only `reset()` clears.
+   * copy counter, which only `reset()` clears. The `Gathering` is already empty: the body is
+   * allocated before the last byte arrives.
    * @private
    * @returns {void}
    */

@@ -1,7 +1,56 @@
 const CoordinatorLookup = require('../coordinatorLookup')
 const { KafkaJSConnectionError } = require('../../errors')
 
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
+
 const { adaptWaiterFence } = CoordinatorLookup
+
+describe('Consumer > coordinator lookup > the connected binding', () => {
+  const lookupOn = (binding) => {
+    const lease = { active: true, binding }
+    const cluster = { acquireCoordinatorLease: () => lease }
+    const lookup = new CoordinatorLookup({ cluster, groupId: 'g' })
+    lookup.ensureLease()
+    return lookup
+  }
+  const bindingOn = ({ active = true, retired = false, connected = true } = {}) => ({
+    active,
+    transport: { retired, broker: { isConnected: () => connected } },
+  })
+
+  test('there is no connected binding before the lease holds one', () => {
+    expect(lookupOn(null).connectedBinding).toBeNull()
+    expect(new CoordinatorLookup({ cluster: {}, groupId: 'g' }).connectedBinding).toBeNull()
+  })
+
+  test('an inactive binding is not connected', () => {
+    expect(lookupOn(bindingOn({ active: false })).connectedBinding).toBeNull()
+  })
+
+  test('a binding on a retired transport is not connected', () => {
+    expect(lookupOn(bindingOn({ retired: true })).connectedBinding).toBeNull()
+  })
+
+  test('a binding whose connection is closed is not connected', () => {
+    expect(lookupOn(bindingOn({ connected: false })).connectedBinding).toBeNull()
+  })
+
+  test('an active binding on a live transport with an open connection is returned', () => {
+    const binding = bindingOn()
+    expect(lookupOn(binding).connectedBinding).toBe(binding)
+  })
+
+  test('a binding on a retired fake broker is not connected', async () => {
+    const broker = { retired: false, isConnected: () => true }
+    const cluster = withGroupCoordinator({}, broker)
+    const lookup = new CoordinatorLookup({ cluster, groupId: 'g' })
+    const binding = await cluster.resolveCoordinator(lookup.ensureLease())
+
+    expect(lookup.connectedBinding).toBe(binding)
+    broker.retired = true
+    expect(lookup.connectedBinding).toBeNull()
+  })
+})
 
 describe('Consumer > coordinator lookup > the fence of one waiter', () => {
   test('a signal that is already aborted closes the fence with the abort reason', () => {

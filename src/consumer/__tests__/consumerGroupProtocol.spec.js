@@ -2938,6 +2938,53 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(h.logged.warn).toHaveBeenCalledTimes(1)
     })
 
+    /**
+     * A joined member on a stopped manager whose binding was published on `unopened` and never
+     * connected, as a heartbeat lookup the stop cut short leaves it.
+     * @returns {Promise<{ h: object, unopened: object, before: number }>}
+     */
+    const unopenedBindingAtStop = async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      const unopened = {
+        consumerGroupHeartbeat: jest.fn(async () => heartbeatResponse({ memberEpoch: -1 })),
+        isConnected: () => false,
+      }
+      h.cluster.dropCoordinatorBindings()
+      h.cluster.findGroupCoordinator.mockResolvedValueOnce(unopened)
+      await h.protocol.coordinatorLookup.resolve()
+      expect(h.protocol.coordinatorLookup.currentBinding.transport.broker).toBe(unopened)
+      h.cluster.findGroupCoordinator.mockClear()
+      return { h, unopened, before: h.sent.length }
+    }
+
+    it('looks the coordinator up once and leaves on the binding it finds when the binding the stop finds has no open connection', async () => {
+      const { h, unopened, before } = await unopenedBindingAtStop()
+
+      await h.protocol.leave()
+
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(unopened.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.sent).toHaveLength(before + 1)
+      expect(h.sent.at(-1).memberEpoch).toEqual(-1)
+      expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.logged.warn).not.toHaveBeenCalled()
+    })
+
+    it('sends no leave on a binding with no open connection when the stop finds no coordinator', async () => {
+      const { h, unopened, before } = await unopenedBindingAtStop()
+      h.cluster.findGroupCoordinator.mockRejectedValue(new KafkaJSConnectionError('nope'))
+
+      await expect(h.protocol.leave()).resolves.toBeUndefined()
+
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(unopened.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.sent).toHaveLength(before)
+      expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+    })
+
     it('writes the leave only after the calls in flight at its lookup have settled', async () => {
       const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
       await await startStep(h)

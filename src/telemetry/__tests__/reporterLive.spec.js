@@ -11,6 +11,9 @@ const {
   withTelemetryResource,
   verifyMetricWindows,
 } = require('../../../testHelpers/telemetryFixtures')
+const { matchWireRequests } = require('../../../testHelpers/telemetryJoin')
+const { newestVersionsFromCapture } = require('../../../testHelpers/brokerCapture')
+const { requests: codecs } = require('../../../src/protocol/requests')
 const pkg = require('../../../package.json')
 
 // Gated: it needs the broker telemetry fixture (docker-compose.telemetry.yml for the configured
@@ -275,39 +278,70 @@ const nodeGauges = (decoded, kind) => {
  * Joins each ordinary REQUEST event exactly once to this owner's captured socket request.
  * Only the admin's topology-installing discovery binds nodes in this connect-only scenario.
  * @param {object} observer socket observer for one client
- * @param {object[]} events ordinary REQUEST payloads captured before connect
+ * @param {object[]} events ordinary REQUEST payloads in observed order, each with `observedAt`
  * @param {number} knownAfter Metadata response time, or Infinity for bootstrap-only clients
  * @returns {object[]} complete normal observation ledger including bootstrap requests
  */
 const joinNormal = (observer, events, knownAfter) => {
   const wire = observer.normalRequests()
-  const used = new Set()
-  const joined = events.map((event) => {
-    const node = NODE_OF_PORT[Number(event.broker.split(':').pop())]
-    const found = wire.filter(
-      (w) =>
-        !used.has(w.requestKey) &&
-        w.node === node &&
-        w.correlation === event.correlationId &&
-        w.apiKey === event.apiKey &&
-        w.apiVersion === event.apiVersion &&
-        w.clientId === event.clientId
-    )
-    expect(found).toHaveLength(1)
-    const [request] = found
-    used.add(request.requestKey)
-    return {
-      ...event,
-      requestKey: request.requestKey,
-      node,
-      socketId: request.socketId,
-      writeAt: request.writeAt,
-      responseAt: request.response.responseAt,
-      knownNode: request.writeAt > knownAfter,
-    }
+  const requests = matchWireRequests({
+    wire,
+    connects: observer.normalConnects(),
+    events,
+    nodeOf: (event) => NODE_OF_PORT[Number(event.broker.split(':').pop())],
   })
-  expect(used.size).toBe(wire.length)
-  return joined.sort((a, b) => a.responseAt - b.responseAt)
+  expect(requests).toHaveLength(wire.length)
+  return events
+    .map((event, i) => ({
+      ...event,
+      requestKey: requests[i].requestKey,
+      node: requests[i].node,
+      socketId: requests[i].socketId,
+      writeAt: requests[i].writeAt,
+      responseAt: requests[i].response.responseAt,
+      knownNode: requests[i].writeAt > knownAfter,
+    }))
+    .sort((a, b) => a.responseAt - b.responseAt)
+}
+
+/**
+ * The ApiVersions exchange a fresh socket makes on this broker line, from its recorded capture:
+ * the client's newest version first and, when the line does not serve it, one UNSUPPORTED_VERSION
+ * (35) answer and a retry at the newest common version.
+ * @param {string} line broker line under test
+ * @returns {number[][]} `[apiVersion, errorCode]` per ApiVersions request, in order
+ */
+const apiVersionsExchange = (line) => {
+  const newest = Math.max(...codecs.ApiVersions.versions.map(Number))
+  const { ApiVersions: common } = newestVersionsFromCapture(line, ['ApiVersions'])
+  return common === newest
+    ? [[newest, 0]]
+    : [
+        [newest, 35],
+        [common, 0],
+      ]
+}
+
+/**
+ * Proves the admin's bootstrap socket only discovers: the line's ApiVersions exchange, then
+ * Metadata, then closed before any other socket to the same node connected.
+ * @param {object} observer socket observer of the admin
+ * @param {string} line broker line under test
+ * @returns {void}
+ */
+const expectDiscoveryOnlyBootstrap = (observer, line) => {
+  const bootstrap = observer.socketOwnership().find((s) => s.foregroundBootstrap)
+  const requests = observer.normalRequests().filter((r) => r.socketId === bootstrap.id)
+  const exchange = apiVersionsExchange(line)
+  expect(requests.map((r) => r.apiKey)).toEqual([...exchange.map(() => 18), 3])
+  expect(requests.slice(0, -1).map((r) => [r.apiVersion, r.response.errorCode])).toEqual(exchange)
+  const closedAt = observer.closedAt(bootstrap.id)
+  expect(closedAt).toBeGreaterThanOrEqual(requests.at(-1).response.responseAt)
+  const peers = observer
+    .normalConnects()
+    .filter((c) => c.node === bootstrap.node && c.socketId !== bootstrap.id)
+  expect(peers.length).toBeGreaterThan(0)
+  expect(peers.every((c) => c.at >= closedAt)).toBe(true)
 }
 
 live(
@@ -350,7 +384,7 @@ live(
       for (const kind of KINDS)
         cleanup.defer(
           clients[kind].on(clients[kind].events.REQUEST, (event) =>
-            events[kind].push(event.payload)
+            events[kind].push({ ...event.payload, observedAt: clock.now() })
           )
         )
       const entries = {
@@ -511,6 +545,7 @@ live(
           )
           if (kind !== 'admin')
             expect(normal.every((r) => [17, 18, 36].includes(r.apiKey))).toBe(true)
+          else expectDiscoveryOnlyBootstrap(observer, line)
           const arithmetic = verifyMetricWindows({
             kind,
             samples: decoded,

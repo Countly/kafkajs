@@ -259,7 +259,6 @@ describeApiIdentity('Broker > ApiVersions identity (live)', () => {
       await cluster.connect()
       await cluster.refreshMetadata()
       const { intended, actual } = nodesOutside(route.sent)
-      const seed = cluster.brokerPool.seedBroker
       // The client keeps the right node id and the right address, and reaches the wrong broker.
       route.routes.set(endpointOf(intended), { host: actual.host, port: actual.port })
 
@@ -275,7 +274,9 @@ describeApiIdentity('Broker > ApiVersions identity (live)', () => {
         // The broker that was reached is not node `intended`, so it refuses what the request names.
         expect(attempt).toMatchObject({ type: 'REBOOTSTRAP_REQUIRED', code: 129 })
         expect(events).toEqual([{ reason: 'required' }])
-        expect(cluster.brokerPool.seedBroker).not.toBe(seed)
+        // The recovery dropped every known broker and built a new bootstrap broker.
+        expect(cluster.brokerPool.brokers).toEqual({})
+        expect(cluster.brokerPool.seedBroker).toBeDefined()
       } else {
         // A broker below 4.4 never reads the identity; it completes at v4 with the wrong broker.
         expect(attempt.versions[18].maxVersion).toBe(4)

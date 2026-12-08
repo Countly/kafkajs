@@ -8,7 +8,7 @@ describe('Bounded obsolete connections', () => {
   it.each(['seed', 'rebootstrap', 'refresh', 'hint'])(
     '%s recovery completes before an unanswered drain and fences old references',
     async (path) => {
-      const h = await createBoundHarness({ target: path === 'seed' ? 0 : 1 })
+      const h = await createBoundHarness(path === 'seed' ? { target: 0, bootstrap: true } : {})
       const { old, connection, socket, queue } = h
       try {
         const { first, second, gate } = await h.overload()
@@ -126,17 +126,17 @@ describe('Bounded obsolete connections', () => {
     }
   })
 
-  it('a seed and table alias keep their Broker while the replaced pool becomes permanently retired', async () => {
-    const h = await createBoundHarness({ target: 0 })
+  it('a moved broker under two ids leaves both, and its pool becomes permanently retired', async () => {
+    const h = await createBoundHarness()
     try {
       const oldPool = h.old.connectionPool
       h.cluster.brokerPool.brokers[9] = h.old
       const { first, second } = await h.overload()
       await h.replace('hint', NODES[2])
-      expect(h.cluster.brokerPool.seedBroker).toBe(h.old)
-      expect(h.cluster.brokerPool.brokers[0]).toBe(h.old)
-      expect(h.cluster.brokerPool.brokers[9]).toBe(h.old)
-      expect(h.old.connectionPool).not.toBe(oldPool)
+      const current = h.cluster.brokerPool.brokers[1]
+      expect(current).not.toBe(h.old)
+      expect(h.cluster.brokerPool.brokers[9]).toBeUndefined()
+      expect(h.cluster.brokerPool.seedBroker).toBeUndefined()
       await jest.advanceTimersByTimeAsync(BOUND)
       expect((await first).error).toBeInstanceOf(KafkaJSConnectionClosedError)
       expect((await second).error).toBeInstanceOf(KafkaJSConnectionClosedError)
@@ -147,8 +147,8 @@ describe('Bounded obsolete connections', () => {
         oldPool.send({ request: metadataRequest({ topics: [] }), response: metadataResponse })
       ).rejects.toMatchObject({ retriable: true })
       expect(h.seam.sockets()).toHaveLength(before)
-      await h.old.connect()
-      await expect(h.old.metadata([])).resolves.toBeDefined()
+      await current.connect()
+      await expect(current.metadata([])).resolves.toBeDefined()
     } finally {
       await h.close()
     }

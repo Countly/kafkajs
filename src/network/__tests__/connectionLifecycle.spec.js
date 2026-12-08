@@ -5,13 +5,18 @@ const Broker = require('../../broker')
 const setupPool = require('../../../testHelpers/setupPool')
 const BrokerPool = require('../../cluster/brokerPool')
 const { failureSourceOf, attachFailureSource } = require('../../broker/failureSource')
-const { isConnectionFailure } = require('../connectionFailure')
+const {
+  isBrokerUnreachable,
+  isConnectionFailure,
+  illegalSaslStateFailure,
+} = require('../connectionFailure')
 const {
   KafkaJSConnectionClosedError,
   KafkaJSConnectionError,
   KafkaJSInvalidFrameError,
   KafkaJSProtocolError,
   KafkaJSRequestTimeoutError,
+  KafkaJSSASLAuthenticationError,
 } = require('../../errors')
 const { createLogger, LEVELS } = require('../../loggers')
 const { connectionOpts, newLogger } = require('testHelpers')
@@ -49,6 +54,38 @@ describe('isConnectionFailure', () => {
   })
 })
 
+describe('isBrokerUnreachable', () => {
+  /**
+   * @param {string} message
+   * @param {string} [code] the socket error code `Connection` keeps
+   * @returns {KafkaJSConnectionError} a dial failure as `Connection` reports it
+   */
+  const dialFailure = (message, code) => new KafkaJSConnectionError(message, { code })
+
+  it.each([
+    ['a refused connection', dialFailure('Connection error: ECONNREFUSED', 'ECONNREFUSED')],
+    ['a connect timeout', dialFailure('Connection timeout')],
+    ['a host name that does not resolve', dialFailure('Connection error: ENOTFOUND', 'ENOTFOUND')],
+    ['a socket closed before it answered', dialFailure('Connection closed while connecting')],
+    ['an invalid frame', new KafkaJSInvalidFrameError('bad', { reason: 'unreadable' })],
+  ])('counts %s as unreachable', (_name, error) => {
+    expect(isBrokerUnreachable(error)).toBe(true)
+  })
+
+  it.each([
+    ['rejected credentials', new KafkaJSSASLAuthenticationError('SASL authentication failed')],
+    ['an ILLEGAL_SASL_STATE answer', illegalSaslStateFailure(new Error('illegal state'))],
+    ['an expired certificate', dialFailure('certificate has expired', 'CERT_HAS_EXPIRED')],
+    ['a self-signed certificate', dialFailure('self-signed', 'DEPTH_ZERO_SELF_SIGNED_CERT')],
+    ['a host name mismatch', dialFailure('altname', 'ERR_TLS_CERT_ALTNAME_INVALID')],
+    ['a failed TLS handshake', dialFailure('wrong version', 'ERR_SSL_WRONG_VERSION_NUMBER')],
+    ['a connection closed under a request', closedError()],
+    ['an error the broker answered with', new Error('broker answered with an error')],
+  ])('counts %s as reachable', (_name, error) => {
+    expect(isBrokerUnreachable(error)).toBe(false)
+  })
+})
+
 describe('the connection failures the callers act on', () => {
   const actedOn = [
     ['a connection error', () => new KafkaJSConnectionError('refused')],
@@ -74,12 +111,13 @@ describe('the connection failures the callers act on', () => {
         connect: jest.fn().mockRejectedValueOnce(error),
         versions: {},
       }
-      pool.createSeedBroker = jest.fn(async () => {
+      pool.bootstrap.replace = jest.fn(async () => {
         pool.seedBroker = {
           isConnected: () => false,
           connect: jest.fn(async () => {}),
           versions: {},
         }
+        return pool.seedBroker
       })
       await pool.connect().catch(() => {})
       return pool
@@ -88,7 +126,7 @@ describe('the connection failures the callers act on', () => {
     it.each(actedOn)('after %s', async (_name, build) => {
       const pool = await connectWith(build())
 
-      expect(pool.createSeedBroker).toHaveBeenCalledTimes(1)
+      expect(pool.bootstrap.replace).toHaveBeenCalledTimes(1)
     })
 
     it.each(notActedOn)(
@@ -102,11 +140,11 @@ describe('the connection failures the callers act on', () => {
         const pool = newCluster().brokerPool
         pool.brokers = {}
         pool.seedBroker = seed
-        pool.createSeedBroker = jest.fn()
+        pool.bootstrap.replace = jest.fn()
 
         await pool.connect()
 
-        expect(pool.createSeedBroker).not.toHaveBeenCalled()
+        expect(pool.bootstrap.replace).not.toHaveBeenCalled()
         expect(seed.connect).toHaveBeenCalledTimes(2)
       }
     )

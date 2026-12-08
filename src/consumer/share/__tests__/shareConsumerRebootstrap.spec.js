@@ -70,7 +70,7 @@ describe('share consumer rebootstrap event', () => {
     expect(result.trace).toEqual(['observer'])
     expect(result.logs).toEqual([])
     expect(result.during).toEqual({
-      failure: ['KafkaJSProtocolError', 'REBOOTSTRAP_REQUIRED'],
+      failure: ['KafkaJSConnectionError', undefined],
       subscription: [],
       metadataFrames: 1,
     })
@@ -91,7 +91,7 @@ describe('share consumer rebootstrap event', () => {
         [`Failed to execute listener: ${word} rebootstrap`, REBOOTSTRAP],
       ])
       expect(result.during).toEqual({
-        failure: ['KafkaJSProtocolError', 'REBOOTSTRAP_REQUIRED'],
+        failure: ['KafkaJSConnectionError', undefined],
         subscription: [],
         metadataFrames: 1,
       })
@@ -259,7 +259,7 @@ describe('share node fetch loops across a rebootstrap', () => {
     await until(() => run.nodes.get(0) && run.nodes.get(0) !== node, 'a new node record')
     await until(() => h.frames(78).length > fetches, 'a fetch after the rebootstrap')
 
-    expect(refresh.type).toBe('REBOOTSTRAP_REQUIRED')
+    expect(refresh).toMatchObject({ name: 'KafkaJSConnectionError', retriable: true })
     expect(broker.retired).toBe(true)
     expect(node.ended).toBe(true)
     expect(leaders).toContain(-1)

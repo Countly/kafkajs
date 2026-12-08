@@ -10,6 +10,7 @@ const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
 const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
 const createRetry = require('../retry')
+const CancellableDelays = require('../retry/cancellableDelays')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
 const BootstrapResolution = require('./bootstrapResolution')
 const GroupRegistry = require('./groupRegistry')
@@ -447,7 +448,10 @@ module.exports = class Cluster {
       },
     }
     return {
-      /** @returns {ReadonlyArray<object>} ready foreground hints, with no discovery */
+      /**
+       * @returns {ReadonlyArray<object>} ready endpoint hints read from memory, with no request on
+       *   any application connection; see `BrokerPool#telemetryCandidates`
+       */
       candidates: () => source.telemetryCandidates(),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
@@ -903,17 +907,28 @@ module.exports = class Cluster {
       if (error) throw error
     }
     check()
-    const brokers = Object.values(this.brokerPool.brokers)
-    const broker =
-      brokers.find((candidate) => candidate.isConnected()) ||
-      brokers[0] ||
-      this.brokerPool.seedBroker
-    if (!broker) throw new KafkaJSBrokerNotFound('No broker available for group metadata')
+    const known = Object.values(this.brokerPool.brokers).find((broker) => broker.isConnected())
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
     })
+    const naps = new CancellableDelays()
+    const scope = {
+      guard: refusal,
+      wait: (run) => run(),
+      delay: (ms) => naps.delay(ms),
+    }
+    const discover = async () => {
+      await this.brokerPool.awaitBootstrapReady({ guard: refusal })
+      return createRetry(this.retryOptions)(
+        (bail, retryCount, retryTime) =>
+          this.brokerPool.discoverOnce(bail, { guard: refusal, retryCount, retryTime }),
+        scope
+      )
+    }
     const read = async () => {
+      check()
+      const broker = known ?? (await discover())
       check()
       await broker.connect()
       check()
@@ -930,6 +945,7 @@ module.exports = class Cluster {
     } finally {
       finished = true
       clearTimeout(timer)
+      naps.cancel(expired)
     }
   }
 
@@ -1019,20 +1035,22 @@ module.exports = class Cluster {
    *   attempt, broker connection and request write and after the answer; its refusal replaces the
    *   answer and any failure of the attempt, so a refused caller never reconnects or retries
    * @returns {Promise<import("../../types").BrokerMetadata>} the decoded snapshot
-   * @throws {Error} the guard's refusal, or the last broker error once the retry budget is spent
+   * @throws {Error} the guard's refusal, the cached `KafkaJSBootstrapResolutionError` when the
+   *   bootstrap addresses never resolve (not retried), or the last broker error once the retry
+   *   budget is spent
    */
   async stageMetadata({ topics, guard }) {
+    await this.brokerPool.awaitBootstrapReady({ guard })
     return this.retrier(async (bail) => {
       const before = guard?.()
       if (before) return bail(before)
 
       try {
-        const brokers = Object.values(this.brokerPool.brokers)
+        // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
-          brokers.find((candidate) => candidate.isConnected()) ||
-          brokers[0] ||
-          this.brokerPool.seedBroker
-        if (!broker) throw new KafkaJSBrokerNotFound('No broker available for staged metadata')
+          Object.values(this.brokerPool.brokers).find((candidate) => candidate.isConnected()) ||
+          (await this.brokerPool.discoverOnce(bail, { guard }))
+        if (!broker) return undefined
 
         const brokerGuard = guard && (() => guard())
         await broker.connect({ guard: brokerGuard })
@@ -1618,6 +1636,15 @@ module.exports = class Cluster {
    */
   hasNode(nodeId) {
     return this.brokerPool.hasNode(nodeId)
+  }
+
+  /**
+   * The rack the latest Metadata gave an ordinary broker; a coordinator answer never changes it.
+   * @param {number|string} nodeId
+   * @returns {string|undefined} undefined when the broker has no rack or is not in the table
+   */
+  rackOf(nodeId) {
+    return this.brokerPool.rackOf(nodeId)
   }
 
   /**

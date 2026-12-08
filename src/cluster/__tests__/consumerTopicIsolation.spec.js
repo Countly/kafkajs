@@ -76,7 +76,6 @@ const build = (options = {}) => {
       return metadataProtocol({ version: 13 })({ topics, ...requestOptions }).response.parse(data)
     }),
   }
-  cluster.brokerPool.seedBroker = broker
   cluster.brokerPool.brokers = { 0: broker }
   cluster.brokerPool.findConnectedBroker = async () => broker
   return { cluster, broker, refused, ids, epochs, partitionErrors, holds, reports, recreated }

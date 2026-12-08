@@ -576,9 +576,8 @@ describe('Failure removal across delayed reactions', () => {
     }
   )
 
-  it('a failure from a replaced seed pool cannot remove the reused seed Broker', async () => {
-    const h = await createBoundHarness({ target: 0, enforceRequestTimeout: true })
-    const oldPool = h.old.connectionPool
+  it('a failure from the old handle of a moved broker cannot remove its replacement', async () => {
+    const h = await createBoundHarness({ enforceRequestTimeout: true })
     try {
       const { first, second } = await h.overload()
       await jest.advanceTimersByTimeAsync(BOUND * 2)
@@ -588,14 +587,12 @@ describe('Failure removal across delayed reactions', () => {
       const source = failureSourceOf(error)
       expect(source.broker).toBe(h.old)
       await h.replace('hint', NODES[2])
-      const current = h.cluster.brokerPool.brokers[0]
-      expect(current).toBe(h.old)
-      expect(current.connectionPool).not.toBe(oldPool)
+      const current = h.cluster.brokerPool.brokers[1]
+      expect(current).not.toBe(h.old)
       await current.connect()
       const socket = current.connectionPool.pool[0].socket
       h.cluster.removeBroker({ host: error.host, port: error.port, source })
-      expect(h.cluster.brokerPool.seedBroker).toBe(current)
-      expect(h.cluster.brokerPool.brokers[0]).toBe(current)
+      expect(h.cluster.brokerPool.brokers[1]).toBe(current)
       expect(socket.destroyed).toBe(false)
       await expect(current.metadata([])).resolves.toBeDefined()
     } finally {

@@ -24,7 +24,11 @@ const vector = (name) =>
  * @returns {Promise<object[]>} encoded member assignments */
 const assign = (v, rackAware, map) => {
   const cluster = {
-    brokerPool: { metadata: { brokers: v.nodes.map(({ id, rack }) => ({ nodeId: id, rack })) } },
+    // The raw image carries a rack no vector uses, so only a read through `rackOf` can match.
+    brokerPool: {
+      metadata: { brokers: v.nodes.map(({ id }) => ({ nodeId: id, rack: 'raw-image-rack' })) },
+    },
+    rackOf: (nodeId) => v.nodes.find(({ id }) => id === nodeId)?.rack ?? undefined,
     findTopicPartitionMetadata: (topic) =>
       v.topics[topic].map(({ partition, ...p }) => ({ ...p, partitionId: partition })),
   }
@@ -65,6 +69,11 @@ describe('Consumer > rack-aware range', () => {
       'm-1': { 't-a': [2, 3] },
       'm-2': { 't-a': [0, 1] },
     })
+  })
+  it('reads broker racks through cluster.rackOf, not the raw Metadata image', async () => {
+    const v = vector('discriminating')
+    expect(decode(await assign(v, true))).toEqual(v.expected)
+    expect(decode(await assign(v, true))).not.toEqual(decode(await assign(v, false)))
   })
   test.each(['missing', 'nonintersecting', 'all_replicas'])(
     'keeps the %s entry-rule branch a no-op',
