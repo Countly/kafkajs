@@ -1,6 +1,7 @@
 const Decoder = require('../../../decoder')
 const { parse: parseV4 } = require('../v4/response')
 const AnswerRecords = require('../answerRecords')
+const decodeMessages = require('../v4/decodeMessages')
 const decoderCache = require('../decoderCache')
 
 /**
@@ -37,6 +38,7 @@ const decodeAbortedTransactions = (decoder) => ({
 const buildDecode = (options) => {
   const decodePartition = async (decoder, answer) => {
     const partition = decoder.readInt32()
+    answer.expansion.partition = partition
     return {
       partition,
       errorCode: decoder.readInt16(),
@@ -44,13 +46,13 @@ const buildDecode = (options) => {
       lastStableOffset: decoder.readInt64().toString(),
       lastStartOffset: decoder.readInt64().toString(),
       abortedTransactions: decoder.readArray(decodeAbortedTransactions),
-      ...(await answer.decode(decoder, partition)),
+      ...(await decodeMessages(decoder, answer)),
     }
   }
 
   const decodeResponse = async (decoder, answer) => {
     const topicName = decoder.readString()
-    answer.topic = topicName
+    answer.expansion.topic = topicName
     return { topicName, partitions: await decoder.readArrayAsync(decodePartition, answer) }
   }
 

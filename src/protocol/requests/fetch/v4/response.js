@@ -2,6 +2,7 @@ const Decoder = require('../../../decoder')
 const { KafkaJSOffsetOutOfRange } = require('../../../../errors')
 const { failure, createErrorFromCode, errorCodes } = require('../../../error')
 const AnswerRecords = require('../answerRecords')
+const decodeMessages = require('./decodeMessages')
 const decoderCache = require('../decoderCache')
 
 /**
@@ -35,19 +36,20 @@ const decodeAbortedTransactions = (decoder) => ({
 const buildDecode = (options) => {
   const decodePartition = async (decoder, answer) => {
     const partition = decoder.readInt32()
+    answer.expansion.partition = partition
     return {
       partition,
       errorCode: decoder.readInt16(),
       highWatermark: decoder.readInt64().toString(),
       lastStableOffset: decoder.readInt64().toString(),
       abortedTransactions: decoder.readArray(decodeAbortedTransactions),
-      ...(await answer.decode(decoder, partition)),
+      ...(await decodeMessages(decoder, answer)),
     }
   }
 
   const decodeResponse = async (decoder, answer) => {
     const topicName = decoder.readString()
-    answer.topic = topicName
+    answer.expansion.topic = topicName
     return { topicName, partitions: await decoder.readArrayAsync(decodePartition, answer) }
   }
 

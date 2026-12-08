@@ -237,6 +237,10 @@ Versions before 3.0.0 are internal alpha tags and are not published.
 - A LeaveGroup v3 answer that carries a top-level error beside a member error now rejects with the top-level error and leaves no unhandled rejection. Before, as in kafkajs 2.2.4, the member's error was thrown first and the top-level error rejected a promise nobody awaited, which Node reports as an unhandled rejection. Kafka 4.x brokers offer LeaveGroup up to v5, so this reaches only a client held at v3.
 - All producers now share one `AsyncLocalStorage` for their custom codec context. Before, each producer made its own, and on Node.js 22 every instance that has run stays in a process-wide list that each new promise walks, so an application that created many producers with a custom compression codec grew that list, and the cost of every promise, for as long as the process lived. A codec still refuses calls to its own producer or transaction, also inside another producer's codec.
 
+#### Performance
+
+- A classic Fetch answer's decompression budget no longer adds a call per partition. Each partition reader now hands its records block straight to the records decoder, with the answer's options, and only records where the block sits; the budget matches its full-size turn against that position when a compressed batch is about to be decompressed, not at every partition. The budget is unchanged, except that the turn is granted once per answer: a partition an answer lists twice no longer gets a second full-size batch, so an answer still holds at most about twice `maxDecompressedBatchBytes`.
+
 #### Tooling
 
 - The coverage ratchet now names the statements and branches (`line:column`, branches `line:column#index`) that a file whose uncovered count rose left uncovered and its base covered, so a one-line flake can be traced. Jest also writes `coverage/coverage-final.json`, and each run's measurement keeps the uncovered locations; a base measured before this change keeps the old count-only message. The verdict itself is unchanged.
