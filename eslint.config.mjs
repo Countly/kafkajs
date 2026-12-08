@@ -177,6 +177,26 @@ export default [
           },
         ],
       ],
+      // Detaching any ArrayBuffer invalidates V8's ArrayBufferDetaching protector on Node 26:
+      // typed-array and Buffer code in the whole host process runs slower from then on. So does
+      // shrinking a resizable one, so `resize` is flagged too.
+      'no-restricted-syntax': [
+        'error',
+        ...[
+          'CallExpression[callee.property.name=/^transfer(ToFixedLength)?$/]',
+          'CallExpression[callee.property.name="resize"]',
+          'MemberExpression[object.property.name="prototype"][property.name=/^transfer/]',
+          'MemberExpression[computed=true][property.value=/^transfer/]',
+          'Property[key.name="transferList"]',
+          'VariableDeclarator[init.property.name="prototype"] Property[key.name=/^transfer/]',
+          'CallExpression[callee.name="structuredClone"][arguments.length>1]',
+          'CallExpression[callee.property.name="postMessage"][arguments.length>1]',
+        ].map((selector) => ({
+          selector,
+          message:
+            'Never detach or shrink an ArrayBuffer in the client: it slows typed arrays process-wide.',
+        })),
+      ],
     },
   },
   {

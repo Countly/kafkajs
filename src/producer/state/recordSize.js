@@ -94,6 +94,7 @@ const detachedBuffer = () => {
   const store = new ArrayBuffer(1)
   const view = new Uint8Array(store, 0, 1)
   Object.setPrototypeOf(view, Buffer.prototype)
+  // eslint-disable-next-line no-restricted-syntax -- runs at load; invalidates the protector
   structuredClone(store, { transfer: [store] })
   return view
 }
