@@ -15,7 +15,7 @@ const readRecords = async (decoder, options) => {
   if (length === 0) throw new KafkaJSPartialMessageError('Null required Records')
   decoder.ensureReadable(length - 1, 'compact Records')
   decoder.offset = start
-  return decodeMessages(decoder, { ...options, compact: true })
+  return decodeMessages(decoder, { ...options, compact: true, keepRest: true })
 }
 
 /** @param {Decoder} decoder @param {object} [options] @returns {object} Decoded structure. */

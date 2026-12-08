@@ -675,10 +675,11 @@ describe('ScriptedCluster', () => {
 
       const generationOf = (api) =>
         cluster.requests().find((record) => record.api === api).generation
-      expect(generationOf('FindCoordinator')).toBe(1)
-      expect(generationOf('JoinGroup')).toBe(2)
-      expect(generationOf('Fetch')).toBe(3)
-      expect(cluster.sockets()).toHaveLength(3)
+      // Generation 1 is the discovery-only bootstrap connection.
+      expect(generationOf('FindCoordinator')).toBe(2)
+      expect(generationOf('JoinGroup')).toBe(3)
+      expect(generationOf('Fetch')).toBe(4)
+      expect(cluster.sockets()).toHaveLength(4)
     })
   })
 

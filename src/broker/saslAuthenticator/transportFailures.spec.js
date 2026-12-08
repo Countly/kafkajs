@@ -89,10 +89,19 @@ const textOf = (value, seen = new Set()) => {
  * @param {string} name built-in mechanism name
  * @param {(request: object) => *} exchange the SaslAuthenticate outcome for the request sent; throws
  *   to fail the send
- * @param {{ sasl?: object, guard?: () => Error|null }} [options]
+ * @param {{ sasl?: object, guard?: () => Error|null, handshake?: () => object }} [options]
+ *   `handshake` is the SaslHandshake outcome; throws to fail it; enables `name` when omitted
  * @returns {Promise<{ error: *, entries: object[], sent: number, reported: jest.Mock }>}
  */
-const authenticate = async (name, exchange, { sasl = MECHANISMS[name](), guard } = {}) => {
+const authenticate = async (
+  name,
+  exchange,
+  {
+    sasl = MECHANISMS[name](),
+    guard,
+    handshake = () => ({ enabledMechanisms: [name], errorCode: 0 }),
+  } = {}
+) => {
   const entries = []
   const logger = createLogger({
     level: LEVELS.DEBUG,
@@ -106,9 +115,7 @@ const authenticate = async (name, exchange, { sasl = MECHANISMS[name](), guard }
     broker: 'broker:9092',
     reportAuthenticationFailure: jest.fn(),
     send: async ({ request }) => {
-      if (request.apiKey === apiKeys.SaslHandshake) {
-        return { enabledMechanisms: [name], errorCode: 0 }
-      }
+      if (request.apiKey === apiKeys.SaslHandshake) return handshake()
       sent += 1
       return exchange(request)
     },
@@ -339,6 +346,26 @@ describe('Broker > SASLAuthenticator > failures that remain authentication error
     }
   )
 
+  test('a handshake answered UNSUPPORTED_SASL_MECHANISM is an authentication error caused by the answer, with its type and code, and sends nothing more', async () => {
+    const answer = createErrorFromCode(33)
+    const { error, sent, reported } = await authenticate('SCRAM-SHA-512', () => ({}), {
+      handshake: () => {
+        throw answer
+      },
+    })
+
+    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(error).toMatchObject({
+      message: 'SASL SCRAM-SHA-512 mechanism is not supported by the server',
+      retriable: false,
+      type: 'UNSUPPORTED_SASL_MECHANISM',
+      code: 33,
+    })
+    expect(error.cause).toBe(answer)
+    expect(sent).toBe(0)
+    expect(reported).not.toHaveBeenCalled()
+  })
+
   test('GSSAPI: an invalid service name keeps its configuration error class', async () => {
     const { error, sent } = await authenticate('GSSAPI', () => ({}), {
       sasl: { mechanism: 'gssapi', serviceName: 'kafka/host' },
@@ -401,6 +428,25 @@ describe('Broker > SASLAuthenticator > the classification reaches the recovery p
       expect(ShareRunner.prototype.mustNotRestart.call(null, error)).toBe(!recoverable)
     }
   )
+
+  test('a handshake answered UNSUPPORTED_SASL_MECHANISM starts no rebootstrap clock and ends a share consumer for good', async () => {
+    const { error } = await authenticate('SCRAM-SHA-512', () => ({}), {
+      handshake: () => {
+        throw createErrorFromCode(33)
+      },
+    })
+    const cluster = new Cluster({
+      ...connectionOpts(),
+      logger: newLogger(),
+      metadataRecoveryStrategy: 'rebootstrap',
+      metadataRecoveryRebootstrapTriggerMs: 1000,
+    })
+
+    await cluster.brokerPool.onMetadataFailure(error)
+
+    expect(cluster.brokerPool.metadataUnavailableSince).toBeNull()
+    expect(ShareRunner.prototype.mustNotRestart.call(null, error)).toBe(true)
+  })
 })
 
 describe('Broker > SASLAuthenticator > a passed-through failure belongs to one invocation', () => {

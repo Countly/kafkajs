@@ -1859,6 +1859,13 @@ describe('Producer > send options', () => {
     /** @returns {boolean} whether the end closes the producer and its connections with it */
     const closes = (action) => action.endsWith('close')
 
+    /**
+     * Timers left after an end that keeps the producer open, relative to the count before it: the
+     * bootstrap connection closes with the first image (-1), and the leader connection opens only
+     * when a send is written (+1), which abort never does and commit always does.
+     */
+    const timerChange = { abort: -1, commit: 0 }
+
     test.each([
       ['explicit plain', { idempotent: false }, -1, false],
       ['downgraded', {}, 1, false],
@@ -4852,8 +4859,8 @@ describe('Producer > send options', () => {
         const own = producer.send({ topic: TOPIC, messages: [{ value: 'independent' }] })
         continueCodec()
 
-        const deliveries = await outcome(Promise.all([sent, committed, own]))
-        expect(deliveries.status).toBe('fulfilled')
+        const deliveries = await settled(Promise.all([sent, committed, own]))
+        expect(deliveries).toMatchObject({ status: 'fulfilled' })
         const refusals = await results
         expect(refusals).toHaveLength(11)
         for (const result of refusals) {
@@ -5008,7 +5015,7 @@ describe('Producer > send options', () => {
           expect(records[index].body.includes(Buffer.from(marker.repeat(1500)))).toBe(true)
         })
         await expectReleased()
-        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected)
+        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected + timerChange[action])
       }
     )
 
@@ -5050,7 +5057,7 @@ describe('Producer > send options', () => {
             expect(produceRequests()).toHaveLength(1)
           }
           await expectReleased()
-          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected)
+          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected + timerChange[action])
         } finally {
           release()
         }

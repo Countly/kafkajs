@@ -48,7 +48,7 @@ describe('Cluster > BrokerPool', () => {
     })
 
     test('select a different seed broker on ILLEGAL_SASL_STATE error', async () => {
-      await brokerPool.createSeedBroker()
+      await brokerPool.bootstrap.replace(null)
 
       const originalSeedPort = brokerPool.seedBroker.connectionPool.port
       const illegalStateError = new KafkaJSProtocolError({
@@ -66,7 +66,7 @@ describe('Cluster > BrokerPool', () => {
     })
 
     test('select a different seed broker on connection errors', async () => {
-      await brokerPool.createSeedBroker()
+      await brokerPool.bootstrap.replace(null)
 
       const originalSeedPort = brokerPool.seedBroker.connectionPool.port
       brokerPool.seedBroker.connect = jest.fn(() => {
@@ -86,22 +86,32 @@ describe('Cluster > BrokerPool', () => {
       expect(brokerPool.seedBroker.connect).not.toHaveBeenCalled()
     })
 
-    it('does not connect to the seed broker if it has connected brokers', async () => {
+    it('builds no bootstrap broker once an ordinary broker is connected', async () => {
       await brokerPool.connect()
       await brokerPool.refreshMetadata([topicName])
+      expect(brokerPool.seedBroker).toEqual(undefined)
 
-      const broker = Object.values(brokerPool.brokers).find((broker) => !broker.isConnected())
-      expect(broker).not.toEqual(brokerPool.seedBroker)
-
+      const broker = Object.values(brokerPool.brokers)[0]
       await broker.connect()
       expect(broker.isConnected()).toEqual(true)
 
-      await brokerPool.seedBroker.disconnect()
-      expect(brokerPool.seedBroker.isConnected()).toEqual(false)
-
-      jest.spyOn(brokerPool.seedBroker, 'connect')
+      jest.spyOn(brokerPool.bootstrap, 'replace')
       await brokerPool.connect()
-      expect(brokerPool.seedBroker.connect).not.toHaveBeenCalled()
+      expect(brokerPool.bootstrap.replace).not.toHaveBeenCalled()
+      expect(brokerPool.seedBroker).toEqual(undefined)
+    })
+
+    it('connects an ordinary broker, not a bootstrap one, when the table has brokers', async () => {
+      await brokerPool.connect()
+      await brokerPool.refreshMetadata([topicName])
+      for (const broker of Object.values(brokerPool.brokers)) await broker.disconnect()
+      expect(brokerPool.hasConnectedBrokers()).toEqual(false)
+
+      jest.spyOn(brokerPool.bootstrap, 'replace')
+      await brokerPool.connect()
+
+      expect(brokerPool.bootstrap.replace).not.toHaveBeenCalled()
+      expect(Object.values(brokerPool.brokers).some((broker) => broker.isConnected())).toEqual(true)
     })
   })
 
@@ -110,10 +120,13 @@ describe('Cluster > BrokerPool', () => {
       await brokerPool.connect()
     })
 
-    it('disconnects the seed broker', async () => {
-      expect(brokerPool.seedBroker.isConnected()).toEqual(true)
+    it('retires the bootstrap broker and empties its slot', async () => {
+      const bootstrap = brokerPool.seedBroker
+      expect(bootstrap.isConnected()).toEqual(true)
       await brokerPool.disconnect()
-      expect(brokerPool.seedBroker.isConnected()).toEqual(false)
+      expect(bootstrap.isConnected()).toEqual(false)
+      expect(bootstrap.retired).toEqual(true)
+      expect(brokerPool.seedBroker).toEqual(undefined)
     })
 
     it('disconnects all brokers in the broker pool', async () => {
@@ -173,13 +186,22 @@ describe('Cluster > BrokerPool', () => {
       ).toEqual(undefined)
     })
 
-    it('replaces the seed broker if it is the target broker', () => {
-      const seedBrokerHost = brokerPool.seedBroker.connectionPool.host
-      const seedBrokerPort = brokerPool.seedBroker.connectionPool.port
-      brokerPool.removeBroker({ host: seedBrokerHost, port: seedBrokerPort })
+    it('builds a new bootstrap broker on the next connect once every broker is removed', async () => {
+      const removed = Object.values(brokerPool.brokers)
+      expect(brokerPool.seedBroker).toEqual(undefined)
+      for (const broker of removed) {
+        brokerPool.removeBroker({
+          host: broker.connectionPool.host,
+          port: broker.connectionPool.port,
+        })
+      }
+      expect(brokerPool.brokers).toEqual({})
 
-      // check only port since the host will be "localhost" on most tests
-      expect(brokerPool.seedBroker.connectionPool.port).not.toEqual(seedBrokerPort)
+      await brokerPool.connect()
+
+      expect(brokerPool.seedBroker.isConnected()).toEqual(true)
+      expect(removed).not.toContain(brokerPool.seedBroker)
+      expect(brokerPool.seedBroker.nodeId).toBeNull()
     })
 
     it('erases metadataExpireAt to force a metadata refresh', () => {
@@ -201,11 +223,11 @@ describe('Cluster > BrokerPool', () => {
       await brokerPool.connect()
       await brokerPool.refreshMetadata([topicName])
 
-      const broker = Object.values(brokerPool.brokers).find((broker) => !broker.isConnected())
-      expect(broker).not.toEqual(brokerPool.seedBroker)
+      expect(brokerPool.seedBroker).toEqual(undefined)
+      for (const broker of Object.values(brokerPool.brokers)) await broker.disconnect()
+      expect(brokerPool.hasConnectedBrokers()).toEqual(false)
 
-      await broker.connect()
-      await brokerPool.seedBroker.disconnect()
+      await Object.values(brokerPool.brokers)[0].connect()
 
       expect(brokerPool.hasConnectedBrokers()).toEqual(true)
     })
@@ -239,15 +261,19 @@ describe('Cluster > BrokerPool', () => {
       )
     })
 
-    it('includes the seed broker into the broker pool', async () => {
+    it('retires the bootstrap broker and gives its address an ordinary broker of its own', async () => {
+      const bootstrap = brokerPool.seedBroker
+      const { host, port } = bootstrap.connectionPool
       await brokerPool.refreshMetadata([topicName])
-      const seed = brokerPool.seedBroker.connectionPool
-      const brokers = Object.values(brokerPool.brokers)
-      const seedFromBrokerPool = brokers
-        .map((b) => b.connectionPool)
-        .find((b) => b.host === seed.host && b.port === seed.port)
 
-      expect(seedFromBrokerPool).toEqual(seed)
+      const atSeedAddress = Object.values(brokerPool.brokers).find(
+        (broker) => broker.connectionPool.host === host && broker.connectionPool.port === port
+      )
+      expect(atSeedAddress).toBeInstanceOf(Broker)
+      expect(atSeedAddress).not.toBe(bootstrap)
+      expect(bootstrap.nodeId).toBeNull()
+      expect(bootstrap.retired).toEqual(true)
+      expect(brokerPool.seedBroker).toEqual(undefined)
     })
 
     it('cleans up unused brokers', async () => {
@@ -378,7 +404,9 @@ describe('Cluster > BrokerPool', () => {
         expect(brokerPool.brokers[targetNodeId].connectionPool.port).toEqual(4321)
       })
 
-      it('replaces the broker when the rack change', async () => {
+      it('keeps the broker and records the new rack when only the rack changes', async () => {
+        const before = brokerPool.brokers[targetNodeId]
+        const revision = brokerPool.topology.revision
         jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(() => ({
           ...brokerPool.metadata,
           brokers: brokerPool.metadata.brokers.map((broker) =>
@@ -387,7 +415,9 @@ describe('Cluster > BrokerPool', () => {
         }))
 
         await brokerPool.refreshMetadata([topicName])
-        expect(brokerPool.brokers[targetNodeId].connectionPool.rack).toEqual('south-1')
+        expect(brokerPool.brokers[targetNodeId]).toBe(before)
+        expect(brokerPool.rackOf(targetNodeId)).toEqual('south-1')
+        expect(brokerPool.topology.revision).toEqual(revision)
       })
     })
   })
@@ -505,19 +535,14 @@ describe('Cluster > BrokerPool', () => {
       expect(broker.isConnected()).toEqual(true)
     })
 
-    it('returns the seed broker if no other broker is available', async () => {
+    it('returns a connected bootstrap broker when the table is empty', async () => {
       brokerPool.brokers = {}
-      const broker = await brokerPool.findConnectedBroker()
-      expect(broker).toEqual(brokerPool.seedBroker)
-    })
-
-    it('connects the seed broker if needed', async () => {
-      brokerPool.brokers = {}
-      await brokerPool.seedBroker.disconnect()
+      expect(brokerPool.seedBroker).toEqual(undefined)
 
       const broker = await brokerPool.findConnectedBroker()
-      expect(broker).toEqual(brokerPool.seedBroker)
+      expect(broker).toBe(brokerPool.seedBroker)
       expect(broker.isConnected()).toEqual(true)
+      expect(broker.nodeId).toBeNull()
     })
   })
 })

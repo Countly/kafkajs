@@ -803,7 +803,7 @@ describeFloor('Kafka floor core (live)', () => {
           groupId: `e2e-p9a-floor-core-auto-create-${secureRandom()}`,
           allowAutoTopicCreation: false,
           metadataMaxAge: 0,
-          // No retry and no restart: the unknown topic must surface as one crash, at once.
+          // No retry and no restart, so a crash would end the run instead of hiding in a restart.
           retry: { retries: 0, restartOnFailure: async () => false },
         })
       )
@@ -824,11 +824,14 @@ describeFloor('Kafka floor core (live)', () => {
       // Deleted here, so the cleanup must not retry UNKNOWN_TOPIC_OR_PARTITION on it.
       topics.splice(topics.indexOf(topic), 1)
       expect(await waitForCondition(async () => !(await listedAnywhere()), WAIT_BUDGET)).toBe(true)
-      const crashed = new Promise((resolve) => consumer.on(consumer.events.CRASH, resolve))
+      // An established subscription keeps running: the topic is reported unavailable, not crashed.
+      const crashes = []
+      consumer.on(consumer.events.CRASH, ({ payload }) => crashes.push(payload))
+      const reported = new Promise((resolve) =>
+        consumer.on(consumer.events.TOPIC_METADATA_STATUS, ({ payload }) => resolve(payload))
+      )
       await consumer.run({ eachMessage: async () => {} })
-      const { payload } = await crashed
-      let cause = payload.error
-      while (cause.cause) cause = cause.cause
+      const status = await reported
       const absent = []
       for (let attempt = 0; attempt < 20; attempt++) {
         absent.push(!(await listedAnywhere()))
@@ -837,13 +840,19 @@ describeFloor('Kafka floor core (live)', () => {
       writeEvidence(EVIDENCE, {
         case: 'F08',
         member: 'auto-topic-creation',
-        restart: payload.restart,
-        cause: cause.type,
+        status: status.status,
+        type: status.type,
+        crashes: crashes.length,
         recreated: absent.includes(false),
       })
 
-      expect(payload.restart).toBe(false)
-      expect(cause).toMatchObject({ type: 'UNKNOWN_TOPIC_OR_PARTITION' })
+      expect(status).toMatchObject({
+        topic,
+        status: 'unavailable',
+        type: 'UNKNOWN_TOPIC_OR_PARTITION',
+        code: 3,
+      })
+      expect(crashes).toEqual([])
       expect(absent.every(Boolean)).toBe(true)
     })
 

@@ -1472,7 +1472,10 @@ module.exports = class ClassicGroupProtocol {
    *
    * The request is skipped while the last heartbeat left the coordinator unknown, as in the Java
    * client: looking for one would hold up a stop, and an unsent leave costs only the session
-   * timeout. Otherwise it goes through the membership's coordinator lease.
+   * timeout. While the coordinator is unknown, a binding a later lookup published counts only once
+   * its connection is open (`CoordinatorLookup#connectedBinding`), and the request is sent on that
+   * binding, never through a new lookup. Otherwise it goes through the membership's coordinator
+   * lease.
    * The member id, joined or pending, is forgotten whether the request succeeds, fails or is not
    * sent, unless a newer membership replaced it while the request was in flight.
    * @param {{ leaveGroup?: boolean, operation?: import('./interface').ConsumerOperation,
@@ -1492,7 +1495,11 @@ module.exports = class ClassicGroupProtocol {
     let usedBinding = null
     try {
       if (memberId && leaveGroup !== false) {
-        if (!this.coordinatorLookup.currentBinding) {
+        // A heartbeat lookup the stop cut short publishes its binding before the connection opens.
+        const leaveOn = this.coordinatorUnknown
+          ? this.coordinatorLookup.connectedBinding
+          : this.coordinatorLookup.currentBinding
+        if (!leaveOn) {
           this.logger.debug('Leaving without a LeaveGroup: no coordinator is known', { groupId })
         } else {
           await this.coordinatorLookup.send(
@@ -1508,7 +1515,11 @@ module.exports = class ClassicGroupProtocol {
                 ...(operation && { guard: operation.guard }),
               })
             },
-            { fence: operation, guard: operation?.guard }
+            {
+              ...(this.coordinatorUnknown && { binding: leaveOn }),
+              fence: operation,
+              guard: operation?.guard,
+            }
           )
         }
       }

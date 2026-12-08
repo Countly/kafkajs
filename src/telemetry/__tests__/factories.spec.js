@@ -7,6 +7,7 @@ const {
 const Cluster = require('../../cluster')
 const ConnectionPool = require('../../network/connectionPool')
 const BrokerPool = require('../../cluster/brokerPool')
+const OrdinaryTopology = require('../../cluster/ordinaryTopology')
 const Generation = require('../../producer/generation')
 const createConsumer = require('../../consumer')
 const Runner = require('../../consumer/runner')
@@ -576,9 +577,11 @@ describe('returned telemetry surfaces', () => {
     expect(release).toHaveBeenCalledWith(slot)
     pool.telemetrySlot = slot
     const broker = { connectionPool: pool, retire: jest.fn(async () => {}) }
+    const topology = new OrdinaryTopology()
+    topology.adopt({ 1: broker })
     const owner = {
       seedBroker: null,
-      brokers: { 1: broker },
+      topology,
       retiredBrokers: new WeakSet(),
       draining: new Map(),
       telemetryMetrics: collector,
@@ -593,7 +596,7 @@ describe('returned telemetry surfaces', () => {
     BrokerPool.prototype.closeObsolete.call(owner, broker)
     expect(retire).toHaveBeenCalledWith(slot)
     expect(broker.retire).toHaveBeenCalledTimes(1)
-    expect(owner.brokers).toEqual({})
+    expect(topology.brokers).toEqual({})
     expect(owner.draining.has(broker)).toBe(true)
   })
 

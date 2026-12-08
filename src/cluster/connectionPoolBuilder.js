@@ -46,7 +46,11 @@ const parseBroker = (text, index) => {
 
 /**
  * @typedef {Object} ConnectionPoolBuilder
- * @property {(destination?: { host?: string, port?: number, rack?: string }) => Promise<ConnectionPool>} build
+ * @property {(destination?: { host?: string, port?: number, rack?: string, role?: string }, options?: { guard?: () => Error|null }) => Promise<ConnectionPool>} build
+ *   without a host, awaits the configured seed list and builds on the next seed in rotation; with
+ *   one, builds that fixed address
+ * @property {(destination: object) => ConnectionPool} buildAddressed synchronous fixed-address
+ *   build that never reads the seed list
  */
 
 /**

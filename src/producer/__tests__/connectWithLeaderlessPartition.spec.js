@@ -258,7 +258,7 @@ describe('Producer > connect while an unrelated partition has no leader', () => 
     expect(addressOf(coordinator)).toEqual(addressOf(COORDINATOR))
     expect(coordinator).not.toBe(cached)
     expect(cluster.brokerPool.brokers[COORDINATOR.nodeId]).toBe(cached)
-    expect(cached.connectionPool.rack).toEqual(COORDINATOR.rack)
+    expect(cluster.rackOf(COORDINATOR.nodeId)).toEqual(COORDINATOR.rack)
   })
 
   test.each([
@@ -319,7 +319,7 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
     await cluster.addTargetTopic('healthy')
     const listed = cluster.brokerPool.brokers[COORDINATOR.nodeId]
     expect(listed).not.toBe(coordinator)
-    expect(listed.connectionPool.rack).toEqual(COORDINATOR.rack)
+    expect(cluster.rackOf(COORDINATOR.nodeId)).toEqual(COORDINATOR.rack)
   })
 
   test("a coordinator at the seed broker's address does not adopt the seed broker", async () => {
@@ -335,40 +335,39 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
     expect(connectedAddresses()).toEqual([addressOf(SEED)])
   })
 
-  test("a hint for an unknown node at the seed broker's address adopts the seed: no second connection", async () => {
+  test('a hint before the first image makes no broker and keeps the bootstrap broker', async () => {
     await cluster.connect()
     const { seedBroker } = cluster.brokerPool
     const brokersCreated = created.length
-    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
 
     await cluster.brokerPool.applyNodeEndpoints([SEED])
 
-    expect(cluster.brokerPool.brokers[SEED.nodeId]).toBe(seedBroker)
-    expect(seedBroker.nodeId).toEqual(SEED.nodeId)
-    expect(seedBroker.connectionPool.rack).toEqual(SEED.rack)
+    expect(cluster.brokerPool.brokers).toEqual({})
+    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
+    expect(cluster.brokerPool.seedBroker).toBe(seedBroker)
+    expect(seedBroker.nodeId).toBeUndefined()
+    expect(cluster.rackOf(SEED.nodeId)).toBeUndefined()
     expect(created).toHaveLength(brokersCreated)
     expect(connectedAddresses()).toEqual([addressOf(SEED)])
   })
 
-  test("a hint for an unknown node at the adopted seed's address does not adopt the seed again", async () => {
+  test('the first Metadata response retires the seed broker, and a later one drops a hinted node it does not name', async () => {
     await cluster.connect()
+    const { seedBroker } = cluster.brokerPool
     await cluster.addTargetTopic('healthy')
-    const { brokers, seedBroker } = cluster.brokerPool
-    expect(brokers[SEED.nodeId]).toBe(seedBroker)
+    expect(cluster.brokerPool.seedBroker).toBeUndefined()
+    expect(cluster.brokerPool.brokers[SEED.nodeId]).not.toBe(seedBroker)
+    expect(seedBroker.disconnect).toHaveBeenCalledTimes(1)
 
     await cluster.brokerPool.applyNodeEndpoints([{ ...SEED, nodeId: 4 }])
-
     const stray = cluster.brokerPool.brokers[4]
-    expect(stray).not.toBe(seedBroker)
-    expect(seedBroker.nodeId).toEqual(SEED.nodeId)
+    expect(stray).not.toBe(cluster.brokerPool.brokers[SEED.nodeId])
 
     await cluster.refreshMetadata()
 
     expect(cluster.brokerPool.brokers[4]).toBeUndefined()
     expect(stray.disconnect).toHaveBeenCalledTimes(1)
-    expect(seedBroker.disconnect).not.toHaveBeenCalled()
-    expect(seedBroker.isConnected()).toBe(true)
-    expect(seedBroker.nodeId).toEqual(SEED.nodeId)
+    expect(cluster.brokerPool.brokers[SEED.nodeId].disconnect).not.toHaveBeenCalled()
   })
 
   test.each([

@@ -214,6 +214,7 @@ describe('Metadata cluster check', () => {
     await cluster.findBroker({ nodeId: 1 })
     await cluster.findBroker({ nodeId: 3 })
     await cluster.brokerPool.rebootstrap('required')
+    const bootstrap = cluster.brokerPool.seedBroker
     await cluster.refreshMetadata()
 
     const sent = identitiesSent(wire)
@@ -221,7 +222,7 @@ describe('Metadata cluster check', () => {
     expect(sent).toEqual(sent.map(() => ({ clusterId: null, nodeId: -1 })))
     const brokers = Object.values(cluster.brokerPool.brokers)
     expect(brokers.map((broker) => broker.metadataClusterCheck)).toEqual(brokers.map(() => false))
-    expect(cluster.brokerPool.seedBroker.metadataClusterCheck).toBe(false)
+    expect(bootstrap.metadataClusterCheck).toBe(false)
   })
 
   test('older brokers retain their negotiated request bytes', async () => {

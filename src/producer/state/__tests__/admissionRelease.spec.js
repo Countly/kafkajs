@@ -1296,14 +1296,15 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       },
       ...options,
     })
-    const send = ({ topic = TOPIC, messages, acks = -1, timeout, compression, prepared = false }) =>
-      accumulator.append({
-        acks,
-        timeout,
-        compression,
-        topicMessages: [{ topic, messages }],
-        prepared,
-      })
+    const send = ({
+      topic = TOPIC,
+      messages,
+      topicMessages = [{ topic, messages }],
+      acks = -1,
+      timeout,
+      compression,
+      prepared = false,
+    }) => accumulator.append({ acks, timeout, compression, topicMessages, prepared })
     const forceClose = () => {
       const error = new KafkaJSProducerClosedError('The producer was closed before sending', {
         outcome: 'unsent',
@@ -1544,14 +1545,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
         ],
       },
     ])
-    const extra = watch(
-      fixture.send({
-        topic: TOPIC,
-        messages: snapshot[0].messages,
-        compression: 0,
-        prepared: true,
-      })
-    )
+    const extra = watch(fixture.send({ topicMessages: snapshot, compression: 0, prepared: true }))
     await flushAll()
 
     expect(fixture.earlier.state).toBe('pending')
@@ -1692,14 +1686,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
         throw new Error('shared store byteLength must not run')
       },
     })
-    const third = watch(
-      fixture.send({
-        topic: TOPIC,
-        messages: snapshot[0].messages,
-        compression: 0,
-        prepared: true,
-      })
-    )
+    const third = watch(fixture.send({ topicMessages: snapshot, compression: 0, prepared: true }))
     await flushAll()
 
     await jest.advanceTimersByTimeAsync(LINGER)
@@ -2087,12 +2074,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     const snapshot = Accumulator.snapshot([{ topic: TOPIC, messages: [{ value: revoked }] }])
 
     const headSend = watch(
-      revokedFixture.send({
-        topic: TOPIC,
-        messages: snapshot[0].messages,
-        compression: 0,
-        prepared: true,
-      })
+      revokedFixture.send({ topicMessages: snapshot, compression: 0, prepared: true })
     )
     await flushAll()
     const tailSend = watch(revokedFixture.send({ topic: TOPIC, messages: [{ value: 'tail' }] }))

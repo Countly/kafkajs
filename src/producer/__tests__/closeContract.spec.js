@@ -654,7 +654,10 @@ describe('a closed lifecycle opens nothing on the wire', () => {
   const NODES = [{ id: 0, host: 'node0', port: 9092 }]
   const closed = new KafkaJSConnectionError('the producer was closed')
 
-  /** A producer cluster on a scripted wire with its metadata loaded, and the wire's schedule. */
+  /**
+   * A producer cluster on a scripted wire with its metadata loaded and node 0 connected, and the
+   * wire's schedule.
+   */
   const loaded = async () => {
     const schedule = new Schedule()
     const wire = producerScript(createScriptedCluster({ nodes: NODES, schedule }), { topic: TOPIC })
@@ -673,7 +676,8 @@ describe('a closed lifecycle opens nothing on the wire', () => {
     })
     await cluster.connect()
     await cluster.addMultipleTargetTopics([TOPIC])
-    return { schedule, wire, cluster, seed: cluster.brokerPool.seedBroker }
+    const broker = await cluster.findBroker({ nodeId: 0 })
+    return { schedule, wire, cluster, broker }
   }
 
   const apis = (wire) => wire.requests().map(({ api }) => api)
@@ -682,10 +686,10 @@ describe('a closed lifecycle opens nothing on the wire', () => {
     ['an unconditional', (cluster, fence) => cluster.refreshMetadata({ fence })],
     ['a conditional', (cluster, fence) => cluster.refreshMetadataIfNecessary({ fence })],
   ])(
-    '%s metadata refresh held at the seed reconnect writes no further frame',
+    '%s metadata refresh held at a broker reconnect writes no further frame',
     async (_, refresh) => {
-      const { schedule, wire, cluster, seed } = await loaded()
-      await seed.disconnect()
+      const { schedule, wire, cluster, broker } = await loaded()
+      await broker.disconnect()
       await jest.advanceTimersByTimeAsync(2000)
       const generation = new Generation()
       const gate = schedule.hold({ api: 'ApiVersions' })
@@ -709,12 +713,12 @@ describe('a closed lifecycle opens nothing on the wire', () => {
   )
 
   test('a Metadata request on a closed lifecycle opens no socket and writes no frame', async () => {
-    const { wire, cluster, seed } = await loaded()
-    await seed.disconnect()
+    const { wire, cluster, broker } = await loaded()
+    await broker.disconnect()
     const frames = wire.requests().length
     const sockets = wire.sockets().length
 
-    await expect(seed.metadata([TOPIC], { guard: () => closed })).rejects.toBe(closed)
+    await expect(broker.metadata([TOPIC], { guard: () => closed })).rejects.toBe(closed)
     await jest.advanceTimersByTimeAsync(1000)
 
     expect(wire.requests()).toHaveLength(frames)
@@ -723,12 +727,12 @@ describe('a closed lifecycle opens nothing on the wire', () => {
   })
 
   test('a Metadata request on a connected broker whose lifecycle closes before the write writes nothing', async () => {
-    const { wire, cluster, seed } = await loaded()
+    const { wire, cluster, broker } = await loaded()
     const frames = wire.requests().length
     let calls = 0
     const guard = () => (++calls > 1 ? closed : null)
 
-    await expect(seed.metadata([TOPIC], { guard })).rejects.toBe(closed)
+    await expect(broker.metadata([TOPIC], { guard })).rejects.toBe(closed)
 
     expect(wire.requests()).toHaveLength(frames)
     await cluster.disconnect({ drainTimeout: 0 })

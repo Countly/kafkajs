@@ -1650,6 +1650,87 @@ now logged.
 
 Wire and connection behavior: negotiated versions, version floors, authentication and rebootstrap.
 
+- **The bootstrap connection now closes after the first nonempty Metadata answer.** Once a
+  Metadata answer names brokers, the client stops using its bootstrap connection and talks to those
+  brokers, each on its own connection, even the broker at the seed address; so that broker costs
+  one more connection setup (ApiVersions, and SASL) than in kafkajs 2.2.4, and `isConnected()` can
+  be false until the first request to a listed broker connects. An answer that names no broker
+  changes neither the broker list nor the bootstrap connection (its topics are still used);
+  kafkajs 2.2.4 emptied its broker list on such an answer, which closed every broker connection.
+  A reconnect or rebootstrap reads `brokers` again and dials the next seed in turn. *What to do:*
+  nothing, unless a firewall allows only the seed address: every advertised broker address must
+  be reachable. Client telemetry (`enableMetricsPush: true`) sends no request on any application
+  connection and never changes the broker list or the application's connections; its own
+  connection is its only dial. When only the bootstrap connection is up, telemetry reads the
+  versions that connection already negotiated: without the telemetry APIs it reports them
+  unsupported with no request and no dial; with them it opens its own connection to the bootstrap
+  address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
+  stays on the broker it picked and moves only when that connection fails; when it fails after the
+  bootstrap connection closed and no listed broker is connected, telemetry waits until the
+  application connects one.
+
+- **A consumer's subscription check and its group leader's topic read retry like every other
+  discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every
+  attempt, so one dead broker used up the whole retry budget, and these reads did not wait for
+  `bootstrapResolveTimeout`. Now they wait for the bootstrap addresses to resolve, make one pass
+  over the listed brokers in shuffled order (or over the next seed while none is listed) per
+  attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
+  read also ends at the join deadline. Any failure of a listed broker except a credentials failure
+  or a `REBOOTSTRAP_REQUIRED` answer moves on to the next listed broker. A credentials failure ends
+  the read at once with that error; a `REBOOTSTRAP_REQUIRED` answer goes on to the new bootstrap
+  connection once its rebootstrap worked (see "When one known broker rejects the client's
+  credentials" below).
+  *What to do:* nothing.
+
+- **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
+  its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata
+  answer named brokers, discovery tries only those brokers; the seed list is read again only by
+  a rebootstrap (`metadataRecoveryStrategy: 'rebootstrap'`, the default, and Kafka's KIP-899 and
+  KIP-1102), which starts after `metadataRecoveryRebootstrapTriggerMs` of failures, when every
+  known broker is unavailable (once Metadata has worked since the last rebootstrap), or when the
+  cluster asks for it. With
+  `metadataRecoveryStrategy: 'none'` the client dials no seed while it still holds a known broker;
+  once connection errors have removed every known broker, the next discovery starts again from
+  the seed list.
+  *What to do:* nothing with the default; with `'none'`, keep the listed broker addresses
+  reachable.
+
+- **When one known broker rejects the client's credentials, the call can fail with that
+  authentication error.** It fails when no broker is connected and the pass reaches the rejecting
+  broker before a healthy one; brokers are tried in shuffled order, so a healthy broker tried first
+  still connects. The same holds when a broker does not enable the SASL mechanism, and when the
+  OAUTHBEARER token provider fails, also when the retries ended on it. kafkajs 2.2.4 swallowed the
+  error and went on with the next broker or its seed connection; the Java client treats an
+  authentication failure as fatal, and so does this client now.
+
+  A `REBOOTSTRAP_REQUIRED` answer (129) from a known broker also stops trying the other known
+  brokers, since it asks the whole client to rebuild. The client rebootstraps, and when that works
+  the same call goes on to the new bootstrap connection, as the Java client does; a rebootstrap
+  that another call ran and that worked since the call began counts too. The call fails with the
+  129 only when no rebootstrap worked, or when the new bootstrap connection answers 129 too; when
+  new metadata arrived during the rebootstrap, it fails with a retriable error so the next attempt
+  uses that metadata. With `metadataRecoveryStrategy: 'none'` the client does not rebootstrap, so
+  while it looks for a broker to connect to (the discovery pass), a 129 is one broker's failure and
+  the next known broker is tried.
+
+  Every other failure to connect still moves on to the next known broker. This applies to
+  `connect()` and to the discovery that metadata refreshes, admin calls and group and coordinator
+  lookups run when no broker is connected. A call that picks among the known brokers itself, such
+  as a coordinator lookup, moves on only after a connection failure, and fails at once with any
+  other error, a 129 included. During a SCRAM credential rollout, retry the call once the
+  brokers agree. *What to do:* fix the credentials or the SASL mechanism; the error now names the
+  cause.
+
+- **A broker that does not enable the configured SASL mechanism fails the login with
+  `KafkaJSSASLAuthenticationError`.** kafkajs 2.2.4 threw the broker's `UNSUPPORTED_SASL_MECHANISM`
+  (33) answer as a `KafkaJSProtocolError`. It is now a credentials failure, as in the Java client.
+  The error keeps `type` `'UNSUPPORTED_SASL_MECHANISM'` and `code` 33, and its `cause` is the
+  broker's answer. It ends discovery, never counts toward a rebootstrap, and a share consumer does
+  not restart for it. *What to do:* code that matches `error.type` or `error.code` keeps working;
+  code that checks `instanceof KafkaJSProtocolError` or `error.name === 'KafkaJSProtocolError'`
+  should check `KafkaJSSASLAuthenticationError` instead, or read `error.cause`. Fix the
+  `sasl.mechanism` setting or enable the mechanism on the broker.
+
 - **Oversized arrays and tagged sections in responses are rejected.** A protocol response that
   declares more than 1,000,000 array entries or more than 10,000 tagged fields now fails with a
   non-retriable `KafkaJSPartialMessageError` before anything is allocated, matching the limits of the
@@ -1705,7 +1786,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   least `1`. With the default strategy the client rebuilds its connections and its metadata from
   the broker list you configured when any of three things happen: metadata has been failing
   *continuously* for the trigger window, a broker answers `REBOOTSTRAP_REQUIRED` (error code 129),
-  or every broker the client knows about has become unreachable. "Continuously" is measured from
+  or every broker the client knows about has become unreachable (fails to connect; a broker that
+  rejects the credentials, fails the TLS handshake or answers with an error is reachable and
+  never counts; see [Configuration](Configuration.md)). "Continuously" is measured from
   the first failure that follows a success, and any success clears it — so an idle client that hits
   one transient metadata failure and then succeeds never rebootstraps, however long it has been
   running. A rebootstrap does not wait for the connections it replaces: they take no new request
@@ -1732,13 +1815,19 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
 
   *New during a rebootstrap:* a metadata refresh that a rebootstrap overtakes rejects with a
   retriable `KafkaJSConnectionError`, unless the caller refused first (a lifecycle close or a
-  deadline, whose own error wins) or a `REBOOTSTRAP_REQUIRED` answer to the refresh's own requests
-  started the rebootstrap (that error is kept). This can reach `consumer.subscribe()` (it rejects; with a
+  deadline, whose own error wins). A `REBOOTSTRAP_REQUIRED` answer to the refresh's own request
+  ends the same way once the rebootstrap it started has worked; if that rebootstrap fails, the
+  refresh rejects with its failure. The 129 itself is the error only when no rebootstrap followed,
+  when a known broker answered it while connecting and no rebootstrap worked, or when the bootstrap
+  connection answered it while connecting. This can reach `consumer.subscribe()` (it rejects; with a
   pattern it keeps the previous subscription; call it again), `consumer.run()` startup (the run
   crashes with this retriable error and restarts by the restart policy, also with
   `retry: { retries: 0 }`), admin calls (many reject at once; call them again) and producer sends
   (retried within their retry settings). kafkajs 2.2.4 never rebootstraps and never shows this
-  error; `metadataRecoveryStrategy: 'none'` removes it.
+  error; `metadataRecoveryStrategy: 'none'` removes it. After an outage of the only known broker,
+  the reconnect rebootstraps and clears the metadata, so a producer's `KafkaJSDeliveryTimeout` can
+  have `KafkaJSMetadataNotLoaded` as its cause instead of a `KafkaJSConnectionError`, although the
+  broker is the one that is down.
 
 - **Negotiated protocol versions moved up.** Against a Kafka 4.1 or 4.3 broker the client now
   negotiates: Metadata **v13** (was v6), Produce **v13** (was v7; **v11** when a topic's id is not
@@ -2046,23 +2135,13 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   been read once by that client, later parallel reads of those topics are not affected. *What to
   do:* read each topic once, awaited, before you read topics in parallel, or await the calls in
   sequence.
-- **A metadata answer can arrive without its brokers.** This applies to every client. When the
-  seed broker is replaced by a connection failure while a metadata request is in flight, or while
-  an answer's new brokers are still being connected, the answer's topic metadata is installed and
-  routing listeners are told before those brokers are in the broker table. If a rebootstrap
-  happens while those brokers are being connected, the refresh stops and rejects, but the answer's
-  topic metadata events and dropped producer topics are not undone. A metadata answer that arrives
-  after a rebootstrap installs nothing and its refresh rejects with a retriable
-  `KafkaJSConnectionError`. The next request to a broker the answer listed but the client did not
-  already know, or knew at another address, fails with the transient `KafkaJSBrokerNotFound` error
-  `Broker N not found in the cached metadata`, and the client refreshes its metadata. A call with
-  retries left recovers on its next attempt; a call with no retries left fails with that error.
-
 - **Metadata answers other than a refresh are not fenced across a rebootstrap.** Coordinator
   lookups, lookups by topic id, `assign()`, offset lookups and the leader hints carried in Produce
   and Fetch answers can still act on an answer from before a rebootstrap until the next metadata
   refresh replaces it. If the old cluster is still reachable, such an answer can send a later
-  request there, and a write or offset commit that succeeds there stays. A broker chosen just
+  request there, and a write or offset commit that succeeds there stays. A hint from before a
+  rebootstrap cannot fill the emptied broker list: it changes nothing until a Metadata answer
+  names brokers. A broker chosen just
   before a rebootstrap can be handed to a caller; its request may fail with a retriable connection
   error or may still succeed on the old cluster.
 

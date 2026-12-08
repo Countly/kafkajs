@@ -42,8 +42,6 @@ const sharedBufferLength = Object.getOwnPropertyDescriptor(
   SharedArrayBuffer.prototype,
   'byteLength'
 ).get
-/** Fixed-length Buffer views created by this module, never rewrapped on a later pass. */
-const OWNED_BUFFERS = new WeakSet()
 
 /**
  * Whether `value` is a genuine `Buffer` backed by `Uint8Array` internal slots, rather than a
@@ -90,32 +88,28 @@ const fixedView = (view) => {
 }
 
 /**
- * Captures the extent of a genuine Buffer in a library-owned fixed view without reading own
- * properties of the view or its backing store. An already owned view is returned as-is so its
- * captured extent survives a transient shrink; an object without typed-array internal slots is
- * returned untouched so intrinsic sizing rejects it before admission; an unowned genuine view
- * whose store is already detached or out of bounds is refused, so no later regrow can expose
- * uncharged bytes.
+ * Captures the extent of a genuine Buffer in a fresh library-owned fixed view without reading own
+ * properties of the view or its backing store. An object without typed-array internal slots is
+ * returned untouched so intrinsic sizing rejects it before admission; a genuine view whose store
+ * is already detached or out of bounds is refused, so no later regrow can expose uncharged bytes.
+ * Nothing remembers the views it makes: a record's Buffers are captured once, and a record whose
+ * Buffers were captured is never passed here again (see `batchRecord` in the accumulator), so its
+ * views keep their extent through a transient shrink.
  * @param {Buffer} view
  * @returns {Buffer}
- * @throws {KafkaJSInvalidConfigurationError} when an unowned genuine view cannot be read
+ * @throws {KafkaJSInvalidConfigurationError} when a genuine view cannot be read
  */
 const ownedBuffer = (view) => {
-  if (OWNED_BUFFERS.has(view)) {
-    return view
-  }
   if (!isGenuineBuffer(view)) {
     return view
   }
   probe(view)
-  const copy = fixedView(view)
-  OWNED_BUFFERS.add(copy)
-  return copy
+  return fixedView(view)
 }
 
 /**
- * Creates a fresh, unbranded Buffer view over the same bytes for user-facing callbacks such as a
- * custom partitioner, so no view in `OWNED_BUFFERS` ever escapes the producer.
+ * Creates a fresh Buffer view over the same bytes for user-facing callbacks such as a custom
+ * partitioner, so no view the producer keeps ever escapes the producer.
  * @param {Buffer} view
  * @returns {Buffer}
  * @throws {KafkaJSInvalidConfigurationError} when `view` is detached or out of bounds
@@ -414,7 +408,7 @@ class SendCopy {
       return
     }
     const owned = ownedBuffer(view)
-    if (!isReadableView(owned) || !pinsStore(owned)) {
+    if (!pinsStore(owned)) {
       container[key] = owned
       return
     }
@@ -444,9 +438,7 @@ class SendCopy {
         throw new KafkaJSInvalidConfigurationError(CHANGED)
       }
       store.set(view, offset)
-      const slice = store.subarray(offset, offset + length)
-      OWNED_BUFFERS.add(slice)
-      slots[i][slots[i + 1]] = slice
+      slots[i][slots[i + 1]] = store.subarray(offset, offset + length)
       offset += length
     }
   }

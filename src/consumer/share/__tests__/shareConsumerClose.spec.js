@@ -1583,12 +1583,12 @@ describe('captured share close', () => {
     }
 
     /**
-     * @param {object} pool A real pool retained after its run ended: two slots for a broker, one
-     *   for a coordinator transport.
+     * @param {object} pool A real pool retained after its run ended: two slots for an ordinary
+     *   broker, one for a coordinator or bootstrap transport.
      * @returns {void} Asserts every slot has no requests or pool-drain listeners left.
      */
     const expectPoolReleased = (pool) => {
-      expect(pool.pool).toHaveLength(pool.role === 'coordinator' ? 1 : 2)
+      expect(pool.pool).toHaveLength(pool.role === 'ordinary' ? 2 : 1)
       for (const { requestQueue } of pool.pool) {
         expect([requestQueue.pending.length, requestQueue.inflight.size]).toEqual([0, 0])
         expect(requestQueue.eventNames()).toEqual([])

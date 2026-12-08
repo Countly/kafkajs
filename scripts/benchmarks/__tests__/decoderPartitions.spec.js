@@ -45,6 +45,7 @@ const evidence = () =>
     const schedule = createSchedule(seed)
     return {
       partition,
+      role: 'pr',
       baselineSha: 'a'.repeat(40),
       candidateSha: 'b'.repeat(40),
       node: 'v26.0.0',
@@ -608,10 +609,11 @@ describe('Decoder measurement partitions', () => {
   })
 
   it('requires a run partition and combines offline files without collecting again', async () => {
-    expect(() => parseArgs(['--run', '--baseline', 'a'.repeat(40)])).toThrow(/usage/)
-    expect(
-      parseArgs(['--run', '--baseline', 'a'.repeat(40), '--partition', 'frame-1m'])
-    ).toMatchObject({ partition: 'frame-1m' })
+    const run = ['--run', '--role', 'pr', '--baseline', 'a'.repeat(40)]
+    expect(() => parseArgs(run)).toThrow(/usage/)
+    expect(parseArgs([...run, '--partition', 'frame-1m'])).toMatchObject({
+      partition: 'frame-1m',
+    })
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-partitions-'))
     try {
       const files = evidence().map((input) => {
@@ -622,6 +624,41 @@ describe('Decoder measurement partitions', () => {
       const argv = files.flatMap((file) => ['--input', file])
       expect(await main(argv, () => {})).toBe(0)
       expect(await main(argv.slice(2), () => {})).toBe(1)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('combines partitions of one role only and states the role and baseline in its record, log and summary', async () => {
+    const mixed = evidence()
+    mixed[1].role = 'release-drift'
+    const refused = combine(mixed)
+    expect(refused.pass).toBe(false)
+    expect(refused.problems).toContain('role differs across partitions')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-role-'))
+    try {
+      const argv = evidence().flatMap((input) => {
+        input.role = 'release-drift'
+        const file = path.join(dir, `${input.partition}.json`)
+        fs.writeFileSync(file, JSON.stringify(input))
+        return ['--input', file]
+      })
+      const out = path.join(dir, 'combined.json')
+      const summary = path.join(dir, 'summary.md')
+      const lines = []
+      const env = { GITHUB_STEP_SUMMARY: summary }
+      expect(await main([...argv, '--out', out], (line) => lines.push(line), env)).toBe(0)
+      const identity = `decoder comparison: role release-drift, baseline ${'a'.repeat(40)}, candidate ${'b'.repeat(40)}`
+      expect(lines[0]).toBe(identity)
+      expect(fs.readFileSync(summary, 'utf8').split('\n')[0]).toBe(identity)
+      const record = JSON.parse(fs.readFileSync(out, 'utf8'))
+      expect(record).toMatchObject({
+        role: 'release-drift',
+        baselineSha: 'a'.repeat(40),
+        candidateSha: 'b'.repeat(40),
+        result: { pass: true },
+      })
+      expect(record.partitions.map(({ role }) => role)).toEqual(Array(3).fill('release-drift'))
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }

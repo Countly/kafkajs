@@ -97,9 +97,11 @@ describe('Broker > connect', () => {
       logger: newLogger(),
     })
 
-    await expect(broker.connect()).rejects.toThrow(
-      'The broker does not support the requested SASL mechanism'
-    )
+    const error = await broker.connect().catch((e) => e)
+    expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(error.message).toBe('SASL FAKE-MECHANISM mechanism is not supported by the server')
+    expect(error.code).toBe(33)
+    expect(error.cause.type).toBe('UNSUPPORTED_SASL_MECHANISM')
   })
 
   describeIfOauthbearerDisabled('when PLAIN is configured', () => {

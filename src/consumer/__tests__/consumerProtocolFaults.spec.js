@@ -1,7 +1,11 @@
 const Protocol = require('../groupProtocol/consumer')
 const GroupOwnership = require('../groupOwnership')
 const Emitter = require('../../instrumentation/emitter')
-const { KafkaJSProtocolError, KafkaJSServerDoesNotSupportApiKey } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSProtocolError,
+  KafkaJSServerDoesNotSupportApiKey,
+} = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const STEPS = Object.freeze([
@@ -42,8 +46,9 @@ const failure = (fault) => {
   })
 }
 /** @param {string} state phase held by the test @param {Error} error response error
+ * @param {object} [coordinatorLookup] the membership's lookup; its own over the cluster when absent
  * @returns {object} real membership, ownership guard and one scripted broker */
-const build = (state, error) => {
+const build = (state, error, coordinatorLookup) => {
   const ownership = new GroupOwnership()
   const log = {
     namespace() {
@@ -75,6 +80,7 @@ const build = (state, error) => {
     instrumentationEmitter: new Emitter(),
     logger: log,
     retry: { initialRetryTime: 300, factor: 0 },
+    coordinatorLookup,
   })
   p.state = state
   p.memberEpoch = state === 'JOINING' ? 0 : 7
@@ -206,6 +212,139 @@ describe('Consumer > heartbeat answered after the member began joining anew', ()
     await h.p.sendHeartbeat({})
     expect(h.p.membershipRevision).toBe(revision)
     expect(h.p.memberEpoch).toBe(8)
+  })
+})
+
+describe('Consumer > a failed heartbeat and the current coordinator binding', () => {
+  beforeEach(() => jest.useFakeTimers())
+  afterEach(() => {
+    jest.restoreAllMocks()
+    jest.useRealTimers()
+  })
+
+  /**
+   * A reconciling member over a scripted coordinator lookup: `send` runs the work on `sendBroker`
+   * and `sendBinding`, `resolve` finds `resolved` and `invalidate` answers `invalidates`.
+   * @returns {object} the member harness, with `lookup`
+   */
+  const scripted = ({
+    sendBroker,
+    sendBinding = null,
+    resolved,
+    currentBinding,
+    invalidates = true,
+  }) => {
+    const lookup = {
+      currentBinding,
+      invalidate: jest.fn(() => invalidates),
+      resolve: jest.fn(async () => ({ transport: { broker: resolved } })),
+      send: jest.fn(async (work) => work(sendBroker, sendBinding)),
+    }
+    return { ...build('RECONCILING', failure(16), lookup), lookup }
+  }
+
+  /**
+   * Holds a heartbeat on an old binding, lets another call find `current`, then fails the
+   * heartbeat. A stale failure is one whose binding the lookup no longer holds.
+   * @returns {Promise<object>} the member harness, with the failed `outcome` and `current`
+   */
+  const failedOnOldBinding = async (error, { stale }) => {
+    let fail
+    let sent
+    const requested = new Promise((resolve) => (sent = resolve))
+    const old = {
+      consumerGroupHeartbeat: jest.fn(() => {
+        sent()
+        return new Promise((_resolve, reject) => (fail = reject))
+      }),
+    }
+    const current = { consumerGroupHeartbeat: jest.fn() }
+    const oldBinding = { transport: { broker: old } }
+    const h = scripted({
+      sendBroker: old,
+      sendBinding: oldBinding,
+      resolved: current,
+      currentBinding: stale ? { transport: { broker: current } } : oldBinding,
+      invalidates: !stale,
+    })
+
+    const outcome = h.p.sendHeartbeat({}).catch((failed) => failed)
+    await requested
+    await h.p.connect()
+    fail(error)
+    return { ...h, current, oldBinding, outcome: await outcome }
+  }
+
+  it('keeps the coordinator another call installed when a heartbeat on the old binding loses its coordinator', async () => {
+    const error = failure(16)
+
+    const h = await failedOnOldBinding(error, { stale: false })
+
+    expect(h.outcome).toBe(error)
+    expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
+    expect(h.p.coordinator).toBe(h.current)
+    expect(h.manager.requestTick).toHaveBeenCalledTimes(1)
+    expect(h.p.backoff.isDue(Date.now())).toBe(true)
+  })
+
+  it('asks for no new lookup and arms no backoff when a heartbeat on a replaced binding loses its coordinator', async () => {
+    const error = failure(16)
+
+    const h = await failedOnOldBinding(error, { stale: true })
+
+    expect(h.outcome).toBe(error)
+    expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
+    expect(h.p.coordinator).toBe(h.current)
+    expect(h.manager.requestTick).not.toHaveBeenCalled()
+    expect(h.p.backoff.isDue(Date.now())).toBe(false)
+    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+  })
+
+  it('arms no backoff when a heartbeat on a replaced binding fails with an error of no known kind', async () => {
+    const error = new Error('unclassified')
+
+    const h = await failedOnOldBinding(error, { stale: true })
+
+    expect(h.outcome).toBe(error)
+    expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
+    expect(h.p.coordinator).toBe(h.current)
+    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+  })
+
+  it('keeps the coordinator known when a heartbeat fails unwritten while a binding is current', async () => {
+    const current = { consumerGroupHeartbeat: jest.fn() }
+    const h = scripted({
+      resolved: current,
+      currentBinding: { transport: { broker: current } },
+    })
+    h.lookup.send.mockRejectedValue(new KafkaJSConnectionError('Connection error: no route'))
+    await h.p.connect()
+
+    await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    expect(h.lookup.invalidate).not.toHaveBeenCalled()
+    expect(h.p.coordinator).toBe(current)
+    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+    expect(current.consumerGroupHeartbeat).not.toHaveBeenCalled()
+  })
+
+  it('forgets the coordinator and backs off when a heartbeat fails unwritten and no binding is current', async () => {
+    const current = { consumerGroupHeartbeat: jest.fn() }
+    const h = scripted({
+      resolved: current,
+      currentBinding: { transport: { broker: current } },
+    })
+    h.lookup.send.mockImplementation(async () => {
+      h.lookup.currentBinding = null
+      throw new KafkaJSConnectionError('Connection error: no route')
+    })
+    await h.p.connect()
+
+    await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    expect(h.lookup.invalidate).not.toHaveBeenCalled()
+    expect(h.p.coordinator).toBeNull()
+    expect(h.p.backoff.remaining(Date.now())).toBe(300)
   })
 })
 const ConsumerGroup = require('../consumerGroup')

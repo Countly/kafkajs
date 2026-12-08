@@ -1,5 +1,10 @@
 const createAdmin = require('..')
-const { KafkaJSTimeout, KafkaJSError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSTimeout,
+  KafkaJSError,
+  KafkaJSNumberOfRetriesExceeded,
+} = require('../../errors')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const held = () => {
@@ -253,24 +258,18 @@ describe('admin invocation deadlines', () => {
     const BrokerPool = require('../../cluster/brokerPool')
     const { runWithDeadline } = require('../deadline')
     const first = held()
-    const pool = {
-      brokers: { 1: { isConnected: () => false }, 2: { isConnected: () => false } },
-      findBroker: jest
-        .fn()
-        .mockImplementationOnce(() => first.promise)
-        .mockResolvedValue({}),
-      shouldRebootstrapOnAllBrokersUnavailable: () => false,
-      connect: jest.fn(),
-    }
-    const result = observe(
-      runWithDeadline('selection', 5, () => BrokerPool.prototype.findConnectedBroker.call(pool))
-    )
+    const pool = new BrokerPool({ logger })
+    pool.brokers = { 1: { isConnected: () => false }, 2: { isConnected: () => false } }
+    pool.findBroker = jest
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockResolvedValue({})
+    const result = observe(runWithDeadline('selection', 5, () => pool.findConnectedBroker()))
     await jest.advanceTimersByTimeAsync(5)
-    first.reject(new Error('first broker failed'))
+    first.reject(new KafkaJSConnectionError('first broker failed'))
     await flush()
     expect(result.error).toBeInstanceOf(KafkaJSTimeout)
     expect(pool.findBroker).toHaveBeenCalledTimes(1)
-    expect(pool.connect).not.toHaveBeenCalled()
   })
 
   it('the real metadata pool coalesces callers and stops retrying after its final waiter', async () => {
@@ -657,8 +656,8 @@ describe('recovery and cleanup enrollment', () => {
 
   const recovery = () => {
     const gate = held()
-    const old = { id: 'old' }
-    const replacement = { id: 'replacement' }
+    const old = { id: 'old', isConnected: () => false }
+    const replacement = { id: 'replacement', isConnected: () => true, connect: async () => {} }
     const unused = { id: 'unused' }
     const pool = new BrokerPool({ logger })
     pool.seedBroker = old
@@ -668,10 +667,9 @@ describe('recovery and cleanup enrollment', () => {
     pool.closeObsolete = jest.fn()
     pool.brokers = { 0: { isConnected: () => false } }
     pool.findBroker = jest.fn(async () => {
-      throw new Error('unavailable')
+      throw new KafkaJSConnectionError('unavailable')
     })
     pool.shouldRebootstrapOnAllBrokersUnavailable = () => true
-    pool.connect = jest.fn(async () => {})
     return { pool, gate, old, replacement, unused }
   }
 
@@ -768,7 +766,6 @@ describe('recovery and cleanup enrollment', () => {
     expect(pool.seedBroker).toBe(old)
     expect(pool.closePool).toHaveBeenCalledWith(unused)
     expect(pool.createBroker).not.toHaveBeenCalled()
-    expect(pool.connect).not.toHaveBeenCalled()
     expect(jest.getTimerCount()).toBe(0)
   })
 

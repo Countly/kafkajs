@@ -288,6 +288,46 @@ describe('Bootstrap DNS resolution', () => {
     }
   )
 
+  test.each(KINDS)(
+    'a %s assigning before connect waits for bootstrap DNS and dials nothing until it resolves through the public client',
+    async (kind) => {
+      const { consumer } = startConsumer(kind)
+      plan.current = () => 'hold'
+      let assigned = false
+      const assigning = consumer
+        .assign([{ topic: TOPIC, partitions: [0] }])
+        .then(() => (assigned = true))
+      assigning.catch(() => {})
+      await advance(STEP)
+
+      expect(dnsStub.calls).toHaveLength(NODES.length)
+      expect(scripted.sockets()).toHaveLength(0)
+      expect(scripted.requests()).toHaveLength(0)
+      expect(assigned).toBe(false)
+
+      dnsStub.calls[0].callback(null, ADDRESSES)
+      await until(assigning)
+
+      expect(assigned).toBe(true)
+      expect(scripted.requests().map(({ api }) => api)).toContain('Metadata')
+    }
+  )
+
+  test.each(KINDS)(
+    'a %s assigning before connect rejects with the terminal bootstrap DNS error and spends no retries through the public client',
+    async (kind) => {
+      const { consumer } = startConsumer(kind)
+
+      const assigning = consumer.assign([{ topic: TOPIC, partitions: [0] }]).catch((error) => error)
+      await advance(DEADLINE)
+      const error = await assigning
+
+      expect(error).toBeInstanceOf(KafkaJSBootstrapResolutionError)
+      expect(scripted.sockets()).toHaveLength(0)
+      expect(scripted.requests()).toHaveLength(0)
+    }
+  )
+
   test('admin disconnect cancels bootstrap DNS before draining admitted work through the public client', async () => {
     const admin = track(newKafka().admin({ retry: RETRY }))
     plan.current = () => 'hold'

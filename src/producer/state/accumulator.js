@@ -385,22 +385,50 @@ const ownedHeaders = (headers, copies) => {
 }
 
 /**
- * A plain array of `own(element)` for each element of `list`, holes kept. Built by index, so the
+ * An array of `own(element)` for each element of `list`, holes kept. Built by index, so the
  * result is the producer's own array whatever class, iterator or `map` the caller's list has.
  * @template T, U
  * @param {T[]} list
  * @param {(element: T) => U} own
+ * @param {ArrayConstructor} [Type] the class of the result
  * @returns {U[]}
  */
-const ownedList = (list, own) => {
+const ownedList = (list, own, Type = Array) => {
   const { length } = list
-  const copy = new Array(length)
+  const copy = new Type(length)
   for (let i = 0; i < length; i++) {
     if (i in list) {
       copy[i] = own(list[i])
     }
   }
   return copy
+}
+
+/**
+ * A send's records as `Accumulator.snapshot` made them, and the only list `Accumulator#append`
+ * takes to hold Buffer views the producer made: any other list, whatever its elements, has each
+ * Buffer captured again where its records join batches. Lists derived from it are plain arrays.
+ */
+class CapturedSend extends Array {
+  static get [Symbol.species]() {
+    return Array
+  }
+
+  /**
+   * The same records with the entries of one topic joined into one entry, in call order.
+   * @returns {CapturedSend}
+   */
+  byTopic() {
+    return this.reduce((merged, { topic, messages }) => {
+      const index = merged.findIndex(({ topic: mergedTopic }) => topic === mergedTopic)
+      if (index === -1) {
+        merged.push({ topic, messages })
+      } else {
+        merged[index].messages = [...merged[index].messages, ...messages]
+      }
+      return merged
+    }, new CapturedSend())
+  }
 }
 
 /**
@@ -443,7 +471,10 @@ const ownedRecord = (message, copies) => {
   return record
 }
 
-/** Replaces each genuine Buffer in a batch record with a fixed-length producer-owned view. */
+/**
+ * Replaces each genuine Buffer in a batch record with a fixed-length producer-owned view, and
+ * refuses one already detached or out of bounds (`ownedBuffer`).
+ */
 const OWN_BUFFERS = {
   note(container, key) {
     const view = container[key]
@@ -453,33 +484,40 @@ const OWN_BUFFERS = {
   },
 }
 
+/** Keeps each Buffer of a record of a `CapturedSend`: they are views the producer made. */
+const KEEP_BUFFERS = { note() {} }
+
 /**
- * A record as its batch carries it, read once into plain data before any batch changes: a custom
- * partitioner works on the producer's copy and may have changed it, getters included. Its key,
+ * A record as its batch carries it, read once into plain data before any batch changes: its key,
  * value, headers and timestamp are each read exactly once, its other own enumerable fields are
- * kept, its headers are copied as `ownedHeaders` copies them, every Buffer is wrapped in a
- * producer-owned view over the same bytes (`OWN_BUFFERS`) and an object timestamp is captured once
- * as an exact decimal string (`ownTimestamp`). A `BigInt` timestamp other than `0n` becomes a
- * `Long`: the record encoder subtracts a batch's timestamps from each other, and a `BigInt` cannot
- * be mixed with the numbers of the other sends' records; like `0`, `0n` means the send time, which
- * a `Long` of 0 would not. The copy is what `#measure` validates, sizes and charges, and what the
- * batch carries.
+ * kept, its headers are copied as `ownedHeaders` copies them, and an object timestamp is captured
+ * once as an exact decimal string (`ownTimestamp`). Each Buffer goes through `buffers`: the
+ * records of a `CapturedSend` keep the views `Accumulator.snapshot` made, so their extent survives
+ * a transient shrink, and no code of the caller's can replace one (a custom partitioner works on
+ * a frozen copy, see `DeliveryCallbacks#partitioner`); the records of any other list have their
+ * Buffers wrapped in producer-owned views over the same bytes (`OWN_BUFFERS`). A `BigInt`
+ * timestamp other than `0n` becomes a `Long`: the record encoder subtracts a batch's timestamps
+ * from each other, and a `BigInt` cannot be mixed with the numbers of the other sends' records;
+ * like `0`, `0n` means the send time, which a `Long` of 0 would not. The copy is what `#measure`
+ * validates, sizes and charges, and what the batch carries.
  * @param {object} message
+ * @param {{ note(container: object, key: string|number): void }} buffers `KEEP_BUFFERS` or
+ *   `OWN_BUFFERS`
  * @returns {object}
  * @throws {*} whatever reading one of its fields or converting its timestamp throws
  */
-const batchRecord = (message) => {
+const batchRecord = (message, buffers) => {
   const { key, value, headers, timestamp, ...record } = message
   if (key !== undefined) {
     record.key = key
-    OWN_BUFFERS.note(record, 'key')
+    buffers.note(record, 'key')
   }
   if (value !== undefined) {
     record.value = value
-    OWN_BUFFERS.note(record, 'value')
+    buffers.note(record, 'value')
   }
   if (headers !== undefined) {
-    record.headers = headers === null ? null : ownedHeaders(headers, OWN_BUFFERS)
+    record.headers = headers === null ? null : ownedHeaders(headers, buffers)
   }
   if (timestamp !== undefined) {
     record.timestamp = timestamp
@@ -1023,6 +1061,8 @@ class PendingSend {
   constructor(records, deadline, pinner) {
     /** @type {?{ topic: string, messages: object[] }[]} `null` once the send has settled or joined */
     this.records = records
+    /** whether every Buffer of its records is already a view the producer made: its type says so */
+    this.captured = records instanceof CapturedSend
     this.deadline = deadline
     this.settled = false
     this.pins = 0
@@ -1124,9 +1164,9 @@ class PendingSend {
 
   /**
    * Divides the reservation again when its records join their batches, as those batches carry them
-   * (a custom partitioner may have changed them): `shell` of it stays until the send's last batch
-   * retires, and the rest is their shares, given back as their batches retire or, for what no batch
-   * takes, once the join ends.
+   * (a send that is not a `CapturedSend` has its Buffers captured there, which can change their
+   * sizes): `shell` of it stays until the send's last batch retires, and the rest is their shares,
+   * given back as their batches retire or, for what no batch takes, once the join ends.
    * @param {number} shell at most `charged`
    * @returns {void}
    */
@@ -1415,35 +1455,39 @@ class Accumulator {
    * @param {{ topic: string, messages: object[] }[]} topicMessages
    * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
    *   invoked for each unencodable record field encountered during capture
-   * @returns {{ topic: string, messages: object[] }[]}
+   * @returns {CapturedSend}
    * @throws {KafkaJSInvalidConfigurationError} for a Buffer already detached or out of bounds
    * @throws {KafkaJSInvalidConfigurationError} also for a Buffer that became unreadable during the
    *   capture, before its copy
    */
   static snapshot(topicMessages, captureError) {
     const copies = new SendCopy()
-    const snapshot = ownedList(topicMessages, (entry) => {
-      if (!hasProperties(entry)) {
-        return entry
-      }
-      const { topic, messages } = entry
-      const name = topic && typeof topic !== 'string' ? String(topic) : topic
-      return {
-        topic: name,
-        messages: Array.isArray(messages)
-          ? ownedList(messages, (message) => {
-              const record = ownedRecord(message, copies)
-              if (captureError && record != null) {
-                const field = unencodableField(record)
-                if (field !== null) captureError(name, field)
-              }
-              return record
-            })
-          : captureError && messages
-            ? true
-            : messages,
-      }
-    })
+    const snapshot = ownedList(
+      topicMessages,
+      (entry) => {
+        if (!hasProperties(entry)) {
+          return entry
+        }
+        const { topic, messages } = entry
+        const name = topic && typeof topic !== 'string' ? String(topic) : topic
+        return {
+          topic: name,
+          messages: Array.isArray(messages)
+            ? ownedList(messages, (message) => {
+                const record = ownedRecord(message, copies)
+                if (captureError && record != null) {
+                  const field = unencodableField(record)
+                  if (field !== null) captureError(name, field)
+                }
+                return record
+              })
+            : captureError && messages
+              ? true
+              : messages,
+        }
+      },
+      CapturedSend
+    )
     copies.copy()
     return snapshot
   }
@@ -1551,7 +1595,8 @@ class Accumulator {
    * @param {?Function} [request.codec] the codec factory pinned at the call; every batch, size
    *   plan and request of the send uses it, never the registry
    * @param {{ topic: string, messages: object[] }[]} request.topicMessages the producer's own
-   *   copy, which nothing changes afterwards
+   *   copy, which nothing changes afterwards; a `CapturedSend` keeps the Buffer views it holds,
+   *   any other list has each Buffer captured where its records join batches
    * @param {number} [request.startedAt] when the public call began, in epoch ms; now when absent
    * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
    * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
@@ -2175,13 +2220,14 @@ class Accumulator {
    */
   #measure(entries, compression, codec, holder) {
     const charge = new SendCharge()
+    const buffers = holder.captured ? KEEP_BUFFERS : OWN_BUFFERS
     const steps = []
     for (const { topic, partition, messages: assigned } of entries) {
       const capacity = this.#budget.chunkCapacity(topic, compression, codec)
       let step = new JoinStep(topic, partition, 0, capacity)
       steps.push(step)
       for (let index = 0; index < assigned.length; index++) {
-        const record = batchRecord(assigned[index])
+        const record = batchRecord(assigned[index], buffers)
         assertEncodable(topic, record)
         charge.add(record)
         const size = charge.wire
