@@ -72,6 +72,38 @@ describe('Producer > DeliveryCallbacks', () => {
       }
     )
 
+    test('marks the refusal of an unreadable Buffer, and no failure of the partitioner itself', () => {
+      const store = new ArrayBuffer(16, { maxByteLength: 32 })
+      const dead = new Uint8Array(store, 4, 4)
+      Object.setPrototypeOf(dead, Buffer.prototype)
+      store.resize(2)
+      const own = new KafkaJSInvalidConfigurationError('Invalid partition 7')
+      const caught = (route, message) => {
+        try {
+          route({ message })
+        } catch (error) {
+          return error
+        }
+      }
+
+      const refusal = caught(
+        callbacks.partitioner(() => 0),
+        { value: dead }
+      )
+      const failure = caught(
+        callbacks.partitioner(() => {
+          throw own
+        }),
+        { value: 'v' }
+      )
+
+      expect(refusal).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(DeliveryCallbacks.unreadable(refusal)).toBe(true)
+      expect(failure).toBe(own)
+      expect(DeliveryCallbacks.unreadable(failure)).toBe(false)
+      expect(DeliveryCallbacks.unreadable('not an error object')).toBe(false)
+    })
+
     test('refuses reentry while it runs and lifts the refusal after a throw', () => {
       const route = callbacks.partitioner(() => {
         callbacks.check()

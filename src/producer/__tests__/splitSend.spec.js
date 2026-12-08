@@ -704,6 +704,70 @@ describe('Producer > a send larger than one request', () => {
     }
   )
 
+  test.each(['tv1', 'tv2'])(
+    'a transaction send with a custom partitioner whose Buffer was transferred after the call is refused before the partitioner runs and leaves the transaction abortable: commit rejects, abort succeeds and the next transaction commits, %s',
+    async (profile) => {
+      jest.useFakeTimers(FAKE_TIME)
+      const partitioner = jest.fn(({ message }) => message.partition)
+      const { log } = await withTime(
+        start(
+          { topics: [{ name: TOPIC, leaders: [0, 0] }], profile },
+          {
+            transactionalId: 'transferred-before-partitioner',
+            linger: LINGER_UNTIL_FLUSHED,
+            deliveryTimeout: 120000,
+            createPartitioner: () => partitioner,
+          }
+        )
+      )
+      const store = new ArrayBuffer(4)
+      const value = new Uint8Array(store)
+      value.set([1, 2, 3, 4])
+      Object.setPrototypeOf(value, Buffer.prototype)
+
+      const transaction = await withTime(producer.transaction())
+      const sending = transaction.send({
+        topic: TOPIC,
+        messages: [
+          { value: 'kept', partition: 0 },
+          { value, partition: 1 },
+        ],
+      })
+      structuredClone(store, { transfer: [store] })
+      await tick()
+      const flushed = producer.flush()
+      const refused = await withTime(sending.catch((error) => error))
+      await withTime(flushed)
+
+      expect(refused).toMatchObject({
+        name: 'KafkaJSInvalidConfigurationError',
+        message: 'A Buffer changed size while its send was being read',
+      })
+      expect(partitioner).not.toHaveBeenCalled()
+      const commit = await withTime(transaction.commit().catch((error) => error))
+      expect(commit).toBeInstanceOf(KafkaJSTransactionAbortableError)
+      expect(commit.cause).toBe(refused)
+      await withTime(transaction.abort())
+
+      const next = await withTime(producer.transaction())
+      const following = next.send({ topic: TOPIC, messages: [{ value: 'next', partition: 1 }] })
+      await tick()
+      await withTime(producer.flush())
+      await withTime(following)
+      await withTime(next.commit())
+
+      expect(
+        log.written.map(({ partition, records: count, errorCode }) => [partition, count, errorCode])
+      ).toEqual([[1, 1, 0]])
+      expect(
+        cluster
+          .requests()
+          .filter(({ api }) => api === 'EndTxn')
+          .map(({ fields }) => fields.transactionResult)
+      ).toEqual([false, true])
+    }
+  )
+
   test.each(PATHS)(
     'transmitted batches that each fit alone are retried apart when their combined retry is refused, %s',
     async (_, path) => {

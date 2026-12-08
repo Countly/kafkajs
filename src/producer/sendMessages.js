@@ -2442,7 +2442,10 @@ const createSendMessages = ({
    * it threw, whatever it threw, or returned something that is not a partition id (that is a
    * `KafkaJSInvalidConfigurationError`). Such a send rejects with that error, or with the retry
    * budget's or delivery deadline's error around a retriable one, refreshes no metadata and leaves
-   * the transaction usable: none of its records was queued. The grouping marks the send `refused`
+   * the transaction usable: none of its records was queued. The one exception is the refusal of a
+   * record whose Buffer became unreadable after the call (`DeliveryCallbacks.unreadable`): the
+   * send was accepted, so that refusal arms the transaction as `inTransaction` says, as at join
+   * and at encode. The grouping marks the send `refused`
    * at that call, and each attempt clears the mark when it starts, so it covers only the backoff
    * after a partitioner failure: the accumulator reads it when the delivery deadline ends the
    * send, and a metadata failure or wait in a later attempt arms as before. A falsy value the
@@ -2527,10 +2530,9 @@ const createSendMessages = ({
       send,
       fence
     )(pinned).catch((error) => {
-      throw send.settled ||
-        fence?.closed ||
-        send.refused ||
-        error instanceof KafkaJSInvalidConfigurationError
+      if (send.settled || fence?.closed) throw error
+      if (DeliveryCallbacks.unreadable(error)) throw inTransaction(error)
+      throw send.refused || error instanceof KafkaJSInvalidConfigurationError
         ? error
         : inTransaction(error)
     })
