@@ -95,13 +95,38 @@ describe('Protocol > ExpansionBudget', () => {
     budget.remaining = 10
     const codec = fakeCodec(80)
 
-    budget.enter('t', 0)
+    budget.topic = 't'
+    budget.partition = 0
     await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
-    budget.enter('t', 1)
+    budget.partition = 1
     await inflate(budget, codec)
     expect(budget.remaining).toBe(0)
     await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
     expect(boundsOf(codec)).toEqual([10, 100])
+  })
+
+  test('grants the turn once per answer, even to a partition the answer repeats', async () => {
+    const budget = new ExpansionBudget(100, { topic: 't', partition: 1 })
+    budget.remaining = 10
+    const codec = fakeCodec(80)
+
+    budget.topic = 't'
+    budget.partition = 1
+    await inflate(budget, codec)
+    budget.partition = 1
+    await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
+    expect(boundsOf(codec)).toEqual([100])
+  })
+
+  test('grants no turn to the same partition index of another topic', async () => {
+    const budget = new ExpansionBudget(100, { topic: 't', partition: 1 })
+    budget.remaining = 10
+    const codec = fakeCodec(80)
+
+    budget.topic = 'u'
+    budget.partition = 1
+    await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
+    expect(boundsOf(codec)).toEqual([10])
   })
 
   describe('with a codec that throws its own error at the bound', () => {
@@ -117,9 +142,10 @@ describe('Protocol > ExpansionBudget', () => {
       budget.remaining = 10
       const codec = strictCodec(80)
 
-      budget.enter('t', 0)
+      budget.topic = 't'
+      budget.partition = 0
       await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
-      budget.enter('t', 1)
+      budget.partition = 1
       const output = await inflate(budget, codec)
 
       expect(output.length).toBe(80)
@@ -131,9 +157,10 @@ describe('Protocol > ExpansionBudget', () => {
       budget.remaining = 10
       const corrupt = { decompress: jest.fn(async () => Promise.reject(new Error('bad data'))) }
 
-      budget.enter('t', 0)
+      budget.topic = 't'
+      budget.partition = 0
       await expect(inflate(budget, corrupt)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
-      budget.enter('t', 1)
+      budget.partition = 1
       const failure = inflate(budget, corrupt)
 
       await expect(failure).rejects.toBeInstanceOf(KafkaJSCorruptRecordError)

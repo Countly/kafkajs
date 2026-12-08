@@ -1,6 +1,7 @@
 const Decoder = require('../../../decoder')
 const { parse: parseV12 } = require('./parse')
 const AnswerRecords = require('../answerRecords')
+const decodeMessages = require('../v4/decodeMessages')
 const decoderCache = require('../decoderCache')
 
 // The three KIP-320/KIP-951/Raft tagged fields on a partition response. They share a struct, so
@@ -47,7 +48,7 @@ const decodeAbortedTransactions = (decoder) => {
  * and the response tags, and copying this reader into them would be a second body for one
  * function.
  * @param {Decoder} decoder positioned at a partition response
- * @param {AnswerRecords} answer the answer's records state, its `topic` already set
+ * @param {AnswerRecords} answer the answer's records options, its `expansion.topic` already set
  * @returns {Promise<object>}
  */
 const decodePartition = async (decoder, answer) => {
@@ -58,7 +59,8 @@ const decodePartition = async (decoder, answer) => {
   const lastStartOffset = decoder.readInt64().toString()
   const abortedTransactions = decoder.readUVarIntArray(decodeAbortedTransactions) || []
   const preferredReadReplica = decoder.readInt32()
-  const records = await answer.decode(decoder, partition)
+  answer.expansion.partition = partition
+  const records = await decodeMessages(decoder, answer)
   const tags = decoder.readTaggedFields()
 
   return {
@@ -85,7 +87,7 @@ const decodePartition = async (decoder, answer) => {
 const buildDecode = (options) => {
   const decodeResponse = async (decoder, answer) => {
     const topicName = decoder.readUVarIntString()
-    answer.topic = topicName
+    answer.expansion.topic = topicName
     const partitions = Decoder.requireArray(
       await decoder.readUVarIntArrayAsync(decodePartition, answer),
       'FetchResponse.Responses.Partitions'

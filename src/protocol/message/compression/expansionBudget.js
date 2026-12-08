@@ -25,7 +25,11 @@ class ExpansionBudgetExhausted extends Error {
  * the per-batch limit, so a batch above `maxDecompressedBatchBytes`, or real corruption, still
  * fails there with its own reason, and nothing defers forever.
  * The turn gives a partition that was deferred earlier one full-size batch whatever the
- * remainder, so an answer holds at most about twice the limit.
+ * remainder, once per answer, so an answer holds at most about twice the limit.
+ *
+ * The response decoder keeps `topic` and `partition` at the records block it is decoding; the
+ * turn is matched against them only when a compressed batch is decompressed, so a partition
+ * costs the decoder one field write and no call.
  *
  * Uncompressed batches are not charged: their bytes are already inside the response frame.
  */
@@ -40,19 +44,24 @@ class ExpansionBudget {
     this.limit = limit
     this.remaining = limit
     this.turn = turn
-    this.fullTurn = false
+    /** @type {string|null} topic name or id of the records block being decoded */
+    this.topic = null
+    /** @type {number} partition index of the records block being decoded */
+    this.partition = -1
   }
 
   /**
-   * Marks the start of one partition's records block; grants the full-size turn when it is the
-   * turn partition. Call it before the block is decoded.
-   * @param {string} topic topic name or id, as the turn names it
-   * @param {number} partition partition index
-   * @returns {void}
+   * Takes the turn when the records block being decoded is the turn partition's; a taken turn is
+   * gone for the rest of the answer.
+   * @returns {boolean} whether the next decompression gets the full per-batch bound
    */
-  enter(topic, partition) {
-    this.fullTurn =
-      this.turn !== null && this.turn.topic === topic && this.turn.partition === partition
+  #takeTurn() {
+    const turn = this.turn
+    if (turn === null || turn.partition !== this.partition || turn.topic !== this.topic) {
+      return false
+    }
+    this.turn = null
+    return true
   }
 
   /**
@@ -68,8 +77,7 @@ class ExpansionBudget {
    */
   async decompress(codec, attributes, body, limit) {
     let bound
-    if (this.fullTurn) {
-      this.fullTurn = false
+    if (this.#takeTurn()) {
       bound = limit
     } else {
       if (this.remaining === 0) throw new ExpansionBudgetExhausted()
