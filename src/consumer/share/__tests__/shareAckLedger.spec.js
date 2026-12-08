@@ -555,6 +555,12 @@ describe('ledger refuses misuse without changing its state', () => {
     }
   )
 
+  test('accepts 0 as the monotonic clock', () => {
+    const { ledger } = make()
+    expect(ledger.canStart('1', 0)).toBe(true)
+    expect(() => ledger.needsFlush(0)).not.toThrow()
+  })
+
   test('start eligibility ends exactly at the lock deadline', () => {
     const { ledger } = make()
     expect(ledger.canStart('1', 1099)).toBe(true)
@@ -605,6 +611,15 @@ describe('ledger refuses misuse without changing its state', () => {
     expect(() => ledger.invalidate('session-lost', renewal)).toThrow(refused)
     expect(ledger.size).toBe(3)
     expect(ledger.counts.records).toBe(3)
+    expect(() => ledger.prepare({ token, renewOffsets: ['1'] })).toThrow(
+      failure(KafkaJSNonRetriableError, 'Renewal already pending')
+    )
+    expect(ledger.settle(renewal, { token, sentAt: 200 })).toEqual([
+      { firstOffset: '1', lastOffset: '1', type: 'renew', error: null },
+    ])
+    expect(other.ledger.settle(foreign, { token: other.token })).toEqual([
+      { firstOffset: '1', lastOffset: '1', type: 'accept', error: null },
+    ])
   })
 
   test('refuses to group a settled ticket or tickets of different request kinds', () => {
