@@ -70,6 +70,62 @@ describe('admin invocation scopes', () => {
       expect(thrown(() => deadline.check())).toBe(closed)
       expect(jest.getTimerCount()).toBe(0)
     })
+
+    test('run executes local cleanup with the invocation as the current scope', () => {
+      jest.useFakeTimers()
+      const deadline = new AdminDeadline('listTopics', 1000, { guard: () => null })
+
+      expect(currentDeadline()).toBeUndefined()
+      expect(deadline.run(() => currentDeadline())).toBe(deadline)
+      expect(currentDeadline()).toBeUndefined()
+
+      deadline.stop(new Error('test over'))
+    })
+  })
+
+  describe('the write history of one call', () => {
+    const { currentMutation } = require('../deadline')
+    const { DeleteGroups } = require('../../protocol/requests/apiKeys')
+    const { KafkaJSUnknownOutcomeError } = require('../../errors')
+    const request = (groupId) => ({
+      request: { apiKey: DeleteGroups, apiName: 'DeleteGroups', apiVersion: 3 },
+      args: [groupId],
+    })
+
+    test('a request repeated after one that was never answered fails with that one unknown outcome', async () => {
+      jest.useFakeTimers()
+      await runWithDeadline('deleteGroups', 100, () => {
+        currentMutation().latch(request('first'), 0).request.onWrite()
+
+        const again = () => currentMutation().latch(request('first'), 0).request.onWrite()
+        const error = thrown(again)
+
+        expect(error).toBeInstanceOf(KafkaJSUnknownOutcomeError)
+        expect(error.message).toBe('deleteGroups: no usable answer to a written request')
+        expect(error.requests).toHaveLength(1)
+        expect(error.requests[0]).toMatchObject({ api: 'DeleteGroups', nodeId: 0 })
+        expect(thrown(again)).toBe(error)
+      })
+    })
+
+    test('a write that comes after its public call completed is refused while the outer call lives', async () => {
+      jest.useFakeTimers()
+      let late
+      await runWithDeadline('outer', 100, async () => {
+        await runWithDeadline(
+          'inner',
+          100,
+          () => {
+            late = currentMutation().latch(request('first'), 0)
+          },
+          null,
+          undefined,
+          true
+        )
+
+        expect(() => late.request.onWrite()).toThrow('inner: admin call completed')
+      })
+    })
   })
 
   describe('retrierOf', () => {
@@ -241,6 +297,91 @@ describe('admin invocation scopes', () => {
       const result = withDiscoveryScope(scope, () => waitOf(() => Promise.reject(failure)))
 
       await expect(result).rejects.toBe(failure)
+    })
+
+    const RETRY = { retries: 2, initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1 }
+    const transient = () => Object.assign(new Error('transient'), { retriable: true })
+
+    test('a refusal that exists before the wait starts rejects with it and never starts the work', async () => {
+      const closed = new Error('owner cancelled')
+      const { scope, refuse } = ownerOf()
+      const work = jest.fn()
+      refuse(closed)
+
+      await expect(withDiscoveryScope(scope, () => waitOf(work))).rejects.toBe(closed)
+
+      expect(work).not.toHaveBeenCalled()
+    })
+
+    test('a cancellation that arrives while the wait registers rejects with it and never starts the work', async () => {
+      const cancelled = new Error('cancelled while registering')
+      const unregister = jest.fn()
+      const scope = {
+        guard: () => null,
+        own: (cleanup) => {
+          cleanup(cancelled)
+          return unregister
+        },
+        delay: () => Promise.resolve(),
+      }
+      const work = jest.fn()
+
+      await expect(withDiscoveryScope(scope, () => waitOf(work))).rejects.toBe(cancelled)
+
+      expect(work).not.toHaveBeenCalled()
+      expect(unregister).toHaveBeenCalledTimes(1)
+    })
+
+    test('a cleanup registered after the owner refused runs at once with that refusal', () => {
+      const closed = new Error('owner cancelled')
+      const { scope, refuse } = ownerOf()
+      const cleanup = jest.fn()
+
+      const unregister = withDiscoveryScope(scope, () => {
+        refuse(closed)
+        return currentDeadline().own(cleanup)
+      })
+
+      expect(cleanup).toHaveBeenCalledTimes(1)
+      expect(cleanup).toHaveBeenCalledWith(closed)
+      expect(unregister()).toBeUndefined()
+    })
+
+    test('a delay is the owner delay', async () => {
+      const delay = jest.fn(() => Promise.resolve('waited'))
+      const scope = { guard: () => null, own: () => () => {}, delay }
+
+      const result = withDiscoveryScope(scope, () => currentDeadline().delay(25))
+
+      await expect(result).resolves.toBe('waited')
+      expect(delay).toHaveBeenCalledWith(25)
+    })
+
+    test('a retried action waits by the owner delay between attempts and returns its result', async () => {
+      const delay = jest.fn(() => Promise.resolve())
+      const scope = { guard: () => null, own: () => () => {}, delay }
+      const action = jest.fn().mockRejectedValueOnce(transient()).mockResolvedValueOnce('done')
+
+      const result = withDiscoveryScope(scope, () => retrierOf(RETRY)(action))
+
+      await expect(result).resolves.toBe('done')
+      expect(action).toHaveBeenCalledTimes(2)
+      expect(delay).toHaveBeenCalledTimes(1)
+      expect(delay).toHaveBeenCalledWith(1)
+    })
+
+    test('a retried action stops once the owner refuses and rejects with the refusal', async () => {
+      const closed = new Error('owner cancelled')
+      const { scope, refuse } = ownerOf()
+      const action = jest.fn(async () => {
+        refuse(closed)
+        throw transient()
+      })
+
+      const result = withDiscoveryScope(scope, () => retrierOf(RETRY)(action))
+
+      await expect(result).rejects.toBe(closed)
+      expect(action).toHaveBeenCalledTimes(1)
     })
 
     test('a refusal that arrives before the work fails rejects with the refusal instead', async () => {

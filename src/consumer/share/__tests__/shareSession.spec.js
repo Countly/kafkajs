@@ -65,6 +65,31 @@ describe('serialized share session object', () => {
     }
   })
 
+  test('a request queued behind the running one is refused unrun once a final answer closed the session', async () => {
+    const { session } = unit()
+    let release
+    const held = new Promise((resolve) => {
+      release = resolve
+    })
+    const behind = jest.fn()
+    const running = session.enqueue(async () => {
+      await held
+      return 'ran'
+    })
+    const queued = session.enqueue(behind)
+
+    session.apply(request(session, 79, { epoch: -1 }), { errorCode: 0 })
+    release()
+
+    await expect(running).resolves.toBe('ran')
+    await expect(queued).rejects.toMatchObject({
+      name: 'KafkaJSNonRetriableError',
+      message: 'Share session is no longer current',
+    })
+    expect(behind).not.toHaveBeenCalled()
+    expect(session.busy).toBe(false)
+  })
+
   test.each([
     ['an ordinary ShareFetch answer', 78, 'ShareFetch', {}],
     ['a final ShareAcknowledge answer', 79, 'ShareAcknowledge', { epoch: -1 }],

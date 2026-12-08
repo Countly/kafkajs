@@ -511,3 +511,114 @@ describe('fixed-seed ledger settlement properties', () => {
     expect(ledger.prepare({ token }).ticket).toBeNull()
   })
 })
+
+describe('ledger refuses misuse without changing its state', () => {
+  const INVALID_CLOCK = 'Invalid monotonic clock'
+
+  test.each([[null], [undefined], ['acquisition'], [42]])(
+    'refuses %s as an acquisition token because identity must be an opaque object or symbol',
+    (token) => {
+      expect(() => make({ token })).toThrow(
+        failure(KafkaJSNonRetriableError, 'Acquisition token must be opaque')
+      )
+    }
+  )
+
+  test('refuses an acquisition whose automatic range overlaps a delivered record', () => {
+    const walk = {
+      deliver: { records: [{ offset: '1' }], deliveryCounts: new Uint16Array([1]) },
+      gaps: [],
+      release: [{ firstOffset: '1', lastOffset: '2' }],
+      reject: [],
+    }
+    expect(() => make({ walk })).toThrow(
+      failure(KafkaJSNonRetriableError, 'Acquisition classifications overlap')
+    )
+  })
+
+  test('refuses an unknown default outcome on completion and leaves the records held', () => {
+    const { ledger, token } = make()
+    expect(() => ledger.complete(['1'], 'reject')).toThrow(
+      failure(KafkaJSNonRetriableError, 'Invalid default acknowledgement')
+    )
+    expect(ledger.prepare({ token }).ticket).toBeNull()
+  })
+
+  test.each([[NaN], [-1], [Infinity], ['5']])(
+    'refuses %s as the monotonic clock for start eligibility and flush checks',
+    (now) => {
+      const { ledger } = make()
+      expect(() => ledger.canStart('1', now)).toThrow(
+        failure(KafkaJSNonRetriableError, INVALID_CLOCK)
+      )
+      expect(() => ledger.needsFlush(now)).toThrow(failure(KafkaJSNonRetriableError, INVALID_CLOCK))
+    }
+  )
+
+  test('start eligibility ends exactly at the lock deadline', () => {
+    const { ledger } = make()
+    expect(ledger.canStart('1', 1099)).toBe(true)
+    expect(ledger.canStart('1', 1100)).toBe(false)
+  })
+
+  test('refuses a second renewal of an offset while the first is unsettled', () => {
+    const { ledger, token } = make()
+    const { ticket } = ledger.prepare({ token, renewOffsets: ['1'] })
+    expect(() => ledger.prepare({ token, renewOffsets: ['1', '2'] })).toThrow(
+      failure(KafkaJSNonRetriableError, 'Renewal already pending')
+    )
+    expect(ledger.settle(ticket, { token, sentAt: 200 })).toEqual([
+      { firstOffset: '1', lastOffset: '1', type: 'renew', error: null },
+    ])
+    expect(ledger.prepare({ token, renewOffsets: ['1', '2'] }).ticket).not.toBeNull()
+  })
+
+  test('refuses an undeclared outcome on settlement and keeps the ticket settleable', () => {
+    const { ledger, token } = make()
+    ledger.complete(['1', '2', '3'], 'accept')
+    const { ticket } = ledger.prepare({ token })
+    expect(() => ledger.settle(ticket, { token, result: 'unknown-failure' })).toThrow(
+      failure(KafkaJSNonRetriableError, 'Invalid acknowledgement outcome')
+    )
+    expect(ledger.settle(ticket, { token })).toEqual([
+      { firstOffset: '1', lastOffset: '3', type: 'accept', error: null },
+    ])
+  })
+
+  test('refuses an unknown retirement reason and keeps the ledger usable', () => {
+    const { ledger, token } = make()
+    expect(() => ledger.invalidate('shutdown')).toThrow(
+      failure(KafkaJSNonRetriableError, 'Invalid retirement reason')
+    )
+    ledger.complete(['1'], 'accept')
+    expect(ledger.prepare({ token }).ticket).not.toBeNull()
+  })
+
+  test('refuses a preserved ticket that is foreign or a renewal, before retiring anything', () => {
+    const { ledger, token } = make()
+    const other = make()
+    other.ledger.complete(['1'], 'accept')
+    const foreign = other.ledger.prepare({ token: other.token }).ticket
+    const { ticket: renewal } = ledger.prepare({ token, renewOffsets: ['1'] })
+    const refused = failure(KafkaJSNonRetriableError, 'Invalid captured terminal ticket')
+    expect(() => ledger.invalidate('session-lost', foreign)).toThrow(refused)
+    expect(() => ledger.invalidate('session-lost', renewal)).toThrow(refused)
+    expect(ledger.size).toBe(3)
+    expect(ledger.counts.records).toBe(3)
+  })
+
+  test('refuses to group a settled ticket or tickets of different request kinds', () => {
+    const a = make()
+    const b = make({ partition: 1 })
+    a.ledger.complete(['1'], 'accept')
+    const terminal = { ledger: a.ledger, ticket: a.ledger.prepare({ token: a.token }).ticket }
+    const renewal = {
+      ledger: b.ledger,
+      ticket: b.ledger.prepare({ token: b.token, renewOffsets: ['1'] }).ticket,
+    }
+    const refused = failure(KafkaJSNonRetriableError, 'Invalid acknowledgement ticket group')
+    expect(() => ShareAckLedger.requestTopics([terminal, renewal])).toThrow(refused)
+    a.ledger.settle(terminal.ticket, { token: a.token })
+    expect(() => ShareAckLedger.requestTopics([terminal])).toThrow(refused)
+  })
+})
