@@ -880,7 +880,7 @@ describe('Producer > the buffer > a join that fails while planning', () => {
    * entry, at the partition it names. The send path records what each call carried, then answers
    * and retires every batch. A `budget` given replaces that request budget.
    */
-  const planningFailure = ({ batchSize, linger = 0, budget: given }) => {
+  const planningFailure = ({ batchSize, linger = 0, budget: given, expired }) => {
     const admission = new Admission({ capacity: 65536, maxBlockMs: 0 })
     const failure = new RangeError('chunk capacity failed')
     const capacity = { calls: 0, failAt: 0 }
@@ -918,6 +918,7 @@ describe('Producer > the buffer > a join that fails while planning', () => {
       batchSize,
       admission,
       budget,
+      expired,
       partition: async ({ records }) =>
         records.flatMap(({ topic, messages }) =>
           messages.map((message) => ({ topic, partition: message.partition, messages: [message] }))
@@ -1192,6 +1193,23 @@ describe('Producer > the buffer > a join that fails while planning', () => {
     expect(closed.state).toBe('fulfilled')
     expect(sendPartitioned).not.toHaveBeenCalled()
   })
+
+  test('a record above the chunk capacity at planning goes through the expiry hook once, so a transaction is armed with the error the send rejects with', async () => {
+    const expired = jest.fn((error) => error)
+    const budget = {
+      maxRequestSize: 1000,
+      chunkCapacity: jest.fn().mockReturnValueOnce(1000).mockReturnValue(24),
+    }
+    const { send } = planningFailure({ batchSize: 16384, budget, expired })
+
+    const sent = send([{ topic: TOPIC, messages: [{ value: 'a', partition: 0 }] }])
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSRecordTooLargeError)
+    expect(expired).toHaveBeenCalledTimes(1)
+    expect(expired.mock.calls[0][0]).toBe(sent.value)
+  })
 })
 
 describe('Producer > the buffer > a custom partitioner that changes a record', () => {
@@ -1332,8 +1350,12 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
    * Sends `a`, which waits `LINGER` ms in its batch, then `b` with a header, whose record the
    * partitioner changes with `change` and puts in the same batch.
    */
-  const shareBatch = async (change) => {
-    const fixture = pinnedAccumulator(sameBatch(change), { linger: LINGER, batchSize: 16384 })
+  const shareBatch = async (change, options = {}) => {
+    const fixture = pinnedAccumulator(sameBatch(change), {
+      linger: LINGER,
+      batchSize: 16384,
+      ...options,
+    })
     const earlier = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
     await flushAll()
     const changed = watch(
@@ -1589,6 +1611,22 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
         1536 + held({ value: 'b', headers: { h: 'ok' } })
       }`
     )
+    await expectEarlierWrittenAlone(fixture)
+  })
+
+  test('a record that grew past what its send was charged goes through the expiry hook once, so a transaction is armed with the error the send rejects with', async () => {
+    const expired = jest.fn((error) => error)
+    const fixture = await shareBatch(
+      (message) => {
+        message.value = 'x'.repeat(4096)
+      },
+      { expired }
+    )
+
+    expect(fixture.changed.state).toBe('rejected')
+    expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(expired).toHaveBeenCalledTimes(1)
+    expect(expired.mock.calls[0][0]).toBe(fixture.changed.value)
     await expectEarlierWrittenAlone(fixture)
   })
 
