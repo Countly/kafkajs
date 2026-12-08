@@ -6,7 +6,10 @@
  * snapshot holds the heap the quiet reading just measured. Files are named
  * `p00.hNN.heapsnapshot`, in order, the layout `heapSnapshotReport.js` compares. It hooks the
  * evidence write rather than the soak, so it runs unchanged on any tree whose soak records those
- * lines with `fs.appendFileSync`. Diagnostic only; it judges nothing.
+ * lines with `fs.appendFileSync`. Each quiet point also gets a later snapshot, `p01.hNN`, written
+ * from `setImmediate`: after the current microtasks drain and V8 clears the objects that WeakRefs
+ * keep alive for the current job. Comparing the two separates what is retained from what only the
+ * reading's own job holds. Diagnostic only; it judges nothing.
  */
 const fs = require('node:fs')
 const path = require('node:path')
@@ -22,9 +25,10 @@ const QUIET_KINDS = ['baseline', 'phase-end', 'teardown']
  * @param {string} options.dir where the snapshots go; created on first use
  * @param {{ appendFileSync: Function, mkdirSync: Function }} [options.files=fs]
  * @param {{ writeHeapSnapshot: (file: string) => string }} [options.heap=v8]
+ * @param {(callback: () => void) => void} [options.later=setImmediate] runs the later snapshot
  * @returns {() => void} restores the original `appendFileSync`
  */
-const install = ({ dir, files = fs, heap = v8 }) => {
+const install = ({ dir, files = fs, heap = v8, later = setImmediate }) => {
   const append = files.appendFileSync
   let taken = 0
   files.appendFileSync = function (file, data, ...rest) {
@@ -33,8 +37,9 @@ const install = ({ dir, files = fs, heap = v8 }) => {
       const { kind } = JSON.parse(String(data))
       if (QUIET_KINDS.includes(kind)) {
         files.mkdirSync(dir, { recursive: true })
-        const name = `p00.h${String(taken++).padStart(2, '0')}.heapsnapshot`
-        heap.writeHeapSnapshot(path.join(dir, name))
+        const boundary = `h${String(taken++).padStart(2, '0')}`
+        heap.writeHeapSnapshot(path.join(dir, `p00.${boundary}.heapsnapshot`))
+        later(() => heap.writeHeapSnapshot(path.join(dir, `p01.${boundary}.heapsnapshot`)))
       }
     }
     return result

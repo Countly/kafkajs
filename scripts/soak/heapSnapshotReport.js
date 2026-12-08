@@ -13,7 +13,10 @@
  * growth down by node type and by type and name (thirty each), with the retainer path and immediate
  * dominator of one new instance. A node is unattributed when no node on its dominator chain up to the
  * root is code, a closure with a script, or an object whose constructor has a script: V8 internals
- * held from the synthetic roots, built-in objects and strings. Diagnostic only; it judges nothing.
+ * held from the synthetic roots, built-in objects and strings. Last, it lists what V8's kept-objects
+ * table (the WeakRef targets held for the current job) holds at the later boundary, grouped by type,
+ * name and owner, each group with a retainer path that avoids the table. Diagnostic only; it judges
+ * nothing.
  *
  *   node scripts/soak/heapSnapshotReport.js <run dir> [<slot>...]
  *
@@ -32,6 +35,7 @@ const INTERNAL = new Set([UNATTRIBUTED, 'v8:compiled-code'])
 const TOP_GROUPS = 20
 const TOP_INTERNAL = 30
 const TOP_FILES = 10
+const KEPT_TABLE = 'weak_refs_keep_during_job'
 const PATH_HOPS = 10
 
 /**
@@ -146,8 +150,13 @@ const groupsOf = (graph, owners, groupOf) => {
  * @param {object} graph @param {number} v @returns {string} the last hops of a shortest strong
  *   path from the roots to `v`, as `edge` steps ending at the node
  */
-const retainerPath = (graph, v) => {
-  const hops = graph.rootPath(v)
+const retainerPath = (graph, v) => formatHops(graph.rootPath(v))
+
+/**
+ * @param {{ edge: { type: string, name: string|number }|null, node: object }[]} hops root first
+ * @returns {string} the last hops as `edge` steps ending at the node
+ */
+const formatHops = (hops) => {
   const step = ({ edge, node }) => {
     const label = (node.name || node.type).replace(/\s+/g, ' ').slice(0, 40)
     if (!edge) return label
@@ -156,6 +165,112 @@ const retainerPath = (graph, v) => {
   }
   const shown = hops.slice(-PATH_HOPS).map(step)
   return (hops.length > PATH_HOPS ? '… ' : '') + shown.join(' > ')
+}
+
+/**
+ * @param {object} graph an analysed snapshot
+ * @returns {number|undefined} V8's kept-objects table (`(GC roots) > (Strong root list) >
+ *   .weak_refs_keep_during_job`), which holds the targets of WeakRefs created or dereferenced in the
+ *   current job until V8 clears it at the next microtask checkpoint
+ */
+const keptTableOf = (graph) => {
+  const named = (v, name) =>
+    graph.outgoing(v).find(({ target }) => graph.describe(target).name === name)?.target
+  const gcRoots = named(graph.root, '(GC roots)')
+  const strong = gcRoots === undefined ? undefined : named(gcRoots, '(Strong root list)')
+  if (strong === undefined) return undefined
+  return graph.outgoing(strong).find(({ edge }) => edge.name === KEPT_TABLE)?.target
+}
+
+/**
+ * Shortest strong paths from the root that never pass through `skip`, found by one breadth-first
+ * walk that stops once every target is reached.
+ * @param {object} graph @param {number} skip @param {Iterable<number>} targets
+ * @returns {(v: number) => string|null} the formatted path to a target, or null when `skip` is the
+ *   only way to reach it
+ */
+const pathsAvoiding = (graph, skip, targets) => {
+  const parent = new Int32Array(graph.n).fill(-1)
+  const via = new Array(graph.n)
+  const left = new Set(targets)
+  const queue = [graph.root]
+  parent[graph.root] = graph.root
+  for (let i = 0; i < queue.length && left.size > 0; i++)
+    for (const { target, edge } of graph.outgoing(queue[i])) {
+      if (target === skip || parent[target] !== -1) continue
+      parent[target] = queue[i]
+      via[target] = edge
+      left.delete(target)
+      queue.push(target)
+    }
+  return (v) => {
+    if (parent[v] === -1) return null
+    const hops = []
+    for (let u = v; u !== graph.root; u = parent[u])
+      hops.push({ edge: via[u], node: graph.describe(u) })
+    hops.push({ edge: null, node: graph.describe(graph.root) })
+    return formatHops(hops.reverse())
+  }
+}
+
+/**
+ * What V8's kept-objects table holds: its own bytes, its distinct entries, and those entries grouped
+ * by node type, name and owner with counts and self bytes.
+ * @param {{ graph: object, owners: string[] }} side
+ * @returns {{ table: number|undefined, bytes: number, entries: number, groups: Map<string, object> }}
+ *   each group keeps one `sample` node index
+ */
+const keptObjectsOf = ({ graph, owners }) => {
+  const table = keptTableOf(graph)
+  const groups = new Map()
+  if (table === undefined) return { table, bytes: 0, entries: 0, groups }
+  const targets = new Set(graph.outgoing(table).map(({ target }) => target))
+  for (const v of targets) {
+    const { type, name, selfBytes } = graph.describe(v)
+    const g = {
+      type,
+      name: /string/.test(type) ? `(${type})` : name.replace(/\s+/g, ' ').slice(0, 80),
+      owner: owners[v] ?? UNATTRIBUTED,
+    }
+    const group = groups.get(keyOf(g)) ?? { ...g, count: 0, selfBytes: 0, sample: v }
+    group.count++
+    group.selfBytes += selfBytes
+    groups.set(keyOf(g), group)
+  }
+  return { table, bytes: graph.describe(table).selfBytes, entries: targets.size, groups }
+}
+
+/**
+ * Compares the kept-objects table of two snapshots and lists the top groups of the later one's
+ * entries, each with a retainer path that does not pass through the table.
+ * @param {{ graph: object, owners: string[] }} before @param {{ graph: object, owners: string[] }} after
+ * @returns {{ before: { bytes: number, entries: number }, after: { bytes: number, entries: number },
+ *   groups: object[] }} groups by count, each with `countBefore` and `path` (null when only the
+ *   table holds the entry)
+ */
+const keptObjects = (before, after) => {
+  const old = keptObjectsOf(before)
+  const now = keptObjectsOf(after)
+  const top = [...now.groups]
+    .sort((a, b) => b[1].count - a[1].count || b[1].selfBytes - a[1].selfBytes)
+    .slice(0, TOP_INTERNAL)
+  const path =
+    now.table === undefined
+      ? () => null
+      : pathsAvoiding(
+          after.graph,
+          now.table,
+          top.map(([, g]) => g.sample)
+        )
+  return {
+    before: { bytes: old.bytes, entries: old.entries },
+    after: { bytes: now.bytes, entries: now.entries },
+    groups: top.map(([key, { sample, ...g }]) => ({
+      ...g,
+      countBefore: old.groups.get(key)?.count ?? 0,
+      path: path(sample),
+    })),
+  }
 }
 
 /**
@@ -230,6 +345,7 @@ const compare = (before, after) => {
     groups: grown('objects', TOP_GROUPS),
     internalTypes: grown('internalTypes', TOP_INTERNAL),
     internal: grown('internal', TOP_INTERNAL),
+    kept: keptObjects(before, after),
   }
 }
 
@@ -324,6 +440,15 @@ function format(results) {
       `top ${TOP_INTERNAL} growing unattributed and compiled-code nodes by type and name`,
       diff.internal
     )
+    const { kept } = diff
+    lines.push(
+      `  kept-objects table (${KEPT_TABLE}): ${from} ${kept.before.entries} entries ${kept.before.bytes.toLocaleString('en-US')} B -> ${to} ${kept.after.entries} entries ${kept.after.bytes.toLocaleString('en-US')} B`
+    )
+    for (const g of kept.groups)
+      lines.push(
+        `    ${String(g.count).padStart(7)} (was ${g.countBefore}) ${g.selfBytes.toLocaleString('en-US').padStart(12)} B  ${g.type} ${g.name}  [${classOf(g.owner)}] ${g.owner}`,
+        `        retained without the table by: ${g.path ?? '(nothing: only the table holds it)'}`
+      )
     lines.push('')
   }
   return lines.join('\n')
