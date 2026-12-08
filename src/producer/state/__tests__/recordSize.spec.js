@@ -14,6 +14,7 @@ const {
   SendCopy,
   isGenuineBuffer,
   ownedBuffer,
+  keptBuffer,
   routingBuffer,
 } = require('../recordSize')
 const Accumulator = require('../accumulator')
@@ -803,6 +804,20 @@ describe('Producer > the buffer > captured views', () => {
     expect(twice.buffer).toBe(source.buffer)
     expect(twice.byteOffset).toBe(source.byteOffset)
     expect(String(twice)).toBe('abc')
+  })
+
+  test('a kept view that is out of bounds at join is refused, while a readable or empty one and a non-Buffer pass', () => {
+    const store = new ArrayBuffer(16, { maxByteLength: 32 })
+    const kept = ownedBuffer(Buffer.from(store, 4, 4))
+    store.resize(2)
+
+    expect(kept.length).toBe(0)
+    expect(() => keptBuffer(kept)).toThrow(KafkaJSInvalidConfigurationError)
+    expect(() => keptBuffer(kept)).toThrow('A Buffer changed size while its send was being read')
+    expect(() => keptBuffer(Buffer.from('abc'))).not.toThrow()
+    expect(() => keptBuffer(Buffer.alloc(0))).not.toThrow()
+    expect(() => keptBuffer('abc')).not.toThrow()
+    expect(() => keptBuffer(null)).not.toThrow()
   })
 
   test('capturing the Buffers of 100,000 records and dropping them leaves nothing behind that grows with the records', async () => {

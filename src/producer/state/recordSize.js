@@ -92,6 +92,20 @@ const ownedBuffer = (view) => {
 }
 
 /**
+ * Refuses a view the producer made that is out of bounds when its record joins a batch. Such a
+ * view reads 0 bytes, so it would be sized as empty while a later regrow would send its full
+ * extent; only a view that reads 0 bytes is probed.
+ * @param {*} view
+ * @returns {void}
+ * @throws {KafkaJSInvalidConfigurationError} when a genuine view cannot be read
+ */
+const keptBuffer = (view) => {
+  if (isGenuineBuffer(view) && lengthOf.call(view) === 0) {
+    probe(view)
+  }
+}
+
+/**
  * Creates a fresh Buffer view over the same bytes for user-facing callbacks such as a custom
  * partitioner, so no view the producer keeps ever escapes the producer.
  * @param {Buffer} view
@@ -611,6 +625,7 @@ module.exports = {
   SendCopy,
   isGenuineBuffer,
   ownedBuffer,
+  keptBuffer,
   routingBuffer,
   varintSize,
   framing,

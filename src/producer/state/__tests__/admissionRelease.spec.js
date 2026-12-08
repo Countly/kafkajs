@@ -1703,7 +1703,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await fixture.accumulator.close()
   })
 
-  test('a resizable Buffer shrunk before join is refused as changed-size instead of sending empty bytes, while shrink-then-regrow and an ordinary empty Buffer succeed', async () => {
+  test('a resizable Buffer shrunk before join is refused as changed-size instead of sending empty bytes, also when regrown before encode, while an ordinary empty Buffer succeeds', async () => {
     const { producer, cluster, admission } = bufferedProducer({
       linger: LINGER,
       batchSize: 16384,
@@ -1767,9 +1767,11 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await flushAll()
 
     const [decoded] = await sent.read()
-    expect(regrown.state).toBe('fulfilled')
+    expect(regrown.state).toBe('rejected')
+    expect(regrown.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(regrown.value.message).toBe('A Buffer changed size while its send was being read')
     expect(empty.state).toBe('fulfilled')
-    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['wxyz', ''])
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual([''])
     expect(countersOf(admission)).toEqual(quiescent(admission))
     await producer.disconnect()
   })

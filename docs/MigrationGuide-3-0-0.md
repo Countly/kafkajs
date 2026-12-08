@@ -294,10 +294,11 @@ notice and what, if anything, to do.
   `sendBatch()` is called rejects that call with the same error at once, before anything is
   charged or queued and ahead of the closed or disconnected error of a producer that is not
   connected; 2.2.4 sent it as an empty value. One that becomes unreadable after the call returned
-  is refused before a custom partitioner runs, which is handed readable bytes only and treats the
-  refusal as a partitioner failure, or else later, when its batch is encoded. A store shrunk and
-  regrown before that moment is still sent whole with the built-in partitioners, but a custom
-  partitioner refuses it when the shrink overlaps the routing of its record. When the failure
+  is refused where the producer next reads it: before a custom partitioner runs, which is handed
+  readable bytes only and treats the refusal as a partitioner failure; when its record joins a
+  batch, and the send rejects with the same error; or else later, when its batch is encoded. A
+  shrunk store that is regrown before then is not supported: the regrown bytes are not the bytes
+  you passed, so a `Buffer` unreadable at any of these moments is refused. When the failure
   comes at encode time, on a non-transactional producer only that batch fails, before it is
   written, the send that owns it rejects with the same `KafkaJSInvalidConfigurationError`, and the
   sends sharing its request are written. Inside a

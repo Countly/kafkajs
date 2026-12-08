@@ -26,6 +26,7 @@ const {
   SendCopy,
   isGenuineBuffer,
   ownedBuffer,
+  keptBuffer,
   wire,
   recordsBytes,
   RequestBudget,
@@ -484,8 +485,15 @@ const OWN_BUFFERS = {
   },
 }
 
-/** Keeps each Buffer of a record of a `CapturedSend`: they are views the producer made. */
-const KEEP_BUFFERS = { note() {} }
+/**
+ * Keeps each Buffer of a record of a `CapturedSend`: they are views the producer made. One that is
+ * out of bounds now is refused (`keptBuffer`) rather than sized as empty.
+ */
+const KEEP_BUFFERS = {
+  note(container, key) {
+    keptBuffer(container[key])
+  },
+}
 
 /**
  * A record as its batch carries it, read once into plain data before any batch changes: its key,
