@@ -15,6 +15,8 @@ const {
 } = require('../../producer/__tests__/fixtures/bufferHarness')
 
 const RETRY = { retries: 10, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
+/** Fake-time slack, in ms, for the few 1 ms steps a dial's socket events take after its wait. */
+const EVENT_STEPS = 10
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const ID_B = '11121314-1516-1718-191a-1b1c1d1e1f20'
 
@@ -1320,8 +1322,8 @@ describe('producer metadata idle expiry over the wire', () => {
     /**
      * Expects the owned sends rejected within the 20 s delivery budget, none with the topic's own
      * error, then every pin and reservation released and the refused topic dropped by a refresh that
-     * takes no longer than the reconnect backoff ceiling plus one retry delay, with another topic
-     * still served. A retried send still waiting to find its broker holds the last pin until that
+     * takes no longer than the reconnect backoff ceiling plus the socket-event slack, with another
+     * topic still served. A retried send still waiting to find its broker holds the last pin until that
      * lookup fails, about 17 s after its send ended, so the release is awaited for up to 40 s of
      * fake time.
      * @param {object} owned the sender, held gate and sends of `owning`
@@ -1341,14 +1343,14 @@ describe('producer metadata idle expiry over the wire', () => {
       expect(w.cluster.topicPins.size).toBe(0)
       expect(w.admission.reserved).toBe(0)
       // The dial may first wait out the address's reconnect backoff, at most its ceiling. Each
-      // later socket event (connect, ApiVersions, Metadata) costs one 1 ms step, well inside one
-      // retry delay; a coarser step would charge each event up to its whole length.
+      // later socket event (connect, ApiVersions, Metadata) costs one 1 ms step, well inside the
+      // slack; a coarser step would charge each event up to its whole length.
       const { waitCeiling } = w.cluster.brokerPool.setupStates.policy
       const refreshStarted = Date.now()
       const refreshed = watch(w.cluster.refreshMetadata())
       await untilSettled([refreshed], 1)
       expect(refreshed).toMatchObject({ state: 'fulfilled' })
-      expect(Date.now() - refreshStarted).toBeLessThanOrEqual(waitCeiling + RETRY.initialRetryTime)
+      expect(Date.now() - refreshStarted).toBeLessThanOrEqual(waitCeiling + EVENT_STEPS)
       expect(w.cluster.targetTopics.has('a')).toBe(false)
       const served = watch(sendTo('b', 'again'))
       await untilSettled([served])
@@ -1386,7 +1388,7 @@ describe('producer metadata idle expiry over the wire', () => {
     ])(
       'an owned target refused as %s while the cluster cannot be reached ends its sends at the delivery timeout while another topic succeeds',
       async (_, code) => {
-        // A flat backoff has no jitter, so the wait after the outage is exactly its ceiling at most.
+        // A flat backoff makes the wait after the outage the same every run.
         const owned = await owning({
           cluster: { reconnectBackoff: 1000, reconnectBackoffMax: 1000 },
         })
