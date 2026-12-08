@@ -1472,7 +1472,10 @@ module.exports = class ClassicGroupProtocol {
    *
    * The request is skipped while the last heartbeat left the coordinator unknown, as in the Java
    * client: looking for one would hold up a stop, and an unsent leave costs only the session
-   * timeout. Otherwise it goes through the membership's coordinator lease.
+   * timeout. While the coordinator is unknown, a binding a later lookup published counts only once
+   * its connection is open (see {@link ClassicGroupProtocol#leaveBinding}), and the request is sent
+   * on that binding, never through a new lookup. Otherwise it goes through the membership's
+   * coordinator lease.
    * The member id, joined or pending, is forgotten whether the request succeeds, fails or is not
    * sent, unless a newer membership replaced it while the request was in flight.
    * @param {{ leaveGroup?: boolean, operation?: import('./interface').ConsumerOperation,
@@ -1492,7 +1495,8 @@ module.exports = class ClassicGroupProtocol {
     let usedBinding = null
     try {
       if (memberId && leaveGroup !== false) {
-        if (!this.coordinatorLookup.currentBinding) {
+        const binding = this.leaveBinding()
+        if (!binding) {
           this.logger.debug('Leaving without a LeaveGroup: no coordinator is known', { groupId })
         } else {
           await this.coordinatorLookup.send(
@@ -1508,7 +1512,11 @@ module.exports = class ClassicGroupProtocol {
                 ...(operation && { guard: operation.guard }),
               })
             },
-            { fence: operation, guard: operation?.guard }
+            {
+              ...(this.coordinatorUnknown && { binding }),
+              fence: operation,
+              guard: operation?.guard,
+            }
           )
         }
       }
@@ -1522,6 +1530,21 @@ module.exports = class ClassicGroupProtocol {
         this.forgetMemberId(membershipRevision)
       }
     }
+  }
+
+  /**
+   * The coordinator binding a leave may be sent on, or null when no coordinator is known. Once a
+   * request lost the coordinator, a binding a later lookup published counts only while its
+   * connection is open, as after a stop-time commit found the coordinator again: a heartbeat lookup
+   * the stop cut short publishes its binding before the connection opens, and a leave through it
+   * would look the coordinator up again.
+   * @private
+   * @returns {object|null} the lease's current binding, or null
+   */
+  leaveBinding() {
+    const binding = this.coordinatorLookup.currentBinding
+    if (!binding || !this.coordinatorUnknown) return binding
+    return binding.transport.broker.isConnected() ? binding : null
   }
 
   /**
