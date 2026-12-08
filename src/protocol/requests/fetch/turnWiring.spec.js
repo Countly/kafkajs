@@ -28,9 +28,10 @@ const valueBatch = (offset) =>
  * @param {number} version
  * @param {number} partition
  * @param {Buffer[]} batches the partition's record batches
+ * @param {[number, number][]} [aborted] `[producerId, firstOffset]` pairs; classic versions only
  * @returns {Encoder}
  */
-const partitionOf = (version, partition, batches) => {
+const partitionOf = (version, partition, batches, aborted = []) => {
   const records = Buffer.concat(batches)
   const encoder = new Encoder()
     .writeInt32(partition)
@@ -38,9 +39,12 @@ const partitionOf = (version, partition, batches) => {
     .writeInt64(100) // HighWatermark
     .writeInt64(100) // LastStableOffset
   if (version >= 5) encoder.writeInt64(0) // LogStartOffset
-  // AbortedTransactions, empty
+  // AbortedTransactions, empty unless `aborted` says otherwise
   if (version >= 12) encoder.writeUVarIntArray([])
-  else encoder.writeArray([])
+  else {
+    const entries = aborted.map(([id, first]) => new Encoder().writeInt64(id).writeInt64(first))
+    encoder.writeArray(entries, 'object')
+  }
   if (version >= 11) encoder.writeInt32(-1) // PreferredReadReplica
   if (version >= 12) encoder.writeUVarInt(records.length + 1)
   else encoder.writeInt32(records.length)
@@ -51,11 +55,14 @@ const partitionOf = (version, partition, batches) => {
 /**
  * A Fetch response body at `version` with one topic.
  * @param {number} version
- * @param {[number, Buffer[]][]} blocks `[partition, batches]` pairs, in answer order
+ * @param {[number, Buffer[], [number, number][]?][]} blocks `[partition, batches, aborted]`
+ *   tuples, in answer order
  * @returns {Buffer}
  */
 const answerOf = (version, blocks) => {
-  const partitions = blocks.map(([partition, batches]) => partitionOf(version, partition, batches))
+  const partitions = blocks.map(([partition, batches, aborted]) =>
+    partitionOf(version, partition, batches, aborted)
+  )
   const head = new Encoder().writeInt32(0) // ThrottleTimeMs
   if (version >= 7) head.writeInt16(0).writeInt32(0) // ErrorCode, SessionId
 
@@ -73,7 +80,7 @@ const answerOf = (version, blocks) => {
 /**
  * Decodes an answer with its response reader, the way the broker does for a request with a turn.
  * @param {number} version
- * @param {[number, Buffer[]][]} blocks
+ * @param {[number, Buffer[], [number, number][]?][]} blocks
  * @param {number|null} turnPartition the partition of the topic that holds the turn, if any
  * @returns {Promise<object[]>} the decoded partitions, in answer order
  */
@@ -108,6 +115,32 @@ describe('Protocol > Requests > Fetch > the full-limit turn, in every response r
       expect(offsetsOf(turned[0])).toEqual(['0', '1'])
       expect(offsetsOf(turned[1])).toEqual(['0'])
       expect(turned[1].deferred).toBe(true)
+    }
+  )
+
+  test.each(READERS.filter((version) => version < 12))(
+    'reads each aborted transaction of a partition as string ids, at Fetch v%d',
+    async (version) => {
+      const [partition] = await decoded(
+        version,
+        [
+          [
+            0,
+            [valueBatch(0)],
+            [
+              [7, 3],
+              [9, 12],
+            ],
+          ],
+        ],
+        null
+      )
+
+      expect(partition.abortedTransactions).toEqual([
+        { producerId: '7', firstOffset: '3' },
+        { producerId: '9', firstOffset: '12' },
+      ])
+      expect(offsetsOf(partition)).toEqual(['0'])
     }
   )
 
