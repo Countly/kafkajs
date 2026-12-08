@@ -54,7 +54,7 @@ describe('final soak heap report', () => {
     expect(lines[files + 1]).toMatch(new RegExp(`^ +\\+[\\d,]+ B {2}harness +${FIXTURE}$`))
     const top = lines.findIndex((l) => /growing constructors and closures:$/.test(l))
     expect(lines[top + 1]).toContain(`+${MARKERS.toLocaleString('en-US')}  object GrowthMarker`)
-    expect(lines[top + 2]).toMatch(/^ {8}retained by: .*GrowthMarker$/)
+    expect(lines[top + 2]).toMatch(/^ {8}retained by \(largest new instance\): .*GrowthMarker$/)
     expect(lines).toContain('  top 30 growing unattributed and compiled-code node types:')
     expect(lines).toContain(
       '  top 30 growing unattributed and compiled-code nodes by type and name:'
@@ -169,11 +169,39 @@ describe('unattributed and compiled-code breakdown', () => {
       ],
     ])
     expect(diff.groups.map((g) => g.name)).toEqual(['Thing'])
+    expect(diff.internal.map((g) => g.sampleBytes)).toEqual([40, 45, 30, 20])
     expect(diff.kept).toEqual({
       before: { bytes: 0, entries: 0 },
       after: { bytes: 0, entries: 0 },
       groups: [],
     })
+  })
+
+  test('samples the largest new instance of a group, not the first', () => {
+    const { compare, UNATTRIBUTED } = require('../heapSnapshotReport')
+    const root = { id: 1, type: 'synthetic', name: '(GC roots)', selfBytes: 0, owner: UNATTRIBUTED }
+    const array = (id, selfBytes) => ({
+      id,
+      type: 'array',
+      name: '',
+      selfBytes,
+      owner: UNATTRIBUTED,
+    })
+    const { internal } = compare(side([root]), side([root, array(2, 10), array(3, 500)]))
+    expect(internal).toEqual([
+      {
+        type: 'array',
+        name: '',
+        owner: UNATTRIBUTED,
+        count: 2,
+        selfBytes: 510,
+        countDelta: 2,
+        delta: 510,
+        sampleBytes: 500,
+        path: '(GC roots) > .held array',
+        dominator: 'synthetic (GC roots)',
+      },
+    ])
   })
 
   test('lists what the kept-objects table holds by type, name and owner, with a path that avoids the table or none', () => {

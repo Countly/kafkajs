@@ -78,9 +78,13 @@ jobs:
         run: |
           set -euo pipefail
           node --max-old-space-size=8192 scripts/soak/heapSnapshotReport.js "$OUT" | tee "$OUT/report.txt"
+          echo "lane reading vs fresh-task reading per quiet point:"
+          cat "$OUT/heap/readings.jsonl" || true
           {
             echo "### Tree $KAFKAJS_TREE: h00 baseline, h01 after steady, h02 after outage, h03 after buffer-pressure, h04 teardown"
+            echo "p00 = inside the reading's job, p01 = one task later"
             echo '```'
+            cat "$OUT/heap/readings.jsonl" || true
             cat "$OUT/report.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -9,7 +9,10 @@
  * lines with `fs.appendFileSync`. Each quiet point also gets a later snapshot, `p01.hNN`, written
  * from `setImmediate`: after the current microtasks drain and V8 clears the objects that WeakRefs
  * keep alive for the current job. Comparing the two separates what is retained from what only the
- * reading's own job holds. Diagnostic only; it judges nothing.
+ * reading's own job holds. In that later task it first collects twice and reads the used heap, and
+ * appends `{ boundary, lane, freshTask }` to `readings.jsonl` in `dir`: `lane` is the quiet line's
+ * own `snapshot.heapUsed`, read inside the reading's job. The next phase may already have started
+ * by then, so `freshTask` can include its first allocations. Diagnostic only; it judges nothing.
  */
 const fs = require('node:fs')
 const path = require('node:path')
@@ -25,21 +28,41 @@ const QUIET_KINDS = ['baseline', 'phase-end', 'teardown']
  * @param {string} options.dir where the snapshots go; created on first use
  * @param {{ appendFileSync: Function, mkdirSync: Function }} [options.files=fs]
  * @param {{ writeHeapSnapshot: (file: string) => string }} [options.heap=v8]
- * @param {(callback: () => void) => void} [options.later=setImmediate] runs the later snapshot
+ * @param {(callback: () => void) => void} [options.later=setImmediate] runs the later reading and
+ *   snapshot
+ * @param {Function} [options.gc=globalThis.gc] a full collection; without it `freshTask` is null
+ * @param {() => number} [options.usedHeap] the V8 heap in use
  * @returns {() => void} restores the original `appendFileSync`
  */
-const install = ({ dir, files = fs, heap = v8, later = setImmediate }) => {
+const install = ({
+  dir,
+  files = fs,
+  heap = v8,
+  later = setImmediate,
+  gc = globalThis.gc,
+  usedHeap = () => v8.getHeapStatistics().used_heap_size,
+}) => {
   const append = files.appendFileSync
   let taken = 0
   files.appendFileSync = function (file, data, ...rest) {
     const result = append.call(this, file, data, ...rest)
     if (typeof file === 'string' && path.basename(file) === EVIDENCE) {
-      const { kind } = JSON.parse(String(data))
+      const { kind, snapshot } = JSON.parse(String(data))
       if (QUIET_KINDS.includes(kind)) {
         files.mkdirSync(dir, { recursive: true })
         const boundary = `h${String(taken++).padStart(2, '0')}`
         heap.writeHeapSnapshot(path.join(dir, `p00.${boundary}.heapsnapshot`))
-        later(() => heap.writeHeapSnapshot(path.join(dir, `p01.${boundary}.heapsnapshot`)))
+        later(() => {
+          let freshTask = null
+          if (typeof gc === 'function') {
+            gc()
+            gc()
+            freshTask = usedHeap()
+          }
+          const reading = { boundary, lane: snapshot?.heapUsed ?? null, freshTask }
+          append.call(files, path.join(dir, 'readings.jsonl'), `${JSON.stringify(reading)}\n`)
+          heap.writeHeapSnapshot(path.join(dir, `p01.${boundary}.heapsnapshot`))
+        })
       }
     }
     return result

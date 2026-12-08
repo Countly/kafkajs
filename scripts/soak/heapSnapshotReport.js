@@ -274,12 +274,13 @@ const keptObjects = (before, after) => {
 }
 
 /**
- * Lists the groups that grew most between two snapshots, each with the retainer path and immediate
- * dominator of one instance that is new in `after`.
+ * Lists the groups that grew most between two snapshots, each with the self bytes, retainer path and
+ * immediate dominator of its largest instance that is new in `after`.
  * @param {{ graph: object, owners: string[] }} before @param {{ graph: object, owners: string[] }} after
  * @param {Set<number>} ids node ids present in `before` @param {Function} groupOf one of `GROUPINGS`
  * @param {number} limit
- * @returns {object[]} groups with `delta`, `countDelta`, `path` and `dominator` (null without a new instance)
+ * @returns {object[]} groups with `delta`, `countDelta`, `sampleBytes`, `path` and `dominator`
+ *   (null without a new instance)
  */
 const grownGroups = (before, after, ids, groupOf, limit) => {
   const old = groupsOf(before.graph, before.owners, groupOf)
@@ -294,19 +295,24 @@ const grownGroups = (before, after, ids, groupOf, limit) => {
     .sort((a, b) => b.delta - a.delta)
     .slice(0, limit)
   const wanted = new Map(grown.map((g) => [g.key, g]))
-  for (let v = 0; v < after.graph.n && wanted.size > 0; v++) {
+  const largest = new Map()
+  for (let v = 0; v < after.graph.n; v++) {
     if (after.owners[v] === undefined) continue
     const node = after.graph.describe(v)
     const g = groupOf(node, after.owners[v])
     if (!g || !wanted.has(keyOf(g)) || ids.has(node.id)) continue
+    if (node.selfBytes > (largest.get(keyOf(g))?.selfBytes ?? -1))
+      largest.set(keyOf(g), { v, selfBytes: node.selfBytes })
+  }
+  for (const [key, { v, selfBytes }] of largest) {
     const dominator = after.graph.describe(after.graph.idom[v])
-    Object.assign(wanted.get(keyOf(g)), {
+    Object.assign(wanted.get(key), {
+      sampleBytes: selfBytes,
       path: retainerPath(after.graph, v),
       dominator: `${dominator.type} ${dominator.name}`.replace(/\s+/g, ' ').trim().slice(0, 80),
     })
-    wanted.delete(keyOf(g))
   }
-  return grown.map(({ key, ...g }) => ({ path: null, dominator: null, ...g }))
+  return grown.map(({ key, ...g }) => ({ sampleBytes: null, path: null, dominator: null, ...g }))
 }
 
 /**
@@ -421,14 +427,14 @@ function format(results) {
     for (const g of diff.groups)
       lines.push(
         `    ${bytes(g.delta).padStart(12)} B ${bytes(g.countDelta).padStart(9)}  ${g.type} ${g.name}  [${classOf(g.owner)}] ${g.owner}`,
-        `        retained by: ${g.path ?? '(no new instance)'}`
+        `        retained by (largest new instance): ${g.path ?? '(no new instance)'}`
       )
     const internal = (title, list) => {
       lines.push(`  ${title}:`)
       for (const g of list)
         lines.push(
           `    ${bytes(g.delta).padStart(12)} B ${bytes(g.countDelta).padStart(9)}  ${g.owner}  ${g.type}${g.name ? ` ${g.name}` : ''}`,
-          `        retained by: ${g.path ?? '(no new instance)'}`,
+          `        largest new instance ${g.sampleBytes === null ? '(none)' : `${g.sampleBytes.toLocaleString('en-US')} B`}, retained by: ${g.path ?? '(no new instance)'}`,
           `        dominator: ${g.dominator ?? '(no new instance)'}`
         )
     }
