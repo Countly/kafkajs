@@ -1703,7 +1703,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await fixture.accumulator.close()
   })
 
-  test('a resizable Buffer shrunk before join is refused as changed-size instead of sending empty bytes, also when regrown before encode, while an ordinary empty Buffer succeeds', async () => {
+  test('a resizable Buffer shrunk after the call, also when regrown and rewritten before encode, is sent with its bytes at the call, while one already out of bounds at the call is refused and an empty Buffer succeeds', async () => {
     const { producer, cluster, admission } = bufferedProducer({
       linger: LINGER,
       batchSize: 16384,
@@ -1715,19 +1715,40 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     const shrunkView = new Uint8Array(shrunkStore, 4, 4)
     shrunkView.set([0x61, 0x62, 0x63, 0x64])
     Object.setPrototypeOf(shrunkView, Buffer.prototype)
+    const regrownStore = new ArrayBuffer(16, { maxByteLength: 32 })
+    const regrownView = new Uint8Array(regrownStore, 4, 4)
+    regrownView.set([0x77, 0x78, 0x79, 0x7a])
+    Object.setPrototypeOf(regrownView, Buffer.prototype)
 
     const stayedShrunk = watch(
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
     )
+    const regrown = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: regrownView }] })
+    )
+    const empty = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: Buffer.alloc(0) }] })
+    )
     shrunkStore.resize(2)
+    regrownStore.resize(2)
     await flushAll()
+
+    regrownStore.resize(16)
+    regrownView.set([0x51, 0x51, 0x51, 0x51])
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
-    expect(stayedShrunk.state).toBe('rejected')
-    expect(stayedShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
-    expect(stayedShrunk.value.message).toBe('A Buffer changed size while its send was being read')
-    expect(calls).toHaveLength(0)
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(stayedShrunk.state).toBe('fulfilled')
+    expect(regrown.state).toBe('fulfilled')
+    expect(empty.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['abcd', 'wxyz', ''])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
 
     const alreadyShrunk = watch(
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
@@ -1740,24 +1761,38 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     expect(countersOf(admission)).toEqual(quiescent(admission))
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
-    expect(calls).toHaveLength(0)
+    expect(calls).toHaveLength(1)
+    await producer.disconnect()
+  })
 
-    const regrownStore = new ArrayBuffer(16, { maxByteLength: 32 })
-    const regrownView = new Uint8Array(regrownStore, 4, 4)
-    regrownView.set([0x77, 0x78, 0x79, 0x7a])
-    Object.setPrototypeOf(regrownView, Buffer.prototype)
+  test('a resizable ArrayBuffer or growable SharedArrayBuffer that grows after the call is sent with its bytes at the call, instead of refusing the send as changed after it was charged', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
 
-    const regrown = watch(
-      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: regrownView }] })
+    const resizable = new ArrayBuffer(16, { maxByteLength: 32 })
+    const growable = new SharedArrayBuffer(16, { maxByteLength: 32 })
+    const [resizableView, growableView] = [resizable, growable].map((store, i) => {
+      const view = new Uint8Array(store, 4, 4)
+      view.set(Buffer.from(['abcd', 'efgh'][i]))
+      Object.setPrototypeOf(view, Buffer.prototype)
+      return view
+    })
+
+    const resized = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: resizableView }] })
     )
-    const empty = watch(
-      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: Buffer.alloc(0) }] })
+    const grown = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: growableView }] })
     )
-    regrownStore.resize(2)
+    resizable.resize(32)
+    growable.grow(32)
+    resizableView.set([0x51, 0x51, 0x51, 0x51])
+    growableView.set([0x52, 0x52, 0x52, 0x52])
     await flushAll()
-
-    regrownStore.resize(16)
-    regrownView.set([0x77, 0x78, 0x79, 0x7a])
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
@@ -1767,11 +1802,49 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await flushAll()
 
     const [decoded] = await sent.read()
-    expect(regrown.state).toBe('rejected')
-    expect(regrown.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
-    expect(regrown.value.message).toBe('A Buffer changed size while its send was being read')
-    expect(empty.state).toBe('fulfilled')
-    expect(decoded.records.map(({ value }) => value.toString())).toEqual([''])
+    expect(resized.state).toBe('fulfilled')
+    expect(grown.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['abcd', 'efgh'])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test('a Buffer whose fixed-length store is transferred after the call is refused alone when it joins, and the send coalesced with it is written', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const store = new ArrayBuffer(16)
+    const view = Buffer.from(store, 4, 4)
+    const healthy = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'healthy' }] })
+    )
+    const transferred = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: view }] })
+    )
+    structuredClone(store, { transfer: [store] })
+    await flushAll()
+
+    expect(transferred.state).toBe('rejected')
+    expect(transferred.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(transferred.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(healthy.state).toBe('pending')
+    expect(calls).toHaveLength(0)
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(healthy.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['healthy'])
     expect(countersOf(admission)).toEqual(quiescent(admission))
     await producer.disconnect()
   })

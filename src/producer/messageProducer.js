@@ -265,8 +265,10 @@ module.exports = ({
    * The records are read once, at this call (`Accumulator.snapshot`): changing a record, its
    * headers or a `Date` or `Long` timestamp afterwards changes neither what is sent nor what is
    * charged against `bufferMemory`. Each Buffer gets a private view. Small views of large stores
-   * are copied into one store (`SendCopy`). A Buffer already detached or out of bounds rejects the
-   * call with `KafkaJSInvalidConfigurationError`, before the closed-producer and connection checks.
+   * and views of resizable or growable stores are copied into one store (`SendCopy`), so a later
+   * write, shrink or growth of those stores changes nothing. A Buffer already detached or out of
+   * bounds rejects the call with `KafkaJSInvalidConfigurationError`, before the closed-producer
+   * and connection checks.
    * @param {SendBatchRequest} request
    * @returns {Promise}
    * @throws {KafkaJSInvalidConfigurationError} as a rejection, an option `sendOptions.js` refuses

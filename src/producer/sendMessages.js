@@ -161,8 +161,8 @@ const topicDataOf = (batches, owned, codecOf) => {
 
 /**
  * Takes each batch's records over as owned entries for one request, the batches in order. A batch
- * whose records cannot be read any more (a Buffer of one of its sends was transferred, or shrunk
- * out of bounds, after the send's call) is handed to `refuse` with the capture's error and left
+ * whose records cannot be read any more (the store of a Buffer of one of its sends was transferred
+ * after the send's call) is handed to `refuse` with the capture's error and left
  * out, so it fails alone and the batches it would have shared the request with are sent.
  * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
  * @param {(batch: import('./state/partitionSequencer').PartitionBatch, error: Error) => void} refuse

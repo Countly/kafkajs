@@ -486,8 +486,8 @@ const OWN_BUFFERS = {
 }
 
 /**
- * Keeps each Buffer of a record of a `CapturedSend`: they are views the producer made. One that is
- * out of bounds now is refused (`keptBuffer`) rather than sized as empty.
+ * Keeps each Buffer of a record of a `CapturedSend`: they are views the producer made over
+ * fixed-length stores. One whose store was transferred since is refused (`keptBuffer`).
  */
 const KEEP_BUFFERS = {
   note(container, key) {
@@ -1457,9 +1457,9 @@ class Accumulator {
    * a record, its headers, a header-value array or a `Date` or `Long` timestamp after the call
    * changes nothing. A record's own enumerable fields are kept beside the fields the producer
    * reads; the bytes of its Buffers are shared, as in 2.2.4, except a small view of a large backing
-   * store: all of those in the send are copied into one store of their own (`SendCopy`). Entries
-   * and records that are primitives are kept as they are, and so is a `messages` that is not an
-   * array, so validation refuses them as before.
+   * store and a view of a resizable or growable store: all of those in the send are copied into one
+   * store of their own (`SendCopy`). Entries and records that are primitives are kept as they are,
+   * and so is a `messages` that is not an array, so validation refuses them as before.
    * @param {{ topic: string, messages: object[] }[]} topicMessages
    * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
    *   invoked for each unencodable record field encountered during capture

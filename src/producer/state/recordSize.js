@@ -41,6 +41,8 @@ const sharedBufferLength = Object.getOwnPropertyDescriptor(
   SharedArrayBuffer.prototype,
   'byteLength'
 ).get
+const isResizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable').get
+const isGrowable = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable').get
 
 /**
  * Whether `value` is a genuine `Buffer` backed by `Uint8Array` internal slots, rather than a
@@ -58,6 +60,14 @@ const storeLength = (buffer) =>
   types.isSharedArrayBuffer(buffer)
     ? sharedBufferLength.call(buffer)
     : arrayBufferLength.call(buffer)
+
+/**
+ * @param {ArrayBuffer|SharedArrayBuffer} buffer
+ * @returns {boolean} whether the store's length can change (a resizable `ArrayBuffer` or a growable
+ *   `SharedArrayBuffer`), without reading its properties
+ */
+const lengthCanChange = (buffer) =>
+  types.isSharedArrayBuffer(buffer) ? isGrowable.call(buffer) : isResizable.call(buffer)
 
 /**
  * Wraps a readable Buffer in a fresh fixed-length Buffer view over the same bytes, without reading
@@ -92,9 +102,10 @@ const ownedBuffer = (view) => {
 }
 
 /**
- * Refuses a view the producer made that is out of bounds when its record joins a batch. Such a
- * view reads 0 bytes, so it would be sized as empty while a later regrow would send its full
- * extent; only a view that reads 0 bytes is probed.
+ * Refuses a view the producer made that cannot be read when its record joins a batch, so that send
+ * alone is refused there instead of failing, at encode, the batch it would share with other sends.
+ * Its store has a fixed length (`SendCopy` copies any other), so only a transfer of that store
+ * leaves it unreadable; only a view that reads 0 bytes is probed.
  * @param {*} view
  * @returns {void}
  * @throws {KafkaJSInvalidConfigurationError} when a genuine view cannot be read
@@ -372,10 +383,12 @@ const pinsStore = (view) => {
 }
 
 /**
- * The copy of one send's Buffers that would pin a large store (`pinsStore`). While the send's own
- * records are built, `note` remembers each such Buffer by the own container and key it was put
- * at, with its length read once; `copy` then copies them all into one store of the sum of those
- * lengths and puts each one's slice in its place. Every other Buffer stays the caller's own, as in
+ * The copy of one send's Buffers that would pin a large store (`pinsStore`) or whose store's length
+ * can change (`lengthCanChange`): a shrink or growth after the call would otherwise change the
+ * sizes the send was charged and planned with. While the send's own records are built, `note`
+ * remembers each such Buffer by the own container and key it was put at, with its length read
+ * once; `copy` then copies them all into one store of the sum of those lengths and puts each one's
+ * slice in its place. Every other Buffer, over a fixed-length store, stays the caller's own, as in
  * 2.2.4, so its bytes still reach the wire if the caller changes them; a send with nothing to copy
  * allocates no store. The bytes are captured after every record of the send has been read, with
  * intrinsics only: no method or iterator of the caller runs during the copy.
@@ -394,7 +407,8 @@ class SendCopy {
   #bytes = 0
 
   /**
-   * Remembers `container[key]` for the copy when it is a Buffer that pins a large store.
+   * Remembers `container[key]` for the copy when it is a Buffer that pins a large store or whose
+   * store's length can change.
    * @param {object} container the producer's own record, header object or header-value array
    * @param {string|number} key
    * @returns {void}
@@ -406,7 +420,7 @@ class SendCopy {
       return
     }
     const owned = ownedBuffer(view)
-    if (!pinsStore(owned)) {
+    if (!lengthCanChange(bufferOf.call(owned)) && !pinsStore(owned)) {
       container[key] = owned
       return
     }

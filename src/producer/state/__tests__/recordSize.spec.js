@@ -477,6 +477,35 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.value.buffer.byteLength).toBe(6)
   })
 
+  test('a small view of a resizable or growable store is copied out of it, and one of a fixed-length store keeps its store', () => {
+    const resizable = new ArrayBuffer(16, { maxByteLength: 32 })
+    const growable = new SharedArrayBuffer(16, { maxByteLength: 32 })
+    const fixed = new ArrayBuffer(16)
+    const shared = new SharedArrayBuffer(16)
+    const [resized, grown, kept, sharedKept] = [resizable, growable, fixed, shared].map((store) => {
+      Buffer.from(store).write('abcd', 4)
+      return Buffer.from(store, 4, 4)
+    })
+
+    const [record] = snapshotOf([
+      { key: resized, value: grown, headers: { fixed: kept, shared: sharedKept } },
+    ])
+    resizable.resize(2)
+    growable.grow(32)
+    Buffer.from(growable).write('zzzz', 4)
+
+    expect(record.key.buffer).not.toBe(resizable)
+    expect(record.value.buffer).not.toBe(growable)
+    expect(record.key.buffer).toBe(record.value.buffer)
+    expect(record.key.buffer.byteLength).toBe(8)
+    expect(record.key.buffer.resizable).toBe(false)
+    expect(String(record.key)).toBe('abcd')
+    expect(String(record.value)).toBe('abcd')
+    expect(record.headers.fixed).not.toBe(kept)
+    expect(record.headers.fixed.buffer).toBe(fixed)
+    expect(record.headers.shared.buffer).toBe(shared)
+  })
+
   test('a view the producer made that becomes out of bounds over a still-large store gets no pass: noting and routing it refuse it instead of throwing in set', () => {
     const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
     const view = new Uint8Array(store, 20000, 1)
@@ -806,10 +835,10 @@ describe('Producer > the buffer > captured views', () => {
     expect(String(twice)).toBe('abc')
   })
 
-  test('a kept view that is out of bounds at join is refused, while a readable or empty one and a non-Buffer pass', () => {
-    const store = new ArrayBuffer(16, { maxByteLength: 32 })
+  test('a kept view whose store was transferred before join is refused, while a readable or empty one and a non-Buffer pass', () => {
+    const store = new ArrayBuffer(16)
     const kept = ownedBuffer(Buffer.from(store, 4, 4))
-    store.resize(2)
+    structuredClone(store, { transfer: [store] })
 
     expect(kept.length).toBe(0)
     expect(() => keptBuffer(kept)).toThrow(KafkaJSInvalidConfigurationError)

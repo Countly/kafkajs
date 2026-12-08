@@ -2062,7 +2062,8 @@ describe('Producer > send options', () => {
       await waitFor(() => views.length === 2)
       const retained = views[1].value
       expect(retained).not.toBe(oneByte)
-      expect(retained.buffer).toBe(resizable)
+      expect(retained.buffer).not.toBe(resizable)
+      expect(retained.buffer.byteLength).toBe(1)
       await rig.producer.flush()
       await expect(firstResizable).resolves.toHaveLength(1)
 
@@ -2119,18 +2120,17 @@ describe('Producer > send options', () => {
             return 0
           },
       })
-      const store = new ArrayBuffer(16, { maxByteLength: 32 })
+      const store = new ArrayBuffer(16)
       const view = new Uint8Array(store, 4, 4)
       Object.setPrototypeOf(view, Buffer.prototype)
 
       const sent = rig.producer.send({ topic: TOPIC, messages: [{ value: view, timestamp: 1000 }] })
-      store.resize(2)
+      structuredClone(store, { transfer: [store] })
       const refusal = await sent.catch((error) => error)
 
       expect(refusal).toBeInstanceOf(KafkaJSInvalidConfigurationError)
       expect(refusal.message).toBe('A Buffer changed size while its send was being read')
       expect(seen).toEqual([])
-      store.resize(32)
       await rig.producer.flush()
       expect(rig.produced()).toEqual([])
       await expectReleased()
