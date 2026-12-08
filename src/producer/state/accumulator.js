@@ -1409,7 +1409,8 @@ class Accumulator {
    *   each read once, here, as numbers (null or undefined `deadline`: none), so no later timer or
    *   size decision converts them again
    * @param {(error: Error) => Error} [options.expired] called with the error of a send that
-   *   expired before it joined a batch, or that the buffer refused, to arm a transaction; returns
+   *   expired before it joined a batch, that the buffer refused, or whose records were refused as
+   *   they joined (`#measure`), to arm a transaction; returns
    *   the error to reject with. Not called for a send whose deadline passed while it waited to
    *   retry a failed partitioner call (`PendingSend#refused`): it rejects with the timeout as it is
    * @param {{ holdTopic(topic: string): void, releaseTopic(topic: string): void }} [options.pinner]
@@ -2098,7 +2099,9 @@ class Accumulator {
    * records are read once into producer-owned copies, validated, sized and charged (`#measure`,
    * the only place they are read), each run's batch is chosen, new batches are made as shells with
    * their settlers, `lingers`, `holds` and `leaderOf` are asked (`#place`, `#plan`) and each
-   * timer's intent is decided. A failure there leaves no batch, share, debit or timer behind.
+   * timer's intent is decided. A failure there leaves no batch, share, debit or timer behind. A
+   * refused record (`#measure`) goes through `expired`, so it arms a transaction as a refusal at
+   * the call does.
    * Those callbacks may flush or close: a pending batch the placement chose that is no longer
    * pending afterwards, or any flush begun since the join did, makes it place the send again
    * against the pending batches as they are now - after a flush, with every batch handed on at
@@ -2120,8 +2123,9 @@ class Accumulator {
    * @returns {void}
    * @throws {KafkaJSProducerClosedError} `outcome: 'unsent'`, when the lifecycle closed while the
    *   join was prepared; the lifecycle's own error when initial fencing closed it
-   * @throws {KafkaJSInvalidConfigurationError} a record the encoder cannot write, or records that
-   *   take more of the buffer than the send was charged (see `#measure`)
+   * @throws {KafkaJSInvalidConfigurationError} a record the encoder cannot write, a Buffer whose
+   *   store was transferred, or records that take more of the buffer than the send was charged
+   *   (see `#measure`)
    * @throws {KafkaJSRecordTooLargeError} a record above its chunk capacity (see `#measure`)
    * @throws {*} the error `abortJoins` was given, when it was called while the join was prepared;
    *   whatever reading a record, `chunkCapacity`, `lingers` or `holds` throws
@@ -2144,7 +2148,13 @@ class Accumulator {
       createdAt,
       dueAt: Date.now() + this.#linger,
     }
-    const { steps, shell } = this.#measure(entries, compression, codec, holder)
+    let measured
+    try {
+      measured = this.#measure(entries, compression, codec, holder)
+    } catch (error) {
+      throw this.#expired(error)
+    }
+    const { steps, shell } = measured
     const send = new AppendedSend(holder, resolve, reject)
     /** @type {PendingBatch[]} the batches this append fills, then the due ones going with them */
     const full = []

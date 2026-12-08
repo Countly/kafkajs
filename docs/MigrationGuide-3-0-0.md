@@ -304,8 +304,8 @@ notice and what, if anything, to do.
   when its batch is encoded. When the failure
   comes at encode time, on a non-transactional producer only that batch fails, before it is
   written, the send that owns it rejects with the same `KafkaJSInvalidConfigurationError`, and the
-  sends sharing its request are written. Inside a
-  transaction the failure arms the transaction abortable, unwritten sibling batches and requests of
+  sends sharing its request are written. Inside a transaction a failure at join or at encode
+  time arms the transaction abortable, unwritten sibling batches and requests of
   that transaction are refused before writing, `commit()` rejects with a
   `KafkaJSTransactionAbortableError` whose `cause` is that error, and `abort()` succeeds. kafkajs
   2.2.4 sent such a `Buffer` as an empty value. A direct `Broker#produce()` call applies the same
