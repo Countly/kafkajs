@@ -30,13 +30,12 @@ class AnswerRecords {
    * Decodes one partition's records block of the current topic.
    * @param {import('../../decoder')} decoder positioned at the records block
    * @param {number} partition the partition index
-   * @returns {Promise<object>} what {@link decodeMessages} returns, without `rest`: a classic
-   *   partition never keeps a view of the response frame
+   * @returns {Promise<object>} what {@link decodeMessages} returns; never `rest`, since these
+   *   options do not set `keepRest`, so a classic partition keeps no view of the response frame
    */
-  async decode(decoder, partition) {
+  decode(decoder, partition) {
     this.options.expansion.enter(this.topic, partition)
-    const { rest, ...result } = await decodeMessages(decoder, this.options)
-    return result
+    return decodeMessages(decoder, this.options)
   }
 }
 

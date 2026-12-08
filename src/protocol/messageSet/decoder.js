@@ -47,11 +47,12 @@ const {
  * @param {import('../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
  *   the answer's decompression budget; a compressed message that does not fit it ends the set
  *   like a partial tail and sets `deferred`
+ * @param {boolean} [options.keepRest=false] return `rest` with a deferred result
  * @returns {Promise<{ messages: object[], deferred?: true, rest?: Buffer, corruption?: {
  *   reason: string, offset: string, error: KafkaJSCorruptRecordError } }>} complete messages
  *   before any partial tail, deferred or corrupt message, in wire order; `deferred` when the budget
- *   ended the set, with `rest`, the set's bytes from the message that did not fit on (a view, not
- *   a copy), and `corruption` when a message was corrupt; each absent otherwise
+ *   ended the set, with `rest` under `keepRest`: the set's bytes from the message that did not fit
+ *   on (a view, not a copy), and `corruption` when a message was corrupt; each absent otherwise
  * @throws {KafkaJSNotImplemented} when the selected optional codec is unavailable
  */
 module.exports = async (
@@ -61,6 +62,7 @@ module.exports = async (
     checkCrcs = true,
     maxDecompressedBatchBytes = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES,
     expansion,
+    keepRest = false,
   } = {}
 ) => {
   const messages = []
@@ -131,7 +133,8 @@ module.exports = async (
 
   primaryDecoder.forward(messageSetSize)
   if (corruption) return { messages, corruption }
-  return rest ? { messages, deferred: true, rest } : { messages }
+  if (!rest) return { messages }
+  return keepRest ? { messages, deferred: true, rest } : { messages, deferred: true }
 }
 
 /**
