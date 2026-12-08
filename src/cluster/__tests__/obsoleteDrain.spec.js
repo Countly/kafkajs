@@ -30,17 +30,27 @@ const broker = (nodeId, host = 'old', generation = 3) => {
 
   return object
 }
+/**
+ * An unconnected connection pool whose destroy is observable.
+ * @param {{ host: string, port: number, rack?: string }} address
+ * @returns {ConnectionPool}
+ */
+const addressed = ({ host, port, rack }) => {
+  const pool = new ConnectionPool({ logger: newLogger(), host, port, rack })
+  pool.destroy = jest.fn(async () => {})
+  return pool
+}
+
 /** Builds the pool controller with explicit broker dispatch and real pool generations.
- * @returns {object} controller, seed and asynchronous builder
+ * @returns {object} controller, bootstrap broker and builder
  */
 const build = () => {
   let serial = 0
   const builder = {
-    build: jest.fn(async ({ host = `seed-${++serial}`, port = 9092, rack } = {}) => {
-      const pool = new ConnectionPool({ logger: newLogger(), host, port, rack })
-      pool.destroy = jest.fn(async () => {})
-      return pool
-    }),
+    build: jest.fn(async ({ host = `seed-${++serial}`, port = 9092, rack } = {}) =>
+      addressed({ host, port, rack })
+    ),
+    buildAddressed: jest.fn(addressed),
   }
   const pool = new BrokerPool({
     connectionPoolBuilder: builder,
@@ -51,9 +61,8 @@ const build = () => {
   pool.createBroker = jest.fn(({ nodeId, connectionPool }) =>
     Object.assign(broker(nodeId), { connectionPool })
   )
-  const seed = broker(0, 'seed')
+  const seed = broker(undefined, 'seed')
   pool.seedBroker = seed
-  pool.brokers = { 0: seed }
   pool.findConnectedBroker = async () => seed
   return { pool, seed, builder }
 }
@@ -93,46 +102,22 @@ const outcome = (promise) =>
   )
 
 /**
- * Makes every pool the builder produces wait for the test, newest last.
- * @param {{ build: jest.Mock }} builder the fixture's builder
- * @returns {Array<{ host: string, pool: ConnectionPool, release: () => void }>} the builds, in call order
- */
-const holdBuilds = (builder) => {
-  const builds = []
-  builder.build.mockImplementation(
-    ({ host, port, rack }) =>
-      new Promise((resolve) => {
-        const pool = new ConnectionPool({ logger: newLogger(), host, port, rack })
-        pool.destroy = jest.fn(async () => {})
-        builds.push({ host, pool, release: () => resolve(pool) })
-      })
-  )
-  return builds
-}
-
-/**
- * Runs two refreshes against the seed whose replies are both ready at once: the older publishes
- * first and the newer publishes while the older still waits for its first pool build. The older
- * build is then released, and after it the newer one.
+ * Runs two refreshes against the bootstrap broker whose replies are both ready at once; each
+ * publishes in full, the older first.
  * @param {ReturnType<typeof build>} fixture
  * @param {object} older the first reply
  * @param {object} newer the second reply
- * @returns {Promise<Array<{ host: string, pool: ConnectionPool, release: () => void }>>} the builds
+ * @returns {Promise<Map<string, Broker>>} the brokers the two replies built, by host
  */
-const overlap = async ({ pool, seed, builder }, older, newer) => {
-  const builds = holdBuilds(builder)
+const overlap = async ({ pool, seed }, older, newer) => {
   seed.metadata.mockResolvedValueOnce(older).mockResolvedValueOnce(newer)
-  const refreshing = Promise.all([
+  await Promise.all([
     pool.refreshMetadata([], { isCurrent: () => true }),
     pool.refreshMetadata([], { isCurrent: () => true }),
   ])
-  await settled()
-  expect(builds).toHaveLength(2)
-  builds[0].release()
-  await settled()
-  builds[1].release()
-  await refreshing
-  return builds
+  return new Map(
+    pool.createBroker.mock.results.map(({ value }) => [value.connectionPool.host, value])
+  )
 }
 
 const SEED_NODE = { nodeId: 0, host: 'seed', port: 9092 }
@@ -145,7 +130,7 @@ describe('Obsolete broker dispatch', () => {
       expect(pool.seedBroker).not.toBe(seed)
       return new Promise(() => {})
     })
-    await within(pool.createSeedBroker())
+    await within(pool.bootstrap.replace(seed))
     expect(seed.retire).toHaveBeenCalledWith({ drainTimeout: 50 })
     expect(pool.brokers[0]).toBeUndefined()
     expect(pool.seedBroker.connectionPool.host).toBe('seed-1')
@@ -155,7 +140,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, seed, builder } = build()
     const old = broker(1)
     const replacement = broker(1, 'new')
-    pool.brokers = { 0: seed, 1: old, 9: old }
+    pool.brokers = { 1: old, 9: old }
     builder.build.mockImplementationOnce(async () => {
       pool.brokers[1] = replacement
       return { host: 'next-seed', port: 9092 }
@@ -174,7 +159,7 @@ describe('Obsolete broker dispatch', () => {
     const unused = broker(2)
     moved.disconnect.mockImplementation(() => new Promise(() => {}))
     unused.disconnect.mockImplementation(() => new Promise(() => {}))
-    pool.brokers = { 0: seed, 1: moved, 2: unused }
+    pool.brokers = { 1: moved, 2: unused }
     seed.metadata.mockResolvedValue({
       brokers: [
         { nodeId: 0, host: 'seed', port: 9092 },
@@ -192,105 +177,24 @@ describe('Obsolete broker dispatch', () => {
     expect(unused.retire).toHaveBeenCalledWith({ drainTimeout: 50 })
   })
 
-  it('metadata moves the shared seed pool and prunes only an unadvertised table alias', async () => {
+  it('an image detaches the bootstrap broker with the bound and never adopts it, even at its address', async () => {
     const { pool, seed } = build()
-    const oldPool = seed.connectionPool
-    pool.brokers[9] = seed
-    seed.metadata.mockResolvedValue({
-      brokers: [{ nodeId: 0, host: 'moved', port: 9092 }],
-      topicMetadata: [],
-    })
+    seed.metadata.mockResolvedValue({ brokers: [SEED_NODE], topicMetadata: [] })
+    await pool.refreshMetadata([])
+    expect(pool.seedBroker).toBeUndefined()
+    expect(pool.brokers[0]).not.toBe(seed)
+    expect(pool.brokers[0].connectionPool).toMatchObject({ host: 'seed', port: 9092 })
+    expect(seed.retire).toHaveBeenCalledWith({ drainTimeout: 50 })
+  })
+
+  it('an image that names no broker keeps the bootstrap broker and builds nothing', async () => {
+    const { pool, seed, builder } = build()
+    seed.metadata.mockResolvedValue({ brokers: [], topicMetadata: [] })
     await pool.refreshMetadata([])
     expect(pool.seedBroker).toBe(seed)
-    expect(pool.brokers[0]).toBe(seed)
-    expect(pool.brokers[9]).toBeUndefined()
-    expect(seed.connectionPool.host).toBe('moved')
-    expect(seed.connectionPool).not.toBe(oldPool)
-    expect(oldPool.retired).toBe(true)
-    expect(oldPool.destroy).toHaveBeenCalledWith({ drainTimeout: 50 })
+    expect(pool.brokers).toEqual({})
+    expect(builder.buildAddressed).not.toHaveBeenCalled()
     expect(seed.retire).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    ['the moved id first', [0, 3]],
-    ['the seed-address id first', [3, 0]],
-  ])(
-    'metadata that gives the seed address to another id keeps both ids routed by address, %s',
-    async (_, order) => {
-      const { pool, seed } = build()
-      const seedPool = seed.connectionPool
-      const table = {
-        0: { nodeId: 0, host: 'moved', port: 9092 },
-        3: { nodeId: 3, host: 'seed', port: 9092 },
-      }
-      seed.metadata.mockResolvedValue({ brokers: order.map((id) => table[id]), topicMetadata: [] })
-      for (let refresh = 0; refresh < 2; refresh++) {
-        await pool.refreshMetadata([])
-        expect(pool.seedBroker).toBe(seed)
-        expect(pool.brokers[3]).toBe(seed)
-        expect(seed.connectionPool).toBe(seedPool)
-        expect(pool.brokers[0]).not.toBe(seed)
-        expect(pool.brokers[0].connectionPool.host).toBe('moved')
-      }
-      expect(seedPool.retired).toBe(false)
-      expect(seed.retire).not.toHaveBeenCalled()
-    }
-  )
-
-  it('metadata cannot overwrite an entry installed while its replacement pool was being built', async () => {
-    const { pool, seed, builder } = build()
-    const old = broker(1)
-    const replacement = broker(1, 'hint')
-    const unused = new ConnectionPool({ logger: newLogger(), host: 'metadata', port: 9092 })
-    unused.destroy = jest.fn(async () => {})
-    pool.brokers[1] = old
-    seed.metadata.mockResolvedValue({
-      brokers: [
-        { nodeId: 0, host: 'seed', port: 9092 },
-        { nodeId: 1, host: 'metadata', port: 9092 },
-      ],
-      topicMetadata: [],
-    })
-    builder.build.mockImplementationOnce(async () => {
-      pool.brokers[1] = replacement
-      return unused
-    })
-    await pool.refreshMetadata([])
-    expect(pool.brokers[1] === replacement).toBe(true)
-    expect(unused.retired).toBe(true)
-    expect(unused.destroy).toHaveBeenCalledWith({ drainTimeout: 50 })
-    expect(old.retire).not.toHaveBeenCalled()
-    expect(replacement.retire).not.toHaveBeenCalled()
-  })
-
-  it('metadata skips later builds after a concurrent seed replacement', async () => {
-    const { pool, seed, builder } = build()
-    const old = broker(1)
-    const peer = broker(2)
-    const unused = new ConnectionPool({ logger: newLogger(), host: 'metadata', port: 9092 })
-    unused.destroy = jest.fn(async () => {})
-    pool.brokers = { 0: seed, 1: old, 2: peer }
-    seed.metadata.mockResolvedValue({
-      brokers: [
-        { nodeId: 1, host: 'metadata', port: 9092 },
-        { nodeId: 2, host: 'later', port: 9092 },
-      ],
-      topicMetadata: [],
-    })
-    builder.build.mockImplementationOnce(async () => {
-      await pool.createSeedBroker()
-      return unused
-    })
-    await pool.refreshMetadata([])
-    expect(pool.seedBroker).not.toBe(seed)
-    expect(pool.brokers[1]).toBe(old)
-    expect(pool.brokers[2]).toBe(peer)
-    expect(builder.build).toHaveBeenCalledTimes(2)
-    expect(unused.retired).toBe(true)
-    expect(unused.destroy).toHaveBeenCalledWith({ drainTimeout: 50 })
-    expect(seed.retire).toHaveBeenCalledTimes(1)
-    expect(old.retire).not.toHaveBeenCalled()
-    expect(peer.retire).not.toHaveBeenCalled()
   })
 
   it('a hint retires the old identity once and keeps the current entry across two replacements', async () => {
@@ -324,8 +228,8 @@ describe('Obsolete broker dispatch', () => {
 
     expect(pool.brokers[1]).toBe(old)
     expect(old.retire).not.toHaveBeenCalled()
-    expect(builder.build).toHaveBeenCalledTimes(1)
-    expect(builder.build).toHaveBeenCalledWith(expect.objectContaining({ host: 'valid' }))
+    expect(builder.buildAddressed).toHaveBeenCalledTimes(1)
+    expect(builder.buildAddressed).toHaveBeenCalledWith(expect.objectContaining({ host: 'valid' }))
     expect(pool.brokers[2].connectionPool).toMatchObject({ host: 'valid', port: 9093 })
   })
 
@@ -334,50 +238,36 @@ describe('Obsolete broker dispatch', () => {
     ['a fractional node id', 1.5],
   ])('an endpoint with %s installs no broker and builds no pool', async (_, nodeId) => {
     const { pool, builder } = build()
+    pool.brokers = { 1: broker(1) }
 
     await pool.applyNodeEndpoints([{ nodeId, host: 'next', port: 9092 }])
 
-    expect(Object.keys(pool.brokers)).toEqual(['0'])
-    expect(builder.build).not.toHaveBeenCalled()
+    expect(Object.keys(pool.brokers)).toEqual(['1'])
+    expect(builder.buildAddressed).not.toHaveBeenCalled()
   })
 
   it('an endpoint with a non-negative integer node id and a usable address is applied', async () => {
     const { pool, builder } = build()
+    pool.brokers = { 1: broker(1) }
 
     await pool.applyNodeEndpoints([{ nodeId: 3, host: 'next', port: 9092 }])
 
-    expect(builder.build).toHaveBeenCalledWith(
+    expect(builder.buildAddressed).toHaveBeenCalledWith(
       expect.objectContaining({ host: 'next', port: 9092 })
     )
     expect(pool.brokers[3].connectionPool).toMatchObject({ host: 'next', port: 9092 })
   })
 
-  it('a shared seed hint keeps the Broker and retires its previous pool with the bound', async () => {
+  it('a hint at the bootstrap address builds an ordinary broker and leaves the bootstrap broker attached', async () => {
     const { pool, seed } = build()
-    const oldPool = seed.connectionPool
-    pool.brokers[9] = seed
-    await pool.applyNodeEndpoints([{ nodeId: 0, host: 'moved', port: 9092 }])
+    pool.brokers = { 1: broker(1, 'peer') }
+    const seedPool = seed.connectionPool
+    await pool.applyNodeEndpoints([{ nodeId: 0, host: 'seed', port: 9092 }])
     expect(pool.seedBroker).toBe(seed)
-    expect(pool.brokers[0]).toBe(seed)
-    expect(pool.brokers[9]).toBe(seed)
-    expect(oldPool.retired).toBe(true)
-    expect(oldPool.destroy).toHaveBeenCalledWith({ drainTimeout: 50 })
+    expect(seed.connectionPool).toBe(seedPool)
+    expect(pool.brokers[0]).not.toBe(seed)
+    expect(pool.brokers[0].connectionPool).toMatchObject({ host: 'seed', port: 9092 })
     expect(seed.retire).not.toHaveBeenCalled()
-  })
-
-  it('a reused seed continues the baseline and ignores failures before replacement connect', async () => {
-    const { pool, seed } = build()
-    const oldGeneration = seed.connectionPool.generation
-    const source = { broker: seed, generation: oldGeneration }
-    await pool.applyNodeEndpoints([{ nodeId: 0, host: 'moved', port: 9092 }])
-    expect(seed.connectionPool.generation).toBe(oldGeneration)
-    pool.removeBroker({ host: 'seed', port: 9092, source })
-    expect(pool.seedBroker).toBe(seed)
-    expect(pool.brokers[0]).toBe(seed)
-    expect(seed.retire).not.toHaveBeenCalled()
-    const nextGeneration = seed.connectionPool.generation
-    await pool.applyNodeEndpoints([{ nodeId: 0, host: 'last', port: 9092 }])
-    expect(seed.connectionPool.generation).toBe(nextGeneration)
   })
 
   it('a retired Broker refuses a late pool and keeps its attached pool', async () => {
@@ -392,24 +282,6 @@ describe('Obsolete broker dispatch', () => {
     expect(replacement.retired).toBe(true)
     expect(replacement.destroy).toHaveBeenCalledTimes(1)
     expect(attached.destroy).toHaveBeenCalledTimes(1)
-  })
-
-  it('a stale asynchronous hint cannot replace the installed broker and retires the unused pool', async () => {
-    const { pool, builder } = build()
-    const old = broker(1)
-    const replacement = broker(1, 'new')
-    const unusedPool = new ConnectionPool({ logger: newLogger(), host: 'stale', port: 9092 })
-    unusedPool.destroy = jest.fn(async () => {})
-    pool.brokers[1] = old
-    builder.build.mockImplementationOnce(async () => {
-      pool.brokers[1] = replacement
-      return unusedPool
-    })
-    await pool.applyNodeEndpoints([{ nodeId: 1, host: 'stale', port: 9092 }])
-    expect(pool.brokers[1]).toBe(replacement)
-    expect(unusedPool.retired).toBe(true)
-    expect(unusedPool.destroy).toHaveBeenCalledWith({ drainTimeout: 50 })
-    expect(old.retire).not.toHaveBeenCalled()
   })
 
   it.each(['object', 'generation'])(
@@ -448,15 +320,14 @@ describe('Obsolete broker dispatch', () => {
     expect(old.retire).toHaveBeenCalledWith({ drainTimeout: 50 })
   })
 
-  it('a current source for a shared seed installs an alternate before retiring it', () => {
+  it('a failure sourced from the bootstrap broker removes nothing and promotes nothing', () => {
     const { pool, seed } = build()
     const alternate = broker(1, 'alternate')
     pool.brokers[1] = alternate
     pool.removeBroker({ host: 'seed', port: 9092, source: { broker: seed, generation: 3 } })
-    expect(pool.seedBroker).toBe(alternate)
-    expect(pool.brokers[0]).toBeUndefined()
-    expect(seed.retire).toHaveBeenCalledTimes(1)
-    expect(pool.brokers[1]).toBe(alternate)
+    expect(pool.seedBroker).toBe(seed)
+    expect(seed.retire).not.toHaveBeenCalled()
+    expect(pool.brokers).toEqual({ 1: alternate })
   })
 
   it('Cluster forwards the source object without loss and wires requestTimeout as the drain bound', async () => {
@@ -476,50 +347,32 @@ describe('Obsolete broker dispatch', () => {
 })
 
 describe('Overlapping metadata refreshes', () => {
-  it('install the endpoint of the topology published last, and discard the older pool', async () => {
+  it('install the endpoint of the topology published last, and retire the older broker', async () => {
     const fixture = build()
-    const [older, newer] = await overlap(
+    const built = await overlap(
       fixture,
       { brokers: [SEED_NODE, { nodeId: 1, host: 'first', port: 9092 }], topicMetadata: [] },
       { brokers: [SEED_NODE, { nodeId: 1, host: 'second', port: 9092 }], topicMetadata: [] }
     )
     const { pool } = fixture
     expect(pool.metadata.brokers[1].host).toBe('second')
-    expect(pool.brokers[1].connectionPool === newer.pool).toBe(true)
-    expect(newer.pool.retired).toBe(false)
-    expect(older.pool.retired).toBe(true)
-    expect(older.pool.destroy).toHaveBeenCalledWith({ drainTimeout: 50 })
+    expect(pool.brokers[1]).toBe(built.get('second'))
+    expect(built.get('second').retire).not.toHaveBeenCalled()
+    expect(built.get('first').retire).toHaveBeenCalledWith({ drainTimeout: 50 })
   })
 
   it('install the endpoint published last when the older reply finds the node already moved', async () => {
     const fixture = build()
     const previous = broker(1, 'initial')
     fixture.pool.brokers[1] = previous
-    const [older, newer] = await overlap(
+    const built = await overlap(
       fixture,
       { brokers: [SEED_NODE, { nodeId: 1, host: 'first', port: 9092 }], topicMetadata: [] },
       { brokers: [SEED_NODE, { nodeId: 1, host: 'second', port: 9092 }], topicMetadata: [] }
     )
-    expect(fixture.pool.brokers[1].connectionPool === newer.pool).toBe(true)
-    expect(older.pool.retired).toBe(true)
+    expect(fixture.pool.brokers[1]).toBe(built.get('second'))
+    expect(built.get('first').retire).toHaveBeenCalledTimes(1)
     expect(previous.retire).toHaveBeenCalledTimes(1)
-  })
-
-  it('never remove a broker the newer reply still lists', async () => {
-    const fixture = build()
-    const peer = broker(3, 'peer')
-    fixture.pool.brokers[3] = peer
-    const listedPeer = { nodeId: 3, host: 'peer', port: 9092 }
-    await overlap(
-      fixture,
-      { brokers: [SEED_NODE, { nodeId: 1, host: 'first', port: 9092 }], topicMetadata: [] },
-      {
-        brokers: [SEED_NODE, { nodeId: 1, host: 'second', port: 9092 }, listedPeer],
-        topicMetadata: [],
-      }
-    )
-    expect(fixture.pool.brokers[3] === peer).toBe(true)
-    expect(peer.retire).not.toHaveBeenCalled()
   })
 
   it('never write a rack over the one the newer reply set', async () => {
@@ -538,7 +391,31 @@ describe('Overlapping metadata refreshes', () => {
         topicMetadata: [],
       }
     )
-    expect(peer.connectionPool.rack).toBe('newer')
+    expect(fixture.pool.brokers[2]).toBe(peer)
+    expect(fixture.pool.rackOf(2)).toBe('newer')
+  })
+
+  it('rebuild a broker the older reply omitted and the newer reply lists', async () => {
+    const fixture = build()
+    const peer = broker(3, 'peer')
+    fixture.pool.brokers[3] = peer
+    await overlap(
+      fixture,
+      { brokers: [SEED_NODE, { nodeId: 1, host: 'first', port: 9092 }], topicMetadata: [] },
+      {
+        brokers: [
+          SEED_NODE,
+          { nodeId: 1, host: 'second', port: 9092 },
+          { nodeId: 3, host: 'peer', port: 9092 },
+        ],
+        topicMetadata: [],
+      }
+    )
+    const current = fixture.pool.brokers[3]
+    expect(current).not.toBe(peer)
+    expect(current.connectionPool).toMatchObject({ host: 'peer', port: 9092 })
+    expect(peer.retire).toHaveBeenCalledTimes(1)
+    expect(current.retire).not.toHaveBeenCalled()
   })
 
   it('keep a broker discarded by the newer reply gone', async () => {
@@ -573,7 +450,7 @@ describe('Overlapping metadata refreshes', () => {
       metadataRecoveryStrategy: 'none',
       metadataMaxAge: 300000,
     })
-    const built = jest.spyOn(cluster.connectionPoolBuilder, 'build')
+    const built = jest.spyOn(cluster.connectionPoolBuilder, 'buildAddressed')
     let gates = []
     try {
       await cluster.connect()
@@ -608,7 +485,7 @@ describe('Overlapping metadata refreshes', () => {
       const found = await cluster.findBroker({ nodeId: '1' })
       expect(found.connectionPool.host).toBe('second')
 
-      const pools = await Promise.all(built.mock.results.map(({ value }) => value))
+      const pools = built.mock.results.map(({ value }) => value)
       const pool = (host) => pools.find((candidate) => candidate.host === host)
       expect(pool('first').retired).toBe(true)
       expect(pool('second').retired).toBe(false)
@@ -664,14 +541,15 @@ describe('Public disconnect', () => {
     }
   })
 
-  it('disconnects a broker that is both the seed and in the table once', async () => {
+  it('retires the bootstrap broker and a broker under two table ids once each', async () => {
     const { pool, seed } = build()
     const peer = broker(1)
-    pool.brokers = { 0: seed, 5: seed, 1: peer }
+    pool.brokers = { 1: peer, 5: peer }
     await pool.disconnect()
-    expect(seed.disconnect).toHaveBeenCalledTimes(1)
+    expect(seed.retire).toHaveBeenCalledTimes(1)
     expect(peer.retire).toHaveBeenCalledTimes(1)
     expect(pool.brokers).toEqual({})
+    expect(pool.seedBroker).toBeUndefined()
   })
 })
 
@@ -707,14 +585,14 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
       logger: newLogger(),
       retry: { retries: 0 },
     })
-    let peer, newcomer, gate, heldRequest, closing
+    let peer, gate, heldRequest, closing
     try {
       await cluster.connect()
       await cluster.refreshMetadata()
       peer = await cluster.findBroker({ nodeId: 1 })
-      const seed = cluster.brokerPool.seedBroker
+      const first = await cluster.findBroker({ nodeId: 0 })
       gate = seam.schedule.hold({ api: 'Metadata', node: 0 })
-      heldRequest = seed.metadata([]).catch((error) => error)
+      heldRequest = first.metadata([]).catch((error) => error)
       await gate.arrived()
       const disconnected = deferred()
       const disconnectPeer = peer.disconnect.bind(peer)
@@ -725,7 +603,7 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
       closing = cluster.disconnect()
       await disconnected.promise
       // Current code reconnects the captured peer through withBroker/findBroker here.
-      // Refusing work while the seed drains is also a valid outcome.
+      // Refusing work while node 0 drains is also a valid outcome.
       if (kind === 'coordinator lookup') {
         // Select the drained peer first; ordering must not depend on shuffle().
         const random = jest.spyOn(Math, 'random').mockReturnValue(0)
@@ -743,10 +621,12 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
           expect(error.name).toBe('KafkaJSConnectionError')
         })
       } else {
+        // The disconnect emptied the table, and a hint never makes the first member.
         await cluster.brokerPool.applyNodeEndpoints([
           { nodeId: 2, host: 'node2', port: 9092, rack: null },
         ])
-        newcomer = await cluster.findBroker({ nodeId: 2 })
+        expect(cluster.brokerPool.brokers[2]).toBeUndefined()
+        expect(seam.socketsOpenedTo({ host: 'node2', port: 9092 })).toBe(0)
       }
       gate.release()
       gate = undefined
@@ -761,12 +641,11 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
       await cluster.disconnect()
       // Cleanup follows the assertion, so it cannot conceal an orphan.
       await peer?.disconnect()
-      await newcomer?.disconnect()
     }
   }
 )
 
-describe('a closed producer lifecycle and an endpoint pool that finishes late', () => {
+describe('a closed producer lifecycle and a leader hint', () => {
   const closed = new Error('the producer was closed')
   const HINT = {
     topic: 't',
@@ -803,10 +682,8 @@ describe('a closed producer lifecycle and an endpoint pool that finishes late', 
   })
 
   /**
-   * An offline cluster with its seed built and t-0 cached at epoch 1, whose next pool build waits
-   * for `release()`, and whose coordinator lookup answers node 42 at late:9092.
-   * @returns {Promise<{ cluster: Cluster, pool: ConnectionPool, generation: Generation,
-   *   release: () => void }>}
+   * An offline cluster whose ordinary table holds node 0 and with t-0 cached at epoch 1.
+   * @returns {Promise<{ cluster: Cluster, generation: Generation }>}
    */
   const lateCluster = async () => {
     const cluster = new Cluster({
@@ -818,35 +695,22 @@ describe('a closed producer lifecycle and an endpoint pool that finishes late', 
       allowAutoTopicCreation: false,
       metadataMaxAge: 1000,
     })
-    await cluster.brokerPool.createSeedBroker()
+    cluster.brokerPool.publishOrdinary([{ nodeId: 0, host: 'seed', port: 9092, rack: null }])
     cluster.metadataCache.update(metadata())
-    const pool = new ConnectionPool({ logger: newLogger(), host: 'late', port: 9092 })
-    pool.retire = jest.fn()
-    pool.destroy = jest.fn(async () => {})
-    let release
-    cluster.brokerPool.buildConnectionPool = jest.fn(
-      () => new Promise((resolve) => (release = () => resolve(pool)))
-    )
-    return { cluster, pool, generation: new Generation(), release: () => release() }
+    return { cluster, generation: new Generation() }
   }
 
-  it('a hint pool built after the close changes neither the broker table nor the cached epoch', async () => {
-    const { cluster, pool, generation, release } = await lateCluster()
+  it('a hint after the close builds no pool and changes neither the broker table nor the cached epoch', async () => {
+    const { cluster, generation } = await lateCluster()
+    const built = jest.spyOn(cluster.connectionPoolBuilder, 'buildAddressed')
     try {
-      const hint = outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
-      await settled()
-      expect(cluster.brokerPool.buildConnectionPool).toHaveBeenCalledTimes(1)
-
       generation.close(closed)
-      await cluster.disconnect({ drainTimeout: 0 })
-      release()
-      const { error } = await hint
+      const { error } = await outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
 
       expect(cluster.leaderEpoch('t', 0)).toBe(1)
       expect(error).toBe(closed)
       expect(cluster.brokerPool.brokers[42]).toBeUndefined()
-      expect(pool.retire).toHaveBeenCalledTimes(1)
-      expect(pool.destroy).toHaveBeenCalledTimes(1)
+      expect(built).not.toHaveBeenCalled()
     } finally {
       await cluster.disconnect({ drainTimeout: 0 })
     }
@@ -872,16 +736,17 @@ describe('a closed producer lifecycle and an endpoint pool that finishes late', 
   })
 
   it('a hint on an open lifecycle still installs its broker and advances the epoch', async () => {
-    const { cluster, pool, generation, release } = await lateCluster()
+    const { cluster, generation } = await lateCluster()
     try {
       const hint = outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
-      await settled()
-      release()
 
       expect(await hint).toEqual({ value: true })
       expect(cluster.leaderEpoch('t', 0)).toBe(2)
-      expect(cluster.brokerPool.brokers[42].connectionPool).toBe(pool)
-      expect(pool.retire).not.toHaveBeenCalled()
+      expect(cluster.brokerPool.brokers[42].connectionPool).toMatchObject({
+        host: 'late',
+        port: 9092,
+      })
+      expect(cluster.brokerPool.brokers[42].retired).toBeFalsy()
     } finally {
       await cluster.disconnect({ drainTimeout: 0 })
     }
@@ -992,7 +857,6 @@ describe('Metadata answers across a rebootstrap', () => {
     pool.connectionPoolBuilder = fixture.builder
     pool.createBroker = fixture.pool.createBroker
     pool.seedBroker = fixture.seed
-    pool.brokers = { 0: fixture.seed }
     return { cluster, pool, replies: holdMetadata(pool) }
   }
 
@@ -1093,40 +957,22 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(pool.metadataUnavailableSince).toBeNull()
   })
 
-  it("a rebootstrap while an answer's pools are built stops the build and rejects", async () => {
-    const { pool, replies, builder } = acrossRebootstrap()
-    const peerPool = new ConnectionPool({ logger: newLogger(), host: 'old-peer', port: 9092 })
-    peerPool.destroy = jest.fn(async () => {})
-    let releasePeer
-    builder.build.mockImplementationOnce(
-      () => new Promise((resolve) => (releasePeer = () => resolve(peerPool)))
-    )
+  it('an answer publishes its brokers before routing listeners wake, so they find every broker', async () => {
+    const { pool, replies } = acrossRebootstrap()
     const seen = []
     pool.metadataCache.onRoutingChange(() =>
       seen.push({
         cluster: pool.metadata?.clusterId ?? null,
         brokers: Object.keys(pool.brokers),
-        endpoints: [...pool.setupMetadataEndpoints.keys()],
+        bootstrap: pool.seedBroker !== undefined,
       })
     )
-    const success = jest.spyOn(pool, 'onMetadataSuccess')
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()
     replies[0].resolve(answer('old', [SEED_NODE, OLD_PEER]))
-    await settled()
-    expect(builder.build).toHaveBeenCalledTimes(1)
 
-    await pool.rebootstrap('required')
-    // The rebootstrap's own wake sees the old cluster gone.
-    expect(seen.at(-1)).toEqual({ cluster: null, brokers: [], endpoints: [] })
-    releasePeer()
-    const { error } = await refreshing
-
-    expectOvertaken(error)
-    expect(success).not.toHaveBeenCalled()
-    expect(pool.brokers[1]).toBeUndefined()
-    expect(peerPool.retired).toBe(true)
-    expect(seen).toHaveLength(2)
+    expect(await refreshing).toEqual({ value: undefined })
+    expect(seen).toEqual([{ cluster: 'old', brokers: ['0', '1'], bootstrap: false }])
   })
 
   it('setup endpoints of the old cluster are cleared by a rebootstrap', async () => {
@@ -1395,7 +1241,7 @@ describe('Metadata answers across a rebootstrap', () => {
     await settled()
     expect(seed.connect).toHaveBeenCalledTimes(1)
 
-    pool.removeBroker({ host: 'seed', port: 9092 })
+    pool.bootstrap.take()
     expect(pool.seedBroker).toBeUndefined()
     fail(new KafkaJSConnectionError('Connection refused'))
 
@@ -1425,7 +1271,7 @@ describe('Metadata answers across a rebootstrap', () => {
     await settled()
     expect(seed.connect).toHaveBeenCalledTimes(1)
 
-    pool.removeBroker({ host: 'seed', port: 9092 })
+    pool.bootstrap.take()
     expect(pool.seedBroker).toBeUndefined()
     succeed()
 
@@ -1446,6 +1292,8 @@ describe('Metadata answers across a rebootstrap', () => {
     let fail
     old.isConnected = () => false
     old.connect = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: old }
     pool.rebootstrapArmed = true
     const finding = outcome(pool.findConnectedBroker())
@@ -1465,6 +1313,7 @@ describe('Metadata answers across a rebootstrap', () => {
 
   it('a broker added to the table while the new seed is built is retired by the rebootstrap', async () => {
     const { pool, builder } = build()
+    pool.brokers = { 1: broker(1) }
     let releaseSeed
     builder.build.mockImplementationOnce(
       () =>
@@ -1489,9 +1338,9 @@ describe('Metadata answers across a rebootstrap', () => {
   })
 
   it('the rebootstrap wakes routing listeners only after the old brokers are detached', async () => {
-    const { pool, seed } = build()
+    const { pool } = build()
     const peer = broker(1, 'old-peer')
-    pool.brokers = { 0: seed, 1: peer }
+    pool.brokers = { 1: peer }
     pool.metadata = answer('old', [SEED_NODE, OLD_PEER])
     pool.setupMetadataEndpoints.set('1', 'old-peer:9092')
     const seen = []
@@ -1513,10 +1362,10 @@ describe('Metadata answers across a rebootstrap', () => {
     const { pool, replies } = acrossRebootstrap()
     const unshared = jest.spyOn(pool, 'refreshMetadataUnshared')
     let installSeed
-    pool.createSeedBroker = jest.fn(() => new Promise((resolve) => (installSeed = resolve)))
+    pool.bootstrap.replace = jest.fn(() => new Promise((resolve) => (installSeed = resolve)))
     const recovering = pool.rebootstrap('required')
     await settled()
-    expect(pool.createSeedBroker).toHaveBeenCalledTimes(1)
+    expect(pool.bootstrap.replace).toHaveBeenCalledTimes(1)
     const next = pool.createBroker({
       connectionPool: new ConnectionPool({ logger: newLogger(), host: 'seed-1', port: 9092 }),
     })
@@ -1541,7 +1390,7 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(pool.metadataCache.leader('new-topic', 0)).toBe(0)
   })
 
-  it("the call's own ApiVersions 129 recovery rejects with the 129 error", async () => {
+  it("the call's own ApiVersions 129 recovery rejects as overtaken, retriably", async () => {
     const { pool, seed, builder, replies } = acrossRebootstrap()
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()
@@ -1551,25 +1400,24 @@ describe('Metadata answers across a rebootstrap', () => {
     await pool.onApiVersionsFailure(error, { broker: seed, pool: seed.connectionPool })
     replies[0].reject(error)
 
-    expect((await refreshing).error).toBe(error)
+    expectOvertaken((await refreshing).error)
     expect(builder.build).toHaveBeenCalledTimes(1)
     expect(pool.seedBroker).not.toBe(seed)
   })
 
-  it("the call's own metadata 129 starts one rebootstrap and rejects with the 129", async () => {
+  it("the call's own metadata 129 starts one rebootstrap and rejects as overtaken, retriably", async () => {
     const { pool, seed, builder, replies } = acrossRebootstrap()
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()
-    const error = required()
 
-    replies[0].reject(error)
+    replies[0].reject(required())
 
-    expect((await refreshing).error).toBe(error)
+    expectOvertaken((await refreshing).error)
     expect(builder.build).toHaveBeenCalledTimes(1)
     expect(pool.seedBroker).not.toBe(seed)
   })
 
-  it("a cached node's ApiVersions 129 during selection reaches the refresh as the original error", async () => {
+  it("a cached node's recovered ApiVersions 129 during selection continues the refresh on the new bootstrap broker", async () => {
     const { pool, builder } = build()
     delete pool.findConnectedBroker
     const error = required()
@@ -1579,12 +1427,15 @@ describe('Metadata answers across a rebootstrap', () => {
       await pool.onApiVersionsFailure(error, { broker: node, pool: node.connectionPool })
       throw error
     })
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: node }
     const connect = jest.spyOn(pool, 'connect')
 
-    expect((await outcome(pool.refreshMetadata([]))).error).toBe(error)
+    expect(await outcome(pool.refreshMetadata([]))).toEqual({ value: undefined })
     expect(node.connect).toHaveBeenCalledTimes(1)
     expect(builder.build).toHaveBeenCalledTimes(1)
+    expect(pool.seedBroker.metadata).toHaveBeenCalledTimes(1)
     expect(connect).not.toHaveBeenCalled()
   })
 
@@ -1595,6 +1446,8 @@ describe('Metadata answers across a rebootstrap', () => {
     let fail
     old.isConnected = () => false
     old.connect = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: old }
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()

@@ -791,7 +791,6 @@ describe('Producer > transaction.sendOffsets over TxnOffsetCommit v6', () => {
         metadataMaxIdle: 5000,
         retry: { retries: 0 },
       })
-      real.brokerPool.seedBroker = metadataBroker
       real.brokerPool.brokers = { 0: metadataBroker }
       real.brokerPool.findConnectedBroker = async () => metadataBroker
       return { real, requests }

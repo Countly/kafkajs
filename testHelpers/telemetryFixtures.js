@@ -1048,6 +1048,14 @@ class TelemetryWireObserver {
     }))
   }
 
+  /**
+   * @param {number} socketId observed socket identity
+   * @returns {number|undefined} when the socket closed on the observer clock; undefined while open
+   */
+  closedAt(socketId) {
+    return this.#sockets.get(socketId)?.closedAt
+  }
+
   /** @returns {object[]} sockets that carried API 71 or 72 */
   telemetrySockets() {
     return this.#socketsOf('telemetry')

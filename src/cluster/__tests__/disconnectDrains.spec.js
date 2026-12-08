@@ -48,37 +48,42 @@ const broker = (nodeId) => {
   return object
 }
 
-/** A pool whose seed is broker 0 and whose table holds brokers 0, 1 and 2. */
+/**
+ * An unconnected pool whose `destroy` resolves at once.
+ * @param {{ host?: string, port?: number, rack?: string }} [address]
+ * @returns {ConnectionPool}
+ */
+const idlePool = ({ host = 'next-seed', port = 9092, rack } = {}) => {
+  const built = new ConnectionPool({ logger: newLogger(), host, port, rack })
+  built.destroy = jest.fn(async () => {})
+  return built
+}
+
+/** A pool whose bootstrap broker is broker 0 and whose table holds brokers 1 and 2. */
 const build = () => {
   const pool = new BrokerPool({
-    connectionPoolBuilder: { build: jest.fn() },
+    connectionPoolBuilder: { build: jest.fn(), buildAddressed: jest.fn() },
     logger: newLogger(),
     retry: { retries: 0 },
     drainTimeout: 50,
   })
   const [seed, one, two] = [broker(0), broker(1), broker(2)]
   pool.seedBroker = seed
-  pool.brokers = { 0: seed, 1: one, 2: two }
+  pool.brokers = { 1: one, 2: two }
   return { pool, seed, one, two }
 }
 
 /**
- * The pool of `build()` able to refresh metadata and rebootstrap without a socket: the seed answers
- * every Metadata request with `answer`, and each pool the builder makes is a real pool whose
- * `destroy` resolves at once.
+ * The pool of `build()` able to refresh metadata and rebootstrap without a socket: the bootstrap
+ * broker answers every Metadata request with `answer`, and each pool the builder makes is idle.
  * @param {object} [answer] decoded Metadata answer
  * @returns {ReturnType<typeof build>}
  */
 const refreshable = (answer = { brokers: [], topicMetadata: [] }) => {
   const fixture = build()
   const { pool, seed } = fixture
-  pool.connectionPoolBuilder.build.mockImplementation(
-    async ({ host = 'next-seed', port = 9092, rack } = {}) => {
-      const built = new ConnectionPool({ logger: newLogger(), host, port, rack })
-      built.destroy = jest.fn(async () => {})
-      return built
-    }
-  )
+  pool.connectionPoolBuilder.build.mockImplementation(async (address) => idlePool(address))
+  pool.connectionPoolBuilder.buildAddressed.mockImplementation(idlePool)
   pool.createBroker = jest.fn(({ nodeId, connectionPool }) =>
     Object.assign(broker(nodeId), { connectionPool })
   )
@@ -88,14 +93,16 @@ const refreshable = (answer = { brokers: [], topicMetadata: [] }) => {
   return fixture
 }
 
-/** Node 0 moved away from the seed's address, node 1 kept and node 2 no longer listed. */
-const MOVED_SEED = {
-  brokers: [
-    { nodeId: 0, host: 'moved', port: 9092 },
-    { nodeId: 1, host: 'b1', port: 9092 },
-  ],
-  topicMetadata: [],
-}
+/** Node 1 kept and node 2 no longer listed. */
+const DROPS_TWO = { brokers: [{ nodeId: 1, host: 'b1', port: 9092 }], topicMetadata: [] }
+
+/**
+ * Replaces broker 1's pool the way an ILLEGAL_SASL_STATE rebuild does.
+ * @param {BrokerPool} pool
+ * @param {Broker} one broker 1 of `build()`
+ * @returns {void}
+ */
+const rebuildPool = (pool, one) => pool.replacePool(one, idlePool({ host: 'b1' }))
 
 describe('BrokerPool > a disconnect reaches the drains an earlier one started', () => {
   it('a zero-drain disconnect during a draining one dispatches again to the detached non-seed and settles only after its first drain has', async () => {
@@ -111,10 +118,8 @@ describe('BrokerPool > a disconnect reaches the drains an earlier one started', 
       ['retire', { preserveSetupState: true }],
       ['retire', { drainTimeout: 0 }],
     ])
-    expect(seed.calls).toEqual([
-      ['disconnect', { preserveSetupState: true }],
-      ['disconnect', { drainTimeout: 0 }],
-    ])
+    expect(seed.calls).toEqual([['retire', { preserveSetupState: true }]])
+    expect(pool.seedBroker).toBeUndefined()
     expect([first.done, second.done]).toEqual([false, false])
 
     drain.resolve()
@@ -304,12 +309,12 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
   })
 
   it('a forced disconnect escalates the drain of a pool a replacement retired', async () => {
-    const { pool, seed } = refreshable(MOVED_SEED)
-    const oldPool = seed.connectionPool
+    const { pool, one } = build()
+    const oldPool = one.connectionPool
     const drain = deferred()
     oldPool.destroy = jest.fn().mockReturnValueOnce(drain.promise).mockResolvedValue(undefined)
-    await pool.refreshMetadata([])
-    expect(seed.connectionPool).not.toBe(oldPool)
+    rebuildPool(pool, one)
+    expect(one.connectionPool).not.toBe(oldPool)
     expect(oldPool.destroy.mock.calls).toEqual([[{ drainTimeout: 50 }]])
 
     const close = settled(pool.disconnect({ drainTimeout: 0 }))
@@ -325,7 +330,7 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
   })
 
   it('a rejected and a pending drain are both awaited, and the failure is thrown after both', async () => {
-    const { pool, seed, two } = refreshable(MOVED_SEED)
+    const { pool, one, two } = refreshable(DROPS_TWO)
     const failure = new Error('drain failed')
     const brokerDrain = deferred()
     const poolDrain = deferred()
@@ -333,11 +338,12 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
       () => brokerDrain.promise,
       () => Promise.reject(failure)
     )
-    seed.connectionPool.destroy = jest
+    one.connectionPool.destroy = jest
       .fn()
       .mockReturnValueOnce(poolDrain.promise)
       .mockResolvedValue(undefined)
     await pool.refreshMetadata([])
+    rebuildPool(pool, one)
 
     const close = settled(pool.disconnect({ drainTimeout: 0 }))
     await flush()
@@ -353,10 +359,9 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
   })
 
   it('two overlapping disconnects both wait for the drains a replacement started', async () => {
-    const { pool, seed, two } = refreshable(MOVED_SEED)
+    const { pool, two } = refreshable(DROPS_TWO)
     const drain = deferred()
     two.next.push(() => drain.promise)
-    seed.connectionPool.destroy = jest.fn(async () => {})
     await pool.refreshMetadata([])
 
     const forced = settled(pool.disconnect({ drainTimeout: 0 }))
@@ -372,11 +377,11 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
   })
 
   it('two overlapping disconnects, one forced, both wait for a replaced pool still draining', async () => {
-    const { pool, seed } = refreshable(MOVED_SEED)
-    const oldPool = seed.connectionPool
+    const { pool, one } = build()
+    const oldPool = one.connectionPool
     const drain = deferred()
     oldPool.destroy = jest.fn().mockReturnValueOnce(drain.promise).mockResolvedValue(undefined)
-    await pool.refreshMetadata([])
+    rebuildPool(pool, one)
 
     const forced = settled(pool.disconnect({ drainTimeout: 0 }))
     const plain = settled(pool.disconnect())
@@ -409,8 +414,9 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
     await flush()
 
     expect(recovery.done).toBe(true)
-    expect(recovery.error?.message).toBe('Seed broker build was superseded')
-    expect(pool.seedBroker).toBe(seed)
+    expect(recovery.error?.message).toBe('Bootstrap broker build was superseded')
+    expect(pool.seedBroker).toBeUndefined()
+    expect(seed.calls).toEqual([['retire', { drainTimeout: 0 }]])
     expect(unused.retired).toBe(true)
     expect(unused.destroy).toHaveBeenCalledTimes(1)
     for (const connect of connects) expect(connect).not.toHaveBeenCalled()
@@ -418,16 +424,16 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
   })
 
   it('a synchronous throw from a pool destroy is tracked and rejects the disconnect after the other drains', async () => {
-    const { pool, seed } = refreshable(MOVED_SEED)
+    const { pool, one } = build()
     const failure = new Error('destroy threw')
     const drain = deferred()
-    seed.connectionPool.destroy = jest
+    one.connectionPool.destroy = jest
       .fn()
       .mockReturnValueOnce(drain.promise)
       .mockImplementationOnce(() => {
         throw failure
       })
-    await pool.refreshMetadata([])
+    rebuildPool(pool, one)
 
     const close = settled(pool.disconnect({ drainTimeout: 0 }))
     await flush()
@@ -438,9 +444,9 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
     expect(close).toEqual({ done: true, error: failure })
   })
 
-  it('a synchronous throw while retiring a replaced pool does not fail the refresh, still destroys the pool and keeps its drain joinable', async () => {
-    const { pool, seed } = refreshable(MOVED_SEED)
-    const oldPool = seed.connectionPool
+  it('a synchronous throw while retiring a replaced pool does not fail the replacement, still destroys the pool and keeps its drain joinable', async () => {
+    const { pool, one } = build()
+    const oldPool = one.connectionPool
     const failure = new Error('retire threw')
     const drain = deferred()
     oldPool.retire = jest.fn(() => {
@@ -448,9 +454,9 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
     })
     oldPool.destroy = jest.fn().mockReturnValueOnce(drain.promise).mockResolvedValue(undefined)
 
-    await pool.refreshMetadata([])
+    rebuildPool(pool, one)
 
-    expect(seed.connectionPool).not.toBe(oldPool)
+    expect(one.connectionPool).not.toBe(oldPool)
     expect(oldPool.retire).toHaveBeenCalledTimes(1)
     expect(oldPool.destroy.mock.calls).toEqual([[{ drainTimeout: 50 }]])
     expect(pool.drainingPools.has(oldPool)).toBe(true)
@@ -504,13 +510,14 @@ describe('BrokerPool > a disconnect reaches the drains a replacement started', (
   })
 
   it('both drain records hold the drains while they run and are empty once they settle', async () => {
-    const { pool, seed, two } = refreshable(MOVED_SEED)
-    const oldPool = seed.connectionPool
+    const { pool, one, two } = refreshable(DROPS_TWO)
+    const oldPool = one.connectionPool
     const brokerDrain = deferred()
     const poolDrain = deferred()
     two.next.push(() => brokerDrain.promise)
     oldPool.destroy = jest.fn().mockReturnValueOnce(poolDrain.promise).mockResolvedValue(undefined)
     await pool.refreshMetadata([])
+    rebuildPool(pool, one)
 
     expect(pool.draining.has(two)).toBe(true)
     expect(pool.drainingPools.has(oldPool)).toBe(true)
@@ -548,17 +555,18 @@ describe('BrokerPool > a disconnect closes the socket a replacement left drainin
         return cluster.refreshMetadata()
       },
     },
-    'a rebootstrap that replaced the seed': {
+    'a rebootstrap that retired the table': {
       node: 0,
-      sender: (cluster) => cluster.brokerPool.seedBroker,
+      sender: (cluster) => cluster.findBroker({ nodeId: '0' }),
       replace: (cluster) => cluster.brokerPool.rebootstrap('required'),
     },
-    'a seed address move that replaced the seed pool': {
+    'a pool rebuild that replaced the pool of node 0': {
       node: 0,
-      sender: (cluster) => cluster.brokerPool.seedBroker,
-      replace: (cluster, listed) => {
-        listed[0].host = 'moved'
-        return cluster.refreshMetadata()
+      sender: (cluster) => cluster.findBroker({ nodeId: '0' }),
+      replace: async (cluster) => {
+        const pool = cluster.brokerPool
+        const rebuilt = await pool.buildConnectionPool({ host: 'seed', port: 9092 })
+        pool.replacePool(pool.brokers[0], rebuilt)
       },
     },
   }
@@ -718,10 +726,10 @@ describe('BrokerPool > a disconnect closes the socket a replacement left drainin
   })
 
   describe('when tearing down the old socket throws', () => {
-    const SEED_POOL_MOVE = REPLACEMENTS['a seed address move that replaced the seed pool']
+    const POOL_REBUILD = REPLACEMENTS['a pool rebuild that replaced the pool of node 0']
 
     /**
-     * Leaves the replaced seed pool draining its held request, with the old socket's `destroy`
+     * Leaves the replaced pool of node 0 draining its held request, with the old socket's `destroy`
      * recorded, then starts a zero-bound disconnect. The fake clock is never moved.
      * @param {object} context as for `leaveDraining`; receives `destroy` and `close`
      * @param {(socket: import('events').EventEmitter, destroy: Function) => void} breakSocket
@@ -729,7 +737,7 @@ describe('BrokerPool > a disconnect closes the socket a replacement left drainin
      * @returns {Promise<void>}
      */
     const disconnectBroken = async (context, breakSocket) => {
-      await leaveDraining(context, SEED_POOL_MOVE)
+      await leaveDraining(context, POOL_REBUILD)
       await flush()
       expect(tracked(context)).toBe(true)
       expect(context.socket.destroyed).toBe(false)
@@ -835,16 +843,17 @@ describe('BrokerPool > a close failure whose reason is falsy is still reported',
   }
 
   /**
-   * The pool of `refreshable(MOVED_SEED)` with the replaced seed pool's warnings recorded.
-   * @returns {{ pool: BrokerPool, oldPool: ConnectionPool, failures: () => object[] }} `failures`
-   *   gives the fields of every warning that a replaced connection failed to close
+   * The pool of `build()` with the warnings of broker 1's replaced pool recorded.
+   * @returns {{ oldPool: ConnectionPool, replace: () => void, failures: () => object[] }} `replace`
+   *   rebuilds the pool; `failures` gives the fields of every warning that a replaced connection
+   *   failed to close
    */
   const replacing = () => {
-    const { pool, seed } = refreshable(MOVED_SEED)
+    const { pool, one } = build()
     const warn = jest.spyOn(pool.logger, 'warn')
     const failures = () =>
       warn.mock.calls.filter(([message]) => message === CLOSE_FAILED).map(([, extra]) => extra)
-    return { pool, oldPool: seed.connectionPool, failures }
+    return { pool, oldPool: one.connectionPool, replace: () => rebuildPool(pool, one), failures }
   }
 
   it('a broker retirement whose fencing throws undefined rejects with undefined, though its destroy then fails too', async () => {
@@ -873,13 +882,13 @@ describe('BrokerPool > a close failure whose reason is falsy is still reported',
   })
 
   it('a replaced pool whose fencing throws undefined reports undefined, though its destroy then fails too', async () => {
-    const { pool, oldPool, failures } = replacing()
+    const { oldPool, replace, failures } = replacing()
     oldPool.retire = jest.fn(() => {
       throw nothing
     })
     oldPool.destroy = jest.fn().mockRejectedValue(new Error('destroy failed'))
 
-    await pool.refreshMetadata([])
+    replace()
     await flush()
 
     expect(oldPool.destroy).toHaveBeenCalledTimes(1)
@@ -887,10 +896,10 @@ describe('BrokerPool > a close failure whose reason is falsy is still reported',
   })
 
   it('a replaced pool whose held destroy rejects with null reports null once it does', async () => {
-    const { pool, oldPool, failures } = replacing()
+    const { pool, oldPool, replace, failures } = replacing()
     const drain = deferred()
     oldPool.destroy = jest.fn(() => drain.promise)
-    await pool.refreshMetadata([])
+    replace()
     await flush()
     expect(failures()).toEqual([])
     expect(pool.drainingPools.has(oldPool)).toBe(true)

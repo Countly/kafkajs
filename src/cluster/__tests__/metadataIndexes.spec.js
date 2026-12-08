@@ -32,6 +32,7 @@ const stubBrokers = (cluster, responses) => {
     isConnected: () => true,
     connect: async () => {},
     disconnect: async () => {},
+    retire: async () => {},
     metadata: async () => responses.shift(),
     connectionPool: { host: '127.0.0.1', port: 9092, rack: null },
   }
@@ -194,7 +195,7 @@ describe('Cluster > metadata indexes', () => {
       pool.metadataExpireAt = Date.now() + 100000
       expect(await wouldRefresh(pool, ['a'])).toBe(false)
       const fresh = { ...seed }
-      pool.createSeedBroker = async () => {
+      pool.bootstrap.replace = async () => {
         pool.seedBroker = fresh
         return fresh
       }

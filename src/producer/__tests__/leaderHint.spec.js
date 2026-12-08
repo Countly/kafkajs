@@ -177,7 +177,7 @@ const createHintCluster = ({
   // feeds the same response back through MetadataCache#update, exercising the stale-refresh
   // guard end to end rather than working around it.
   cluster.brokerPool.metadataExpireAt = Date.now() + 60000
-  cluster.brokerPool.buildConnectionPool = jest.fn(async (destination) => createPool(destination))
+  cluster.brokerPool.connectionPoolBuilder.buildAddressed = jest.fn(createPool)
   cluster.brokerPool.createBroker = jest.fn(({ nodeId, connectionPool, versions }) => ({
     nodeId,
     versions,
@@ -323,14 +323,10 @@ describe('Producer > KIP-951 leader hint', () => {
     expect(pool.createBroker).toHaveBeenCalledWith(
       expect.objectContaining({ nodeId: 2, versions: pool.versions })
     )
-    expect(pool.buildConnectionPool).toHaveBeenCalledWith(
-      {
-        host: '127.0.0.2',
-        port: 9095,
-        rack: 'rack-b',
-      },
-      { fence: undefined, isCurrent: expect.any(Function) }
+    expect(pool.connectionPoolBuilder.buildAddressed).toHaveBeenCalledWith(
+      expect.objectContaining({ host: '127.0.0.2', port: 9095, role: 'ordinary' })
     )
+    expect(pool.rackOf(2)).toBe('rack-b')
     expect(pool.authenticationBlackout.get('127.0.0.1:9092')).toBeTruthy()
   })
 
@@ -341,32 +337,11 @@ describe('Producer > KIP-951 leader hint', () => {
     await pool.applyNodeEndpoints([{ nodeId: 2, host: '127.0.0.1', port: 9092, rack: null }])
 
     expect(pool.brokers[2]).toBe(brokers[2])
-    expect(pool.buildConnectionPool).not.toHaveBeenCalled()
-  })
-
-  test('a hint that moves the seed node updates its connection pool in place, keeping the Broker identity', async () => {
-    // refreshMetadata can adopt the seed Broker into `this.brokers` under a real node id; this
-    // reproduces that state directly, since the harness's stub brokers never go through a real refresh.
-    const { cluster, brokers } = createHintCluster({ answer: acceptAll })
-    const pool = cluster.brokerPool
-    const seed = brokers[1]
-    pool.seedBroker = seed
-    const oldConnectionPool = seed.connectionPool
-
-    await pool.applyNodeEndpoints([{ nodeId: 1, host: '127.0.0.5', port: 9199, rack: 'rack-c' }])
-
-    // Every other broker-pool method reads `this.seedBroker` directly - the object itself, and
-    // its slot in `this.brokers`, must never change.
-    expect(pool.brokers[1]).toBe(seed)
-    expect(pool.seedBroker).toBe(seed)
-    expect(seed.connectionPool).toMatchObject({ host: '127.0.0.5', port: 9199, rack: 'rack-c' })
-    expect(oldConnectionPool.destroy).toHaveBeenCalled()
-    expect(pool.createBroker).not.toHaveBeenCalled()
+    expect(pool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
   })
 
   describe('a broker that moves while requests are outstanding on it', () => {
     const MOVED = [{ nodeId: 2, host: '127.0.0.2', port: 9095, rack: null }]
-    const MOVED_SEED = [{ nodeId: 1, host: '127.0.0.5', port: 9199, rack: 'rack-c' }]
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     /** Whether `promise` settles within a short wait. */
     const settlesSoon = (promise) =>
@@ -407,42 +382,18 @@ describe('Producer > KIP-951 leader hint', () => {
       expect(closed).toBe(true)
     })
 
-    test('a moved seed swaps its pool without waiting for the old pool to drain', async () => {
+    test('a broker whose close rejects is logged and does not fail the hint', async () => {
       const { cluster, brokers } = createHintCluster({ answer: acceptAll })
       const pool = cluster.brokerPool
-      const seed = brokers[1]
-      pool.seedBroker = seed
-      const oldConnectionPool = seed.connectionPool
-      const { settled, release } = outstandingRequest()
-      oldConnectionPool.destroy.mockImplementation(() => settled)
+      const warn = jest.spyOn(pool.logger, 'warn')
+      brokers[2].disconnect.mockRejectedValue(new Error('close failed'))
 
-      const applying = pool.applyNodeEndpoints(MOVED_SEED)
+      await expect(pool.applyNodeEndpoints(MOVED)).resolves.toBeUndefined()
+      await wait(10)
 
-      await expect(settlesSoon(applying)).resolves.toBe(true)
-      expect(seed.connectionPool).toMatchObject({ host: '127.0.0.5', port: 9199 })
-      expect(oldConnectionPool.destroy).toHaveBeenCalledTimes(1)
-      release()
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith(expect.any(String), { error: 'close failed' })
     })
-
-    test.each([
-      ['broker', MOVED, (brokers) => brokers[2].disconnect],
-      ['seed pool', MOVED_SEED, (brokers) => brokers[1].connectionPool.destroy],
-    ])(
-      'a %s whose close rejects is logged and does not fail the hint',
-      async (_, endpoints, closer) => {
-        const { cluster, brokers } = createHintCluster({ answer: acceptAll })
-        const pool = cluster.brokerPool
-        pool.seedBroker = brokers[1]
-        const warn = jest.spyOn(pool.logger, 'warn')
-        closer(brokers).mockRejectedValue(new Error('close failed'))
-
-        await expect(pool.applyNodeEndpoints(endpoints)).resolves.toBeUndefined()
-        await wait(10)
-
-        expect(warn).toHaveBeenCalledTimes(1)
-        expect(warn).toHaveBeenCalledWith(expect.any(String), { error: 'close failed' })
-      }
-    )
 
     /**
      * Lets a few macrotasks pass so a stray rejection surfaces while the test is still running.
@@ -455,18 +406,14 @@ describe('Producer > KIP-951 leader hint', () => {
       }
     }
 
-    describe.each([
-      ['broker', MOVED, (brokers) => brokers[2].disconnect],
-      ['seed pool', MOVED_SEED, (brokers) => brokers[1].connectionPool.destroy],
-    ])('a %s close that cannot be reported cleanly', (_, endpoints, closer) => {
+    describe('a broker close that cannot be reported cleanly', () => {
       const applyWithFailingClose = async (rejectWith, warnImpl) => {
         const { cluster, brokers } = createHintCluster({ answer: acceptAll })
         const pool = cluster.brokerPool
-        pool.seedBroker = brokers[1]
         const warn = jest.spyOn(pool.logger, 'warn').mockImplementation(warnImpl)
-        closer(brokers).mockRejectedValue(rejectWith)
+        brokers[2].disconnect.mockRejectedValue(rejectWith)
 
-        await expect(pool.applyNodeEndpoints(endpoints)).resolves.toBeUndefined()
+        await expect(pool.applyNodeEndpoints(MOVED)).resolves.toBeUndefined()
         await flushTicks()
         return warn
       }
@@ -487,64 +434,14 @@ describe('Producer > KIP-951 leader hint', () => {
     })
   })
 
-  describe('a seed broker whose address moves while its new pool is being built', () => {
-    /**
-     * Starts a hint that moves the seed and holds it at the pool build; `finish()` lets the build
-     * return.
-     */
-    const startMovingSeed = () => {
-      const { cluster, brokers } = createHintCluster({ answer: acceptAll })
-      const pool = cluster.brokerPool
-      const seed = brokers[1]
-      pool.seedBroker = seed
-      const oldConnectionPool = seed.connectionPool
-      const built = createPool({ host: '127.0.0.5', port: 9199, rack: null })
-      let finish
-      pool.buildConnectionPool = jest.fn(
-        () => new Promise((resolve) => (finish = () => resolve(built)))
-      )
-      const applying = pool.applyNodeEndpoints([
-        { nodeId: 1, host: '127.0.0.5', port: 9199, rack: null },
-      ])
-      return { pool, seed, oldConnectionPool, built, applying, finish: () => finish() }
-    }
-
-    test.each([
-      ['another seed broker takes its place', (pool, other) => (pool.seedBroker = other)],
-      ['its node id now holds another broker', (pool, other) => (pool.brokers[1] = other)],
-    ])('the new pool is destroyed and nothing is replaced when %s', async (_, replace) => {
-      const { pool, seed, oldConnectionPool, built, applying, finish } = startMovingSeed()
-      const other = { nodeId: 1, connectionPool: { host: '10.1.1.1', port: 9099 } }
-      replace(pool, other)
-
-      finish()
-      await applying
-
-      expect(built.destroy).toHaveBeenCalledTimes(1)
-      expect(seed.connectionPool).toBe(oldConnectionPool)
-      expect(oldConnectionPool.destroy).not.toHaveBeenCalled()
-      expect(other.connectionPool).toEqual({ host: '10.1.1.1', port: 9099 })
-    })
-
-    test('the new pool is installed when nothing changed meanwhile', async () => {
-      const { seed, built, applying, finish } = startMovingSeed()
-
-      finish()
-      await applying
-
-      expect(seed.connectionPool).toBe(built)
-      expect(built.destroy).not.toHaveBeenCalled()
-    })
-  })
-
   test('applyNodeEndpoints runs before the cache write - no window where routing names a node with no Broker', async () => {
     const { cluster } = createHintCluster({ answer: acceptAll })
     const order = []
-    const build = cluster.brokerPool.buildConnectionPool
-    cluster.brokerPool.buildConnectionPool = async (d) => {
-      order.push('buildConnectionPool')
-      return build(d)
-    }
+    const builder = cluster.brokerPool.connectionPoolBuilder
+    builder.buildAddressed.mockImplementation((d) => {
+      order.push('buildAddressed')
+      return createPool(d)
+    })
     const apply = cluster.metadataCache.applyLeaderHint.bind(cluster.metadataCache)
     cluster.metadataCache.applyLeaderHint = (...args) => {
       order.push('applyLeaderHint')
@@ -559,7 +456,7 @@ describe('Producer > KIP-951 leader hint', () => {
       nodeEndpoints: [{ nodeId: 3, host: '127.0.0.3', port: 9098, rack: null }],
     })
 
-    expect(order).toEqual(['buildConnectionPool', 'applyLeaderHint'])
+    expect(order).toEqual(['buildAddressed', 'applyLeaderHint'])
     // Adding an unknown node id is allowed: node 3 was never in the table before this hint.
     expect(cluster.brokerPool.brokers[3]).toBeTruthy()
   })
@@ -582,7 +479,7 @@ describe('Producer > KIP-951 leader hint', () => {
       })
     ).resolves.toBe(false)
 
-    expect(cluster.brokerPool.buildConnectionPool).toHaveBeenCalled()
+    expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).toHaveBeenCalled()
   })
 
   test.each([[undefined], [[]]])(
@@ -600,7 +497,7 @@ describe('Producer > KIP-951 leader hint', () => {
         })
       ).resolves.toBe(true)
 
-      expect(cluster.brokerPool.buildConnectionPool).not.toHaveBeenCalled()
+      expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
       expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 2: [0] })
     }
   )
@@ -621,7 +518,7 @@ describe('Producer > KIP-951 leader hint', () => {
       })
     ).resolves.toBe(true)
 
-    expect(cluster.brokerPool.buildConnectionPool).toHaveBeenCalled()
+    expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).toHaveBeenCalled()
   })
 
   test.each([['rebootstrap'], ['none']])(

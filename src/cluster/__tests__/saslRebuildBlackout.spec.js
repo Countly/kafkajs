@@ -16,7 +16,7 @@ const SASL = { mechanism: 'plain', username: 'u', password: 'p' }
  * authentication blackout. Node 0's broker starts its handshake; while it is in flight the seed,
  * rotated to node 0's address, fails authentication and so blacks the address out; the handshake
  * then answers ILLEGAL_SASL_STATE, the pool is rebuilt and retried, and the rebuilt pool refuses
- * to reconnect. The first seed is node 1, so node 0's broker is a broker object of its own.
+ * to reconnect. The bootstrap broker is never an ordinary broker, so node 0's is one of its own.
  */
 describe('Cluster > BrokerPool > an ILLEGAL_SASL_STATE rebuild inside an authentication blackout', () => {
   let cluster, brokerPool
@@ -60,7 +60,7 @@ describe('Cluster > BrokerPool > an ILLEGAL_SASL_STATE rebuild inside an authent
       { api: 'SaslAuthenticate' },
       { errorCode: 58, errorMessage: 'bad credentials', authBytes: null }
     )
-    await brokerPool.createSeedBroker()
+    await brokerPool.bootstrap.replace(null)
     await expect(brokerPool.seedBroker.connect()).rejects.toThrow(KafkaJSSASLAuthenticationError)
     const written = handshakes().length
 

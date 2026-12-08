@@ -44,6 +44,8 @@ const outcome = (work) =>
  * Creates the real client stack over the strict broker seam; no transport behavior is stubbed.
  * @param {object} [options] scenario configuration
  * @param {number} [options.target=1] broker to replace
+ * @param {boolean} [options.bootstrap=false] replace the bootstrap broker, which dials node 0,
+ *   before any Metadata image; otherwise an image is published and node 0 also connects
  * @param {boolean} [options.enforceRequestTimeout=false] request enforcement policy
  * @param {string} [options.profile='default'] advertised seam profile
  * @param {number} [options.maxInFlightRequests=1] queue bound
@@ -52,6 +54,7 @@ const outcome = (work) =>
  */
 const createBoundHarness = async ({
   target = 1,
+  bootstrap = false,
   enforceRequestTimeout = false,
   profile = 'default',
   maxInFlightRequests = 1,
@@ -76,8 +79,13 @@ const createBoundHarness = async ({
     const connections = []
     const baseline = await probe.snapshot()
     await cluster.connect()
-    await cluster.refreshMetadata()
-    const old = await cluster.findBroker({ nodeId: String(target) })
+    let old = cluster.brokerPool.seedBroker
+    if (!bootstrap) {
+      await cluster.refreshMetadata()
+      // A healthy connected broker beside the target answers the refresh path.
+      if (target !== 0) await cluster.findBroker({ nodeId: '0' })
+      old = await cluster.findBroker({ nodeId: String(target) })
+    }
     connections.push(...old.connectionPool.pool)
     const connection = old.connectionPool.pool[0]
     const socket = connection.socket
@@ -123,7 +131,7 @@ const createBoundHarness = async ({
 
     /**
      * Replaces the selected identity through a real lifecycle path without joining the drain.
-     * A refresh reads topology from the healthy seed; its unanswered target cannot supply it.
+     * A refresh reads topology from healthy node 0; its unanswered target cannot supply it.
      * @param {string} path seed, rebootstrap, refresh or hint
      * @param {object} [endpoint] replacement endpoint
      * @returns {Promise<void>} recovery completion
@@ -132,7 +140,7 @@ const createBoundHarness = async ({
     const replace = async (path, endpoint = NODES[2]) => {
       switch (path) {
         case 'seed':
-          return cluster.brokerPool.createSeedBroker()
+          return cluster.brokerPool.bootstrap.replace(cluster.brokerPool.seedBroker)
         case 'rebootstrap':
           return cluster.brokerPool.rebootstrap('required')
         case 'hint':

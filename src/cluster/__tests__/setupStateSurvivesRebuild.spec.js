@@ -29,7 +29,7 @@ beforeEach(async () => {
     retry: { retries: 0 },
     drainTimeout: 0,
   })
-  await pool.createSeedBroker()
+  await pool.bootstrap.replace(null)
 })
 afterEach(async () => {
   await pool.disconnect({ drainTimeout: 0 })
@@ -57,8 +57,7 @@ it.each(['seed rotation', 'illegal SASL state', 'hint replacement', 'rebootstrap
     await failTwice()
     const owner = pool.setupStates
     const current = pool.seedBroker
-    pool.brokers[0] = current
-    if (path === 'seed rotation') await pool.createSeedBroker()
+    if (path === 'seed rotation') await pool.bootstrap.replace(current)
     if (path === 'illegal SASL state') {
       jest.spyOn(current, 'connect').mockRejectedValueOnce(
         new KafkaJSProtocolError({
@@ -71,6 +70,8 @@ it.each(['seed rotation', 'illegal SASL state', 'hint replacement', 'rebootstrap
       await expect(pool.connectBroker(current)).rejects.toThrow()
     }
     if (path === 'hint replacement') {
+      // A hint updates a table a Metadata image already named.
+      pool.brokers = { 0: pool.createOrdinaryBroker({ nodeId: 0, host: 'a', port: 9092 }) }
       await pool.applyNodeEndpoints([{ nodeId: 0, host: 'b', port: 9092, rack: null }])
       expect(owner.state('b:9092', 0).failures).toBe(0)
       await pool.applyNodeEndpoints([{ nodeId: 0, host: 'a', port: 9092, rack: null }])
@@ -88,10 +89,10 @@ it.each(['seed rotation', 'illegal SASL state', 'hint replacement', 'rebootstrap
 it('preserves crash cleanup state and clears explicit final disconnect state', async () => {
   await failTwice()
   await pool.disconnect({ preserveSetupState: true, drainTimeout: 0 })
-  await pool.createSeedBroker()
+  await pool.bootstrap.replace(null)
   expect(pool.setupStates.state('a:9092', 0).failures).toBe(2)
   await pool.disconnect({ drainTimeout: 0 })
-  await pool.createSeedBroker()
+  await pool.bootstrap.replace(null)
   expect(pool.setupStates.state('a:9092', 0).failures).toBe(0)
 })
 
@@ -113,9 +114,10 @@ it('deletes state after a real ready and keeps a second endpoint independent', a
   await second.destroy({ drainTimeout: 0 })
 })
 
-it('retains new failure state when reconnect reuses a disconnected seed', async () => {
+it('retains new failure state on the bootstrap broker built after a disconnect', async () => {
   await pool.disconnect({ drainTimeout: 0 })
-  const seed = pool.seedBroker
+  expect(pool.seedBroker).toBeUndefined()
+  const seed = await pool.bootstrap.replace(null)
   seam.down(0)
   const failed = seed.connect().catch((e) => e)
   await jest.advanceTimersByTimeAsync(1)
@@ -227,6 +229,12 @@ it('authoritative address replacement bounds retained failures', async () => {
     const refresh = pool.refreshMetadata([])
     await jest.advanceTimersByTimeAsync(1)
     await refresh
+    if (n === 0) {
+      // The image detached the bootstrap broker; node 0 answers the later refreshes.
+      const ready = pool.brokers[0].connect()
+      await jest.advanceTimersByTimeAsync(NEGOTIATION_MS)
+      await ready
+    }
     const address = `${metadataHost}:9092`
     const token = owner.begin(address)
     owner.failed(address, performance.now(), token)

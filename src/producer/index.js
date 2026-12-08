@@ -442,7 +442,7 @@ const createProducer = ({
   attachBuiltIn(partitioner, {
     loadOf: (topic, partition) =>
       depthOf(topic, partition) + (transactionalMessageProducer?.depthOf(topic, partition) ?? 0),
-    rackOf: (nodeId) => cluster.brokerPool?.brokers[nodeId]?.connectionPool.rack ?? undefined,
+    rackOf: (nodeId) => cluster.rackOf(nodeId),
     rackId,
     rackAware,
   })

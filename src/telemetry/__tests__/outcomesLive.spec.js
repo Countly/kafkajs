@@ -188,8 +188,9 @@ class OrdinaryCorpus {
   }
 
   /**
-   * Consumes exactly the corpus, records each handler entry, commits each partition's processed
-   * next offset explicitly and stops cleanly; an extra delivery stays visible in `handled`.
+   * Consumes exactly the corpus, records each handler entry and commits each partition's processed
+   * next offset explicitly. The consumer keeps running; the caller stops it, and an extra delivery
+   * until then stays visible in `handled`.
    * @param {object} consumer connected ordinary classic consumer
    * @param {function(number,function():Promise<boolean>):Promise<void>} untilDone bounded waiter
    * @returns {Promise<void>} once all records were handled and committed
@@ -217,7 +218,6 @@ class OrdinaryCorpus {
     await untilDone(25000, async () =>
       Object.entries(this.ends).every(([partition, end]) => this.committedNext[partition] === end)
     )
-    await consumer.stop()
   }
 
   /**
@@ -300,11 +300,13 @@ class TelemetryFaults {
   constructor(observer) {
     const inner = createChaosSocketFactory((options) => observer.socketFactory(options))
     this.records = []
+    this.bootstrap = null
     this.factory = (options) => this.track(inner(options))
   }
 
   /**
-   * Records the socket's issue ordinal and starts classifying its request frames.
+   * Records the socket's issue ordinal and starts classifying its request frames. The first
+   * socket of a client is its seed; the pool may retire it once it has answered Metadata.
    * @param {object} socket the chaos socket just issued
    * @returns {object} the same socket
    */
@@ -313,14 +315,19 @@ class TelemetryFaults {
       ordinal: this.records.length + 1,
       socket,
       telemetry: false,
+      armed: false,
+      normalAtFault: null,
       closed: false,
+      closedAt: null,
       attempts: [],
     }
+    this.bootstrap ??= record
     const classifier = new FrameFilter({
       headerBytes: 12,
       decide: (header) => {
         if (header.length >= 12 && TELEMETRY_APIS.includes(header.readInt16BE(4))) {
           record.telemetry = true
+          if (record.armed) record.normalAtFault ??= this.normal()
           record.attempts.push({
             apiKey: header.readInt16BE(4),
             correlation: header.readInt32BE(8),
@@ -340,6 +347,7 @@ class TelemetryFaults {
     }
     socket.on('close', () => {
       record.closed = true
+      record.closedAt = clock.now()
     })
     this.records.push(record)
     return socket
@@ -350,19 +358,21 @@ class TelemetryFaults {
     return this.records.filter((r) => r.telemetry && !r.closed)
   }
 
-  /** @returns {object[]} open sockets with no 71/72 frame, the normal-work transports */
+  /** @returns {object[]} open sockets with no 71/72 frame, seed included: the normal-work transports */
   normal() {
     return this.records.filter((r) => !r.telemetry && !r.closed)
   }
 
   /**
-   * Arms one fault on exactly the given classified socket.
+   * Arms one fault on exactly the given classified socket. The normal-work sockets are
+   * snapshotted into `normalAtFault` at the first telemetry frame after this call, when the fault bites.
    * @param {object} record a record from `telemetry()`
    * @param {'drop'|'blackhole'|'late'} mode the fault
    * @returns {void}
    */
   arm(record, mode) {
     if (!record.telemetry) throw new Error('Refusing to fault an unclassified socket')
+    record.armed = true
     if (mode === 'drop') record.socket.dropResponses(1, { apiKey: 72 })
     else if (mode === 'blackhole') record.socket.blackhole()
     else record.socket.delay({ read: 6000 })
@@ -539,16 +549,12 @@ class OutcomeCase {
   inject(member, owner, mode, uuid) {
     const [telemetry] = member.faults.telemetry()
     expect(member.faults.telemetry()).toHaveLength(1)
-    const normal = member.faults.normal()
-    expect(normal.length).toBeGreaterThan(0)
-    expect(normal.every((r) => r.socket !== telemetry.socket)).toBe(true)
     const fault = {
       owner,
       mode,
       uuid,
       record: telemetry,
       ordinal: telemetry.ordinal,
-      normalOpen: normal,
       checkpoint: member.observer.checkpoint(),
       injectedAt: clock.now(),
     }
@@ -559,8 +565,32 @@ class OutcomeCase {
   }
 
   /**
+   * The client's first socket is its seed. When the pool has retired it, that close must follow a
+   * Metadata answer on it, so the application and not the fault ended it. A seed that never
+   * discovered (an idle share client's) stays open and counts as normal work.
+   * @param {object} observer the member's wire observer
+   * @param {object} bootstrap the client's first chaos record
+   * @returns {void}
+   */
+  expectDiscoveryOnly(observer, bootstrap) {
+    if (!bootstrap.closed) return
+    const answered = observer
+      .readTranscript()
+      .some(
+        (r) =>
+          r.socketId === bootstrap.ordinal &&
+          r.apiKey === 3 &&
+          r.response &&
+          r.response.responseAt <= bootstrap.closedAt
+      )
+    expect(answered).toBe(true)
+  }
+
+  /**
    * A telemetry-only failure must retire only its own socket, resume on a new one with the same
-   * UUID and a new accepted normal Push, and leave every normal-work socket open.
+   * UUID and a new accepted normal Push, and leave every normal-work socket open, bar a seed the
+   * pool retired after discovery. Call it while the application still uses every connection (before
+   * a consumer stop, which releases the group coordinator's), so any other close is the fault's.
    * @param {object} member `{ observer }`
    * @param {object} fault the record from `inject`
    * @returns {Promise<object>} compact recovery evidence
@@ -606,7 +636,11 @@ class OutcomeCase {
     )
     await observer.decodeAccepted(push)
     this.pushes.push({ owner: fault.owner, requestKey: push.requestKey })
-    expect(fault.normalOpen.every((r) => !r.closed && !r.socket.destroyed)).toBe(true)
+    const { bootstrap } = member.faults
+    this.expectDiscoveryOnly(observer, bootstrap)
+    const kept = fault.record.normalAtFault.filter((r) => !(r === bootstrap && bootstrap.closed))
+    expect(kept.length).toBeGreaterThan(0)
+    expect(kept.every((r) => !r.closed && !r.socket.destroyed)).toBe(true)
     return {
       injectedPush: injected?.requestKey ?? null,
       attempted,
@@ -668,6 +702,11 @@ class OutcomeCase {
           pollUntil(inner, ms, check, { delayMs: 100, label: 'All records handled' })
         )
       )
+      if (fault)
+        this.results.faults[name] = await Promise.all(
+          faults.map((f) => this.recover(members[f.owner.split('-').at(-1)], f))
+        )
+      await bounded(scope, 5000, () => consumer.client.stop())
       this.results.arms[name] = await corpus.verify(this.aux)
       this.shapes[name] = {
         rawCommitted: this.results.arms[name].rawCommitted,
@@ -679,10 +718,6 @@ class OutcomeCase {
           ])
         ),
       }
-      if (fault)
-        this.results.faults[name] = await Promise.all(
-          faults.map((f) => this.recover(members[f.owner.split('-').at(-1)], f))
-        )
       if (this.mode === 'configured' && enabled && !fault)
         for (const kind of ['producer', 'consumer']) {
           expect(await members[kind].client.clientInstanceId({ timeout: 0 })).toBe(uuids[kind])

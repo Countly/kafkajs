@@ -712,6 +712,8 @@ class PublicTelemetryRound {
     this.bindings = []
     this.node = 1
     this.armed = false
+    /** Set at the first dedicated open after `arm`; S02 and S03 hold only from then on. */
+    this.dedicatedArmed = false
     this.held = null
     this.foregroundSockets = 0
     this.closeEntry = 0
@@ -1486,6 +1488,7 @@ class PublicTelemetryRound {
           transport.open = async (candidate, options) => {
             round.opensAttempted += 1
             round.setupCalls.push('open')
+            if (round.armed && !round.dedicatedArmed) round.armDedicated()
             const selected = round.armed && round.held?.boundary === 'S01'
             if (selected && round.held.position === 'before') await round.enter('S01')
             let allocation = null
@@ -1834,7 +1837,7 @@ class PublicTelemetryRound {
     )
     this.provider = async () => {
       const hold = this.armed ? this.held?.boundary : null
-      if (hold === 'S03' || hold === 'S19b') await this.enter(hold)
+      if ((hold === 'S03' && this.dedicatedArmed) || hold === 'S19b') await this.enter(hold)
       const token = { value: 'telemetry-token' }
       if (hold === 'S19f') await this.enter(hold)
       return token
@@ -2058,14 +2061,18 @@ class PublicTelemetryRound {
   }
 
   /**
-   * Connects the public client and, for a consumer or share consumer, runs it until its actual
-   * membership exists.
+   * Connects the public client. A producer sends nothing on connect, so it keeps only its bootstrap
+   * connection. An admin reads Metadata, which closes the bootstrap connection, and connects the
+   * ordinary broker it names, as its next request would. A consumer or share consumer runs until
+   * its actual membership exists.
    * @returns {Promise<void>}
    */
   async connectForeground() {
-    if (this.kind === 'producer' || this.kind === 'admin') {
+    if (this.kind === 'producer') return this.client.connect()
+    if (this.kind === 'admin') {
       await this.client.connect()
       await this.cluster.refreshMetadata()
+      await this.cluster.findConnectedBroker()
       return
     }
     if (this.kind === 'shareConsumer') {
@@ -2126,9 +2133,19 @@ class PublicTelemetryRound {
     await this.until(() => this.foregroundReady)
   }
 
-  /** @returns {void} activates the hold and, for S02, blackholes the next dial */
+  /** @returns {void} activates the hold; S02 and S03 wait for the dedicated open (`armDedicated`) */
   arm() {
     this.armed = true
+  }
+
+  /**
+   * Starts the dedicated-transport holds once telemetry opens its own transport, so the
+   * application's connections made before it pass unheld. For S02 it blackholes the node, so the
+   * dedicated dial is the one held.
+   * @returns {void}
+   */
+  armDedicated() {
+    this.dedicatedArmed = true
     if (this.held?.gate instanceof DialGate) this.wire.blackhole(this.node)
   }
 
@@ -2178,15 +2195,38 @@ class PublicTelemetryRound {
     telemetryAssert.ok(machine, 'Enabled round must construct its telemetry machine')
     if (!machine.subscription) {
       this.tick()
-      await this.until(() => {
-        telemetryAssert.notEqual(machine.state, 'STOPPED', 'Initial telemetry Get must be accepted')
-        return machine.subscription !== null
-      })
+      await this.until(
+        this.progressing(() => {
+          telemetryAssert.notEqual(
+            machine.state,
+            'STOPPED',
+            'Initial telemetry Get must be accepted'
+          )
+          return machine.subscription !== null
+        })
+      )
     }
     const answered = () => this.pushesAnswered()
     const before = answered()
     this.tick()
-    await this.until(() => answered() > before && !machine.running)
+    await this.until(this.progressing(() => answered() > before && !machine.running))
+  }
+
+  /**
+   * Guards a boundary only telemetry's own progress reaches: a machine left dormant with no timer
+   * and no operation can move only when the application connects a broker, so waiting cannot help.
+   * @param {() => boolean} predicate the boundary
+   * @returns {() => boolean} the same boundary, failing at once on such a dormant machine
+   */
+  progressing(predicate) {
+    const machine = this.machine
+    return () => {
+      telemetryAssert.ok(
+        !(machine.connected && machine.state === 'DORMANT' && !machine.running && !machine.timer),
+        'Telemetry is dormant: the client holds no broker it can use'
+      )
+      return predicate()
+    }
   }
 
   /**
@@ -2259,10 +2299,12 @@ class PublicTelemetryRound {
     const answered = (api) => this.wire.tally(api, 'answered')
     const gets = answered('GetTelemetrySubscriptions')
     this.tick()
-    await this.until(() => answered('GetTelemetrySubscriptions') > gets && !machine.running)
+    await this.until(
+      this.progressing(() => answered('GetTelemetrySubscriptions') > gets && !machine.running)
+    )
     const pushes = answered('PushTelemetry')
     this.tick()
-    await this.until(() => answered('PushTelemetry') > pushes && !machine.running)
+    await this.until(this.progressing(() => answered('PushTelemetry') > pushes && !machine.running))
   }
 
   /**

@@ -40,6 +40,20 @@ const NON_RESTARTABLE_CODES = new Set([29, 30, 31, 35, 42, 69, 81])
 const originalCause = (error) => (error.cause ? originalCause(error.cause) : error)
 
 /**
+ * @param {Error} error A terminal failure.
+ * @returns {boolean} Whether a link of its `cause` chain is a SASL authentication failure, which
+ *   can wrap the broker's answer (`UNSUPPORTED_SASL_MECHANISM`, say) as its cause.
+ */
+const isSaslAuthenticationFailure = (error) => {
+  const seen = new Set()
+  for (let link = error; link instanceof Error && !seen.has(link); link = link.cause) {
+    if (link instanceof KafkaJSSASLAuthenticationError) return true
+    seen.add(link)
+  }
+  return false
+}
+
+/**
  * Reads a `disconnect()` argument: an options object with `timeout`, or nothing. Anything that is
  * not an object is ignored, so `process.on('SIGTERM', share.disconnect)` is safe.
  * @param {*} [options] The argument.
@@ -617,7 +631,7 @@ class ShareRunner {
       error instanceof KafkaJSInvalidConfigurationError ||
       cause instanceof KafkaJSInvalidConfigurationError ||
       cause instanceof KafkaJSShareGroupsNotSupportedError ||
-      cause instanceof KafkaJSSASLAuthenticationError ||
+      isSaslAuthenticationFailure(error) ||
       (error instanceof KafkaJSShareAcknowledgementError && error.reason === 'unacknowledged') ||
       NON_RESTARTABLE_CODES.has(cause.code)
     )
