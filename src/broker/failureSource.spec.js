@@ -15,6 +15,16 @@ const hostile = () =>
     }
   )
 
+/** Expects exactly one own note that no enumeration, spread or JSON round trip can see. */
+const expectNoteHidden = (error) => {
+  const symbols = Object.getOwnPropertySymbols(error)
+  expect(symbols).toHaveLength(1)
+  expect(Object.getOwnPropertyDescriptor(error, symbols[0]).enumerable).toBe(false)
+  expect(Object.keys(error)).toEqual([])
+  expect(Object.getOwnPropertySymbols({ ...error })).toHaveLength(0)
+  expect(JSON.parse(JSON.stringify(error))).toEqual({})
+}
+
 describe('failure and response source notes', () => {
   test('a failure source is read back, stays out of the error shape and keeps its first note', () => {
     const error = new Error('failed')
@@ -25,8 +35,7 @@ describe('failure and response source notes', () => {
 
     expect(failureSourceOf(error)).toBe(first)
     expect(Object.keys(error)).toEqual([])
-    expect(Object.getOwnPropertySymbols(error)).toHaveLength(1)
-    expect(JSON.parse(JSON.stringify(error))).toEqual({})
+    expectNoteHidden(error)
   })
 
   test('a response source is read back, stays out of the error shape and keeps its first note', () => {
@@ -36,8 +45,7 @@ describe('failure and response source notes', () => {
     attachResponseSource(error, 0)
 
     expect(responseSourceOf(error)).toBe(18)
-    expect(Object.keys(error)).toEqual([])
-    expect(JSON.parse(JSON.stringify(error))).toEqual({})
+    expectNoteHidden(error)
   })
 
   test('the two notes are independent of each other', () => {

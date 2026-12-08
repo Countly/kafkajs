@@ -1096,12 +1096,21 @@ class AdminLedgerScenario {
         admin.describeConfigs({ resources: [{ ...resource, configNames: ['retention.ms'] }] })
       )
     // A config change reaches brokers asynchronously, so a read right after a write can be stale.
-    const awaitRetention = async (value) => {
+    // `refused` is a value that must never be seen: seeing it fails at once instead of at the deadline.
+    const awaitRetention = async (value, refused) => {
       const expected = asDescribed({ name: 'retention.ms', value })
+      const refusedValue =
+        refused === undefined ? undefined : asDescribed({ name: 'retention.ms', value: refused })
       let last
       try {
         await p.poll(async () => {
           last = (await configs()).resources[0].configEntries
+          if (
+            refusedValue &&
+            last.some(({ configValue }) => configValue === refusedValue.configValue)
+          ) {
+            throw new Error(`retention.ms became ${refused}, a validate-only call was applied`)
+          }
           return last.some(
             ({ configName, configValue }) =>
               configName === expected.configName && configValue === expected.configValue
@@ -1150,7 +1159,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    await awaitRetention(candidate[0].value)
+    await awaitRetention(candidate[0].value, '-1')
     p.items(
       (
         await p.invoke(() =>

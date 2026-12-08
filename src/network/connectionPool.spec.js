@@ -170,6 +170,17 @@ describe('ConnectionPool request overrides', () => {
     expect(events).toEqual(['after request'])
   })
 
+  it('runs the only after-write callback when just the caller hook returns one', async () => {
+    const events = []
+    const sent = await pool.send({ request: {}, onWrite: () => {} }, connection, {
+      onWrite: () => () => events.push('after caller'),
+    })
+
+    sent.onWrite()()
+
+    expect(events).toEqual(['after caller'])
+  })
+
   it.each([
     ['two single owners', 'a', 'b', ['a', 'b']],
     ['an owner list and a single owner', ['a', 'b'], 'c', ['a', 'b', 'c']],
@@ -181,10 +192,11 @@ describe('ConnectionPool request overrides', () => {
   })
 
   it('checks the revalidation after a request guard that passes, and not after one that refuses', async () => {
-    const revalidate = jest.fn(() => refusal('revalidate'))
+    const revalidateError = refusal('revalidate')
+    const revalidate = jest.fn(() => revalidateError)
     const requestError = refusal('request')
     const passing = await pool.send({ request: {}, guard: () => null }, connection, { revalidate })
-    expect(passing.guard(3)).toEqual(refusal('revalidate'))
+    expect(passing.guard(3)).toBe(revalidateError)
     expect(revalidate).toHaveBeenCalledTimes(1)
 
     const refusing = await pool.send({ request: {}, guard: () => requestError }, connection, {
