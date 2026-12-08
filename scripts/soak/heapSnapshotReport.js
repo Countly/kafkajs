@@ -9,7 +9,11 @@
  * feedback, other compiled code). Owners are grouped as product (`src/`), harness (`scripts/soak/`,
  * `testHelpers/`), node internals (`node:`), dependencies, other scripts and unattributed. It then
  * lists the twenty constructors or closures whose self bytes grew most, each with the retainer path
- * of one instance new at the later boundary. Diagnostic only; it judges nothing.
+ * of one instance new at the later boundary, and breaks the unattributed and other-compiled-code
+ * growth down by node type and by type and name (thirty each), with the retainer path and immediate
+ * dominator of one new instance. A node is unattributed when no node on its dominator chain up to the
+ * root is code, a closure with a script, or an object whose constructor has a script: V8 internals
+ * held from the synthetic roots, built-in objects and strings. Diagnostic only; it judges nothing.
  *
  *   node scripts/soak/heapSnapshotReport.js <run dir> [<slot>...]
  *
@@ -24,7 +28,9 @@ const { selfLedger } = require('../e2e/telemetry/retained/ownership')
 
 const FILE = /^(p\d\d)\.(h\d\d)\.heapsnapshot$/
 const UNATTRIBUTED = '(unattributed)'
+const INTERNAL = new Set([UNATTRIBUTED, 'v8:compiled-code'])
 const TOP_GROUPS = 20
+const TOP_INTERNAL = 30
 const TOP_FILES = 10
 const PATH_HOPS = 10
 
@@ -95,19 +101,42 @@ const ownersOf = (graph) => {
 }
 
 /**
- * @param {object} graph @param {string[]} owners @returns {Map<string, object>} self bytes and
- *   counts of each object or closure group, keyed by type, name and owner
+ * Group keys. Each takes a node and its owner and returns its group, or null to leave it out.
+ * @type {Record<string, (node: { type: string, name: string }, owner: string) =>
+ *   { type: string, name: string, owner: string } | null>}
  */
-const groupsOf = (graph, owners) => {
+const GROUPINGS = {
+  objects: ({ type, name }, owner) =>
+    type === 'object' || type === 'closure' ? { type, name, owner } : null,
+  internalTypes: ({ type }, owner) => (INTERNAL.has(owner) ? { type, name: '', owner } : null),
+  internal: ({ type, name }, owner) =>
+    INTERNAL.has(owner)
+      ? {
+          type,
+          name: /string/.test(type) ? `(${type})` : name.replace(/\s+/g, ' ').slice(0, 80),
+          owner,
+        }
+      : null,
+}
+
+/** @param {{ type: string, name: string, owner: string }} g @returns {string} */
+const keyOf = (g) => `${g.type}\0${g.name}\0${g.owner}`
+
+/**
+ * @param {object} graph @param {string[]} owners @param {Function} groupOf one of `GROUPINGS`
+ * @returns {Map<string, object>} self bytes and counts of each group
+ */
+const groupsOf = (graph, owners, groupOf) => {
   const groups = new Map()
   for (let v = 0; v < graph.n; v++) {
     if (owners[v] === undefined) continue
-    const { type, name, selfBytes } = graph.describe(v)
-    if (type !== 'object' && type !== 'closure') continue
-    const key = `${type}\0${name}\0${owners[v]}`
-    const group = groups.get(key) ?? { type, name, owner: owners[v], count: 0, selfBytes: 0 }
+    const node = graph.describe(v)
+    const g = groupOf(node, owners[v])
+    if (!g) continue
+    const key = keyOf(g)
+    const group = groups.get(key) ?? { ...g, count: 0, selfBytes: 0 }
     group.count++
-    group.selfBytes += selfBytes
+    group.selfBytes += node.selfBytes
     groups.set(key, group)
   }
   return groups
@@ -130,9 +159,47 @@ const retainerPath = (graph, v) => {
 }
 
 /**
+ * Lists the groups that grew most between two snapshots, each with the retainer path and immediate
+ * dominator of one instance that is new in `after`.
+ * @param {{ graph: object, owners: string[] }} before @param {{ graph: object, owners: string[] }} after
+ * @param {Set<number>} ids node ids present in `before` @param {Function} groupOf one of `GROUPINGS`
+ * @param {number} limit
+ * @returns {object[]} groups with `delta`, `countDelta`, `path` and `dominator` (null without a new instance)
+ */
+const grownGroups = (before, after, ids, groupOf, limit) => {
+  const old = groupsOf(before.graph, before.owners, groupOf)
+  const grown = [...groupsOf(after.graph, after.owners, groupOf)]
+    .map(([key, g]) => ({
+      key,
+      ...g,
+      countDelta: g.count - (old.get(key)?.count ?? 0),
+      delta: g.selfBytes - (old.get(key)?.selfBytes ?? 0),
+    }))
+    .filter((g) => g.delta > 0)
+    .sort((a, b) => b.delta - a.delta)
+    .slice(0, limit)
+  const wanted = new Map(grown.map((g) => [g.key, g]))
+  for (let v = 0; v < after.graph.n && wanted.size > 0; v++) {
+    if (after.owners[v] === undefined) continue
+    const node = after.graph.describe(v)
+    const g = groupOf(node, after.owners[v])
+    if (!g || !wanted.has(keyOf(g)) || ids.has(node.id)) continue
+    const dominator = after.graph.describe(after.graph.idom[v])
+    Object.assign(wanted.get(keyOf(g)), {
+      path: retainerPath(after.graph, v),
+      dominator: `${dominator.type} ${dominator.name}`.replace(/\s+/g, ' ').trim().slice(0, 80),
+    })
+    wanted.delete(keyOf(g))
+  }
+  return grown.map(({ key, ...g }) => ({ path: null, dominator: null, ...g }))
+}
+
+/**
  * Compares two snapshots of one process.
  * @param {{ graph: object, owners: string[] }} before @param {{ graph: object, owners: string[] }} after
- * @returns {object} totals, rows by owner class, the top growing files and groups
+ * @returns {object} totals, rows by owner class, the top growing files and groups, and the
+ *   unattributed and compiled-code growth by node type (`internalTypes`) and by type and name
+ *   (`internal`)
  */
 const compare = (before, after) => {
   const ledger = selfLedger(before.graph, after.graph, before.owners, after.owners)
@@ -153,33 +220,16 @@ const compare = (before, after) => {
   const ids = new Set()
   for (let v = 0; v < before.graph.n; v++)
     if (before.owners[v] !== undefined) ids.add(before.graph.describe(v).id)
-  const old = groupsOf(before.graph, before.owners)
-  const grown = [...groupsOf(after.graph, after.owners)]
-    .map(([key, g]) => ({
-      key,
-      ...g,
-      countDelta: g.count - (old.get(key)?.count ?? 0),
-      delta: g.selfBytes - (old.get(key)?.selfBytes ?? 0),
-    }))
-    .filter((g) => g.delta > 0)
-    .sort((a, b) => b.delta - a.delta)
-    .slice(0, TOP_GROUPS)
-  const wanted = new Map(grown.map((g) => [g.key, g]))
-  for (let v = 0; v < after.graph.n && wanted.size > 0; v++) {
-    if (after.owners[v] === undefined) continue
-    const { type, name, id } = after.graph.describe(v)
-    const key = `${type}\0${name}\0${after.owners[v]}`
-    if (!wanted.has(key) || ids.has(id)) continue
-    wanted.get(key).path = retainerPath(after.graph, v)
-    wanted.delete(key)
-  }
   const total = (side) => Object.values(classes).reduce((sum, row) => sum + row[side], 0)
+  const grown = (grouping, limit) => grownGroups(before, after, ids, GROUPINGS[grouping], limit)
   return {
     before: total('before'),
     after: total('after'),
     classes,
     files: files.sort((a, b) => b.delta - a.delta).slice(0, TOP_FILES),
-    groups: grown.map(({ key, ...g }) => ({ path: null, ...g })),
+    groups: grown('objects', TOP_GROUPS),
+    internalTypes: grown('internalTypes', TOP_INTERNAL),
+    internal: grown('internal', TOP_INTERNAL),
   }
 }
 
@@ -257,6 +307,23 @@ function format(results) {
         `    ${bytes(g.delta).padStart(12)} B ${bytes(g.countDelta).padStart(9)}  ${g.type} ${g.name}  [${classOf(g.owner)}] ${g.owner}`,
         `        retained by: ${g.path ?? '(no new instance)'}`
       )
+    const internal = (title, list) => {
+      lines.push(`  ${title}:`)
+      for (const g of list)
+        lines.push(
+          `    ${bytes(g.delta).padStart(12)} B ${bytes(g.countDelta).padStart(9)}  ${g.owner}  ${g.type}${g.name ? ` ${g.name}` : ''}`,
+          `        retained by: ${g.path ?? '(no new instance)'}`,
+          `        dominator: ${g.dominator ?? '(no new instance)'}`
+        )
+    }
+    internal(
+      `top ${TOP_INTERNAL} growing unattributed and compiled-code node types`,
+      diff.internalTypes
+    )
+    internal(
+      `top ${TOP_INTERNAL} growing unattributed and compiled-code nodes by type and name`,
+      diff.internal
+    )
     lines.push('')
   }
   return lines.join('\n')
@@ -276,4 +343,4 @@ if (require.main === module) {
   process.stdout.write(format(results))
 }
 
-module.exports = { report, format, classOf, ownersOf, compare }
+module.exports = { report, format, classOf, ownersOf, compare, UNATTRIBUTED }

@@ -20,7 +20,10 @@ on:
         default: ''
   push:
     branches: [p13/k-churn]
-    paths: [.github/workflows/churn-heap-diagnostic.yml, scripts/soak/churnHeapHook.js]
+    paths:
+      - .github/workflows/churn-heap-diagnostic.yml
+      - scripts/soak/churnHeapHook.js
+      - scripts/soak/heapSnapshotReport.js
 permissions:
   contents: read
 jobs:
