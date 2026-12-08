@@ -1,6 +1,7 @@
 const apiKeys = require('./apiKeys')
 const { currentMutation } = require('../../admin/deadline')
 const { MUTATING_APIS, isMutation, owned } = require('../../admin/unknownOutcome')
+const { coveredDefinition } = require('../../admin/aggregateOutcome')
 const { ADMIN_MUTATION } = require('../../broker/privateOptions')
 const { KafkaJSServerDoesNotSupportApiKey, KafkaJSNotImplemented } = require('../../errors')
 
@@ -218,7 +219,8 @@ const mutationDefinition = (apiKey, definition) => ({
 
 for (const [name, definition] of Object.entries(requests)) {
   const apiKey = apiKeys[name]
-  if (MUTATING_APIS.has(apiKey)) requests[name] = mutationDefinition(apiKey, definition)
+  const covered = coveredDefinition(apiKey, definition)
+  requests[name] = MUTATING_APIS.has(apiKey) ? mutationDefinition(apiKey, covered) : covered
 }
 
 module.exports = {

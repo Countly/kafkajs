@@ -24,6 +24,7 @@ const {
 } = require('../../../errors')
 const {
   bufferedProducer,
+  collect,
   countersOf,
   deferred,
   flushAll,
@@ -475,7 +476,7 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.value.buffer.byteLength).toBe(6)
   })
 
-  test('an owned view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
+  test('a view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
     const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
     const view = new Uint8Array(store, 20000, 1)
     Object.setPrototypeOf(view, Buffer.prototype)
@@ -486,7 +487,8 @@ describe('Producer > the buffer > small views of large stores', () => {
     const copies = new SendCopy()
     copies.note(record, 'value')
     expect(() => copies.copy()).not.toThrow()
-    expect(record.value).toBe(owned)
+    expect(record.value.buffer).not.toBe(store)
+    expect(() => record.value.at(Infinity)).toThrow(/detached|out-of-bounds/)
 
     const exposed = routingBuffer(owned)
     expect(exposed).not.toBe(owned)
@@ -686,6 +688,42 @@ describe('Producer > the buffer > small views of large stores', () => {
   })
 })
 
+describe('Producer > the buffer > captured views', () => {
+  test('capturing a view the producer already captured gives a new view over the same bytes: nothing remembers the views it made', () => {
+    const source = Buffer.from('abc')
+
+    const once = ownedBuffer(source)
+    const twice = ownedBuffer(once)
+
+    expect(once).not.toBe(source)
+    expect(twice).not.toBe(once)
+    expect(twice.buffer).toBe(source.buffer)
+    expect(twice.byteOffset).toBe(source.byteOffset)
+    expect(String(twice)).toBe('abc')
+  })
+
+  test('capturing the Buffers of 100,000 records and dropping them leaves nothing behind that grows with the records', async () => {
+    const [key, value, header] = ['k', 'v', 'h'].map((text) => Buffer.from(text))
+    const messages = Array.from({ length: 100000 }, () => ({ key, value, headers: { h: header } }))
+    const capture = (count) => {
+      const [{ messages: records }] = Accumulator.snapshot([
+        { topic: TOPIC, messages: messages.slice(0, count) },
+      ])
+      return records.filter((record) => record.value !== value && record.headers.h !== header)
+        .length
+    }
+    expect(capture(5000)).toBe(5000)
+    expect(capture(5000)).toBe(5000)
+    await collect()
+    const before = process.memoryUsage().heapUsed
+
+    expect(capture(100000)).toBe(100000)
+    await collect()
+
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(1048576)
+  })
+})
+
 describe("Producer > the buffer > the producer's own copy of a send", () => {
   beforeEach(() => {
     jest.useFakeTimers({ now: 1700000000000, doNotFake: ['nextTick', 'setImmediate'] })
@@ -739,6 +777,27 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
 
   /** The first timestamp of a record batch, read from its v2 header by hand. */
   const firstTimestampOf = (bytes) => bytes.readBigInt64BE(27)
+
+  test('a topic that is not a string and a partition that is an object are each converted to a string once, when the send is copied', () => {
+    const topic = { toString: jest.fn(() => 'named-topic') }
+    const partition = { toString: jest.fn(() => '3') }
+    const refused = []
+
+    const [copy, numbered] = Accumulator.snapshot(
+      [
+        { topic, messages: [{ value: 'v', partition }, { value: 1 }] },
+        { topic: 7, messages: [] },
+      ],
+      (name, field) => refused.push([name, field])
+    )
+
+    expect(copy.topic).toBe('named-topic')
+    expect(copy.messages[0]).toEqual({ value: 'v', partition: '3' })
+    expect(numbered.topic).toBe('7')
+    expect(refused).toEqual([['named-topic', 'value']])
+    expect(topic.toString).toHaveBeenCalledTimes(1)
+    expect(partition.toString).toHaveBeenCalledTimes(1)
+  })
 
   test('changing a record, its headers, a header-value array or its timestamps after the call changes neither the bytes nor the charge', async () => {
     const { producer, admission, written, release } = await heldProducer()
@@ -1209,6 +1268,30 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     await sent
 
     expect(seen).toEqual([{ value: 'v', routing: 'eu-1' }])
+    await producer.disconnect()
+  })
+
+  test('a custom partitioner that replaces a field of its record changes neither the bytes sent nor the charge', async () => {
+    const { producer, admission, written, release } = await heldProducer({
+      createPartitioner:
+        () =>
+        ({ message }) => {
+          Reflect.set(message, 'value', Buffer.alloc(4096, 'r'))
+          return 0
+        },
+    })
+    const expectedCharge = chargeOf(
+      [{ topic: TOPIC, messages: [{ value: 'before' }] }],
+      admission.capacity
+    ).total
+
+    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'before' }] }))
+    await flushAll()
+    expect(admission.reserved).toBe(expectedCharge)
+    await release()
+
+    expect(sent.state).toBe('fulfilled')
+    expect(String(written[0].messages[0].value)).toBe('before')
     await producer.disconnect()
   })
 })

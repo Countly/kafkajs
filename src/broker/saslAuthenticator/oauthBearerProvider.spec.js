@@ -477,10 +477,16 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       pool.findBroker = async () => {
         throw error
       }
-      pool.connect = async () => {}
       pool.rebootstrap = jest.fn(async () => {})
       return pool
     }
+
+    /**
+     * Runs one discovery pass, the only place the all-brokers-unavailable rebootstrap starts.
+     * @param {object} pool
+     * @returns {Promise<void>} settles however the pass ends
+     */
+    const discoverOnce = (pool) => pool.discoverOnce(jest.fn()).catch(() => {})
 
     test.each([
       ['a retriable provider error', new Error(SECRET)],
@@ -489,7 +495,7 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
       const { error } = await authenticate(rejecting(thrown))
       const pool = everyBrokerFailing(rebootstrapping(), error)
 
-      await pool.findConnectedBroker()
+      await discoverOnce(pool)
 
       expect(pool.rebootstrap).not.toHaveBeenCalled()
     })
@@ -497,7 +503,7 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
     test('every broker failing with a connection error does rebootstrap, so the checks above can fail', async () => {
       const pool = everyBrokerFailing(rebootstrapping(), new KafkaJSConnectionError('refused'))
 
-      await pool.findConnectedBroker()
+      await discoverOnce(pool)
 
       expect(pool.rebootstrap).toHaveBeenCalledTimes(1)
       expect(pool.rebootstrap).toHaveBeenCalledWith('all-brokers-unavailable', { fence: undefined })

@@ -1,6 +1,7 @@
 const Cluster = require('../index')
 const Encoder = require('../../protocol/encoder')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
+const Generation = require('../../producer/generation')
 const RequestQueue = require('../../network/requestQueue')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { currentDeadline } = require('../../admin/deadline')
@@ -114,6 +115,13 @@ const ok = {
   controllerId: 0,
   topicMetadata: [],
 }
+
+/** @returns {object} an ordinary broker double that is not connected; its lookup is stubbed */
+const unreachableBroker = () => ({
+  isConnected: () => false,
+  disconnect: async () => {},
+  retire: async () => {},
+})
 
 describe('BrokerPool > rebootstrap', () => {
   describe('trigger (a) - continuous failure', () => {
@@ -356,8 +364,11 @@ describe('BrokerPool > rebootstrap', () => {
 
       try {
         await cluster.connect()
+        // The call ends retriably once the rebootstrap its own 129 started has succeeded.
         await expect(cluster.refreshMetadata()).rejects.toMatchObject({
-          type: 'REBOOTSTRAP_REQUIRED',
+          name: 'KafkaJSConnectionError',
+          retriable: true,
+          message: 'Metadata refresh was overtaken by a rebootstrap',
         })
         // The assertion the spec names by outcome: the caller's next attempt succeeds.
         await expect(cluster.refreshMetadata()).resolves.toBeUndefined()
@@ -433,34 +444,24 @@ describe('BrokerPool > rebootstrap', () => {
     })
 
     test('metadataRecoveryStrategy: "none" disables trigger (c) - the known brokers stay the only route', async () => {
-      const { cluster, events } = createCluster({ metadataRecoveryStrategy: 'none' })
+      const { cluster, events } = createCluster({
+        metadataRecoveryStrategy: 'none',
+        retry: { retries: 0 },
+      })
       const pool = cluster.brokerPool
       stubSeed(pool, async () => ok)
       const replace = jest.spyOn(pool.bootstrap, 'replace')
       pool.bootstrap.take()
       pool.rebootstrapArmed = true
-      pool.brokers = {
-        1: {
-          isConnected: () => false,
-          connect: async () => {
-            throw new Error('down')
-          },
-          disconnect: async () => {},
-          /**
-           * Forwards retirement to this fake's existing disconnect observer.
-           * @param {{drainTimeout?: number}} options close bound supplied by the pool
-           * @returns {Promise<*>} the unchanged disconnect result or rejection
-           */
-          retire(options) {
-            return this.disconnect(options)
-          },
-        },
-      }
+      pool.brokers = { 1: unreachableBroker() }
       pool.findBroker = async () => {
-        throw new Error('down')
+        throw new KafkaJSConnectionError('Connection refused')
       }
 
-      await expect(pool.findConnectedBroker()).rejects.toThrow('down')
+      await expect(pool.findConnectedBroker()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
 
       expect(events).toEqual([])
       expect(replace).not.toHaveBeenCalled()
@@ -473,26 +474,11 @@ describe('BrokerPool > rebootstrap', () => {
       const { cluster, events } = createCluster()
       const pool = cluster.brokerPool
       const seedOf = stubSeed(pool, async () => ok)
+      pool.bootstrap.take()
       pool.rebootstrapArmed = true
-      pool.brokers = {
-        1: {
-          isConnected: () => false,
-          connect: async () => {
-            throw new Error('down')
-          },
-          disconnect: async () => {},
-          /**
-           * Forwards retirement to this fake's existing disconnect observer.
-           * @param {{drainTimeout?: number}} options close bound supplied by the pool
-           * @returns {Promise<*>} the unchanged disconnect result or rejection
-           */
-          retire(options) {
-            return this.disconnect(options)
-          },
-        },
-      }
+      pool.brokers = { 1: unreachableBroker() }
       pool.findBroker = async () => {
-        throw new Error('down')
+        throw new KafkaJSConnectionError('Connection refused')
       }
 
       const broker = await pool.findConnectedBroker()
@@ -551,7 +537,6 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       pool.rebootstrapArmed = true
       pool.brokers = {}
-      pool.connect = async () => {}
 
       await pool.findConnectedBroker()
       expect(events).toEqual([])
@@ -574,32 +559,351 @@ describe('BrokerPool > rebootstrap', () => {
           retriable: true,
         })
       })
-      pool.brokers = {
-        1: {
-          isConnected: () => false,
-          connect: async () => {
-            throw new Error('down')
-          },
-          disconnect: async () => {},
-          /**
-           * Forwards retirement to this fake's existing disconnect observer.
-           * @param {{drainTimeout?: number}} options close bound supplied by the pool
-           * @returns {Promise<*>} the unchanged disconnect result or rejection
-           */
-          retire(options) {
-            return this.disconnect(options)
-          },
-        },
-      }
+      // A table and an attached bootstrap broker never coexist: the image detached it.
+      pool.bootstrap.take()
+      pool.brokers = { 1: unreachableBroker() }
       pool.findBroker = async () => {
-        throw new Error('down')
+        throw new KafkaJSConnectionError('Connection refused')
       }
-      pool.connect = async () => {}
 
       await pool.refreshMetadata([]).catch(() => {})
-      // Iteration 1 fires it; rebootstrap() then empties this.brokers, so iterations 2-5 see
-      // nodeIds === [] and the precondition stops them.
+      // Iteration 1 fires it; rebootstrap() then empties this.brokers, so iterations 2-5 use the
+      // new bootstrap broker and never run a pass over the table.
       expect(events.filter((e) => e.reason === 'all-brokers-unavailable')).toHaveLength(1)
+    })
+
+    const refused = () => new KafkaJSConnectionError('Connection refused')
+
+    /**
+     * A pool whose table holds two brokers that fail every connection, with its bootstrap slot
+     * empty, as Metadata leaves it.
+     * @param {(nodeId: string) => Error} [failure] what the lookup of each broker throws
+     * @param {object} [options] `createCluster` options
+     * @returns {{ pool: object, events: object[], replace: jest.SpyInstance }}
+     */
+    const everyCachedBrokerFailing = (failure = refused, options) => {
+      const { cluster, events } = createCluster({ retry: { retries: 0 }, ...options })
+      const pool = cluster.brokerPool
+      stubSeed(pool, async () => ok)
+      pool.bootstrap.take()
+      const replace = jest.spyOn(pool.bootstrap, 'replace')
+      pool.brokers = { 1: unreachableBroker(), 2: unreachableBroker() }
+      pool.findBroker = jest.fn(async ({ nodeId }) => {
+        throw failure(nodeId)
+      })
+      return { pool, events, replace }
+    }
+
+    /**
+     * An armed pool whose single table broker is still being dialled by a discovery pass; the
+     * test decides when that dial fails.
+     * @param {object} [options] `discoverOnce` options
+     * @returns {{ pool: object, events: object[], bail: jest.Mock, finding: Promise<*>, fail: Function }}
+     */
+    const passInFlight = (options) => {
+      const { cluster, events } = createCluster({ retry: { retries: 0 } })
+      const pool = cluster.brokerPool
+      stubSeed(pool, async () => ok)
+      pool.bootstrap.take()
+      pool.rebootstrapArmed = true
+      pool.brokers = { 1: unreachableBroker() }
+      let fail
+      pool.findBroker = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+      const bail = jest.fn((error) => ({ bailed: error }))
+      const finding = pool.discoverOnce(bail, options)
+      return { pool, events, bail, finding, fail: () => fail(refused()) }
+    }
+
+    /**
+     * Makes every bootstrap broker the rebootstrap builds record its dials, and runs `during`
+     * while the rebootstrap builds it.
+     * @param {object} pool
+     * @param {() => void} [during]
+     * @returns {jest.Mock[]} the `connect` of each bootstrap broker built
+     */
+    const recordSeedDials = (pool, during = () => {}) => {
+      const dials = []
+      const replace = pool.bootstrap.replace
+      pool.bootstrap.replace = async (...args) => {
+        const seed = await replace(...args)
+        seed.connect = jest.fn(async () => {})
+        dials.push(seed.connect)
+        during()
+        return seed
+      }
+      return dials
+    }
+
+    test('connect() over a table whose every broker refuses rebootstraps and connects the new bootstrap broker in one attempt', async () => {
+      const { pool, events, replace } = everyCachedBrokerFailing()
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).resolves.toBeUndefined()
+
+      expect(pool.findBroker).toHaveBeenCalledTimes(2)
+      expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+      expect(pool.brokers).toEqual({})
+      expect(replace).toHaveBeenCalledTimes(1)
+      const installed = await replace.mock.results[0].value
+      expect(pool.seedBroker).toBe(installed)
+      expect(pool.connectedBroker()).toBe(installed)
+    })
+
+    test('connect() over a table whose every broker refuses keeps the table when no success armed the trigger', async () => {
+      const { pool, events } = everyCachedBrokerFailing()
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
+
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+      expect(pool.seedBroker).toBeUndefined()
+    })
+
+    test('connect() over a table whose every broker refuses never rebootstraps under metadataRecoveryStrategy "none"', async () => {
+      const { pool, events } = everyCachedBrokerFailing(refused, {
+        metadataRecoveryStrategy: 'none',
+      })
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
+
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    })
+
+    test('connect() whose every broker rejects the credentials fails with that error and never rebootstraps', async () => {
+      const rejected = new KafkaJSSASLAuthenticationError('SASL authentication failed')
+      const { pool, events, replace } = everyCachedBrokerFailing(() => rejected)
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toBe(rejected)
+
+      expect(events).toEqual([])
+      expect(replace).not.toHaveBeenCalled()
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    })
+
+    test('connect() over one refusing broker and one rejecting the credentials never rebootstraps', async () => {
+      const rejected = new KafkaJSSASLAuthenticationError('SASL authentication failed')
+      const { pool, events, replace } = everyCachedBrokerFailing((nodeId) =>
+        nodeId === '1' ? refused() : rejected
+      )
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toBe(rejected)
+
+      expect(events).toEqual([])
+      expect(replace).not.toHaveBeenCalled()
+    })
+
+    test('connect() whose every broker fails otherwise than by connecting never rebootstraps', async () => {
+      const failure = Object.assign(new Error('broker answered with an error'), { retriable: true })
+      const { pool, events, replace } = everyCachedBrokerFailing(() => failure)
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: failure,
+      })
+
+      expect(events).toEqual([])
+      expect(replace).not.toHaveBeenCalled()
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    })
+
+    test('connect() over one refusing broker and one failing otherwise never rebootstraps and reports the refusal', async () => {
+      const answered = Object.assign(new Error('broker answered with an error'), {
+        retriable: true,
+      })
+      const { pool, events, replace } = everyCachedBrokerFailing((nodeId) =>
+        nodeId === '1' ? refused() : answered
+      )
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ message: 'Connection refused' }),
+      })
+
+      expect(pool.findBroker).toHaveBeenCalledTimes(2)
+      expect(events).toEqual([])
+      expect(replace).not.toHaveBeenCalled()
+      expect(Object.keys(pool.brokers)).toEqual(['1', '2'])
+    })
+
+    test('connect() whose every broker fails the TLS handshake never rebootstraps', async () => {
+      const { pool, events, replace } = everyCachedBrokerFailing(
+        () =>
+          new KafkaJSConnectionError('Connection error: certificate has expired', {
+            code: 'CERT_HAS_EXPIRED',
+          })
+      )
+      pool.rebootstrapArmed = true
+
+      await expect(pool.connect()).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        cause: expect.objectContaining({ code: 'CERT_HAS_EXPIRED' }),
+      })
+
+      expect(pool.findBroker).toHaveBeenCalledTimes(2)
+      expect(events).toEqual([])
+      expect(replace).not.toHaveBeenCalled()
+    })
+
+    test('a pass that outlived another rebootstrap does not rebootstrap again and goes on to the new bootstrap broker', async () => {
+      const { pool, events, bail, finding, fail } = passInFlight()
+      await pool.rebootstrap('required')
+      // An answer of the rebuilt cluster arms the trigger again; its bootstrap broker is idle.
+      pool.rebootstrapArmed = true
+      const installed = pool.seedBroker
+      installed.isConnected = () => false
+
+      fail()
+
+      await expect(finding).resolves.toBe(installed)
+      expect(events).toEqual([{ reason: 'required' }])
+      expect(bail).not.toHaveBeenCalled()
+    })
+
+    test('a pass during which a Metadata image was published does not rebootstrap', async () => {
+      const { pool, events, finding, fail } = passInFlight()
+      pool.metadataPublications++
+
+      fail()
+
+      await expect(finding).rejects.toMatchObject({ message: 'Connection refused' })
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1'])
+    })
+
+    test('a pass during which another caller connected a broker does not rebootstrap and returns that broker', async () => {
+      const { pool, events, finding, fail } = passInFlight()
+      pool.brokers = { ...pool.brokers, 2: { ...unreachableBroker(), isConnected: () => true } }
+      const connected = pool.brokers[2]
+
+      fail()
+
+      await expect(finding).resolves.toBe(connected)
+      expect(events).toEqual([])
+      expect(pool.brokers[2]).toBe(connected)
+    })
+
+    test('a pass whose table emptied while another caller connected the bootstrap broker returns that broker', async () => {
+      const { pool, events, finding, fail } = passInFlight()
+      const seed = { connect: jest.fn(), versions: {}, isConnected: () => true }
+      pool.brokers = {}
+      pool.seedBroker = seed
+
+      fail()
+
+      await expect(finding).resolves.toBe(seed)
+      expect(events).toEqual([])
+      expect(seed.connect).not.toHaveBeenCalled()
+    })
+
+    test('a failed rebootstrap that is retriable ends the pass with its own error', async () => {
+      const superseded = new KafkaJSConnectionError('Recovery routing was superseded')
+      const { pool, events, bail, finding, fail } = passInFlight()
+      pool.bootstrap.replace = async () => {
+        throw superseded
+      }
+
+      fail()
+
+      await expect(finding).rejects.toBe(superseded)
+      expect(bail).not.toHaveBeenCalled()
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1'])
+    })
+
+    test('a rebootstrap that was superseded after it emptied the table goes on to a new bootstrap broker in the same attempt', async () => {
+      const { pool, events, bail, finding, fail } = passInFlight()
+      const seed = { connect: jest.fn(async () => {}), versions: { double: 'seed' } }
+      let builds = 0
+      pool.bootstrap.replace = jest.fn(async () => {
+        builds += 1
+        if (builds === 1) {
+          pool.brokers = {}
+          throw new KafkaJSConnectionError('Recovery routing was superseded')
+        }
+        pool.bootstrap.broker = seed
+        return seed
+      })
+
+      fail()
+
+      await expect(finding).resolves.toBe(seed)
+      expect(bail).not.toHaveBeenCalled()
+      expect(seed.connect).toHaveBeenCalledTimes(1)
+      expect(pool.versions).toBe(seed.versions)
+      expect(events).toEqual([])
+    })
+
+    test('a caller that refuses during the rebootstrap gets its refusal and dials nothing more', async () => {
+      const refusal = new Error('the caller stopped waiting')
+      let refusing = false
+      const guard = () => (refusing ? refusal : null)
+      const { pool, events, bail, finding, fail } = passInFlight({ guard })
+      const dials = recordSeedDials(pool, () => (refusing = true))
+
+      fail()
+
+      await expect(finding).resolves.toEqual({ bailed: refusal })
+      expect(bail).toHaveBeenCalledTimes(1)
+      expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+      expect(dials).toHaveLength(1)
+      expect(dials[0]).not.toHaveBeenCalled()
+    })
+
+    test('a lifecycle that closes as the rebootstrap commits ends the pass with its close error and dials nothing more', async () => {
+      const fence = new Generation()
+      const closed = new Error('producer disconnected')
+      const { pool, events, finding, fail } = passInFlight({ fence })
+      const dials = recordSeedDials(pool)
+      pool.instrumentationEmitter.addListener(CLUSTER_REBOOTSTRAP, () => fence.close(closed))
+
+      fail()
+
+      await expect(finding).rejects.toBe(closed)
+      expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+      expect(dials).toHaveLength(1)
+      expect(dials[0]).not.toHaveBeenCalled()
+    })
+
+    test('a rebootstrap that cannot read the seed list ends the pass with that error as it is', async () => {
+      const unreadable = new KafkaJSNonRetriableError('the brokers function failed')
+      const { pool, events, bail, finding, fail } = passInFlight()
+      pool.bootstrap.replace = async () => {
+        throw unreadable
+      }
+
+      fail()
+
+      await expect(finding).resolves.toEqual({ bailed: unreadable })
+      expect(bail).toHaveBeenCalledWith(unreadable)
+      expect(events).toEqual([])
+      expect(Object.keys(pool.brokers)).toEqual(['1'])
+    })
+
+    test('a Metadata image published as the rebootstrap commits leaves the failure for the next attempt', async () => {
+      const { pool, events, finding, fail } = passInFlight()
+      const dials = recordSeedDials(pool)
+      pool.instrumentationEmitter.addListener(CLUSTER_REBOOTSTRAP, () =>
+        pool.publishOrdinary([{ nodeId: 5, host: 'moved', port: 9092, rack: null }])
+      )
+
+      fail()
+
+      await expect(finding).rejects.toMatchObject({ message: 'Connection refused' })
+      expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+      expect(Object.keys(pool.brokers)).toEqual(['5'])
+      expect(dials.flatMap((dial) => dial.mock.calls)).toEqual([])
     })
   })
 
@@ -803,7 +1107,11 @@ describe('BrokerPool > rebootstrap', () => {
       })
       const errors = jest.spyOn(pool.logger, 'error')
 
-      await expect(pool.refreshMetadata([])).rejects.toBe(required)
+      await expect(pool.refreshMetadata([])).rejects.toMatchObject({
+        name: 'KafkaJSConnectionError',
+        retriable: true,
+        message: 'Metadata refresh was overtaken by a rebootstrap',
+      })
 
       expect(seedOf()).not.toBe(previousSeed)
       expect(events).toEqual([{ reason: 'required' }])

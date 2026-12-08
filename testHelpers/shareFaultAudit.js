@@ -1473,6 +1473,7 @@ class FaultCase {
       ),
       sessionModel: loops.reduce((n, loop) => n + loop.session.model.size, 0),
       activeExchanges: loops.reduce((n, loop) => n + loop.exchanges.size + loop.renewals.size, 0),
+      undecodedRemainders: loops.reduce((n, loop) => n + Number(loop.remainder !== null), 0),
       ownedWaits: operations.reduce((n, op) => n + op.waiters.size, 0),
       pendingOperationPromises: this.observer.waits.size,
       ownedDisposers: operations.reduce((n, op) => n + op.disposers.size, 0),

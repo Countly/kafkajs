@@ -5,11 +5,12 @@ const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
 const { buildRequest } = require('../groupProtocol/heartbeatState')
 const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
-const { KafkaJSConnectionError } = require('../../errors')
+const { KafkaJSConnectionError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { Kafka, logLevel } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { metadataV13 } = require('../../../testHelpers/wire/expected')
+const { Schedule } = require('../../../testHelpers/schedule')
 const { lanes } = require('../../../testHelpers/lane')
 const {
   liveCase,
@@ -373,7 +374,7 @@ describe('discovery refreshes and their scope', () => {
       connectionPool: { host: 'localhost', port: 9092, rack: null },
       metadata: jest.fn(async () => metadata(['orders-1', 'payments-1'])),
     }
-    pool.findConnectedBroker = async () => pool.seedBroker
+    pool.findConnectedBroker = async () => pool.seedBroker ?? broker
     pool.bootstrap.replace = async () => {
       pool.seedBroker = next
       return next
@@ -713,4 +714,313 @@ describe.each(lanes())('a topic created after a pattern subscription on the %s l
       caseTimeout(60000)
     )
   }
+})
+
+describe('a discovery read on an empty broker table whose first seed is down', () => {
+  const SEEDS = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(() => {
+    scripted = createScriptedCluster({ nodes: SEEDS }).down(0)
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: SEEDS.map(({ host, port }) => `${host}:${port}`),
+      socketFactory: scripted.socketFactory,
+      clientId: 'dead-first-seed',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {object[]} the Metadata requests the cluster wrote */
+  const asked = () => scripted.requests().filter(({ api }) => api === 'Metadata')
+
+  test('a staged read rotates to the second seed instead of retrying the dead one', async () => {
+    const result = await cluster.stageMetadata({ topics: [] })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
+    expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
+    expect(asked()).toHaveLength(1)
+  })
+
+  test('a group read rotates to the second seed instead of retrying the dead one', async () => {
+    const result = await cluster.groupMetadata({
+      topics: [],
+      allowAutoTopicCreation: false,
+      deadlineAt: performance.now() + 5000,
+      guard: () => null,
+    })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
+    expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
+    expect(asked()).toHaveLength(1)
+  })
+})
+
+describe('a discovery read on a listed broker table with no connected broker', () => {
+  const NODES = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+    { id: 2, host: 'node2', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(async () => {
+    scripted = createScriptedCluster({ nodes: NODES })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'dead-first-broker',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(Object.keys(cluster.brokerPool.brokers)).toEqual(['0', '1', '2'])
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+    scripted.down(0)
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {string[]} the node ids of the connected ordinary brokers */
+  const connectedIds = () =>
+    Object.entries(cluster.brokerPool.brokers)
+      .filter(([, broker]) => broker.isConnected())
+      .map(([id]) => id)
+
+  test('a group read skips the dead first broker instead of retrying it', async () => {
+    const result = await cluster.groupMetadata({
+      topics: [],
+      allowAutoTopicCreation: false,
+      deadlineAt: performance.now() + 5000,
+      guard: () => null,
+    })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
+    expect(connectedIds()).toHaveLength(1)
+    expect(connectedIds()).not.toContain('0')
+  })
+
+  test('a staged read skips the dead first broker instead of retrying it', async () => {
+    const result = await cluster.stageMetadata({ topics: [] })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
+    expect(connectedIds()).toHaveLength(1)
+    expect(connectedIds()).not.toContain('0')
+  })
+})
+
+describe('a discovery read on a listed broker table whose first dial fails authentication', () => {
+  const NODES = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+    { id: 2, host: 'node2', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(async () => {
+    const schedule = new Schedule()
+    scripted = createScriptedCluster({ nodes: NODES, schedule, profile: 'sasl' })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'refused-credentials',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      sasl: { mechanism: 'plain', username: 'u', password: 'p' },
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+    schedule.once(
+      { api: 'SaslAuthenticate' },
+      { errorCode: 58, errorMessage: 'bad credentials', authBytes: null }
+    )
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {number} the SaslAuthenticate requests written so far */
+  const authentications = () =>
+    scripted.requests().filter(({ api }) => api === 'SaslAuthenticate').length
+
+  test('a group read keeps the failure and dials no other broker', async () => {
+    const before = authentications()
+
+    await expect(
+      cluster.groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 5000,
+        guard: () => null,
+      })
+    ).rejects.toMatchObject({ name: 'KafkaJSSASLAuthenticationError' })
+
+    expect(authentications()).toBe(before + 1)
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+  })
+
+  test('a staged read keeps the failure and dials no other broker', async () => {
+    const before = authentications()
+
+    await expect(cluster.stageMetadata({ topics: [] })).rejects.toMatchObject({
+      name: 'KafkaJSSASLAuthenticationError',
+    })
+
+    expect(authentications()).toBe(before + 1)
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+  })
+})
+
+describe('discovery reads share one retry budget', () => {
+  const SEEDS = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+  ]
+  const RETRIES = 3
+  let scripted
+  let cluster
+
+  /**
+   * @param {object} [retry] retry options over the one-millisecond default
+   * @returns {void} builds an unconnected cluster over both seeds
+   */
+  const build = (retry = {}) => {
+    scripted = createScriptedCluster({ nodes: SEEDS })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: SEEDS.map(({ host, port }) => `${host}:${port}`),
+      socketFactory: scripted.socketFactory,
+      clientId: 'discovery-budget',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: {
+        initialRetryTime: 1,
+        maxRetryTime: 1,
+        factor: 0,
+        multiplier: 1,
+        retries: RETRIES,
+        ...retry,
+      },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+  }
+
+  /** @returns {Promise<void>} ten event-loop turns, so scripted dials and failures have landed */
+  const turns = async () => {
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  afterEach(async () => {
+    jest.useRealTimers()
+    await cluster.disconnect()
+  })
+
+  test('a staged read with every seed down dials once per attempt and ends as the budget is spent', async () => {
+    build()
+    scripted.down(0).down(1)
+
+    const error = await cluster.stageMetadata({ topics: [] }).catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a group read with every seed down dials once per attempt and ends as the budget is spent', async () => {
+    build()
+    scripted.down(0).down(1)
+
+    const error = await cluster
+      .groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 5000,
+        guard: () => null,
+      })
+      .catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a staged read after a seed connects and then drops stays within one budget', async () => {
+    build()
+    let dropped = false
+    scripted.hook({
+      onExecute: ({ api }) => {
+        if (api !== 'Metadata' || dropped) return
+        dropped = true
+        scripted.down(0).down(1).clientLoss(0, 1)
+      },
+    })
+
+    const error = await cluster.stageMetadata({ topics: [] }).catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a group read leaves no retry timer armed once its deadline passed', async () => {
+    build({ initialRetryTime: 60000, maxRetryTime: 60000 })
+    scripted.down(0).down(1)
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+
+    const read = cluster
+      .groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 500,
+        guard: () => null,
+      })
+      .catch((caught) => caught)
+    await turns()
+    expect(scripted.sockets()).toHaveLength(1)
+    const armed = jest.getTimerCount()
+
+    jest.advanceTimersByTime(500)
+    const error = await read
+
+    expect(error).toMatchObject({ type: 'JOIN_DEADLINE_EXCEEDED' })
+    // The deadline timer fired and the retry delay was cancelled; nothing else changed.
+    expect(jest.getTimerCount()).toBe(armed - 2)
+  })
 })

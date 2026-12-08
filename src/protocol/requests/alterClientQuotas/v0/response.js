@@ -1,16 +1,14 @@
 const Decoder = require('../../../decoder')
 const { KafkaJSPartialMessageError } = require('../../../../errors')
 
-/** Reads a classic array with the message's exact nullability, bounded by the decoder's count limit.
+/** Reads a classic array the schema does not allow to be null, bounded by the decoder's count limit.
  * @param {Decoder} decoder positioned decoder
  * @param {Function} read nested struct reader
- * @param {boolean} nullable schema permits null
- * @returns {object[]|null} decoded values
- * @throws {Error} negative, null-forbidden, over-limit or truncated framing
+ * @returns {object[]} decoded values
+ * @throws {Error} negative, over-limit or truncated framing
  */
-const readArray = (decoder, read, nullable) => {
+const readArray = (decoder, read) => {
   const length = decoder.readInt32()
-  if (length === -1 && nullable) return null
   if (length < 0) throw new KafkaJSPartialMessageError('Invalid array length')
   decoder.assertCount(length, 'array')
   decoder.ensureReadable(length, 'array')
@@ -43,7 +41,7 @@ const decodeEntries = (decoder) => {
   const entries = {
     errorCode: decoder.readInt16(),
     errorMessage: decoder.readString(),
-    entity: readArray(decoder, decodeEntriesEntity, false),
+    entity: readArray(decoder, decodeEntriesEntity),
   }
   return entries
 }
@@ -71,7 +69,7 @@ const decodeEntriesEntity = (decoder) => {
 const decode = async (rawData) => {
   const decoder = new Decoder(rawData)
   const throttleTimeMs = decoder.readInt32()
-  const entries = readArray(decoder, decodeEntries, false)
+  const entries = readArray(decoder, decodeEntries)
 
   if (decoder.canReadBytes(1)) throw new KafkaJSPartialMessageError('Unexpected response bytes')
   return {

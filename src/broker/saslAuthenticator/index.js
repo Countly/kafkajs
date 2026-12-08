@@ -57,7 +57,13 @@ module.exports = class SASLAuthenticator {
    * built-in mechanism rethrows unchanged; it asks through `passesThrough`, which answers only for
    * this invocation's own refusal. Any other send failure, whatever its class, is the mechanism's
    * to report as an authentication failure.
+   *
+   * A mechanism the broker does not enable is a credentials failure, as in the Java client: the
+   * handshake's `UNSUPPORTED_SASL_MECHANISM` (33) answer is thrown as a
+   * `KafkaJSSASLAuthenticationError` that keeps its `type` and `code` and has the answer as `cause`.
    * @returns {Promise<void>} mechanism completed before publication by Connection
+   * @throws {KafkaJSSASLAuthenticationError} the mechanism is not enabled, or a built-in mechanism
+   *   failed
    * @throws {Error} original protocol/provider error or invocation refusal
    */
   async authenticate() {
@@ -68,17 +74,26 @@ module.exports = class SASLAuthenticator {
       if (error) throw (refusal = error)
     }
     const passesThrough = (error) => refusal !== null && error === refusal
+    const unsupported = `SASL ${mechanism} mechanism is not supported by the server`
     this.check()
-    const handshake = await this.connection.send({
-      ...this.saslHandshake({ mechanism }),
-      guard: this.guard,
-      responseGuard: this.guard,
-    })
+    let handshake
+    try {
+      handshake = await this.connection.send({
+        ...this.saslHandshake({ mechanism }),
+        guard: this.guard,
+        responseGuard: this.guard,
+      })
+    } catch (e) {
+      if (e?.type !== 'UNSUPPORTED_SASL_MECHANISM') throw e
+      this.check()
+      throw new KafkaJSSASLAuthenticationError(
+        { message: unsupported, type: e.type, code: e.code },
+        { cause: e }
+      )
+    }
     this.check()
     if (!handshake.enabledMechanisms.includes(mechanism)) {
-      throw new KafkaJSSASLAuthenticationError(
-        `SASL ${mechanism} mechanism is not supported by the server`
-      )
+      throw new KafkaJSSASLAuthenticationError(unsupported)
     }
 
     /**

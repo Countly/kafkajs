@@ -31,6 +31,7 @@ const {
   caseTimeout,
   liveCase,
   liveRun,
+  pollTolerating,
   pollUntil,
 } = require('../../producer/__tests__/fixtures/bounded')
 const { CleanupStack, describeError } = require('../../producer/__tests__/fixtures/liveProbe')
@@ -1118,17 +1119,23 @@ class ShareDiagnosticsCase {
     if (resources[0].errorCode !== 0) {
       throw new Error(`Config reset refused: ${resources[0].errorCode}`)
     }
-    const read = await bounded(signal, 8000, () =>
-      this.admin.describeConfigs({
-        resources: [{ type: ConfigResourceTypes.GROUP, name: this.group, configNames: names }],
-      })
+    await pollTolerating(
+      signal,
+      10000,
+      async () => {
+        const read = await this.admin.describeConfigs({
+          resources: [{ type: ConfigResourceTypes.GROUP, name: this.group, configNames: names }],
+        })
+        const left = read.resources[0].configEntries.filter(
+          ({ configSource }) => configSource === ConfigSource.GROUP_CONFIG
+        )
+        if (left.length > 0) {
+          throw new Error(`Group config overrides remain: ${left.map((entry) => entry.configName)}`)
+        }
+        return true
+      },
+      { label: 'The group config reset' }
     )
-    const left = read.resources[0].configEntries.filter(
-      ({ configSource }) => configSource === ConfigSource.GROUP_CONFIG
-    )
-    if (left.length > 0) {
-      throw new Error(`Group config overrides remain: ${left.map((entry) => entry.configName)}`)
-    }
   }
 
   /**

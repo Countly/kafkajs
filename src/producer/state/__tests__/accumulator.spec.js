@@ -6259,4 +6259,209 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
     expect(single.value).toBe(singleFailure)
     expect(countersOf(admission)).toEqual(quiescent(admission))
   })
+
+  test('a partial write whose unsent failure rebuilds with an unreadable cause rejects with a producer-owned unknown-outcome error keeping it as cause', async () => {
+    clock()
+    class UnreadableCauseError extends Error {
+      constructor(message, options) {
+        super(message)
+        this.outcome = options?.outcome ?? 'unsent'
+      }
+
+      get cause() {
+        throw new Error('cause read failed')
+      }
+    }
+    const failure = new UnreadableCauseError('unsent failure')
+    const { accumulator, admission, sendPartitioned } = joining({ batchSize: 1 })
+    sendPartitioned.mockImplementationOnce(async ({ batches, transfer }) => {
+      transfer?.register()
+      batches[0].settlers.forEach((settler) => settler.reject(failure))
+      batches[1].settlers.forEach((settler) => settler.resolve(metadataOf(1, '100')))
+      batches.forEach((batch) => batch.retire())
+    })
+
+    const sent = watch(append(accumulator, [...records(0, 'a'), ...records(1, 'b')]))
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(sent.value).toMatchObject({
+      outcome: 'unknown',
+      message: 'Some records of this send may have been written: unsent failure',
+    })
+    expect(sent.value.cause).toBe(failure)
+    expect(failure.outcome).toBe('unsent')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  /** A transaction's abort signal as the producer makes it: `abort` cancels a snapshot of waiters. */
+  const abortSignalOf = () => {
+    const waiters = new Set()
+    return {
+      error: null,
+      add: (cancel) => waiters.add(cancel),
+      delete: (cancel) => waiters.delete(cancel),
+      abort(error) {
+        this.error = error
+        for (const cancel of [...waiters]) {
+          waiters.delete(cancel)
+          cancel(error)
+        }
+      },
+    }
+  }
+
+  const abortError = () =>
+    new KafkaJSTransactionAbortableError(
+      'The transaction was aborted while this batch was waiting to be sent'
+    )
+
+  test('a send whose transaction has already aborted is refused with the abort error, is never partitioned and charges nothing', async () => {
+    clock()
+    const aborted = abortError()
+    const abortSignal = { error: aborted, add: jest.fn(), delete: jest.fn() }
+    const partition = jest.fn(byMessage)
+    const { accumulator, admission, sendPartitioned } = joining({ partition })
+
+    const refused = watch(append(accumulator, records(0, 'a'), { abortSignal }))
+    await flushAll()
+
+    expect(refused.state).toBe('rejected')
+    expect(refused.value).toBe(aborted)
+    expect(abortSignal.add).not.toHaveBeenCalled()
+    expect(partition).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+
+    const next = watch(append(accumulator, records(0, 'b')))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(next.value).toEqual([metadataOf(0, '100')])
+    expect(sendPartitioned).toHaveBeenCalledTimes(1)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a send whose admission callback aborts its transaction is refused with the abort error before it is partitioned', async () => {
+    clock()
+    const aborted = abortError()
+    const abortSignal = { error: null, add: jest.fn(), delete: jest.fn() }
+    const partition = jest.fn(byMessage)
+    const { accumulator, admission, sendPartitioned } = joining({ partition })
+
+    const refused = watch(
+      accumulator.append({
+        acks: -1,
+        timeout: 30000,
+        compression: 0,
+        topicMessages: [{ topic: TOPIC, messages: records(0, 'a') }],
+        abortSignal,
+        onAdmitted: () => {
+          abortSignal.error = aborted
+        },
+      })
+    )
+    await flushAll()
+
+    expect(refused.state).toBe('rejected')
+    expect(refused.value).toBe(aborted)
+    expect(abortSignal.add).not.toHaveBeenCalled()
+    expect(partition).not.toHaveBeenCalled()
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('an abort that ends one send refuses the ready send queued behind it with the abort error as it joins, and sends nothing', async () => {
+    clock()
+    const aborted = abortError()
+    const abortSignal = abortSignalOf()
+    const assignment = deferred()
+    let assignments = 0
+    const { accumulator, admission, sendPartitioned } = joining({
+      partition: (send) => (++assignments === 1 ? assignment.promise : byMessage(send)),
+    })
+
+    const first = watch(append(accumulator, records(0, 'a'), { abortSignal }))
+    const second = watch(append(accumulator, records(0, 'b'), { abortSignal }))
+    await flushAll()
+    expect(assignments).toBe(2)
+    expect([first.state, second.state]).toEqual(['pending', 'pending'])
+
+    abortSignal.abort(aborted)
+    await flushAll()
+
+    expect(first.state).toBe('rejected')
+    expect(first.value).toBe(aborted)
+    expect(second.state).toBe('rejected')
+    expect(second.value).toBe(aborted)
+    assignment.resolve([])
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(accumulator.depthOf(TOPIC, 0)).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
+
+  test('a transaction abort that sweeps the joins while a record is read refuses the send with the sweep error, writes nothing and leaves nothing charged or pinned', async () => {
+    clock()
+    const aborted = abortError()
+    let swept = false
+    const { accumulator, admission, sendPartitioned, pins } = changingJoin((message, fixture) =>
+      Object.defineProperty(message, 'timestamp', {
+        get() {
+          if (!swept) {
+            swept = true
+            fixture.accumulator.abortJoins(aborted)
+          }
+          return 1
+        },
+      })
+    )
+
+    const sent = watch(append(accumulator, [{ value: 'a' }, { value: 'b' }]))
+    await flushAll()
+
+    expect(swept).toBe(true)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBe(aborted)
+    expect(sendPartitioned).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    expect([...pins]).toEqual([])
+  })
+
+  test('without a lifecycle, a forced close asked from lingers() while a send joins refuses the earlier batch and places the send again in a batch of its own', async () => {
+    clock()
+    let closeOnAsk = false
+    const fixture = joining({
+      getGeneration: () => undefined,
+      lingers: () => {
+        if (closeOnAsk) {
+          closeOnAsk = false
+          fixture.accumulator.forceClose()
+        }
+        return true
+      },
+    })
+    const { accumulator, admission, requests } = fixture
+    const earlier = watch(append(accumulator, records(0, 'a')))
+    await flushAll()
+    expect(accumulator.depthOf(TOPIC, 0)).toBe(1)
+
+    closeOnAsk = true
+    const later = watch(append(accumulator, records(0, 'b')))
+    await flushAll()
+
+    expect(closeOnAsk).toBe(false)
+    expect(earlier.state).toBe('rejected')
+    expect(earlier.value).toMatchObject(refusedUnsent)
+    expect(later.state).toBe('pending')
+    expect(accumulator.depthOf(TOPIC, 0)).toBe(1)
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(requests).toEqual([[{ [`${TOPIC}/0`]: ['b-0'] }]])
+    expect(later.value).toEqual([metadataOf(0, '100')])
+    expect(jest.getTimerCount()).toBe(0)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+  })
 })
