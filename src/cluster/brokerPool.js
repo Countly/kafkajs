@@ -1222,7 +1222,7 @@ module.exports = class BrokerPool {
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
         const ends = stopsThePass(failed, this.metadataRecoveryStrategy)
         try {
-          this.logger[ends && !this.hasRecovered(failed) ? 'error' : 'warn'](
+          this.logger[ends && !this.hasRecovered(failed, pass) ? 'error' : 'warn'](
             `Failed to connect to a known broker: ${describeThrown(failed)}`,
             { nodeId, retryCount, retryTime }
           )
@@ -1235,7 +1235,9 @@ module.exports = class BrokerPool {
       }
     }
     if (stoppingFailure) {
-      if (!this.hasRecovered(stoppingFailure)) return this.settleFailure(bail, stoppingFailure)
+      if (!this.hasRecovered(stoppingFailure, pass)) {
+        return this.settleFailure(bail, stoppingFailure)
+      }
       if (keys(this.brokers).length > 0) {
         throw new KafkaJSConnectionError('Broker discovery was overtaken by a rebootstrap')
       }
@@ -1302,16 +1304,22 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Whether `error` carries a `REBOOTSTRAP_REQUIRED` answer whose rebootstrap ran and succeeded
-   * (`onApiVersionsFailure` records only a successful one).
+   * Whether `error` carries a `REBOOTSTRAP_REQUIRED` answer and a rebootstrap succeeded for it:
+   * either its own (`onApiVersionsFailure` records only a successful one) or any other that
+   * succeeded since the pass began, such as one a concurrent caller ran for a broker it had already
+   * retired. Either way the cluster identity is fresh and a retry works.
    * @private
    * @param {Error} error
+   * @param {{ recoveries: number }} pass the discovery pass the error ended
    * @returns {boolean}
    */
-  hasRecovered(error) {
+  hasRecovered(error, pass) {
+    const recoveredSincePass = this.recoveries !== pass.recoveries
     return causeChainHas(
       error,
-      (link) => link.type === 'REBOOTSTRAP_REQUIRED' && this.recoveredFailures.has(link)
+      (link) =>
+        link.type === 'REBOOTSTRAP_REQUIRED' &&
+        (recoveredSincePass || this.recoveredFailures.has(link))
     )
   }
 
@@ -1442,8 +1450,9 @@ module.exports = class BrokerPool {
    * (raised by `bail()` with the raw error) reach `onMetadataFailure` after the retrier settles.
    * Once the rebootstrap that a 129 answer to this call's own request started has succeeded, the
    * call rejects as overtaken (retriable), so the caller's retry asks the rebuilt cluster; the 129
-   * is thrown as it is when no rebootstrap followed (`'none'`, say). A 129 that ended discovery is
-   * thrown as it is.
+   * is thrown as it is when no rebootstrap followed (`'none'`, say). When the rebootstrap that
+   * answer started fails, the call rejects with that failure. A 129 that ended discovery, because a
+   * known broker answered it and no rebootstrap worked, is thrown as it is.
    *
    * @public
    * @param {Array<String>} topics

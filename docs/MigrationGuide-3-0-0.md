@@ -1705,16 +1705,19 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
 
   A `REBOOTSTRAP_REQUIRED` answer (129) from a known broker also stops trying the other known
   brokers, since it asks the whole client to rebuild. The client rebootstraps, and when that works
-  the same call goes on to the new bootstrap connection, as the Java client does. The call fails
-  with the 129 only when the rebootstrap did not run or failed, or when the new bootstrap
-  connection answers 129 too; when new metadata arrived during the rebootstrap, it fails with a
-  retriable error so the next attempt uses that metadata. With `metadataRecoveryStrategy: 'none'`
-  the client does not rebootstrap, so a 129 is one broker's failure and the next known broker is
-  tried.
+  the same call goes on to the new bootstrap connection, as the Java client does; a rebootstrap
+  that another call ran and that worked since the call began counts too. The call fails with the
+  129 only when no rebootstrap worked, or when the new bootstrap connection answers 129 too; when
+  new metadata arrived during the rebootstrap, it fails with a retriable error so the next attempt
+  uses that metadata. With `metadataRecoveryStrategy: 'none'` the client does not rebootstrap, so
+  while it looks for a broker to connect to (the discovery pass), a 129 is one broker's failure and
+  the next known broker is tried.
 
   Every other failure to connect still moves on to the next known broker. This applies to
-  `connect()` and to every call that needs a connected broker (metadata refreshes, admin calls,
-  group and coordinator lookups). During a SCRAM credential rollout, retry the call once the
+  `connect()` and to the discovery that metadata refreshes, admin calls and group and coordinator
+  lookups run when no broker is connected. A call that picks among the known brokers itself, such
+  as a coordinator lookup, moves on only after a connection failure, and fails at once with any
+  other error, a 129 included. During a SCRAM credential rollout, retry the call once the
   brokers agree. *What to do:* fix the credentials or the SASL mechanism; the error now names the
   cause.
 
@@ -1813,9 +1816,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   *New during a rebootstrap:* a metadata refresh that a rebootstrap overtakes rejects with a
   retriable `KafkaJSConnectionError`, unless the caller refused first (a lifecycle close or a
   deadline, whose own error wins). A `REBOOTSTRAP_REQUIRED` answer to the refresh's own request
-  ends the same way once the rebootstrap it started has worked; the 129 itself is the error only
-  when no rebootstrap followed, or when the bootstrap connection answered it while connecting. This
-  can reach `consumer.subscribe()` (it rejects; with a
+  ends the same way once the rebootstrap it started has worked; if that rebootstrap fails, the
+  refresh rejects with its failure. The 129 itself is the error only when no rebootstrap followed,
+  when a known broker answered it while connecting and no rebootstrap worked, or when the bootstrap
+  connection answered it while connecting. This can reach `consumer.subscribe()` (it rejects; with a
   pattern it keeps the previous subscription; call it again), `consumer.run()` startup (the run
   crashes with this retriable error and restarts by the restart policy, also with
   `retry: { retries: 0 }`), admin calls (many reject at once; call them again) and producer sends

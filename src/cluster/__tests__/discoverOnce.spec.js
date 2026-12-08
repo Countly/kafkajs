@@ -545,6 +545,50 @@ describe('BrokerPool > discoverOnce', () => {
       expect(bail).not.toHaveBeenCalled()
     })
 
+    /**
+     * Broker 1 answers a 129 that no recovery recorded, while a rebootstrap another caller started
+     * succeeds: it moves `recoveries` and leaves `table` as the broker table.
+     * @param {BrokerPool} pool
+     * @param {object} seed the new bootstrap broker
+     * @param {object} table the table once that rebootstrap is over
+     * @returns {Promise<never>}
+     */
+    const answersAfterOtherRecovery = async (pool, seed, table) => {
+      pool.recoveries++
+      pool.brokers = table
+      pool.seedBroker = seed
+      throw createErrorFromCode(129)
+    }
+
+    test('goes on to the new bootstrap broker after a REBOOTSTRAP_REQUIRED answer whose recovery another rebootstrap ran during the pass', async () => {
+      const seed = bootstrapBroker()
+      const pool = pairPool(['1', '2'], () => answersAfterOtherRecovery(pool, seed, {}))
+      pool.rebootstrap = jest.fn()
+      const bail = newBail()
+
+      await expect(pool.discoverOnce(bail)).resolves.toBe(seed)
+
+      expect(pool.rebootstrap).not.toHaveBeenCalled()
+      expect(seed.connect).toHaveBeenCalledTimes(1)
+      expect(bail).not.toHaveBeenCalled()
+      expect(tried(pool)).toEqual(['1'])
+    })
+
+    test('throws a retriable failure when another rebootstrap during the pass refilled the table after a REBOOTSTRAP_REQUIRED answer', async () => {
+      const seed = bootstrapBroker()
+      const pool = pairPool(['1', '2'], () =>
+        answersAfterOtherRecovery(pool, seed, { 3: idleBroker() })
+      )
+      const bail = newBail()
+
+      const failure = await pool.discoverOnce(bail).catch((error) => error)
+
+      expect(failure).toBeInstanceOf(KafkaJSConnectionError)
+      expect(failure.retriable).toBe(true)
+      expect(seed.connect).not.toHaveBeenCalled()
+      expect(bail).not.toHaveBeenCalled()
+    })
+
     test("skips a REBOOTSTRAP_REQUIRED answer under metadataRecoveryStrategy 'none' and connects the other", async () => {
       const pool = pairPool(
         ['1', '2'],
