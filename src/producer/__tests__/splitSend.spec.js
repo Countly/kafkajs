@@ -695,12 +695,13 @@ describe('Producer > a send larger than one request', () => {
             ]
           : [[1, 1, 0]]
       )
+      // Refused at join, the first attempt registered nothing, so its abort ends locally.
       expect(
         cluster
           .requests()
           .filter(({ api }) => api === 'EndTxn')
           .map(({ fields }) => fields.transactionResult)
-      ).toEqual([false, true])
+      ).toEqual(attempt === 'a retry' ? [false, true] : [true])
     }
   )
 
@@ -743,7 +744,7 @@ describe('Producer > a send larger than one request', () => {
         name: 'KafkaJSInvalidConfigurationError',
         message: 'A Buffer changed size while its send was being read',
       })
-      expect(partitioner).not.toHaveBeenCalled()
+      expect(partitioner.mock.calls.map(([{ message }]) => message.value)).toEqual(['kept'])
       const commit = await withTime(transaction.commit().catch((error) => error))
       expect(commit).toBeInstanceOf(KafkaJSTransactionAbortableError)
       expect(commit.cause).toBe(refused)
@@ -759,12 +760,13 @@ describe('Producer > a send larger than one request', () => {
       expect(
         log.written.map(({ partition, records: count, errorCode }) => [partition, count, errorCode])
       ).toEqual([[1, 1, 0]])
+      // Nothing was queued, so the abort ends locally and only the next commit sends EndTxn.
       expect(
         cluster
           .requests()
           .filter(({ api }) => api === 'EndTxn')
           .map(({ fields }) => fields.transactionResult)
-      ).toEqual([false, true])
+      ).toEqual([true])
     }
   )
 
