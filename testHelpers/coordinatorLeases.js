@@ -10,7 +10,8 @@ const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../src/err
  * - leases of one coordinator type and key share a slot; releasing the last one drops the slot
  *   and its binding, and a released lease refuses every later call
  * - `resolveCoordinator` keeps the slot's binding while it is not invalidated and its broker is
- *   not retired and is connected (a broker without `isConnected` counts as connected); otherwise,
+ *   not retired and is connected (a broker without `isConnected` counts as connected, and is given
+ *   one answering true, so product code that reads the binding's connection sees it too); otherwise,
  *   or with `force`, it runs one discovery, shared by concurrent unforced callers: a call of the
  *   spec's scripted `cluster.findGroupCoordinator({ groupId, coordinatorType, fence })`, whose
  *   broker becomes the binding's, except that a discovery naming the broker the slot's binding
@@ -47,6 +48,14 @@ const withCoordinatorLeases = (cluster) => {
     if (broker === null || typeof broker !== 'object') return { broker }
     let transport = transports.get(broker)
     if (!transport) transports.set(broker, (transport = { broker }))
+    if (typeof broker.isConnected !== 'function' && Object.isExtensible(broker)) {
+      // Non-enumerable, so equality assertions on the double do not see it.
+      Object.defineProperty(broker, 'isConnected', {
+        value: () => true,
+        configurable: true,
+        writable: true,
+      })
+    }
     return transport
   }
 

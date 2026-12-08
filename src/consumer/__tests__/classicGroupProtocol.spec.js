@@ -1077,11 +1077,17 @@ describe('Consumer > classic group protocol > a heartbeat that loses its coordin
   })
 
   it('leaves on the binding found again after its heartbeat lost the coordinator once its connection is open, without another lookup', async () => {
-    const opened = { leaveGroup: jest.fn(async () => {}), isConnected: () => true }
+    const opened = { leaveGroup: jest.fn(async () => {}), isConnected: jest.fn(() => true) }
     const { protocol, cluster } = await republishedAfterLoss(opened)
+    const found = protocol.coordinatorLookup.currentBinding
+    // Open when the leave checks it, closed after: a send without that binding would look again.
+    opened.isConnected.mockReturnValueOnce(true).mockReturnValue(false)
+    const sends = jest.spyOn(cluster, 'sendToCoordinator')
 
     await protocol.leave()
 
+    expect(sends).toHaveBeenCalledTimes(1)
+    expect(sends.mock.calls[0][2].binding).toBe(found)
     expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
     expect(opened.leaveGroup).toHaveBeenCalledTimes(1)
     expect(opened.leaveGroup).toHaveBeenCalledWith(
