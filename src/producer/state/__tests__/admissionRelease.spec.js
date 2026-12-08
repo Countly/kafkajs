@@ -1989,7 +1989,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     }
   })
 
-  test('splitting a batch with a wrapped Buffer view or a revoked Buffer retires head and tail independently and releases all reservations and topic pins', async () => {
+  test('splitting a batch with a wrapped Buffer view or a detached Buffer retires head and tail independently and releases all reservations and topic pins', async () => {
     const wrapped = Buffer.allocUnsafeSlow(100).fill(0x77)
     Object.defineProperty(wrapped, 'copy', {
       value() {

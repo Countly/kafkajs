@@ -322,9 +322,9 @@ module.exports = ({
    * already detached or out of bounds is invalid input in the same way: capture refuses it with
    * `KafkaJSInvalidConfigurationError` before `refusal` and the connection status are asked, so a
    * closed or disconnected producer reports that Buffer, where it reports an unencodable field
-   * only after them. For a completed capture, every refusal is decided (`refusal`, the topic, the config rule for `acks`,
-   * the records, the connection status); only then does the send change anything. A successful
-   * admission can downgrade idempotence for acks other than -1.
+   * only after them. For a completed capture, every refusal is decided (`refusal`, the topic, the
+   * config rule for `acks`, the records, the connection status); only then does the send change
+   * anything. A successful admission can downgrade idempotence for acks other than -1.
    * @param {number} startedAt when the public call began, in epoch ms
    * @param {ProduceRequest|SendBatchRequest} request
    * @param {boolean} single

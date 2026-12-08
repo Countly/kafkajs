@@ -36,7 +36,6 @@ const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
 const lengthOf = Object.getOwnPropertyDescriptor(typedArray, 'length').get
 const bufferOf = Object.getOwnPropertyDescriptor(typedArray, 'buffer').get
 const byteOffsetOf = Object.getOwnPropertyDescriptor(typedArray, 'byteOffset').get
-const atOf = typedArray.at
 const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get
 const sharedBufferLength = Object.getOwnPropertyDescriptor(
   SharedArrayBuffer.prototype,
@@ -59,21 +58,6 @@ const storeLength = (buffer) =>
   types.isSharedArrayBuffer(buffer)
     ? sharedBufferLength.call(buffer)
     : arrayBufferLength.call(buffer)
-
-/**
- * Whether `view` can currently be read without throwing: false when its backing store is detached
- * or shrunk so the view lies out of bounds.
- * @param {Buffer} view
- * @returns {boolean}
- */
-const isReadableView = (view) => {
-  try {
-    atOf.call(view, Infinity)
-    return true
-  } catch {
-    return false
-  }
-}
 
 /**
  * Wraps a readable Buffer in a fresh fixed-length Buffer view over the same bytes, without reading
@@ -434,7 +418,8 @@ class SendCopy {
     for (let i = 0; i < slots.length; i += 4) {
       const view = slots[i + 2]
       const length = slots[i + 3]
-      if (!isReadableView(view) || lengthOf.call(view) !== length) {
+      probe(view)
+      if (lengthOf.call(view) !== length) {
         throw new KafkaJSInvalidConfigurationError(CHANGED)
       }
       store.set(view, offset)

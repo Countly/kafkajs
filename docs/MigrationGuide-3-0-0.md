@@ -290,10 +290,17 @@ notice and what, if anything, to do.
   every send of its request. A key, value or header value must be a string, a `Buffer` or `null`
   (header values: not `null`), and a timestamp must hold an integer — a number, a numeric string,
   a `Date`, a `BigInt` or a `Long`. Inside a transaction such a send leaves the transaction as it
-  was. A `Buffer` whose memory the application transferred, or shrank out of bounds, after `send()`
-  returned fails the same way but later, when its batch is encoded: on a non-transactional producer
-  only that batch fails, before it is written, the send that owns it rejects with the same
-  `KafkaJSInvalidConfigurationError`, and the sends sharing its request are written. Inside a
+  was. A `Buffer` that is already transferred, or shrunk out of bounds, when `send()` or
+  `sendBatch()` is called rejects that call with the same error at once, before anything is
+  charged or queued and ahead of the closed or disconnected error of a producer that is not
+  connected; 2.2.4 sent it as an empty value. One that becomes unreadable after the call returned
+  is refused before a custom partitioner runs, which is handed readable bytes only and treats the
+  refusal as a partitioner failure, or else later, when its batch is encoded. A store shrunk and
+  regrown before that moment is still sent whole with the built-in partitioners, but a custom
+  partitioner refuses it when the shrink overlaps the routing of its record. When the failure
+  comes at encode time, on a non-transactional producer only that batch fails, before it is
+  written, the send that owns it rejects with the same `KafkaJSInvalidConfigurationError`, and the
+  sends sharing its request are written. Inside a
   transaction the failure arms the transaction abortable, unwritten sibling batches and requests of
   that transaction are refused before writing, `commit()` rejects with a
   `KafkaJSTransactionAbortableError` whose `cause` is that error, and `abort()` succeeds. kafkajs
