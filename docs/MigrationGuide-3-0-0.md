@@ -289,8 +289,9 @@ notice and what, if anything, to do.
   (`category` `'invalidConfiguration'`), before it joins a batch, instead of a `TypeError` failing
   every send of its request. A key, value or header value must be a string, a `Buffer` or `null`
   (header values: not `null`), and a timestamp must hold an integer — a number, a numeric string,
-  a `Date`, a `BigInt` or a `Long`. Inside a transaction such a send leaves the transaction as it
-  was. A `Buffer` that is already transferred, or shrunk out of bounds, when `send()` or
+  a `Date`, a `BigInt` or a `Long`. Inside a transaction a send refused at the call leaves the
+  transaction as it was; a record that becomes invalid after the call returned arms it (below).
+  A `Buffer` that is already transferred, or shrunk out of bounds, when `send()` or
   `sendBatch()` is called rejects that call with the same error at once, before anything is
   charged or queued and ahead of the closed or disconnected error of a producer that is not
   connected; 2.2.4 sent it as an empty value. A `Buffer` over a resizable `ArrayBuffer` or a
@@ -299,13 +300,13 @@ notice and what, if anything, to do.
   reach the wire (2.2.4 sent what the store held when the batch was encoded). A `Buffer` over a
   fixed-length store is still sent from your memory without a copy; if you transfer that store
   after the call returned, the send is refused where the producer next reads it: before a custom
-  partitioner runs, which is handed readable bytes only and treats the refusal as a partitioner
-  failure; when its record joins a batch, and the send rejects with the same error; or else later,
-  when its batch is encoded. When the failure
-  comes at encode time, on a non-transactional producer only that batch fails, before it is
+  partitioner runs, which is handed readable bytes only; when its record joins a batch; or else
+  later, when its batch is encoded. Each time the send rejects with the same error. When the
+  failure comes at encode time, on a non-transactional producer only that batch fails, before it is
   written, the send that owns it rejects with the same `KafkaJSInvalidConfigurationError`, and the
-  sends sharing its request are written. Inside a transaction a failure at join or at encode
-  time arms the transaction abortable, unwritten sibling batches and requests of
+  sends sharing its request are written. Inside a transaction the refusal arms the transaction
+  abortable wherever it is found after the call (before the partitioner, at join or at encode
+  time): unwritten sibling batches and requests of
   that transaction are refused before writing, `commit()` rejects with a
   `KafkaJSTransactionAbortableError` whose `cause` is that error, and `abort()` succeeds. kafkajs
   2.2.4 sent such a `Buffer` as an empty value. A direct `Broker#produce()` call applies the same
@@ -441,10 +442,13 @@ transaction in a way its error decides.
   leaves the producer unusable. Under transaction version 1 an abort bumps the producer epoch
   (KIP-360) when the transaction was abort-only, as the Java client does, or when it cancelled a
   batch that had already been sent once; under either version it does so when its own `EndTxn`
-  failed. A send refused before any record was queued — for its own arguments (an empty topic, a
-  message without a value, a record that cannot be encoded) or by a custom partitioner that threw
-  (whatever it threw, a KafkaJS error class included, also when the send ran out of retries or of
-  its delivery deadline while the partitioner kept failing) — leaves the transaction as it was.
+  failed. A send refused at the call, before any record was queued — for its own arguments (an
+  empty topic, a message without a value, a record that cannot be encoded, a `Buffer` already
+  transferred) or by a custom partitioner that threw (whatever it threw, a KafkaJS error class
+  included, also when the send ran out of retries or of its delivery deadline while the
+  partitioner kept failing) — leaves the transaction as it was. A record that becomes invalid
+  after the call returned (a `Buffer` transferred after the call, found before the partitioner
+  runs, at join or at encode) arms it.
   *What to do:* wrap the transaction in `try` and, on any error but a retriable one from `commit()`
   (see the item on a commit whose outcome is unknown), `abort()` first. A send rejects
   with its own error — the broker's, such as a `KafkaJSProtocolError` with code 90 when another
