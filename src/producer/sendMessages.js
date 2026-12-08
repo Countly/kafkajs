@@ -29,6 +29,7 @@ const Fifo = require('../utils/fifo')
 const { Deadline, ExpiryTimer, MAX_DELAY } = require('./deadline')
 const { Types: Compression, BUILT_IN } = require('../protocol/message/compression')
 const { isBuiltIn } = require('./partitioners/builtIn')
+const DeliveryCallbacks = require('./deliveryCallbacks')
 const Accumulator = require('./state/accumulator')
 const { RequestBudget, recordsBytes, ownedBuffer } = require('./state/recordSize')
 const { captureEntries, OWNED_RECORDS } = require('../protocol/recordBatch/entries')
@@ -2193,6 +2194,9 @@ class DrainLoop {
  * @param {RequestBudget} [options.budget] the producer's request-size plan: both send paths keep
  *   each request within it, and refuse a frame above its `maxRequestSize` before writing it
  * @param {() => import('./generation')|undefined} [options.getGeneration] current lifecycle
+ * @param {import('./deliveryCallbacks')} [options.callbacks] the producer's callback context: a
+ *   custom partitioner always works on a frozen copy of each record, with a context of its own
+ *   when absent; custom codecs are wrapped only when it is given
  * @returns {{ sendPartitioned: Function, partition: Function, forceClose: Function, inTransaction: Function }} the
  *   `inTransaction` of a send that settled before it reached the send path arms the transaction
  */
@@ -2217,8 +2221,10 @@ const createSendMessages = ({
   let loop = null
   let loopGeneration
   const plainForces = new Set()
-  const customPartitioner = callbacks && !isBuiltIn(partitioner)
-  const route = customPartitioner ? callbacks.partitioner(partitioner) : partitioner
+  const customPartitioner = !isBuiltIn(partitioner)
+  const route = customPartitioner
+    ? (callbacks ?? new DeliveryCallbacks()).partitioner(partitioner)
+    : partitioner
 
   /**
    * The error a transactional send whose records could not be assigned to partitions rejects
