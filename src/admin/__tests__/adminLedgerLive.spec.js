@@ -1089,12 +1089,31 @@ class AdminLedgerScenario {
     expect(
       await p.invoke(() => admin.createPartitions({ topicPartitions: [{ topic, count: 2 }] }))
     ).toBeUndefined()
-    expect((await metadata()).topics[0].partitions).toHaveLength(2)
+    await p.poll(async () => (await metadata()).topics[0].partitions.length === 2)
     const resource = { type: 2, name: topic }
     const configs = () =>
       p.invoke(() =>
         admin.describeConfigs({ resources: [{ ...resource, configNames: ['retention.ms'] }] })
       )
+    // A config change reaches brokers asynchronously, so a read right after a write can be stale.
+    const awaitRetention = async (value) => {
+      const expected = asDescribed({ name: 'retention.ms', value })
+      let last
+      try {
+        await p.poll(async () => {
+          last = (await configs()).resources[0].configEntries
+          return last.some(
+            ({ configName, configValue }) =>
+              configName === expected.configName && configValue === expected.configValue
+          )
+        })
+      } catch (error) {
+        throw new Error(
+          `retention.ms did not become ${value}: ${error.message}; last observation: ${JSON.stringify(last)}`,
+          { cause: error }
+        )
+      }
+    }
     const before = await configs()
     p.items(before.resources)
     const candidate = [{ name: 'retention.ms', value: '600000' }]
@@ -1119,9 +1138,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    expect((await configs()).resources[0].configEntries).toContainEqual(
-      expect.objectContaining(asDescribed(candidate[0]))
-    )
+    await awaitRetention(candidate[0].value)
     const changes = [{ name: 'retention.ms', value: '-1', operation: AlterConfigOpTypes.SET }]
     p.items(
       (
@@ -1133,9 +1150,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    expect((await configs()).resources[0].configEntries).toContainEqual(
-      expect.objectContaining(asDescribed(candidate[0]))
-    )
+    await awaitRetention(candidate[0].value)
     p.items(
       (
         await p.invoke(() =>
@@ -1143,9 +1158,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    expect((await configs()).resources[0].configEntries).toContainEqual(
-      expect.objectContaining(asDescribed({ name: 'retention.ms', value: '-1' }))
-    )
+    await awaitRetention('-1')
     const replicas = (await metadata()).topics[0].partitions[0].replicas
     const reassignment = (nodes) =>
       admin.alterPartitionReassignments({
