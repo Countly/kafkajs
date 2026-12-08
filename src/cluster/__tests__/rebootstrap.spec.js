@@ -363,8 +363,11 @@ describe('BrokerPool > rebootstrap', () => {
 
       try {
         await cluster.connect()
+        // The call ends retriably once the rebootstrap its own 129 started has succeeded.
         await expect(cluster.refreshMetadata()).rejects.toMatchObject({
-          type: 'REBOOTSTRAP_REQUIRED',
+          name: 'KafkaJSConnectionError',
+          retriable: true,
+          message: 'Metadata refresh was overtaken by a rebootstrap',
         })
         // The assertion the spec names by outcome: the caller's next attempt succeeds.
         await expect(cluster.refreshMetadata()).resolves.toBeUndefined()
@@ -1103,7 +1106,11 @@ describe('BrokerPool > rebootstrap', () => {
       })
       const errors = jest.spyOn(pool.logger, 'error')
 
-      await expect(pool.refreshMetadata([])).rejects.toBe(required)
+      await expect(pool.refreshMetadata([])).rejects.toMatchObject({
+        name: 'KafkaJSConnectionError',
+        retriable: true,
+        message: 'Metadata refresh was overtaken by a rebootstrap',
+      })
 
       expect(seedOf()).not.toBe(previousSeed)
       expect(events).toEqual([{ reason: 'required' }])

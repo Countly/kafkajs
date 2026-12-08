@@ -2,6 +2,8 @@ const mockTryOrder = jest.fn((nodeIds) => nodeIds)
 jest.mock('../../utils/shuffle', () => (nodeIds) => mockTryOrder(nodeIds))
 
 const BrokerPool = require('../brokerPool')
+const SASLAuthenticator = require('../../broker/saslAuthenticator')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const {
   KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
@@ -29,12 +31,43 @@ const TRY_ORDERS = [
   ['2', '1'],
 ]
 
-/** @returns {BrokerPool} a pool that dials nothing: every broker below is a double */
-const newPool = () =>
+/**
+ * @param {object} [options] more `BrokerPool` options
+ * @returns {BrokerPool} a pool that dials nothing: every broker below is a double
+ */
+const newPool = (options = {}) =>
   new BrokerPool({
     connectionPoolBuilder: { build: jest.fn(), buildAddressed: jest.fn() },
     logger: newLogger(),
+    ...options,
   })
+
+/**
+ * Runs the real SASL authenticator against a broker whose handshake answers
+ * UNSUPPORTED_SASL_MECHANISM (33).
+ * @returns {Promise<never>} rejects with what the authenticator throws
+ */
+const unsupportedMechanism = () =>
+  new SASLAuthenticator(
+    {
+      sasl: { mechanism: 'scram-sha-512' },
+      send: async ({ response }) => response.parse({ errorCode: 33, enabledMechanisms: ['PLAIN'] }),
+    },
+    newLogger(),
+    {
+      [apiKeys.SaslHandshake]: { minVersion: 0, maxVersion: 1 },
+      [apiKeys.SaslAuthenticate]: { minVersion: 0, maxVersion: 2 },
+    }
+  ).authenticate()
+
+/**
+ * @param {Error} error what discovery ended with
+ * @returns {void}
+ */
+const expectUnsupportedMechanism = (error) => {
+  expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+  expect(error.cause).toMatchObject({ type: 'UNSUPPORTED_SASL_MECHANISM', code: 33 })
+}
 
 /**
  * @param {() => Promise<void>} [connect] what the double's `connect` does
@@ -198,6 +231,19 @@ describe('BrokerPool > discoverOnce', () => {
     })
   })
 
+  describe('when the bootstrap broker does not enable the SASL mechanism', () => {
+    it('bails with an authentication error caused by the UNSUPPORTED_SASL_MECHANISM answer', async () => {
+      const pool = newPool()
+      pool.seedBroker = bootstrapBroker(unsupportedMechanism)
+      pool.bootstrap.replace = jest.fn()
+
+      const { bailed } = await pool.discoverOnce(newBail())
+
+      expectUnsupportedMechanism(bailed)
+      expect(pool.bootstrap.replace).not.toHaveBeenCalled()
+    })
+  })
+
   describe('over the ordinary table', () => {
     it('asks the caller guard first and the pre-dial guard second for each dial', async () => {
       const pool = tablePool()
@@ -262,14 +308,53 @@ describe('BrokerPool > discoverOnce', () => {
      * A pool of brokers 1 and 2 tried in the given order.
      * @param {string[]} order the order the pass tries them in
      * @param {(nodeId: string) => object} lookup what the lookup of a broker returns or throws
+     * @param {object} [options] more `BrokerPool` options
      * @returns {BrokerPool}
      */
-    const pairPool = (order, lookup) => {
+    const pairPool = (order, lookup, options) => {
       mockTryOrder.mockImplementation(() => order)
-      const pool = newPool()
+      const pool = newPool(options)
       pool.brokers = { 1: idleBroker(), 2: idleBroker() }
       pool.findBroker = jest.fn(async ({ nodeId }) => lookup(nodeId))
       return pool
+    }
+
+    /** @returns {KafkaJSConnectionError} a retriable failure the pass skips */
+    const refusedConnection = () => new KafkaJSConnectionError('Connection refused')
+
+    /**
+     * @param {BrokerPool} pool
+     * @returns {string[]} the node ids the pass looked up, in order
+     */
+    const tried = (pool) => pool.findBroker.mock.calls.map(([{ nodeId }]) => nodeId)
+
+    /**
+     * Broker `nodeId` answers REBOOTSTRAP_REQUIRED the way `Broker#connect` reports it: the pool's
+     * recovery runs before the answer is thrown.
+     * @param {BrokerPool} pool
+     * @param {string} nodeId
+     * @param {Error} answer the 129 answer
+     * @returns {Promise<never>}
+     */
+    const answersRequired = async (pool, nodeId, answer) => {
+      await pool.onApiVersionsFailure(answer, { broker: pool.brokers[nodeId], pool: undefined })
+      throw answer
+    }
+
+    /**
+     * Replaces the pool's rebootstrap with one that installs `seed` and leaves `table` as the
+     * broker table, as a real one does with an empty table.
+     * @param {BrokerPool} pool
+     * @param {object} seed the new bootstrap broker
+     * @param {object} [table={}] the table once the rebootstrap is over
+     * @returns {jest.Mock} the rebootstrap double
+     */
+    const rebuildsTo = (pool, seed, table = {}) => {
+      pool.rebootstrap = jest.fn(async () => {
+        pool.brokers = table
+        pool.seedBroker = seed
+      })
+      return pool.rebootstrap
     }
 
     afterEach(() => mockTryOrder.mockImplementation((nodeIds) => nodeIds))
@@ -353,9 +438,9 @@ describe('BrokerPool > discoverOnce', () => {
         'a failed OAUTHBEARER token provider, as the retries ended on it',
         () => retriesSpent(new KafkaJSOAuthBearerProviderError('the token provider failed')),
       ],
-      ['a REBOOTSTRAP_REQUIRED answer', () => createErrorFromCode(129)],
+      ['a REBOOTSTRAP_REQUIRED answer it did not recover from', () => createErrorFromCode(129)],
       [
-        'a REBOOTSTRAP_REQUIRED answer, as the retries ended on it',
+        'a REBOOTSTRAP_REQUIRED answer it did not recover from, as the retries ended on it',
         () => retriesSpent(createErrorFromCode(129)),
       ],
     ]
@@ -369,18 +454,113 @@ describe('BrokerPool > discoverOnce', () => {
         const failure = make()
         const pool = pairPool(order, (nodeId) => {
           if (nodeId === '1') throw failure
-          throw retriesSpent(new KafkaJSRequestTimeoutError('ApiVersions timed out'))
+          throw refusedConnection()
         })
         const bail = newBail()
 
         const result = await pool.discoverOnce(bail).catch((error) => ({ thrown: error }))
 
         expect(result.bailed ?? result.thrown).toBe(failure)
-        expect(pool.findBroker.mock.calls.map(([{ nodeId }]) => nodeId)).toEqual(
-          order.slice(0, order.indexOf('1') + 1)
-        )
+        expect(tried(pool)).toEqual(order.slice(0, order.indexOf('1') + 1))
       }
     )
+
+    test.each(TRY_ORDERS)(
+      'stops the pass with an UNSUPPORTED_SASL_MECHANISM answer as an authentication error and tries no broker after it, trying %s then %s',
+      async (...order) => {
+        const pool = pairPool(order, (nodeId) => {
+          if (nodeId === '1') return unsupportedMechanism()
+          throw refusedConnection()
+        })
+
+        const result = await pool.discoverOnce(newBail()).catch((error) => ({ thrown: error }))
+
+        expectUnsupportedMechanism(result.bailed)
+        expect(tried(pool)).toEqual(order.slice(0, order.indexOf('1') + 1))
+      }
+    )
+
+    test.each(TRY_ORDERS)(
+      'goes on to the new bootstrap broker after a REBOOTSTRAP_REQUIRED answer whose rebootstrap emptied the table, trying %s then %s',
+      async (...order) => {
+        const seed = bootstrapBroker()
+        const pool = pairPool(order, (nodeId) => {
+          if (nodeId === '1') return answersRequired(pool, '1', createErrorFromCode(129))
+          throw refusedConnection()
+        })
+        const rebootstrap = rebuildsTo(pool, seed)
+        const bail = newBail()
+
+        await expect(pool.discoverOnce(bail)).resolves.toBe(seed)
+
+        expect(rebootstrap).toHaveBeenCalledTimes(1)
+        expect(rebootstrap).toHaveBeenCalledWith('required', { fence: undefined })
+        expect(seed.connect).toHaveBeenCalledTimes(1)
+        expect(pool.versions).toBe(seed.versions)
+        expect(bail).not.toHaveBeenCalled()
+        expect(tried(pool)).toEqual(order.slice(0, order.indexOf('1') + 1))
+      }
+    )
+
+    test('goes on at most once: a REBOOTSTRAP_REQUIRED answer from the new bootstrap broker ends the attempt with it', async () => {
+      const seedAnswer = createErrorFromCode(129)
+      const seed = bootstrapBroker(async () => {
+        throw seedAnswer
+      })
+      const pool = pairPool(['1', '2'], () => answersRequired(pool, '1', createErrorFromCode(129)))
+      const rebootstrap = rebuildsTo(pool, seed)
+
+      const { bailed } = await pool.discoverOnce(newBail())
+
+      expect(bailed).toBe(seedAnswer)
+      expect(seed.connect).toHaveBeenCalledTimes(1)
+      expect(rebootstrap).toHaveBeenCalledTimes(1)
+      expect(tried(pool)).toEqual(['1'])
+    })
+
+    test('ends the attempt with a REBOOTSTRAP_REQUIRED answer whose rebootstrap failed', async () => {
+      const answer = createErrorFromCode(129)
+      const pool = pairPool(['1', '2'], () => answersRequired(pool, '1', answer))
+      pool.rebootstrap = jest.fn().mockRejectedValue(new KafkaJSConnectionError('no seed resolves'))
+
+      const { bailed } = await pool.discoverOnce(newBail())
+
+      expect(bailed).toBe(answer)
+      expect(pool.rebootstrap).toHaveBeenCalledTimes(1)
+      expect(tried(pool)).toEqual(['1'])
+    })
+
+    test('throws a retriable failure when a Metadata image refilled the table during the rebootstrap', async () => {
+      const seed = bootstrapBroker()
+      const pool = pairPool(['1', '2'], () => answersRequired(pool, '1', createErrorFromCode(129)))
+      rebuildsTo(pool, seed, { 3: idleBroker() })
+      const bail = newBail()
+
+      const failure = await pool.discoverOnce(bail).catch((error) => error)
+
+      expect(failure).toBeInstanceOf(KafkaJSConnectionError)
+      expect(failure.retriable).toBe(true)
+      expect(failure.message).toBe('Broker discovery was overtaken by a rebootstrap')
+      expect(seed.connect).not.toHaveBeenCalled()
+      expect(bail).not.toHaveBeenCalled()
+    })
+
+    test("skips a REBOOTSTRAP_REQUIRED answer under metadataRecoveryStrategy 'none' and connects the other", async () => {
+      const pool = pairPool(
+        ['1', '2'],
+        (nodeId) => {
+          if (nodeId === '1') throw createErrorFromCode(129)
+          return ordinary
+        },
+        { metadataRecoveryStrategy: 'none' }
+      )
+      pool.rebootstrap = jest.fn()
+
+      await expect(pool.discoverOnce(newBail())).resolves.toBe(ordinary)
+
+      expect(tried(pool)).toEqual(['1', '2'])
+      expect(pool.rebootstrap).not.toHaveBeenCalled()
+    })
 
     test.each(TRY_ORDERS)(
       'reports the same retriable connection failure when the other failure is not retriable, trying %s then %s',

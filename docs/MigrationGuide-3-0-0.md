@@ -1676,8 +1676,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   over the listed brokers in shuffled order (or over the next seed while none is listed) per
   attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
   read also ends at the join deadline. Any failure of a listed broker except a credentials failure
-  or a `REBOOTSTRAP_REQUIRED` answer moves on to the next listed broker; those two end the read at
-  once with that error (see "When one known broker rejects the client's credentials" below).
+  or a `REBOOTSTRAP_REQUIRED` answer moves on to the next listed broker. A credentials failure ends
+  the read at once with that error; a `REBOOTSTRAP_REQUIRED` answer goes on to the new bootstrap
+  connection once its rebootstrap worked (see "When one known broker rejects the client's
+  credentials" below).
   *What to do:* nothing.
 
 - **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
@@ -1696,16 +1698,35 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
 - **When one known broker rejects the client's credentials, the call can fail with that
   authentication error.** It fails when no broker is connected and the pass reaches the rejecting
   broker before a healthy one; brokers are tried in shuffled order, so a healthy broker tried first
-  still connects. The same holds when the OAUTHBEARER token provider fails, also when the retries
-  ended on it. kafkajs 2.2.4 swallowed the error and went on with the next broker or its
-  seed connection; the Java client treats an authentication failure as fatal, and so does this
-  client now. A `REBOOTSTRAP_REQUIRED` answer (129) from a known broker also ends the pass, with
-  the 129 as the error, after the rebootstrap it starts: it asks the whole client to rebuild, so
-  no other known broker is tried first. Every other failure to connect still moves on to the next
-  known broker. This
-  applies to `connect()` and to every call that needs a connected broker (metadata refreshes, admin
-  calls, group and coordinator lookups). During a SCRAM credential rollout, retry the call once
-  the brokers agree. *What to do:* fix the credentials; the error now names the cause.
+  still connects. The same holds when a broker does not enable the SASL mechanism, and when the
+  OAUTHBEARER token provider fails, also when the retries ended on it. kafkajs 2.2.4 swallowed the
+  error and went on with the next broker or its seed connection; the Java client treats an
+  authentication failure as fatal, and so does this client now.
+
+  A `REBOOTSTRAP_REQUIRED` answer (129) from a known broker also stops trying the other known
+  brokers, since it asks the whole client to rebuild. The client rebootstraps, and when that works
+  the same call goes on to the new bootstrap connection, as the Java client does. The call fails
+  with the 129 only when the rebootstrap did not run or failed, or when the new bootstrap
+  connection answers 129 too; when new metadata arrived during the rebootstrap, it fails with a
+  retriable error so the next attempt uses that metadata. With `metadataRecoveryStrategy: 'none'`
+  the client does not rebootstrap, so a 129 is one broker's failure and the next known broker is
+  tried.
+
+  Every other failure to connect still moves on to the next known broker. This applies to
+  `connect()` and to every call that needs a connected broker (metadata refreshes, admin calls,
+  group and coordinator lookups). During a SCRAM credential rollout, retry the call once the
+  brokers agree. *What to do:* fix the credentials or the SASL mechanism; the error now names the
+  cause.
+
+- **A broker that does not enable the configured SASL mechanism fails the login with
+  `KafkaJSSASLAuthenticationError`.** kafkajs 2.2.4 threw the broker's `UNSUPPORTED_SASL_MECHANISM`
+  (33) answer as a `KafkaJSProtocolError`. It is now a credentials failure, as in the Java client.
+  The error keeps `type` `'UNSUPPORTED_SASL_MECHANISM'` and `code` 33, and its `cause` is the
+  broker's answer. It ends discovery, never counts toward a rebootstrap, and a share consumer does
+  not restart for it. *What to do:* code that matches `error.type` or `error.code` keeps working;
+  code that checks `instanceof KafkaJSProtocolError` or `error.name === 'KafkaJSProtocolError'`
+  should check `KafkaJSSASLAuthenticationError` instead, or read `error.cause`. Fix the
+  `sasl.mechanism` setting or enable the mechanism on the broker.
 
 - **Oversized arrays and tagged sections in responses are rejected.** A protocol response that
   declares more than 1,000,000 array entries or more than 10,000 tagged fields now fails with a
@@ -1791,8 +1812,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
 
   *New during a rebootstrap:* a metadata refresh that a rebootstrap overtakes rejects with a
   retriable `KafkaJSConnectionError`, unless the caller refused first (a lifecycle close or a
-  deadline, whose own error wins) or a `REBOOTSTRAP_REQUIRED` answer to the refresh's own requests
-  started the rebootstrap (that error is kept). This can reach `consumer.subscribe()` (it rejects; with a
+  deadline, whose own error wins). A `REBOOTSTRAP_REQUIRED` answer to the refresh's own request
+  ends the same way once the rebootstrap it started has worked; the 129 itself is the error only
+  when no rebootstrap followed, or when the bootstrap connection answered it while connecting. This
+  can reach `consumer.subscribe()` (it rejects; with a
   pattern it keeps the previous subscription; call it again), `consumer.run()` startup (the run
   crashes with this retriable error and restarts by the restart policy, also with
   `retry: { retries: 0 }`), admin calls (many reject at once; call them again) and producer sends

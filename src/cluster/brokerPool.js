@@ -110,7 +110,7 @@ const causeChainHas = (error, matches) => {
 }
 
 /**
- * True when `error`, or anything in its `cause` chain, is a rejected SASL credential
+ * True when `error`, or anything in its `cause` chain, is a rejected SASL credential or mechanism
  * (`KafkaJSSASLAuthenticationError`) or a failed OAUTHBEARER token provider
  * (`KafkaJSOAuthBearerProviderError`) - matches the `getOriginalCause` idiom `src/consumer/index.js`
  * uses for the same purpose. A bad credential or an unavailable token source means the broker is
@@ -136,12 +136,16 @@ const isRebootstrapRequired = (error) =>
 
 /**
  * True when a broker's failure ends a discovery pass instead of being skipped: it is not about
- * that one broker. A credentials failure is this client's, and `REBOOTSTRAP_REQUIRED` tells the
- * whole client to rebootstrap, so trying the next broker answers neither.
+ * that one broker. A credentials failure is this client's, and under the `'rebootstrap'` strategy
+ * `REBOOTSTRAP_REQUIRED` tells the whole client to rebootstrap, so trying the next broker answers
+ * neither. Under `'none'` the client ignores that instruction, so the answer is one broker's
+ * failure and is skipped.
  * @param {Error} error
+ * @param {'rebootstrap'|'none'} strategy the pool's `metadataRecoveryStrategy`
  * @returns {boolean}
  */
-const stopsThePass = (error) => isAuthenticationFailure(error) || isRebootstrapRequired(error)
+const stopsThePass = (error, strategy) =>
+  isAuthenticationFailure(error) || (strategy === 'rebootstrap' && isRebootstrapRequired(error))
 
 /**
  * Whether a skipped failure lets an emptied broker table go on to the bootstrap broker in the same
@@ -198,7 +202,8 @@ module.exports = class BrokerPool {
    *   (`discoverOnce`), and
    *   the same recovery on a `REBOOTSTRAP_REQUIRED` answer to ApiVersions (KIP-1242);
    *   `'none'` disables them, sends no cluster or node id in ApiVersions and leaves
-   *   `REBOOTSTRAP_REQUIRED` (129) as a plain protocol error.
+   *   `REBOOTSTRAP_REQUIRED` (129) as a plain protocol error, which a discovery pass skips like any
+   *   other broker's failure.
    * @param {boolean} [options.metadataClusterCheck=true] `false` makes every broker of this pool
    *   send no cluster or node id in ApiVersions v5; recovery on `REBOOTSTRAP_REQUIRED` is unchanged.
    * @param {number} [options.metadataRecoveryRebootstrapTriggerMs=300000] how long metadata must
@@ -1156,8 +1161,13 @@ module.exports = class BrokerPool {
    * resolves with the first that connects. A broker that fails to connect is logged and skipped,
    * whatever the failure, except one that `stopsThePass`: a rejected credential or a failed token
    * provider is this client's, and `REBOOTSTRAP_REQUIRED` is the whole client's, not one broker's,
-   * so either ends the attempt with that error (the 129 has already started its rebootstrap). A
-   * broker another caller connected meanwhile is returned as it is.
+   * so either ends the loop. A credentials failure ends the attempt with that error. The 129 has
+   * already run its rebootstrap (`Broker#connect` awaits it before it throws): when that rebootstrap
+   * succeeded and left the table empty, the same attempt goes on to the new bootstrap broker, as the
+   * Java client does; a Metadata image published meanwhile ends the attempt retriably, for the next
+   * one to use; a rebootstrap that was skipped or failed ends it with the 129. A 129 from the
+   * bootstrap broker itself ends the attempt (`connectBootstrap`), so an attempt goes on at most
+   * once. A broker another caller connected meanwhile is returned as it is.
    *
    * When every broker failed, the attempt ends with one failure that does not depend on the
    * shuffle (`chooseFailure`). Each skipped broker is logged at warn and that failure at error.
@@ -1179,6 +1189,8 @@ module.exports = class BrokerPool {
    * @param {number} attempt.retryTime
    * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
    * @throws {Error} the chosen failure, or a failed rebootstrap, when it is retriable
+   * @throws {KafkaJSConnectionError} retriable, when a Metadata image refilled the table during the
+   *   rebootstrap a 129 ran
    */
   async connectOrdinary(bail, attempt) {
     const { fence, guard, preDialGuard, preDialCancel, retryCount, retryTime } = attempt
@@ -1208,9 +1220,9 @@ module.exports = class BrokerPool {
         const failed = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        const ends = stopsThePass(failed)
+        const ends = stopsThePass(failed, this.metadataRecoveryStrategy)
         try {
-          this.logger[ends ? 'error' : 'warn'](
+          this.logger[ends && !this.hasRecovered(failed) ? 'error' : 'warn'](
             `Failed to connect to a known broker: ${describeThrown(failed)}`,
             { nodeId, retryCount, retryTime }
           )
@@ -1222,7 +1234,13 @@ module.exports = class BrokerPool {
         failures.push({ nodeId, failure: failed })
       }
     }
-    if (stoppingFailure) return this.settleFailure(bail, stoppingFailure)
+    if (stoppingFailure) {
+      if (!this.hasRecovered(stoppingFailure)) return this.settleFailure(bail, stoppingFailure)
+      if (keys(this.brokers).length > 0) {
+        throw new KafkaJSConnectionError('Broker discovery was overtaken by a rebootstrap')
+      }
+      return this.connectBootstrap(bail, attempt)
+    }
 
     const connected = this.connectedBroker()
     if (connected && (connected !== this.seedBroker || keys(this.brokers).length === 0)) {
@@ -1281,6 +1299,20 @@ module.exports = class BrokerPool {
       .map(({ failure }) => failure)
     const retriable = ordered.filter((failure) => describeThrown(failure, 'retriable') === 'true')
     return retriable.find(isConnectionFailure) ?? retriable[0] ?? ordered[0]
+  }
+
+  /**
+   * Whether `error` carries a `REBOOTSTRAP_REQUIRED` answer whose rebootstrap ran and succeeded
+   * (`onApiVersionsFailure` records only a successful one).
+   * @private
+   * @param {Error} error
+   * @returns {boolean}
+   */
+  hasRecovered(error) {
+    return causeChainHas(
+      error,
+      (link) => link.type === 'REBOOTSTRAP_REQUIRED' && this.recoveredFailures.has(link)
+    )
   }
 
   /**
@@ -1408,6 +1440,10 @@ module.exports = class BrokerPool {
    * not once per retrier iteration - this is what lets a `findConnectedBroker()` throw (nothing
    * reachable at all) start trigger (a)'s clock, and what lets trigger (b)'s `REBOOTSTRAP_REQUIRED`
    * (raised by `bail()` with the raw error) reach `onMetadataFailure` after the retrier settles.
+   * Once the rebootstrap that a 129 answer to this call's own request started has succeeded, the
+   * call rejects as overtaken (retriable), so the caller's retry asks the rebuilt cluster; the 129
+   * is thrown as it is when no rebootstrap followed (`'none'`, say). A 129 that ended discovery is
+   * thrown as it is.
    *
    * @public
    * @param {Array<String>} topics
@@ -1511,6 +1547,7 @@ module.exports = class BrokerPool {
           }
         : null
     let dispatched = false
+    let requestFailure = null
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
         if (!applicable()) return
@@ -1595,6 +1632,7 @@ module.exports = class BrokerPool {
             throw e
           }
 
+          requestFailure = e
           bail(e)
         }
       })
@@ -1610,11 +1648,13 @@ module.exports = class BrokerPool {
       if (guard?.()) throw e
       if (this.disconnects !== disconnects) return
       if (this.recoveries !== recoveries) {
-        throw this.recoveredFailures.has(e) ? e : this.overtaken()
+        throw this.recoveredFailures.has(e) && e !== requestFailure ? e : this.overtaken()
       }
       if (!applicable()) return
       if (!fence?.closed) await this.onMetadataFailure(e, { fence })
-      throw e
+      const recovered =
+        e === requestFailure && e.type === 'REBOOTSTRAP_REQUIRED' && this.recoveries !== recoveries
+      throw recovered ? this.overtaken() : e
     }
   }
 
