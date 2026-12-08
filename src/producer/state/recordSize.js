@@ -41,8 +41,6 @@ const sharedBufferLength = Object.getOwnPropertyDescriptor(
   SharedArrayBuffer.prototype,
   'byteLength'
 ).get
-/** Fixed-length Buffer views created by this module, never rewrapped on a later pass. */
-const OWNED_BUFFERS = new WeakSet()
 
 /**
  * Whether `value` is a genuine `Buffer` backed by `Uint8Array` internal slots, rather than a
@@ -100,39 +98,31 @@ const detachedBuffer = () => {
   return view
 }
 
-/** Permanently detached sentinel replacing unowned views already unreadable at capture or join. */
+/** Permanently detached sentinel replacing views already unreadable at capture or join. */
 const REVOKED_BUFFER = detachedBuffer()
-OWNED_BUFFERS.add(REVOKED_BUFFER)
 
 /**
- * Captures the extent of a genuine Buffer in a library-owned fixed view without reading own
- * properties of the view or its backing store. An already owned view is returned as-is so its
- * captured extent survives a transient shrink; an object without typed-array internal slots is
- * returned untouched so intrinsic sizing rejects it before admission; an unowned genuine view
- * whose store is already detached or out of bounds is replaced with a permanently detached
- * sentinel so a later regrow cannot expose uncharged bytes.
+ * Captures the extent of a genuine Buffer in a fresh library-owned fixed view without reading own
+ * properties of the view or its backing store. An object without typed-array internal slots is
+ * returned untouched so intrinsic sizing rejects it before admission; a genuine view whose store
+ * is already detached or out of bounds is replaced with a permanently detached sentinel so a later
+ * regrow cannot expose uncharged bytes. Nothing remembers the views it makes: a record's Buffers
+ * are captured once, and a record whose Buffers were captured is never passed here again (see
+ * `batchRecord` in the accumulator), so its views keep their extent through a transient shrink.
  * @param {Buffer} view
  * @returns {Buffer}
  */
 const ownedBuffer = (view) => {
-  if (OWNED_BUFFERS.has(view)) {
-    return view
-  }
   if (!isGenuineBuffer(view)) {
     return view
   }
-  if (!isReadableView(view)) {
-    return REVOKED_BUFFER
-  }
-  const copy = fixedView(view)
-  OWNED_BUFFERS.add(copy)
-  return copy
+  return isReadableView(view) ? fixedView(view) : REVOKED_BUFFER
 }
 
 /**
- * Creates a fresh, unbranded Buffer view over the same bytes for user-facing callbacks such as a
- * custom partitioner, so no view in `OWNED_BUFFERS` ever escapes the producer. Returns a fresh
- * detached Buffer when `view` is currently detached or out of bounds.
+ * Creates a fresh Buffer view over the same bytes for user-facing callbacks such as a custom
+ * partitioner, so neither a view the producer keeps nor the shared revoked sentinel ever escapes
+ * the producer. Returns a fresh detached Buffer when `view` is currently detached or out of bounds.
  * @param {Buffer} view
  * @returns {Buffer}
  */
@@ -455,9 +445,7 @@ class SendCopy {
         throw new KafkaJSNonRetriableError('A Buffer changed size while its send was being read')
       }
       store.set(view, offset)
-      const slice = store.subarray(offset, offset + length)
-      OWNED_BUFFERS.add(slice)
-      slots[i][slots[i + 1]] = slice
+      slots[i][slots[i + 1]] = store.subarray(offset, offset + length)
       offset += length
     }
   }
