@@ -442,7 +442,7 @@ transaction in a way its error decides.
   leaves the producer unusable. Under transaction version 1 an abort bumps the producer epoch
   (KIP-360) when the transaction was abort-only, as the Java client does, or when it cancelled a
   batch that had already been sent once; under either version it does so when its own `EndTxn`
-  failed. A send refused at the call, before any record was queued — for its own arguments (an
+  failed. A send refused before any record was queued — for its own arguments (an
   empty topic, a message without a value, a record that cannot be encoded, a `Buffer` already
   transferred) or by a custom partitioner that threw (whatever it threw, a KafkaJS error class
   included, also when the send ran out of retries or of its delivery deadline while the
