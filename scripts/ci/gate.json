@@ -22318,6 +22318,7 @@
         "testHelpers/__tests__/e2eEvidence.spec.js \u203a the run of a live scenario is refused, and nothing is written, when the broker is not the version the lane asked for",
         "testHelpers/__tests__/e2eEvidence.spec.js \u203a wireVersionsOf is empty for a client that sent nothing, and keeps a version of 0",
         "testHelpers/__tests__/e2eEvidence.spec.js \u203a wireVersionsOf is the highest version each API was sent at",
+        "testHelpers/__tests__/exposedGc.spec.js \u203a testHelpers > exposedGc returns a full collection and leaves no gc global to contexts made afterwards",
         "testHelpers/__tests__/fakeSocket.spec.js \u203a createFakeSocketFactory accepts end() and unref() as the product calls them, and does nothing with them",
         "testHelpers/__tests__/fakeSocket.spec.js \u203a createFakeSocketFactory deliver completes the active data emit and drops later chunks after destroy",
         "testHelpers/__tests__/fakeSocket.spec.js \u203a createFakeSocketFactory destroy a second destroy emits nothing more",

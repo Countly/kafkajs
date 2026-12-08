@@ -1,8 +1,8 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const vm = require('node:vm')
 const v8 = require('node:v8')
+const { exposedGc } = require('../../../../testHelpers/exposedGc')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 const {
@@ -538,8 +538,7 @@ test('diagnostic pending-window capacity is distinct from the frozen acceptance 
 test.each(['producer', 'consumer', 'admin', 'shareConsumer', 'collector'])(
   'weak observer detects a flat first-use backing store held by %s and genuine release',
   async (kind) => {
-    v8.setFlagsFromString('--expose-gc')
-    const gc = vm.runInNewContext('gc')
+    const gc = exposedGc()
     const weak = new WeakOwners()
     const persistent =
       kind === 'collector'
@@ -699,8 +698,7 @@ test('reserves weak scalar history before issuance and fails before exceeding it
 })
 
 test('archives dead weak observations as scalars while continuing to detect a held target', async () => {
-  v8.setFlagsFromString('--expose-gc')
-  const gc = vm.runInNewContext('gc')
+  const gc = exposedGc()
   const weak = new WeakOwners(8)
   const held = {}
   weak.issue(held, 'held')

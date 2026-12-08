@@ -2,9 +2,9 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { EventEmitter } = require('events')
-const v8 = require('v8')
 const vm = require('vm')
 const { createResourceProbe, compareSnapshots, ResourceRoles } = require('../resourceProbe')
+const { exposedGc } = require('../exposedGc')
 const { createFakeSocketFactory, socketCounts } = require('../fakeSocket')
 const {
   ARMS,
@@ -23,11 +23,8 @@ const {
   validateResourceArtifacts,
 } = require('../../scripts/e2e/telemetry/resourceArtifact')
 
-/** A real full collection, without starting node with --expose-gc (the flag stays set for this process). */
-const realGc = () => {
-  v8.setFlagsFromString('--expose-gc')
-  return vm.runInNewContext('gc')
-}
+/** A real full collection, without starting node with --expose-gc. */
+const realGc = exposedGc
 
 describe('createResourceProbe', () => {
   test('reports only what it was given a source for', async () => {

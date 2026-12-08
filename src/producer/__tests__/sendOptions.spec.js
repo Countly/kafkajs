@@ -1,7 +1,6 @@
 /* eslint-disable no-new-wrappers -- boxed primitives are inputs under test */
-const v8 = require('v8')
-const vm = require('vm')
 const { Kafka, CompressionTypes, CompressionCodecs } = require('../../../index')
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const {
   KafkaJSApplicationRecoverableError,
   KafkaJSBrokerNotFound,
@@ -4712,8 +4711,7 @@ describe('Producer > send options', () => {
     test.each(PATHS)(
       'on %s releases expired batches and producer for collection while a compressor promise stays rooted',
       async (_, options) => {
-        v8.setFlagsFromString('--expose-gc')
-        const gc = vm.runInNewContext('gc')
+        const gc = exposedGc()
         jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
         const neverSettling = new Promise(() => {})
         let compressCalls = 0
