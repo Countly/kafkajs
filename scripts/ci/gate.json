@@ -5840,7 +5840,7 @@
         "src/cluster/__tests__/setupStateSurvivesRebuild.spec.js \u203a retains new failure state on the bootstrap broker built after a disconnect",
         "src/cluster/__tests__/setupStateOwnership.spec.js \u203a Cluster > setup state ownership a departed ordinary address keeps its backoff, and a coordinator at that address waits for it",
         "src/cluster/__tests__/setupStateOwnership.spec.js \u203a Cluster > setup state ownership after an image whose brokers are all unconnected, connect warms an ordinary broker and opens no bootstrap socket",
-        "src/cluster/__tests__/setupStateOwnership.spec.js \u203a Cluster > setup state ownership telemetry candidates are connected ordinary brokers only, and an ordinary publication tells the telemetry owner",
+        "src/cluster/__tests__/setupStateOwnership.spec.js \u203a Cluster > setup state ownership telemetry candidates are the connected ordinary brokers, else the connected bootstrap address, and an ordinary publication tells the telemetry owner",
         "src/consumer/__tests__/absentTopicSubscribe.spec.js \u203a Consumer > an assigned topic the member subscribed to before it existed leaves a name that subscribe registered alone",
         "src/consumer/__tests__/absentTopicSubscribe.spec.js \u203a Consumer > an assigned topic the member subscribed to before it existed names the id at once, registers the target, and owns the partitions with no metadata age elapsing",
         "src/consumer/__tests__/absentTopicSubscribe.spec.js \u203a Consumer > an assigned topic the member subscribed to before it existed registers the target once, and not again after a later assignment change",

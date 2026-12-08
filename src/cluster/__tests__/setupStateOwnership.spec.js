@@ -125,14 +125,16 @@ describe('Cluster > setup state ownership', () => {
     expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
   })
 
-  test('telemetry candidates are connected ordinary brokers only, and an ordinary publication tells the telemetry owner', async () => {
+  test('telemetry candidates are the connected ordinary brokers, else the connected bootstrap address, and an ordinary publication tells the telemetry owner', async () => {
     const { cluster, state } = open()
     const pool = cluster.brokerPool
     const listener = jest.fn()
     pool.telemetryAdvertisementListener = listener
     await cluster.connect()
     expect(pool.seedBroker.isConnected()).toBe(true)
-    expect(pool.telemetryCandidates()).toEqual([])
+    expect(pool.telemetryCandidates().map(({ nodeId, port }) => [nodeId, port])).toEqual([
+      [null, 9092],
+    ])
     listener.mockClear()
 
     state.image = [row(1, 9092), row(2, 9093)]
