@@ -43,6 +43,18 @@ const refusalOf = (bytes, subject) => {
   return undefined
 }
 
+describe('Consumer > assignmentRows readSyncAssignment non-decoder failures', () => {
+  test('an error that is not a decoder truncation reaches the caller unchanged', () => {
+    const failure = new RangeError('buffer read failed')
+    const bytes = Buffer.from([0, 1, 0, 0, 0, 0])
+    bytes.readInt32BE = () => {
+      throw failure
+    }
+
+    expect(refusalOf(bytes)).toBe(failure)
+  })
+})
+
 describe('Consumer > assignmentRows decodeApplied', () => {
   let logger
 

@@ -295,3 +295,101 @@ describe('custom metric identity storage', () => {
     )
   })
 })
+
+describe('collector clock domain', () => {
+  const clockOf = (wall, mono) => ({ wallMs: () => wall, monotonicNs: () => mono })
+  const INVALID = 'Invalid telemetry metric configuration'
+
+  test('anchors its own clock when none is given', () => {
+    const metrics = new TelemetryMetrics({ kind: 'producer' })
+    const subscription = { revision: 1n, requestedMetrics: ['*'], deltaTemporality: true }
+    metrics.select(subscription)
+
+    const sample = metrics.snapshot(subscription)
+
+    expect(sample.points).toHaveLength(1)
+    expect(typeof sample.points[0].timeUnixNano).toBe('bigint')
+  })
+
+  test.each([
+    ['a negative wall clock', -1, 0n],
+    ['a fractional wall clock', 1.5, 0n],
+    ['a wall clock beyond the nanosecond range', Number.MAX_SAFE_INTEGER, 0n],
+    ['a monotonic clock that is not a bigint', 1000, 5],
+    ['a negative monotonic clock', 1000, -1n],
+  ])('refuses %s at construction', (_, wall, mono) => {
+    expect(() => new TelemetryMetrics({ kind: 'producer', clock: clockOf(wall, mono) })).toThrow(
+      INVALID
+    )
+  })
+
+  test.each([
+    ['not a bigint', 5],
+    ['negative', -1n],
+    ['beyond the nanosecond range', 1n << 64n],
+  ])('refuses a sample when the monotonic clock turns %s', (_, mono) => {
+    let now = 0n
+    const metrics = new TelemetryMetrics({
+      kind: 'producer',
+      clock: { wallMs: () => 1000, monotonicNs: () => now },
+    })
+    const subscription = { revision: 1n, requestedMetrics: ['*'], deltaTemporality: true }
+    metrics.select(subscription)
+    now = mono
+
+    expect(() => metrics.snapshot(subscription)).toThrow(INVALID)
+  })
+})
+
+describe('collector subscriptions and the pending sample', () => {
+  const INVALID = 'Invalid telemetry metric configuration'
+  const accepted = { revision: 1n, requestedMetrics: ['*'], deltaTemporality: true }
+
+  test.each([
+    ['a revision that is not a bigint', { ...accepted, revision: 1 }],
+    ['a temporality that is not a boolean', { ...accepted, deltaTemporality: 'yes' }],
+    ['selectors that are not an array', { ...accepted, requestedMetrics: '*' }],
+    ['more than 256 selectors', { ...accepted, requestedMetrics: new Array(257).fill('a') }],
+    ['a selector that is not a string', { ...accepted, requestedMetrics: [1] }],
+    ['a selector above 256 bytes', { ...accepted, requestedMetrics: ['a'.repeat(257)] }],
+    [
+      'selectors above 16384 bytes together',
+      { ...accepted, requestedMetrics: new Array(65).fill('a'.repeat(256)) },
+    ],
+  ])('refuses %s', (_, subscription) => {
+    const { metrics } = fixture()
+
+    expect(() => metrics.select(subscription)).toThrow(INVALID)
+  })
+
+  test('selecting the revision in use again keeps the pending sample', () => {
+    const { metrics, select } = fixture()
+    const subscription = select()
+    const sample = metrics.snapshot(subscription)
+
+    metrics.select(subscription)
+
+    expect(metrics.isCurrent(sample)).toBe(true)
+  })
+
+  test('selecting a new revision abandons the pending sample', () => {
+    const { metrics, select } = fixture()
+    const sample = metrics.snapshot(select())
+
+    const next = select()
+
+    expect(metrics.isCurrent(sample)).toBe(false)
+    expect(metrics.snapshot(next).points).toHaveLength(1)
+  })
+
+  test('retiring a node abandons the pending sample', () => {
+    const { metrics, select } = fixture()
+    const subscription = select()
+    const ref = metrics.bindNode({ nodeId: 4, endpoint: 'one:9092', endpointRevision: 1 })
+    const sample = metrics.snapshot(subscription)
+
+    metrics.retireNode(ref)
+
+    expect(metrics.isCurrent(sample)).toBe(false)
+  })
+})

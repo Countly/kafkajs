@@ -249,6 +249,24 @@ describe('Consumer > Batch', () => {
       expect(below.lastOffset()).toEqual('10')
     })
 
+    it('resolves nothing for a budget-deferred block with no record at or after the fetch offset', () => {
+      const held = { messages: [{ offset: '4' }], deferred: true }
+      const deferred = build('10', { ...held, nextBatchOffset: '8' })
+      const advancing = build('10', { ...held, nextBatchOffset: '12' })
+      const control = build(0, {
+        messages: [{ offset: '0', isControlRecord: true }],
+        nextBatchOffset: '1',
+        deferred: true,
+      })
+
+      expect(deferred.isEmpty()).toEqual(true)
+      expect(deferred.isEmptyDueToFiltering()).toEqual(false)
+      expect(advancing.isEmptyDueToFiltering()).toEqual(true)
+      expect(advancing.lastOffset()).toEqual('11')
+      expect(control.isEmptyDueToFiltering()).toEqual(true)
+      expect(control.lastOffset()).toEqual('0')
+    })
+
     it('gives no header progress when the header end would pass int64', async () => {
       const header = recordBatchBytes({ baseOffset: 9223372036854775807n })
       const decoded = await decodeMessages(

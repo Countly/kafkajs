@@ -354,11 +354,8 @@ const SCENARIOS = [
   },
   {
     name: 'REQUEST_QUEUE_SIZE',
-    count: 2,
-    expected: () => [
-      { broker: NODE, clientId: CLIENT, queueSize: 0 },
-      { broker: NODE, clientId: CLIENT, queueSize: 0 },
-    ],
+    count: 1,
+    expected: () => [{ broker: NODE, clientId: CLIENT, queueSize: 0 }],
     drive: async ({ h }) => {
       await h.consumer.connect()
       await h.consumer.disconnect()

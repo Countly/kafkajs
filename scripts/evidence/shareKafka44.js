@@ -11,6 +11,7 @@ const SCENARIOS = Object.freeze({
     'dlq-release-metadata',
     'dlq-release-copy',
   ],
+  'share-budget': ['share-budget'],
 })
 
 /** @param {object[]} wire Raw body hex and same-socket exchange metadata. @returns {object[]} Independently decoded requests and answers. @throws {Error} Malformed bytes. */
@@ -278,6 +279,68 @@ const assertScenario = (scenario, proof, raw) => {
         twice ? [2, 1] : [1]
       )
     }
+    assert.deepEqual(proof.crashes, [])
+  } else if (scenario === 'share-budget') {
+    const offsetsOf = (offsets) => [...offsets].sort((a, b) => Number(a) - Number(b))
+    const acquiredBy = (label) =>
+      wire
+        .filter(({ apiKey, answer, label: from }) => apiKey === 78 && from === label && answer)
+        .flatMap(({ answer }) => answer.responses)
+        .filter(({ topicId }) => topicId === proof.topicId)
+        .flatMap(({ partitions }) => partitions)
+        .filter(({ partitionIndex, errorCode }) => partitionIndex === 0 && errorCode === 0)
+        .flatMap(({ acquiredRecords }) => acquiredRecords)
+        .flatMap(({ firstOffset, lastOffset, deliveryCount }) =>
+          Array.from({ length: Number(BigInt(lastOffset) - BigInt(firstOffset)) + 1 }, (_, n) => ({
+            offset: String(BigInt(firstOffset) + BigInt(n)),
+            deliveryCount,
+          }))
+        )
+    const closing = ({ request }) => request.shareSessionEpoch === -1
+    const ordinary = decisions(
+      wire.filter((entry) => !closing(entry)),
+      proof.topicId,
+      0
+    )
+    const final = decisions(member.filter(closing), proof.topicId, 0)
+    const released = offsetsOf(final.filter(({ type }) => type === 2).map(({ offset }) => offset))
+    const first = acquiredBy('member')
+    const second = acquiredBy('second')
+    assert(released.length > 0, 'the stopped member released nothing')
+    assert.deepEqual(
+      ordinary.filter(({ type }) => type !== 1),
+      [],
+      'a release or reject left outside the final acknowledgement'
+    )
+    assert(final.every(({ type }) => type === 1 || type === 2))
+    assert.deepEqual(
+      first.filter(({ deliveryCount }) => deliveryCount !== 1),
+      []
+    )
+    assert.equal(new Set(first.map(({ offset }) => offset)).size, first.length)
+    assert.deepEqual(
+      second.filter(({ deliveryCount }) => deliveryCount !== 1 && deliveryCount !== 2),
+      []
+    )
+    assert.deepEqual(
+      offsetsOf(
+        second.filter(({ deliveryCount }) => deliveryCount === 2).map(({ offset }) => offset)
+      ),
+      released
+    )
+    assert.deepEqual(offsetsOf(proof.released), released)
+    assert.deepEqual(
+      offsetsOf([...proof.first, ...proof.second].map(({ offset }) => offset)),
+      Array.from({ length: proof.records }, (_, n) => String(n))
+    )
+    assert.deepEqual(
+      offsetsOf(
+        proof.second.filter(({ deliveryCount }) => deliveryCount === 2).map(({ offset }) => offset)
+      ),
+      released
+    )
+    assert(proof.collected > 0 && proof.uncollected === 0, 'a decoded part was still held')
+    assert(proof.maxRetained <= proof.budget, 'the loops held more than one budget')
     assert.deepEqual(proof.crashes, [])
   } else throw new Error(`Unknown share scenario ${scenario}`)
 }

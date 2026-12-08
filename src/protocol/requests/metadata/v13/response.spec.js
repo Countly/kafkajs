@@ -1,3 +1,4 @@
+const Encoder = require('../../../encoder')
 const { decode, parse } = require('./response')
 
 describe('Protocol > Requests > Metadata > v13', () => {
@@ -50,6 +51,60 @@ describe('Protocol > Requests > Metadata > v13', () => {
       type: 'REBOOTSTRAP_REQUIRED',
       code: 129,
       retriable: false,
+    })
+  })
+
+  test('reads a null brokers array and a null topics array as empty lists', async () => {
+    const { buffer } = new Encoder()
+      .writeInt32(0)
+      .writeUVarIntArray(null)
+      .writeUVarIntString(null)
+      .writeInt32(-1)
+      .writeUVarIntArray(null)
+      .writeInt16(0)
+      .writeTaggedFields()
+
+    const data = await decode(buffer)
+
+    expect(data.brokers).toEqual([])
+    expect(data.topicMetadata).toEqual([])
+  })
+
+  test('reads a null partitions array and null replica arrays as empty lists', async () => {
+    const partition = new Encoder()
+      .writeInt16(0)
+      .writeInt32(0)
+      .writeInt32(1)
+      .writeInt32(5)
+      .writeUVarIntArray(null)
+      .writeUVarIntArray(null)
+      .writeUVarIntArray(null)
+      .writeTaggedFields()
+    const topic = (name, partitions) =>
+      new Encoder()
+        .writeInt16(0)
+        .writeUVarIntString(name)
+        .writeUuid(null)
+        .writeBoolean(false)
+        .writeUVarIntArray(partitions)
+        .writeInt32(0)
+        .writeTaggedFields()
+    const { buffer } = new Encoder()
+      .writeInt32(0)
+      .writeUVarIntArray([])
+      .writeUVarIntString('cluster')
+      .writeInt32(0)
+      .writeUVarIntArray([topic('without-partitions', null), topic('with-partition', [partition])])
+      .writeInt16(0)
+      .writeTaggedFields()
+
+    const data = await decode(buffer)
+
+    expect(data.topicMetadata[0].partitionMetadata).toEqual([])
+    expect(data.topicMetadata[1].partitionMetadata[0]).toMatchObject({
+      replicas: [],
+      isr: [],
+      offlineReplicas: [],
     })
   })
 

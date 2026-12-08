@@ -222,7 +222,8 @@ describe('Cluster > metadata cache wiring', () => {
     }
 
     await cluster.brokerPool.refreshMetadata(['test-topic'])
-    expect(order).toEqual(['buildAddressed', 'update'])
+    // One build per broker the image names (nodes 1 and 2), both before the cache wakes anyone.
+    expect(order).toEqual(['buildAddressed', 'buildAddressed', 'update'])
   })
 
   test('update() runs with no await between it and the metadata assignment', () => {

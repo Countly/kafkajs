@@ -2,6 +2,11 @@ const {
   batch,
   record,
 } = require('../../../protocol/requests/fetch/__tests__/fixtures/recordBatchBytes')
+const {
+  compressedBatch,
+} = require('../../../protocol/message/compression/fixtures/compressedBatch')
+const { gzipSync, gunzipSync } = require('zlib')
+const { Codecs, Types } = require('../../../protocol/message/compression')
 const { Schedule } = require('../../../../testHelpers/schedule')
 const {
   A,
@@ -20,6 +25,7 @@ const {
 } = require('../../../../testHelpers/shareHarness')
 const { ConsumerOperation } = require('../../groupProtocol/interface')
 const { requests } = require('../../../protocol/requests')
+const apiKeys = require('../../../protocol/requests/apiKeys')
 const {
   KafkaJSError,
   KafkaJSInvariantViolation,
@@ -31,6 +37,7 @@ const { ShareSession } = require('../shareSession')
 const { ShareFetchLoop } = require('../shareFetchLoop')
 const { ShareAckLedger } = require('../shareAckLedger')
 const { ShareRecordWalk } = require('../shareRecordWalk')
+const { ExpansionBudget } = require('../../../protocol/message/compression/expansionBudget')
 
 /** @param {object} [options] Planner overrides. @returns {object} A planner with no transport and a fixed clock. */
 const planner = (options = {}) => {
@@ -387,11 +394,18 @@ describe('share node socket integration', () => {
 
     m.loop.wanted = () => [A0]
     h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a', 'b'])])])
+    let delivered
+    const omitted = m.loop.dispatch
+    m.loop.dispatch = async (rows) => {
+      delivered = rows[0].walk.deliver.records.map(({ offset }) => offset)
+      return omitted(rows)
+    }
     const result = await m.loop.poll()
     expect(fetchFrames(h).map(({ fields }) => fields.shareSessionEpoch)).toEqual([0])
     expect(result.reply).toHaveLength(1)
     const [row] = result.reply
-    expect(row.walk.deliver.records.map(({ offset }) => offset)).toEqual(['10', '11'])
+    expect(delivered).toEqual(['10', '11'])
+    expect(row.walk.deliver.records).toEqual([])
     expect(row.pendingHandlers).toBe(false)
     expect(row.ledger.size).toBe(2)
     expect(m.session.epoch).toBe(1)
@@ -443,6 +457,31 @@ describe('share node socket integration', () => {
       release.resolve()
       await polling
     }
+  })
+
+  test('a data socket lost between the answer and its handlers skips the handlers and drops the decoded records', async () => {
+    h = await harness()
+    const [m] = h.members
+    m.want = [A0]
+    h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a', 'b'])])])
+    let decoded
+    const handlers = jest.fn((cohorts) => m.loop.dispatchCohorts(cohorts))
+
+    const result = await m.loop.round(async (open) => {
+      const answer = await m.loop.exchange({ apiKey: apiKeys.ShareFetch, kind: 'fetch' }, open)
+      decoded = answer.reply.map((row) => row.walk.deliver.records.length)
+      await m.session.binding.connection.disconnect()
+      return answer
+    }, handlers)
+
+    expect(decoded).toEqual([2])
+    expect(handlers).not.toHaveBeenCalled()
+    expect(m.handled).toEqual([])
+    expect(result.reply).toHaveLength(1)
+    const [row] = result.reply
+    expect(row.dispatched).toBe(false)
+    expect(row.walk.deliver.records).toEqual([])
+    expect(row.walk.deliver.deliveryCounts).toHaveLength(0)
   })
 
   test('a fatal broker reply still rejects when the fatal observer is omitted', async () => {
@@ -1776,6 +1815,7 @@ describe('share node socket integration', () => {
       }
       m.dispatch = async (rows) => {
         captured.row = rows[0]
+        captured.deliveryCount = rows[0].walk.deliver.deliveryCounts[0]
         captured.renewal = settled(
           m.loop.acknowledge({ renew: [{ cohort: rows[0], offsets: ['10'] }] })
         )
@@ -1799,7 +1839,7 @@ describe('share node socket integration', () => {
       expect((await captured.renewal).value).toMatchObject({ lockDuration: 20000 })
       expect(m.results.filter((outcome) => outcome.type === 'accept')).toEqual([])
       expect(captured.needsFlush).toBe(false)
-      expect(captured.row.walk.deliver.deliveryCounts[0]).toBe(1)
+      expect(captured.deliveryCount).toBe(1)
       await next
       expect(prepare).toHaveBeenCalledTimes(2)
       expect(fetchFrames(h)[1].fields).toMatchObject({ shareSessionEpoch: 2 })
@@ -2453,9 +2493,11 @@ describe('share node socket integration', () => {
           ]),
         ])
         const walks = []
+        const values = []
         m.dispatch = async (rows) => {
           for (const row of rows) {
             walks.push(row.walk)
+            values.push(...row.walk.deliver.records.map(({ value }) => value.toString()))
             row.ledger.complete(
               row.walk.deliver.records.map((message) => message.offset),
               'accept'
@@ -2464,7 +2506,7 @@ describe('share node socket integration', () => {
         }
         await m.loop.poll()
         expect(walks).toHaveLength(1)
-        expect(walks[0].deliver.records.map(({ value }) => value.toString())).toEqual(['p', 'q'])
+        expect(values).toEqual(['p', 'q'])
         expect(walks[0].reject).toEqual([])
         expect(walks[0].release).toEqual([
           expect.objectContaining({ firstOffset: '102', lastOffset: '1000099' }),
@@ -2502,6 +2544,441 @@ describe('share node socket integration', () => {
       expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
         batchOf(0, 0, 0),
       ])
+    })
+  })
+
+  describe('an answer decoded in parts', () => {
+    // One 600-byte record per gzip batch; a part's budget fits one batch and half of another.
+    const BODY = record({ key: 'k', value: 'x'.repeat(600) }).length
+    const BUDGET = BODY + Math.floor(BODY / 2)
+    const LAPSED = 'Share fetch records lost their acquisition lock before they were decoded'
+
+    /**
+     * @param {number} count Batches, at offsets 0 to count - 1.
+     * @returns {Promise<string>} One records block of single-record gzip batches, in hex.
+     */
+    const gzipBlock = async (count) => {
+      const batches = []
+      for (let offset = 0; offset < count; offset++)
+        batches.push(
+          await compressedBatch({
+            codec: 'gzip',
+            records: 1,
+            baseOffset: BigInt(offset),
+            body: gzipSync(record({ key: 'k', value: 'x'.repeat(600) })),
+          })
+        )
+      return Buffer.concat(batches).toString('hex')
+    }
+
+    /**
+     * @param {object} [loop] More loop options.
+     * @returns {Promise<{m: object, log: object}>} A member wanting A0 whose answer is three
+     *   batches acquired as offsets 0 to 2, so each part decodes one batch.
+     */
+    const cutAnswer = async (loop = {}) => {
+      const log = keepLog()
+      h = await harness({ loop: { maxDecompressedBatchBytes: BUDGET, logger: log, ...loop } })
+      const [m] = h.members
+      m.want = [A0]
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 2)], records: await gzipBlock(3) }),
+        ]),
+      ])
+      return { m, log }
+    }
+
+    /**
+     * @param {object} m A member.
+     * @returns {Array<Array<string>>} Every settled outcome as [first, last, type, failure reason].
+     */
+    const outcomesOf = (m) =>
+      m.results.map(({ firstOffset, lastOffset, type, error }) => [
+        firstOffset,
+        lastOffset,
+        type,
+        error?.reason ?? null,
+      ])
+
+    test('lets go of each part before it decodes the next and fetches again only at the end', async () => {
+      const { m } = await cutAnswer()
+      const base = m.dispatch
+      const dispatched = []
+      const atDecode = []
+      m.dispatch = async (rows) => {
+        dispatched.push(...rows)
+        expect(fetchFrames(h)).toHaveLength(1)
+        await base(rows)
+      }
+      const decodePart = ShareFetchLoop.prototype.decodePart
+      jest.spyOn(ShareFetchLoop.prototype, 'decodePart').mockImplementation(function () {
+        atDecode.push(dispatched.map((row) => row.walk.deliver.records.length))
+        return decodePart.call(this)
+      })
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1', '2'])
+      expect(atDecode).toEqual([[0], [0, 0]])
+      expect(dispatched.map((row) => row.walk.deliver.records.length)).toEqual([0, 0, 0])
+      expect(m.loop.remainder).toBeNull()
+      await m.loop.poll()
+      expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
+        batchOf(0, 0, 1),
+        batchOf(1, 1, 1),
+        batchOf(2, 2, 1),
+      ])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', null],
+        ['1', '1', 'accept', null],
+        ['2', '2', 'accept', null],
+      ])
+    })
+
+    test('drops a part whose lock lapsed before it was decoded, with one warning and no acknowledgement', async () => {
+      const { m, log } = await cutAnswer()
+      const base = m.dispatch
+      m.dispatch = async (rows) => {
+        await base(rows)
+        h.clock.time += 15000
+      }
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(log.lines.filter(({ level }) => level === 'warn')).toEqual([
+        {
+          level: 'warn',
+          message: LAPSED,
+          partitions: [{ topic: 'topic-a', partition: 0, firstOffset: '1', lastOffset: '2' }],
+        },
+      ])
+      expect(m.loop.remainder).toBeNull()
+      await m.loop.poll()
+      expect(fetchFrames(h)[1].fields.topics[0].partitions[0].acknowledgementBatches).toEqual([
+        batchOf(0, 0, 1),
+      ])
+      expect(outcomesOf(m)).toEqual([['0', '0', 'accept', null]])
+    })
+
+    test('releases the undecoded tail of a partition revoked during a part, as unstarted records', async () => {
+      const { m, log } = await cutAnswer()
+      m.want = [A0, A1]
+      const base = m.dispatch
+      m.dispatch = async (rows) => {
+        await base(rows)
+        m.want = [A1]
+      }
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(m.loop.remainder).toBeNull()
+      await m.loop.poll()
+      const [, second] = fetchFrames(h)
+      expect(
+        second.fields.topics[0].partitions.find(({ partitionIndex }) => partitionIndex === 0)
+          .acknowledgementBatches
+      ).toEqual([batchOf(0, 0, 1), batchOf(1, 2, 2)])
+      expect(second.fields.forgottenTopicsData).toEqual([{ topicId: A, partitions: [0] }])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', null],
+        ['1', '2', 'release', null],
+      ])
+      expect(log.lines.filter(({ level }) => level === 'warn')).toEqual([])
+    })
+
+    test('forgets the undecoded tail on a session reset without acknowledging it', async () => {
+      const { m } = await cutAnswer()
+      const base = m.dispatch
+      m.dispatch = async (rows) => {
+        await base(rows)
+        m.session.reset('session-not-found')
+      }
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(m.loop.remainder).toBeNull()
+      expect(m.loop.cohorts.size).toBe(0)
+      expect(m.resets.map(({ reason }) => reason)).toEqual(['session-not-found'])
+      expect(outcomesOf(m)).toEqual([['0', '0', 'accept', 'session-lost']])
+    })
+
+    test('lets go of a part whose handlers threw and releases the rest of the answer', async () => {
+      const { m } = await cutAnswer()
+      const dispatched = []
+      m.dispatch = async (rows) => {
+        dispatched.push(...rows)
+        expect(rows[0].walk.deliver.records).toHaveLength(1)
+        throw new Error('handler failed')
+      }
+      await expect(m.loop.poll()).rejects.toThrow('handler failed')
+      expect(dispatched).toHaveLength(1)
+      expect(dispatched[0].walk.deliver.records).toEqual([])
+      expect(m.loop.remainder).toBeNull()
+    })
+
+    test('lets go of the acquisitions a part registered before a later decode failed', async () => {
+      const m = await twoCutPartitions()
+      const walk = ShareRecordWalk.walk
+      let calls = 0
+      jest.spyOn(ShareRecordWalk, 'walk').mockImplementation((...args) => {
+        if (++calls === 4) throw new Error('walk failed')
+        return walk.apply(ShareRecordWalk, args)
+      })
+      await expect(m.loop.poll()).rejects.toThrow('walk failed')
+      const rows = [...m.loop.cohorts.values()].flat()
+      expect(rows.length).toBeGreaterThan(0)
+      for (const row of rows) expect(row.walk.deliver.records).toEqual([])
+    })
+
+    /**
+     * @returns {Promise<{m: object, row: object}>} A member holding one registered acquisition
+     *   with a decoded record that no handler has seen.
+     */
+    const undelivered = async () => {
+      h = await harness()
+      const [m] = h.members
+      const row = inject(h, m, A, 0, 10, 'x', { decide: false })
+      expect(row.walk.deliver.records).toHaveLength(1)
+      return { m, row }
+    }
+
+    test('lets go of the decoded record of an acquisition released without a handler', async () => {
+      const { m, row } = await undelivered()
+      m.loop.releaseUndelivered(row)
+      expect(row.walk.deliver.records).toEqual([])
+      expect(row.pendingHandlers).toBe(false)
+      expect(row.ledger.offsets).toEqual(['10'])
+    })
+
+    test('keeps the decoded record of an acquisition whose dispatch still walks it', async () => {
+      const { m, row } = await undelivered()
+      row.dispatched = true
+      m.loop.releaseUndelivered(row)
+      expect(row.walk.deliver.records).toHaveLength(1)
+    })
+
+    test.each([
+      ['reset', { reset: true }],
+      ['closed', { closed: true }],
+    ])('lets go of the records of a %s round whose handlers never run', async (_, kind) => {
+      const { m, row } = await undelivered()
+      const handlers = jest.fn()
+      await m.loop.round(
+        async () => ({ reply: [row], empty: false, sentAt: 0, answeredAt: 0, ...kind }),
+        handlers
+      )
+      expect(handlers).not.toHaveBeenCalled()
+      expect(row.walk.deliver.records).toEqual([])
+    })
+
+    test('lets go of the records of a round whose handlers failed', async () => {
+      const { m, row } = await undelivered()
+      const fetch = async () => ({ reply: [row], empty: false, sentAt: 0, answeredAt: 0 })
+      await expect(
+        m.loop.round(fetch, async () => {
+          throw new Error('handlers failed')
+        })
+      ).rejects.toThrow('handlers failed')
+      expect(row.walk.deliver.records).toEqual([])
+    })
+
+    /**
+     * @returns {Promise<object>} A member wanting A0 and A1 whose answer cuts both partitions:
+     *   A0 holds offsets 0 and 1, A1 holds offsets 0 to 2, one batch each. The first part decodes
+     *   only A0's first batch; the second part decodes A0's last batch and then reaches A1.
+     */
+    const twoCutPartitions = async () => {
+      const log = keepLog()
+      h = await harness({ loop: { maxDecompressedBatchBytes: BUDGET, logger: log } })
+      const [m] = h.members
+      m.want = [A0, A1]
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 1)], records: await gzipBlock(2) }),
+          part({ partition: 1, acquire: [acquired(0, 2)], records: await gzipBlock(3) }),
+        ]),
+      ])
+      return m
+    }
+
+    /**
+     * @param {(row: object) => void} between Runs once the part's first partition is registered
+     *   with its records and its tail is gone, so the part still has to decode the second one.
+     * @returns {void}
+     */
+    const afterFirstRegistration = (between) => {
+      const register = ShareFetchLoop.prototype.register
+      jest.spyOn(ShareFetchLoop.prototype, 'register').mockImplementation(function (...args) {
+        const row = register.apply(this, args)
+        if (row.walk.deliver.records.some(({ offset }) => offset === '1')) between(row)
+        return row
+      })
+    }
+
+    /**
+     * @param {object} m A member.
+     * @returns {object[]} The acquisitions its loop holds that still wait for a handler.
+     */
+    const waiting = (m) =>
+      [...m.loop.cohorts.values()].flat().filter(({ pendingHandlers }) => pendingHandlers)
+
+    test('hands over the partitions a part registered when the last other partition retires meanwhile', async () => {
+      const m = await twoCutPartitions()
+      afterFirstRegistration(() => m.loop.retireKey(`${A}:1`, 'session-lost'))
+
+      await m.loop.poll()
+
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1'])
+      expect(m.loop.remainder).toBeNull()
+      expect(waiting(m)).toEqual([])
+    })
+
+    test('releases the partitions a part registered when a later partition of the part fails to decode', async () => {
+      const m = await twoCutPartitions()
+      const walk = ShareRecordWalk.walk
+      let calls = 0
+      jest.spyOn(ShareRecordWalk, 'walk').mockImplementation((...args) => {
+        if (++calls === 4) throw new Error('walk failed')
+        return walk.apply(ShareRecordWalk, args)
+      })
+
+      await expect(m.loop.poll()).rejects.toThrow('walk failed')
+
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(waiting(m)).toEqual([])
+      expect(m.loop.remainder).toBeNull()
+    })
+
+    test('leaves a partition that retired meanwhile to its own outcome when a later partition of the part fails to decode', async () => {
+      const m = await twoCutPartitions()
+      const walk = ShareRecordWalk.walk
+      let calls = 0
+      jest.spyOn(ShareRecordWalk, 'walk').mockImplementation((...args) => {
+        if (++calls === 4) {
+          m.loop.retireKey(`${A}:0`, 'session-lost')
+          throw new Error('walk failed')
+        }
+        return walk.apply(ShareRecordWalk, args)
+      })
+
+      await expect(m.loop.poll()).rejects.toThrow('walk failed')
+
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', 'session-lost'],
+        ['1', '1', 'release', 'session-lost'],
+      ])
+      expect(waiting(m)).toEqual([])
+      expect(m.loop.remainder).toBeNull()
+    })
+
+    /**
+     * @param {object} m The member whose first handed-over part arms the hook.
+     * @param {() => void} hook Runs once, inside the first decompression after that part, so while
+     *   the next part decodes.
+     * @returns {void}
+     */
+    const duringNextDecode = (m, hook) => {
+      const base = m.dispatch
+      let state = 'idle'
+      m.dispatch = async (rows) => {
+        await base(rows)
+        if (state === 'idle') state = 'armed'
+      }
+      const decompress = ExpansionBudget.prototype.decompress
+      jest.spyOn(ExpansionBudget.prototype, 'decompress').mockImplementation(function (...args) {
+        if (state === 'armed') {
+          state = 'done'
+          hook()
+        }
+        return decompress.apply(this, args)
+      })
+    }
+
+    test('skips a tail whose partition retires while it decodes and hands over the other partition', async () => {
+      const m = await twoCutPartitions()
+      let retired = false
+      duringNextDecode(m, () => {
+        retired = true
+        m.loop.retireKey(`${A}:0`, 'session-lost')
+      })
+
+      await m.loop.poll()
+
+      expect(retired).toBe(true)
+      expect(m.handled.map(({ partition, offset }) => [partition, offset])).toEqual([
+        [0, '0'],
+        [1, '0'],
+        [1, '1'],
+        [1, '2'],
+      ])
+      expect(outcomesOf(m)).toEqual([['0', '0', 'accept', 'session-lost']])
+      expect(m.loop.cohorts.has(`${A}:0`)).toBe(false)
+      expect(m.loop.remainder).toBeNull()
+      expect(waiting(m)).toEqual([])
+    })
+
+    test('decodes nothing more once the node closes during a part, and its final releases the undecoded rest', async () => {
+      const { m } = await cutAnswer()
+      let closing = null
+      duringNextDecode(m, () => {
+        closing = m.loop.finishNode()
+      })
+      const walks = jest.spyOn(ShareRecordWalk, 'walk')
+
+      await settled(m.loop.poll())
+      await closing
+
+      expect(walks).toHaveBeenCalledTimes(1)
+      expect(m.handled.map(({ offset }) => offset)).toEqual(['0'])
+      expect(m.loop.remainder).toBeNull()
+      expect(fetchFrames(h)).toHaveLength(1)
+      const finals = frames(h.cluster, 79)
+      expect(finals.map(({ fields }) => fields.shareSessionEpoch)).toEqual([-1])
+      expect(finals[0].fields.topics).toEqual([
+        {
+          topicId: A,
+          partitions: [
+            { partitionIndex: 0, acknowledgementBatches: [batchOf(0, 0, 1), batchOf(1, 2, 2)] },
+          ],
+        },
+      ])
+      expect(outcomesOf(m)).toEqual([
+        ['0', '0', 'accept', null],
+        ['1', '2', 'release', null],
+      ])
+    })
+
+    describe('with a registered codec that throws its own error at the bound', () => {
+      const registered = Codecs[Types.GZIP]
+      afterEach(() => {
+        Codecs[Types.GZIP] = registered
+      })
+
+      test('defers the batch that does not fit, so no record is released for the budget', async () => {
+        Codecs[Types.GZIP] = () => ({
+          decompress: async (buffer, { maxOutputLength }) => {
+            const plain = gunzipSync(buffer)
+            if (plain.length > maxOutputLength) throw new Error('output too large')
+            return plain
+          },
+        })
+        const log = keepLog()
+        h = await harness({ loop: { maxDecompressedBatchBytes: BUDGET, logger: log } })
+        const [m] = h.members
+        m.want = [A0]
+        h.script('ShareFetch', [
+          fetchAnswer([
+            part({ partition: 0, acquire: [acquired(0, 1)], records: await gzipBlock(2) }),
+          ]),
+        ])
+
+        await m.loop.poll()
+        await m.loop.poll()
+
+        expect(m.handled.map(({ offset }) => offset)).toEqual(['0', '1'])
+        expect(outcomesOf(m)).toEqual([
+          ['0', '0', 'accept', null],
+          ['1', '1', 'accept', null],
+        ])
+        expect(log.lines.filter(({ level }) => level === 'error')).toEqual([])
+      })
     })
   })
 })

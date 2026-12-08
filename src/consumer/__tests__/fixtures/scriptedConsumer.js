@@ -251,10 +251,11 @@ const forget = () => {
  * heartbeat joins with topic-a/0 (or throws `initial()`), the next positive-epoch heartbeat after
  * `arm()` throws `fault()`, and later joins are answered `onZero` or epoch 2. A handler receives
  * the payload and `held`, which the run's teardown resolves.
- * @param {object} [options]
+ * @param {object} [options] `config` holds further consumer options
  * @returns {Promise<object>} the run, its trace and controls
  */
 async function start({
+  config,
   retry,
   logger,
   hook,
@@ -277,6 +278,7 @@ async function start({
   const built = buildConsumer({
     maxPollInterval: 4000,
     rebalanceTimeout: 3000,
+    ...config,
     ...(retry && { retry }),
     ...(logger && { logger }),
   })

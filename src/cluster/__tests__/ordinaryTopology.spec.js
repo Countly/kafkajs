@@ -1253,6 +1253,20 @@ describe('OrdinaryTopology', () => {
     expect(create).toHaveBeenCalledTimes(2)
   })
 
+  test('an image that names no broker detaches nothing and keeps the revision', () => {
+    const topology = new OrdinaryTopology()
+    topology.publish([row(1, 9092, 'a'), row(2, 9093)], create)
+    const table = { ...topology.brokers }
+    const { revision } = topology
+
+    expect(topology.publish([], create)).toEqual([])
+
+    expect(topology.brokers).toEqual(table)
+    expect(topology.rackOf(1)).toBe('a')
+    expect(topology.revision).toBe(revision)
+    expect(create).toHaveBeenCalledTimes(2)
+  })
+
   test('distinct keeps the first row of every id in image order', () => {
     expect(OrdinaryTopology.distinct([row(2, 9093), row(1, 9092), row(2, 9099)])).toEqual([
       row(2, 9093),

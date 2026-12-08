@@ -8,6 +8,7 @@ const {
 } = require('../message/compression')
 const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../constants')
 const { RECORD_CEILING_BYTES } = require('../recordBatch/v0/decoder')
+const { ExpansionBudgetExhausted } = require('../message/compression/expansionBudget')
 const {
   KafkaJSCorruptRecordError,
   KafkaJSPartialMessageError,
@@ -43,24 +44,37 @@ const {
  * @param {number} [options.maxDecompressedBatchBytes=1073741824] the output bound for each
  *   compressed message, forwarded as maxOutputLength to the codec; it also sets the record ceiling
  *   of each compressed message, `max(1, floor(bytes / 512))` inner messages
- * @returns {Promise<{ messages: object[], corruption?: { reason: string, offset: string,
- *   error: KafkaJSCorruptRecordError } }>} complete messages before any partial tail or corrupt
- *   message, in wire order, and `corruption` when a message was corrupt; absent otherwise
+ * @param {import('../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
+ *   the answer's decompression budget; a compressed message that does not fit it ends the set
+ *   like a partial tail and sets `deferred`
+ * @param {boolean} [options.keepRest=false] return `rest` with a deferred result
+ * @returns {Promise<{ messages: object[], deferred?: true, rest?: Buffer, corruption?: {
+ *   reason: string, offset: string, error: KafkaJSCorruptRecordError } }>} complete messages
+ *   before any partial tail, deferred or corrupt message, in wire order; `deferred` when the budget
+ *   ended the set, with `rest` under `keepRest`: the set's bytes from the message that did not fit
+ *   on (a view, not a copy), and `corruption` when a message was corrupt; each absent otherwise
  * @throws {KafkaJSNotImplemented} when the selected optional codec is unavailable
  */
 module.exports = async (
   primaryDecoder,
   size = null,
-  { checkCrcs = true, maxDecompressedBatchBytes = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = {}
+  {
+    checkCrcs = true,
+    maxDecompressedBatchBytes = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES,
+    expansion,
+    keepRest = false,
+  } = {}
 ) => {
   const messages = []
   const recordLimit = Math.max(1, Math.floor(maxDecompressedBatchBytes / RECORD_CEILING_BYTES))
   const messageSetSize = size || primaryDecoder.readInt32()
   const messageSetDecoder = primaryDecoder.slice(messageSetSize)
   let corruption
+  let rest = null
 
   while (messageSetDecoder.offset < messageSetSize) {
     let wrapper = null
+    const start = messageSetDecoder.offset
 
     try {
       const message = EntryDecoder(messageSetDecoder, checkCrcs)
@@ -68,12 +82,19 @@ module.exports = async (
 
       if (codec) {
         wrapper = message
-        const buffer = await decompressBounded(
-          codec,
-          message.attributes,
-          message.value,
-          maxDecompressedBatchBytes
-        )
+        const buffer = expansion
+          ? await expansion.decompress(
+              codec,
+              message.attributes,
+              message.value,
+              maxDecompressedBatchBytes
+            )
+          : await decompressBounded(
+              codec,
+              message.attributes,
+              message.value,
+              maxDecompressedBatchBytes
+            )
         // push(...entries) throws a RangeError above about 125 000 entries
         for (const entry of EntriesDecoder(new Decoder(buffer), message, recordLimit, checkCrcs)) {
           messages.push(entry)
@@ -85,6 +106,11 @@ module.exports = async (
       if (e.name === 'KafkaJSPartialMessageError') {
         // We tried to decode a partial message, it means that minBytes
         // is probably too low
+        break
+      }
+
+      if (e instanceof ExpansionBudgetExhausted) {
+        rest = messageSetDecoder.buffer.subarray(start)
         break
       }
 
@@ -106,7 +132,9 @@ module.exports = async (
   }
 
   primaryDecoder.forward(messageSetSize)
-  return corruption ? { messages, corruption } : { messages }
+  if (corruption) return { messages, corruption }
+  if (!rest) return { messages }
+  return keepRest ? { messages, deferred: true, rest } : { messages, deferred: true }
 }
 
 /**

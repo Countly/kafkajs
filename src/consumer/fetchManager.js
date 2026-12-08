@@ -188,7 +188,7 @@ const createFetchManager = ({
    * @returns {void}
    */
   const release = (nodeId, run) => {
-    if (runs.get(nodeId) === run) runs.delete(nodeId)
+    runs.delete(nodeId)
     if (run.retiring) onRetire?.(nodeId)
     logger.debug('Fetcher stopped', { nodeId })
     sync()

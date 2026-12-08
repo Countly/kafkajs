@@ -94,7 +94,10 @@ describe('Admin > all-topic metadata after a broker stops', () => {
             .requests()
             .slice(before)
             .map(({ node, api }) => ({ node, api }))
-        ).toEqual([{ node: 1, api: 'Metadata' }])
+        ).toEqual([
+          { node: 1, api: 'ApiVersions' },
+          { node: 1, api: 'Metadata' },
+        ])
         expect(wire.sockets().filter(({ endpoint }) => endpoint.host === 'node3')).toHaveLength(2)
         expect(oldSocket.destroyed).toBe(true)
       } finally {

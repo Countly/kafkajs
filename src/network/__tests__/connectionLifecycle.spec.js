@@ -5,13 +5,18 @@ const Broker = require('../../broker')
 const setupPool = require('../../../testHelpers/setupPool')
 const BrokerPool = require('../../cluster/brokerPool')
 const { failureSourceOf, attachFailureSource } = require('../../broker/failureSource')
-const { isConnectionFailure } = require('../connectionFailure')
+const {
+  isBrokerUnreachable,
+  isConnectionFailure,
+  illegalSaslStateFailure,
+} = require('../connectionFailure')
 const {
   KafkaJSConnectionClosedError,
   KafkaJSConnectionError,
   KafkaJSInvalidFrameError,
   KafkaJSProtocolError,
   KafkaJSRequestTimeoutError,
+  KafkaJSSASLAuthenticationError,
 } = require('../../errors')
 const { createLogger, LEVELS } = require('../../loggers')
 const { connectionOpts, newLogger } = require('testHelpers')
@@ -46,6 +51,38 @@ describe('isConnectionFailure', () => {
     ['an object named like a connection error', { name: 'KafkaJSConnectionError' }, true],
   ])('is %s', (_name, error, expected) => {
     expect(isConnectionFailure(error)).toBe(expected)
+  })
+})
+
+describe('isBrokerUnreachable', () => {
+  /**
+   * @param {string} message
+   * @param {string} [code] the socket error code `Connection` keeps
+   * @returns {KafkaJSConnectionError} a dial failure as `Connection` reports it
+   */
+  const dialFailure = (message, code) => new KafkaJSConnectionError(message, { code })
+
+  it.each([
+    ['a refused connection', dialFailure('Connection error: ECONNREFUSED', 'ECONNREFUSED')],
+    ['a connect timeout', dialFailure('Connection timeout')],
+    ['a host name that does not resolve', dialFailure('Connection error: ENOTFOUND', 'ENOTFOUND')],
+    ['a socket closed before it answered', dialFailure('Connection closed while connecting')],
+    ['an invalid frame', new KafkaJSInvalidFrameError('bad', { reason: 'unreadable' })],
+  ])('counts %s as unreachable', (_name, error) => {
+    expect(isBrokerUnreachable(error)).toBe(true)
+  })
+
+  it.each([
+    ['rejected credentials', new KafkaJSSASLAuthenticationError('SASL authentication failed')],
+    ['an ILLEGAL_SASL_STATE answer', illegalSaslStateFailure(new Error('illegal state'))],
+    ['an expired certificate', dialFailure('certificate has expired', 'CERT_HAS_EXPIRED')],
+    ['a self-signed certificate', dialFailure('self-signed', 'DEPTH_ZERO_SELF_SIGNED_CERT')],
+    ['a host name mismatch', dialFailure('altname', 'ERR_TLS_CERT_ALTNAME_INVALID')],
+    ['a failed TLS handshake', dialFailure('wrong version', 'ERR_SSL_WRONG_VERSION_NUMBER')],
+    ['a connection closed under a request', closedError()],
+    ['an error the broker answered with', new Error('broker answered with an error')],
+  ])('counts %s as reachable', (_name, error) => {
+    expect(isBrokerUnreachable(error)).toBe(false)
   })
 })
 
@@ -278,6 +315,33 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
       expect(cluster.sockets()[0].destroyed).toBe(true)
       cluster.assertClean()
     })
+
+    it.each([
+      ['Infinity', Infinity],
+      ['past the largest timer delay', 2 ** 31],
+    ])(
+      'with a bound of %s waits for a request that answers, instead of closing after 1 ms',
+      async (_name, drainTimeout) => {
+        const cluster = createScriptedCluster({ nodes: NODES })
+        const broker = open(cluster)
+        await broker.connect()
+        const stalled = cluster.schedule.hold({ api: 'Metadata' })
+        const pending = settle(broker.metadata([]))
+        await within(stalled.arrived(), 2000, 'the request')
+
+        let closed = false
+        const closing = broker.disconnect({ drainTimeout }).then(() => {
+          closed = true
+        })
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        expect(closed).toBe(false)
+        stalled.release()
+        await within(closing, 2000, 'the close')
+
+        expect((await pending).value).toBeDefined()
+        expect(cluster.sockets()[0].destroyed).toBe(true)
+      }
+    )
 
     it('leaves no timer behind when the drain ends before the bound', async () => {
       jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })

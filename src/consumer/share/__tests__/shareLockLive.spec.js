@@ -2434,9 +2434,10 @@ describe('lock acquisition observation', () => {
     ])
     expect(Array.isArray(acquisition.counts)).toBe(true)
     expect(acquisition.counts).toEqual([1, 32767])
+    const counts = cohort.walk.deliver.deliveryCounts
     await node.loop.dispatchCohorts([cohort])
     expect(handled).toEqual([1, 32767])
-    cohort.walk.deliver.deliveryCounts.fill(2)
+    counts.fill(2)
     partition.messages.forEach((message) => (message.deliveryCount = 3))
     expect(JSON.parse(JSON.stringify(acquisition)).counts).toEqual([1, 32767])
   })

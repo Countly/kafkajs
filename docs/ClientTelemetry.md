@@ -147,9 +147,13 @@ subscription revision. The options below configure these bounds on each returned
 
 The subscription engine uses one dedicated broker socket per enabled client. It
 inherits TLS, SASL and the socket factory, authenticates separately, and keeps its
-queue, throttling and failure state separate from foreground operations. It uses
-only current connected broker advertisements, requires version 0 of both telemetry
-APIs, then negotiates again on the dedicated socket and completes a successful Get.
+queue, throttling and failure state separate from foreground operations. It sends no
+request on any application connection. It picks from the current connected broker
+advertisements, or, while only the bootstrap connection is up, from that connection's
+address and negotiated versions; it requires version 0 of both telemetry APIs, then
+negotiates again on the dedicated socket and completes a successful Get. It stays on
+that broker until the dedicated socket fails. When the socket fails while no broker
+is connected, telemetry waits until the application connects one.
 A missing exporter leaves telemetry dormant. A successful Get with no matching
 CLIENT_METRICS resource keeps its UUID and polls without sending Push requests.
 Telemetry remains opt-in through the public factory options below.

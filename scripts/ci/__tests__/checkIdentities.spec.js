@@ -2,6 +2,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { check, normalizePath, run } = require('../checkIdentities')
+const { laneSelector } = require('../testLanes')
 
 const ROOT = path.resolve(__dirname, '..', '..', '..')
 const SPEC = 'src/consumer/__tests__/leaderUnionLive.spec.js'
@@ -194,10 +195,11 @@ describe('scripts > ci > checkIdentities', () => {
       expect(clashes).toEqual([])
 
       const unit = gate.checks.find((entry) => entry.id === 'unit')
-      const selectors = [...scripts[unit.jestScript].matchAll(/'([^']+)'/g)].map(([, p]) => p)
+      expect(scripts[unit.jestScript]).toMatch(/^KAFKAJS_TEST_LANE=unit /)
+      const selects = laneSelector('unit')
       for (const { spec, suite } of SCENARIOS) {
         expect(unit.allowedSkips.filter((title) => title.startsWith(suite))).toEqual([])
-        expect(selectors.filter((pattern) => new RegExp(pattern).test(spec))).toEqual([])
+        expect([spec, selects(spec)]).toEqual([spec, false])
       }
     })
   })
