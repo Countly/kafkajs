@@ -453,33 +453,39 @@ const OWN_BUFFERS = {
   },
 }
 
+/** Keeps each Buffer of a record whose Buffers `Accumulator.snapshot` already captured. */
+const KEEP_BUFFERS = { note() {} }
+
 /**
  * A record as its batch carries it, read once into plain data before any batch changes: a custom
  * partitioner works on the producer's copy and may have changed it, getters included. Its key,
  * value, headers and timestamp are each read exactly once, its other own enumerable fields are
- * kept, its headers are copied as `ownedHeaders` copies them, every Buffer is wrapped in a
- * producer-owned view over the same bytes (`OWN_BUFFERS`) and an object timestamp is captured once
- * as an exact decimal string (`ownTimestamp`). A `BigInt` timestamp other than `0n` becomes a
- * `Long`: the record encoder subtracts a batch's timestamps from each other, and a `BigInt` cannot
- * be mixed with the numbers of the other sends' records; like `0`, `0n` means the send time, which
- * a `Long` of 0 would not. The copy is what `#measure` validates, sizes and charges, and what the
- * batch carries.
+ * kept, its headers are copied as `ownedHeaders` copies them, and an object timestamp is captured
+ * once as an exact decimal string (`ownTimestamp`). Each Buffer goes through `buffers`: a send
+ * captured at the call keeps the views `Accumulator.snapshot` made, so their extent survives a
+ * transient shrink; any other send's Buffers are wrapped in producer-owned views over the same
+ * bytes (`OWN_BUFFERS`). A `BigInt` timestamp other than `0n` becomes a `Long`: the record encoder
+ * subtracts a batch's timestamps from each other, and a `BigInt` cannot be mixed with the numbers
+ * of the other sends' records; like `0`, `0n` means the send time, which a `Long` of 0 would not.
+ * The copy is what `#measure` validates, sizes and charges, and what the batch carries.
  * @param {object} message
+ * @param {{ note(container: object, key: string|number): void }} buffers `KEEP_BUFFERS` or
+ *   `OWN_BUFFERS`
  * @returns {object}
  * @throws {*} whatever reading one of its fields or converting its timestamp throws
  */
-const batchRecord = (message) => {
+const batchRecord = (message, buffers) => {
   const { key, value, headers, timestamp, ...record } = message
   if (key !== undefined) {
     record.key = key
-    OWN_BUFFERS.note(record, 'key')
+    buffers.note(record, 'key')
   }
   if (value !== undefined) {
     record.value = value
-    OWN_BUFFERS.note(record, 'value')
+    buffers.note(record, 'value')
   }
   if (headers !== undefined) {
-    record.headers = headers === null ? null : ownedHeaders(headers, OWN_BUFFERS)
+    record.headers = headers === null ? null : ownedHeaders(headers, buffers)
   }
   if (timestamp !== undefined) {
     record.timestamp = timestamp
@@ -1019,10 +1025,13 @@ class PendingSend {
    * @param {Deadline} deadline the send's delivery deadline, counted from the public call
    * @param {{ holdTopic(topic: string): void, releaseTopic(topic: string): void }} pinner the
    *   producer cluster's topic pins, which keep its topics' metadata while the shell is charged
+   * @param {boolean} captured whether `records` are `Accumulator.snapshot`'s copies
    */
-  constructor(records, deadline, pinner) {
+  constructor(records, deadline, pinner, captured) {
     /** @type {?{ topic: string, messages: object[] }[]} `null` once the send has settled or joined */
     this.records = records
+    /** whether every Buffer of its records is already a view the producer captured */
+    this.captured = captured
     this.deadline = deadline
     this.settled = false
     this.pins = 0
@@ -1551,7 +1560,8 @@ class Accumulator {
    *   copy, which nothing changes afterwards
    * @param {number} [request.startedAt] when the public call began, in epoch ms; now when absent
    * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
-   * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
+   * @param {boolean} [request.prepared] whether `topicMessages` are `Accumulator.snapshot`'s copies,
+   *   validated and checked for eligibility at capture: their Buffers are then kept as captured
    * @param {() => void} [request.onAdmitted] commits a send option once a reservation is granted
    * @param {?{ error: ?Error, add: Function, delete: Function }} [request.abortSignal] optional
    *   transaction-owned abort signal captured at send entry
@@ -1595,7 +1605,8 @@ class Accumulator {
     const send = new PendingSend(
       topicMessages,
       new Deadline(startedAt, this.#deadline),
-      this.#pinner
+      this.#pinner,
+      prepared
     )
     if (send.deadline.remaining() === 0) {
       throw this.#expired(this.#timedOut(send))
@@ -2172,13 +2183,14 @@ class Accumulator {
    */
   #measure(entries, compression, codec, holder) {
     const charge = new SendCharge()
+    const buffers = holder.captured ? KEEP_BUFFERS : OWN_BUFFERS
     const steps = []
     for (const { topic, partition, messages: assigned } of entries) {
       const capacity = this.#budget.chunkCapacity(topic, compression, codec)
       let step = new JoinStep(topic, partition, 0, capacity)
       steps.push(step)
       for (let index = 0; index < assigned.length; index++) {
-        const record = batchRecord(assigned[index])
+        const record = batchRecord(assigned[index], buffers)
         assertEncodable(topic, record)
         charge.add(record)
         const size = charge.wire

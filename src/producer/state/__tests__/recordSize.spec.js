@@ -24,6 +24,7 @@ const {
 } = require('../../../errors')
 const {
   bufferedProducer,
+  collect,
   countersOf,
   deferred,
   flushAll,
@@ -486,7 +487,8 @@ describe('Producer > the buffer > small views of large stores', () => {
     const copies = new SendCopy()
     copies.note(record, 'value')
     expect(() => copies.copy()).not.toThrow()
-    expect(record.value).toBe(owned)
+    expect(record.value.buffer).not.toBe(store)
+    expect(() => record.value.at(Infinity)).toThrow(TypeError)
 
     const exposed = routingBuffer(owned)
     expect(exposed).not.toBe(owned)
@@ -683,6 +685,42 @@ describe('Producer > the buffer > small views of large stores', () => {
       total: 1536 + 5000 * held({ value: view }),
       shell: 1536 + 50000,
     })
+  })
+})
+
+describe('Producer > the buffer > captured views', () => {
+  test('capturing a view the producer already captured gives a new view over the same bytes: nothing remembers the views it made', () => {
+    const source = Buffer.from('abc')
+
+    const once = ownedBuffer(source)
+    const twice = ownedBuffer(once)
+
+    expect(once).not.toBe(source)
+    expect(twice).not.toBe(once)
+    expect(twice.buffer).toBe(source.buffer)
+    expect(twice.byteOffset).toBe(source.byteOffset)
+    expect(String(twice)).toBe('abc')
+  })
+
+  test('capturing the Buffers of 100,000 records and dropping them leaves nothing behind that grows with the records', async () => {
+    const [key, value, header] = ['k', 'v', 'h'].map((text) => Buffer.from(text))
+    const messages = Array.from({ length: 100000 }, () => ({ key, value, headers: { h: header } }))
+    const capture = (count) => {
+      const [{ messages: records }] = Accumulator.snapshot([
+        { topic: TOPIC, messages: messages.slice(0, count) },
+      ])
+      return records.filter((record) => record.value !== value && record.headers.h !== header)
+        .length
+    }
+    expect(capture(5000)).toBe(5000)
+    expect(capture(5000)).toBe(5000)
+    await collect()
+    const before = process.memoryUsage().heapUsed
+
+    expect(capture(100000)).toBe(100000)
+    await collect()
+
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(1048576)
   })
 })
 
