@@ -11,6 +11,7 @@ const {
   KafkaJSRequestTimeoutError,
   KafkaJSSASLAuthenticationError,
 } = require('../../errors')
+const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
 
 const refusal = new Error('the caller stopped waiting')
@@ -343,7 +344,7 @@ describe('BrokerPool > discoverOnce', () => {
       expect(seed.connect).toHaveBeenCalledTimes(1)
     })
 
-    const credentialsFailures = [
+    const stoppingFailures = [
       [
         'rejected credentials',
         () => new KafkaJSSASLAuthenticationError('SASL authentication failed'),
@@ -352,12 +353,15 @@ describe('BrokerPool > discoverOnce', () => {
         'a failed OAUTHBEARER token provider, as the retries ended on it',
         () => retriesSpent(new KafkaJSOAuthBearerProviderError('the token provider failed')),
       ],
+      ['a REBOOTSTRAP_REQUIRED answer', () => createErrorFromCode(129)],
+      [
+        'a REBOOTSTRAP_REQUIRED answer, as the retries ended on it',
+        () => retriesSpent(createErrorFromCode(129)),
+      ],
     ]
 
     test.each(
-      credentialsFailures.flatMap(([kind, make]) =>
-        TRY_ORDERS.map((order) => [kind, ...order, make])
-      )
+      stoppingFailures.flatMap(([kind, make]) => TRY_ORDERS.map((order) => [kind, ...order, make]))
     )(
       'stops the pass with %s and tries no broker after it, trying %s then %s',
       async (_, first, second, make) => {

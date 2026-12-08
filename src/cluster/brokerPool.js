@@ -94,6 +94,22 @@ const fenceOf = (guard) => ({
 const MAX_CAUSE_CHAIN_DEPTH = 10
 
 /**
+ * True when `error` or a link of its `cause` chain satisfies `matches`, looking at most
+ * `MAX_CAUSE_CHAIN_DEPTH` links deep.
+ * @param {Error|null|undefined} error
+ * @param {(link: Error) => boolean} matches
+ * @returns {boolean}
+ */
+const causeChainHas = (error, matches) => {
+  let current = error
+  for (let depth = 0; current != null && depth < MAX_CAUSE_CHAIN_DEPTH; depth += 1) {
+    if (matches(current)) return true
+    current = current.cause
+  }
+  return false
+}
+
+/**
  * True when `error`, or anything in its `cause` chain, is a rejected SASL credential
  * (`KafkaJSSASLAuthenticationError`) or a failed OAUTHBEARER token provider
  * (`KafkaJSOAuthBearerProviderError`) - matches the `getOriginalCause` idiom `src/consumer/index.js`
@@ -102,19 +118,30 @@ const MAX_CAUSE_CHAIN_DEPTH = 10
  * @param {Error|null|undefined} error
  * @returns {boolean}
  */
-const isAuthenticationFailure = (error) => {
-  let current = error
-  for (let depth = 0; current != null && depth < MAX_CAUSE_CHAIN_DEPTH; depth += 1) {
-    if (
-      current.name === 'KafkaJSSASLAuthenticationError' ||
-      current.name === 'KafkaJSOAuthBearerProviderError'
-    ) {
-      return true
-    }
-    current = current.cause
-  }
-  return false
-}
+const isAuthenticationFailure = (error) =>
+  causeChainHas(
+    error,
+    (link) =>
+      link.name === 'KafkaJSSASLAuthenticationError' ||
+      link.name === 'KafkaJSOAuthBearerProviderError'
+  )
+
+/**
+ * True when `error`, or anything in its `cause` chain, is a `REBOOTSTRAP_REQUIRED` (129) answer.
+ * @param {Error|null|undefined} error
+ * @returns {boolean}
+ */
+const isRebootstrapRequired = (error) =>
+  causeChainHas(error, (link) => link.type === 'REBOOTSTRAP_REQUIRED')
+
+/**
+ * True when a broker's failure ends a discovery pass instead of being skipped: it is not about
+ * that one broker. A credentials failure is this client's, and `REBOOTSTRAP_REQUIRED` tells the
+ * whole client to rebootstrap, so trying the next broker answers neither.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+const stopsThePass = (error) => isAuthenticationFailure(error) || isRebootstrapRequired(error)
 
 /**
  * Whether a skipped failure lets an emptied broker table go on to the bootstrap broker in the same
@@ -1127,9 +1154,10 @@ module.exports = class BrokerPool {
   /**
    * One attempt of `discoverOnce` over the ordinary table: tries the brokers in shuffled order and
    * resolves with the first that connects. A broker that fails to connect is logged and skipped,
-   * whatever the failure, except a credentials failure (`isAuthenticationFailure`): a rejected
-   * credential or a failed token provider is this client's, not one broker's, so it ends the
-   * attempt with that error. A broker another caller connected meanwhile is returned as it is.
+   * whatever the failure, except one that `stopsThePass`: a rejected credential or a failed token
+   * provider is this client's, and `REBOOTSTRAP_REQUIRED` is the whole client's, not one broker's,
+   * so either ends the attempt with that error (the 129 has already started its rebootstrap). A
+   * broker another caller connected meanwhile is returned as it is.
    *
    * When every broker failed, the attempt ends with one failure that does not depend on the
    * shuffle (`chooseFailure`). Each skipped broker is logged at warn and that failure at error.
@@ -1164,7 +1192,7 @@ module.exports = class BrokerPool {
       publications: this.metadataPublications,
     }
     const failures = []
-    let credentialsFailure = null
+    let stoppingFailure = null
     for (const nodeId of pass.nodeIds) {
       try {
         const broker = await this.findBroker({ nodeId, fence, ...preDial })
@@ -1180,7 +1208,7 @@ module.exports = class BrokerPool {
         const failed = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        const ends = isAuthenticationFailure(failed)
+        const ends = stopsThePass(failed)
         try {
           this.logger[ends ? 'error' : 'warn'](
             `Failed to connect to a known broker: ${describeThrown(failed)}`,
@@ -1188,13 +1216,13 @@ module.exports = class BrokerPool {
           )
         } catch {}
         if (ends) {
-          credentialsFailure = failed
+          stoppingFailure = failed
           break
         }
         failures.push({ nodeId, failure: failed })
       }
     }
-    if (credentialsFailure) return this.settleFailure(bail, credentialsFailure)
+    if (stoppingFailure) return this.settleFailure(bail, stoppingFailure)
 
     const connected = this.connectedBroker()
     if (connected && (connected !== this.seedBroker || keys(this.brokers).length === 0)) {

@@ -1676,8 +1676,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   over the listed brokers in shuffled order (or over the next seed while none is listed) per
   attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
   read also ends at the join deadline. Any failure of a listed broker except a credentials failure
-  moves on to the next listed broker; a credentials failure ends the read at once with that error
-  (see "When one known broker rejects the client's credentials" below). *What to do:* nothing.
+  or a `REBOOTSTRAP_REQUIRED` answer moves on to the next listed broker; those two end the read at
+  once with that error (see "When one known broker rejects the client's credentials" below).
+  *What to do:* nothing.
 
 - **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
   its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata
@@ -1698,7 +1699,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   still connects. The same holds when the OAUTHBEARER token provider fails, also when the retries
   ended on it. kafkajs 2.2.4 swallowed the error and went on with the next broker or its
   seed connection; the Java client treats an authentication failure as fatal, and so does this
-  client now. Every other failure to connect still moves on to the next known broker. This
+  client now. A `REBOOTSTRAP_REQUIRED` answer (129) from a known broker also ends the pass, with
+  the 129 as the error, after the rebootstrap it starts: it asks the whole client to rebuild, so
+  no other known broker is tried first. Every other failure to connect still moves on to the next
+  known broker. This
   applies to `connect()` and to every call that needs a connected broker (metadata refreshes, admin
   calls, group and coordinator lookups). During a SCRAM credential rollout, retry the call once
   the brokers agree. *What to do:* fix the credentials; the error now names the cause.
