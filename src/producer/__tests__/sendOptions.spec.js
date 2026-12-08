@@ -2067,7 +2067,6 @@ describe('Producer > send options', () => {
       await rig.producer.flush()
       await expect(firstResizable).resolves.toHaveLength(1)
 
-      resizable.resize(20480)
       Object.defineProperty(retained, 'length', {
         get() {
           throw new Error('retained length getter must not run')
