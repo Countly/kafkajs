@@ -44,10 +44,17 @@ const withCoordinatorLeases = (cluster) => {
   const slots = new Map()
   const transports = new WeakMap()
 
+  const newTransport = (broker) => ({
+    broker,
+    get retired() {
+      return Boolean(broker?.retired)
+    },
+  })
+
   const transportOf = (broker) => {
-    if (broker === null || typeof broker !== 'object') return { broker }
+    if (broker === null || typeof broker !== 'object') return newTransport(broker)
     let transport = transports.get(broker)
-    if (!transport) transports.set(broker, (transport = { broker }))
+    if (!transport) transports.set(broker, (transport = newTransport(broker)))
     if (typeof broker.isConnected !== 'function' && Object.isExtensible(broker)) {
       // Non-enumerable, so equality assertions on the double do not see it.
       Object.defineProperty(broker, 'isConnected', {
