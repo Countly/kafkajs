@@ -1,6 +1,7 @@
 const {
   rebalanceAction,
   rebalanceReason,
+  resolveRebalanceAction,
   pollIntervalExceededError,
   stampOffsetCommit,
   stampHeartbeat,
@@ -1281,6 +1282,87 @@ describe('Consumer > rebalance error contract', () => {
       expect(ownCoordinatorOutage(aggregateWithCause, ownership)).toEqual({
         requestClass: 'commit',
         error: ownOutage,
+      })
+    })
+  })
+
+  describe('membership protocols and verdicts at their boundaries', () => {
+    it('upgrades a revoked consumer-protocol answer to a fatal loss when an inner layer ended the membership', () => {
+      const fatalInner = stampHeartbeatFatal(createErrorFromCode(27))
+      const error = new KafkaJSError(createErrorFromCode(27), { cause: fatalInner })
+      const path = REBALANCE_PATHS.HEARTBEAT
+
+      expect(resolveRebalanceAction(error, path, { kind: 'consumer' })).toMatchObject({
+        action: 'lost',
+        fatal: true,
+        clearsMemberId: false,
+        reason: 'lost',
+        heartbeatFatal: true,
+      })
+      expect(rebalanceAction(error, path)).toEqual({
+        action: 'revoked',
+        fatal: false,
+        clearsMemberId: false,
+      })
+    })
+
+    it('treats a manual group as independent of its own stamped commit answer', () => {
+      const ownership = new GroupOwnership()
+      const commitAnswer = stampOffsetCommit(createErrorFromCode(22), ownership)
+      const disposition = (kind) =>
+        handlerRebalanceDisposition(commitAnswer, null, { ownership, kind })
+
+      expect(disposition('manual')).toBeNull()
+      expect(disposition('classic')).toEqual({
+        error: commitAnswer,
+        path: REBALANCE_PATHS.OFFSET_COMMIT,
+      })
+    })
+
+    it('keeps a consumer-protocol stale-epoch commit answer when there is no epoch to compare', () => {
+      const ownership = new GroupOwnership()
+      const staleEpoch = () => stampOffsetCommit(createErrorFromCode(113), ownership)
+      const noEpoch = { ownership, kind: 'consumer', generationId: null }
+      const current = stampOwnership(staleEpoch(), ownership.token())
+      const sentEpoch1 = stampGeneration(staleEpoch(), 1)
+
+      expect(isObsoleteLoopError(staleEpoch(), noEpoch)).toBe(false)
+      expect(isObsoleteLoopError(current, noEpoch)).toBe(false)
+      expect(isObsoleteLoopError(sentEpoch1, noEpoch)).toBe(false)
+      expect(isObsoleteLoopError(sentEpoch1, { ...noEpoch, generationId: 2 })).toBe(true)
+    })
+
+    describe('learning an ownership loss from a bounded verdict', () => {
+      const lostFrom = (token) => {
+        const error = stampOwnership(createErrorFromCode(22), token)
+        return { error, verdict: { kind: 'lost', error, sentOwnership: token } }
+      }
+      const learn = (ownership, error, verdict) =>
+        learnOwnershipLoss(ownership, error, REBALANCE_PATHS.FETCH, 'classic', verdict)
+
+      it('learns the loss of the current membership', () => {
+        const ownership = new GroupOwnership()
+        const { error, verdict } = lostFrom(ownership.token())
+
+        expect(learn(ownership, error, verdict)).toBe(true)
+        expect(ownership.refused()).toBe(true)
+      })
+
+      it('learns nothing from a verdict that is not a loss', () => {
+        const ownership = new GroupOwnership()
+        const { error } = lostFrom(ownership.token())
+
+        expect(learn(ownership, error, { kind: 'revoked', error })).toBe(false)
+        expect(ownership.refused()).toBe(false)
+      })
+
+      it('learns nothing from the loss of a membership that was already replaced', () => {
+        const ownership = new GroupOwnership()
+        const { error, verdict } = lostFrom(ownership.token())
+        ownership.renew()
+
+        expect(learn(ownership, error, verdict)).toBe(false)
+        expect(ownership.refused()).toBe(false)
       })
     })
   })

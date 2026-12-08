@@ -278,6 +278,16 @@ describe('AggregateOutcome', () => {
       expect(withTerminal(exists).finish()).toBe(false)
     })
 
+    test('counts every terminal child as a failure when the call names no benign one', () => {
+      const outcome = outcomeOver({ isBenign: undefined })
+      outcome.terminal.push(exists)
+
+      const error = thrownBy(() => outcome.finish())
+
+      expect(error).toBeInstanceOf(KafkaJSAggregateError)
+      expect(error.errors).toEqual([exists])
+    })
+
     test('rejects with an aggregate of every terminal child, benign ones included, when one is not benign', () => {
       const error = thrownBy(() => withTerminal(exists, refused).finish())
 
