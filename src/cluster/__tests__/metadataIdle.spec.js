@@ -764,13 +764,14 @@ describe('producer metadata idle expiry over the wire', () => {
   }
 
   /**
-   * Advances fake time in 100 ms steps until no send is pending.
+   * Advances fake time in steps until no send is pending, for at most 25 s.
    * @param {{ state: string }[]} sends watched sends
+   * @param {number} [step] fake ms per step; each step also lets one socket event run
    * @returns {Promise<void>}
    */
-  const untilSettled = async (sends) => {
-    for (let i = 0; i < 250 && sends.some(({ state }) => state === 'pending'); i += 1) {
-      await jest.advanceTimersByTimeAsync(100)
+  const untilSettled = async (sends, step = 100) => {
+    for (let at = 0; at < 25000 && sends.some(({ state }) => state === 'pending'); at += step) {
+      await jest.advanceTimersByTimeAsync(step)
       await new Promise((resolve) => setImmediate(resolve))
     }
     expect(sends.map(({ state }) => state)).not.toContain('pending')
@@ -1319,9 +1320,10 @@ describe('producer metadata idle expiry over the wire', () => {
     /**
      * Expects the owned sends rejected within the 20 s delivery budget, none with the topic's own
      * error, then every pin and reservation released and the refused topic dropped by a refresh that
-     * takes no longer than the reconnect backoff ceiling, with another topic still served. A retried send still waiting to find its broker holds the last pin
-     * until that lookup fails, about 17 s after its send ended, so the release is awaited for up
-     * to 40 s of fake time.
+     * takes no longer than the reconnect backoff ceiling plus one retry delay, with another topic
+     * still served. A retried send still waiting to find its broker holds the last pin until that
+     * lookup fails, about 17 s after its send ended, so the release is awaited for up to 40 s of
+     * fake time.
      * @param {object} owned the sender, held gate and sends of `owning`
      * @param {number} released when the held request was let go
      * @param {string[][]} chains the cause chain of the in-flight send and of the queued one
@@ -1338,14 +1340,15 @@ describe('producer metadata idle expiry over the wire', () => {
       }
       expect(w.cluster.topicPins.size).toBe(0)
       expect(w.admission.reserved).toBe(0)
-      // A dial after an outage may first wait out the address's reconnect backoff, at most its
-      // ceiling; `untilSettled` steps 100 ms.
+      // The dial may first wait out the address's reconnect backoff, at most its ceiling. Each
+      // later socket event (connect, ApiVersions, Metadata) costs one 1 ms step, well inside one
+      // retry delay; a coarser step would charge each event up to its whole length.
       const { waitCeiling } = w.cluster.brokerPool.setupStates.policy
       const refreshStarted = Date.now()
       const refreshed = watch(w.cluster.refreshMetadata())
-      await untilSettled([refreshed])
+      await untilSettled([refreshed], 1)
       expect(refreshed).toMatchObject({ state: 'fulfilled' })
-      expect(Date.now() - refreshStarted).toBeLessThanOrEqual(waitCeiling + 100)
+      expect(Date.now() - refreshStarted).toBeLessThanOrEqual(waitCeiling + RETRY.initialRetryTime)
       expect(w.cluster.targetTopics.has('a')).toBe(false)
       const served = watch(sendTo('b', 'again'))
       await untilSettled([served])
@@ -1383,7 +1386,10 @@ describe('producer metadata idle expiry over the wire', () => {
     ])(
       'an owned target refused as %s while the cluster cannot be reached ends its sends at the delivery timeout while another topic succeeds',
       async (_, code) => {
-        const owned = await owning()
+        // A flat backoff has no jitter, so the wait after the outage is exactly its ceiling at most.
+        const owned = await owning({
+          cluster: { reconnectBackoff: 1000, reconnectBackoffMax: 1000 },
+        })
         try {
           w.state.refused.set('a', code)
           expect(await settle(owned.sendTo('b', 'other'))).toMatchObject({ state: 'fulfilled' })
