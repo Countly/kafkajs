@@ -1054,7 +1054,7 @@ module.exports = class Broker {
    * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
    *   synchronously, at the physical write, after the final guard
    * @param {() => void} [request[ON_QUEUED]] internal (`./privateOptions`): called once,
-   *   synchronously, when the encoded frame waits in the connection's write queue
+   *   synchronously, when the request takes its place in its connection's write order
    * @param {boolean} [request.perPartitionResults=false] resolve every partition's outcome, a
    *   failing one included, instead of throwing the first failing partition's error. With
    *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way. An

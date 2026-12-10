@@ -303,8 +303,6 @@ module.exports = class RequestQueue extends EventEmitter {
    * @property {(() => (() => void)|void)|null} [onWrite] private pre-write hook; a thrown refusal
    *   rejects before in-flight ownership, and an optional returned commit callback runs after a
    *   successful synchronous write and in-flight registration
-   * @property {(() => void)|null} [onQueued] private hook, called once and synchronously when the
-   *   request waits in `pending` behind earlier requests; not called for an immediate send
    * @property {Function} sendRequest
    * @property {number} [requestTimeout]
    * @property {(frameLength?: number) => Error|null} [guard] checked just before the request is written; an error it
@@ -365,7 +363,6 @@ module.exports = class RequestQueue extends EventEmitter {
     operation?.check()
     this.pending.push(socketRequest)
     enrolling = false
-    pushedRequest.onQueued?.()
     this.scheduleCheckPendingRequests()
 
     this.debugContained(`Request enqueued`, {

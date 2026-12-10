@@ -1153,8 +1153,10 @@ module.exports = class Connection {
    *                         immediately before socket.write (may return a synchronous post-write
    *                         commit callback); never called at encode, enqueue or response
    * @param {(() => void)|null} [protocol.onQueued=null] trusted private, called once and
-   *                         synchronously when the encoded frame waits in the write queue behind
-   *                         earlier frames; not for a frame written at once or refused first
+   *                         synchronously when an authenticated request takes its place in the
+   *                         connection's write order, before it is encoded: its frame is pushed
+   *                         after the frame of every earlier call, and before any later one, unless
+   *                         it is refused or fails unwritten first
    * @param {((decoded: object) => void)|null} [protocol.onDecoded=null] trusted private observer of
    *                         the decoded reply, called once in the continuation of decode, before
    *                         the response guard, the throttle and parse, so a caller refused after
@@ -1254,8 +1256,7 @@ module.exports = class Connection {
           telemetrySink,
           telemetrySlot,
           onWrite,
-          owner,
-          onQueued
+          owner
         )
       }
 
@@ -1269,6 +1270,7 @@ module.exports = class Connection {
           () => {}
         )
         this[PRIVATE.QUEUED] = tail
+        onQueued?.()
       } else {
         queued = prepared.then(enqueue)
       }
@@ -1603,7 +1605,6 @@ module.exports = class Connection {
    * @param {object|null} telemetrySlot slot captured before authentication and encoding
    * @param {(() => (() => void)|void)|null} onWrite private transmission commit, after the final guard
    * @param {*|Array<*>|null} owner internal attempt or binding identity for pending revocation
-   * @param {(() => void)|null} [onQueued] called once when the frame waits behind earlier frames
    * @returns {{ answered: Promise<{ correlationId: number, size: number, entry: object,
    *   payload: Buffer }> }} `answered` settles with the response frame; wrapped so that waiting
    *   for the push does not wait for the response
@@ -1616,8 +1617,7 @@ module.exports = class Connection {
     telemetrySink,
     telemetrySlot,
     onWrite,
-    owner = null,
-    onQueued = null
+    owner = null
   ) {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
@@ -1642,7 +1642,6 @@ module.exports = class Connection {
           telemetrySink,
           telemetrySlot,
           onWrite,
-          onQueued,
           sendRequest: () => this.socket.write(requestPayload.buffer, 'binary'),
         })
       } catch (e) {

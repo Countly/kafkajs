@@ -2646,11 +2646,13 @@ const createSendMessages = ({
    * A partition's batches go out in order, one per request: the first one not settled, so a batch
    * that waits for a retry stays ahead of the later ones and one that failed for good lets the next
    * go. A batch of a later call goes out once every earlier batch on its partition is written or
-   * waits, unwritten, in the same broker's write queue, which writes in order, so one partition
-   * keeps up to `maxInFlightRequests` requests in flight. A broker's batches go out in as many
-   * requests as the plan of `maxRequestSize` needs, each
-   * within it; a request refused at its write as too large is divided as the idempotent path
-   * divides one (see `DrainLoop#repartition`), and the attempt costs no retry.
+   * holds its place, unwritten, in the same broker connection's write order, which a connection
+   * takes before it encodes a request and writes in, so one partition keeps up to
+   * `maxInFlightRequests` requests in flight. A batch that cannot go yet does not wait for the
+   * answers of its attempt's requests: it goes in the same attempt once it may. A broker's batches
+   * go out in as many requests as the plan of `maxRequestSize` needs, each within it; a request
+   * refused at its write as too large is divided as the idempotent path divides one (see
+   * `DrainLoop#repartition`), and the attempt costs no retry.
    *
    * Every await of the call (the metadata, the broker lookups, the requests, the recovery and the
    * side channels of a late error) can hold the batches it routes. So a batch that has settled
@@ -2809,8 +2811,8 @@ const createSendMessages = ({
      *   batches' records, taken over
      * @param {HintedRequest} hinted the request's topic ids; its write is captured at the
      *   physical write
-     * @param {object} broker the broker the request goes to; marks its batches as queued there
-     *   while the frame waits in the connection's write queue
+     * @param {object} broker the broker the request goes to; marks its batches as holding their
+     *   place in its connection's write order once the request takes one
      * @returns {object}
      */
     const requestOf = (sent, attempt, owned, hinted, broker) => {
@@ -2839,6 +2841,7 @@ const createSendMessages = ({
           hinted.write = cluster.hintWrite()
         },
         [ON_QUEUED]: () => {
+          if (attempt.revoked) return
           for (const delivery of attempt.deliveries)
             partitionOrder.queued(delivery.order, attempt, broker)
         },
@@ -2847,8 +2850,9 @@ const createSendMessages = ({
 
     /**
      * Whether `batch` may go out now (to `broker` when given): it is the head of its partition's
-     * unwritten order, or every batch ahead of it waits in a write queue (`broker`'s when given),
-     * so it can be queued behind them. After a refusal as out of order it waits to be the head.
+     * unwritten order, or every batch ahead of it holds its place in a connection's write order
+     * (`broker`'s when given), so it can take the next place. After a refusal as out of order it
+     * waits to be the head.
      * @param {object} batch
      * @param {object} [broker]
      * @returns {boolean}
@@ -2857,6 +2861,16 @@ const createSendMessages = ({
       const { order, waitsForHead } = deliveries.get(batch)
       return waitsForHead ? partitionOrder.isHead(order) : partitionOrder.mayFollow(order, broker)
     }
+
+    /**
+     * `mayGo` for a batch whose broker is not known yet; a batch `deferred` behind batches in
+     * another broker's write order waits to be the head.
+     * @param {object} batch
+     * @param {Set<object>} deferred
+     * @returns {boolean}
+     */
+    const mayGoNow = (batch, deferred) =>
+      deferred.has(batch) ? partitionOrder.isHead(deliveries.get(batch).order) : mayGo(batch)
 
     /**
      * The first batch of each of a topic's partitions that is not settled yet, in partition order.
@@ -2992,9 +3006,10 @@ const createSendMessages = ({
      * Builds one request with fixed membership after filtering all prior awaits. Each batch's
      * records are taken over first; a batch whose records cannot be read any more fails alone,
      * unwritten, and the request carries the others. Every candidate is the head of its
-     * partition's unwritten order or queued behind the frames of every batch ahead of it on this
-     * broker (`mayGo`). If one of those frames does not write first (revoked or failed), the write
-     * guard refuses this one unwritten as out of order, and its batches then wait to be the head.
+     * partition's unwritten order or follows every batch ahead of it in this broker connection's
+     * write order (`mayGo`). If one of those does not write first (revoked, failed, or sent on
+     * another connection), the write guard refuses this one unwritten as out of order, and its
+     * batches then wait to be the head.
      * With `acks: 0`, a batch whose request was written is never sent again: the broker may have
      * it (see `settleWritten`).
      * @param {object} broker the broker already looked up
@@ -3167,11 +3182,17 @@ const createSendMessages = ({
                 if (error.retriable) left.push({ error, batches: live })
                 else live.forEach((batch) => settle(batch, undefined, error))
               }
-              for (const topic of topics) {
-                const own = headsOf(topic)
-                if (own.length === 0) continue
-                const eligible = own.filter((batch) => mayGo(batch))
-                if (eligible.length === 0) continue
+              /**
+               * Looks up the brokers of one topic's `eligible` batches and adds each batch that may
+               * go to its broker to `into`; one that must wait for a batch ahead of it on another
+               * broker is deferred, and one whose lookup failed is left (`leave`).
+               * @param {string} topic
+               * @param {object[]} eligible
+               * @param {Map<object, object[]>} into
+               * @returns {Promise<object[]>} the batches it deferred
+               */
+              const route = async (topic, eligible, into) => {
+                const behind = []
                 eligible.forEach((batch) => attempted.add(batch))
                 let lookup
                 try {
@@ -3181,7 +3202,7 @@ const createSendMessages = ({
                   )
                 } catch (error) {
                   leave(eligible, error)
-                  continue
+                  return behind
                 }
                 for (const { partition, error } of lookup.failed)
                   leave(
@@ -3209,11 +3230,23 @@ const createSendMessages = ({
                   for (const batch of candidates) {
                     if (!unsettled.has(batch)) continue
                     if (mayGo(batch, broker)) live.push(batch)
-                    else deferred.add(batch)
+                    else {
+                      deferred.add(batch)
+                      behind.push(batch)
+                    }
                   }
-                  if (live.length > 0)
-                    perBroker.set(broker, [...(perBroker.get(broker) || []), ...live])
+                  if (live.length > 0) into.set(broker, [...(into.get(broker) || []), ...live])
                 }
+                return behind
+              }
+              /** Heads that could not go yet: they follow in this round once they may. */
+              const held = []
+              for (const topic of topics) {
+                const own = headsOf(topic)
+                if (own.length === 0) continue
+                const eligible = []
+                for (const batch of own) (mayGo(batch) ? eligible : held).push(batch)
+                if (eligible.length > 0) await route(topic, eligible, perBroker)
               }
               if (perBroker.size === 0 && liveLeft().length === 0) {
                 if (unsettled.size === 0) return
@@ -3223,11 +3256,7 @@ const createSendMessages = ({
                 let unattemptedEligible = false
                 for (const topic of liveTopics) {
                   for (const batch of headsOf(topic)) {
-                    // A batch deferred behind frames queued on another broker waits for its turn.
-                    const free = deferred.has(batch)
-                      ? partitionOrder.isHead(deliveries.get(batch).order)
-                      : mayGo(batch)
-                    if (free) {
+                    if (mayGoNow(batch, deferred)) {
                       liveEligible += 1
                       if (!attempted.has(batch) || deferred.has(batch)) unattemptedEligible = true
                     } else {
@@ -3244,11 +3273,55 @@ const createSendMessages = ({
                 if (unattemptedEligible) continue
                 throw new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
               }
-              errors = await Promise.all(
-                [...perBroker].flatMap(([broker, owned]) =>
-                  requestsOf(owned).map((request) => produceTo(broker, request))
-                )
-              )
+              const requests = []
+              /** @param {Map<object, object[]>} byBroker @returns {void} */
+              const dispatch = (byBroker) => {
+                for (const [broker, owned] of byBroker) {
+                  for (const request of requestsOf(owned)) {
+                    const sent = produceTo(broker, request)
+                    // Awaited after the follow loop, which may await lookups first.
+                    sent.catch(() => {})
+                    requests.push(sent)
+                  }
+                }
+              }
+              dispatch(perBroker)
+              // While the round's requests are out, a held head goes as soon as the batches ahead
+              // of it hold their place in a write order, not after this round's answers.
+              let waiters = requests.length > 0 ? [...held, ...deferred] : []
+              while (waiters.length > 0) {
+                const ready = []
+                const still = []
+                for (const batch of waiters) {
+                  if (!unsettled.has(batch)) continue
+                  ;(mayGoNow(batch, deferred) ? ready : still).push(batch)
+                }
+                waiters = still
+                if (ready.length > 0) {
+                  const followers = new Map()
+                  for (const topic of new Set(ready.map(({ topic }) => topic))) {
+                    const own = ready.filter((batch) => batch.topic === topic)
+                    waiters.push(...(await route(topic, own, followers)))
+                  }
+                  dispatch(followers)
+                  continue
+                }
+                const turned = await Promise.race([
+                  Promise.all(requests).then(
+                    () => false,
+                    () => false
+                  ),
+                  ...waiters.map((batch) =>
+                    deliveries
+                      .get(batch)
+                      .order.wait()
+                      .then(() => true)
+                  ),
+                ])
+                generation?.check()
+                if (!turned) break
+              }
+              errors = await Promise.all(requests)
             } catch (error) {
               if (unsettled.size === 0) {
                 await sideChannels(error)

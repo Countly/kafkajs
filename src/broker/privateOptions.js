@@ -86,8 +86,8 @@ module.exports = {
    */
   ON_WRITE: Symbol('onWrite'),
   /**
-   * `produce`: called once, synchronously, when the encoded frame is held in the connection's
-   * write queue behind earlier frames; not called for a frame written at once or refused first.
+   * `produce`: called once, synchronously, when the request takes its place in its connection's
+   * write order, before it is encoded; not called for a request refused before that.
    */
   ON_QUEUED: Symbol('onQueued'),
   /** Internal request owner identity (or array of identities) for pending queue revocation. */

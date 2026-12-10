@@ -9,11 +9,12 @@ const RESOLVED = Promise.resolve()
  * constant-time; unrelated partitions do not wait, and releasing the head wakes only the next
  * entry in that partition's queue.
  *
- * A connection writes its queued frames first in, first out. So a batch whose earlier entries all
- * sit, unwritten, in one broker's write queue may be queued there behind them (`mayFollow`) without
- * waiting for their writes: that keeps several requests per partition in flight, as
- * `maxInFlightRequests` allows. The write-time check (`hasBlocker`) stays the authority: a frame
- * that would still write ahead of an earlier batch is refused unwritten.
+ * A connection gives each request a place in its write order when the request reaches it, before
+ * encoding, and writes the frames in that order. So a batch whose earlier entries all hold places,
+ * unwritten, in one broker's write order may take the next place (`mayFollow`) without waiting for
+ * their writes: that keeps several requests per partition in flight, as `maxInFlightRequests`
+ * allows. The write-time check (`hasBlocker`) stays the authority: a frame that would still write
+ * ahead of an earlier batch is refused unwritten.
  */
 class PartitionOrder {
   /** @type {Map<string, Map<number, { head: ?object, tail: ?object }>>} */
@@ -66,11 +67,11 @@ class PartitionOrder {
   }
 
   /**
-   * Records that `attempt`'s frame, which carries `entry`'s batch, is held in `target`'s write
-   * queue behind earlier frames, and wakes the later entries that may now follow it.
+   * Records that `attempt`'s request, which carries `entry`'s batch, holds its place in the write
+   * order of `target`'s connection, and wakes the later entries that may now follow it.
    * @param {object|null|undefined} entry
    * @param {object} attempt the request attempt that carries the batch
-   * @param {object} target the broker whose connection queued the frame
+   * @param {object} target the broker whose connection took the request
    * @returns {void}
    */
   queued(entry, attempt, target) {
@@ -83,8 +84,8 @@ class PartitionOrder {
   }
 
   /**
-   * Forgets `attempt`'s queued frame for `entry`: the attempt ended or was revoked unwritten. A
-   * mark left by another attempt is kept.
+   * Forgets `attempt`'s place for `entry`: the attempt ended or was revoked unwritten. A mark left
+   * by another attempt is kept.
    * @param {object|null|undefined} entry
    * @param {object} attempt
    * @returns {void}
@@ -95,8 +96,8 @@ class PartitionOrder {
 
   /**
    * Whether `entry`'s batch may go out now: it is the head, or every earlier unwritten entry of
-   * its partition is held in a write queue - `target`'s when given, so the connection writes them
-   * first.
+   * its partition holds a place in a write order - `target`'s when given, so the connection writes
+   * them first.
    * @param {object|null|undefined} entry
    * @param {object} [target] the broker the batch would be sent to; any broker when omitted
    * @returns {boolean}
@@ -221,7 +222,7 @@ class PartitionOrder {
       prev: null,
       next: null,
       released: false,
-      /** @type {{ attempt: object, target: object }|null} the write queue holding its frame */
+      /** @type {{ attempt: object, target: object }|null} the write order holding its request */
       queuedOn: null,
       done: null,
       wake: null,
