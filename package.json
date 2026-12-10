@@ -204,7 +204,7 @@
     "globals": "^17.12.0",
     "jest": "^30.5.1",
     "jest-extended": "^7.0.0",
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^5.5.1",
     "mockdate": "^2.0.5",
     "prettier": "^3.9.6",
     "semver": "^6.3.1",
