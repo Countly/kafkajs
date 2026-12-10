@@ -782,8 +782,10 @@ module.exports = class ClientTelemetry {
    * (an attach or a request's open step) is adopted instead of cancelled, even when its socket
    * already reports connected: it continues under this close's authority and deadline, so it can no
    * longer retire that socket, and carries the final when it completes in time; otherwise no
-   * final is sent and its socket is retired. The settled episode keeps its result but releases its
-   * codec wait and captured data.
+   * final is sent and its socket is retired. Eligibility depends on the socket or open in hand, the
+   * client instance id, a nonempty subscription and no pending reopen, not on whether telemetry was
+   * dormant when that open began. The settled episode keeps its result but releases its codec wait
+   * and captured data.
    * @param {{deadline?:number,remaining?:Function,zero?:boolean}} budget original core remaining predicate
    * @returns {Promise<void>} one captured final within min1000ms/original remaining budget
    */
@@ -794,12 +796,14 @@ module.exports = class ClientTelemetry {
     // Adopt by the open itself: its handle reports connected after ApiVersions, before it returns.
     const opening = op?.opening ?? null
     const subscription = this.subscription
+    // Decided by the socket or open in hand, not the state label: a push resumed from DORMANT
+    // opens its socket while the state still reads DORMANT.
     const eligible = !!(
       (old?.isConnected() || opening) &&
       this.uuid &&
       subscription?.requestedMetrics.length &&
       !this.reopen &&
-      !['DISABLED', 'DORMANT', 'STOPPED'].includes(this.state)
+      !['DISABLED', 'STOPPED'].includes(this.state)
     )
     const deadline = this.clock.now() + Math.max(0, Math.min(1000, zero ? 0 : remaining()))
     const episode = {

@@ -917,6 +917,36 @@ describe('Telemetry re-attaches to a listed broker after leaving the bootstrap a
     expect(client.state).toBe('CLOSED')
   })
 
+  test('close while a push resumed from DORMANT is still opening its socket adopts that open and sends exactly one final on it', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await offBootstrap(env)
+    fire(manual)
+    await settle()
+    expect(client.state).toBe('DORMANT')
+    expect(armed(manual)).toBe(0)
+
+    const open = scripted.holdReply({ api: 'ApiVersions', node: 1, generation: 2 })
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => armed(manual) === 1)
+    fire(manual)
+    await open.executed()
+    expect(client.running.action).toBe('push')
+    expect(client.state).toBe('DORMANT')
+
+    const closing = client.close()
+    open.deliver()
+    await closing
+
+    expect(pushes(env)).toEqual([[1, 2, true]])
+    expect(env.telemetry()).toEqual([
+      ['GetTelemetrySubscriptions', 0],
+      ['PushTelemetry', 1],
+    ])
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+    expect(client.state).toBe('CLOSED')
+  })
+
   test('a broker event during the backoff after a failure dials nothing, and the Get opens the socket when the backoff ends', async () => {
     env = await start()
     const { scripted, cluster, client, manual } = env
