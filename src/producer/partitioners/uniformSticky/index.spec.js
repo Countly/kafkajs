@@ -387,6 +387,47 @@ describe('Producer > Partitioner > UniformSticky', () => {
     expect([kept[0], kept[998], kept[999]]).toEqual([false, true, true])
   })
 
+  test('after a sweep, the next one waits until the topics with state double', () => {
+    let now = 0
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0)
+    const partitioner = UniformStickyPartitioner()()
+    const partitionMetadata = metadata(0, 1, 2)
+    const send = (topic) => partitioner({ topic, partitionMetadata, message: { value: 'x' } })
+
+    // topic-64 sweeps 64 fresh topics and keeps them all; the next sweep waits for 128
+    for (let i = 0; i < 64; i += 1) send(`topic-${i}`)
+    now = 200000
+    send('topic-64')
+    now = 300001
+    random.mockReturnValue(0.99)
+    send('topic-65')
+    expect(send('topic-0')).toBe(0)
+
+    for (let i = 66; i < 129; i += 1) send(`topic-${i}`)
+    expect(send('topic-1')).toBe(2)
+  })
+
+  test('after a burst, the first new topic more than 300000 ms after the last sweep drops the idle state', () => {
+    let now = 0
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0)
+    const partitioner = UniformStickyPartitioner()()
+    const partitionMetadata = metadata(0, 1, 2)
+    const send = (topic) => partitioner({ topic, partitionMetadata, message: { value: 'x' } })
+
+    // the sweeps at topic-64 and topic-128 keep the whole burst; the next by size waits for 256
+    for (let i = 0; i < 200; i += 1) send(`topic-${i}`)
+    now = 200000
+    for (let i = 0; i < 5; i += 1) send(`topic-${i}`)
+    now = 300001
+    random.mockReturnValue(0.99)
+    send('fresh')
+
+    expect(send('topic-100')).toBe(2)
+    expect(send('topic-0')).toBe(0)
+  })
+
   test.each([['yes'], [1], [null]])(
     'refuses adaptive %p as KafkaJSInvalidConfigurationError',
     (adaptive) => {
