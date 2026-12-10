@@ -1792,9 +1792,10 @@ class PublicTelemetryRound {
    * numeric points, connects and runs it to foreground readiness, then optionally drives telemetry
    * to a named boundary. It returns once that boundary is admitted, never awaiting a held call.
    * @param {{subscription?:object,sasl?:boolean,points?:'small'|'large',
-   *   drive?:'connected'|'get'|'normal'|'final',kafka?:object,client?:object,
+   *   drive?:'connected'|'get'|'normal'|'final',kafka?:object,client?:object,listed?:boolean,
    *   beforeConnect?:(round:PublicTelemetryRound)=>void}} [options] start mode; `beforeConnect` runs
-   *   once the collector exists and before the first foreground dial
+   *   once the collector exists and before the first foreground dial; `listed` makes a producer
+   *   connect the broker Metadata lists, as its first send would, so telemetry starts there
    * @returns {Promise<PublicTelemetryRound>} this round
    * @throws {Error} when the actual client cannot reach its readiness boundary
    */
@@ -1805,6 +1806,7 @@ class PublicTelemetryRound {
     drive = 'connected',
     kafka = {},
     client = {},
+    listed = false,
     beforeConnect = null,
   } = {}) {
     const { Kafka } = require('../index')
@@ -1948,7 +1950,7 @@ class PublicTelemetryRound {
       this.observe()
     }
     beforeConnect?.(this)
-    await this.wait(() => this.trackWork(this.connectForeground()))
+    await this.wait(() => this.trackWork(this.connectForeground({ listed })))
     if (this.coreProof) await this.wait(() => this.prepareCoreProof())
     this.foregroundSockets = this.wire.sockets().length
     if (!this.machine || drive === 'connected') return this
@@ -2062,17 +2064,20 @@ class PublicTelemetryRound {
 
   /**
    * Connects the public client. A producer sends nothing on connect, so it keeps only its bootstrap
-   * connection. An admin reads Metadata, which closes the bootstrap connection, and connects the
-   * ordinary broker it names, as its next request would. A consumer or share consumer runs until
-   * its actual membership exists.
+   * connection unless `listed` is set. An admin reads Metadata and connects the listed broker; see
+   * `connectListedBroker`. A consumer or share consumer runs until its actual membership exists.
+   * @param {{listed?: boolean}} [options] `listed` makes a producer connect the listed broker too
    * @returns {Promise<void>}
    */
-  async connectForeground() {
-    if (this.kind === 'producer') return this.client.connect()
+  async connectForeground({ listed = false } = {}) {
+    if (this.kind === 'producer') {
+      await this.client.connect()
+      if (listed) await this.connectListedBroker()
+      return
+    }
     if (this.kind === 'admin') {
       await this.client.connect()
-      await this.cluster.refreshMetadata()
-      await this.cluster.findConnectedBroker()
+      await this.connectListedBroker()
       return
     }
     if (this.kind === 'shareConsumer') {
@@ -2131,6 +2136,19 @@ class PublicTelemetryRound {
       ...this.runOptions,
     })
     await this.until(() => this.foregroundReady)
+  }
+
+  /**
+   * Reads Metadata, which closes the bootstrap connection, and connects the ordinary broker it
+   * names, as a producer's first send or an admin's next request does. Telemetry leaves its own
+   * socket to the bootstrap address on that answer, so a machine that has not opened one yet opens
+   * it on the listed broker instead. It reads the broker list through the broker pool, because the
+   * cluster's own refresh sends nothing for a producer that has no target topic yet.
+   * @returns {Promise<void>}
+   */
+  async connectListedBroker() {
+    await this.cluster.brokerPool.refreshMetadata([])
+    await this.cluster.findConnectedBroker()
   }
 
   /** @returns {void} activates the hold; S02 and S03 wait for the dedicated open (`armDedicated`) */

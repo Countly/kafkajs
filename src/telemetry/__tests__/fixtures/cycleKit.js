@@ -216,13 +216,15 @@ class KindForeground {
   }
 
   /**
-   * Starts the run a consumer or share consumer needs after a public reconnect; the producer and
-   * the admin client have nothing to resume.
-   * @returns {Promise<void>} the actual membership exists
+   * Starts the run a consumer or share consumer needs after a public reconnect. The producer and
+   * the admin client connect the broker Metadata lists, as their next action would, so telemetry
+   * opens on it and that action's Metadata leaves it there.
+   * @returns {Promise<void>} the actual membership exists, or the listed broker is connected
    */
   async resume() {
     const { round, kind } = this
-    if (kind === 'consumer') {
+    if (kind === 'producer' || kind === 'admin') await round.connectListedBroker()
+    else if (kind === 'consumer') {
       const scripted = require('../../../../testHelpers/scriptedCluster')
       const { TOPIC } = require('../../../consumer/__tests__/fixtures/fetchHarness')
       this.batch = null
