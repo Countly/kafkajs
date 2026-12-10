@@ -1,9 +1,12 @@
 /**
- * Counts the Metadata requests of one broker pool that are queued and not yet settled. While the
- * count is above zero and Metadata has named no broker, telemetry opens no connection of its own on
- * the bootstrap address: the answer is about to name the brokers it should use instead (see
- * `BrokerPool#telemetryCandidates`). Each request costs two integer operations and allocates
- * nothing.
+ * Counts the Metadata requests of one broker pool that are queued and not yet settled, and the
+ * refresh attempts that are about to send one. While the count is above zero and Metadata has named
+ * no broker, telemetry opens no connection of its own on the bootstrap address: the answer is about
+ * to name the brokers it should use instead (see `BrokerPool#telemetryCandidates`).
+ *
+ * Each holder adds one increment and one decrement and allocates nothing. A request sent through
+ * `Broker#metadata` alone has one holder (two integer operations); a request of a refresh attempt
+ * has three, the attempt, the shared request line and the broker (six integer operations).
  */
 module.exports = class MetadataHold {
   /**

@@ -1120,6 +1120,8 @@ describe('Telemetry opens nothing on the bootstrap address while discovery Metad
 
       mode.end({ ...inFlight, fence }, env)
       await inFlight.refresh
+      // Woken by the count reaching zero, before `connect()` makes the seed ready again.
+      await until(() => armed(manual) === 1)
       await cluster.connect()
       await until(() => armed(manual) === 1)
       fire(manual)
@@ -1153,6 +1155,55 @@ describe('Telemetry opens nothing on the bootstrap address while discovery Metad
 
     expect(opens(env)).toEqual([[0, 9092]])
     expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+  })
+
+  test('after a rebootstrap, a subscribed telemetry with no socket opens nothing on the new bootstrap address while the refresh dials it, and opens on a listed broker once the answer arrives', async () => {
+    env = await start()
+    const { cluster, client, manual } = env
+    await cluster.connect()
+    client.resume()
+    fire(manual)
+    await until(() => client.state === 'READY')
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+    expect(client.handle).toBeNull()
+    expect(client.subscription).not.toBeNull()
+
+    await cluster.brokerPool.rebootstrap('required')
+    expect(cluster.brokerPool.seedBroker.isConnected()).toBe(false)
+    const { hold, refresh } = await metadataInFlight(env)
+    await settle()
+
+    expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+    expect(opens(env)).toEqual([[null, 9092]])
+    expect(client.handle).toBeNull()
+
+    hold.deliver()
+    expect(await refresh).toBeNull()
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => client.handle?.isConnected() === true)
+
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+    ])
+    expect(cluster.brokerPool.metadataHold.count).toBe(0)
+    expect(client.failures).toBe(0)
+  })
+
+  test('with no Metadata in flight, as for an idle producer, telemetry opens on the bootstrap address at once (pin of unchanged behaviour)', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await cluster.connect()
+    client.resume()
+    fire(manual)
+    await until(() => scripted.tally('GetTelemetrySubscriptions', 'answered') === 1)
+
+    expect(scripted.requests().filter(({ api }) => api === 'Metadata')).toEqual([])
+    expect(cluster.brokerPool.metadataHold.count).toBe(0)
+    expect(opens(env)).toEqual([[null, 9092]])
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+    expect(client.state).toBe('READY')
   })
 })
 

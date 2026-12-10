@@ -956,8 +956,8 @@ module.exports = class BrokerPool {
    * any application connection, so the application's requests are the same with telemetry on or off.
    *
    * - an ordinary broker is connected: the advertisements of the connected ordinary brokers;
-   * - else the bootstrap broker is connected and no Metadata request of this pool is queued or
-   *   unanswered: its advertisement alone (node id null), the address and versions it already
+   * - else the bootstrap broker is connected and no Metadata request of this pool is about to be
+   *   sent by a refresh attempt, queued or unanswered: its advertisement alone (node id null), the address and versions it already
    *   negotiated, used only as the address of telemetry's own connection;
    * - else none: telemetry waits until the application connects a broker, or until the Metadata in
    *   flight settles. An answer that names brokers detaches the bootstrap broker, so telemetry then
@@ -1752,100 +1752,109 @@ module.exports = class BrokerPool {
     let requestFailure = null
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
-        // One attempt selects again once, uncharged, when the line had no broker to send on for it;
-        // a second such failure is a charged retry, so the backoff and the budget end the loop.
-        let reselects = 0
-        for (;;) {
-          if (!applicable()) return
-          let broker
-          try {
-            check()
-            broker = await this.findConnectedBroker(
-              ...(findBrokerOptions ? [findBrokerOptions] : [])
-            )
-            check()
-          } catch (err) {
-            return bail(err)
-          }
-          if (this.recoveries !== recoveries) {
-            // A rebootstrap during the first selection: nothing was sent yet, so a current broker
-            // asks anew. A refresh that already sent a request is overtaken.
-            if (dispatched || !this.isCurrentBroker(broker)) return bail(this.overtaken())
-            recoveries = this.recoveries
-          }
-          fence?.check()
-          checked(null)
-
-          if (!applicable()) return
-
-          const demand = {
-            topics: topics?.length > 0 ? topics : null,
-            allowAutoTopicCreation: allowAutoTopicCreation ?? broker.allowAutoTopicCreation,
-            broker,
-            refusal,
-            judge: (response) => {
-              fence?.check()
-              const refused = guard?.()
-              if (refused) throw refused
-              if (!applicable()) return null
-              return this.judgeMetadata(response, {
-                topics,
-                accept,
-                establishment,
-                allowLeaderless,
-              })
-            },
-            published: (metadata, publication) => {
-              const isLatest = () =>
-                applicable() &&
-                this.metadataPublications === publication &&
-                !fence?.closed &&
-                !guard?.()
-              if (!isLatest()) return
-              onMetadata?.(metadata)
-              if (!isLatest()) return
-              this.metadataExpireAt = Date.now() + this.metadataMaxAge
-            },
-          }
-          try {
-            const failed = await this.requestMetadata(demand)
-            check()
-            if (failed) throw failed
-            return
-          } catch (e) {
-            fence?.check()
-            if (guard?.()) return bail(e)
-            if (
-              !dispatched &&
-              !demand.sent &&
-              this.disconnects === disconnects &&
-              this.recoveries !== recoveries &&
-              reselects++ === 0
-            ) {
-              // A rebootstrap closed the line while this refresh waited and nothing was sent: the
-              // new lifecycle's broker asks anew, as after a rebootstrap during the selection.
+        // The whole attempt counts as Metadata in flight, from before the seed is dialled, so the
+        // seed's ready signal cannot offer telemetry the bootstrap address ahead of this request.
+        // Released per attempt: the backoff between attempts holds nothing.
+        this.metadataHold.enter()
+        try {
+          // One attempt selects again once, uncharged, when the line had no broker to send on for
+          // it; a second such failure is a charged retry, so the backoff and the budget end the
+          // loop.
+          let reselects = 0
+          for (;;) {
+            if (!applicable()) return
+            let broker
+            try {
+              check()
+              broker = await this.findConnectedBroker(
+                ...(findBrokerOptions ? [findBrokerOptions] : [])
+              )
+              check()
+            } catch (err) {
+              return bail(err)
+            }
+            if (this.recoveries !== recoveries) {
+              // A rebootstrap during the first selection: nothing was sent yet, so a current broker
+              // asks anew. A refresh that already sent a request is overtaken.
+              if (dispatched || !this.isCurrentBroker(broker)) return bail(this.overtaken())
               recoveries = this.recoveries
-              continue
             }
-            if (!applicable() && !this.recoveredFailures.has(e)) return
-            if (MetadataRequests.isReselect(e)) {
-              if (reselects++ === 0) continue
-              throw MetadataRequests.retry('No current broker can send metadata')
-            }
-            if (
-              MetadataRequests.isRetry(e) ||
-              e.type === 'LEADER_NOT_AVAILABLE' ||
-              ((allowAutoTopicCreation ?? broker.allowAutoTopicCreation) &&
-                e.type === 'UNKNOWN_TOPIC_OR_PARTITION')
-            ) {
-              throw e
-            }
+            fence?.check()
+            checked(null)
 
-            requestFailure = e
-            return bail(e)
-          } finally {
-            dispatched ||= Boolean(demand.sent)
+            if (!applicable()) return
+
+            const demand = {
+              topics: topics?.length > 0 ? topics : null,
+              allowAutoTopicCreation: allowAutoTopicCreation ?? broker.allowAutoTopicCreation,
+              broker,
+              refusal,
+              judge: (response) => {
+                fence?.check()
+                const refused = guard?.()
+                if (refused) throw refused
+                if (!applicable()) return null
+                return this.judgeMetadata(response, {
+                  topics,
+                  accept,
+                  establishment,
+                  allowLeaderless,
+                })
+              },
+              published: (metadata, publication) => {
+                const isLatest = () =>
+                  applicable() &&
+                  this.metadataPublications === publication &&
+                  !fence?.closed &&
+                  !guard?.()
+                if (!isLatest()) return
+                onMetadata?.(metadata)
+                if (!isLatest()) return
+                this.metadataExpireAt = Date.now() + this.metadataMaxAge
+              },
+            }
+            try {
+              const failed = await this.requestMetadata(demand)
+              check()
+              if (failed) throw failed
+              return
+            } catch (e) {
+              fence?.check()
+              if (guard?.()) return bail(e)
+              if (
+                !dispatched &&
+                !demand.sent &&
+                this.disconnects === disconnects &&
+                this.recoveries !== recoveries &&
+                reselects++ === 0
+              ) {
+                // A rebootstrap closed the line while this refresh waited and nothing was sent: the
+                // new lifecycle's broker asks anew, as after a rebootstrap during the selection.
+                recoveries = this.recoveries
+                continue
+              }
+              if (!applicable() && !this.recoveredFailures.has(e)) return
+              if (MetadataRequests.isReselect(e)) {
+                if (reselects++ === 0) continue
+                throw MetadataRequests.retry('No current broker can send metadata')
+              }
+              if (
+                MetadataRequests.isRetry(e) ||
+                e.type === 'LEADER_NOT_AVAILABLE' ||
+                ((allowAutoTopicCreation ?? broker.allowAutoTopicCreation) &&
+                  e.type === 'UNKNOWN_TOPIC_OR_PARTITION')
+              ) {
+                throw e
+              }
+
+              requestFailure = e
+              return bail(e)
+            } finally {
+              dispatched ||= Boolean(demand.sent)
+            }
           }
+        } finally {
+          this.metadataHold.leave()
         }
       })
 
