@@ -68,14 +68,50 @@ class OffsetOperations {
    * @param {{ mutation?: boolean, owner?: object|null }} [options] a mutation ticket also takes the
    *   next intent number; an `owner` makes the ticket fenceable by `touchOwned` of that owner
    * @returns {object} a ticket, open until `end`
+   * @throws whatever reading `cells` or the engine threw (a `Map` past its size limit); the
+   *   ledger is then unchanged: no ticket, cell, topic, clock or intent step is left behind
    */
   begin(cells, { mutation = false, owner = null } = {}) {
     const captured = Array.from(cells, ({ topic, partition }) => ({
       topic,
       partition: typeof partition === 'number' ? partition : Number(partition),
     }))
+
+    let covered = 0
+    try {
+      for (const { topic, partition } of captured) {
+        let partitions = this.topics.get(topic)
+        if (!partitions) {
+          partitions = new Map()
+          this.topics.set(topic, partitions)
+        }
+
+        let state = partitions.get(partition)
+        if (!state) {
+          state = {
+            open: 0,
+            appliedAt: 0,
+            barrierAt: 0,
+            hardAt: 0,
+            appliedIntent: 0,
+            durable: null,
+            ownerBarriers: null,
+            reservation: null,
+          }
+          partitions.set(partition, state)
+          this.cells += 1
+        }
+
+        state.open += 1
+        covered += 1
+      }
+    } catch (error) {
+      this.undoBegin(captured, covered)
+      throw error
+    }
+
     this.openTickets += 1
-    const ticket = {
+    return {
       began: ++this.clock,
       intent: mutation ? ++this.intent : 0,
       mutation,
@@ -83,34 +119,45 @@ class OffsetOperations {
       cells: captured,
       ended: false,
     }
+  }
 
-    for (const { topic, partition } of captured) {
-      let partitions = this.topics.get(topic)
-      if (!partitions) {
-        partitions = new Map()
-        this.topics.set(topic, partitions)
-      }
-
-      let state = partitions.get(partition)
-      if (!state) {
-        state = {
-          open: 0,
-          appliedAt: 0,
-          barrierAt: 0,
-          hardAt: 0,
-          appliedIntent: 0,
-          durable: null,
-          ownerBarriers: null,
-          reservation: null,
-        }
-        partitions.set(partition, state)
-        this.cells += 1
-      }
-
-      state.open += 1
+  /**
+   * Reverts a `begin` that threw after covering its first `covered` cells: releases them and drops
+   * the topic map the failing step may have left empty. Reports nothing to `onTopicIdle` or
+   * `onIdle`, since no ticket was ever opened.
+   * @private
+   * @param {{topic: string, partition: number}[]} captured the cells `begin` was covering
+   * @param {number} covered how many of them it covered before the throw
+   * @returns {void}
+   */
+  undoBegin(captured, covered) {
+    for (let index = covered - 1; index >= 0; index--) {
+      this.releaseCell(captured[index].topic, captured[index].partition)
     }
+    const { topic } = captured[covered]
+    if (this.topics.get(topic)?.size === 0) this.topics.delete(topic)
+  }
 
-    return ticket
+  /**
+   * Takes one ticket's hold off a cell, dropping the cell and then its topic once nothing covers
+   * them.
+   * @private
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {boolean} whether the topic was dropped
+   */
+  releaseCell(topic, partition) {
+    const partitions = this.topics.get(topic)
+    const state = partitions.get(partition)
+    state.open -= 1
+    if (state.open !== 0) return false
+
+    partitions.delete(partition)
+    this.cells -= 1
+    if (partitions.size !== 0) return false
+
+    this.topics.delete(topic)
+    return true
   }
 
   /**
@@ -129,18 +176,9 @@ class OffsetOperations {
     this.openTickets -= 1
     let released = null
     for (const { topic, partition } of ticket.cells) {
-      const partitions = this.topics.get(topic)
-      const state = partitions.get(partition)
-      state.open -= 1
-
-      if (state.open === 0) {
-        partitions.delete(partition)
-        this.cells -= 1
-        if (partitions.size === 0) {
-          this.topics.delete(topic)
-          released ??= []
-          released.push(topic)
-        }
+      if (this.releaseCell(topic, partition)) {
+        released ??= []
+        released.push(topic)
       }
     }
     for (const topic of released ?? NO_TOPICS) this.onTopicIdle?.(topic)
