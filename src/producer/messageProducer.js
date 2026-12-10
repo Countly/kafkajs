@@ -397,25 +397,13 @@ module.exports = ({
       )
     }
 
-    const mergedTopicMessages = topicMessages.reduce((merged, { topic, messages }) => {
-      const index = merged.findIndex(({ topic: mergedTopic }) => topic === mergedTopic)
-
-      if (index === -1) {
-        merged.push({ topic, messages })
-      } else {
-        merged[index].messages = [...merged[index].messages, ...messages]
-      }
-
-      return merged
-    }, [])
-
     // The accumulator acquires the producer id itself, so `close()` waits for this send from here.
     const delivery = accumulator.append({
       acks,
       timeout,
       compression,
       codec,
-      topicMessages: mergedTopicMessages,
+      topicMessages: topicMessages.byTopic(),
       startedAt,
       generation,
       prepared: true,

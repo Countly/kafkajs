@@ -39,6 +39,9 @@ const RAISED_BOUND_BYTES = 131072
 const QUIET_MS = 1500
 const WAIT_BUDGET = { attempts: 120, delay: 250 } // 30 s
 const MAX_REQUEST_SIZE = 1048576
+// Each value is just over half the bound, so one answer decompresses one batch, two on a turn.
+const BUDGET_VALUE_BYTES = 20000
+const BUDGET_BATCHES = 8
 
 const REPLAY = Object.freeze({
   log: 'the compressed batch and every marker stay in the log, none deleted or skipped on the broker',
@@ -347,6 +350,119 @@ describeBound('Consumer > a compressed batch past the decompression bound (live)
           { partition: 0, sizes: [BOMB_BYTES, 'after-skip'.length] },
           { partition: 1, sizes: ['healthy-0'.length, 'healthy-1'.length] },
         ])
+      })
+    }),
+    caseTimeout(CASE_BUDGET_MS)
+  )
+
+  test(
+    'consumes an answer of many compressed batches exactly once, a few batches per Fetch answer',
+    liveCase(CASE_BUDGET_MS, async () => {
+      const id = secureRandom()
+      const topic = `e2e-p9b-decompression-budget-${id}`
+      const clientId = `e2e-p9b-decompression-budget-${id}`
+      const brokers = plainTextBrokers()
+      const cleanup = new CleanupStack()
+      const answers = []
+      const original = Broker.prototype.fetch
+      async function recordedFetch(request) {
+        const response = await original.call(this, request)
+        for (const { topicName, partitions } of response.responses || []) {
+          if (topicName !== topic) continue
+          answers.push({
+            turn: request.expansionTurn,
+            partitions: partitions.map(({ partition, messages, deferred }) => ({
+              partition,
+              bytes: (messages || []).reduce((sum, { value }) => sum + (value?.length ?? 0), 0),
+              deferred: deferred === true,
+            })),
+          })
+        }
+        return response
+      }
+      const fetchSpy = jest.spyOn(Broker.prototype, 'fetch').mockImplementation(recordedFetch)
+      cleanup.add('fetch spy', () => fetchSpy.mockRestore())
+
+      await cleanup.run(async () => {
+        await createTopic({ topic, partitions: 2, replicas: 2 })
+        const kafka = new Kafka({ clientId, brokers, logLevel: logLevel.NOTHING })
+        const producer = kafka.producer({ idempotent: true, linger: 0 })
+        await producer.connect()
+        cleanup.add('producer', () => producer.disconnect({ timeout: DISCONNECT_BUDGET_MS }))
+
+        const valueOf = (partition, index) => {
+          const label = Buffer.from(`p${partition}-${index}-`, 'latin1')
+          return Buffer.concat([label, Buffer.alloc(BUDGET_VALUE_BYTES - label.length, 'b')])
+        }
+        // One send per batch, so each record is its own compressed batch in the log.
+        for (let index = 0; index < BUDGET_BATCHES; index++) {
+          for (const partition of [0, 1]) {
+            await producer.send({
+              topic,
+              messages: [{ partition, value: valueOf(partition, index) }],
+              compression: CompressionTypes.GZIP,
+              acks: -1,
+            })
+          }
+        }
+
+        const member = new Member({
+          kafka,
+          topic,
+          groupId: `e2e-p9b-decompression-budget-group-${id}`,
+          maxDecompressedBatchBytes: BOUND_BYTES,
+        })
+        cleanup.add('budget consumer', () => member.consumer.disconnect())
+        await member.start()
+        const delivered = await waitForCondition(
+          () => member.deliveries.length >= 2 * BUDGET_BATCHES,
+          WAIT_BUDGET
+        )
+        await sleep(QUIET_MS)
+        await member.consumer.disconnect()
+
+        const expected = (partition) =>
+          Array.from({ length: BUDGET_BATCHES }, (_, index) => ({
+            offset: String(index),
+            text: valueOf(partition, index).toString('latin1', 0, 24),
+            size: BUDGET_VALUE_BYTES,
+          }))
+        const seen = (partition) =>
+          member.deliveries
+            .filter((delivery) => delivery.partition === partition)
+            .map(({ offset, text, size }) => ({ offset, text, size }))
+        const deferredAnswers = answers.filter(({ partitions }) =>
+          partitions.some(({ deferred }) => deferred)
+        )
+
+        writeEvidence(EVIDENCE, {
+          scenario: 'decompression-bound',
+          case: 'answer-budget',
+          config: {
+            maxDecompressedBatchBytes: BOUND_BYTES,
+            batches: BUDGET_BATCHES,
+            valueBytes: BUDGET_VALUE_BYTES,
+          },
+          answers,
+          deliveries: member.deliveries.map(({ partition, offset, size }) => ({
+            partition,
+            offset,
+            size,
+          })),
+          halts: member.halts.length,
+        })
+
+        expect(delivered).toBe(true)
+        expect(member.halts).toEqual([])
+        expect(member.crashes).toEqual([])
+        expect(seen(0)).toEqual(expected(0))
+        expect(seen(1)).toEqual(expected(1))
+        // Two values never fit one 32768-byte budget, so the answers that hold data were cut short.
+        expect(deferredAnswers).not.toEqual([])
+        for (const { turn, partitions } of answers) {
+          const bytes = partitions.reduce((sum, partition) => sum + partition.bytes, 0)
+          expect(bytes).toBeLessThanOrEqual((turn ? 2 : 1) * BOUND_BYTES)
+        }
       })
     }),
     caseTimeout(CASE_BUDGET_MS)

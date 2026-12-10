@@ -1,5 +1,6 @@
 const Decoder = require('../../../decoder')
 const { parse: parseV12 } = require('./parse')
+const AnswerRecords = require('../answerRecords')
 const decodeMessages = require('../v4/decodeMessages')
 const decoderCache = require('../decoderCache')
 
@@ -43,39 +44,37 @@ const decodeAbortedTransactions = (decoder) => {
 }
 
 /**
- * The per-partition reader, lifted out of `buildDecode` so v13 can build its own decoder pair
- * from it: v13 differs from v12 only in the topic key, and copying this reader into it would be a
- * second body for one function.
- * @param {{ checkCrcs: boolean, maxDecompressedBatchBytes: number }} options
- * @returns {(decoder: Decoder) => Promise<object>}
+ * The per-partition reader, shared with v13 and v16: they differ from v12 only in the topic key
+ * and the response tags, and copying this reader into them would be a second body for one
+ * function.
+ * @param {Decoder} decoder positioned at a partition response
+ * @param {AnswerRecords} answer the answer's records options, its `expansion.topic` already set
+ * @returns {Promise<object>}
  */
-const buildDecodePartition = (options) => {
-  const messageOptions = { ...options, compact: true }
+const decodePartition = async (decoder, answer) => {
+  const partition = decoder.readInt32()
+  const errorCode = decoder.readInt16()
+  const highWatermark = decoder.readInt64().toString()
+  const lastStableOffset = decoder.readInt64().toString()
+  const lastStartOffset = decoder.readInt64().toString()
+  const abortedTransactions = decoder.readUVarIntArray(decodeAbortedTransactions) || []
+  const preferredReadReplica = decoder.readInt32()
+  answer.expansion.partition = partition
+  const records = await decodeMessages(decoder, answer)
+  const tags = decoder.readTaggedFields()
 
-  return async (decoder) => {
-    const partition = decoder.readInt32()
-    const errorCode = decoder.readInt16()
-    const highWatermark = decoder.readInt64().toString()
-    const lastStableOffset = decoder.readInt64().toString()
-    const lastStartOffset = decoder.readInt64().toString()
-    const abortedTransactions = decoder.readUVarIntArray(decodeAbortedTransactions) || []
-    const preferredReadReplica = decoder.readInt32()
-    const records = await decodeMessages(decoder, messageOptions)
-    const tags = decoder.readTaggedFields()
-
-    return {
-      partition,
-      errorCode,
-      highWatermark,
-      lastStableOffset,
-      lastStartOffset,
-      abortedTransactions,
-      preferredReadReplica,
-      divergingEpoch: decodeDivergingEpoch(tags),
-      currentLeader: decodeCurrentLeader(tags),
-      snapshotId: decodeSnapshotId(tags),
-      ...records,
-    }
+  return {
+    partition,
+    errorCode,
+    highWatermark,
+    lastStableOffset,
+    lastStartOffset,
+    abortedTransactions,
+    preferredReadReplica,
+    divergingEpoch: decodeDivergingEpoch(tags),
+    currentLeader: decodeCurrentLeader(tags),
+    snapshotId: decodeSnapshotId(tags),
+    ...records,
   }
 }
 
@@ -83,28 +82,27 @@ const buildDecodePartition = (options) => {
  * Builds the reader chain for one pair of decode options. `decoderCache` keeps one per pair, so a
  * fetch response allocates no closures.
  * @param {{ checkCrcs: boolean, maxDecompressedBatchBytes: number }} options
- * @returns {(rawData: Buffer) => Promise<object>}
+ * @returns {(rawData: Buffer, turn?: object|null) => Promise<object>}
  */
 const buildDecode = (options) => {
-  const decodePartition = buildDecodePartition(options)
-
-  const decodeResponse = async (decoder) => {
+  const decodeResponse = async (decoder, answer) => {
     const topicName = decoder.readUVarIntString()
+    answer.expansion.topic = topicName
     const partitions = Decoder.requireArray(
-      await decoder.readUVarIntArrayAsync(decodePartition),
+      await decoder.readUVarIntArrayAsync(decodePartition, answer),
       'FetchResponse.Responses.Partitions'
     )
     decoder.readTaggedFields()
     return { topicName, partitions }
   }
 
-  return async (rawData) => {
+  return async (rawData, turn) => {
     const decoder = new Decoder(rawData)
     const clientSideThrottleTime = decoder.readInt32()
     const errorCode = decoder.readInt16()
     const sessionId = decoder.readInt32()
     const responses = Decoder.requireArray(
-      await decoder.readUVarIntArrayAsync(decodeResponse),
+      await decoder.readUVarIntArrayAsync(decodeResponse, new AnswerRecords(options, turn, true)),
       'FetchResponse.Responses'
     )
     decoder.readTaggedFields()
@@ -119,15 +117,19 @@ const buildDecode = (options) => {
 const decoderFor = decoderCache(buildDecode)
 
 /**
+ * Decodes one answer; all its compressed batches share one decompression budget (see
+ * {@link AnswerRecords}).
  * @param {Buffer} rawData
  * @param {{ checkCrcs?: boolean, maxDecompressedBatchBytes?: number }} [options]
+ * @param {{ topic: string, partition: number }|null} [turn] the partition whose first compressed
+ *   batch gets the full `maxDecompressedBatchBytes` whatever the answer has left
  * @returns {Promise<object>}
  */
-const decode = (rawData, options = {}) => decoderFor(options)(rawData)
+const decode = (rawData, options = {}, turn = null) => decoderFor(options)(rawData, turn)
 
 module.exports = {
   decode,
-  buildDecodePartition,
+  decodePartition,
   parse: parseV12,
 }
 

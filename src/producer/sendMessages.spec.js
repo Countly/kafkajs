@@ -258,6 +258,36 @@ describe('Producer > sendMessages', () => {
     expect(cluster.refreshMetadata).toHaveBeenCalled()
   })
 
+  describe('a custom partitioner without a callback context', () => {
+    test('works on a frozen copy of each record: replacing one of its fields changes nothing the send carries', async () => {
+      require('./groupMessagesPerPartition').mockImplementation(
+        jest.requireActual('./groupMessagesPerPartition')
+      )
+      const record = { value: Buffer.from('v'), headers: { h: 'x' } }
+      const seen = []
+      const send = { records: [{ topic, messages: [record] }] }
+
+      const [{ messages: routed }] = await createSendMessages({
+        retrier: retry({ retries: 0 }),
+        logger: newLogger(),
+        cluster,
+        eosManager,
+        partitioner: ({ message }) => {
+          seen.push(message)
+          Reflect.set(message, 'value', 'replaced')
+          Reflect.set(message.headers, 'h', 'replaced')
+          return 0
+        },
+      }).partition(send)
+
+      expect(Object.isFrozen(seen[0])).toBe(true)
+      expect(Object.isFrozen(seen[0].headers)).toBe(true)
+      expect(seen[0]).not.toBe(record)
+      expect(routed[0]).toBe(record)
+      expect(record).toEqual({ value: Buffer.from('v'), headers: { h: 'x' } })
+    })
+  })
+
   describe('what the latest failed partitioning attempt leaves on the send', () => {
     const ONE = [{ value: 'v' }]
     const quickRetrier = () => retry({ retries: 2, initialRetryTime: 1, maxRetryTime: 1 })

@@ -222,14 +222,15 @@ describe('Cluster > metadata cache wiring', () => {
     }
 
     await cluster.brokerPool.refreshMetadata(['test-topic'])
-    expect(order).toEqual(['buildAddressed', 'update'])
+    // One build per broker the image names (nodes 1 and 2), both before the cache wakes anyone.
+    expect(order).toEqual(['buildAddressed', 'buildAddressed', 'update'])
   })
 
   test('update() runs with no await between it and the metadata assignment', () => {
     // Source-level proof, not a timing race: the order test above cannot see an await inserted
     // between the assignment and update(). This asserts the no-intervening-await guarantee
     // directly, by inspecting the method body between the two statements for a bare `await`.
-    const source = BrokerPool.prototype.refreshMetadataUnshared.toString()
+    const source = BrokerPool.prototype.publishMetadata.toString()
     const assignmentText = 'this.metadata = response'
     const assignmentIndex = source.lastIndexOf(assignmentText)
     const updateIndex = source.indexOf('this.metadataCache.update(', assignmentIndex)

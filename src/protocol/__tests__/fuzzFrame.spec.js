@@ -171,14 +171,16 @@ describe('Protocol > Fetch response > a frame that is not finished', () => {
 
   describe('in the frame buffer', () => {
     /**
-     * The storage the buffer holds, in the quantities of its equations: the capacity of the one
-     * accumulator, the bytes received into it and the bytes copied in all.
+     * The storage the buffer holds, in the quantities of its equations: the bytes of storage held
+     * (the frame's body, or the stores and staging blocks gathered before it), the bytes received
+     * of the frame and the bytes copied in all.
      * @param {FrameBuffer} frameBuffer
      * @returns {{ capacity: number, received: number, copied: number }}
      */
     const countersOf = (frameBuffer) => frameBuffer.usage
 
-    const INITIAL_CAPACITY = 64 * 1024
+    /** What a frame in progress may hold beyond twice the bytes received. */
+    const HELD_BEYOND_RECEIVED = 80 * 1024
 
     const buffered = (vector, { maxBodySize = 100 * 1024 * 1024 } = {}) => {
       const frames = []
@@ -207,7 +209,7 @@ describe('Protocol > Fetch response > a frame that is not finished', () => {
             const { capacity, received } = countersOf(frameBuffer)
             expect({ bytes, frames: frames.length }).toEqual({ bytes, frames: 0 })
             expect(capacity).toBeLessThanOrEqual(body.length)
-            expect(capacity).toBeLessThanOrEqual(Math.max(INITIAL_CAPACITY, 2 * received))
+            expect(capacity).toBeLessThanOrEqual(HELD_BEYOND_RECEIVED + 2 * received)
           }
         }
 
@@ -216,7 +218,7 @@ describe('Protocol > Fetch response > a frame that is not finished', () => {
         frameBuffer.push(frame.subarray(7))
 
         expect(frames).toEqual([body])
-        expect(countersOf(frameBuffer).copied).toBeLessThan(3 * body.length)
+        expect(countersOf(frameBuffer).copied).toBe(body.length)
       })
     })
 

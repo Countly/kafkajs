@@ -140,12 +140,38 @@ const runConsumer = async () => {
       isStale,
     }) => {
       resolveOffset('123')
+      resolveOffset(123)
+      resolveOffset(BigInt(123))
+      // @ts-expect-error a boolean is not an offset
+      resolveOffset(true)
       await heartbeat()
       commitOffsetsIfNecessary({
         topics: [
           {
             topic: 'topic-name',
             partitions: [{ partition: 0, offset: '500' }],
+          },
+        ],
+      })
+      commitOffsetsIfNecessary({
+        topics: [
+          {
+            topic: 'topic-name',
+            partitions: [
+              { partition: 0, offset: 500 },
+              { partition: 1, offset: BigInt(501) },
+            ],
+          },
+        ],
+      })
+      commitOffsetsIfNecessary({
+        topics: [
+          {
+            topic: 'topic-name',
+            partitions: [
+              // @ts-expect-error a boolean is not an offset
+              { partition: 0, offset: true },
+            ],
           },
         ],
       })
@@ -182,12 +208,20 @@ const runConsumer = async () => {
   consumer.paused()[0].partitions
 
   await consumer.commitOffsets([{ topic: 'topic-name', partition: 0, offset: '500' }])
+  await consumer.commitOffsets([{ topic: 'topic-name', partition: 0, offset: 500 }])
+  await consumer.commitOffsets([{ topic: 'topic-name', partition: 0, offset: BigInt(500) }])
+  // @ts-expect-error a boolean is not an offset
+  await consumer.commitOffsets([{ topic: 'topic-name', partition: 0, offset: true }])
   await consumer.commitOffsets([
     { topic: 'topic-name', partition: 0, offset: '501', metadata: null },
   ])
   await consumer.commitOffsets([
     { topic: 'topic-name', partition: 0, offset: '501', metadata: 'some-metadata' },
   ])
+  const saved: kafkajs.TopicPartitionOffsetAndMetadata = { topic: 'topic-name', partition: 0, offset: '1' }
+  const savedOffset: string = saved.offset
+  savedOffset.length
+  await consumer.commitOffsets([saved])
   await consumer.disconnect()
 }
 

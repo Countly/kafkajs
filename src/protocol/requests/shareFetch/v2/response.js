@@ -1,15 +1,21 @@
 const { ShareDecoder: Decoder } = require('../../shareFetch/codec')
 const decodeMessages = require('../../fetch/v4/decodeMessages')
 const { KafkaJSPartialMessageError } = require('../../../../errors')
+const { ExpansionBudget } = require('../../../message/compression/expansionBudget')
 
-/** @param {Decoder} decoder @param {object} options @returns {Promise<object>} Validated compact Records envelope with inherited messages/corruption result. */
+/**
+ * @param {Decoder} decoder
+ * @param {object} options Record decoder options, with the answer's `expansion` budget.
+ * @returns {Promise<object>} Validated compact Records envelope with inherited messages,
+ *   corruption and deferral result (`deferred` and the undecoded `rest`).
+ */
 const readRecords = async (decoder, options) => {
   const start = decoder.offset
   const length = decoder.readUVarInt()
   if (length === 0) throw new KafkaJSPartialMessageError('Null required Records')
   decoder.ensureReadable(length - 1, 'compact Records')
   decoder.offset = start
-  return decodeMessages(decoder, { ...options, compact: true })
+  return decodeMessages(decoder, { ...options, compact: true, keepRest: true })
 }
 
 /** @param {Decoder} decoder @param {object} [options] @returns {object} Decoded structure. */
@@ -92,15 +98,22 @@ const decodeBody = async (decoder, options) => {
 }
 
 /**
- * Decode a released flexible response without classifying broker errors.
+ * Decode a released flexible response without classifying broker errors. Every call gets its own
+ * decompression budget, shared by all partitions of the answer (see {@link ExpansionBudget}); a
+ * partition whose block the budget ended carries `deferred: true`, its records before that point
+ * and `rest`, the raw bytes from the batch that did not fit to the end of its block, which the
+ * caller decodes later with a fresh budget.
  * @param {Buffer} rawData Message body after the response header.
- * @param {{checkCrcs?: boolean}} [options] Inherited record decoder options.
+ * @param {object} [options] Inherited record decoder options.
+ * @param {boolean} [options.checkCrcs] Validate record batch checksums.
+ * @param {number} [options.maxDecompressedBatchBytes] Per-batch bound, also the answer's budget.
  * @returns {Promise<object>} Exact field domains; int64 offsets/lag remain decimal strings.
  * @throws {KafkaJSPartialMessageError} on malformed or truncated fields.
  */
 const decode = async (rawData, options = {}) => {
   const decoder = new Decoder(rawData)
-  const { throttleTimeMs, ...data } = await decodeBody(decoder, options)
+  const expansion = new ExpansionBudget(options.maxDecompressedBatchBytes)
+  const { throttleTimeMs, ...data } = await decodeBody(decoder, { ...options, expansion })
   decoder.finish()
   return { throttleTime: 0, clientSideThrottleTime: throttleTimeMs, ...data }
 }

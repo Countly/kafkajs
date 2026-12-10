@@ -29,6 +29,7 @@ const Fifo = require('../utils/fifo')
 const { Deadline, ExpiryTimer, MAX_DELAY } = require('./deadline')
 const { Types: Compression, BUILT_IN } = require('../protocol/message/compression')
 const { isBuiltIn } = require('./partitioners/builtIn')
+const DeliveryCallbacks = require('./deliveryCallbacks')
 const Accumulator = require('./state/accumulator')
 const { RequestBudget, recordsBytes, ownedBuffer } = require('./state/recordSize')
 const { captureEntries, OWNED_RECORDS } = require('../protocol/recordBatch/entries')
@@ -171,7 +172,7 @@ const leadersOfPartitions = (cluster, topic, partitions) => {
  * the sequence its batch was numbered with, under `OWNED_RECORDS` the entries the producer took
  * its records over as, and, given `codecOf`, the codec factory that compresses that batch alone.
  * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
- * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} [owned] by batch
+ * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} owned by batch
  * @param {(batch: object) => ?Function} [codecOf]
  * @returns {{ topic: string, partitions: { partition: number, firstSequence: number, messages: object[], compressionCodec?: ?Function }[] }[]}
  */
@@ -186,7 +187,7 @@ const topicDataOf = (batches, owned, codecOf) => {
     }
     const data = { partition, messages }
     if (firstSequence !== undefined) data.firstSequence = firstSequence
-    if (owned !== undefined) Object.defineProperty(data, OWNED_RECORDS, { value: owned.get(batch) })
+    Object.defineProperty(data, OWNED_RECORDS, { value: owned.get(batch) })
     if (codecOf) data.compressionCodec = codecOf(batch)
     entry.partitions.push(data)
   }
@@ -277,17 +278,15 @@ const byTopicThenPartition = (a, b) =>
   a.topicName < b.topicName ? -1 : a.topicName > b.topicName ? 1 : a.partition - b.partition
 
 /**
- * Settles every caller of a batch with the same value, once: after a fault in the loop (see
- * `DrainLoop#fault`) a batch on the wire is rejected before its answer arrives, and the answer
- * then settles nobody.
+ * Settles every caller of an unsettled batch with the same value. Its only callers read an answer
+ * after checking, in the same synchronous turn, that the batch's delivery has not settled: after a
+ * fault in the loop (see `DrainLoop#fault`) a batch on the wire is rejected before its answer
+ * arrives, and the answer then settles nobody.
  * @param {import('./state/partitionSequencer').PartitionBatch} batch
  * @param {object} metadata
  * @returns {void}
  */
 const resolveBatch = (batch, metadata) => {
-  if (deliveryOf(batch).settled) {
-    return
-  }
   for (const settler of batch.settlers) {
     settler.resolve(metadata)
   }
@@ -315,7 +314,7 @@ const rejectSettler = (settler, error, projected, settlement) => {
 }
 
 /**
- * Settles every caller of a batch with `error`, once, as `resolveBatch` does. Only a settlement
+ * Settles every caller of a batch with `error`, once (its settled check). Only a settlement
  * given the answer occurrence it settles with can give each accumulator send its own error,
  * carrying the records that send owns (see `Accumulator.projectionsFor`); every other settler, and
  * every settler of any other settlement, gets `error` itself.
@@ -455,7 +454,7 @@ class ProduceAttempt {
    * @param {() => string} getConnectionStatus producer connection status
    * @param {(delivery: Delivery) => void} expire settles a due delivery synchronously; the drain
    *   loop's also settles every other due delivery
-   * @param {number} [maxRequestSize=Infinity] cap checked at transmission
+   * @param {number} maxRequestSize cap checked at transmission
    * @param {import('./generation')} [generation] captured lifecycle; never recaptured
    * @param {() => (Error|null)} [getArmedError] the error the producer or this attempt's
    *   transaction was armed with, or null while neither is armed: nothing not yet written may then
@@ -466,7 +465,7 @@ class ProduceAttempt {
     deliveries,
     getConnectionStatus,
     expire,
-    maxRequestSize = Infinity,
+    maxRequestSize,
     generation,
     getArmedError = () => null,
     partitionOrder
@@ -520,7 +519,8 @@ class ProduceAttempt {
   /**
    * Keeps a pending custom compressor from holding the request after revocation, and clears the
    * race slot on settlement so a caller-rooted promise retains no batch or producer references.
-   * @param {() => Promise<Buffer>} compress
+   * @param {() => Promise<Buffer>} compress the delivery callbacks' asynchronous compressor, which
+   *   reports every failure of the caller's code by rejecting, never by throwing
    * @param {(error: *) => Error} wrapError wraps a compressor failure on the producer side of the race
    * @returns {Promise<Buffer>}
    */
@@ -537,14 +537,7 @@ class ProduceAttempt {
         },
       }
       this.cancelCodec = (error) => settleSlot(slot, 'cancel', error)
-      let pending
-      try {
-        pending = compress()
-      } catch (error) {
-        settleSlot(slot, 'reject', error)
-        return
-      }
-      attachSlot(pending, slot)
+      attachSlot(compress(), slot)
     })
   }
 
@@ -760,10 +753,10 @@ class Delivery {
    * @param {Send} send
    * @param {number} deadline when the batch's delivery timeout runs out; Infinity without one
    * @param {(delivery: Delivery) => void} detachDeadline removes this delivery's deadline ownership
-   * @param {(entry: object|null) => void} [releaseOrder] releases this delivery's partition-order
+   * @param {(entry: object|null) => void} releaseOrder releases this delivery's partition-order
    *   slot on terminal settlement
    */
-  constructor(send, deadline, detachDeadline, releaseOrder = null) {
+  constructor(send, deadline, detachDeadline, releaseOrder) {
     this.send = send
     this.deadline = deadline
     this.detachDeadline = detachDeadline
@@ -825,7 +818,7 @@ class Delivery {
     if (this.settled) return
     this.settled = true
     this.detachDeadline(this)
-    this.releaseOrder?.(this.order)
+    this.releaseOrder(this.order)
     this.retire()
     this.send.delivered(metadata)
   }
@@ -840,7 +833,7 @@ class Delivery {
     if (this.settled) return
     this.settled = true
     this.detachDeadline(this)
-    this.releaseOrder?.(this.order)
+    this.releaseOrder(this.order)
     if (!this.dispatched) {
       if (this.expired) this.batch.retire?.()
       else this.retire()
@@ -947,11 +940,11 @@ class DrainLoop {
    * @param {() => (Error|null)} options.getFatalError the producer's authority over whether it is
    *   fatal, whichever identity turned it so: a request drained for any identity is refused its
    *   write while it answers with an error
-   * @param {RequestBudget} [options.budget] the request-size plan of each request it drains, and
+   * @param {RequestBudget} options.budget the request-size plan of each request it drains, and
    *   the `maxRequestSize` its frames are refused above
    * @param {import('./generation')} [options.generation] this loop's captured lifecycle
    * @param {import('./deliveryCallbacks')} [options.callbacks]
-   * @param {PartitionOrder} [options.partitionOrder] shared per-partition unwritten order gate
+   * @param {PartitionOrder} options.partitionOrder shared per-partition unwritten order gate
    */
   constructor({
     logger,
@@ -962,10 +955,10 @@ class DrainLoop {
     compressionLevels,
     getConnectionStatus,
     getFatalError,
-    budget = new RequestBudget(),
+    budget,
     generation,
     callbacks,
-    partitionOrder = new PartitionOrder(),
+    partitionOrder,
   }) {
     this.#logger = logger
     this.#cluster = cluster
@@ -1915,9 +1908,7 @@ class DrainLoop {
     delivery.retryTime = own.retryTime
     delivery.batch = { ...batch, ...first, id: this.#nextId++, child: {} }
     delivery.batch.settlers.push(delivery)
-    if (own.order && !own.order.released) {
-      delivery.order = this.#partitionOrder.insertBefore(delivery, own.order)
-    }
+    delivery.order = this.#partitionOrder.insertBefore(delivery, own.order)
     Object.assign(batch, second, { child: {} })
     batch.settlers.push(own)
     own.send.add(delivery)
@@ -2013,12 +2004,12 @@ class DrainLoop {
   /**
    * Routing work a failure asks for before the next drain: a closed connection's broker is
    * dropped, and stale metadata is refreshed. Leader hints are published with their whole
-   * response (`#publishHints`). All best effort.
+   * response (`#publishHints`). All best effort. Its callers run it only while the loop's
+   * lifecycle is open, in the turn they check it.
    * @param {Error} e
    * @returns {void}
    */
   #sideChannels(e) {
-    if (this.#generation?.closed) return
     if (e.name === 'KafkaJSConnectionClosedError') {
       this.#cluster.removeBroker({ host: e.host, port: e.port, source: failureSourceOf(e) })
     }
@@ -2032,10 +2023,11 @@ class DrainLoop {
   /**
    * A batch the broker did not accept: the manager decides, and the loop acts on its verdict. A
    * re-send waits out its backoff in its queue, where a pass expires it once its deadline passes:
-   * the deadline bounds every re-send, and no other failure. A batch a fault already settled (see
-   * `DrainLoop#fault`) is not re-sent: it leaves the sequencer as an abandoned batch does. A re-sent
-   * batch keeps the answer's occurrence with its error, for a deadline that ends it; a batch that
-   * fails for good passes it on only when it rejects with the answer itself.
+   * the deadline bounds every re-send, and no other failure. Its callers pass only a batch whose
+   * delivery has not settled, and the manager's verdict settles none: a caller that waits between
+   * its settled check and this call would requeue a settled batch. A re-sent batch keeps the
+   * answer's occurrence with its error, for a deadline that ends it; a batch that fails for good
+   * passes it on only when it rejects with the answer itself.
    * @param {import('./state')} manager
    * @param {import('./state/partitionSequencer').PartitionBatch} batch
    * @param {Error} error
@@ -2054,10 +2046,6 @@ class DrainLoop {
         return
       case 'RETRY_IN_ORDER':
       case 'BUMP_EPOCH':
-        if (delivery.settled) {
-          this.#abandon(manager, delivery, error)
-          return
-        }
         delivery.recordFailure(error, occurrence)
         manager.sequencer.requeue(batch, Date.now() + this.#nextRetryTime(delivery))
         return
@@ -2257,6 +2245,9 @@ class DrainLoop {
  * @param {RequestBudget} [options.budget] the producer's request-size plan: both send paths keep
  *   each request within it, and refuse a frame above its `maxRequestSize` before writing it
  * @param {() => import('./generation')|undefined} [options.getGeneration] current lifecycle
+ * @param {import('./deliveryCallbacks')} [options.callbacks] the producer's callback context: a
+ *   custom partitioner always works on a frozen copy of each record, with a context of its own
+ *   when absent; custom codecs are wrapped only when it is given
  * @returns {{ sendPartitioned: Function, partition: Function, forceClose: Function, inTransaction: Function }} the
  *   `inTransaction` of a send that settled before it reached the send path arms the transaction
  */
@@ -2281,8 +2272,10 @@ const createSendMessages = ({
   let loop = null
   let loopGeneration
   const plainForces = new Set()
-  const customPartitioner = callbacks && !isBuiltIn(partitioner)
-  const route = customPartitioner ? callbacks.partitioner(partitioner) : partitioner
+  const customPartitioner = !isBuiltIn(partitioner)
+  const route = customPartitioner
+    ? (callbacks ?? new DeliveryCallbacks()).partitioner(partitioner)
+    : partitioner
 
   /**
    * The error a transactional send whose records could not be assigned to partitions rejects
@@ -2752,9 +2745,8 @@ const createSendMessages = ({
       )
       finish()
     }
-    /** @param {object} delivery the due batch's state @returns {void} */
+    /** @param {object} delivery an unsettled due batch's state @returns {void} */
     const expire = (delivery) => {
-      if (delivery.settled) return
       delivery.currentAttempt?.revoke()
       delivery.expired = true
       settle(
@@ -2953,11 +2945,8 @@ const createSendMessages = ({
         batch: head,
         currentAttempt: null,
         carried: false,
-        order: null,
       }
-      if (existing.order && !existing.order.released) {
-        headDelivery.order = partitionOrder.insertBefore(headDelivery, existing.order)
-      }
+      headDelivery.order = partitionOrder.insertBefore(headDelivery, existing.order)
       deliveries.set(head, headDelivery)
     }
 
@@ -2989,25 +2978,11 @@ const createSendMessages = ({
     }
 
     /**
-     * Waits until an unreleased batch in `sent` becomes the head of its partition's unwritten
-     * queue or settles (for example on expiry or forced close).
-     * @param {object[]} sent
-     * @returns {Promise<void>}
-     */
-    const waitForTurn = (sent) => {
-      const waits = []
-      for (const batch of sent) {
-        const entry = deliveries.get(batch).order
-        if (!entry || entry.released) continue
-        waits.push(partitionOrder.waitTurn(entry))
-      }
-      return waits.length > 0 ? Promise.race(waits).then(ignore) : RESOLVED
-    }
-
-    /**
      * Builds one request with fixed membership after filtering all prior awaits. Each batch's
      * records are taken over first; a batch whose records cannot be read any more fails alone,
-     * unwritten, and the request carries the others.
+     * unwritten, and the request carries the others. Every candidate is the head of its
+     * partition's unwritten order, and no entry is ever placed ahead of a head, so the write
+     * guard never refuses it as out of order.
      * @param {object} broker the broker already looked up
      * @param {object[]} candidates batches proposed for this broker
      * @returns {Promise<Error|null>} a genuine retriable failure, a private refusal, or no failure
@@ -3055,7 +3030,6 @@ const createSendMessages = ({
           return null
         }
         if (error instanceof ProduceAttemptTooLarge) repartition(sent, error)
-        if (error instanceof ProduceAttemptOutOfOrder) await waitForTurn(sent)
         // Only the batch whose codec failed settles, with the caller's own error; the others go
         // out again in a request of their own.
         if (error instanceof CodecFailure) {
@@ -3118,7 +3092,6 @@ const createSendMessages = ({
      * @returns {Promise<void>}
      */
     const work = async () => {
-      if (unsettled.size === 0) return
       let latest = -Infinity
       for (const batch of unsettled) latest = Math.max(latest, deliveries.get(batch).deadline)
       const remaining = latest - Date.now()

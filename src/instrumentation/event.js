@@ -1,11 +1,5 @@
 let id = 0
-const nextId = () => {
-  if (id === Number.MAX_VALUE) {
-    id = 0
-  }
-
-  return id++
-}
+const nextId = () => id++
 
 class InstrumentationEvent {
   /**

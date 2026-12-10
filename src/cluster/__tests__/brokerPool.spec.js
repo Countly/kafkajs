@@ -201,7 +201,7 @@ describe('Cluster > BrokerPool', () => {
 
       expect(brokerPool.seedBroker.isConnected()).toEqual(true)
       expect(removed).not.toContain(brokerPool.seedBroker)
-      expect(brokerPool.seedBroker.nodeId).toEqual(undefined)
+      expect(brokerPool.seedBroker.nodeId).toBeNull()
     })
 
     it('erases metadataExpireAt to force a metadata refresh', () => {
@@ -271,7 +271,7 @@ describe('Cluster > BrokerPool', () => {
       )
       expect(atSeedAddress).toBeInstanceOf(Broker)
       expect(atSeedAddress).not.toBe(bootstrap)
-      expect(bootstrap.nodeId).toEqual(undefined)
+      expect(bootstrap.nodeId).toBeNull()
       expect(bootstrap.retired).toEqual(true)
       expect(brokerPool.seedBroker).toEqual(undefined)
     })
@@ -542,7 +542,7 @@ describe('Cluster > BrokerPool', () => {
       const broker = await brokerPool.findConnectedBroker()
       expect(broker).toBe(brokerPool.seedBroker)
       expect(broker.isConnected()).toEqual(true)
-      expect(broker.nodeId).toEqual(undefined)
+      expect(broker.nodeId).toBeNull()
     })
   })
 })

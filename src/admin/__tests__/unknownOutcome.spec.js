@@ -1,6 +1,7 @@
 const apiKeys = require('../../protocol/requests/apiKeys')
 const {
   itemsOf,
+  keyOf,
   isMutation,
   owned,
   SINGLE_SEND,
@@ -88,6 +89,29 @@ it('a DeleteTopics quota refusal permits a resend only by the topic ids it refus
   }
   expect(resendable(apiKeys.DeleteTopics, refusal(['t', 'id-t', 0], ['t', 'id-x', 89]))).toBeNull()
   expect(resendable(apiKeys.DeleteTopics, refusal(['a', 'id-t', 0], ['t', 'id-t', 89]))).toBeNull()
+})
+
+it('a DeleteGroups answer permits a resend only of the groups its coordinator is still loading', () => {
+  const rows = (...codes) => ({
+    results: codes.map(([groupId, errorCode]) => ({ groupId, errorCode })),
+  })
+  expect(
+    resendable(apiKeys.DeleteGroups, rows(['a', 0], ['b', 14], ['c', 15], ['d', 16], ['e', 69]))
+  ).toEqual(new Set(['"b"']))
+  expect(resendable(apiKeys.DeleteGroups, rows(['c', 15], ['d', 16]))).toBeNull()
+  expect(resendable(apiKeys.DeleteGroups, rows(['a', 0], ['e', 69]))).toBeNull()
+})
+
+it('a DeleteGroups group id that is not a string makes the request unnamed', () => {
+  expect(items('DeleteGroups', ['g', 7])).toBeNull()
+  expect(items('DeleteGroups', [null])).toBeNull()
+})
+
+it('a DeleteGroups group id with a lone surrogate is named as the broker echoes it', () => {
+  const [named] = items('DeleteGroups', ['\ud800'])
+  expect(named).toBe('�')
+  const refused = resendable(apiKeys.DeleteGroups, { results: [{ groupId: named, errorCode: 14 }] })
+  expect(refused).toEqual(new Set([keyOf(named)]))
 })
 
 it('validateOnly exempts a request only when its version encodes the flag', () => {

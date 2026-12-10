@@ -1,7 +1,14 @@
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { CoverageBaseFinder, POLL_MS, MAX_WAIT_MS, MARGIN_MS } = require('../findCoverageBase')
+const {
+  CoverageBaseFinder,
+  POLL_MS,
+  MAX_WAIT_MS,
+  MARGIN_MS,
+  DOWNLOAD_ATTEMPTS,
+  DOWNLOAD_BACKOFF_MS,
+} = require('../findCoverageBase')
 
 const MINUTE = 60 * 1000
 const START = 1_000_000_000
@@ -10,6 +17,8 @@ const HEAD = 'a'.repeat(40)
 const PARENT = 'c'.repeat(40)
 const THIS_RUN = '999'
 const CAP_MINUTES = 123
+const TRANSIENT_ERROR = 'error fetching artifacts: HTTP 503: 503 Egress is over the account limit\n'
+const NO_ARTIFACT_ERROR = 'no artifact matches any of the names or patterns provided\n'
 
 /**
  * A scripted `git` and `gh` on a fake clock. A run is described in minutes after START:
@@ -17,15 +26,30 @@ const CAP_MINUTES = 123
  * artifact are done (the run's completion by default), `evidence` the measurement's `testsPassed`
  * (null: the run uploads none), `jobs` to replace the job list, `listedAt` when its matrix jobs
  * appear (before that only the finished plan is listed). `listFailures` makes the first calls that
- * list the runs fail.
+ * list the runs fail; `downloadFailures` does the same for the artifact download, failing with the
+ * text `downloadError`.
  */
 class FakeGitHub {
   /**
    * @param {object[]} runs
-   * @param {{mergeBase?: string, failOn?: string, listFailures?: number}} [options]
+   * @param {{mergeBase?: string, failOn?: string, listFailures?: number,
+   *   downloadFailures?: number, downloadError?: string}} [options]
    */
-  constructor(runs, { mergeBase = BASE, failOn = '', listFailures = 0 } = {}) {
+  constructor(
+    runs,
+    {
+      mergeBase = BASE,
+      failOn = '',
+      listFailures = 0,
+      downloadFailures = 0,
+      downloadError = TRANSIENT_ERROR,
+    } = {}
+  ) {
     this.listFailures = listFailures
+    this.downloadFailures = downloadFailures
+    this.downloadError = downloadError
+    this.attempts = 0
+    this.logs = []
     this.runs = runs.map((run) => {
       const merged = { branch: 'main', finishesAt: 0, evidence: true, ...run }
       return { ...merged, coverageDoneAt: merged.coverageDoneAt ?? merged.finishesAt }
@@ -48,6 +72,10 @@ class FakeGitHub {
 
   exportEnv = (name, value) => {
     this.exported[name] = value
+  }
+
+  log = (text) => {
+    this.logs.push(text)
   }
 
   /** @returns {number} milliseconds slept in total */
@@ -95,7 +123,9 @@ class FakeGitHub {
   download(args) {
     const id = args[2]
     const run = this.runs.find((candidate) => candidate.id === id)
-    if (run.evidence === null || !this.after(run.coverageDoneAt)) throw new Error('no artifact')
+    this.attempts++
+    if (this.downloadFailures-- > 0) throw new Error(this.downloadError)
+    if (run.evidence === null || !this.after(run.coverageDoneAt)) throw new Error(NO_ARTIFACT_ERROR)
     const dir = args[args.indexOf('--dir') + 1]
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(
@@ -129,6 +159,7 @@ describe('scripts > ci > findCoverageBase', () => {
       sleep: github.sleep,
       now: github.now,
       exportEnv: github.exportEnv,
+      log: github.log,
       capMinutes: CAP_MINUTES,
       env: {
         GITHUB_REPOSITORY: 'owner/repo',
@@ -184,6 +215,47 @@ describe('scripts > ci > findCoverageBase', () => {
     expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
     expect(github.sleeps).toEqual([])
     expect(github.downloads).toEqual([])
+  })
+
+  test('a base run with no coverage-frozen artifact is tried once, with no retry and no note', async () => {
+    const github = new FakeGitHub([{ id: '101', evidence: null }])
+    expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
+    expect(github.attempts).toBe(1)
+    expect(github.sleeps).toEqual([])
+    expect(github.logs).toContain('run 101 has no coverage-frozen evidence')
+  })
+
+  test('a download that fails transiently is retried with a growing delay, then read', async () => {
+    const github = new FakeGitHub([{ id: '101' }], { downloadFailures: 2 })
+    expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
+    expect(github.attempts).toBe(3)
+    expect(github.sleeps).toEqual([DOWNLOAD_BACKOFF_MS, DOWNLOAD_BACKOFF_MS * 2])
+    expect(github.downloads.map(({ id }) => id)).toEqual(['101'])
+  })
+
+  test('a download that keeps failing is reported as not downloaded, never as missing evidence', async () => {
+    const github = new FakeGitHub([{ id: '101' }], { downloadFailures: Infinity })
+    const { base, note } = await finderFor(github).find()
+    expect(base).toBe(BASE)
+    expect(note).toBe(
+      'the evidence of base run 101 (https://github.com/owner/repo/actions/runs/101) could not be ' +
+        `downloaded after ${DOWNLOAD_ATTEMPTS} attempts ` +
+        '(error fetching artifacts: HTTP 503: 503 Egress is over the account limit), ' +
+        'so its measurement is unknown, not missing; rerun this check'
+    )
+    expect(github.attempts).toBe(DOWNLOAD_ATTEMPTS)
+    expect(github.sleeps).toEqual([
+      DOWNLOAD_BACKOFF_MS,
+      DOWNLOAD_BACKOFF_MS * 2,
+      DOWNLOAD_BACKOFF_MS * 4,
+    ])
+    expect(github.logs).not.toContain('run 101 has no coverage-frozen evidence')
+  })
+
+  test('a failed download does not hide a measurement another run gave', async () => {
+    const github = new FakeGitHub([{ id: '101' }, { id: '102' }], { downloadFailures: 4 })
+    expect(await finderFor(github).find()).toEqual({ base: BASE, note: '' })
+    expect(github.downloads.map(({ id }) => id)).toEqual(['102'])
   })
 
   test('with no base run at all it returns at once', async () => {

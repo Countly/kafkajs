@@ -1216,7 +1216,13 @@ module.exports = class Broker {
    *                           message may decompress to, in bytes, for every codec. It also sets the record
    *                           ceiling, `max(1, floor(bytes / 512))` records per batch or compressed message. One
    *                           past either is a corrupt batch or message (`KafkaJSCorruptRecordError`) that ends its
-   *                           partition's records in the response.
+   *                           partition's records in the response. It is also the budget of the
+   *                           whole response across its compressed batches: a batch that does not
+   *                           fit what is left ends its partition's records like a cut tail, and
+   *                           that partition carries `deferred: true`.
+   * @param {{topic: string, partition: number}|null} [request.expansionTurn=null] the partition, by
+   *   topic name, whose first compressed batch gets the full `maxDecompressedBatchBytes` whatever
+   *   the response has left
    * @param {Map<string, string>} [request.topicIds] topic name -> topic id, for every topic in
    *   this request. A request that supplies none is capped at the last version keyed by name, so a
    *   caller that knows nothing about topic ids keeps working unchanged.
@@ -1254,6 +1260,7 @@ module.exports = class Broker {
     rackId = '',
     checkCrcs = true,
     maxDecompressedBatchBytes,
+    expansionTurn = null,
     sessionId = 0,
     sessionEpoch = -1,
     forgottenTopics = [],
@@ -1312,6 +1319,7 @@ module.exports = class Broker {
       rackId,
       checkCrcs,
       maxDecompressedBatchBytes,
+      expansionTurn,
     })
 
     const response = await this[PRIVATE.SEND_REQUEST](built, guard)
@@ -1422,7 +1430,8 @@ module.exports = class Broker {
    * @public
    * @param {object} request Camel-case wire fields of the selected codec.
    * @param {boolean} [request.checkCrcs=true] Validate record batch checksums.
-   * @param {number} [request.maxDecompressedBatchBytes] Decompression ceiling for one batch, in bytes.
+   * @param {number} [request.maxDecompressedBatchBytes] Decompression ceiling for one batch, in
+   *   bytes, and for each decoded part of the answer across its compressed batches.
    * @param {object} [options] Private send context, never serialized.
    * @param {(frameLength?: number) => Error|null} [options.guard] The caller's pre-write refusal.
    * @returns {Promise<object>} The decoded response, with acquired ranges, hints and endpoints intact.

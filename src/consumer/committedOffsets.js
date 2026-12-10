@@ -122,7 +122,7 @@ class CommittedOffsetReader {
           if (!operation?.guard() && losesCoordinator(error) && usedBinding) {
             if (usedSharedLookup) {
               this.coordinatorLookup.invalidate(usedBinding, error)
-            } else if (standaloneLease) {
+            } else {
               this.cluster.invalidateCoordinatorBinding(standaloneLease, usedBinding, error)
             }
           }

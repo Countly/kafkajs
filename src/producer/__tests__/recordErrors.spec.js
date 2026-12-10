@@ -1900,6 +1900,19 @@ describe('Accumulator.projectionsFor', () => {
       },
     ],
     ['an unexpected own field', (answer) => Object.assign(answer, { extra: {} })],
+    [
+      'a required field read through an accessor',
+      (answer) =>
+        Object.defineProperty(answer, 'code', {
+          get: () => INVALID_RECORD,
+          enumerable: true,
+          configurable: true,
+        }),
+    ],
+    [
+      'a field of an unexpected type',
+      (answer) => Object.assign(answer, { code: String(answer.code) }),
+    ],
   ])('%s is delivered unchanged', async (_, change) => {
     const { batch, sends } = await sharedBatch()
     const answer = answerError(INVALID_RECORD, [0])
@@ -1957,6 +1970,80 @@ describe('Accumulator.projectionsFor', () => {
     expect(answer.recordErrors).toBe(entries)
   })
 
+  test.each([
+    ['a null record error', () => null],
+    ['a record error that is not frozen', () => ({ batchIndex: 0, errorMessage: 'bad' })],
+    [
+      'a record error with a third field',
+      () => Object.freeze({ batchIndex: 0, errorMessage: 'bad', extra: 'x' }),
+    ],
+  ])('%s is delivered unchanged to every send', async (_, entry) => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+    const entries = Object.freeze([entry()])
+    answer.recordErrors = entries
+
+    const projected = await settleWith(batch, answer, occurrenceFor(answer, batch))
+
+    expect(projected).toBeNull()
+    expect(sends[0].value).toBe(answer)
+    expect(sends[1].value).toBe(answer)
+    expect(answer.recordErrors).toBe(entries)
+  })
+
+  test('a projected delivery timeout of a send whose other batch was written rejects with outcome unknown around the send’s own timeout', async () => {
+    const batches = []
+    const accumulator = new Accumulator({
+      linger: 1000,
+      batchSize: 16384,
+      partition: async ({ records }) =>
+        records.flatMap(({ topic, messages }) =>
+          messages.map((record) => ({ topic, partition: record.partition, messages: [record] }))
+        ),
+      sendPartitioned: (request) => {
+        batches.push(...request.batches)
+        return new Promise(() => {})
+      },
+    })
+    const sent = watch(
+      accumulator.append({
+        acks: -1,
+        topicMessages: Accumulator.snapshot([
+          { topic: TOPIC, messages: [message('a', 0), message('b', 1)] },
+        ]),
+      })
+    )
+    await flushAll()
+    accumulator.flush()
+    await flushAll()
+    const [written, failed] = [0, 1].map((id) => batches.find(({ partition }) => partition === id))
+    const answer = answerError(INVALID_RECORD, [0], 1)
+    const timeout = new KafkaJSDeliveryTimeout('late', { cause: answer, outcome: 'unsent' })
+
+    for (const settler of written.settlers) {
+      settler.resolve({ topicName: TOPIC, partition: 0, errorCode: 0, baseOffset: '5' })
+    }
+    const projected = await settleWith(failed, timeout, occurrenceFor(answer, failed))
+
+    expect(projected).not.toBeNull()
+    expect(sent.state).toBe('rejected')
+    const error = sent.value
+    expect(error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(error).toMatchObject({
+      message: 'Some records of this send may have been written: late',
+      outcome: 'unknown',
+    })
+    expect(error.cause).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(error.cause).not.toBe(timeout)
+    expect(error.cause).toMatchObject({ message: 'late', outcome: 'unsent' })
+    expectProtocolParity(error.cause.cause, answer)
+    expect(error.cause.cause.recordErrors).toEqual([
+      { ...answer.recordErrors[0], record: recordOf('b') },
+    ])
+    expect(timeout.outcome).toBe('unsent')
+    expectRaw(answer)
+  })
+
   test('a timeout and its cause format their own stacks on demand and propagate formatter exceptions', async () => {
     const { batch, sends } = await sharedBatch()
     const answer = answerError(NOT_ENOUGH_REPLICAS, [0])
@@ -2008,6 +2095,11 @@ describe('Accumulator.projectionsFor', () => {
       'a wrapper that is not a delivery timeout',
       (answer) => new KafkaJSError('wrapped', { cause: answer }),
     ],
+    [
+      'a delivery timeout with an unexpected own field',
+      (answer) =>
+        Object.assign(new KafkaJSDeliveryTimeout('late', { cause: answer }), { extra: {} }),
+    ],
   ])('%s gets no projection and runs no getter', async (_, wrap) => {
     const { batch, sends } = await sharedBatch()
     const answer = answerError(INVALID_RECORD, [0])
@@ -2032,5 +2124,27 @@ describe('Accumulator.projectionsFor', () => {
 
     expect(Accumulator.projectionsFor({ ...batch, ...head }, answer, occurrence)).toBeNull()
     expect(Accumulator.projectionsFor({ ...batch, ...tail }, answer, occurrence)).toBeNull()
+  })
+})
+
+describe('Producer > the record errors that name no record of their batch', () => {
+  const { unresolvedIndices } = require('../state/recordErrors')
+
+  test('are read from plain own entries only, and no proxy trap or getter runs', () => {
+    const trap = jest.fn()
+    const traps = { get: trap, getOwnPropertyDescriptor: trap, ownKeys: trap, has: trap }
+    const answer = answerError(INVALID_RECORD, [0])
+    answer.recordErrors = [
+      null,
+      'bad',
+      new Proxy({ batchIndex: 9 }, traps),
+      Object.defineProperty({}, 'batchIndex', { get: trap, enumerable: true }),
+      { batchIndex: 4 },
+      { batchIndex: 0 },
+    ]
+
+    expect(unresolvedIndices(answer, 1)).toEqual([4])
+    expect(unresolvedIndices(new Proxy(answer, traps), 1)).toEqual([])
+    expect(trap).not.toHaveBeenCalled()
   })
 })

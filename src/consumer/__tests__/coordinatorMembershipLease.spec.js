@@ -1123,6 +1123,9 @@ describe('Consumer > coordinator membership lease', () => {
 
     // The dropped binding is not redialled: the next heartbeat looks the coordinator up again and
     // succeeds on port 19092 without ever seeing NOT_COORDINATOR.
+    // The lookup asks node 2 first: it is the one ordinary peer that is not on the dead port, so a
+    // dial to 9092 can only be the coordinator reconnecting.
+    jest.spyOn(Math, 'random').mockReturnValue(0)
     const dialsToOldPort = scripted.socketsOpenedTo({ host: '127.0.0.1', port: 9092 })
     await jest.advanceTimersByTimeAsync(100)
     await drive(protocol.heartbeat({ interval: 50 }), 'heartbeat on rediscovered port 19092')

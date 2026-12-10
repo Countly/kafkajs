@@ -25,13 +25,14 @@ client. See [Known issues](MigrationGuide-3-0-0.md#known-issues).
 ## Unanswered mutations
 
 Each public admin call sends a mutating request at most once per item. Broker errors after
-sending are final and keep the method's existing error or result shape, except two refusals the
+sending are final and keep the method's existing error or result shape, except three refusals the
 broker makes before it applies anything, which are sent again within the `retry` budget and the
 call's deadline: topics a `deleteTopics` answer refused by a controller-mutation quota
 (`THROTTLING_QUOTA_EXCEEDED`, 89), only when every topic that failed in that answer has code 89
-and a topic ID, sent again only by those IDs, and a `deleteOffsets` or
+and a topic ID, sent again only by those IDs; a `deleteOffsets` or
 `removeMembersFromConsumerGroup` request the group coordinator answered with a top-level
-`COORDINATOR_LOAD_IN_PROGRESS` (14). If a reply is missing
+`COORDINATOR_LOAD_IN_PROGRESS` (14); and a `deleteGroups` group whose row is
+`COORDINATOR_LOAD_IN_PROGRESS` (14), sent again to the same coordinator. If a reply is missing
 or cannot be decoded, the call rejects with `KafkaJSUnknownOutcomeError` even if other requests
 returned rows. The `requests` field names the APIs, versions, brokers and, where available,
 items of unresolved writes. Check the broker state before repeating the call.
@@ -1113,7 +1114,7 @@ try {
 }
 ```
 
-On brokers supporting DeleteGroups v3, each result includes `errorMessage: string | null`. Failed results in `KafkaJSDeleteGroupsError` retain the broker's per-group message. Older versions omit this optional field. The existing rejection and retry contracts are unchanged, except that a retry sends only the groups no coordinator has answered yet, so a group that was deleted is never sent again.
+On brokers supporting DeleteGroups v3, each result includes `errorMessage: string | null`. Failed results in `KafkaJSDeleteGroupsError` retain the broker's per-group message. Older versions omit this optional field. A retry sends only the groups no coordinator has settled yet, so a group that was deleted is never sent again. A group whose row says its coordinator is still loading it (`COORDINATOR_LOAD_IN_PROGRESS`, 14) is sent again to the same coordinator within the `retry` budget and the call's deadline; when the retries run out it is reported in `KafkaJSDeleteGroupsError` with its last row. A row with `COORDINATOR_NOT_AVAILABLE` (15), `NOT_COORDINATOR` (16) or any other code is final and reported in `KafkaJSDeleteGroupsError`, as in 2.2.4, because the coordinator may already have deleted the group. A group id listed twice is sent once and has one row. An answer that leaves a sent group out, repeats one or names one that was not sent rejects with `KafkaJSInvariantViolation` and is not sent again.
 
 ## <a name="describe-share-groups"></a> Describe share groups
 

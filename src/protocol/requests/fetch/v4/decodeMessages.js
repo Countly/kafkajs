@@ -2,6 +2,7 @@ const Decoder = require('../../../decoder')
 const MessageSetDecoder = require('../../../messageSet/decoder')
 const RecordBatchDecoder = require('../../../recordBatch/v0/decoder')
 const { KafkaJSCorruptRecordError } = require('../../../../errors')
+const { ExpansionBudgetExhausted } = require('../../../message/compression/expansionBudget')
 
 // The magic byte is at the same offset for all current message formats, but the 4 bytes
 // between the size and the magic is dependent on the version.
@@ -62,13 +63,22 @@ const nextBatchOf = (last) => {
  *        batch) and to the legacy message set decoder (CRC-32 of each message); see their JSDoc
  * @param {number} [options.maxDecompressedBatchBytes] forwarded to {@link RecordBatchDecoder} and
  *        to the legacy message set decoder
+ * @param {import('../../../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
+ *        the answer's decompression budget, shared by every partition of the answer; a batch
+ *        that does not fit it ends the block like a cut tail and sets `deferred`
  * @param {boolean} [options.compact=false] read the records block as COMPACT_RECORDS (a UVarInt of
  *        length + 1, 0 meaning null) rather than as an INT32 length. Fetch v12+ is flexible; every
  *        earlier version keeps the INT32. Only the size read changes — the record-batch loop, the
  *        CRC check and the partial-tail tolerance are shared.
+ * @param {boolean} [options.keepRest=false] return `rest` with a deferred result; only a caller
+ *        that decodes the rest later sets it, so no other result holds a view of the frame
  * @returns {Promise<{ messages: object[], nextBatchOffset?: string, nextBatchLeaderEpoch?: number,
+ *          deferred?: true, rest?: Buffer,
  *          corruption?: { reason: string, offset: string, error: KafkaJSCorruptRecordError } }>}
- *          the decoded records; `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
+ *          the decoded records; `deferred` when the budget ended the block before a complete
+ *          batch, with `rest` under `keepRest`: the block's bytes from that batch on (a view of
+ *          the block, not a copy), which {@link decodeRecordsBlock} decodes later;
+ *          `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
  *          last complete magic 2 batch and its leader epoch, which a batch emptied by compaction
  *          still carries (see {@link nextBatchOf}); and `corruption` naming the first corrupt
  *          complete batch or legacy message when there was one. Each property is absent
@@ -88,17 +98,28 @@ const decodeMessages = async (decoder, options = {}) => {
   }
 
   decoder.ensureReadable(messagesSize, 'FetchResponse.Records')
-  const messagesBuffer = decoder.readBytes(messagesSize)
+  return decodeRecordsBlock(decoder.readBytes(messagesSize), options)
+}
+
+/**
+ * Decodes a records block already read whole, without its length prefix, under the rules of
+ * {@link decodeMessages}; the `rest` a budget cut returned is such a block.
+ * @param {Buffer} messagesBuffer the block's bytes, not empty
+ * @param {object} options the {@link decodeMessages} options; `compact` is not read
+ * @returns {Promise<object>} what {@link decodeMessages} returns
+ */
+const decodeRecordsBlock = async (messagesBuffer, options) => {
   const messagesDecoder = new Decoder(messagesBuffer)
 
   if (isLegacy(messagesBuffer, 0)) {
-    return MessageSetDecoder(messagesDecoder, messagesSize, options)
+    return MessageSetDecoder(messagesDecoder, messagesBuffer.length, options)
   }
 
   const messages = []
   let last
 
   while (messagesDecoder.canReadBytes(1) && !isLegacy(messagesBuffer, messagesDecoder.offset)) {
+    const start = messagesDecoder.offset
     try {
       const recordBatch = await RecordBatchDecoder(messagesDecoder, options)
       last = recordBatch
@@ -112,6 +133,15 @@ const decodeMessages = async (decoder, options = {}) => {
       // See https://cwiki.apache.org/confluence/display/KAFKA/A+Guide+To+The+Kafka+Protocol#AGuideToTheKafkaProtocol-FetchAPI
       if (e.name === 'KafkaJSPartialMessageError') {
         break
+      }
+
+      if (e instanceof ExpansionBudgetExhausted) {
+        return {
+          messages,
+          ...nextBatchOf(last),
+          deferred: true,
+          ...(options.keepRest && { rest: messagesBuffer.subarray(start) }),
+        }
       }
 
       if (e instanceof KafkaJSCorruptRecordError) {
@@ -130,3 +160,4 @@ const decodeMessages = async (decoder, options = {}) => {
 }
 
 module.exports = decodeMessages
+module.exports.decodeRecordsBlock = decodeRecordsBlock

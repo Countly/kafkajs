@@ -559,8 +559,22 @@ new Kafka({
   2. a broker responds with `REBOOTSTRAP_REQUIRED` (protocol error code 129); or
   3. every broker the client currently knows about has become unreachable.
 
+  Trigger 3 counts only connection failures: a broker that refuses the connection, times out
+  while connecting, has a host name that does not resolve, closes the socket before it answers
+  or sends an invalid frame. A broker that rejects the credentials, fails the TLS handshake or
+  answers with any other error is reachable and never counts, because rebuilding from the same
+  list cannot fix it. It fires only once metadata has succeeded since the last rebootstrap, and
+  not when another caller connected a broker or received new metadata while the brokers were
+  tried. That last-success condition is a deliberate difference from the Java client, which
+  rebootstraps whenever no broker is available: a cluster that stays unreachable costs one
+  rebootstrap per successful metadata answer, never one per retry, and trigger 1 covers a
+  cluster that never answers.
+
   With `'none'`, none of the above happen: a `REBOOTSTRAP_REQUIRED` response surfaces as the
-  non-retriable `KafkaJSProtocolError` it already is, restoring the pre-3.0 behavior.
+  non-retriable `KafkaJSProtocolError` it already is, restoring the pre-3.0 behavior. While the
+  client looks for a broker to connect to (the discovery pass), it is one broker's failure, and
+  the next known broker is tried. A call that picks among the known brokers itself, such as a
+  coordinator lookup, fails at once with it, as with any error that is not a connection failure.
 
   The second trigger also covers ApiVersions v5, which Kafka 4.4 brokers offer (KIP-1242): once
   the client knows the cluster and a node, its ApiVersions request names the intended cluster id
@@ -608,9 +622,14 @@ records the broker had already appended when a produce is retried.
 A metadata answer or failure that arrives after the rebootstrap, for a refresh sent
 before it, changes no cached metadata, no broker table and no recovery clock, starts no further
 rebootstrap, and the refresh rejects with a retriable `KafkaJSConnectionError` ("Metadata refresh
-was overtaken by a rebootstrap"). Two exceptions keep their own error: a caller that refused first
-(a lifecycle close or a deadline), and a `REBOOTSTRAP_REQUIRED` answer to the refresh's own
-requests that started the rebootstrap. A refresh whose answer was accepted just before the rebootstrap
+was overtaken by a rebootstrap"). A caller that refused first (a lifecycle close or a deadline)
+keeps its own error. A `REBOOTSTRAP_REQUIRED` answer to the refresh's own request ends the same
+way once the rebootstrap it started has worked; if that rebootstrap fails, the refresh rejects with
+its failure. When a known broker answers `REBOOTSTRAP_REQUIRED` while the client looks for a broker
+to connect to, the client tries no other known broker: it rebootstraps and, when that worked (or
+another rebootstrap worked since the call began), goes on once to the new bootstrap connection; the
+answer is the error only when no rebootstrap worked, or when the new bootstrap connection answers
+it too. A refresh whose answer was accepted just before the rebootstrap
 stops installing at the rebootstrap and rejects the same way, but what it already did before (for
 example a `TOPIC_RECREATED` event or a dropped producer topic) stays done. A refresh started after a
 rebootstrap never shares a request with one started before it. The client does not resend the

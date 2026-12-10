@@ -5,12 +5,13 @@ const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
 const { buildRequest } = require('../groupProtocol/heartbeatState')
 const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
-const { KafkaJSConnectionError } = require('../../errors')
+const { KafkaJSConnectionError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
 const { ON_WRITE } = require('../../broker/privateOptions')
 const { createPatternGroup } = require('./fixtures/patternGroup')
 const { Kafka, logLevel } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { metadataV13 } = require('../../../testHelpers/wire/expected')
+const { Schedule } = require('../../../testHelpers/schedule')
 const { lanes } = require('../../../testHelpers/lane')
 const {
   liveCase,
@@ -73,7 +74,11 @@ const clusterWith = (answers) => {
     nodeId: 1,
     allowAutoTopicCreation: true,
     connectionPool: { host: 'localhost', port: 9092, rack: null },
-    metadata: jest.fn(async () => answers.shift()),
+    // Written at once, as a real broker's request is once its connection takes it.
+    metadata: jest.fn(async (topics, options) => {
+      options?.[ON_WRITE]?.()
+      return answers.shift()
+    }),
   }
   cluster.brokerPool.brokers = { 1: broker }
   cluster.brokerPool.findConnectedBroker = async () => broker
@@ -376,7 +381,7 @@ describe('discovery refreshes and their scope', () => {
       connectionPool: { host: 'localhost', port: 9092, rack: null },
       metadata: jest.fn(async () => metadata(['orders-1', 'payments-1'])),
     }
-    pool.findConnectedBroker = async () => pool.seedBroker
+    pool.findConnectedBroker = async () => pool.seedBroker ?? broker
     pool.bootstrap.replace = async () => {
       pool.seedBroker = next
       return next
@@ -424,6 +429,8 @@ describe('discovery refreshes and their scope', () => {
     test.each(closures)('through %s', async (method, other) => {
       const gates = [gate(), gate(), gate(), gate(), gate(), gate()]
       const { cluster, broker } = clusterWith(gates.map(({ promise }) => promise))
+      // One refresh episode per call that joined none; the line sends their requests one at a time.
+      const episodes = jest.spyOn(cluster.brokerPool, 'refreshMetadataUnshared')
       const scope = new Subscription()
       const onMetadata = jest.fn()
       const call = (name, options) =>
@@ -432,32 +439,35 @@ describe('discovery refreshes and their scope', () => {
       try {
         settled.push(call(method), call(method))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(1)
+        expect(episodes).toHaveBeenCalledTimes(1)
 
         settled.push(call(other))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(2)
+        expect(episodes).toHaveBeenCalledTimes(2)
 
         scope.add({ topics: ['literal'], policy: { kind: 'earliest' } })
         settled.push(call(method))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(3)
+        expect(episodes).toHaveBeenCalledTimes(3)
 
         scope.retireMetadata()
         settled.push(call(method))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(4)
+        expect(episodes).toHaveBeenCalledTimes(4)
 
         settled.push(call(method, { metadataScope: new Subscription() }))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(5)
+        expect(episodes).toHaveBeenCalledTimes(5)
+        expect(broker.metadata).toHaveBeenCalledTimes(1)
 
-        // Only the reply of the request issued after the last declaration and retirement installs.
-        for (const { release } of gates.slice(0, 3)) release(metadata(['stale']))
+        // Only the episode begun after the last declaration and retirement installs: the others
+        // take the first answer or leave before the follow-up request carries the last one.
+        gates[0].release(metadata(['stale']))
         await Promise.all(settled.slice(0, 4))
         expect(cluster.brokerPool.metadata).toBeNull()
         expect(onMetadata).not.toHaveBeenCalled()
-        gates[3].release(metadata(['current']))
+        expect(broker.metadata).toHaveBeenCalledTimes(2)
+        gates[1].release(metadata(['current']))
         await settled[4]
         expect(cluster.brokerPool.metadata.topicMetadata[0].topic).toBe('current')
         expect(onMetadata).toHaveBeenCalledTimes(1)
@@ -476,23 +486,24 @@ describe('discovery refreshes and their scope', () => {
 
     test('unscoped calls do not join across a registration or a release', async () => {
       const gates = [gate(), gate(), gate()]
-      const { cluster, broker } = clusterWith(gates.map(({ promise }) => promise))
+      const { cluster } = clusterWith(gates.map(({ promise }) => promise))
+      const episodes = jest.spyOn(cluster.brokerPool, 'refreshMetadataUnshared')
       const scope = new Subscription()
       const settled = []
       try {
         settled.push(cluster.refreshMetadata(), cluster.refreshMetadata())
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(1)
+        expect(episodes).toHaveBeenCalledTimes(1)
 
         cluster.useConsumerMetadataScope(scope)
         settled.push(cluster.refreshMetadata())
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(2)
+        expect(episodes).toHaveBeenCalledTimes(2)
 
         cluster.releaseConsumerMetadataScope(scope)
         settled.push(cluster.refreshMetadata())
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(3)
+        expect(episodes).toHaveBeenCalledTimes(3)
       } finally {
         for (const { release } of gates) release(metadata(['stale']))
         await Promise.allSettled(settled)
@@ -716,4 +727,313 @@ describe.each(lanes())('a topic created after a pattern subscription on the %s l
       caseTimeout(60000)
     )
   }
+})
+
+describe('a discovery read on an empty broker table whose first seed is down', () => {
+  const SEEDS = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(() => {
+    scripted = createScriptedCluster({ nodes: SEEDS }).down(0)
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: SEEDS.map(({ host, port }) => `${host}:${port}`),
+      socketFactory: scripted.socketFactory,
+      clientId: 'dead-first-seed',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {object[]} the Metadata requests the cluster wrote */
+  const asked = () => scripted.requests().filter(({ api }) => api === 'Metadata')
+
+  test('a staged read rotates to the second seed instead of retrying the dead one', async () => {
+    const result = await cluster.stageMetadata({ topics: [] })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
+    expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
+    expect(asked()).toHaveLength(1)
+  })
+
+  test('a group read rotates to the second seed instead of retrying the dead one', async () => {
+    const result = await cluster.groupMetadata({
+      topics: [],
+      allowAutoTopicCreation: false,
+      deadlineAt: performance.now() + 5000,
+      guard: () => null,
+    })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1])
+    expect(cluster.brokerPool.seedBroker.connectionPool.host).toBe('node1')
+    expect(asked()).toHaveLength(1)
+  })
+})
+
+describe('a discovery read on a listed broker table with no connected broker', () => {
+  const NODES = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+    { id: 2, host: 'node2', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(async () => {
+    scripted = createScriptedCluster({ nodes: NODES })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'dead-first-broker',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(Object.keys(cluster.brokerPool.brokers)).toEqual(['0', '1', '2'])
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+    scripted.down(0)
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {string[]} the node ids of the connected ordinary brokers */
+  const connectedIds = () =>
+    Object.entries(cluster.brokerPool.brokers)
+      .filter(([, broker]) => broker.isConnected())
+      .map(([id]) => id)
+
+  test('a group read skips the dead first broker instead of retrying it', async () => {
+    const result = await cluster.groupMetadata({
+      topics: [],
+      allowAutoTopicCreation: false,
+      deadlineAt: performance.now() + 5000,
+      guard: () => null,
+    })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
+    expect(connectedIds()).toHaveLength(1)
+    expect(connectedIds()).not.toContain('0')
+  })
+
+  test('a staged read skips the dead first broker instead of retrying it', async () => {
+    const result = await cluster.stageMetadata({ topics: [] })
+
+    expect(result.brokers.map(({ nodeId }) => nodeId).sort()).toEqual([0, 1, 2])
+    expect(connectedIds()).toHaveLength(1)
+    expect(connectedIds()).not.toContain('0')
+  })
+})
+
+describe('a discovery read on a listed broker table whose first dial fails authentication', () => {
+  const NODES = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+    { id: 2, host: 'node2', port: 9092 },
+  ]
+  let scripted
+  let cluster
+
+  beforeEach(async () => {
+    const schedule = new Schedule()
+    scripted = createScriptedCluster({ nodes: NODES, schedule, profile: 'sasl' })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'refused-credentials',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      sasl: { mechanism: 'plain', username: 'u', password: 'p' },
+      retry: { initialRetryTime: 1, maxRetryTime: 1, factor: 0, multiplier: 1, retries: 4 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+    schedule.once(
+      { api: 'SaslAuthenticate' },
+      { errorCode: 58, errorMessage: 'bad credentials', authBytes: null }
+    )
+  })
+
+  afterEach(async () => {
+    await cluster.disconnect()
+  })
+
+  /** @returns {number} the SaslAuthenticate requests written so far */
+  const authentications = () =>
+    scripted.requests().filter(({ api }) => api === 'SaslAuthenticate').length
+
+  test('a group read keeps the failure and dials no other broker', async () => {
+    const before = authentications()
+
+    await expect(
+      cluster.groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 5000,
+        guard: () => null,
+      })
+    ).rejects.toMatchObject({ name: 'KafkaJSSASLAuthenticationError' })
+
+    expect(authentications()).toBe(before + 1)
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+  })
+
+  test('a staged read keeps the failure and dials no other broker', async () => {
+    const before = authentications()
+
+    await expect(cluster.stageMetadata({ topics: [] })).rejects.toMatchObject({
+      name: 'KafkaJSSASLAuthenticationError',
+    })
+
+    expect(authentications()).toBe(before + 1)
+    expect(Object.values(cluster.brokerPool.brokers).some((broker) => broker.isConnected())).toBe(
+      false
+    )
+  })
+})
+
+describe('discovery reads share one retry budget', () => {
+  const SEEDS = [
+    { id: 0, host: 'node0', port: 9092 },
+    { id: 1, host: 'node1', port: 9092 },
+  ]
+  const RETRIES = 3
+  let scripted
+  let cluster
+
+  /**
+   * @param {object} [retry] retry options over the one-millisecond default
+   * @returns {void} builds an unconnected cluster over both seeds
+   */
+  const build = (retry = {}) => {
+    scripted = createScriptedCluster({ nodes: SEEDS })
+    cluster = new Cluster({
+      logger: newLogger(),
+      brokers: SEEDS.map(({ host, port }) => `${host}:${port}`),
+      socketFactory: scripted.socketFactory,
+      clientId: 'discovery-budget',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: {
+        initialRetryTime: 1,
+        maxRetryTime: 1,
+        factor: 0,
+        multiplier: 1,
+        retries: RETRIES,
+        ...retry,
+      },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+  }
+
+  /** @returns {Promise<void>} ten event-loop turns, so scripted dials and failures have landed */
+  const turns = async () => {
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  afterEach(async () => {
+    jest.useRealTimers()
+    await cluster.disconnect()
+  })
+
+  test('a staged read with every seed down dials once per attempt and ends as the budget is spent', async () => {
+    build()
+    scripted.down(0).down(1)
+
+    const error = await cluster.stageMetadata({ topics: [] }).catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a group read with every seed down dials once per attempt and ends as the budget is spent', async () => {
+    build()
+    scripted.down(0).down(1)
+
+    const error = await cluster
+      .groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 5000,
+        guard: () => null,
+      })
+      .catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a staged read after a seed connects and then drops stays within one budget', async () => {
+    build()
+    let dropped = false
+    scripted.hook({
+      onExecute: ({ api }) => {
+        if (api !== 'Metadata' || dropped) return
+        dropped = true
+        scripted.down(0).down(1).clientLoss(0, 1)
+      },
+    })
+
+    const error = await cluster.stageMetadata({ topics: [] }).catch((caught) => caught)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(scripted.sockets()).toHaveLength(RETRIES + 1)
+  })
+
+  test('a group read leaves no retry timer armed once its deadline passed', async () => {
+    build({ initialRetryTime: 60000, maxRetryTime: 60000 })
+    scripted.down(0).down(1)
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+
+    const read = cluster
+      .groupMetadata({
+        topics: [],
+        allowAutoTopicCreation: false,
+        deadlineAt: performance.now() + 500,
+        guard: () => null,
+      })
+      .catch((caught) => caught)
+    await turns()
+    expect(scripted.sockets()).toHaveLength(1)
+    const armed = jest.getTimerCount()
+
+    jest.advanceTimersByTime(500)
+    const error = await read
+
+    expect(error).toMatchObject({ type: 'JOIN_DEADLINE_EXCEEDED' })
+    // The deadline timer fired and the retry delay was cancelled; nothing else changed.
+    expect(jest.getTimerCount()).toBe(armed - 2)
+  })
 })

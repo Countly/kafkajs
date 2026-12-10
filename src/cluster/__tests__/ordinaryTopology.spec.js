@@ -870,7 +870,11 @@ describe('Cluster > ordinary topology', () => {
 
   test('with the request timeout not enforced, a silent broker holds the line only until its bound; the refresh that selected another broker goes out there and the late answer installs nothing', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
-    const { scripted, schedule, cluster, state } = open()
+    // No in-flight cap: the silent request stays in flight on its connection after the line's
+    // bound, and the next request to the same broker must still be written beside it.
+    const { scripted, schedule, cluster, state } = open({
+      options: { maxInFlightRequests: null },
+    })
     state.image = [row(1, 9092), row(2, 9093)]
     state.topics = {
       a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
@@ -1250,6 +1254,20 @@ describe('OrdinaryTopology', () => {
     expect(topology.brokers).toEqual({ 1: first })
     expect(topology.rackOf(1)).toBe('b')
     expect(topology.rackOf(2)).toBeUndefined()
+    expect(create).toHaveBeenCalledTimes(2)
+  })
+
+  test('an image that names no broker detaches nothing and keeps the revision', () => {
+    const topology = new OrdinaryTopology()
+    topology.publish([row(1, 9092, 'a'), row(2, 9093)], create)
+    const table = { ...topology.brokers }
+    const { revision } = topology
+
+    expect(topology.publish([], create)).toEqual([])
+
+    expect(topology.brokers).toEqual(table)
+    expect(topology.rackOf(1)).toBe('a')
+    expect(topology.revision).toBe(revision)
     expect(create).toHaveBeenCalledTimes(2)
   })
 

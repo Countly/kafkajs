@@ -387,10 +387,12 @@ class AdminLedgerScenario {
         })
       )
     const independentGroupMasks = []
+    const coordinatorOf = new Map()
     for (const groupId of this.groupIds) {
       const { coordinator } = await p.invoke(() =>
         this.seed.findGroupCoordinator({ groupId, coordinatorType: 0 })
       )
+      coordinatorOf.set(groupId, `${coordinator.host}:${coordinator.port}`)
       const broker = await this.raw(coordinator.host, coordinator.port)
       const response = await p.invoke(() =>
         broker.describeGroups({ groupIds: [groupId], includeAuthorizedOperations: true })
@@ -422,9 +424,22 @@ class AdminLedgerScenario {
     await p.invoke(() => observedCluster.addTargetTopic(this.topic))
     const targetBaseline = [...observedCluster.targetTopics].sort()
     p.requests.length = 0
-    const descriptions = await p.invoke(() =>
-      admin.describeGroups(this.groupIds, { includeAuthorizedOperations: true })
-    )
+    const consumerDescribe = jest.spyOn(Broker.prototype, 'consumerGroupDescribe')
+    let descriptions
+    let askedAt
+    try {
+      descriptions = await p.invoke(() =>
+        admin.describeGroups(this.groupIds, { includeAuthorizedOperations: true })
+      )
+    } finally {
+      const { calls, contexts } = consumerDescribe.mock
+      askedAt = calls.flatMap(([{ groupIds }], index) =>
+        groupIds.map((groupId) => [groupId, contexts[index].brokerAddress])
+      )
+      consumerDescribe.mockRestore()
+    }
+    // Each id once, to its own coordinator.
+    expect(askedAt.sort()).toEqual([...coordinatorOf].sort())
     expect(descriptions.groups.map(({ groupId }) => groupId).sort()).toEqual(
       [...this.groupIds].sort()
     )
@@ -1074,12 +1089,40 @@ class AdminLedgerScenario {
     expect(
       await p.invoke(() => admin.createPartitions({ topicPartitions: [{ topic, count: 2 }] }))
     ).toBeUndefined()
-    expect((await metadata()).topics[0].partitions).toHaveLength(2)
+    await p.poll(async () => (await metadata()).topics[0].partitions.length === 2)
     const resource = { type: 2, name: topic }
     const configs = () =>
       p.invoke(() =>
         admin.describeConfigs({ resources: [{ ...resource, configNames: ['retention.ms'] }] })
       )
+    // A config change reaches brokers asynchronously, so a read right after a write can be stale.
+    // `refused` is a value that must never be seen: seeing it fails at once instead of at the deadline.
+    const awaitRetention = async (value, refused) => {
+      const expected = asDescribed({ name: 'retention.ms', value })
+      const refusedValue =
+        refused === undefined ? undefined : asDescribed({ name: 'retention.ms', value: refused })
+      let last
+      try {
+        await p.poll(async () => {
+          last = (await configs()).resources[0].configEntries
+          if (
+            refusedValue &&
+            last.some(({ configValue }) => configValue === refusedValue.configValue)
+          ) {
+            throw new Error(`retention.ms became ${refused}, a validate-only call was applied`)
+          }
+          return last.some(
+            ({ configName, configValue }) =>
+              configName === expected.configName && configValue === expected.configValue
+          )
+        })
+      } catch (error) {
+        throw new Error(
+          `retention.ms did not become ${value}: ${error.message}; last observation: ${JSON.stringify(last)}`,
+          { cause: error }
+        )
+      }
+    }
     const before = await configs()
     p.items(before.resources)
     const candidate = [{ name: 'retention.ms', value: '600000' }]
@@ -1104,9 +1147,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    expect((await configs()).resources[0].configEntries).toContainEqual(
-      expect.objectContaining(asDescribed(candidate[0]))
-    )
+    await awaitRetention(candidate[0].value)
     const changes = [{ name: 'retention.ms', value: '-1', operation: AlterConfigOpTypes.SET }]
     p.items(
       (
@@ -1118,9 +1159,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    expect((await configs()).resources[0].configEntries).toContainEqual(
-      expect.objectContaining(asDescribed(candidate[0]))
-    )
+    await awaitRetention(candidate[0].value, '-1')
     p.items(
       (
         await p.invoke(() =>
@@ -1128,9 +1167,7 @@ class AdminLedgerScenario {
         )
       ).resources
     )
-    expect((await configs()).resources[0].configEntries).toContainEqual(
-      expect.objectContaining(asDescribed({ name: 'retention.ms', value: '-1' }))
-    )
+    await awaitRetention('-1')
     const replicas = (await metadata()).topics[0].partitions[0].replicas
     const reassignment = (nodes) =>
       admin.alterPartitionReassignments({

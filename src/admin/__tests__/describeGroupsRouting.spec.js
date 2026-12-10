@@ -14,6 +14,7 @@ const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLease
 const {
   KafkaJSConnectionError,
   KafkaJSError,
+  KafkaJSGroupCoordinatorNotFound,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRequestTimeoutError,
   KafkaJSTimeout,
@@ -2214,38 +2215,159 @@ describe('Admin > describeGroups > two coordinators', () => {
     expect(found).toEqual(['a'])
   })
 
-  test('retries a lookup and describes its group while another lookup is pending', async () => {
+  /**
+   * Coordinators by node id, each describing every id it is asked, and a lookup that answers for
+   * `id` on `nodeOf(id)` after `delayOf(id)` ms, or throws what `failOf(id, attempt)` returns.
+   */
+  const timedLookups = ({ nodeOf, delayOf, failOf = () => null }) => {
     const found = []
-    const node = {
-      nodeId: 0,
+    const nodes = [0, 1].map((nodeId) => ({
+      nodeId,
       consumerGroupDescribe: jest.fn(async ({ groupIds }) => ({
         groups: groupIds.map(consumerGroupRow),
       })),
-    }
+    }))
     const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         found.push(groupId)
-        if (found.length === 1) throw new KafkaJSError('The coordinator is not available yet')
-        if (groupId === 'b') await after(40)
-        return node
+        const attempt = found.filter((id) => id === groupId).length
+        const delay = delayOf(groupId, attempt)
+        if (delay > 0) await after(delay)
+        const failure = failOf(groupId, attempt)
+        if (failure) throw failure
+        return nodes[nodeOf(groupId)]
       }),
     })
     const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster })
+    const sent = (node) => node.consumerGroupDescribe.mock.calls.map(([{ groupIds }]) => groupIds)
+    return { admin, found, nodes, sent }
+  }
+
+  test('sends one request per coordinator when the lookups answer in different turns', async () => {
+    const delays = { a: 0, b: 0, c: 5, d: 25 }
+    const { admin, nodes, sent } = timedLookups({
+      nodeOf: (id) => (id === 'a' || id === 'c' ? 0 : 1),
+      delayOf: (id) => delays[id],
+    })
+
+    const outcome = observe(admin.describeGroups(['a', 'b', 'c', 'd']))
+    await driveUntilSettled(outcome)
+
+    expect(outcome.error).toBeUndefined()
+    expect(outcome.value.groups.map(({ groupId }) => groupId)).toEqual(['a', 'b', 'c', 'd'])
+    expect(sent(nodes[0])).toEqual([['a', 'c']])
+    expect(sent(nodes[1])).toEqual([['b', 'd']])
+  })
+
+  test('sends a retried lookup with an id whose lookup was still pending, in one request', async () => {
+    const { admin, found, nodes, sent } = timedLookups({
+      nodeOf: () => 0,
+      delayOf: (id) => (id === 'b' ? 40 : 0),
+      failOf: (id, attempt) =>
+        id === 'a' && attempt === 1
+          ? new KafkaJSError('The coordinator is not available yet')
+          : null,
+    })
 
     const outcome = observe(admin.describeGroups(['a', 'b']))
     for (let step = 0; step < 3; step++) {
       await new Promise(setImmediate)
       await jest.advanceTimersByTimeAsync(10)
     }
-    const early = node.consumerGroupDescribe.mock.calls.map(([request]) => request.groupIds)
+    const early = sent(nodes[0])
     await driveUntilSettled(outcome)
 
-    expect(early).toEqual([['a']])
+    expect(early).toEqual([])
     expect(outcome.error).toBeUndefined()
     expect(found).toEqual(['a', 'b', 'a'])
-    expect(node.consumerGroupDescribe.mock.calls.map(([request]) => request.groupIds)).toEqual([
-      ['a'],
-      ['b'],
+    expect(sent(nodes[0])).toEqual([['a', 'b']])
+  })
+
+  test('sends a located id once a sibling lookup fails, without waiting for its retry', async () => {
+    const { admin, found, nodes, sent } = timedLookups({
+      nodeOf: () => 0,
+      delayOf: (id, attempt) => (id === 'b' && attempt === 1 ? 5 : 0),
+      failOf: (id, attempt) =>
+        id === 'b' && attempt === 1
+          ? new KafkaJSError('The coordinator is not available yet')
+          : null,
+    })
+
+    const outcome = observe(admin.describeGroups(['a', 'b']))
+    await new Promise(setImmediate)
+    await new Promise(setImmediate)
+    const held = sent(nodes[0])
+    await jest.advanceTimersByTimeAsync(10)
+    await new Promise(setImmediate)
+    const beforeRetry = sent(nodes[0])
+    const lookupsBeforeRetry = found.length
+    await driveUntilSettled(outcome)
+
+    expect(held).toEqual([])
+    expect(beforeRetry).toEqual([['a']])
+    expect(lookupsBeforeRetry).toBe(2)
+    expect(outcome.error).toBeUndefined()
+    expect(found).toEqual(['a', 'b', 'b'])
+    expect(sent(nodes[0])).toEqual([['a'], ['b']])
+  })
+
+  test('ends the call without sending a located id when a sibling lookup fails terminally', async () => {
+    const { admin, found, nodes, sent } = timedLookups({
+      nodeOf: () => 0,
+      delayOf: (id) => (id === 'b' ? 5 : 0),
+      failOf: (id) =>
+        id === 'b' ? new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator') : null,
+    })
+
+    const outcome = observe(admin.describeGroups(['a', 'b']))
+    await driveUntilSettled(outcome)
+
+    expect(outcome.error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(found).toEqual(['a', 'b'])
+    expect(sent(nodes[0])).toEqual([])
+  })
+
+  test('sends classic attempts in one request once every relocation of the call has settled', async () => {
+    let refreshes = 0
+    let classicRequests = 0
+    const node = {
+      nodeId: 0,
+      consumerGroupDescribe: notConsumerGroups,
+      describeGroups: jest.fn(async ({ groupIds }) => {
+        const moved = classicRequests++ === 0
+        return {
+          groups: groupIds.map((groupId) =>
+            moved
+              ? {
+                  ...classicGroupRow(groupId),
+                  errorCode: NOT_COORDINATOR,
+                  members: [],
+                  error: createErrorFromCode(NOT_COORDINATOR),
+                }
+              : classicGroupRow(groupId)
+          ),
+        }
+      }),
+    }
+    const cluster = withCoordinatorLeases({
+      refreshMetadata: jest.fn(() => after(refreshes++ === 0 ? 5 : 25)),
+      findGroupCoordinator: jest.fn(async () => node),
+    })
+    const admin = createAdmin({ logger: newLogger(), retry: tenMsRetry, cluster })
+    const sent = () => node.describeGroups.mock.calls.map(([{ groupIds }]) => groupIds)
+
+    const outcome = observe(admin.describeGroups(['a', 'b']))
+    for (let step = 0; step < 3; step++) await new Promise(setImmediate)
+    await jest.advanceTimersByTimeAsync(20)
+    await new Promise(setImmediate)
+    const whileLocating = sent()
+    await driveUntilSettled(outcome)
+
+    expect(whileLocating).toEqual([['a', 'b']])
+    expect(outcome.error).toBeUndefined()
+    expect(sent()).toEqual([
+      ['a', 'b'],
+      ['a', 'b'],
     ])
   })
 

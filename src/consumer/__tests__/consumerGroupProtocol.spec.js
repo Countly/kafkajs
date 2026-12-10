@@ -2,7 +2,7 @@ const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
-const { COOPERATIVE } = require('../groupProtocol/interface')
+const { COOPERATIVE, ConsumerOperation } = require('../groupProtocol/interface')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSConnectionError } = require('../../errors')
 const { newLogger } = require('testHelpers')
@@ -1070,6 +1070,52 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       h.protocol.onMembershipError(createErrorFromCode(27))
 
       expect(h.protocol.state).toEqual(JOINING)
+    })
+
+    it('ignores a verdict that belongs to a membership already replaced', async () => {
+      const ownership = new GroupOwnership()
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 4 })], ownership })
+      await await startStep(h)
+      const before = h.protocol.state
+      const error = createErrorFromCode(25)
+      const verdict = { kind: 'lost', error, fatal: false, sentOwnership: ownership.token() }
+      ownership.renew()
+
+      h.protocol.onMembershipError(error, verdict)
+
+      expect(h.protocol.state).toEqual(before)
+      expect(ownership.refusal(ownership.token())).toBeNull()
+
+      h.protocol.onMembershipError(error, { ...verdict, sentOwnership: ownership.token() })
+
+      expect(h.protocol.state).toEqual(FENCED)
+    })
+
+    it.each([
+      [25, FENCED],
+      [112, FATAL],
+    ])(
+      'tells a loss verdict that does not say whether it is fatal by its code %i',
+      async (code, state) => {
+        const h = build({ answers: [heartbeatResponse({ memberEpoch: 4 })] })
+        await await startStep(h)
+        const error = createErrorFromCode(code)
+
+        h.protocol.onMembershipError(error, { kind: 'lost', error })
+
+        expect(h.protocol.state).toEqual(state)
+      }
+    )
+
+    it('is a no-op for a verdict that is neither a loss nor fatal', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 4 })] })
+      await await startStep(h)
+      const before = h.protocol.state
+      const error = createErrorFromCode(25)
+
+      h.protocol.onMembershipError(error, { kind: 'revoked', error, fatal: false })
+
+      expect(h.protocol.state).toEqual(before)
     })
   })
 
@@ -2802,23 +2848,78 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-1)
     })
 
-    it('completes the leave without ever looking for a coordinator', async () => {
+    it('looks a lost coordinator up once and completes the leave at the request timeout with one warning', async () => {
       const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
       await await startStep(h)
       h.manager.stop()
       h.cluster.dropCoordinatorBindings()
       // A never-settling lookup, which is what the cluster's retrier looks like from here: it
       // retries for tens of seconds. A rejecting double would reject instantly and would pass
-      // even if the leave awaited the lookup, so it proves nothing about the wait.
+      // even if the leave waited on the lookup unbounded, so it proves nothing about the wait.
       h.cluster.findGroupCoordinator.mockImplementation(() => new Promise(() => {}))
       h.cluster.findGroupCoordinator.mockClear()
       const before = h.sent.length
+      let done = false
+      const leaving = h.protocol.leave().then(() => {
+        done = true
+      })
 
-      await expect(h.protocol.leave()).resolves.toBeUndefined()
+      await jest.advanceTimersByTimeAsync(29990)
+      expect(done).toBe(false)
+      await jest.advanceTimersByTimeAsync(10)
+      await leaving
 
-      expect(h.cluster.findGroupCoordinator).not.toHaveBeenCalled()
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       expect(h.sent).toHaveLength(before)
       expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+      expect(h.logged.warn).toHaveBeenCalledWith(
+        'Leaving without a heartbeat: no coordinator was found before the close',
+        expect.objectContaining({ groupId: GROUP_ID })
+      )
+    })
+
+    it('sends the leave to the coordinator its one lookup finds, at -2 for a static member', async () => {
+      const h = build({
+        answers: [heartbeatResponse({ memberEpoch: 3 })],
+        groupInstanceId: 'static-member',
+      })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      h.cluster.findGroupCoordinator.mockClear()
+
+      await h.protocol.leave()
+
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-2)
+      expect(h.logged.warn).not.toHaveBeenCalled()
+    })
+
+    it('ends the lookup at the close deadline when that comes before the request timeout', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      h.cluster.findGroupCoordinator.mockImplementation(() => new Promise(() => {}))
+      h.cluster.findGroupCoordinator.mockClear()
+      const before = h.sent.length
+      const operation = new ConsumerOperation({ deadlineAt: performance.now() + 500 })
+      let done = false
+      const leaving = h.protocol.leave({ operation }).then(() => {
+        done = true
+      })
+
+      await jest.advanceTimersByTimeAsync(490)
+      expect(done).toBe(false)
+      await jest.advanceTimersByTimeAsync(10)
+      await leaving
+
+      expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(h.sent).toHaveLength(before)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+      operation.finish()
     })
 
     it('leaves the same way when the coordinator lookup would fail outright', async () => {
@@ -2828,9 +2929,86 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       h.cluster.dropCoordinatorBindings()
       h.cluster.findGroupCoordinator.mockRejectedValue(new KafkaJSConnectionError('nope'))
 
+      const before = h.sent.length
+
       await expect(h.protocol.leave()).resolves.toBeUndefined()
 
       expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.sent).toHaveLength(before)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+    })
+
+    /**
+     * A joined member on a stopped manager whose binding was published on `unopened` and never
+     * connected, as a heartbeat lookup the stop cut short leaves it.
+     * @returns {Promise<{ h: object, unopened: object, before: number }>}
+     */
+    const unopenedBindingAtStop = async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      const unopened = {
+        consumerGroupHeartbeat: jest.fn(async () => heartbeatResponse({ memberEpoch: -1 })),
+        isConnected: () => false,
+      }
+      h.cluster.dropCoordinatorBindings()
+      h.cluster.findGroupCoordinator.mockResolvedValueOnce(unopened)
+      await h.protocol.coordinatorLookup.resolve()
+      expect(h.protocol.coordinatorLookup.currentBinding.transport.broker).toBe(unopened)
+      h.cluster.findGroupCoordinator.mockClear()
+      return { h, unopened, before: h.sent.length }
+    }
+
+    it('looks the coordinator up once and leaves on the binding it finds when the binding the stop finds has no open connection', async () => {
+      const { h, unopened, before } = await unopenedBindingAtStop()
+
+      await h.protocol.leave()
+
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(unopened.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.sent).toHaveLength(before + 1)
+      expect(h.sent.at(-1).memberEpoch).toEqual(-1)
+      expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.logged.warn).not.toHaveBeenCalled()
+    })
+
+    it('sends no leave on a binding with no open connection when the stop finds no coordinator', async () => {
+      const { h, unopened, before } = await unopenedBindingAtStop()
+      h.cluster.findGroupCoordinator.mockRejectedValue(new KafkaJSConnectionError('nope'))
+
+      await expect(h.protocol.leave()).resolves.toBeUndefined()
+
+      expect(h.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(unopened.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.sent).toHaveLength(before)
+      expect(h.protocol.state).toEqual(UNSUBSCRIBED)
+      expect(h.logged.warn).toHaveBeenCalledTimes(1)
+    })
+
+    it('writes the leave only after the calls in flight at its lookup have settled', async () => {
+      const h = build({ answers: [heartbeatResponse({ memberEpoch: 3 })] })
+      await await startStep(h)
+      h.manager.stop()
+      h.cluster.dropCoordinatorBindings()
+      let settleInFlight
+      const drain = jest
+        .spyOn(h.protocol.coordinatorLookup, 'drain')
+        .mockImplementation(() => new Promise((resolve) => (settleInFlight = resolve)))
+      const before = h.sent.length
+      const leaving = h.protocol.leave()
+
+      await jest.advanceTimersByTimeAsync(100)
+
+      expect(drain).toHaveBeenCalledTimes(1)
+      expect(drain.mock.calls[0][0]).toBeGreaterThan(0)
+      expect(drain.mock.calls[0][0]).toBeLessThanOrEqual(30000)
+      expect(h.sent).toHaveLength(before)
+
+      settleInFlight(0)
+      await leaving
+
+      expect(h.sent).toHaveLength(before + 1)
+      expect(h.sent[h.sent.length - 1].memberEpoch).toEqual(-1)
     })
 
     it('leaves anyway when the leave heartbeat itself fails', async () => {
@@ -3207,6 +3385,45 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       const result = await await startStep(h, context({ growSubscription: undefined }))
 
       expect(result.assignment).toEqual({ 'topic-a': [0] })
+    })
+  })
+
+  describe('A round retired after its step resolved the target', () => {
+    it('fails the step with the round refusal instead of returning a result to apply', async () => {
+      const h = build({
+        answers: [heartbeatResponse({ assignment: assignmentOf([[TOPIC_ID_A, [0]]]) })],
+      })
+      const refusal = new Error('the round was retired')
+      const round = { guard: jest.fn(() => refusal) }
+
+      await expect(startStep(h, context({ round }))).rejects.toBe(refusal)
+
+      expect(round.guard).toHaveBeenCalledTimes(1)
+      expect(h.protocol.owned()).toEqual([])
+    })
+  })
+
+  describe('A step result that is not an object', () => {
+    it.each([[undefined], [null], ['result']])('is never superseded: %s', (result) => {
+      const h = build()
+
+      expect(h.protocol.isResultSuperseded(result)).toBe(false)
+    })
+  })
+
+  describe('Withdrawing the owned set from a member with nothing to reconcile', () => {
+    it('keeps it stable and asks for no tick', async () => {
+      const h = build({
+        answers: [heartbeatResponse({ memberEpoch: 4, assignment: assignmentOf([]) })],
+      })
+      await await startStep(h)
+      expect(h.protocol.state).toEqual(STABLE)
+      h.manager.calls.length = 0
+
+      h.protocol.withdrawOwned()
+
+      expect(h.protocol.state).toEqual(STABLE)
+      expect(h.manager.calls).toEqual([])
     })
   })
 

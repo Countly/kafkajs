@@ -4,12 +4,9 @@ const Cluster = require('../index')
 const Generation = require('../../producer/generation')
 const ConnectionPool = require('../../network/connectionPool')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../errors')
-const { responseHeaderVersion } = require('../../protocol/headers')
-const apiKeys = require('../../protocol/requests/apiKeys')
-const { respondWithFrame } = require('../../../testHelpers/fakeSocket')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
-const metadataPair = require('../../../testHelpers/wire/metadataV13')
 const { newLogger } = require('testHelpers')
 
 /**
@@ -103,15 +100,23 @@ const outcome = (promise) =>
   )
 
 /**
- * Runs two refreshes against the bootstrap broker whose replies are both ready at once; each
- * publishes in full, the older first.
+ * Runs two refreshes begun together; the line sends them one after the other, each on the broker
+ * current when it starts, and each publishes in full, the older first.
  * @param {ReturnType<typeof build>} fixture
  * @param {object} older the first reply
  * @param {object} newer the second reply
  * @returns {Promise<Map<string, Broker>>} the brokers the two replies built, by host
  */
 const overlap = async ({ pool, seed }, older, newer) => {
-  seed.metadata.mockResolvedValueOnce(older).mockResolvedValueOnce(newer)
+  const replies = [older, newer]
+  const answer = async () => replies.shift()
+  seed.metadata.mockImplementation(answer)
+  const create = pool.createBroker.getMockImplementation()
+  pool.createBroker.mockImplementation((options) => {
+    const created = create(options)
+    created.metadata.mockImplementation(answer)
+    return created
+  })
   await Promise.all([
     pool.refreshMetadata([], { isCurrent: () => true }),
     pool.refreshMetadata([], { isCurrent: () => true }),
@@ -436,7 +441,7 @@ describe('Overlapping metadata refreshes', () => {
     expect(peer.retire).toHaveBeenCalledTimes(1)
   })
 
-  it('leave the broker table on the endpoint the metadata names when both replies share a data event', async () => {
+  it('leave the broker table on the endpoint the later reply names when two refreshes begin together on the wire', async () => {
     const seam = createScriptedCluster({
       nodes: [
         { id: 0, host: 'seed', port: 9092 },
@@ -460,22 +465,21 @@ describe('Overlapping metadata refreshes', () => {
         cluster.brokerPool.refreshMetadata([], { isCurrent: () => true }),
         cluster.brokerPool.refreshMetadata([], { isCurrent: () => true }),
       ])
-      const records = await Promise.all(gates.map((gate) => gate.arrived()))
-      const frames = []
-      records.forEach(({ correlationId }, index) => {
-        const reply = {
-          brokers: [
-            { nodeId: 0, host: 'seed', port: 9092 },
-            { nodeId: 1, host: index === 0 ? 'first' : 'second', port: 9092 },
-          ],
-          controllerId: 0,
-          topics: [],
-        }
-        const header = responseHeaderVersion(apiKeys.Metadata, 13)
-        const socket = { emit: (_, frame) => frames.push(frame) }
-        respondWithFrame({ socket }, correlationId, header, metadataPair.buildResponse(reply))
+      const reply = (host) => ({
+        brokers: [
+          { nodeId: 0, host: 'seed', port: 9092 },
+          { nodeId: 1, host, port: 9092 },
+        ],
+        controllerId: 0,
+        topics: [],
       })
-      seam.sockets()[0].emit('data', Buffer.concat(frames))
+      await gates[0].arrived()
+      await settled()
+      // One Metadata request at a time: the second refresh waits for the first one's answer.
+      expect(gates[1].call).toBeNull()
+      gates[0].release(reply('first'))
+      await gates[1].arrived()
+      gates[1].release(reply('second'))
       await refreshing
 
       const { brokerPool } = cluster
@@ -493,7 +497,7 @@ describe('Overlapping metadata refreshes', () => {
       seam.assertClean()
     } finally {
       await cluster.disconnect()
-      for (const gate of gates) gate.release()
+      for (const gate of gates) if (gate.settle) gate.release()
       for (const socket of seam.sockets()) socket.destroy()
     }
   })
@@ -683,7 +687,7 @@ describe('a closed producer lifecycle and a leader hint', () => {
   })
 
   /**
-   * An offline cluster with its bootstrap broker built and t-0 cached at epoch 1.
+   * An offline cluster whose ordinary table holds node 0 and with t-0 cached at epoch 1.
    * @returns {Promise<{ cluster: Cluster, generation: Generation }>}
    */
   const lateCluster = async () => {
@@ -696,7 +700,7 @@ describe('a closed producer lifecycle and a leader hint', () => {
       allowAutoTopicCreation: false,
       metadataMaxAge: 1000,
     })
-    await cluster.brokerPool.bootstrap.replace(null)
+    cluster.brokerPool.publishOrdinary([{ nodeId: 0, host: 'seed', port: 9092, rack: null }])
     cluster.metadataCache.update(metadata())
     return { cluster, generation: new Generation() }
   }
@@ -818,10 +822,13 @@ describe('Metadata answers across a rebootstrap', () => {
    */
   const holdMetadata = (pool) => {
     const replies = []
-    const held = () =>
-      new Promise((resolve, reject) => {
+    // Written at once, as a real broker's request is once its connection takes it.
+    const held = (topics, options) => {
+      options?.[ON_WRITE]?.()
+      return new Promise((resolve, reject) => {
         replies.push({ resolve, reject })
       })
+    }
     pool.seedBroker.metadata.mockImplementation(held)
     const create = pool.createBroker
     pool.createBroker = jest.fn((options) => {
@@ -979,7 +986,8 @@ describe('Metadata answers across a rebootstrap', () => {
   it('setup backoff and pauses of the old cluster outlive a rebootstrap with their retention timer', async () => {
     const { pool } = build()
     const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
-    states.failed('old-peer:9092', performance.now(), states.begin('old-peer:9092'))
+    // On the states' own clock, which their expiry is measured against.
+    states.failed('old-peer:9092', states.now(), states.begin('old-peer:9092'))
     states.recordAuthenticationFailure('old-peer:9092', 'denied', 1000)
     const timer = states.timer
     expect(timer).not.toBeNull()
@@ -987,7 +995,7 @@ describe('Metadata answers across a rebootstrap', () => {
     await pool.rebootstrap('required')
 
     expect(pool.setupStates).toBe(states)
-    expect(states.state('old-peer:9092', performance.now()).failures).toBe(1)
+    expect(states.state('old-peer:9092', states.now()).failures).toBe(1)
     expect(states.blackout('old-peer:9092')).toMatchObject({ errorMessage: 'denied' })
     expect(states.timer).toBe(timer)
     states.clear()
@@ -1304,6 +1312,8 @@ describe('Metadata answers across a rebootstrap', () => {
     let fail
     old.isConnected = () => false
     old.connect = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: old }
     pool.rebootstrapArmed = true
     const finding = outcome(pool.findConnectedBroker())
@@ -1395,7 +1405,7 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(pool.metadataCache.leader('new-topic', 0)).toBe(0)
   })
 
-  it("the call's own ApiVersions 129 recovery rejects with the 129 error", async () => {
+  it("the call's own ApiVersions 129 recovery rejects as overtaken, retriably", async () => {
     const { pool, seed, builder, replies } = acrossRebootstrap()
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()
@@ -1405,25 +1415,24 @@ describe('Metadata answers across a rebootstrap', () => {
     await pool.onApiVersionsFailure(error, { broker: seed, pool: seed.connectionPool })
     replies[0].reject(error)
 
-    expect((await refreshing).error).toBe(error)
+    expectOvertaken((await refreshing).error)
     expect(builder.build).toHaveBeenCalledTimes(1)
     expect(pool.seedBroker).not.toBe(seed)
   })
 
-  it("the call's own metadata 129 starts one rebootstrap and rejects with the 129", async () => {
+  it("the call's own metadata 129 starts one rebootstrap and rejects as overtaken, retriably", async () => {
     const { pool, seed, builder, replies } = acrossRebootstrap()
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()
-    const error = required()
 
-    replies[0].reject(error)
+    replies[0].reject(required())
 
-    expect((await refreshing).error).toBe(error)
+    expectOvertaken((await refreshing).error)
     expect(builder.build).toHaveBeenCalledTimes(1)
     expect(pool.seedBroker).not.toBe(seed)
   })
 
-  it("a cached node's ApiVersions 129 during selection reaches the refresh as the original error", async () => {
+  it("a cached node's recovered ApiVersions 129 during selection continues the refresh on the new bootstrap broker", async () => {
     const { pool, builder } = build()
     delete pool.findConnectedBroker
     const error = required()
@@ -1433,12 +1442,15 @@ describe('Metadata answers across a rebootstrap', () => {
       await pool.onApiVersionsFailure(error, { broker: node, pool: node.connectionPool })
       throw error
     })
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: node }
     const connect = jest.spyOn(pool, 'connect')
 
-    expect((await outcome(pool.refreshMetadata([]))).error).toBe(error)
+    expect(await outcome(pool.refreshMetadata([]))).toEqual({ value: undefined })
     expect(node.connect).toHaveBeenCalledTimes(1)
     expect(builder.build).toHaveBeenCalledTimes(1)
+    expect(pool.seedBroker.metadata).toHaveBeenCalledTimes(1)
     expect(connect).not.toHaveBeenCalled()
   })
 
@@ -1449,6 +1461,8 @@ describe('Metadata answers across a rebootstrap', () => {
     let fail
     old.isConnected = () => false
     old.connect = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
+    // The image that named broker 1 detached the bootstrap broker.
+    pool.bootstrap.take()
     pool.brokers = { 1: old }
     const refreshing = outcome(pool.refreshMetadata([]))
     await settled()

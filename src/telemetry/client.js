@@ -223,6 +223,9 @@ module.exports = class ClientTelemetry {
         )
         if (!candidate) {
           this.state = 'DORMANT'
+          // No connected broker is not an answer: wait for one, and call it unsupported only when a
+          // connected broker lacks the APIs.
+          if (!candidates.length) return null
           this.unsupported = true
           this.metrics.pauseObservation()
           this.settleWaiters('unsupported')
@@ -371,6 +374,7 @@ module.exports = class ClientTelemetry {
     return (
       this.owns(op) &&
       this.transportRevision === op.transport &&
+      !op.expired &&
       this.clock.now() < op.deadline &&
       (!op.subscription || this.subscription === op.subscription)
     )

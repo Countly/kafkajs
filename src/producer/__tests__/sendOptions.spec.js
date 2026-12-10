@@ -415,6 +415,12 @@ const COMPRESSION_REFUSED = [
     '{ [Symbol.toPrimitive]: () => undefined }',
     () => ({ compression: { [Symbol.toPrimitive]: () => undefined } }),
   ],
+  [
+    'a number that converts to a registry key only as an object',
+    () => ({
+      compression: { [Symbol.toPrimitive]: (hint) => (hint === 'number' ? 1 : {}) },
+    }),
+  ],
 ]
 
 const distinct = () => require('../../protocol/message/compression/gzip')
@@ -1852,6 +1858,13 @@ describe('Producer > send options', () => {
 
     /** @returns {boolean} whether the end closes the producer and its connections with it */
     const closes = (action) => action.endsWith('close')
+
+    /**
+     * Timers left after an end that keeps the producer open, relative to the count before it: the
+     * bootstrap connection closes with the first image (-1), and the leader connection opens only
+     * when a send is written (+1), which abort never does and commit always does.
+     */
+    const timerChange = { abort: -1, commit: 0 }
 
     test.each([
       ['explicit plain', { idempotent: false }, -1, false],
@@ -3608,9 +3621,11 @@ describe('Producer > send options', () => {
         return refreshHeld.then(() => metadataAnswer())
       })
       const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      // The held refresh must outlive the delivery timeout: the Metadata line bounds a request at
+      // the request timeout even when the connection does not enforce it.
       const producer = new Kafka({
         ...cluster.kafkaOptions(),
-        requestTimeout: 1000,
+        requestTimeout: 10000,
         enforceRequestTimeout: false,
       }).producer({
         idempotent: false,
@@ -4745,8 +4760,8 @@ describe('Producer > send options', () => {
         const own = producer.send({ topic: TOPIC, messages: [{ value: 'independent' }] })
         continueCodec()
 
-        const deliveries = await outcome(Promise.all([sent, committed, own]))
-        expect(deliveries.status).toBe('fulfilled')
+        const deliveries = await settled(Promise.all([sent, committed, own]))
+        expect(deliveries).toMatchObject({ status: 'fulfilled' })
         const refusals = await results
         expect(refusals).toHaveLength(11)
         for (const result of refusals) {
@@ -4901,7 +4916,7 @@ describe('Producer > send options', () => {
           expect(records[index].body.includes(Buffer.from(marker.repeat(1500)))).toBe(true)
         })
         await expectReleased()
-        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected)
+        expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected + timerChange[action])
       }
     )
 
@@ -4943,7 +4958,7 @@ describe('Producer > send options', () => {
             expect(produceRequests()).toHaveLength(1)
           }
           await expectReleased()
-          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected)
+          expect(jest.getTimerCount()).toBe(closes(action) ? 0 : connected + timerChange[action])
         } finally {
           release()
         }

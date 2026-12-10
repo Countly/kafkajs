@@ -151,6 +151,116 @@ describe('ConnectionPool private setup state', () => {
   })
 })
 
+describe('ConnectionPool request overrides', () => {
+  const pool = new ConnectionPool(connectionOpts())
+  /** A connected stand-in that returns the request it was asked to send. */
+  const connection = { isConnected: () => true, send: async (request) => request }
+  const refusal = (name) => new Error(name)
+
+  it('asks the caller guard before the request guard and stops at the first refusal', async () => {
+    const calls = []
+    const guard = (outcome) => (frameLength) => {
+      calls.push([outcome, frameLength])
+      return outcome
+    }
+    const run = async (callerOutcome, requestOutcome) => {
+      calls.length = 0
+      const sent = await pool.send({ request: {}, guard: guard(requestOutcome) }, connection, {
+        guard: guard(callerOutcome),
+      })
+      return sent.guard(7)
+    }
+    const callerError = refusal('caller')
+    const requestError = refusal('request')
+
+    expect(await run(null, null)).toBeNull()
+    expect(calls).toEqual([
+      [null, 7],
+      [null, 7],
+    ])
+    expect(await run(callerError, requestError)).toBe(callerError)
+    expect(calls).toEqual([[callerError, 7]])
+    expect(await run(null, requestError)).toBe(requestError)
+  })
+
+  it('runs both pre-write hooks in order and both after-write callbacks in order', async () => {
+    const events = []
+    const hook = (name) => () => {
+      events.push(name)
+      return () => events.push(`after ${name}`)
+    }
+    const sent = await pool.send({ request: {}, onWrite: hook('request') }, connection, {
+      onWrite: hook('caller'),
+    })
+
+    sent.onWrite()()
+
+    expect(events).toEqual(['caller', 'request', 'after caller', 'after request'])
+  })
+
+  it('returns no after-write callback when neither pre-write hook returns one', async () => {
+    const events = []
+    const hook = (name) => () => {
+      events.push(name)
+    }
+    const sent = await pool.send({ request: {}, onWrite: hook('request') }, connection, {
+      onWrite: hook('caller'),
+    })
+
+    expect(sent.onWrite()).toBeUndefined()
+    expect(events).toEqual(['caller', 'request'])
+  })
+
+  it('runs the only after-write callback when just one hook returns one', async () => {
+    const events = []
+    const sent = await pool.send(
+      { request: {}, onWrite: () => () => events.push('after request') },
+      connection,
+      { onWrite: () => {} }
+    )
+
+    sent.onWrite()()
+
+    expect(events).toEqual(['after request'])
+  })
+
+  it('runs the only after-write callback when just the caller hook returns one', async () => {
+    const events = []
+    const sent = await pool.send({ request: {}, onWrite: () => {} }, connection, {
+      onWrite: () => () => events.push('after caller'),
+    })
+
+    sent.onWrite()()
+
+    expect(events).toEqual(['after caller'])
+  })
+
+  it.each([
+    ['two single owners', 'a', 'b', ['a', 'b']],
+    ['an owner list and a single owner', ['a', 'b'], 'c', ['a', 'b', 'c']],
+    ['a single owner and an owner list', 'a', ['b', 'c'], ['a', 'b', 'c']],
+  ])('keeps every owner when %s are given', async (_, caller, own, expected) => {
+    const sent = await pool.send({ request: {}, owner: own }, connection, { owner: caller })
+
+    expect(sent.owner).toEqual(expected)
+  })
+
+  it('checks the revalidation after a request guard that passes, and not after one that refuses', async () => {
+    const revalidateError = refusal('revalidate')
+    const revalidate = jest.fn(() => revalidateError)
+    const requestError = refusal('request')
+    const passing = await pool.send({ request: {}, guard: () => null }, connection, { revalidate })
+    expect(passing.guard(3)).toBe(revalidateError)
+    expect(revalidate).toHaveBeenCalledTimes(1)
+
+    const refusing = await pool.send({ request: {}, guard: () => requestError }, connection, {
+      revalidate,
+    })
+    expect(refusing.guard(3)).toBe(requestError)
+    expect(revalidate).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('ConnectionPool structural invariant', () => {
   it.each([1, 2, 3])('sums every connection generation for %i entries', (size) => {
     const pool = new ConnectionPool(connectionOpts())

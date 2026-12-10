@@ -1,4 +1,4 @@
-const { webcrypto } = require('crypto')
+const crypto = require('crypto')
 const { Kafka, Partitioners } = require('../../../index')
 const { LEVELS } = require('../../loggers')
 const { mulberry32 } = require('../../../testHelpers/schedule')
@@ -54,7 +54,7 @@ describe('Producer > the default partitioner', () => {
   })
 
   test('DefaultPartitioner is the round robin of the legacy partitioner: one counter per topic, over the partitions with a leader', () => {
-    jest.spyOn(webcrypto, 'getRandomValues').mockImplementation((buffer) => buffer.fill(0))
+    jest.spyOn(crypto, 'randomBytes').mockImplementation((size) => Buffer.alloc(size))
     const partitioner = Partitioners.DefaultPartitioner()
     const send = (partitionMetadata) =>
       partitioner({ topic: TOPIC, partitionMetadata, message: { value: 'v' } })

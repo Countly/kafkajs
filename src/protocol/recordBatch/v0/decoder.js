@@ -208,7 +208,10 @@ const assertControlRecord = ({ key, value }, firstOffset) => {
  * @param {number} [options.maxDecompressedBatchBytes] the most the batch may decompress to; it also
  *        sets the record ceiling, `max(1, floor(bytes / 512))` records, and the header ceiling,
  *        `max(1, floor(bytes / 256))` headers across all records of the batch
+ * @param {import('../../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
+ *        the answer's decompression budget; a compressed body is decompressed within it
  * @returns {Promise<object>} the decoded record batch, including its records
+ * @throws {ExpansionBudgetExhausted} unchanged, when the body does not fit what `expansion` has left
  * @throws {KafkaJSPartialMessageError} on a truncated batch
  * @throws {KafkaJSCorruptRecordError} when the batch is all here and impossible or over a bound:
  *         its length or magic and its CRC (judged first, so a forged length cannot pass for a
@@ -221,7 +224,11 @@ const assertControlRecord = ({ key, value }, firstOffset) => {
  */
 module.exports = async (
   fetchDecoder,
-  { checkCrcs = true, maxDecompressedBatchBytes = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = {}
+  {
+    checkCrcs = true,
+    maxDecompressedBatchBytes = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES,
+    expansion,
+  } = {}
 ) => {
   assertEnvelope(fetchDecoder)
 
@@ -294,7 +301,7 @@ module.exports = async (
 
   try {
     const records = await decodeRecords(
-      { codec, attributes, count, limit: maxDecompressedBatchBytes },
+      { codec, attributes, count, limit: maxDecompressedBatchBytes, expansion },
       decoder,
       { ...recordContext, magicByte },
       firstOffsetNumber,
@@ -343,6 +350,7 @@ module.exports.HEADER_CEILING_BYTES = HEADER_CEILING_BYTES
  * @param {number} batch.attributes the batch attributes
  * @param {number} batch.count the batch's record count
  * @param {number} batch.limit `maxDecompressedBatchBytes`
+ * @param {object} [batch.expansion] the answer's decompression budget, when it has one
  * @param {Decoder} recordsDecoder positioned at the start of the records section
  * @param {object} recordContext the batch-level values shared by every record in the batch
  * @param {number} firstOffsetNumber `Number(firstOffset)`, computed once per batch
@@ -351,9 +359,10 @@ module.exports.HEADER_CEILING_BYTES = HEADER_CEILING_BYTES
  * @throws {KafkaJSCorruptRecordError} with reason `count` for a negative count, one above the
  *         record ceiling or one the bytes cannot hold, or more headers than the header ceiling, and
  *         for a compressed body `decompressed-size` or `decompression`
+ * @throws {ExpansionBudgetExhausted} when the compressed body does not fit `expansion`
  */
 const decodeRecords = async (
-  { codec, attributes, count, limit },
+  { codec, attributes, count, limit, expansion },
   recordsDecoder,
   recordContext,
   firstOffsetNumber,
@@ -380,7 +389,11 @@ const decodeRecords = async (
   }
 
   const decoder = codec
-    ? new Decoder(await decompressBounded(codec, attributes, recordsDecoder.readAll(), limit))
+    ? new Decoder(
+        expansion
+          ? await expansion.decompress(codec, attributes, recordsDecoder.readAll(), limit)
+          : await decompressBounded(codec, attributes, recordsDecoder.readAll(), limit)
+      )
     : recordsDecoder
   const room = decoder.buffer.length - decoder.offset
 

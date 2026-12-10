@@ -707,29 +707,55 @@ describe('Producer > a send larger than one request', () => {
   test.each(PATHS)(
     'transmitted batches that each fit alone are retried apart when their combined retry is refused, %s',
     async (_, path) => {
+      // A fixed clock gives both retried batches the same backoff, so they always meet again.
+      jest.useFakeTimers(FAKE_TIME)
       let expand = false
       CompressionCodecs[CompressionTypes.Snappy] = () => ({
         compress: async ({ buffer }) =>
           expand ? Buffer.concat([buffer, buffer]) : Buffer.from(buffer),
         decompress: async (buffer) => buffer,
       })
-      const { frames, log } = await start({ topics: [{ name: TOPIC, leaders: [0, 0] }] }, path)
+      const calls = attempts()
+      const { frames, log } = await withTime(
+        start({ topics: [{ name: TOPIC, leaders: [0, 0] }] }, path)
+      )
       log.verdict = () => {
         expand = true
         return log.written.length < 2 ? 19 : 0
       }
       const messages = [0, 1].map((partition) => ({ value: 'v'.repeat(400000), partition }))
+      const requeue = jest.spyOn(PartitionSequencer.prototype, 'requeue')
+      const restoreUnsent = jest.spyOn(PartitionSequencer.prototype, 'restoreUnsent')
 
-      const outcome = await producer
-        .send({ topic: TOPIC, compression: CompressionTypes.Snappy, messages })
-        .catch((failure) => failure)
+      const outcome = await withTime(
+        producer
+          .send({ topic: TOPIC, compression: CompressionTypes.Snappy, messages })
+          .catch((failure) => failure)
+      )
 
       expect(outcome).toEqual([
         expect.objectContaining({ partition: 0 }),
         expect.objectContaining({ partition: 1 }),
       ])
+      expect(
+        calls.map(({ topicData }) =>
+          topicData.flatMap(({ partitions }) => partitions.map(({ partition }) => partition))
+        )
+      ).toEqual([[0, 1], [0, 1], [0], [1]])
       expect(Math.max(...frames)).toBeLessThanOrEqual(CAP)
       expect(log.written.map(({ errorCode }) => errorCode)).toEqual([19, 19, 0, 0])
+      // The plain path keeps its batches out of the sequencer: only the drain loop requeues them.
+      const uncounted = requeue.mock.calls.filter(([, , options]) => options?.counted === false)
+      expect(uncounted.map(([batch, backoffUntil]) => [batch.partition, backoffUntil])).toEqual(
+        path.idempotent
+          ? [
+              [0, 0],
+              [1, 0],
+            ]
+          : []
+      )
+      if (!path.idempotent) expect(requeue).not.toHaveBeenCalled()
+      expect(restoreUnsent).not.toHaveBeenCalled()
     }
   )
 

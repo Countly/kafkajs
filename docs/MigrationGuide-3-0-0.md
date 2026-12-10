@@ -1190,7 +1190,8 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
 - **Batch events for a record batch emptied by compaction, and a new optional field in the low-level Fetch result.** When every record of the batches a Fetch returned is gone or below the fetch offset, but the last complete record batch ends beyond it, the consumer now resolves to that record batch's last offset instead of staying put (or moving one offset per fetch). `consumer.start_batch_process` and `consumer.end_batch_process` therefore fire for some batches that were silent in 2.2.4, with `batchSize` 0 and the record batch's last offset as `lastOffset` (and a different `offsetLag`); such a batch is never passed to `eachBatch`. A listener that counts these events or reads `lastOffset` should expect the extra events. A direct `broker.fetch()` caller, or a custom partition assigner that does, sees the optional partition properties `nextBatchOffset` and `nextBatchLeaderEpoch` on a decoded partition that ends in a complete record batch; a partition without a complete record batch does not have them.
 - **`consumer.commit_offsets` listeners get a copy.** The event payload is the request as sent and the listener's own copy down to each offset cell. kafkajs 2.2.4 handed out the cells it then cached, so a listener that changed an offset in place changed where the consumer read next. Do not rely on changing the payload.
 - **Pass an integer partition id to `consumer.seek()` and `admin.setOffsets()`.** kafkajs 2.2.4 silently ignored a seek with a partition such as the string `'0'`, `-1` or `1.5`; version 3 throws `KafkaJSNonRetriableError` before changing any consumer state (`admin.setOffsets` rejects before it sends any request).
-- **`consumer.seek()` reads only a safe-integer number, a `bigint`, a `Long` or a decimal integer string as an offset.** kafkajs 2.2.4 passed the offset through `Long.fromValue`, which turned some wrong values into a different offset instead of failing: `NaN`, `'NaN'`, `Infinity`, `'Infinity'`, `'+Infinity'` and `'-Infinity'` became 0, `' 12'`, `'0x10'` and `'+5'` became 12, 16 and 5, a blank string became 0, `true` became 1, `[5]` became 5, a number above `Number.MAX_SAFE_INTEGER` was taken as the number it had already been rounded to, and a value above the int64 range was accepted although no broker can store it. Version 3 throws `KafkaJSNonRetriableError` (`Invalid offset, expected a long received …`, the same class and message shape as before) before changing any consumer state for all of these. A fraction, `'1e3'`, an empty string, `null`, `undefined` and an object were already refused with that error. The accepted values (0 up to 9223372036854775807, and `-1` or `-2` as sentinels) and the error for any other negative offset are unchanged. Pass offsets above `Number.MAX_SAFE_INTEGER` as a string or a `bigint`. A foreign object that only converts to a decimal string, such as a `Long` from the `long` package, was read through that conversion in 2.2.4 and is refused now: pass `String(value)` or `value.toString()`.
+- **`consumer.seek()` reads only a safe-integer number, a `bigint`, a `Long` or a decimal integer string as an offset.** kafkajs 2.2.4 passed the offset through `Long.fromValue`, which turned some wrong values into a different offset instead of failing: `NaN`, `'NaN'`, `'Infinity'`, `'+Infinity'` and `'-Infinity'` became 0, `' 12'`, `'0x10'` and `'+5'` became 12, 16 and 5, a blank string became 0, `true` became 1, `[5]` became 5, a number above `Number.MAX_SAFE_INTEGER` was taken as the number it had already been rounded to, and a value above the int64 range was accepted although no broker can store it. Version 3 throws `KafkaJSNonRetriableError` (`Invalid offset, expected a long received …`, the same class and message shape as before) before changing any consumer state for all of these. A fraction, the number `Infinity`, `'1e3'`, an empty string, `null`, `undefined` and an object were already refused with that error. The accepted values (0 up to 9223372036854775807, and `-1` or `-2` as sentinels) and the error for any other negative offset are unchanged. Pass offsets above `Number.MAX_SAFE_INTEGER` as a string or a `bigint`. A foreign object that only converts to a decimal string, such as a `Long` from the `long` package, was read through that conversion in 2.2.4 and is refused now: pass `String(value)` or `value.toString()`.
+- **`consumer.commitOffsets()`, the `commitOffsetsIfNecessary(offsets)` and the `resolveOffset(offset)` of `eachBatch` read an offset the same way `consumer.seek()` does.** kafkajs 2.2.4 passed the offset through `Long.fromValue`, so some of the values listed for `seek` above were committed or resolved as a different offset: `NaN`, `'NaN'`, `'Infinity'`, `'+Infinity'` and `'-Infinity'` as 0, `' 12'`, `'0x10'` and `'+5'` as 12, 16 and 5, `true` as 1, `[5]` as 5, a number above `Number.MAX_SAFE_INTEGER` as the number it had already been rounded to, and a value above the int64 range was accepted. The `commitOffsetsIfNecessary(offsets)` payload form forwarded its offsets to the wire unread and committed the values `Long.fromValue` misread the same way; a fraction, the number `Infinity`, `'1e3'` or an object failed there with a raw `RangeError` or `SyntaxError` and nothing was sent, and `resolveOffset` misread a value the same way before it was resolved. Version 3 throws `KafkaJSNonRetriableError` (`Invalid offset, expected a long received …`, the class and message shape of 2.2.4) before any request is written or any offset is resolved; one invalid offset refuses the whole commit call, so no other partition of it is committed. A foreign `Long`-like object, such as a `Long` of the `long` package, was read in 2.2.4 and is refused now: pass its string. A negative offset to commit is refused with `Offset must not be a negative number`: `commitOffsets` already did so in 2.2.4, and the `commitOffsetsIfNecessary(offsets)` payload form now does too, where 2.2.4 wrote it to the broker. A `topics` that is present in that payload and is not an array is refused with `KafkaJSNonRetriableError`, and the payload is read once and copied, so changing it after the call does not change what is sent. Pass offsets above `Number.MAX_SAFE_INTEGER` as a string or a `bigint`.
 - **Sentinel seeks select an explicit boundary.** `consumer.seek({ topic, partition, offset: '-2' })` selects earliest and `offset: '-1'` selects latest on the next resolution, regardless of the subscription's `fromBeginning` setting or `autoCommit`. The following fetch uses the concrete offset returned by ListOffsets. Sentinel seeks change the local position and do not commit a negative sentinel. Concrete-offset seeks retain their existing commit behavior. *What to do:* choose the sentinel for the boundary you intend; do not rely on the subscription default to reinterpret it. If you need a durable group offset change, commit the intended concrete offset explicitly. `admin.setOffsets()` and `admin.resetOffsets()` are not affected: they still store `-1` and `-2` as the group offset. A sentinel commit the coordinator rejects now rejects the `setOffsets` or `resetOffsets` call with that error; 2.2.4 resolved the call without storing the offset.
 
 - **A `read_committed` consumer no longer receives records of an aborted transaction whose producer
@@ -1202,6 +1203,7 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
 - **`NOT_COORDINATOR` no longer makes a classic member rejoin.** The member looks the coordinator up again and keeps its partitions, so a coordinator move (a broker restart, a preferred-leader election) no longer rebalances the group. A cooperative member's `heartbeat()` callback still resolves on it until its heartbeats have failed for `sessionTimeout`. *What to do:* if you counted `REBALANCING` events with reason `coordinator-changed`, they no longer come for a coordinator move, `COORDINATOR_LOAD_IN_PROGRESS` included.
 - **Heartbeat retry backoff is capped, and a lost member stops further delivery.** With `groupProtocol: 'consumer'`, heartbeat retry backoff is capped at 1 000 ms, even when `retry.maxRetryTime` is larger. If you relied on `retry.maxRetryTime` to slow those heartbeat retries, they are now capped at 1 s. Coordinator lookup and request duration can still take longer. Under either protocol, once the consumer learns its membership is lost, `eachMessage` stops before the next message and batches not yet handed to a handler are dropped. An `eachBatch` handler already running keeps its batch, but commits under the lost membership are refused. Records not committed are delivered again from the last commit to whoever owns the partition next, this member included after its rejoin. No application change is required.
 - To skip a halted batch, `consumer.seek` the partition to the event's `nextOffset` (or later) when it has one; a rebalance that revokes the partition or a restart clears the halt. Offsets the client derives itself never cross the bad batch; a commit you make yourself keeps its ordinary meaning. Raise `maxDecompressedBatchBytes` if you legitimately produce larger batches. The bound is per batch and counts decompressed bytes; the same value also sets a **derived ceiling of `max(1, floor(value / 512))` records per batch**, so a batch can pass the byte limit and still halt the partition for its record count, and raising the option raises both. Size it against `maxBytes`, the number of brokers and the heap (decoded records cost 208 to 321 bytes each)
+- `maxDecompressedBatchBytes` is also the budget of one whole Fetch answer: its compressed batches together decompress to at most that much, plus one full-size turn for a partition put off earlier. A batch that does not fit is fetched again later, never skipped and never a halt, so a partition late in a large answer can be delivered a few rounds later; a single batch above the limit still halts its partition. kafkajs 2.2.4 had no expansion limit at all. No application change is required; raise the option if your normal answers hold more compressed data than it allows
 - Code that handled the CRC crash through `restartOnFailure` or `consumer.on(CRASH)` should listen to `consumer.partition_halted` (reason `checksum`) and `seek` past the batch if it must skip it; a checksum halt has no `nextOffset`, so you choose the offset
 
 - A consumer that stops heartbeating is now detected up to 15 seconds later (45 s instead of 30 s), and a static member may restart within 45 s without a rebalance. Set `sessionTimeout: 30000` to keep the old value. The KIP-848 session is the broker's `group.consumer.session.timeout.ms` and is unchanged
@@ -1368,14 +1370,15 @@ Group visibility and the admin client.
   may already have applied. The call's own deadline (`KafkaJSTimeout`) and close errors take
   precedence. An unknown outcome takes precedence over ordinary result rows.
 - A broker error after sending is final, including moved-controller, coordinator, leader and
-  request-timeout errors, with two exceptions where the broker refuses before it applies anything:
+  request-timeout errors, with three exceptions where the broker refuses before it applies anything:
   `deleteTopics` sends again, by topic ID, only the topics a controller-mutation quota refused
   (`THROTTLING_QUOTA_EXCEEDED`, when every topic that failed was refused that way and the answer
-  gives each one's ID), and
+  gives each one's ID);
   `deleteOffsets` and `removeMembersFromConsumerGroup` send again a request the group coordinator
-  answered with a top-level `COORDINATOR_LOAD_IN_PROGRESS`. Both stay within the `retry` budget and the call's
-  deadline. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE` stay final for these calls, and a
-  loading coordinator stays final for `deleteGroups`, `alterShareGroupOffsets` and
+  answered with a top-level `COORDINATOR_LOAD_IN_PROGRESS`; and `deleteGroups` sends again, to the
+  same coordinator, a group whose row is `COORDINATOR_LOAD_IN_PROGRESS`. All three stay within the
+  `retry` budget and the call's deadline. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE` stay final for these calls, and a
+  loading coordinator stays final for `alterShareGroupOffsets` and
   `deleteShareGroupOffsets`, whose broker can report it after part of the change ran. Pre-write
   failures keep their existing retry policy; for `deleteTopics` that covers the metadata refresh
   and controller lookup before an ID resend too, where `NOT_CONTROLLER` and
@@ -1386,6 +1389,23 @@ Group visibility and the admin client.
   `deleteTopicRecords`); they no longer retry them. These methods and `deleteGroups` now report
   lost replies as `KafkaJSUnknownOutcomeError`. In 2.2.4, `deleteTopicRecords` could instead
   surface a `TypeError` after a lost reply.
+- **`deleteGroups` sends a group again when its coordinator is still loading it.** A group
+  answered `COORDINATOR_LOAD_IN_PROGRESS` (14) is sent again to the same coordinator within the
+  `retry` budget and the call's deadline. A group another row already settled is never sent
+  again. When the retries run out, the group is reported in `KafkaJSDeleteGroupsError` with its
+  last row. A row with `COORDINATOR_NOT_AVAILABLE` (15), `NOT_COORDINATOR` (16) or any other code
+  stays final and is reported in `KafkaJSDeleteGroupsError`, as in 2.2.4, because the coordinator
+  may already have deleted the group. A group id listed twice is sent once and has one row. In
+  kafkajs 2.2.4 a row with code 14 failed the call at once, and a repeated id was sent, and
+  answered, twice. *What to do:* code that retried `deleteGroups` itself on code 14 can stop; keep
+  handling 15 and 16 yourself, after checking the group's state.
+- **A per-item admin answer must have exactly one row per item sent.** `createTopics`,
+  `createPartitions`, `deleteTopics`, `deleteTopicRecords`, `alterPartitionReassignments`,
+  `deleteGroups` and `incrementalAlterConfigs` reject with `KafkaJSInvariantViolation`, and send
+  nothing again, when a broker's answer leaves a sent item out, answers one twice or answers one
+  that was not sent. kafkajs 2.2.4 read a missing row as success, and `incrementalAlterConfigs`
+  now never lets a second success row hide a failure. A correct broker always answers every item,
+  so *what to do:* nothing, unless a proxy rewrites answers.
 - **`deleteTopicRecords` retries connection errors before sending.** In 2.2.4 a connection error
   hit a `TypeError` in the method's own error handling and ended the call at once as
   `KafkaJSNonRetriableError`. A failure before a leader's request is written is now retried for
@@ -1651,7 +1671,28 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   kafkajs 2.2.4 emptied its broker list on such an answer, which closed every broker connection.
   A reconnect or rebootstrap reads `brokers` again and dials the next seed in turn. *What to do:*
   nothing, unless a firewall allows only the seed address: every advertised broker address must
-  be reachable.
+  be reachable. Client telemetry (`enableMetricsPush: true`) sends no request on any application
+  connection and never changes the broker list or the application's connections; its own
+  connection is its only dial. When only the bootstrap connection is up, telemetry reads the
+  versions that connection already negotiated: without the telemetry APIs it reports them
+  unsupported with no request and no dial; with them it opens its own connection to the bootstrap
+  address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
+  stays on the broker it picked and moves only when that connection fails; when it fails after the
+  bootstrap connection closed and no listed broker is connected, telemetry waits until the
+  application connects one.
+
+- **A consumer's subscription check and its group leader's topic read retry like every other
+  discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every
+  attempt, so one dead broker used up the whole retry budget, and these reads did not wait for
+  `bootstrapResolveTimeout`. Now they wait for the bootstrap addresses to resolve, make one pass
+  over the listed brokers in shuffled order (or over the next seed while none is listed) per
+  attempt, and end in `KafkaJSNumberOfRetriesExceeded` when `retry.retries` is spent; the leader's
+  read also ends at the join deadline. Any failure of a listed broker except a credentials failure
+  or a `REBOOTSTRAP_REQUIRED` answer moves on to the next listed broker. A credentials failure ends
+  the read at once with that error; a `REBOOTSTRAP_REQUIRED` answer goes on to the new bootstrap
+  connection once its rebootstrap worked (see "When one known broker rejects the client's
+  credentials" below).
+  *What to do:* nothing.
 
 - **Once brokers are known, the seed list is no longer a fallback.** kafkajs 2.2.4 connected to
   its seed broker whenever it could reach none of the brokers it knew. Now, after a Metadata
@@ -1666,9 +1707,41 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   *What to do:* nothing with the default; with `'none'`, keep the listed broker addresses
   reachable.
 
-- **When every known broker rejects the client's credentials, the call fails with that
-  authentication error.** kafkajs 2.2.4 swallowed the error and went on with its seed
-  connection. *What to do:* fix the credentials; the error now names the cause.
+- **When one known broker rejects the client's credentials, the call can fail with that
+  authentication error.** It fails when no broker is connected and the pass reaches the rejecting
+  broker before a healthy one; brokers are tried in shuffled order, so a healthy broker tried first
+  still connects. The same holds when a broker does not enable the SASL mechanism, and when the
+  OAUTHBEARER token provider fails, also when the retries ended on it. kafkajs 2.2.4 swallowed the
+  error and went on with the next broker or its seed connection; the Java client treats an
+  authentication failure as fatal, and so does this client now.
+
+  A `REBOOTSTRAP_REQUIRED` answer (129) from a known broker also stops trying the other known
+  brokers, since it asks the whole client to rebuild. The client rebootstraps, and when that works
+  the same call goes on to the new bootstrap connection, as the Java client does; a rebootstrap
+  that another call ran and that worked since the call began counts too. The call fails with the
+  129 only when no rebootstrap worked, or when the new bootstrap connection answers 129 too; when
+  new metadata arrived during the rebootstrap, it fails with a retriable error so the next attempt
+  uses that metadata. With `metadataRecoveryStrategy: 'none'` the client does not rebootstrap, so
+  while it looks for a broker to connect to (the discovery pass), a 129 is one broker's failure and
+  the next known broker is tried.
+
+  Every other failure to connect still moves on to the next known broker. This applies to
+  `connect()` and to the discovery that metadata refreshes, admin calls and group and coordinator
+  lookups run when no broker is connected. A call that picks among the known brokers itself, such
+  as a coordinator lookup, moves on only after a connection failure, and fails at once with any
+  other error, a 129 included. During a SCRAM credential rollout, retry the call once the
+  brokers agree. *What to do:* fix the credentials or the SASL mechanism; the error now names the
+  cause.
+
+- **A broker that does not enable the configured SASL mechanism fails the login with
+  `KafkaJSSASLAuthenticationError`.** kafkajs 2.2.4 threw the broker's `UNSUPPORTED_SASL_MECHANISM`
+  (33) answer as a `KafkaJSProtocolError`. It is now a credentials failure, as in the Java client.
+  The error keeps `type` `'UNSUPPORTED_SASL_MECHANISM'` and `code` 33, and its `cause` is the
+  broker's answer. It ends discovery, never counts toward a rebootstrap, and a share consumer does
+  not restart for it. *What to do:* code that matches `error.type` or `error.code` keeps working;
+  code that checks `instanceof KafkaJSProtocolError` or `error.name === 'KafkaJSProtocolError'`
+  should check `KafkaJSSASLAuthenticationError` instead, or read `error.cause`. Fix the
+  `sasl.mechanism` setting or enable the mechanism on the broker.
 
 - **Oversized arrays and tagged sections in responses are rejected.** A protocol response that
   declares more than 1,000,000 array entries or more than 10,000 tagged fields now fails with a
@@ -1725,7 +1798,9 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   least `1`. With the default strategy the client rebuilds its connections and its metadata from
   the broker list you configured when any of three things happen: metadata has been failing
   *continuously* for the trigger window, a broker answers `REBOOTSTRAP_REQUIRED` (error code 129),
-  or every broker the client knows about has become unreachable. "Continuously" is measured from
+  or every broker the client knows about has become unreachable (fails to connect; a broker that
+  rejects the credentials, fails the TLS handshake or answers with an error is reachable and
+  never counts; see [Configuration](Configuration.md)). "Continuously" is measured from
   the first failure that follows a success, and any success clears it — so an idle client that hits
   one transient metadata failure and then succeeds never rebootstraps, however long it has been
   running. A rebootstrap does not wait for the connections it replaces: they take no new request
@@ -1752,13 +1827,19 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
 
   *New during a rebootstrap:* a metadata refresh that a rebootstrap overtakes rejects with a
   retriable `KafkaJSConnectionError`, unless the caller refused first (a lifecycle close or a
-  deadline, whose own error wins) or a `REBOOTSTRAP_REQUIRED` answer to the refresh's own requests
-  started the rebootstrap (that error is kept). This can reach `consumer.subscribe()` (it rejects; with a
+  deadline, whose own error wins). A `REBOOTSTRAP_REQUIRED` answer to the refresh's own request
+  ends the same way once the rebootstrap it started has worked; if that rebootstrap fails, the
+  refresh rejects with its failure. The 129 itself is the error only when no rebootstrap followed,
+  when a known broker answered it while connecting and no rebootstrap worked, or when the bootstrap
+  connection answered it while connecting. This can reach `consumer.subscribe()` (it rejects; with a
   pattern it keeps the previous subscription; call it again), `consumer.run()` startup (the run
   crashes with this retriable error and restarts by the restart policy, also with
   `retry: { retries: 0 }`), admin calls (many reject at once; call them again) and producer sends
   (retried within their retry settings). kafkajs 2.2.4 never rebootstraps and never shows this
-  error; `metadataRecoveryStrategy: 'none'` removes it.
+  error; `metadataRecoveryStrategy: 'none'` removes it. After an outage of the only known broker,
+  the reconnect rebootstraps and clears the metadata, so a producer's `KafkaJSDeliveryTimeout` can
+  have `KafkaJSMetadataNotLoaded` as its cause instead of a `KafkaJSConnectionError`, although the
+  broker is the one that is down.
 
 - **Negotiated protocol versions moved up.** Against a Kafka 4.1 or 4.3 broker the client now
   negotiates: Metadata **v13** (was v6), Produce **v13** (was v7; **v11** when a topic's id is not

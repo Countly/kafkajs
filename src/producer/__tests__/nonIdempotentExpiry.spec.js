@@ -577,7 +577,8 @@ describe.each(['tv1', 'tv2'])('plain late failure identity profile %s', (profile
       }
       expect(owner).toBeDefined()
       const brokerPool = owner.brokerPool
-      brokerPool.brokers.alias = old
+      // A Metadata image drops an id it does not name, so an alias must not carry the replacement.
+      if (kind !== 'replacement broker') brokerPool.brokers.alias = old
       if (kind === 'replacement broker') {
         for (const key of Object.keys(brokerPool.brokers)) {
           if (brokerPool.brokers[key] === old) brokerPool.brokers[key] = replacement

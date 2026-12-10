@@ -8,6 +8,7 @@ const {
   KafkaJSInvalidConfigurationError,
   KafkaJSInvariantViolation,
   KafkaJSNumberOfRetriesExceeded,
+  KafkaJSSASLAuthenticationError,
 } = require('../../errors')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
@@ -270,39 +271,56 @@ const apiVersionsRows = [
   { apiKey: apiKeys.SaslAuthenticate, minVersion: 0, maxVersion: 2 },
 ]
 
+/**
+ * Fences ids `a` and `b`, where `b`'s coordinator fails its connection setup as `answers` say.
+ * @param {object} answers see `renegotiatingCoordinator`
+ * @returns {Promise<{ result: object[], coordinator: object, f: object }>}
+ */
+const fenceWithFailedSetup = async (answers) => {
+  const coordinator = renegotiatingCoordinator(answers)
+  const f = fixture()
+  f.admin = createAdmin({
+    logger: createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} }),
+    cluster: f.cluster,
+    retry: { ...retry, retries: 0 },
+  })
+  f.cluster.findGroupCoordinator.mockImplementation(async ({ groupId }) =>
+    groupId === 'b' ? coordinator.broker : f.broker
+  )
+  const result = await f.admin.fenceProducers({ transactionalIds: ['a', 'b'] })
+  return { result, coordinator, f }
+}
+
 test.each([
-  ['ApiVersions code 31', { apiVersions: { errorCode: 31, apiVersions: [] } }, [18]],
-  ['ApiVersions code 15', { apiVersions: { errorCode: 15, apiVersions: [] } }, [18]],
-  [
-    'SaslHandshake code 33',
-    {
-      apiVersions: { errorCode: 0, apiVersions: apiVersionsRows },
-      handshake: { errorCode: 33, enabledMechanisms: ['SCRAM-SHA-512'] },
-    },
-    [18, 17],
-  ],
+  ['ApiVersions code 31', { apiVersions: { errorCode: 31, apiVersions: [] } }],
+  ['ApiVersions code 15', { apiVersions: { errorCode: 15, apiVersions: [] } }],
 ])(
   'a fence call whose connection setup fails with %s keeps code -1 and the original error',
-  async (_name, answers, keys) => {
-    const coordinator = renegotiatingCoordinator(answers)
-    const f = fixture()
-    f.admin = createAdmin({
-      logger: createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} }),
-      cluster: f.cluster,
-      retry: { ...retry, retries: 0 },
-    })
-    f.cluster.findGroupCoordinator.mockImplementation(async ({ groupId }) =>
-      groupId === 'b' ? coordinator.broker : f.broker
-    )
-    const result = await f.admin.fenceProducers({ transactionalIds: ['a', 'b'] })
+  async (_name, answers) => {
+    const { result, coordinator, f } = await fenceWithFailedSetup(answers)
     expect(result.map((x) => x.errorCode)).toEqual([0, -1])
     expect(coordinator.thrown).toHaveLength(1)
     expect(result[1].error).toBe(coordinator.thrown[0])
-    expect(coordinator.sent).toEqual(keys)
+    expect(coordinator.sent).toEqual([18])
     expect(coordinator.send).not.toHaveBeenCalled()
     expect(f.broker.initProducerId).toHaveBeenCalledTimes(1)
   }
 )
+
+test('a fence call whose SaslHandshake answers code 33 keeps code -1 and the authentication error caused by the answer', async () => {
+  const { result, coordinator, f } = await fenceWithFailedSetup({
+    apiVersions: { errorCode: 0, apiVersions: apiVersionsRows },
+    handshake: { errorCode: 33, enabledMechanisms: ['SCRAM-SHA-512'] },
+  })
+  expect(result.map((x) => x.errorCode)).toEqual([0, -1])
+  expect(coordinator.thrown).toHaveLength(1)
+  expect(result[1].error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+  expect(result[1].error).toMatchObject({ type: 'UNSUPPORTED_SASL_MECHANISM', code: 33 })
+  expect(result[1].error.cause).toBe(coordinator.thrown[0])
+  expect(coordinator.sent).toEqual([18, 17])
+  expect(coordinator.send).not.toHaveBeenCalled()
+  expect(f.broker.initProducerId).toHaveBeenCalledTimes(1)
+})
 
 test.each([31, 47, 52, 53, 90])('fence code %i is terminal item data', async (code) => {
   const f = fixture()

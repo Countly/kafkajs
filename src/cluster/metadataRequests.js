@@ -51,6 +51,8 @@ class Round {
     this.settled = false
     /** @type {ReturnType<typeof setTimeout>|null} ends the request when its bound passes */
     this.boundTimer = null
+    /** `performance.now()` when the bound started: the request's start, then its write */
+    this.boundFrom = 0
     /** @type {import('../broker')|null} the broker the request went out on */
     this.sender = null
     /** The endpoint revision when the request was written; null before. */
@@ -113,9 +115,10 @@ class Entry {
  * others wait for the next request on another broker. The endpoint revision is read when the
  * request is written, so the publisher can tell an image a later leader hint overtook. The next
  * request starts once every demand of the previous one has taken its answer or left, so a demand
- * that discards an overtaken image joins the very next request. Whether or not anyone waits, a
- * request holds the line at most `bound` milliseconds from its write (or from its start while it
- * is not written): then it fails as a failed send on its broker and a late answer is discarded.
+ * that discards an overtaken image joins the very next request. A request holds a waiting demand
+ * at most `bound` milliseconds from its write (or from its start while it is not written): then it
+ * fails as a failed send on its broker and a late answer is discarded. A request no demand waits
+ * for keeps its place on the line with its bound paused, so it holds no timer.
  */
 class MetadataRequests {
   /**
@@ -184,6 +187,7 @@ class MetadataRequests {
     const entry = new Entry(demand)
     this.place(entry, false)
     this.advance()
+    this.syncBound()
     return { answer: entry.answer, release: () => this.release(entry) }
   }
 
@@ -217,7 +221,8 @@ class MetadataRequests {
 
   /**
    * Ends one enrolment: a follow-up not started drops it, and a settled request whose demands have
-   * all left lets the next one start. A started request that is not settled keeps its bound.
+   * all left lets the next one start. A started request that is not settled keeps its place on the
+   * line; its bound pauses while no demand waits on the line.
    * @private
    * @param {Entry} entry
    * @returns {void}
@@ -228,17 +233,41 @@ class MetadataRequests {
     const { round } = entry
     if (!round.started) round.entries.delete(entry)
     this.advance()
+    this.syncBound()
   }
 
   /**
-   * (Re)starts a request's bound; the timer is unref'd and cleared when the request settles.
+   * (Re)starts the outstanding request's bound from now.
    * @private
-   * @param {Round} round
+   * @param {Round} round the current request
    * @returns {void}
    */
   armBound(round) {
     if (round.settled) return
     clearTimeout(round.boundTimer)
+    round.boundTimer = null
+    round.boundFrom = performance.now()
+    this.syncBound()
+  }
+
+  /**
+   * Runs the outstanding request's bound only while a demand waits on the line, for what is left
+   * of it, so an abandoned request keeps no timer; it is unref'd and cleared when the request
+   * settles.
+   * @private
+   * @returns {void}
+   */
+  syncBound() {
+    const round = this.current
+    if (!round || round.settled) return
+    const waiting = !round.idle() || this.pending.some(({ entries }) => entries.size > 0)
+    if (!waiting) {
+      clearTimeout(round.boundTimer)
+      round.boundTimer = null
+      return
+    }
+    if (round.boundTimer) return
+    const left = Math.max(0, this.bound - (performance.now() - round.boundFrom))
     round.boundTimer = setTimeout(() => {
       round.boundTimer = null
       this.fail(
@@ -248,7 +277,7 @@ class MetadataRequests {
           { broker: round.sender?.nodeId }
         )
       )
-    }, this.bound)
+    }, left)
     round.boundTimer.unref?.()
   }
 
@@ -345,7 +374,7 @@ class MetadataRequests {
       },
     }
     this.armBound(round)
-    sharedSetup(() => sender.metadata(topics, options)).then(
+    new Promise((resolve) => resolve(sharedSetup(() => sender.metadata(topics, options)))).then(
       (response) =>
         round.settled ||
         this.settle(round, (entry) => entry.resolve({ response, writtenAt: round.writtenAt })),

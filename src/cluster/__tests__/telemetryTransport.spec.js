@@ -1,6 +1,8 @@
 const Cluster = require('../index')
 const { runWithDeadline, currentDeadline } = require('../../admin/deadline')
 const BrokerPool = require('../brokerPool')
+const ClientTelemetry = require('../../telemetry/client')
+const TelemetryMetrics = require('../../telemetry/metrics')
 const builderFactory = require('../connectionPoolBuilder')
 const {
   newLogger,
@@ -8,10 +10,37 @@ const {
   readRequestHeader,
   respondWithFrame,
 } = require('testHelpers')
+const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const apiPair = require('../../../testHelpers/wire/apiVersionsV4')
 const getPair = require('../../../testHelpers/wire/getTelemetrySubscriptionsV0')
 /** @returns {Promise<void>} finite event-loop turn */
 const turn = () => new Promise((resolve) => setImmediate(resolve))
+/**
+ * @param {() => boolean} condition what the scripted cluster is expected to reach
+ * @returns {Promise<void>} resolves once it holds, and fails the test when it never does
+ */
+const until = async (condition) => {
+  for (let attempt = 0; attempt < 100 && !condition(); attempt++) await turn()
+  expect(condition()).toBe(true)
+}
+/** @returns {{ clock: object, timers: object[] }} a manual clock that records every timer it is given */
+const fakeClock = () => {
+  const timers = []
+  const clock = {
+    now: () => clock.time,
+    time: 0,
+    random: () => 0.5,
+    setTimeout: (fn, delay) => {
+      const timer = { fn, delay, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimeout: (timer) => {
+      if (timer) timer.cleared = true
+    },
+  }
+  return { clock, timers }
+}
 /** @returns {object} explicit known-endpoint builder with a fake physical socket */
 const setup = (sasl) => {
   const fake = createFakeSocketFactory()
@@ -141,6 +170,378 @@ describe('dedicated telemetry transport', () => {
     expect(b[0].endpointRevision > a[0].endpointRevision).toBe(true)
     broker.versionsGeneration = 0
     expect(pool.telemetryCandidates()).toEqual([])
+  })
+})
+
+describe('telemetry targets', () => {
+  /** @returns {{ cluster: Cluster, transport: object }} a connected cluster whose first image detached the bootstrap broker */
+  const connected = async () => {
+    const scripted = createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
+    const cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'telemetry-peer',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { retries: 0 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+    })
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    return { cluster, scripted, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
+  }
+
+  it('offers the connected ordinary brokers alone, with no request, once one is connected', async () => {
+    const { cluster, scripted, transport } = await connected()
+    try {
+      await cluster.brokerPool.brokers[0].connect()
+      const requests = scripted.requests().length
+
+      const found = transport.candidates()
+
+      expect(found).toEqual([expect.objectContaining({ nodeId: 0, host: 'node0', port: 9092 })])
+      expect(scripted.requests()).toHaveLength(requests)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  it('offers nothing and dials nothing when no broker is connected', async () => {
+    const { cluster, scripted, transport } = await connected()
+    try {
+      expect(cluster.brokerPool.seedBroker).toBeFalsy()
+      const sockets = scripted.sockets().length
+
+      expect(transport.candidates()).toEqual([])
+
+      expect(scripted.sockets()).toHaveLength(sockets)
+      expect(cluster.brokerPool.brokers[0].isConnected()).toBe(false)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  /**
+   * @param {object} [options]
+   * @param {string} [options.profile] what the scripted cluster advertises
+   * @param {number} [options.nodes=1] how many nodes the cluster has, `node0` first
+   * @param {(record: object) => boolean} [options.offersTelemetry] when given, ApiVersions offers
+   *   the telemetry APIs exactly on the connections (node, generation) it picks
+   * @returns {Promise<{ cluster: Cluster, scripted: object, transport: object }>} a producer-shaped
+   *   cluster after a plain connect: no Metadata sent, so the table is empty and the bootstrap
+   *   broker is connected
+   */
+  const plainlyConnected = async ({ profile, nodes = 1, offersTelemetry } = {}) => {
+    const scripted = createScriptedCluster({
+      nodes: Array.from({ length: nodes }, (_, id) => ({ id, host: `node${id}`, port: 9092 })),
+      profile,
+    })
+    if (offersTelemetry) {
+      scripted.answer('ApiVersions', (_fields, record) => ({
+        apiKeys: [
+          ...scripted.apiVersionsTable(),
+          ...(offersTelemetry(record)
+            ? [
+                { apiKey: 71, minVersion: 0, maxVersion: 0 },
+                { apiKey: 72, minVersion: 0, maxVersion: 0 },
+              ]
+            : []),
+        ],
+      }))
+    }
+    const cluster = new Cluster({
+      logger: newLogger(),
+      brokers: ['node0:9092'],
+      socketFactory: scripted.socketFactory,
+      clientId: 'telemetry-peer',
+      connectionTimeout: 1000,
+      requestTimeout: 1000,
+      enforceRequestTimeout: false,
+      retry: { retries: 0 },
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+      metadataMaxIdle: 300000,
+    })
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    return { cluster, scripted, transport: cluster.createTelemetryTransport({ now: () => 0 }) }
+  }
+  const metadataReads = (scripted) => scripted.requests().filter(({ api }) => api === 'Metadata')
+  const telemetryGets = (scripted) =>
+    scripted.requests().filter(({ api }) => api === 'GetTelemetrySubscriptions')
+  /** @param {object} record a logged request @returns {string} its connection, `node/generation` */
+  const connectionOf = ({ node, generation }) => `${node}/${generation}`
+
+  it.each([
+    ['without', undefined],
+    ['with', 'telemetry'],
+  ])(
+    "offers the connected bootstrap broker's address and negotiated versions alone, with no request and no dial, %s the telemetry APIs",
+    async (_name, profile) => {
+      const { cluster, scripted, transport } = await plainlyConnected({ profile })
+      try {
+        const requests = scripted.requests().length
+        const sockets = scripted.sockets().length
+
+        const found = transport.candidates()
+
+        expect(found).toEqual([
+          expect.objectContaining({ nodeId: null, host: 'node0', port: 9092 }),
+        ])
+        expect(found[0].versions[71] !== undefined).toBe(profile === 'telemetry')
+        expect(scripted.requests()).toHaveLength(requests)
+        expect(scripted.sockets()).toHaveLength(sockets)
+        expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+        expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+      } finally {
+        await cluster.disconnect()
+      }
+    }
+  )
+
+  it('gives a rebuilt bootstrap broker a new endpoint revision', async () => {
+    const { cluster, transport } = await plainlyConnected({ profile: 'telemetry' })
+    try {
+      const [first] = transport.candidates()
+      expect(transport.candidates()[0].endpointRevision).toBe(first.endpointRevision)
+
+      await cluster.brokerPool.rebootstrap('required')
+      await cluster.brokerPool.seedBroker.connect()
+      const [rebuilt] = transport.candidates()
+
+      expect(rebuilt).toMatchObject({ nodeId: null, host: 'node0', port: 9092 })
+      expect(rebuilt.endpointRevision > first.endpointRevision).toBe(true)
+    } finally {
+      await cluster.disconnect()
+    }
+  })
+
+  /**
+   * @param {Cluster} cluster the connected cluster
+   * @returns {{ client: ClientTelemetry, clock: object, timers: object[] }} a producer telemetry
+   *   client on the cluster's transport and a manual clock, its first Get armed but not yet run
+   */
+  const telemetryOn = (cluster) => {
+    const { clock, timers } = fakeClock()
+    const client = new ClientTelemetry({
+      kind: 'producer',
+      metrics: new TelemetryMetrics({ kind: 'producer' }),
+      transport: cluster.createTelemetryTransport(clock),
+      clock,
+      config: { enableMetricsPush: true },
+    })
+    client.resume()
+    return { client, clock, timers }
+  }
+
+  /**
+   * Runs the client's armed schedule timer (not its 30 second watchdog) at its due time.
+   * @param {{ clock: object, timers: object[] }} manual the client's manual clock and its timers
+   * @returns {void}
+   */
+  const fire = ({ clock, timers }) => {
+    const timer = timers.find(({ cleared, fired, delay }) => !cleared && !fired && delay !== 30000)
+    timer.fired = true
+    clock.time += timer.delay
+    timer.fn()
+  }
+
+  /**
+   * Has the application read Metadata, which detaches the bootstrap broker, and connect one
+   * listed broker.
+   * @param {Cluster} cluster
+   * @param {number} nodeId the listed broker to connect
+   * @returns {Promise<void>}
+   */
+  const applicationConnects = async (cluster, nodeId) => {
+    await cluster.brokerPool.refreshMetadata([])
+    expect(cluster.brokerPool.seedBroker).toBeFalsy()
+    await cluster.brokerPool.brokers[nodeId].connect()
+  }
+
+  it('a client with telemetry on against a bootstrap broker without the telemetry APIs is unsupported with no request and no dial', async () => {
+    const { cluster, scripted } = await plainlyConnected()
+    const requests = scripted.requests().length
+    const sockets = scripted.sockets().length
+    const manual = telemetryOn(cluster)
+    try {
+      fire(manual)
+      await until(() => manual.client.unsupported)
+
+      expect(scripted.requests()).toHaveLength(requests)
+      expect(scripted.sockets()).toHaveLength(sockets)
+      expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+    } finally {
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  it('a client with telemetry on and only the bootstrap broker connected sends nothing on it and dials exactly its own connection to that address', async () => {
+    const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry' })
+    const before = scripted.requests().length
+    const sockets = scripted.sockets().length
+    const manual = telemetryOn(cluster)
+    try {
+      fire(manual)
+      await until(() => telemetryGets(scripted).length === 1)
+      for (let attempt = 0; attempt < 10; attempt++) await turn()
+
+      expect(metadataReads(scripted)).toHaveLength(0)
+      expect(new Set(scripted.requests().slice(before).map(connectionOf))).toEqual(new Set(['0/2']))
+      expect(scripted.sockets()).toHaveLength(sockets + 1)
+      expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+      expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+    } finally {
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  it('a broker with the telemetry APIs that connects after a bootstrap broker without them starts telemetry', async () => {
+    const { cluster, scripted } = await plainlyConnected({
+      nodes: 2,
+      offersTelemetry: ({ node }) => node === 1,
+    })
+    const manual = telemetryOn(cluster)
+    try {
+      fire(manual)
+      await until(() => manual.client.unsupported)
+      expect(telemetryGets(scripted)).toHaveLength(0)
+
+      await applicationConnects(cluster, 1)
+      expect(manual.client.unsupported).toBe(false)
+      fire(manual)
+      await until(() => telemetryGets(scripted).length === 1)
+
+      expect(telemetryGets(scripted).map(connectionOf)).toEqual(['1/2'])
+    } finally {
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  it("an unsupported-version answer on telemetry's own connection to the bootstrap address lasts only until the next ready broker", async () => {
+    const { cluster, scripted } = await plainlyConnected({
+      nodes: 2,
+      offersTelemetry: ({ node, generation }) => node === 1 || generation === 1,
+    })
+    const sockets = scripted.sockets().length
+    const manual = telemetryOn(cluster)
+    try {
+      fire(manual)
+      await until(() => manual.client.state === 'BACKOFF')
+      fire(manual)
+      await until(() => manual.client.unsupported)
+      expect(scripted.sockets()).toHaveLength(sockets + 1)
+      expect(telemetryGets(scripted)).toHaveLength(0)
+
+      await applicationConnects(cluster, 1)
+      expect(manual.client.unsupported).toBe(false)
+      fire(manual)
+      await until(() => telemetryGets(scripted).length === 1)
+
+      expect(telemetryGets(scripted).map(connectionOf)).toEqual(['1/2'])
+    } finally {
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  /**
+   * Opens telemetry's own connection to the bootstrap address and holds its first Get, then has
+   * the application read Metadata and connect both listed brokers.
+   * @returns {Promise<object>} the cluster, the manual clock, the held Get and the spied builder
+   */
+  const telemetryOnBootstrapThenOrdinary = async () => {
+    const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry', nodes: 2 })
+    const built = jest.spyOn(cluster.connectionPoolBuilder, 'buildTelemetry')
+    const hold = scripted.holdReply({ api: 'GetTelemetrySubscriptions' })
+    const manual = telemetryOn(cluster)
+    fire(manual)
+    expect(await hold.executed()).not.toBeNull()
+    const handle = manual.client.handle
+    await applicationConnects(cluster, 0)
+    await cluster.brokerPool.brokers[1].connect()
+    for (let attempt = 0; attempt < 10; attempt++) await turn()
+    return { cluster, scripted, manual, hold, built, handle }
+  }
+
+  it('telemetry stays on its own connection to the bootstrap address when listed brokers connect', async () => {
+    const { cluster, scripted, manual, hold, built, handle } =
+      await telemetryOnBootstrapThenOrdinary()
+    try {
+      expect(manual.client.handle).toBe(handle)
+      hold.deliver()
+      await until(() => manual.client.state !== 'GETTING')
+      for (let attempt = 0; attempt < 10; attempt++) await turn()
+
+      expect(built).toHaveBeenCalledTimes(1)
+      expect(built.mock.calls[0][0]).toMatchObject({ nodeId: null, host: 'node0' })
+      expect(manual.client.handle).toBe(handle)
+      expect(telemetryGets(scripted).map(connectionOf)).toEqual(['0/2'])
+    } finally {
+      scripted.cancelReplyHolds()
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  it('telemetry moves to a connected listed broker only when its own connection fails', async () => {
+    const { cluster, scripted, manual, built } = await telemetryOnBootstrapThenOrdinary()
+    try {
+      expect(built).toHaveBeenCalledTimes(1)
+
+      scripted.clientLoss(0, 2)
+      await until(() => manual.client.state === 'BACKOFF')
+      expect(built).toHaveBeenCalledTimes(1)
+      fire(manual)
+      await until(() => telemetryGets(scripted).length === 2)
+
+      expect(built).toHaveBeenCalledTimes(2)
+      expect(built.mock.calls[1][0].nodeId).not.toBeNull()
+      expect(connectionOf(telemetryGets(scripted)[1])).not.toBe('0/2')
+    } finally {
+      scripted.cancelReplyHolds()
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
+  })
+
+  it('telemetry dials nothing and sends nothing once the client disconnects, while the close still waits on an answer', async () => {
+    const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry' })
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const manual = telemetryOn(cluster)
+    try {
+      const read = cluster.brokerPool.seedBroker.metadata([]).catch((error) => error)
+      expect(await hold.executed()).not.toBeNull()
+      let closed = false
+      const closing = cluster.disconnect().finally(() => {
+        closed = true
+      })
+      await turn()
+      const requests = scripted.requests().length
+      const sockets = scripted.sockets().length
+
+      fire(manual)
+      for (let attempt = 0; attempt < 20; attempt++) await turn()
+
+      expect(closed).toBe(false)
+      expect(manual.client.state).toBe('DORMANT')
+      expect(manual.client.unsupported).toBe(false)
+      expect(scripted.requests()).toHaveLength(requests)
+      expect(scripted.sockets()).toHaveLength(sockets)
+      hold.deliver()
+      await closing
+      await read
+    } finally {
+      scripted.cancelReplyHolds()
+      manual.client.suspend()
+      await cluster.disconnect()
+    }
   })
 })
 
