@@ -1859,12 +1859,14 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
 - **ApiVersions and Metadata are negotiated at newer versions**: ApiVersions from v2 to v4, and
   Metadata from v6 to v13. ApiVersions is now negotiated on every connection the client opens,
   as part of that connection's setup, rather than once per broker object, so each new connection
-  costs one extra round trip. Each connection's requests use the versions negotiated on it.
+  costs one extra round trip and one more `network.request` instrumentation event. Each
+  connection's requests use the versions negotiated on it.
 
 - **A broker opens only the connections it uses.** Each broker has at most two connections: one
   for Fetch, ShareFetch and ShareAcknowledge, and one for everything else. Each is opened when the
   first request that needs it is sent, so a broker that only leads partitions a consumer reads from
-  holds one connection, not two. *What to do:* nothing; expect fewer connections per broker.
+  holds one connection, not two. *What to do:* nothing; expect fewer connections per broker, and
+  adjust anything that counts connections or `network.request` events.
 
 - **`cluster.metadata()` no longer returns `clusterAuthorizedOperations`**. That top-level field
   only exists up to Metadata v10 and was never requested (it was always `-2147483648`); at v11+

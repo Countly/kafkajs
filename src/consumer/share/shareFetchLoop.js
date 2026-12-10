@@ -4,11 +4,16 @@ const { requests } = require('../../protocol/requests')
 const { withConsumerOperation } = require('../../admin/deadline')
 const { decodeRecordsBlock } = require('../../protocol/requests/fetch/v4/decodeMessages')
 const { ExpansionBudget } = require('../../protocol/message/compression/expansionBudget')
-const { KafkaJSInvariantViolation, KafkaJSNonRetriableError } = require('../../errors')
+const {
+  KafkaJSConnectionClosedError,
+  KafkaJSInvariantViolation,
+  KafkaJSNonRetriableError,
+} = require('../../errors')
 const { ShareAckLedger, validateAcknowledgements, lockDeadline } = require('./shareAckLedger')
 const { ShareRecordWalk } = require('./shareRecordWalk')
 const { ShareSession, ShareSessionStaleError } = require('./shareSession')
 const shareCapability = require('./shareCapability')
+const { rangesFor } = shareCapability
 const { capabilityRefusal } = require('./shareRefusal')
 const {
   sessionAction,
@@ -29,6 +34,7 @@ const IMPLEMENTED = {
   [apiKeys.ShareFetch]: requests.ShareFetch,
   [apiKeys.ShareAcknowledge]: requests.ShareAcknowledge,
 }
+const DATA_APIS = Object.freeze([apiKeys.ShareFetch, apiKeys.ShareAcknowledge])
 
 /**
  * @param {string} topicId Topic UUID.
@@ -780,12 +786,14 @@ class ShareFetchLoop {
    * Opens the data connection for an unbound session under the original guard, rechecking the
    * original pool and authority after every await, then binds only the originating open to the
    * selected socket and its generation. Only the data socket is set up, with ApiVersions on
-   * itself. An established session never comes here, so it cannot silently reconnect and keep its
-   * epoch.
+   * itself, and it is acquired without dialling, so the session never binds a socket that did not
+   * negotiate. An established session never comes here, so it cannot silently reconnect and keep
+   * its epoch.
    * @private
    * @param {Exchange} exchange The request.
    * @returns {Promise<void>}
    * @throws {KafkaJSShareGroupsNotSupportedError} When the broker cannot run the share APIs.
+   * @throws {KafkaJSConnectionClosedError} (retriable) When the data socket closed after its setup.
    * @throws {Error} The original refusal, or a connection failure.
    */
   async establish(exchange) {
@@ -802,9 +810,14 @@ class ShareFetchLoop {
     }
     this.assertCapable(broker)
     const connection = await operation.wait(() =>
-      pool.getConnectionByRequest({ request: { apiKey } }, { guard })
+      pool.getConnectionByRequest({ request: { apiKey } }, { guard, dial: false })
     )
     recheck()
+    if (!broker.isConnected({ apiKey }))
+      throw new KafkaJSConnectionClosedError('The share data connection closed after its setup', {
+        host: pool.host,
+        port: pool.port,
+      })
     this.session.bind(open, { broker, pool, connection, generation: pool.generationFor(apiKey) })
   }
 
@@ -825,11 +838,11 @@ class ShareFetchLoop {
    */
   assertCapable(broker) {
     const verdict = shareCapability({
-      versions: broker.versions,
+      versions: rangesFor(broker, DATA_APIS),
       finalizedFeatures: broker.finalizedFeatures,
       finalizedFeaturesEpoch: broker.finalizedFeaturesEpoch,
       implemented: IMPLEMENTED,
-      required: [apiKeys.ShareFetch, apiKeys.ShareAcknowledge],
+      required: DATA_APIS,
     })
     if (!verdict.ok) throw capabilityRefusal(verdict)
   }
@@ -1058,7 +1071,11 @@ class ShareFetchLoop {
         this.session.refusal(exchange.open) ||
         new KafkaJSNonRetriableError('Share exchange is no longer current')
       )
-    const policy = this.session.apply(exchange.descriptor, response, this.broker.versions)
+    const policy = this.session.apply(
+      exchange.descriptor,
+      response,
+      this.broker.versionsFor(exchange.descriptor.apiKey)
+    )
     const result = this.resultOf(exchange, answeredAt)
     if (policy.action === 'reset') {
       this.logger.warn('Share session was reset by the broker', { error: policy.error.message })
@@ -1133,7 +1150,11 @@ class ShareFetchLoop {
    * @returns {void}
    */
   deliverVerdict(errorCode) {
-    const verdict = sessionAction(apiKeys.ShareAcknowledge, errorCode, this.broker.versions)
+    const verdict = sessionAction(
+      apiKeys.ShareAcknowledge,
+      errorCode,
+      this.broker.versionsFor(apiKeys.ShareAcknowledge)
+    )
     if (verdict.action === 'fence') this.fence(verdict.error)
     else if (verdict.action === 'fatal') this.notify(this.onFatal, verdict.error)
   }
@@ -1800,7 +1821,11 @@ class ShareFetchLoop {
       this.settleAll(prepared, 'session-lost', late)
       return
     }
-    const policy = this.session.applyFinal(descriptor, response, binding.broker.versions)
+    const policy = this.session.applyFinal(
+      descriptor,
+      response,
+      binding.broker.versionsFor(descriptor.apiKey)
+    )
     captured.confirmed = policy.error === null
     this.completeFinal(exchange, response, policy, this.resultOf(exchange, this.now()))
   }

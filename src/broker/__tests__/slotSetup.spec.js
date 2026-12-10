@@ -2,7 +2,11 @@ const Broker = require('../index')
 const ConnectionPool = require('../../network/connectionPool')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
-const { KafkaJSSASLAuthenticationError } = require('../../errors')
+const {
+  KafkaJSConnectionClosedError,
+  KafkaJSError,
+  KafkaJSSASLAuthenticationError,
+} = require('../../errors')
 const { newLogger } = require('testHelpers')
 const { createScriptedCluster, shareScript } = require('../../../testHelpers/scriptedCluster')
 const literal = require('../../../testHelpers/wire/expected')
@@ -26,10 +30,11 @@ afterEach(async () => {
  * @param {object} [options]
  * @param {string} [options.profile='share'] what the cluster advertises
  * @param {object} [options.sasl] makes every socket authenticate
+ * @param {Record<string, [number, number]>} [options.advertise] versions the cluster accepts
  * @returns {{ broker: Broker, pool: ConnectionPool, cluster: object }}
  */
-const open = ({ profile = 'share', sasl } = {}) => {
-  const cluster = createScriptedCluster({ nodes: [NODE], profile })
+const open = ({ profile = 'share', sasl, advertise } = {}) => {
+  const cluster = createScriptedCluster({ nodes: [NODE], profile, ...(advertise && { advertise }) })
   if (profile === 'share') {
     shareScript(cluster, [
       { api: 'ShareFetch', response: { ...literal.shareFetchV2.response, throttleTime: 0 } },
@@ -191,5 +196,83 @@ describe('Broker > one setup per slot', () => {
     )
     expect(cluster.sockets()).toHaveLength(1)
     await expect(broker.metadata([])).resolves.toMatchObject({ brokers: expect.any(Array) })
+  })
+
+  /**
+   * Opens the first slot, closes it, then makes each later setup close its socket right after it
+   * returns, while `closes(setup)` says so: the gap between a setup and the acquisition.
+   * @param {(setup: number) => boolean} closes whether the n-th later setup (from 1) is undone
+   * @returns {Promise<{ broker: Broker, cluster: object, setups: () => number }>}
+   */
+  const closingAfterSetup = async (closes) => {
+    const { broker, pool, cluster } = open({ profile: 'default' })
+    await broker.connect()
+    await pool.pool[0].disconnect({ drainTimeout: 0 })
+    const connect = broker.connect.bind(broker)
+    let setups = 0
+    broker.connect = async (...args) => {
+      await connect(...args)
+      setups += 1
+      if (closes(setups)) await pool.pool[0].disconnect({ drainTimeout: 0 })
+    }
+    return { broker, cluster, setups: () => setups }
+  }
+
+  test('a socket that closes after its first setup is set up again and the request written on it', async () => {
+    const { broker, cluster, setups } = await closingAfterSetup((setup) => setup === 1)
+
+    await expect(broker.metadata([])).resolves.toMatchObject({ brokers: expect.any(Array) })
+
+    expect(setups()).toBe(2)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '3:ApiVersions', '3:Metadata'])
+  })
+
+  test('a socket that closes after both setups refuses the request unwritten and never re-dials it raw', async () => {
+    const { broker, cluster, setups } = await closingAfterSetup(() => true)
+
+    const error = await broker.metadata([]).catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSConnectionClosedError)
+    expect(error.retriable).toBe(true)
+    expect(setups()).toBe(2)
+    expect(cluster.sockets()).toHaveLength(3)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '3:ApiVersions'])
+  })
+})
+
+describe('Broker > a request built before its slot negotiated', () => {
+  test('is refused unwritten when its socket offers a lower Fetch range, then built again from that socket', async () => {
+    const { broker, cluster } = open({ profile: 'default', advertise: { Fetch: [12, 18] } })
+    // Socket 1 (the first slot) offers Fetch up to v18; socket 2, the fetch slot opened later on a
+    // broker rolled back meanwhile, offers up to v12.
+    cluster.answer('ApiVersions', (_fields, { generation }) => ({
+      apiKeys: cluster
+        .apiVersionsTable()
+        .map((entry) =>
+          entry.apiKey === apiKeys.Fetch
+            ? { ...entry, minVersion: 4, maxVersion: generation === 1 ? 18 : 12 }
+            : entry
+        ),
+    }))
+    cluster.answer('Fetch', () => ({ responses: [] }))
+    await broker.connect()
+    const fetch = () =>
+      broker.fetch({ maxWaitTime: 0, minBytes: 1, maxBytes: 1024, topics: [], topicIds: new Map() })
+    const fetches = () =>
+      cluster
+        .requests()
+        .filter(({ api }) => api === 'Fetch')
+        .map(({ generation, version }) => `${generation}:v${version}`)
+
+    const refused = await fetch().catch((e) => e)
+
+    expect(refused).toBeInstanceOf(KafkaJSError)
+    expect(refused.retriable).toBe(true)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions'])
+
+    await fetch()
+
+    expect(fetches()).toEqual(['2:v12'])
+    expect(cluster.requests().filter(({ api }) => api === 'ApiVersions')).toHaveLength(2)
   })
 })

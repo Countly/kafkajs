@@ -355,7 +355,7 @@ class ShareGroups {
    */
   #require(broker, key) {
     const result = shareCapability({
-      versions: broker.versions,
+      versions: shareCapability.rangesFor(broker, [key]),
       finalizedFeatures: broker.finalizedFeatures,
       finalizedFeaturesEpoch: broker.finalizedFeaturesEpoch,
       implemented: IMPLEMENTED,
@@ -378,7 +378,7 @@ class ShareGroups {
     throw runtimeRefusal(createErrorFromCode(code), {
       apiKey: key,
       apiName: APIS[key],
-      versions: broker.versions,
+      versions: broker.versionsFor(key),
     })
   }
 

@@ -374,7 +374,7 @@ module.exports = class ConnectionPool {
   /**
    * @public
    * @param {{ request: { apiKey: number } }} protocolRequest
-   * @param {{ guard?: () => Error|null }} [options] see `getConnection`
+   * @param {{ guard?: () => Error|null, dial?: boolean }} [options] see `getConnection`
    * @returns {Promise<Connection>}
    * @throws {KafkaJSConnectionError} when the pool was retired
    */
@@ -415,17 +415,19 @@ module.exports = class ConnectionPool {
    * @param {() => Error|null} [options.guard] a producer's private check of its lifecycle: asked
    *   immediately before the connection is opened and again once it is, an error it returns is
    *   thrown, so a closed producer opens no socket and goes on to no later stage
+   * @param {boolean} [options.dial=true] false returns the connection as it is, never opening it:
+   *   the Broker sets a socket up itself (dial, ApiVersions, SASL) before it writes on it
    * @returns {Promise<Connection>}
    * @throws {KafkaJSConnectionError} when the pool was retired
    * @throws {Error} the error the guard returned
    */
-  async getConnection(index = 0, { guard } = {}) {
+  async getConnection(index = 0, { guard, dial = true } = {}) {
     this.throwIfRetired()
     const connection = this.pool[index]
 
     this.throwIfAuthenticationBlackedOut(connection)
 
-    if (!connection.isConnected()) {
+    if (dial && !connection.isConnected()) {
       throwIfRefused(guard)
       await connection.connect()
       throwIfRefused(guard)

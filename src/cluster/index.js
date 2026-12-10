@@ -520,10 +520,10 @@ module.exports = class Cluster {
             await broker.connect({ guard })
             const refusal = guard()
             if (refusal) throw refusal
-            const paired = [71, 72].every(
-              (key) =>
-                broker.versions[key]?.minVersion <= 0 && broker.versions[key]?.maxVersion >= 0
-            )
+            const paired = [71, 72].every((key) => {
+              const range = broker.versionsFor(key)?.[key]
+              return range?.minVersion <= 0 && range?.maxVersion >= 0
+            })
             if (!paired)
               throw Object.assign(new KafkaJSConnectionError('Telemetry APIs unavailable'), {
                 code: 35,
