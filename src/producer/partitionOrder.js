@@ -8,6 +8,12 @@ const RESOLVED = Promise.resolve()
  * unwritten batch on the same partition. Head release, middle expiry and split insertion are all
  * constant-time; unrelated partitions do not wait, and releasing the head wakes only the next
  * entry in that partition's queue.
+ *
+ * A connection writes its queued frames first in, first out. So a batch whose earlier entries all
+ * sit, unwritten, in one broker's write queue may be queued there behind them (`mayFollow`) without
+ * waiting for their writes: that keeps several requests per partition in flight, as
+ * `maxInFlightRequests` allows. The write-time check (`hasBlocker`) stays the authority: a frame
+ * that would still write ahead of an earlier batch is refused unwritten.
  */
 class PartitionOrder {
   /** @type {Map<string, Map<number, { head: ?object, tail: ?object }>>} */
@@ -60,7 +66,53 @@ class PartitionOrder {
   }
 
   /**
-   * Resolves once `entry` becomes the head of its partition's queue or is released.
+   * Records that `attempt`'s frame, which carries `entry`'s batch, is held in `target`'s write
+   * queue behind earlier frames, and wakes the later entries that may now follow it.
+   * @param {object|null|undefined} entry
+   * @param {object} attempt the request attempt that carries the batch
+   * @param {object} target the broker whose connection queued the frame
+   * @returns {void}
+   */
+  queued(entry, attempt, target) {
+    if (!entry || entry.released) return
+    entry.queuedOn = { attempt, target }
+    for (let next = entry.next; next !== null; next = next.next) {
+      this.#wake(next)
+      if (next.queuedOn === null) break
+    }
+  }
+
+  /**
+   * Forgets `attempt`'s queued frame for `entry`: the attempt ended or was revoked unwritten. A
+   * mark left by another attempt is kept.
+   * @param {object|null|undefined} entry
+   * @param {object} attempt
+   * @returns {void}
+   */
+  withdraw(entry, attempt) {
+    if (entry?.queuedOn?.attempt === attempt) entry.queuedOn = null
+  }
+
+  /**
+   * Whether `entry`'s batch may go out now: it is the head, or every earlier unwritten entry of
+   * its partition is held in a write queue - `target`'s when given, so the connection writes them
+   * first.
+   * @param {object|null|undefined} entry
+   * @param {object} [target] the broker the batch would be sent to; any broker when omitted
+   * @returns {boolean}
+   */
+  mayFollow(entry, target) {
+    if (this.isHead(entry)) return true
+    for (let prev = entry.prev; prev !== null; prev = prev.prev) {
+      if (prev.queuedOn === null) return false
+      if (target !== undefined && prev.queuedOn.target !== target) return false
+    }
+    return true
+  }
+
+  /**
+   * Resolves once `entry` becomes the head of its partition's queue or is released, or an earlier
+   * entry's frame is queued (see `queued`); the caller checks again what it may do.
    * @param {object|null|undefined} entry
    * @returns {Promise<void>}
    */
@@ -95,6 +147,7 @@ class PartitionOrder {
     entry.queue = null
     entry.prev = null
     entry.next = null
+    entry.queuedOn = null
     let nextHead = null
     if (prev !== null) prev.next = next
     else {
@@ -151,7 +204,8 @@ class PartitionOrder {
    * Creates one unlinkable queue entry for `(topic, partition)`.
    *
    * Its `wait()` method returns a Promise that resolves once the entry either becomes the head of
-   * its partition's queue or is released (whichever comes first). It returns a shared resolved
+   * its partition's queue, is released, or an earlier entry is queued (whichever comes first). It
+   * returns a shared resolved
    * Promise immediately when already at the head or released, allocates at most one pending Promise
    * per wait cycle, and clears its resolver references when woken.
    * @param {string} topic
@@ -167,6 +221,8 @@ class PartitionOrder {
       prev: null,
       next: null,
       released: false,
+      /** @type {{ attempt: object, target: object }|null} the write queue holding its frame */
+      queuedOn: null,
       done: null,
       wake: null,
       /**

@@ -2567,6 +2567,123 @@ describe('Producer > send options', () => {
       }
     })
 
+    /** @param {object[]} call a `Broker#produce` spy call @returns {number[]} its partitions */
+    const partitionsOf = ([{ topicData }]) =>
+      topicData.flatMap(({ partitions }) => partitions.map(({ partition }) => partition))
+
+    /**
+     * Sends `messages` and hands their batches on with `flush()` once the accumulator holds them.
+     * @param {object[]} messages
+     * @param {number} batches how many batches the accumulator has opened by then
+     * @param {object} [extra] more send fields
+     * @returns {Promise<{ sending: Promise<object[]>, flushed: Promise<void> }>}
+     */
+    const sendAndFlush = async (messages, batches, extra = {}) => {
+      const sending = rig.producer.send({ topic: TOPIC, messages, ...extra })
+      sending.catch(() => {})
+      await waitFor(() => debit.mock.calls.length === batches)
+      return { sending, flushed: rig.producer.flush() }
+    }
+
+    /** @returns {Promise<string[]>} the record values written to partition 0, in write order */
+    const writtenToP0 = async () => {
+      const values = []
+      for (const { partition, batch } of rig.produced().flatMap(({ partitions }) => partitions)) {
+        if (partition !== 0) continue
+        const { records } = await RecordBatchDecoder(new Decoder(batch))
+        values.push(...records.map(({ value }) => String(value)))
+      }
+      return values
+    }
+
+    test('on the plain path a later send queues behind an earlier unwritten batch of its partition held in the same write queue', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const produce = jest.spyOn(Broker.prototype, 'produce')
+      rig = await Rig.start({ idempotent: false, maxInFlightRequests: 1, linger: 60000 })
+      let queueSize = 0
+      rig.producer.on(rig.producer.events.REQUEST_QUEUE_SIZE, ({ payload }) => {
+        queueSize = payload.queueSize
+      })
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+
+      const a = await sendAndFlush([{ value: 'a', partition: 0 }], 1)
+      expect(await hold.executed()).not.toBeNull()
+      const b = await sendAndFlush([{ value: 'b', partition: 0 }], 2)
+      await waitFor(() => queueSize === 1)
+      const c = await sendAndFlush(
+        [
+          { value: 'c', partition: 0 },
+          { value: 'c-sibling', partition: 1 },
+        ],
+        4
+      )
+      await waitFor(() => produce.mock.calls.length === 3)
+
+      // The batch for partition 0 goes with its sibling, queued behind b, not after b's answer.
+      expect([...partitionsOf(produce.mock.calls[2])].sort()).toEqual([0, 1])
+      await waitFor(() => queueSize === 2)
+      expect(produceRequests()).toHaveLength(1)
+
+      hold.deliver()
+      await expect(
+        Promise.all([a, b, c].flatMap(({ sending, flushed }) => [sending, flushed]))
+      ).resolves.toBeDefined()
+      expect(produce).toHaveBeenCalledTimes(3)
+      expect(produceRequests()).toHaveLength(3)
+      expect(await writtenToP0()).toEqual(['a', 'b', 'c'])
+      await expectReleased()
+    })
+
+    test('on the plain path a send queued behind a frame refused at its write is refused unwritten and goes out after it', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          const both =
+            encoder.buffer.includes(Buffer.from('big-1')) &&
+            encoder.buffer.includes(Buffer.from('big-2'))
+          return both ? Buffer.alloc(5000) : gzip.compress(encoder, ...rest)
+        },
+      })
+      const produce = jest.spyOn(Broker.prototype, 'produce')
+      rig = await Rig.start({
+        idempotent: false,
+        maxInFlightRequests: 1,
+        linger: 60000,
+        maxRequestSize: 4096,
+      })
+      let queueSize = 0
+      rig.producer.on(rig.producer.events.REQUEST_QUEUE_SIZE, ({ payload }) => {
+        queueSize = payload.queueSize
+      })
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+
+      const first = await sendAndFlush([{ value: 'first', partition: 1 }], 1)
+      expect(await hold.executed()).not.toBeNull()
+      const big = await sendAndFlush(
+        [
+          { value: 'big-1', partition: 0 },
+          { value: 'big-2', partition: 0 },
+        ],
+        2,
+        compressed
+      )
+      await waitFor(() => queueSize === 1)
+      const after = await sendAndFlush([{ value: 'after', partition: 0 }], 3)
+      await waitFor(() => queueSize === 2)
+      expect(produce).toHaveBeenCalledTimes(3)
+
+      // The too large frame is refused at its write, so the one queued behind it is refused too.
+      hold.deliver()
+      await expect(
+        Promise.all([first, big, after].flatMap(({ sending, flushed }) => [sending, flushed]))
+      ).resolves.toBeDefined()
+      expect(await writtenToP0()).toEqual(['big-1', 'big-2', 'after'])
+      expect(produce.mock.calls.map(partitionsOf)).toEqual([[1], [0], [0], [0], [0], [0]])
+      expect(produceRequests()).toHaveLength(4)
+      await expectReleased()
+    })
+
     test('an implicit downgrade preserves partition order behind an unwritten idempotent batch', async () => {
       let releaseA
       let aEntered = false

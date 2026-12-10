@@ -31,6 +31,7 @@ const { attachFailureSource } = require('./failureSource')
 const {
   ADMIN_MUTATION,
   ON_WRITE,
+  ON_QUEUED,
   OWNER,
   ON_DECODED,
   UNCHECKED_ROWS,
@@ -1052,6 +1053,8 @@ module.exports = class Broker {
    * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
    * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
    *   synchronously, at the physical write, after the final guard
+   * @param {() => void} [request[ON_QUEUED]] internal (`./privateOptions`): called once,
+   *   synchronously, when the encoded frame waits in the connection's write queue
    * @param {boolean} [request.perPartitionResults=false] resolve every partition's outcome, a
    *   failing one included, instead of throwing the first failing partition's error. With
    *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way. An
@@ -1084,6 +1087,7 @@ module.exports = class Broker {
     guard,
     [OWNER]: owner,
     [ON_WRITE]: onWrite,
+    [ON_QUEUED]: onQueued,
   }) {
     this.throwIfRefused(guard)
     // The ceiling is permanent, not scaffolding: `Broker` is a public type and
@@ -1148,6 +1152,7 @@ module.exports = class Broker {
     })
     if (owner != null) protocolRequest.owner = owner
     if (onWrite) protocolRequest.onWrite = onWrite
+    if (onQueued) protocolRequest.onQueued = onQueued
     // The request lives until its answer arrives; its records are not needed after the encoding.
     const { encode } = protocolRequest.request
     protocolRequest.request.encode = async () => {

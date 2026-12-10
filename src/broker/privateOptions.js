@@ -85,6 +85,11 @@ module.exports = {
    * synchronous write and in-flight registration.
    */
   ON_WRITE: Symbol('onWrite'),
+  /**
+   * `produce`: called once, synchronously, when the encoded frame is held in the connection's
+   * write queue behind earlier frames; not called for a frame written at once or refused first.
+   */
+  ON_QUEUED: Symbol('onQueued'),
   /** Internal request owner identity (or array of identities) for pending queue revocation. */
   OWNER: Symbol('owner'),
   /**

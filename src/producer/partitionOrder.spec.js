@@ -136,4 +136,68 @@ describe('Producer > PartitionOrder', () => {
     order.release(earlier)
     expect(order.isHead(half)).toBe(true)
   })
+
+  test('mayFollow lets an entry follow earlier entries queued on the same target only', () => {
+    const brokerA = {}
+    const brokerB = {}
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+    const third = order.enqueue(delivery())
+
+    expect(order.mayFollow(first, brokerA)).toBe(true)
+    expect(order.mayFollow(second)).toBe(false)
+
+    order.queued(first, {}, brokerA)
+    expect(order.mayFollow(second)).toBe(true)
+    expect(order.mayFollow(second, brokerA)).toBe(true)
+    expect(order.mayFollow(second, brokerB)).toBe(false)
+    expect(order.mayFollow(third, brokerA)).toBe(false)
+    expect(order.hasBlocker([{ order: second }])).toBe(true)
+
+    order.queued(second, {}, brokerB)
+    expect(order.mayFollow(third)).toBe(true)
+    expect(order.mayFollow(third, brokerA)).toBe(false)
+  })
+
+  test('withdraw forgets only its own attempt, and release clears the mark', () => {
+    const attempt = {}
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+
+    order.queued(first, attempt, 'broker')
+    order.withdraw(first, {})
+    expect(order.mayFollow(second, 'broker')).toBe(true)
+    order.withdraw(first, attempt)
+    expect(order.mayFollow(second, 'broker')).toBe(false)
+
+    order.queued(first, attempt, 'broker')
+    order.release(first)
+    expect(first.queuedOn).toBe(null)
+    order.queued(first, attempt, 'broker')
+    expect(first.queuedOn).toBe(null)
+  })
+
+  test('queued wakes the later entries up to and including the first one not queued', async () => {
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+    const third = order.enqueue(delivery())
+    const fourth = order.enqueue(delivery())
+    const woke = []
+    order.waitTurn(third).then(() => woke.push('third'))
+    order.waitTurn(fourth).then(() => woke.push('fourth'))
+
+    order.queued(first, {}, 'broker')
+    await Promise.resolve()
+    expect(woke).toEqual([])
+
+    order.queued(third, {}, 'broker')
+    await Promise.resolve()
+    expect(woke).toEqual(['fourth'])
+
+    order.waitTurn(fourth).then(() => woke.push('fourth again'))
+    order.queued(second, {}, 'broker')
+    await Promise.resolve()
+    expect(woke).toEqual(['fourth', 'third', 'fourth again'])
+    expect(order.mayFollow(fourth, 'broker')).toBe(true)
+  })
 })
