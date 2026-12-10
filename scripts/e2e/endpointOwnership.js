@@ -347,6 +347,9 @@ class Lane {
     )
     this.admin = this.own(this.kafka('admin').admin())
     await Promise.all([this.producer.connect(), this.transactional.connect(), this.admin.connect()])
+    // A connected admin knows only its seed until it loads metadata; the controller move may stop
+    // that seed, so the admin learns every broker first, as an admin in use would have.
+    await this.admin.fetchTopicMetadata({ topics: [this.topic] })
     for (const protocol of ['classic', 'consumer']) {
       const consumer = this.own(
         this.kafka(protocol).consumer({ groupId: this.keys[protocol], groupProtocol: protocol })
