@@ -177,7 +177,7 @@ describe('Producer > PartitionOrder', () => {
     expect(first.queuedOn).toBe(null)
   })
 
-  test('queued wakes only the later entries that may now follow', async () => {
+  test('queued wakes the later entries up to and including the first one not queued', async () => {
     const first = order.enqueue(delivery())
     const second = order.enqueue(delivery())
     const third = order.enqueue(delivery())
@@ -187,64 +187,17 @@ describe('Producer > PartitionOrder', () => {
     order.waitTurn(fourth).then(() => woke.push('fourth'))
 
     order.queued(first, {}, 'broker')
+    await Promise.resolve()
+    expect(woke).toEqual([])
+
     order.queued(third, {}, 'broker')
     await Promise.resolve()
-    expect(woke).toEqual([])
+    expect(woke).toEqual(['fourth'])
 
+    order.waitTurn(fourth).then(() => woke.push('fourth again'))
     order.queued(second, {}, 'broker')
     await Promise.resolve()
-    expect(woke).toEqual(['third', 'fourth'])
+    expect(woke).toEqual(['fourth', 'third', 'fourth again'])
     expect(order.mayFollow(fourth, 'broker')).toBe(true)
-  })
-
-  test('releasing a queued head wakes the queued entries behind it and the one they lead to', async () => {
-    const first = order.enqueue(delivery())
-    const second = order.enqueue(delivery())
-    const third = order.enqueue(delivery())
-    const fourth = order.enqueue(delivery())
-    const woke = []
-    order.waitTurn(third).then(() => woke.push('third'))
-    order.waitTurn(fourth).then(() => woke.push('fourth'))
-    order.queued(second, {}, 'broker')
-    await Promise.resolve()
-    expect(woke).toEqual([])
-
-    order.release(first)
-    await Promise.resolve()
-    expect(woke).toEqual(['third'])
-    expect(order.mayFollow(fourth)).toBe(false)
-  })
-
-  test('aheadHanded holds while every earlier entry is handed, and withdraw wakes the later ones', async () => {
-    const attempt = {}
-    const first = order.enqueue(delivery())
-    const second = order.enqueue(delivery())
-    const third = order.enqueue(delivery())
-
-    expect(order.aheadHanded(first)).toBe(false)
-    expect(order.aheadHanded(third)).toBe(false)
-    order.handed(first, attempt)
-    expect(order.aheadHanded(second)).toBe(true)
-    expect(order.aheadHanded(third)).toBe(false)
-    order.handed(second, {})
-    expect(order.aheadHanded(third)).toBe(true)
-
-    let woke = false
-    order.waitTurn(third).then(() => {
-      woke = true
-    })
-    order.withdraw(first, {})
-    await Promise.resolve()
-    expect(woke).toBe(false)
-    expect(order.aheadHanded(third)).toBe(true)
-
-    order.withdraw(first, attempt)
-    await Promise.resolve()
-    expect(woke).toBe(true)
-    expect(order.aheadHanded(third)).toBe(false)
-
-    order.handed(first, attempt)
-    order.release(first)
-    expect(first.handedBy).toBe(null)
   })
 })

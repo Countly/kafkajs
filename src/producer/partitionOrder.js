@@ -12,10 +12,8 @@ const RESOLVED = Promise.resolve()
  * A connection writes its queued frames first in, first out. So a batch whose earlier entries all
  * sit, unwritten, in one broker's write queue may be queued there behind them (`mayFollow`) without
  * waiting for their writes: that keeps several requests per partition in flight, as
- * `maxInFlightRequests` allows. While the earlier entries are still being handed to a connection
- * (`handed`), a later one may wait for them to be queued rather than for their answers
- * (`aheadHanded`). The write-time check (`hasBlocker`) stays the authority: a frame that would
- * still write ahead of an earlier batch is refused unwritten.
+ * `maxInFlightRequests` allows. The write-time check (`hasBlocker`) stays the authority: a frame
+ * that would still write ahead of an earlier batch is refused unwritten.
  */
 class PartitionOrder {
   /** @type {Map<string, Map<number, { head: ?object, tail: ?object }>>} */
@@ -78,46 +76,21 @@ class PartitionOrder {
   queued(entry, attempt, target) {
     if (!entry || entry.released) return
     entry.queuedOn = { attempt, target }
-    this.#wakeFollowers(entry.next)
+    for (let next = entry.next; next !== null; next = next.next) {
+      this.#wake(next)
+      if (next.queuedOn === null) break
+    }
   }
 
   /**
-   * Records that `attempt` is handing `entry`'s batch to a connection: its frame is on its way to
-   * a write queue, or already there.
-   * @param {object|null|undefined} entry
-   * @param {object} attempt
-   * @returns {void}
-   */
-  handed(entry, attempt) {
-    if (entry && !entry.released) entry.handedBy = attempt
-  }
-
-  /**
-   * Forgets `attempt`'s hand-off and queued frame for `entry`: the attempt ended or was revoked
-   * unwritten. Marks left by another attempt are kept.
+   * Forgets `attempt`'s queued frame for `entry`: the attempt ended or was revoked unwritten. A
+   * mark left by another attempt is kept.
    * @param {object|null|undefined} entry
    * @param {object} attempt
    * @returns {void}
    */
   withdraw(entry, attempt) {
-    if (!entry || (entry.handedBy !== attempt && entry.queuedOn?.attempt !== attempt)) return
-    if (entry.handedBy === attempt) entry.handedBy = null
-    if (entry.queuedOn?.attempt === attempt) entry.queuedOn = null
-    for (let later = entry.next; later !== null; later = later.next) this.#wake(later)
-  }
-
-  /**
-   * Whether every earlier unwritten entry of `entry`'s partition is being handed to a connection,
-   * so `entry` may soon follow them (`mayFollow`) without waiting for their answers.
-   * @param {object|null|undefined} entry
-   * @returns {boolean}
-   */
-  aheadHanded(entry) {
-    if (this.isHead(entry)) return false
-    for (let prev = entry.prev; prev !== null; prev = prev.prev) {
-      if (prev.handedBy === null) return false
-    }
-    return true
+    if (entry?.queuedOn?.attempt === attempt) entry.queuedOn = null
   }
 
   /**
@@ -138,9 +111,8 @@ class PartitionOrder {
   }
 
   /**
-   * Resolves once `entry` becomes the head of its partition's queue or is released, once it may
-   * follow the entries ahead of it (`mayFollow`), or once an attempt ahead of it ends unwritten
-   * (`withdraw`); the caller checks again what it may do.
+   * Resolves once `entry` becomes the head of its partition's queue or is released, or an earlier
+   * entry's frame is queued (see `queued`); the caller checks again what it may do.
    * @param {object|null|undefined} entry
    * @returns {Promise<void>}
    */
@@ -176,7 +148,6 @@ class PartitionOrder {
     entry.prev = null
     entry.next = null
     entry.queuedOn = null
-    entry.handedBy = null
     let nextHead = null
     if (prev !== null) prev.next = next
     else {
@@ -192,20 +163,6 @@ class PartitionOrder {
     }
     this.#wake(entry)
     if (nextHead !== null) this.#wake(nextHead)
-    this.#wakeFollowers(next)
-  }
-
-  /**
-   * Wakes the entries from `from` on that may now follow (`mayFollow`), up to the first one whose
-   * frame is not queued: no entry behind it can follow before it does.
-   * @param {object|null} from
-   * @returns {void}
-   */
-  #wakeFollowers(from) {
-    for (let entry = from; entry !== null; entry = entry.next) {
-      if (this.mayFollow(entry)) this.#wake(entry)
-      if (entry.queuedOn === null) break
-    }
   }
 
   /**
@@ -266,8 +223,6 @@ class PartitionOrder {
       released: false,
       /** @type {{ attempt: object, target: object }|null} the write queue holding its frame */
       queuedOn: null,
-      /** @type {object|null} the attempt handing its batch to a connection */
-      handedBy: null,
       done: null,
       wake: null,
       /**

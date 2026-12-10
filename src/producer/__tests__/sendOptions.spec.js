@@ -2634,65 +2634,6 @@ describe('Producer > send options', () => {
       await expectReleased()
     })
 
-    test('on the plain path a batch held behind an earlier batch still being encoded follows it in the same round, before the round is answered', async () => {
-      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
-      let releaseEarlier
-      let earlierEntered = false
-      const earlierParked = new Promise((resolve) => {
-        releaseEarlier = resolve
-      })
-      CompressionCodecs[CompressionTypes.GZIP] = () => ({
-        ...gzip,
-        async compress(encoder, ...rest) {
-          if (encoder.buffer.includes(Buffer.from('earlier'))) {
-            earlierEntered = true
-            await earlierParked
-          }
-          return gzip.compress(encoder, ...rest)
-        },
-      })
-      const produce = jest.spyOn(Broker.prototype, 'produce')
-      rig = await Rig.start({ idempotent: false, maxInFlightRequests: 1, linger: 60000 })
-      let queueSize = 0
-      rig.producer.on(rig.producer.events.REQUEST_QUEUE_SIZE, ({ payload }) => {
-        queueSize = payload.queueSize
-      })
-      const hold = rig.cluster.holdReply({ api: 'Produce' })
-
-      try {
-        const first = await sendAndFlush([{ value: 'first', partition: 1 }], 1)
-        expect(await hold.executed()).not.toBeNull()
-        const earlier = await sendAndFlush([{ value: 'earlier', partition: 0 }], 2, compressed)
-        await waitFor(() => earlierEntered)
-        const later = await sendAndFlush(
-          [
-            { value: 'later', partition: 0 },
-            { value: 'later-sibling', partition: 1 },
-          ],
-          4
-        )
-        await waitFor(() => queueSize === 1)
-        expect(produce.mock.calls.map(partitionsOf)).toEqual([[1], [0], [1]])
-
-        // Once the earlier frame is queued, the held batch follows it with the first answer
-        // still held, so before the sibling's request is answered.
-        releaseEarlier()
-        await waitFor(() => queueSize === 3)
-        expect(produce.mock.calls.map(partitionsOf)).toEqual([[1], [0], [1], [0]])
-        expect(produceRequests()).toHaveLength(1)
-
-        hold.deliver()
-        await expect(
-          Promise.all([first, earlier, later].flatMap(({ sending, flushed }) => [sending, flushed]))
-        ).resolves.toBeDefined()
-        expect(produce).toHaveBeenCalledTimes(4)
-        expect(await writtenToP0()).toEqual(['earlier', 'later'])
-        await expectReleased()
-      } finally {
-        releaseEarlier()
-      }
-    })
-
     test('on the plain path a send queued behind a frame refused at its write is refused unwritten and goes out after it', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       CompressionCodecs[CompressionTypes.GZIP] = () => ({
