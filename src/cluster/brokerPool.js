@@ -945,7 +945,8 @@ module.exports = class BrokerPool {
    * - else the bootstrap broker is connected: its advertisement alone (node id null), the address
    *   and versions it already negotiated, used only as the address of telemetry's own connection;
    * - else none: telemetry waits until the application connects a broker. Once a Metadata image
-   *   names brokers the bootstrap broker is gone, so telemetry waits for a listed broker.
+   *   names brokers the bootstrap broker is gone, so telemetry waits for a listed broker and
+   *   opens its own connection to it as soon as the application connects one.
    *
    * Revisions are issued on pool/generation/node changes and never reused on this owner, so a
    * rebuilt or rotated bootstrap broker is a new endpoint.

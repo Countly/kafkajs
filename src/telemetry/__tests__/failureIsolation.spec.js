@@ -225,8 +225,6 @@ const INJECTORS = {
   'O12 reset': { close: true, inject: (r, s) => failing(r, r.metrics, 'resetTransient', s) },
   'O12 retirement': {
     close: true,
-    // The foreground sends read Metadata, which takes telemetry off the bootstrap address.
-    listed: true,
     inject: (r, s) => {
       const counter = { hits: 0 }
       r.patch(r.machine.handle, 'retire', (original) => async (...args) => {
@@ -577,7 +575,6 @@ describe.each(TELEMETRY_KINDS)('%s private failure preserves foreground identity
             sasl: spec.sasl,
             subscription: { acceptedCompressionTypes: _id.startsWith('O10') ? [4, 1, 0] : [1, 0] },
             client: kind === 'producer' ? { transactionalId: 'foreground-tx', linger: 0 } : {},
-            listed: spec.listed,
             beforeConnect: (r) => {
               if (spec.early && arm === 'fault') counter = spec.inject(r, reason)
             },

@@ -534,3 +534,265 @@ describe('Telemetry leaves an endpoint Metadata withdrew', () => {
     expect(built).toHaveBeenCalledTimes(1)
   })
 })
+
+/**
+ * Takes telemetry through its Get on the bootstrap address and then off it, as a producer's first
+ * Metadata answer does: subscription kept, no socket, push timer armed.
+ * @param {object} env what `start` returned
+ * @returns {Promise<object>} the armed push timer
+ */
+const offBootstrap = async ({ cluster, client, manual }) => {
+  await cluster.connect()
+  client.resume()
+  fire(manual)
+  await until(() => client.state === 'READY')
+  await cluster.brokerPool.refreshMetadata([])
+  await settle()
+  expect(client.handle).toBeNull()
+  expect(client.subscription).not.toBeNull()
+  expect(armed(manual)).toBe(1)
+  return next(manual)
+}
+
+/**
+ * Holds the ApiVersions answer on node 1's second connection, telemetry's own socket there.
+ * @param {object} env what `start` returned
+ * @returns {{ hold: object, record: object|null }} the hold, and its request once it executed
+ */
+const holdAttach = ({ scripted }) => {
+  const hold = scripted.holdReply({ api: 'ApiVersions', node: 1, generation: 2 })
+  const result = { hold, record: null }
+  hold.executed().then((record) => {
+    result.record = record
+  })
+  return result
+}
+
+/** @returns {Array<[number, number, boolean]>} each push as `[node, connection, terminating]` */
+const pushes = ({ scripted }) =>
+  scripted
+    .requests()
+    .filter(({ api }) => api === 'PushTelemetry')
+    .map(({ node, generation, fields }) => [node, generation, fields.terminating])
+
+/** @returns {Array<[number|null, number]>} each dedicated open's candidate as `[node, port]` */
+const opens = ({ built }) => built.mock.calls.map(([c]) => [c.nodeId, c.port])
+
+describe('Telemetry re-attaches to a listed broker after leaving the bootstrap address', () => {
+  let env = null
+
+  afterEach(async () => {
+    if (env) {
+      env.scripted.cancelReplyHolds()
+      env.client.suspend()
+      await env.cluster.disconnect()
+      env = null
+    }
+    jest.restoreAllMocks()
+  })
+
+  test('the socket opens as soon as the application connects a listed broker, sends nothing early, keeps the push timer, and the push uses it', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    const timer = await offBootstrap(env)
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => client.handle?.isConnected() === true)
+    await settle()
+
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+    ])
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+    expect(client.state).toBe('READY')
+    expect(client.failures).toBe(0)
+    expect(timer.cleared).toBe(false)
+    expect(armedTimers(manual)).toEqual([timer])
+
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 1)
+    expect(pushes(env)).toEqual([[1, 2, false]])
+    expect(opens(env)).toHaveLength(2)
+  })
+
+  test('after Metadata moves it off the bootstrap address and the application connects a listed broker, close before the push interval sends exactly one final on the re-attached socket and dials nothing', async () => {
+    env = await start()
+    const { scripted, cluster, client } = env
+    await offBootstrap(env)
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => client.handle?.isConnected() === true)
+    const sockets = scripted.sockets().length
+
+    await client.close()
+
+    expect(pushes(env)).toEqual([[1, 2, true]])
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(opens(env)).toHaveLength(2)
+    expect(client.state).toBe('CLOSED')
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+  })
+
+  test('close with no listed broker connected sends no final, dials nothing and leaves no socket', async () => {
+    env = await start()
+    const { scripted, client } = env
+    await offBootstrap(env)
+    const sockets = scripted.sockets().length
+
+    await client.close()
+
+    expect(pushes(env)).toEqual([])
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(opens(env)).toHaveLength(1)
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('CLOSED')
+  })
+
+  test('more broker events while the attach runs, and after it, open one socket only', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    const timer = await offBootstrap(env)
+    const attach = holdAttach(env)
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => attach.record !== null)
+    await cluster.brokerPool.brokers[0].connect()
+    cluster.brokerPool.notifyTelemetryAdvertisements()
+    await settle()
+    expect(opens(env)).toHaveLength(2)
+
+    attach.hold.deliver()
+    await until(() => client.handle?.isConnected() === true)
+    await until(() => client.running === null)
+    cluster.brokerPool.notifyTelemetryAdvertisements()
+    await settle()
+
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+    ])
+    expect(scripted.socketOf(1, 2).destroyed).toBe(false)
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+    expect(armedTimers(manual)).toEqual([timer])
+  })
+
+  test('an attach whose broker moves again is dropped with its socket, and the next listed broker gets the socket', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual, node1 } = env
+    const timer = await offBootstrap(env)
+    const attach = holdAttach(env)
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => attach.record !== null)
+
+    node1.port = 9192
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+    expect(client.running).toBeNull()
+    expect(client.handle).toBeNull()
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => client.handle?.isConnected() === true)
+
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+      [1, 9192],
+    ])
+    expect(client.candidate).toMatchObject({ nodeId: 1, port: 9192 })
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+    expect(client.failures).toBe(0)
+    expect(armedTimers(manual)).toEqual([timer])
+  })
+
+  test('a failed attach keeps telemetry running with its schedule, and the next scheduled push opens a socket and is sent', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    const timer = await offBootstrap(env)
+    const attach = holdAttach(env)
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => attach.record !== null)
+
+    scripted.clientLoss(1, 2)
+    await until(() => client.running === null)
+
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('READY')
+    expect(client.failures).toBe(0)
+    expect(armedTimers(manual)).toEqual([timer])
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 1)
+    expect(pushes(env)).toEqual([[1, 3, false]])
+    expect(opens(env)).toHaveLength(3)
+  })
+
+  test('a push that falls due while the attach runs is sent on the attached socket once it opens', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await offBootstrap(env)
+    const attach = holdAttach(env)
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => attach.record !== null)
+
+    fire(manual)
+    await settle()
+    expect(pushes(env)).toEqual([])
+    expect(client.running.action).toBe('attach')
+
+    attach.hold.deliver()
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 1)
+    expect(pushes(env)).toEqual([[1, 2, false]])
+    expect(opens(env)).toHaveLength(2)
+    expect(client.state).toBe('READY')
+  })
+
+  test('close during an attach adopts it: the open finishes within the close budget and carries the one final', async () => {
+    env = await start()
+    const { scripted, cluster, client } = env
+    await offBootstrap(env)
+    const attach = holdAttach(env)
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => attach.record !== null)
+    const sockets = scripted.sockets().length
+
+    const closing = client.close()
+    expect(client.state).toBe('CLOSING')
+    await settle()
+    expect(scripted.socketOf(1, 2).destroyed).toBe(false)
+    expect(pushes(env)).toEqual([])
+    attach.hold.deliver()
+    await closing
+
+    expect(pushes(env)).toEqual([[1, 2, true]])
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(opens(env)).toHaveLength(2)
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+    expect(client.state).toBe('CLOSED')
+  })
+
+  test('close during an attach that does not finish within the close budget sends no final and leaves no socket', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await offBootstrap(env)
+    const attach = holdAttach(env)
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => attach.record !== null)
+    const sockets = scripted.sockets().length
+
+    const closing = client.close()
+    expect(armedTimers(manual).map(({ delay }) => delay)).toEqual([1000])
+    fire(manual)
+    await closing
+    await settle()
+
+    expect(pushes(env)).toEqual([])
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(opens(env)).toHaveLength(2)
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('CLOSED')
+  })
+})
