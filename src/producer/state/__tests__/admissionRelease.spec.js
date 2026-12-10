@@ -50,6 +50,32 @@ const holdProduce = (cluster) => {
   return calls
 }
 
+/**
+ * A plain producer that retries after 10 ms, its held Produce requests, and one send with `acks`
+ * whose first request fails with a retriable connection error, written or not; the test then waits
+ * past the retry backoff.
+ * @param {number} acks
+ * @param {boolean} written whether the request's write guard passed before it failed
+ */
+const failFirstRequest = async (acks, written) => {
+  const { producer, cluster, admission } = bufferedProducer({
+    idempotent: false,
+    deliveryTimeout: 60000,
+    retry: { initialRetryTime: 10, maxRetryTime: 10 },
+  })
+  const calls = holdProduce(cluster)
+  await producer.connect()
+  const sent = watch(producer.send({ topic: TOPIC, acks, messages: [{ value: 'v' }] }))
+  await flushAll()
+  if (written) expect(calls[0].transmit()).toBeNull()
+  const failure = new KafkaJSConnectionClosedError('closed', { host: 'h', port: 1 })
+  calls[0].fail(failure)
+  await flushAll()
+  await jest.advanceTimersByTimeAsync(20)
+  await flushAll()
+  return { producer, admission, calls, sent, failure }
+}
+
 /** One partition's result with a Kafka error code. */
 const failedResult = (code, partition = 0) => {
   const error = createErrorFromCode(code)
@@ -102,6 +128,40 @@ describe('Producer > the buffer > release at the terminal owner', () => {
     await flushAll()
 
     expect(sent.value).toEqual([])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test('an acks 0 batch whose write failed after the guard is not sent again and rejects with outcome unknown', async () => {
+    const { producer, admission, calls, sent, failure } = await failFirstRequest(0, true)
+
+    expect(calls).toHaveLength(1)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(sent.value.outcome).toBe('unknown')
+    expect(sent.value.cause).toBe(failure)
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test('an acks 0 batch refused before its write is still sent again', async () => {
+    const { producer, admission, calls, sent } = await failFirstRequest(0, false)
+
+    expect(calls).toHaveLength(2)
+    calls[1].answer([])
+    await flushAll()
+    expect(sent.value).toEqual([])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test('an acks -1 batch whose write failed after the guard keeps its retry', async () => {
+    const { producer, admission, calls, sent } = await failFirstRequest(-1, true)
+
+    expect(calls).toHaveLength(2)
+    calls[1].answer()
+    await flushAll()
+    expect(sent.state).toBe('fulfilled')
     expect(countersOf(admission)).toEqual(quiescent(admission))
     await producer.disconnect()
   })
