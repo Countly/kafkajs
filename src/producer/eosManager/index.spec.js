@@ -1247,6 +1247,91 @@ describe('Epoch bump failure at transaction boundaries', () => {
   })
 })
 
+describe('Sequence state reclaim at a transaction-version-1 begin', () => {
+  const { createFakeCluster } = require('../__tests__/fixtures/fakeCluster')
+  const FLOOR = 10000
+  const TOPIC = 'topic-a'
+
+  /**
+   * A transactional producer in READY under transaction version 1 whose sequencer created
+   * `entries` partition entries since its producer id was initialized.
+   * @param {number} entries
+   * @returns {Promise<object>} manager, broker and logger
+   */
+  const fixture = async (entries) => {
+    const cluster = createFakeCluster()
+    const broker = cluster.broker
+    broker.negotiatedVersion = () => 5
+    broker.initProducerId.mockImplementation(async ({ producerEpoch }) => ({
+      producerId: '1000',
+      producerEpoch: producerEpoch + 1,
+    }))
+    const logger = newLogger()
+    const manager = createEosManager({
+      cluster,
+      logger,
+      transactional: true,
+      transactionalId: 'reclaim',
+      retry: { retries: 0 },
+    })
+    await manager.initProducerId()
+    for (let partition = 0; partition < entries; partition += 1) {
+      manager.stateManager.advance(TOPIC, partition, 1)
+    }
+    broker.initProducerId.mockClear()
+    return { manager, broker, logger }
+  }
+
+  test('a producer that created more than 10000 partition entries re-initializes before its next transaction', async () => {
+    const { manager, broker } = await fixture(FLOOR)
+    await manager.beginTransaction()
+    expect(broker.initProducerId).not.toHaveBeenCalled()
+    manager.stateManager.advance(TOPIC, FLOOR, 1)
+    await manager.abort()
+
+    await manager.beginTransaction()
+
+    expect(broker.initProducerId).toHaveBeenCalledTimes(1)
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).toBeNull()
+    expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    await manager.abort()
+  })
+
+  test('a failed reclaim re-initialization is logged, the transaction still begins, and the next begin tries again', async () => {
+    const { manager, broker, logger } = await fixture(FLOOR + 1)
+    const warn = jest.spyOn(logger, 'warn')
+    const failure = createErrorFromCode(7)
+    broker.initProducerId.mockRejectedValueOnce(failure)
+
+    await expect(manager.beginTransaction()).resolves.toBeUndefined()
+
+    expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    expect(manager.getProducerEpoch()).toBe(0)
+    expect(warn).toHaveBeenCalledWith(
+      'Could not re-initialize the producer id to forget the sequences of idle partitions; the next transaction tries again',
+      { error: failure.message }
+    )
+    await manager.abort()
+    await manager.beginTransaction()
+    expect(broker.initProducerId).toHaveBeenCalledTimes(2)
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).toBeNull()
+    await manager.abort()
+  })
+
+  test('a fatal answer to the reclaim re-initialization rejects the begin and leaves the producer fatal', async () => {
+    const { manager, broker } = await fixture(FLOOR + 1)
+    broker.initProducerId.mockRejectedValueOnce(createErrorFromCode(47))
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({
+      category: 'applicationRecoverable',
+    })
+
+    expect(manager.stateManager.state()).toBe('FATAL_ERROR')
+  })
+})
+
 describe('Initialization whose lifecycle closes after its retry succeeds', () => {
   const { createFakeCluster } = require('../__tests__/fixtures/fakeCluster')
 

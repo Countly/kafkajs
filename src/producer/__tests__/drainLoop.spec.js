@@ -2144,6 +2144,32 @@ describe('Producer > the idempotent drain loop', () => {
       expect(harness.coordinator.initProducerId).toHaveBeenCalledTimes(1)
       expect(harness.produced.map(({ request }) => request.producerId)).toEqual(['2000'])
     })
+
+    test('a sequence reclaim that gives up the producer id at the epoch ceiling acquires a new one and drains', async () => {
+      const harness = createHarness({ layout: { [TOPIC]: { 0: 1 } }, retry: {} })
+      harness.coordinator.initProducerId.mockResolvedValueOnce({
+        producerId: '1000',
+        producerEpoch: 32767,
+      })
+      await harness.start()
+      for (let partition = 0; partition < 10000; partition += 1) {
+        harness.manager.advance('topic-b', partition, 1)
+      }
+      const acquired = deferred()
+      harness.coordinator.initProducerId.mockImplementationOnce(() => acquired.promise)
+
+      const sending = harness.send([{ topic: TOPIC, messages: records(0) }])
+      await settle()
+      expect(harness.produced).toEqual([])
+      acquired.resolve({ producerId: '2000', producerEpoch: 0 })
+      await settle()
+      await settle()
+
+      expect(harness.produced.map(({ request }) => request.producerId)).toEqual(['2000'])
+      await expect(sending).resolves.toHaveLength(1)
+      expect(harness.coordinator.initProducerId).toHaveBeenCalledTimes(2)
+      expect(harness.manager.sequencer.entry('topic-b', 0)).toBeNull()
+    })
   })
 
   describe('deadlines found without the owner timer', () => {
