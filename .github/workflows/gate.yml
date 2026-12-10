@@ -413,7 +413,7 @@ jobs:
       - name: Stop cluster
         if: always() && fromJSON(steps.entry.outputs.check).kind == 'cluster'
         run: docker compose -f "$COMPOSE_FILE" down --volumes --remove-orphans
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-evidence-${{ matrix.id }}
@@ -431,7 +431,7 @@ jobs:
             coverage/lcov.info
             coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && matrix.partition != null
         with:
           name: decoder-partition-${{ matrix.partition }}
@@ -444,7 +444,7 @@ jobs:
           RESULT: ${{ job.status }}
         run: |
           node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/${process.env.MATRIX_ID}.json`, JSON.stringify({id: process.env.MATRIX_ID, result: process.env.RESULT}))'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-result-${{ matrix.id }}
@@ -473,7 +473,7 @@ jobs:
             --input .tmp/decoder-partitions/decoder-partition-frame-other/decoder-comparison.json \
             --input .tmp/decoder-partitions/decoder-partition-batch-array/decoder-comparison.json \
             --out .tmp/decoder-combined.json || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: decoder-combined
@@ -486,7 +486,7 @@ jobs:
           RESULT: ${{ job.status }}
         run: |
           node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/decoder-count-performance.json`, JSON.stringify({id: "decoder-count-performance", result: process.env.RESULT}))' || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-result-decoder-count-performance

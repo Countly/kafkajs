@@ -46,7 +46,7 @@ jobs:
         run: node scripts/ci/decoderBaseline.js release-drift
       - name: Compare decoder rows
         run: node scripts/benchmarks/compareDecoderBounds.js --run --role "$DECODER_ROLE" --baseline "$DECODER_BASELINE" --partition "$PARTITION" || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: decoder-partition-${{ matrix.partition }}
@@ -79,7 +79,7 @@ jobs:
             --input .tmp/decoder-partitions/decoder-partition-frame-other/decoder-comparison.json \
             --input .tmp/decoder-partitions/decoder-partition-batch-array/decoder-comparison.json \
             --out .tmp/decoder-combined.json || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: decoder-combined
