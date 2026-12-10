@@ -161,8 +161,8 @@ const topicDataOf = (batches, owned, codecOf) => {
 
 /**
  * Takes each batch's records over as owned entries for one request, the batches in order. A batch
- * whose records cannot be read any more (a Buffer of one of its sends was transferred, or shrunk
- * out of bounds, after the send's call) is handed to `refuse` with the capture's error and left
+ * whose records cannot be read any more (the store of a Buffer of one of its sends was transferred
+ * after the send's call) is handed to `refuse` with the capture's error and left
  * out, so it fails alone and the batches it would have shared the request with are sent.
  * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
  * @param {(batch: import('./state/partitionSequencer').PartitionBatch, error: Error) => void} refuse
@@ -563,7 +563,8 @@ class ProduceAttempt {
 class CodecFailure extends ProduceAttemptRefused {
   /**
    * @param {object} batch the batch whose compression failed
-   * @param {Error} cause what the caller's factory or compressor threw or rejected with
+   * @param {Error} cause what the caller's factory or compressor threw or rejected with, or the
+   *   refusal of an unreadable Buffer its compressor returned
    */
   constructor(batch, cause) {
     super('A custom compression codec failed', { cause })
@@ -580,10 +581,22 @@ class CodecFailure extends ProduceAttemptRefused {
 const isFatalCodecError = (error) => localTransactionStateFor(error) === 'FATAL_ERROR'
 
 /**
+ * Takes ownership of a compressor's Buffer result. Module-level so that, while the caller's
+ * promise is pending, its continuation roots no batch, attempt or producer.
+ * @param {Promise<*>} pending the caller's compressor result
+ * @returns {Promise<*>} rejects with `KafkaJSInvalidConfigurationError` for an unreadable Buffer
+ */
+const ownedResult = async (pending) => {
+  const result = await pending
+  return Buffer.isBuffer(result) ? ownedBuffer(result) : result
+}
+
+/**
  * Guards a caller's codec factory for one batch of one attempt. The pinned factory keeps its
  * identity for batching and bounds; only the encoder gets this wrapper, which gives the caller's
  * factory and compressor their original receivers, refuses a revoked attempt, and turns what they
- * throw into that batch's `CodecFailure` on the producer side of the revocation race.
+ * throw, or a compressed Buffer that is already detached or out of bounds, into that batch's
+ * `CodecFailure` on the producer side of the revocation race.
  * @param {Function} codec the caller's pinned factory
  * @param {number} compression
  * @param {ProduceAttempt} attempt
@@ -603,10 +616,8 @@ const codecFor = (codec, compression, attempt, callbacks, batch) => {
       throw wrapError(error)
     }
     return {
-      compress: async (...args) => {
-        const result = await attempt.compress(() => implementation.compress(...args), wrapError)
-        return Buffer.isBuffer(result) ? ownedBuffer(result) : result
-      },
+      compress: (...args) =>
+        attempt.compress(() => ownedResult(implementation.compress(...args)), wrapError),
     }
   }
 }
@@ -2431,7 +2442,10 @@ const createSendMessages = ({
    * it threw, whatever it threw, or returned something that is not a partition id (that is a
    * `KafkaJSInvalidConfigurationError`). Such a send rejects with that error, or with the retry
    * budget's or delivery deadline's error around a retriable one, refreshes no metadata and leaves
-   * the transaction usable: none of its records was queued. The grouping marks the send `refused`
+   * the transaction usable: none of its records was queued. The one exception is the refusal of a
+   * record whose Buffer became unreadable after the call (`DeliveryCallbacks.unreadable`): the
+   * send was accepted, so that refusal arms the transaction as `inTransaction` says, as at join
+   * and at encode. The grouping marks the send `refused`
    * at that call, and each attempt clears the mark when it starts, so it covers only the backoff
    * after a partitioner failure: the accumulator reads it when the delivery deadline ends the
    * send, and a metadata failure or wait in a later attempt arms as before. A falsy value the
@@ -2516,10 +2530,9 @@ const createSendMessages = ({
       send,
       fence
     )(pinned).catch((error) => {
-      throw send.settled ||
-        fence?.closed ||
-        send.refused ||
-        error instanceof KafkaJSInvalidConfigurationError
+      if (send.settled || fence?.closed) throw error
+      if (DeliveryCallbacks.unreadable(error)) throw inTransaction(error)
+      throw send.refused || error instanceof KafkaJSInvalidConfigurationError
         ? error
         : inTransaction(error)
     })

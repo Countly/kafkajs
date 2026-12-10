@@ -1,7 +1,8 @@
 const { types } = require('node:util')
-const { KafkaJSNonRetriableError, KafkaJSRecordTooLargeError } = require('../../errors')
+const { KafkaJSRecordTooLargeError } = require('../../errors')
 const { Codecs, BUILT_IN, Types } = require('../../protocol/message/compression')
 const snappy = require('../../protocol/message/compression/snappy')
+const { probe } = require('../../protocol/recordBatch/entries')
 
 /**
  * The sizes the producer charges against `bufferMemory`. A record's wire size is the Java client's
@@ -35,12 +36,13 @@ const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
 const lengthOf = Object.getOwnPropertyDescriptor(typedArray, 'length').get
 const bufferOf = Object.getOwnPropertyDescriptor(typedArray, 'buffer').get
 const byteOffsetOf = Object.getOwnPropertyDescriptor(typedArray, 'byteOffset').get
-const atOf = typedArray.at
 const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get
 const sharedBufferLength = Object.getOwnPropertyDescriptor(
   SharedArrayBuffer.prototype,
   'byteLength'
 ).get
+const isResizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable').get
+const isGrowable = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable').get
 
 /**
  * Whether `value` is a genuine `Buffer` backed by `Uint8Array` internal slots, rather than a
@@ -60,19 +62,12 @@ const storeLength = (buffer) =>
     : arrayBufferLength.call(buffer)
 
 /**
- * Whether `view` can currently be read without throwing: false when its backing store is detached
- * or shrunk so the view lies out of bounds.
- * @param {Buffer} view
- * @returns {boolean}
+ * @param {ArrayBuffer|SharedArrayBuffer} buffer
+ * @returns {boolean} whether the store's length can change (a resizable `ArrayBuffer` or a growable
+ *   `SharedArrayBuffer`), without reading its properties
  */
-const isReadableView = (view) => {
-  try {
-    atOf.call(view, Infinity)
-    return true
-  } catch {
-    return false
-  }
-}
+const lengthCanChange = (buffer) =>
+  types.isSharedArrayBuffer(buffer) ? isGrowable.call(buffer) : isResizable.call(buffer)
 
 /**
  * Wraps a readable Buffer in a fresh fixed-length Buffer view over the same bytes, without reading
@@ -87,47 +82,51 @@ const fixedView = (view) => {
 }
 
 /**
- * Creates a permanently detached Buffer view whose backing store can never become readable again.
- * @returns {Buffer}
- */
-const detachedBuffer = () => {
-  const store = new ArrayBuffer(1)
-  const view = new Uint8Array(store, 0, 1)
-  Object.setPrototypeOf(view, Buffer.prototype)
-  // eslint-disable-next-line no-restricted-syntax -- runs at load; invalidates the protector
-  structuredClone(store, { transfer: [store] })
-  return view
-}
-
-/** Permanently detached sentinel replacing views already unreadable at capture or join. */
-const REVOKED_BUFFER = detachedBuffer()
-
-/**
  * Captures the extent of a genuine Buffer in a fresh library-owned fixed view without reading own
  * properties of the view or its backing store. An object without typed-array internal slots is
  * returned untouched so intrinsic sizing rejects it before admission; a genuine view whose store
- * is already detached or out of bounds is replaced with a permanently detached sentinel so a later
- * regrow cannot expose uncharged bytes. Nothing remembers the views it makes: a record's Buffers
- * are captured once, and a record whose Buffers were captured is never passed here again (see
- * `batchRecord` in the accumulator), so its views keep their extent through a transient shrink.
+ * is already detached or out of bounds is refused, so no later regrow can expose uncharged bytes.
+ * Nothing remembers the views it makes: a record's Buffers are captured once, and a record whose
+ * Buffers were captured is never passed here again (see `batchRecord` in the accumulator), so its
+ * views keep their extent through a transient shrink.
  * @param {Buffer} view
  * @returns {Buffer}
+ * @throws {KafkaJSInvalidConfigurationError} when a genuine view cannot be read
  */
 const ownedBuffer = (view) => {
   if (!isGenuineBuffer(view)) {
     return view
   }
-  return isReadableView(view) ? fixedView(view) : REVOKED_BUFFER
+  probe(view)
+  return fixedView(view)
+}
+
+/**
+ * Refuses a view the producer made that cannot be read when its record joins a batch, so that send
+ * alone is refused there instead of failing, at encode, the batch it would share with other sends.
+ * Its store has a fixed length (`SendCopy` copies any other), so only a transfer of that store
+ * leaves it unreadable; only a view that reads 0 bytes is probed.
+ * @param {*} view
+ * @returns {void}
+ * @throws {KafkaJSInvalidConfigurationError} when a genuine view cannot be read
+ */
+const keptBuffer = (view) => {
+  if (isGenuineBuffer(view) && lengthOf.call(view) === 0) {
+    probe(view)
+  }
 }
 
 /**
  * Creates a fresh Buffer view over the same bytes for user-facing callbacks such as a custom
- * partitioner, so neither a view the producer keeps nor the shared revoked sentinel ever escapes
- * the producer. Returns a fresh detached Buffer when `view` is currently detached or out of bounds.
+ * partitioner, so no view the producer keeps ever escapes the producer.
  * @param {Buffer} view
  * @returns {Buffer}
+ * @throws {KafkaJSInvalidConfigurationError} when `view` is detached or out of bounds
  */
-const routingBuffer = (view) => (isReadableView(view) ? fixedView(view) : detachedBuffer())
+const routingBuffer = (view) => {
+  probe(view)
+  return fixedView(view)
+}
 
 /**
  * Java's `ByteUtils.sizeOfVarint` of a length: the bytes of its zigzag varint.
@@ -384,10 +383,12 @@ const pinsStore = (view) => {
 }
 
 /**
- * The copy of one send's Buffers that would pin a large store (`pinsStore`). While the send's own
- * records are built, `note` remembers each such Buffer by the own container and key it was put
- * at, with its length read once; `copy` then copies them all into one store of the sum of those
- * lengths and puts each one's slice in its place. Every other Buffer stays the caller's own, as in
+ * The copy of one send's Buffers that would pin a large store (`pinsStore`) or whose store's length
+ * can change (`lengthCanChange`): a shrink or growth after the call would otherwise change the
+ * sizes the send was charged and planned with. While the send's own records are built, `note`
+ * remembers each such Buffer by the own container and key it was put at, with its length read
+ * once; `copy` then copies them all into one store of the sum of those lengths and puts each one's
+ * slice in its place. Every other Buffer, over a fixed-length store, stays the caller's own, as in
  * 2.2.4, so its bytes still reach the wire if the caller changes them; a send with nothing to copy
  * allocates no store. The bytes are captured after every record of the send has been read, with
  * intrinsics only: no method or iterator of the caller runs during the copy.
@@ -406,10 +407,12 @@ class SendCopy {
   #bytes = 0
 
   /**
-   * Remembers `container[key]` for the copy when it is a Buffer that pins a large store.
+   * Remembers `container[key]` for the copy when it is a Buffer that pins a large store or whose
+   * store's length can change.
    * @param {object} container the producer's own record, header object or header-value array
    * @param {string|number} key
    * @returns {void}
+   * @throws {KafkaJSInvalidConfigurationError} when the Buffer is detached or out of bounds
    */
   note(container, key) {
     const view = container[key]
@@ -417,7 +420,7 @@ class SendCopy {
       return
     }
     const owned = ownedBuffer(view)
-    if (!isReadableView(owned) || !pinsStore(owned)) {
+    if (!lengthCanChange(bufferOf.call(owned)) && !pinsStore(owned)) {
       container[key] = owned
       return
     }
@@ -430,7 +433,8 @@ class SendCopy {
   /**
    * Copies every remembered Buffer into one store and puts its slice in its place.
    * @returns {void}
-   * @throws {KafkaJSNonRetriableError} when a Buffer's length changed since it was remembered
+   * @throws {KafkaJSInvalidConfigurationError} when a Buffer became detached or out of bounds
+   *   since it was remembered
    */
   copy() {
     const slots = this.#slots
@@ -442,9 +446,7 @@ class SendCopy {
     for (let i = 0; i < slots.length; i += 4) {
       const view = slots[i + 2]
       const length = slots[i + 3]
-      if (lengthOf.call(view) !== length) {
-        throw new KafkaJSNonRetriableError('A Buffer changed size while its send was being read')
-      }
+      probe(view)
       store.set(view, offset)
       slots[i][slots[i + 1]] = store.subarray(offset, offset + length)
       offset += length
@@ -634,6 +636,7 @@ module.exports = {
   SendCopy,
   isGenuineBuffer,
   ownedBuffer,
+  keptBuffer,
   routingBuffer,
   varintSize,
   framing,

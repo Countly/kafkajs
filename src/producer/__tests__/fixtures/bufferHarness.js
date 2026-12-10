@@ -1,6 +1,5 @@
-const v8 = require('v8')
-const vm = require('vm')
 const createProducer = require('../../index')
+const { exposedGc } = require('../../../../testHelpers/exposedGc')
 const { Admission } = require('../../state/admission')
 const { createFakeCluster } = require('./fakeCluster')
 const { createLogger, LEVELS } = require('../../../loggers')
@@ -275,8 +274,7 @@ const flushAll = async () => {
  * @returns {Promise<void>} resolves after the final collection
  */
 const collect = async () => {
-  v8.setFlagsFromString('--expose-gc')
-  const gc = vm.runInNewContext('gc')
+  const gc = exposedGc()
   for (let pass = 0; pass < 5; pass += 1) {
     await new Promise((resolve) => setImmediate(resolve))
     gc()

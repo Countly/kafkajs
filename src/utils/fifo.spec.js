@@ -1,6 +1,5 @@
-const v8 = require('v8')
-const vm = require('vm')
 const Fifo = require('./fifo')
+const { exposedGc } = require('../../testHelpers/exposedGc')
 
 const fromArray = (items) => {
   const fifo = new Fifo()
@@ -182,8 +181,7 @@ describe('Fifo', () => {
   })
 
   it('does not keep a shifted item alive', async () => {
-    v8.setFlagsFromString('--expose-gc')
-    const gc = vm.runInNewContext('gc')
+    const gc = exposedGc()
     const fifo = new Fifo()
     const refs = []
     for (let i = 0; i < 20; i += 1) {

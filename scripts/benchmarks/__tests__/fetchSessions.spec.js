@@ -146,8 +146,7 @@ test('only the control and the explicit arm arguments are accepted', async () =>
     await expect(main(args)).rejects.toThrow('Invalid session driver arguments')
   const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true)
   const gc = global.gc
-  require('v8').setFlagsFromString('--expose-gc')
-  global.gc = require('vm').runInNewContext('gc')
+  global.gc = require('../../../testHelpers/exposedGc').exposedGc()
   try {
     await main(['--control'])
     const record = JSON.parse(write.mock.calls[0][0])
