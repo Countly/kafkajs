@@ -1228,7 +1228,48 @@ describe('share node socket integration', () => {
       ])
     })
 
-    test('a session reset while the refresh after a refused hint awaits reports no move', async () => {
+    test("publishes an answer's hints and reports their moves before that answer's handlers run", async () => {
+      h = await harness({ nodes: 3 })
+      const [n0] = h.members
+      n0.want = [A0, A1]
+      const real = await h.realCluster(served())
+      h.scriptNodes('ShareFetch', {
+        0: [
+          fetchAnswer(
+            [part({ partition: 0, code: 6, leader: hint(2, 8) }), acquire(1, 20, ['b'])],
+            { nodeEndpoints: endpoints }
+          ),
+        ],
+      })
+      const handle = n0.dispatch
+      const seen = []
+      n0.dispatch = async (rows) => {
+        seen.push({
+          partitions: rows.map(({ partition }) => partition),
+          leaderId: real.cluster.cachedLeader('topic-a', 0),
+          leaderEpoch: real.cluster.leaderEpoch('topic-a', 0),
+          moves: [...n0.moves],
+        })
+        await handle(rows)
+      }
+      await n0.loop.poll()
+      // The handler of partition 1 runs inside the answer that moved partition 0, and already
+      // routes partition 0 to its new leader.
+      expect(seen).toEqual([
+        {
+          partitions: [1],
+          leaderId: 2,
+          leaderEpoch: 8,
+          moves: [
+            { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+          ],
+        },
+      ])
+      expect(n0.handled.map(({ value }) => value)).toEqual(['b'])
+      expect(real.refreshes()).toBe(0)
+    })
+
+    test('a session reset while the refresh after a refused hint awaits reports only the moves its publication made', async () => {
       h = await harness({ nodes: 3 })
       const [n0] = h.members
       n0.want = [A0, A1]
@@ -1278,7 +1319,11 @@ describe('share node socket integration', () => {
         expect(published.mock.results[0].value).toBe(1)
         expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
         expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(8)
-        expect(n0.moves).toEqual([])
+        // Partition 0 was reported when its hint published; partition 2 waited for the refresh,
+        // which the reset discarded.
+        expect(n0.moves).toEqual([
+          { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+        ])
         expect(real.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
         expect(n0.sleeps[0]).toBeGreaterThanOrEqual(50)
         await n0.loop.poll()

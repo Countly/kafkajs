@@ -180,7 +180,9 @@ class ShareFetchLoop {
    * @param {(results: object[], cohort: Cohort) => void} [options.onResults] Compact ledger
    *   results, each once, with the acquisition they belong to.
    * @param {(move: {topic: string, topicId: string, partition: number, leaderId: number, reason: 'leader-moved'}) => void} [options.onMove]
-   *   A partition now has another leader and the old node's acquisitions of it are retired.
+   *   A partition now has another leader and the old node's acquisitions of it are retired. Told
+   *   when the answer settles, before its handlers, once its hint is published; a move whose hint
+   *   was missing or refused is told after the answer's metadata refresh.
    * @param {(error: Error) => void} [options.onFatal] A terminal failure the run supervisor owns.
    * @param {(oldOpen: symbol, reason: string, cause?: Error) => void} [options.onReset] Called once
    *   per session reset, after every old acquisition was invalidated.
@@ -372,7 +374,8 @@ class ShareFetchLoop {
    *   after the acknowledgements it carried were settled.
    * @param {(reply: Cohort[]) => Promise<void>} handlers Resolves after every delivered or dropped record.
    * @returns {Promise<object>} The exchange result, after the handlers, the answer's metadata
-   *   effects and the owned pacing delay. A reset or final answer skips the handlers. When a data
+   *   effects and the owned pacing delay. The answer's leader hints were already published when it
+   *   settled, before the handlers. A reset or final answer skips the handlers. When a data
    *   session reset or its socket was lost before or during handlers or awaited metadata, the old
    *   open's effects are discarded and the round still ends with its pacing delay, so the next round reopens.
    * @throws {Error} The original request, handler or operation failure; a node whose operation was
@@ -1205,9 +1208,10 @@ class ShareFetchLoop {
   /**
    * Applies the partitions of a successful fetch answer, in two steps. First, synchronously: every
    * successful partition becomes an acquisition (walked once, one ledger), a leader move retires
-   * the old node's acquisitions of that partition, and a fatal failure is only recorded. Then
-   * metadata work is returned as `result.effects` for the round to run, so a slow refresh never
-   * delays a sibling's handlers or holds the queue.
+   * the old node's acquisitions of that partition, and a fatal failure is only recorded. Then the
+   * answer's leader hints are published as one commit, before any handler runs, and the awaited
+   * metadata work is returned as `result.effects` for the round to run after the handlers, so a
+   * slow refresh never delays a sibling's handlers or holds the queue.
    * @param {Exchange} exchange The fetch request.
    * @param {object} response The decoded answer.
    * A partition the decompression budget cut leaves its undecoded tail in `this.remainder`, which
@@ -1246,8 +1250,7 @@ class ShareFetchLoop {
         work = true
         result.backoff = true
         if (action === 'fatal') fatal = fatal || error
-        else if (action === 'move')
-          this.planMove(result, exchange, topic.topicId, partition, response, error)
+        else if (action === 'move') this.planMove(result, topic.topicId, partition, error)
         else if (action === 'refresh') this.planRefresh(result, open, topic.topicId, index, error)
         else
           this.logger.error('Share fetch partition failed', {
@@ -1271,6 +1274,7 @@ class ShareFetchLoop {
       this.notify(this.onFatal, fatal)
       throw fatal
     }
+    if (result.moves) this.relocate(result, exchange, response.nodeEndpoints)
   }
 
   /**
@@ -1365,29 +1369,19 @@ class ShareFetchLoop {
   }
 
   /**
-   * A leader move: the old node's acquisitions of the partition are retired now, and the routing
-   * work (hints, refresh, notifications) is left for the round. Every move of one answer goes to
-   * the one relocation effect that answer schedules.
+   * A leader move: the old node's acquisitions of the partition are retired now, and the move is
+   * collected for the answer's one relocation once every partition was applied.
    * @private
    * @param {object} result The result being built.
-   * @param {Exchange} exchange The request, for its open identity and its write.
    * @param {string} topicId Topic UUID.
    * @param {object} partition The decoded partition with its `currentLeader`.
-   * @param {object} response The answer, for its node endpoints.
    * @param {Error} [cause] Original fetch failure retained by retired acquisitions.
    * @returns {void}
    */
-  planMove(result, exchange, topicId, partition, response, cause) {
+  planMove(result, topicId, partition, cause) {
     const index = partition.partitionIndex
     this.retireKey(keyOf(topicId, index), 'session-lost', cause)
-    const move = { topicId, index, leader: partition.currentLeader }
-    if (result.moves) {
-      result.moves.push(move)
-      return
-    }
-    const moves = (result.moves = [move])
-    const fence = this.fenceFor(result, exchange.open)
-    result.effects.push(() => this.relocate(fence, moves, response.nodeEndpoints, exchange.write))
+    ;(result.moves ??= []).push({ topicId, index, leader: partition.currentLeader })
   }
 
   /**
@@ -1416,60 +1410,94 @@ class ShareFetchLoop {
   }
 
   /**
-   * Publishes the leader hints of one answer's moves as one commit (KIP-951), refreshes metadata
-   * once when a move carried no usable hint or a hint was refused, then reports every move. The
-   * hints are judged against the attempt that carried the request: each topic id the answer named,
-   * which a topic recreated since no longer has, and the lifecycle and broker table at the write
-   * (see `Cluster#publishLeaderHints`). The fence of the original open guards the publication and
-   * the refresh, so a reset meanwhile installs nothing, and every await is followed by its check.
+   * Publishes the leader hints of one answer's moves as one commit (KIP-951) when the answer
+   * settles, before its handlers, so a handler already sees the new leaders, and reports each move
+   * whose partition now routes to its hinted leader. When a move carried no usable hint or a hint
+   * was refused, one metadata refresh is left as the answer's effect, and the moves not yet
+   * reported are reported after it. The hints are judged against the attempt that carried the
+   * request: each topic id the answer named, which a topic recreated since no longer has, and the
+   * lifecycle and broker table at the write (see `Cluster#publishLeaderHints`). The fence of the
+   * original open guards the publication and the refresh, so a reset installs nothing.
    * @private
-   * @param {OpenFence} fence The original open's fence.
-   * @param {Array<{topicId: string, index: number,
-   *   leader: {leaderId: number, leaderEpoch: number}|undefined}>} moves The answer's moves.
+   * @param {object} result The result being built; its `moves` are the answer's moves.
+   * @param {Exchange} exchange The request, for its open identity and its write.
    * @param {object[]|undefined} nodeEndpoints The answer's endpoints.
-   * @param {import('../../cluster/brokerPool').HintWrite|null} write The request's write.
-   * @returns {Promise<void>}
-   * @throws {Error} The refusal of the open or of the node operation.
+   * @returns {void}
    */
-  async relocate(fence, moves, nodeEndpoints, write) {
+  relocate(result, exchange, nodeEndpoints) {
     const { cluster } = this
+    const fence = this.fenceFor(result, exchange.open)
+    if (fence.closed) return
+    const { moves } = result
     const hints = []
     const topicIds = new Map()
     let refresh = false
     for (const move of moves) {
       move.topic = cluster.topicName(move.topicId)
       const { topic, topicId, index, leader } = move
-      if (topic === undefined || !leader || leader.leaderId < 0) refresh = true
+      move.hinted = topic !== undefined && leader != null && leader.leaderId >= 0
+      if (!move.hinted) refresh = true
       else {
         const { leaderId, leaderEpoch } = leader
         hints.push({ topic, partition: index, leaderId, leaderEpoch })
         topicIds.set(topic, topicId)
       }
     }
+    let moved = 0
     if (hints.length) {
-      fence.check()
-      let moved = 0
       try {
-        moved = cluster.publishLeaderHints({ hints, nodeEndpoints }, { write, topicIds, fence })
+        moved = cluster.publishLeaderHints(
+          { hints, nodeEndpoints },
+          { write: exchange.write, topicIds, fence }
+        )
       } catch (error) {
         this.logger.debug('Best-effort leader hint publication failed', { error: error.message })
       }
       refresh ||= moved !== hints.length
     }
-    if (refresh) {
-      await this.refreshMetadata(fence)
-      fence.check()
+    const pending = []
+    for (const move of moves) {
+      // Without a refresh every hint moved; with one, a move published when the cache now routes
+      // its partition to the hinted leader.
+      const published =
+        !refresh ||
+        (moved > 0 &&
+          move.hinted &&
+          cluster.cachedLeader(move.topic, move.index) === move.leader.leaderId)
+      if (published) this.notifyMove(move)
+      else pending.push(move)
     }
-    for (const { topic, topicId, index } of moves) {
-      const leaderId = cluster.cachedLeader(topic, index)
-      this.notify(this.onMove, {
-        topic,
-        topicId,
-        partition: index,
-        leaderId,
-        reason: 'leader-moved',
-      })
-    }
+    if (refresh) result.effects.push(() => this.refreshMoves(fence, pending))
+  }
+
+  /**
+   * The awaited part of a relocation, run after the answer's handlers: one metadata refresh, then
+   * the moves the publication did not report.
+   * @private
+   * @param {OpenFence} fence The original open's fence.
+   * @param {Array<{topic: string|undefined, topicId: string, index: number}>} moves Unreported moves.
+   * @returns {Promise<void>}
+   * @throws {Error} The refusal of the open or of the node operation.
+   */
+  async refreshMoves(fence, moves) {
+    await this.refreshMetadata(fence)
+    fence.check()
+    for (const move of moves) this.notifyMove(move)
+  }
+
+  /**
+   * @private
+   * @param {{topic: string|undefined, topicId: string, index: number}} move A leader move.
+   * @returns {void}
+   */
+  notifyMove({ topic, topicId, index }) {
+    this.notify(this.onMove, {
+      topic,
+      topicId,
+      partition: index,
+      leaderId: this.cluster.cachedLeader(topic, index),
+      reason: 'leader-moved',
+    })
   }
 
   /**
@@ -1512,7 +1540,8 @@ class ShareFetchLoop {
   }
 
   /**
-   * Runs the metadata work an answer asked for, after its handlers and before the next fetch.
+   * Runs the awaited metadata work an answer asked for, after its handlers and before the next
+   * fetch, so it never holds the session queue that renewals use while handlers run.
    * @private
    * @param {object} result The exchange result.
    * @param {symbol} open The round's open identity.
