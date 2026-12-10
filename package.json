@@ -210,6 +210,9 @@
     "semver": "^6.3.1",
     "typescript": "^5"
   },
+  "overrides": {
+    "glob@^13.0.0": "^14.0.9"
+  },
   "optionalDependencies": {
     "lz4-napi": "2.10.0"
   },
