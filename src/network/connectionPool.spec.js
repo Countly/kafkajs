@@ -419,7 +419,7 @@ describe('ConnectionPool structural invariant', () => {
     }
   })
 
-  it('retiring refuses what is queued unwritten on both slots and what reaches a connection later, and still answers the written requests', async () => {
+  it('retiring refuses what is queued unwritten on both slots and what reaches a connection later, each with its own error before any reply, and still answers the written requests', async () => {
     const sockets = []
     const factory = (opts) => {
       const created = createFakeSocketFactory()
@@ -435,7 +435,12 @@ describe('ConnectionPool structural invariant', () => {
     })
     const heartbeat = () => protocolOf(apiKeys.Heartbeat, 'Heartbeat')
     const fetch = () => protocolOf(apiKeys.Fetch, 'Fetch')
-    const refusal = (promise) => promise.catch((error) => error)
+    const settled = (promise) => {
+      const state = { done: false, value: undefined }
+      const record = (value) => Object.assign(state, { done: true, value })
+      promise.then(record, record)
+      return state
+    }
 
     try {
       const control = await widthTwo.getConnectionByRequest({
@@ -445,8 +450,8 @@ describe('ConnectionPool structural invariant', () => {
       const written = [widthTwo.send(heartbeat(), control), widthTwo.send(fetch(), fetching)]
       await new Promise(setImmediate)
       const queued = [
-        refusal(widthTwo.send(heartbeat(), control)),
-        refusal(widthTwo.send(fetch(), fetching)),
+        settled(widthTwo.send(heartbeat(), control)),
+        settled(widthTwo.send(fetch(), fetching)),
       ]
       await new Promise(setImmediate)
       expect(control.requestQueue.pending).toHaveLength(1)
@@ -454,12 +459,16 @@ describe('ConnectionPool structural invariant', () => {
 
       widthTwo.retire()
 
-      const late = refusal(control.send(heartbeat()))
-      const refused = await Promise.all([...queued, late])
+      const late = [settled(control.send(heartbeat())), settled(control.send(heartbeat()))]
+      await new Promise(setImmediate)
+      const outcomes = [...queued, ...late]
+      expect(outcomes.map(({ done }) => done)).toEqual([true, true, true, true])
+      const refused = outcomes.map(({ value }) => value)
       for (const error of refused) {
-        expect(error).toBeInstanceOf(KafkaJSConnectionError)
+        expect(error.constructor).toBe(KafkaJSConnectionError)
         expect(error.message).toBe('This broker connection was replaced')
       }
+      expect(new Set(refused).size).toBe(refused.length)
       expect(control.requestQueue.pending).toHaveLength(0)
       expect(fetching.requestQueue.pending).toHaveLength(0)
 

@@ -271,7 +271,7 @@ module.exports = class Connection {
       beginSetup || (() => new SetupAttempt({ address: this.broker, policy: this.setupPolicy }))
     this.setupAttempt = null
     this.authEpisode = null
-    /** @type {Error|null} set once by `revokeAdmission`: every later request is refused with it */
+    /** @type {(() => Error)|null} set once by `revokeAdmission`: builds each later request's refusal */
     this.admissionRevoked = null
     this.reauthenticationThreshold = reauthenticationThreshold
     this.instrumentationEmitter = instrumentationEmitter
@@ -1658,15 +1658,15 @@ module.exports = class Connection {
 
   /**
    * Ends this connection's admission for good: every request still queued unwritten is rejected
-   * with `error` now, and every request that reaches the queue later is rejected with it before
-   * any write. Requests already written keep their reply and deadline, so a drain still settles
-   * them on this socket.
+   * now, and every request that reaches the queue later is rejected before any write, each with
+   * its own error from `createRefusal`. Requests already written keep their reply and deadline,
+   * so a drain still settles them on this socket. The first call's `createRefusal` stays.
    * @public
-   * @param {Error} error the retriable refusal the unwritten requests reject with
+   * @param {() => Error} createRefusal builds the retriable refusal of one unwritten request
    * @returns {number} number of pending requests detached and rejected
    */
-  revokeAdmission(error) {
-    this.admissionRevoked ??= error
+  revokeAdmission(createRefusal) {
+    this.admissionRevoked ??= createRefusal
     return this.requestQueue.revokeAllPending(this.admissionRevoked)
   }
 
@@ -1674,11 +1674,11 @@ module.exports = class Connection {
    * @private
    * @param {number} attempt the `connectAttempt` a request was sent under
    * @throws {KafkaJSConnectionError} see `failIfNotConnected`
-   * @throws {Error} the refusal `revokeAdmission` recorded
+   * @throws {Error} a new refusal from the factory `revokeAdmission` recorded
    */
   failIfNotAdmitted(attempt) {
     this.failIfNotConnected(attempt)
-    if (this.admissionRevoked) throw this.admissionRevoked
+    if (this.admissionRevoked) throw this.admissionRevoked()
   }
 
   /**

@@ -188,7 +188,7 @@ module.exports = class ConnectionPool {
    */
   retire() {
     this.retired = true
-    const refusal = this.replacedError()
+    const refusal = () => this.replacedError()
     for (const connection of this.pool) {
       connection.cancelSetup()
       connection.revokeAdmission(refusal)

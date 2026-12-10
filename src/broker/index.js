@@ -656,7 +656,7 @@ module.exports = class Broker {
    * @throws {KafkaJSConnectionError} when this broker was retired, whichever pool is attached
    */
   throwIfRetired() {
-    if (this.retired) {
+    if (this.retired && !this.connectionPool.retired) {
       this.connectionPool.retire()
     }
 

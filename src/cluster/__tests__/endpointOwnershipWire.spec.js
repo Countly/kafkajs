@@ -2,6 +2,8 @@ let mockPeerOrder = (items) => items
 jest.mock('../../utils/shuffle', () => (items) => mockPeerOrder(items))
 
 const Cluster = require('../index')
+const ClientTelemetry = require('../../telemetry/client')
+const TelemetryMetrics = require('../../telemetry/metrics')
 const { KafkaJSConnectionError } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
@@ -15,6 +17,31 @@ const flush = async (turns = 6) => {
   for (let i = 0; i < turns; i += 1) {
     await new Promise((resolve) => setImmediate(resolve))
   }
+}
+
+/**
+ * Records how a promise settles without awaiting it, so a test can assert that it already
+ * settled instead of waiting on it.
+ * @param {Promise<unknown>} promise
+ * @returns {{ done: boolean, value: unknown }} `value` is the result or the rejection
+ */
+const settled = (promise) => {
+  const state = { done: false, value: undefined }
+  const record = (value) => Object.assign(state, { done: true, value })
+  promise.then(record, record)
+  return state
+}
+
+/**
+ * Asserts the refusal of a request on a replaced connection: exactly `KafkaJSConnectionError`,
+ * not a subclass such as `KafkaJSConnectionClosedError`.
+ * @param {unknown} error
+ * @returns {void}
+ */
+const expectReplaced = (error) => {
+  expect(error).toBeInstanceOf(KafkaJSConnectionError)
+  expect(error.constructor).toBe(KafkaJSConnectionError)
+  expect(error.message).toBe('This broker connection was replaced')
 }
 
 /**
@@ -61,6 +88,90 @@ const SENDS = {
     broker.listOffsets({ topics: [{ topic: TOPIC, partitions: [{ partition: 0 }] }] }),
 }
 
+/** @returns {object[]} one record for partition 0 of the topic, at sequence 7 */
+const topicData = () => [
+  {
+    topic: TOPIC,
+    partitions: [{ partition: 0, firstSequence: 7, messages: [{ key: 'k', value: 'v' }] }],
+  },
+]
+
+/** Control-slot requests a port move must refuse while they are queued unwritten. */
+const QUEUED = {
+  'idempotent Produce': {
+    api: 'Produce',
+    /** @param {import('../../broker')} broker @returns {Promise<object>} */
+    send: (broker) =>
+      broker.produce({ topicData: topicData(), producerId: 1000, producerEpoch: 0 }),
+  },
+  'transactional Produce': {
+    api: 'Produce',
+    /** @param {import('../../broker')} broker @returns {Promise<object>} */
+    send: (broker) =>
+      broker.produce({
+        topicData: topicData(),
+        transactionalId: 'tx-1',
+        producerId: 1000,
+        producerEpoch: 0,
+      }),
+  },
+  'acks=0 Produce': {
+    api: 'Produce',
+    /** @param {import('../../broker')} broker @returns {Promise<object>} */
+    send: (broker) => broker.produce({ topicData: topicData(), acks: 0 }),
+  },
+  'controller ElectLeaders': {
+    api: 'ElectLeaders',
+    /** @param {import('../../broker')} broker @returns {Promise<object>} */
+    send: (broker) => broker.electLeaders({ topicPartitions: [{ topic: TOPIC, partitions: [0] }] }),
+  },
+  'admin DescribeCluster': {
+    api: 'DescribeCluster',
+    /** @param {import('../../broker')} broker @returns {Promise<object>} */
+    send: (broker) => broker.describeCluster({}),
+  },
+}
+
+/** A telemetry push body for a test that writes on telemetry's own socket directly. */
+const pushOf = (clientInstanceId) => ({
+  clientInstanceId,
+  subscriptionId: 1,
+  terminating: false,
+  compressionType: 0,
+  metrics: Buffer.alloc(0),
+})
+
+/** @returns {{ clock: object, timers: object[] }} a manual telemetry clock that records its timers */
+const manualClock = () => {
+  const timers = []
+  const clock = {
+    time: 0,
+    now: () => clock.time,
+    random: () => 0.5,
+    setTimeout: (fn, delay) => {
+      const timer = { fn, delay, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimeout: (timer) => {
+      if (timer) timer.cleared = true
+    },
+  }
+  return { clock, timers }
+}
+
+/**
+ * Runs the telemetry client's armed schedule timer (not its 30 second watchdog) at its due time.
+ * @param {{ clock: object, timers: object[] }} manual
+ * @returns {void}
+ */
+const fireSchedule = ({ clock, timers }) => {
+  const timer = timers.find(({ cleared, fired, delay }) => !cleared && !fired && delay !== 30000)
+  timer.fired = true
+  clock.time += timer.delay
+  timer.fn()
+}
+
 /**
  * A connected cluster with both ordinary slots of node 1 open and group G bound to its own
  * coordinator transport at node 1's address. Node 1 is reachable at 9092 and, once Metadata moves
@@ -78,6 +189,8 @@ const start = async ({ requestTimeout = 5000, enforceRequestTimeout = false } = 
       { id: 2, host: HOST, port: 9093 },
       { id: 11, host: HOST, port: 19092 },
     ],
+    profile: 'telemetry',
+    advertise: { Produce: [11, 13], ElectLeaders: [2, 2], DescribeCluster: [2, 2] },
   })
   let node1Port = 9092
   let gPort = 9092
@@ -216,6 +329,7 @@ describe('Endpoint ownership on the wire', () => {
   afterEach(async () => {
     mockPeerOrder = (items) => items
     if (env) {
+      env.telemetry?.suspend()
       env.scripted.cancelReplyHolds()
       await env.cluster.disconnect({ drainTimeout: 0 }).catch(() => {})
       env = null
@@ -234,16 +348,18 @@ describe('Endpoint ownership on the wire', () => {
       const hold = scripted.holdReply({ api, node: 1 })
       const held = outcome(send(broker1))
       const heldRecord = await hold.executed()
-      const queued = outcome(send(broker1))
+      const queued = settled(send(broker1))
       await flush()
       expect(queuedRequests(broker1)).toBe(1)
 
       await env.moveNode1()
+      await flush()
 
       expect(broker1.retired).toBe(true)
       expect(cluster.brokerPool.brokers[1]).not.toBe(broker1)
       expect(cluster.brokerPool.brokers[1].connectionPool.port).toBe(19092)
-      expect(await queued).toBeInstanceOf(KafkaJSConnectionError)
+      expect(queued.done).toBe(true)
+      expectReplaced(queued.value)
       expect(queuedRequests(broker1)).toBe(0)
 
       hold.deliver()
@@ -266,6 +382,88 @@ describe('Endpoint ownership on the wire', () => {
       expect(env.rebootstrap).not.toHaveBeenCalled()
     }
   )
+
+  test.each(Object.keys(QUEUED))(
+    'an ordinary port move refuses the %s queued behind a written Metadata request before any reply, never writes it on the old socket, refuses later arrivals each with its own error and answers the written one once',
+    async (row) => {
+      env = await start()
+      const { scripted, cluster, broker1 } = env
+      const { api, send } = QUEUED[row]
+      expect(await cluster.findControllerBroker()).toBe(broker1)
+
+      const hold = scripted.holdReply({ api: 'Metadata', node: 1 })
+      const held = outcome(broker1.metadata([]))
+      const heldRecord = await hold.executed()
+      const queued = settled(send(broker1))
+      await flush()
+      expect(queuedRequests(broker1)).toBe(1)
+
+      await env.moveNode1()
+      await flush()
+
+      expect(broker1.retired).toBe(true)
+      expect(queued.done).toBe(true)
+      expectReplaced(queued.value)
+      expect(queuedRequests(broker1)).toBe(0)
+
+      const fence = jest.spyOn(broker1.connectionPool, 'retire')
+      const late = [await outcome(send(broker1)), await outcome(broker1.connect())]
+      late.forEach(expectReplaced)
+      expect(new Set([queued.value, ...late]).size).toBe(3)
+      expect(fence).not.toHaveBeenCalled()
+
+      hold.deliver()
+      expect(await held).not.toBeInstanceOf(Error)
+      await flush()
+      expect(writtenFrom(scripted, heldRecord)).toEqual([heldRecord])
+      expect(heldRecord.answeredOrder).toBeDefined()
+      expect(written(scripted, api, 1)).toEqual([])
+
+      await outcome(send(await cluster.findBroker({ nodeId: '1' })))
+      expect(written(scripted, api, 11)).toHaveLength(1)
+      expect(env.rebootstrap).not.toHaveBeenCalled()
+    }
+  )
+
+  test("an ordinary port move refuses the telemetry push queued behind a written one on telemetry's own socket before any reply and never writes it there", async () => {
+    env = await start()
+    const { scripted, cluster } = env
+    const manual = manualClock()
+    const client = new ClientTelemetry({
+      kind: 'producer',
+      metrics: new TelemetryMetrics({ kind: 'producer' }),
+      transport: cluster.createTelemetryTransport(manual.clock),
+      clock: manual.clock,
+      config: { enableMetricsPush: true },
+    })
+    env.telemetry = client
+
+    client.resume()
+    fireSchedule(manual)
+    for (let turn = 0; turn < 100 && client.state !== 'READY'; turn += 1) await flush(1)
+    expect(client.state).toBe('READY')
+    expect(client.candidate).toMatchObject({ nodeId: 1, host: HOST, port: 9092 })
+    const { handle } = client
+
+    const hold = scripted.holdReply({ api: 'PushTelemetry', node: 1 })
+    const held = outcome(handle.push(pushOf(client.uuid), { guard: () => null }))
+    const heldRecord = await hold.executed()
+    const queued = settled(handle.push(pushOf(client.uuid), { guard: () => null }))
+    await flush()
+    expect(queued.done).toBe(false)
+
+    await env.moveNode1()
+    await flush()
+
+    expect(client.candidate).toBeNull()
+    expect(client.handle).toBeNull()
+    expect(queued.done).toBe(true)
+    expectReplaced(queued.value)
+    expect(await held).toBeInstanceOf(Error)
+    expect(scripted.socketOf(1, heldRecord.generation).destroyed).toBe(true)
+    expect(written(scripted, 'PushTelemetry', 1)).toEqual([heldRecord])
+    expect(heldRecord.answeredOrder).toBeUndefined()
+  })
 
   test('a coordinator port move writes the ordinary request queued behind a written one on the same ordinary socket', async () => {
     env = await start()
