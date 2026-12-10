@@ -300,10 +300,20 @@ describe('Cluster > leader hints of one Produce answer', () => {
     const offered = () => transport.candidates().map(({ nodeId, port }) => [nodeId, port])
     expect(offered()).toContainEqual([2, 9093])
     const told = []
-    transport.onCandidatesChanged(() =>
-      told.push(['telemetry', view(cluster), offered(), brokerPool.retiredBrokers.has(replaced)])
-    )
-    cluster.onRoutingChange(() => told.push(['routing', view(cluster)]))
+    const tell = (who) => () =>
+      told.push([who, view(cluster), offered(), brokerPool.retiredBrokers.has(replaced)])
+    transport.onCandidatesChanged(tell('telemetry'))
+    cluster.onRoutingChange(tell('routing'))
+    // What each publication tells while it runs; the refresh the leadership error asks for may
+    // tell more afterwards.
+    const publications = []
+    const publish = cluster.publishLeaderHints.bind(cluster)
+    jest.spyOn(cluster, 'publishLeaderHints').mockImplementation((...args) => {
+      const before = told.length
+      const moved = publish(...args)
+      publications.push(told.slice(before))
+      return moved
+    })
     state.produce[1] = [
       {
         leaders: { 0: { leaderId: 2, leaderEpoch: 6 } },
@@ -317,11 +327,15 @@ describe('Cluster > leader hints of one Produce answer', () => {
 
     await producer.send({ topic: 'a', messages: [{ partition: 0, value: 'x' }] })
 
-    // The answer's own publication: both are told once, after the handle it replaced retired.
+    // The answer's one publication tells each exactly once, telemetry first, after the handle it
+    // replaced retired.
     const moved = { brokers: { 1: 9092, 2: 9096 }, a0: [2, 6], a1: [1, 5] }
-    expect(told.slice(0, 2)).toEqual([
-      ['telemetry', moved, expect.not.arrayContaining([[2, 9093]]), true],
-      ['routing', moved],
+    const notOffered = expect.not.arrayContaining([[2, 9093]])
+    expect(publications).toEqual([
+      [
+        ['telemetry', moved, notOffered, true],
+        ['routing', moved, notOffered, true],
+      ],
     ])
   })
 
@@ -1125,7 +1139,8 @@ const producing = async (version) => {
  * `fetches[node]` with its rows, and any other Fetch, after its wait, with nothing. A row may also
  * carry the harness's record batch at offset 0 (`records: true`) or name a preferred read replica.
  * Besides the family's members it gives `fetches`, `start` (connects, subscribes and runs, keeping
- * every delivered record in `delivered` as `[partition, offset]`), `consumer` and `fetchesOf`.
+ * every delivered record in `delivered` as `[partition, offset]`), `consumer`, `fetchesOf` and
+ * `fetchOffsetsOf`.
  * @returns {Promise<FamilyEnv>}
  */
 const fetching = async () => {
@@ -1200,6 +1215,18 @@ const fetching = async () => {
           .filter(({ partitions }) => partitions.some((entry) => entry.partition === partition))
           .map(({ topicId }) => [node, topicId])
       )
+  /** @returns {string[]} the fetch offset of `partition` in each Fetch written, in order */
+  const fetchOffsetsOf = (partition) =>
+    scripted
+      .requests()
+      .filter(({ api }) => api === 'Fetch')
+      .flatMap(({ fields }) =>
+        fields.topics.flatMap(({ partitions }) =>
+          partitions
+            .filter((entry) => entry.partition === partition)
+            .map(({ fetchOffset }) => fetchOffset)
+        )
+      )
   let mark = 0
   const fetchesOfZero = () => fetchesOf(0, mark)
   return {
@@ -1209,6 +1236,7 @@ const fetching = async () => {
     delivered,
     consumer,
     fetchesOf,
+    fetchOffsetsOf,
     topic: TOPIC,
     from: 1,
     to: 2,
@@ -1486,30 +1514,76 @@ describe('Cluster > answers of a cancelled request publish nothing and deliver n
     await Promise.all(envs.splice(0).map((env) => env.close()))
   })
 
+  /**
+   * Sends partitions 0 and 1 of topic `a` to node 1 and keeps the answer, which moves partition 0
+   * to node 2 at epoch 6.
+   * @param {FamilyEnv} env a Produce family's environment
+   * @returns {Promise<{ hold: object, sent: Promise<*> }>} once the request executed
+   */
+  const heldProduce = async ({ scripted, state, producer }) => {
+    state.produce[1] = [
+      { leaders: { 0: { leaderId: 2, leaderEpoch: 6 } }, nodeEndpoints: [row(2, 9093)] },
+    ]
+    const hold = scripted.holdReply({ api: 'Produce', node: 1 })
+    const sent = producer
+      .send({
+        topic: 'a',
+        messages: [
+          { partition: 0, value: 'x' },
+          { partition: 1, value: 'y' },
+        ],
+      })
+      .catch((error) => error)
+    await hold.executed()
+    return { hold, sent }
+  }
+
+  /** Lets the event loop turn often enough for a delivered answer to be read and handled. */
+  const settle = async () => {
+    for (let turn = 0; turn < 200; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+
   test.each([11, 13])(
-    'Produce v%s: a producer closed at once while its answer is held rejects the send as closed and publishes nothing',
+    'Produce v%s: the held answer delivered to a producer still open publishes its hint',
     async (version) => {
       const env = await producing(version)
       envs.push(env)
-      const { cluster, scripted, state, producer } = env
+      const { publications, routing } = watchPublications(env.cluster, 'a')
+      const { hold, sent } = await heldProduce(env)
+
+      hold.deliver()
+      await settle()
+
+      expect(publications).toEqual([{ moved: 1, notes: [{ p0: [2, 6], p1: [1, 5] }] }])
+      expect(routing()).toEqual({ p0: [2, 6], p1: [1, 5] })
+      expect(await sent).toHaveLength(2)
+    }
+  )
+
+  test.each([11, 13])(
+    'Produce v%s: a producer closed at once while its answer is held rejects the send as closed, and the answer delivered after the close publishes nothing',
+    async (version) => {
+      const env = await producing(version)
+      envs.push(env)
+      const { cluster, producer } = env
       const { publications, routing } = watchPublications(cluster, 'a')
-      state.produce[1] = [
-        { leaders: { 0: { leaderId: 2, leaderEpoch: 6 } }, nodeEndpoints: [row(2, 9093)] },
-      ]
-      const hold = scripted.holdReply({ api: 'Produce', node: 1 })
-      const sent = producer
-        .send({
-          topic: 'a',
-          messages: [
-            { partition: 0, value: 'x' },
-            { partition: 1, value: 'y' },
-          ],
-        })
-        .catch((error) => error)
-      await hold.executed()
+      const { hold, sent } = await heldProduce(env)
+      // The forced close ends the lifecycle first and then disconnects the cluster; the answer is
+      // delivered in between, while the request is still on its open socket.
+      const disconnect = cluster.disconnect.bind(cluster)
+      let delivered = false
+      jest.spyOn(cluster, 'disconnect').mockImplementationOnce(async (...args) => {
+        hold.deliver()
+        delivered = true
+        await settle()
+        return disconnect(...args)
+      })
 
       await producer.disconnect({ timeout: 0 })
 
+      expect(delivered).toBe(true)
       const closed = await sent
       expect(closed).toBeInstanceOf(KafkaJSProducerClosedError)
       expect(closed.outcome).toBe('unknown')
@@ -1550,10 +1624,29 @@ describe('Cluster > answers of a cancelled request publish nothing and deliver n
     expect(routing()).toEqual({ p0: [0, 5], p1: [0, 5] })
   })
 
+  test('Fetch v18: without a pause, the answer that moves partition 0 delivers its records of partition 1', async () => {
+    const env = await fetching()
+    envs.push(env)
+    const { cluster, delivered } = env
+    const { publications } = watchPublications(cluster, TOPIC)
+
+    await env.exchange(
+      [
+        { partition: 0, leader: [2, 6] },
+        { partition: 1, records: true },
+      ],
+      () => {}
+    )
+    await waitFor(() => delivered.length > 0)
+
+    expect(publications).toEqual([{ moved: 1, notes: [{ p0: [2, 6], p1: [1, 5] }] }])
+    expect(delivered).toEqual([[1, '0']])
+  })
+
   test("Fetch v18: a routing listener that pauses a partition during the answer's publication keeps that answer's records of it from delivery, and the hint still moves its sibling", async () => {
     const env = await fetching()
     envs.push(env)
-    const { cluster, consumer, delivered } = env
+    const { cluster, consumer, delivered, fetches, fetchOffsetsOf } = env
     const { publications, routing } = watchPublications(cluster, TOPIC)
     let armed = false
     cluster.onRoutingChange(() => {
@@ -1575,7 +1668,16 @@ describe('Cluster > answers of a cancelled request publish nothing and deliver n
     expect(publications).toEqual([{ moved: 1, notes: [{ p0: [2, 6], p1: [1, 5] }] }])
     expect(consumer.paused()).toEqual([{ topic: TOPIC, partitions: [1] }])
     expect(routing()).toEqual({ p0: [2, 6], p1: [1, 5] })
-    expect(delivered).toEqual([])
+
+    // Resumed, partition 1 is fetched again from offset 0, so the paused answer's record was never
+    // consumed; the answer to that fetch delivers it once, and the next fetch moves past it.
+    const before = fetchOffsetsOf(1).length
+    fetches[1] = [[{ partition: 1, records: true }]]
+    consumer.resume([{ topic: TOPIC, partitions: [1] }])
+    await waitFor(() => fetchOffsetsOf(1).length >= before + 2)
+
+    expect(fetchOffsetsOf(1).slice(before, before + 2)).toEqual(['0', '1'])
+    expect(delivered).toEqual([[1, '0']])
   })
 })
 
