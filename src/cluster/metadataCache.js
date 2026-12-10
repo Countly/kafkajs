@@ -141,11 +141,9 @@ module.exports = class MetadataCache {
    * @param {object} [options]
    * @param {boolean} [options.full=false] true when the refresh was unscoped, i.e. the response
    *        describes every topic in the cluster
-   * @param {() => boolean} [options.isCurrent] refuses stale work before any cache/event effect
    * @returns {void}
    */
-  update(metadata, { full = false, isCurrent = () => true } = {}) {
-    if (!isCurrent()) return
+  update(metadata, { full = false } = {}) {
     const liveBrokerIds = this.liveBrokerIds(metadata)
 
     this.generation += 1
