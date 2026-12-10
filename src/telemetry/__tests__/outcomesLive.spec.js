@@ -171,31 +171,33 @@ class OrdinaryCorpus {
   }
 
   /**
-   * One explicit acknowledged send of all records to known partitions.
+   * One explicit acknowledged send of the records `start` to `end` (all by default) to known
+   * partitions; records are always sent in corpus order.
    * @param {object} producer idempotent producer
-   * @returns {Promise<void>} when the broker acknowledged every record
+   * @param {number} [start] first record index
+   * @param {number} [end] index after the last record
+   * @returns {Promise<void>} when the broker acknowledged every record sent
    */
-  async produce(producer) {
+  async produce(producer, start = 0, end = this.ids.length) {
     await producer.send({
       topic: this.topic,
       acks: -1,
-      messages: this.ids.map((key, i) => ({
+      messages: this.ids.slice(start, end).map((key, offset) => ({
         key,
-        value: this.value(i),
-        partition: i % PARTITIONS,
+        value: this.value(start + offset),
+        partition: (start + offset) % PARTITIONS,
       })),
     })
   }
 
   /**
-   * Consumes exactly the corpus, records each handler entry and commits each partition's processed
-   * next offset explicitly. The consumer keeps running; the caller stops it, and an extra delivery
-   * until then stays visible in `handled`.
+   * Starts consuming exactly the corpus: records each handler entry and commits each partition's
+   * processed next offset explicitly. The consumer keeps running; the caller stops it, and an extra
+   * delivery until then stays visible in `handled`.
    * @param {object} consumer connected ordinary classic consumer
-   * @param {function(number,function():Promise<boolean>):Promise<void>} untilDone bounded waiter
-   * @returns {Promise<void>} once all records were handled and committed
+   * @returns {Promise<void>} once the consumer runs
    */
-  async consume(consumer, untilDone) {
+  async startConsuming(consumer) {
     await consumer.subscribe({ topic: this.topic, fromBeginning: true })
     await consumer.run({
       autoCommit: false,
@@ -215,6 +217,13 @@ class OrdinaryCorpus {
         }
       },
     })
+  }
+
+  /**
+   * @param {function(number,function():Promise<boolean>):Promise<void>} untilDone bounded waiter
+   * @returns {Promise<void>} once all records were handled and committed
+   */
+  async consumed(untilDone) {
     await untilDone(25000, async () =>
       Object.entries(this.ends).every(([partition, end]) => this.committedNext[partition] === end)
     )
@@ -539,6 +548,30 @@ class OutcomeCase {
   }
 
   /**
+   * Waits for a faulted member's stream on the socket it keeps. Telemetry starts on the bootstrap
+   * address and leaves that socket on the client's first Metadata answer that lists brokers, so a
+   * fault is armed only once that first telemetry socket closed and the one open telemetry socket
+   * carried an accepted normal Push.
+   * @param {object} member `{ client, observer, faults }` of a client that has read Metadata
+   * @returns {Promise<string>} the client instance UUID
+   */
+  async establishListed({ client, observer, faults }) {
+    const uuid = await client.clientInstanceId({ timeout: 5000 })
+    await this.find('an established telemetry stream on a listed broker', 8000, () => {
+      const first = faults.records.find((r) => r.telemetry)
+      const open = faults.telemetry()
+      return (
+        first?.closed &&
+        open.length === 1 &&
+        observer
+          .accepted({ uuid })
+          .find((p) => p.socketId === open[0].ordinal && p.metricsBytes > 0)
+      )
+    })
+    return uuid
+  }
+
+  /**
    * Faults the classified telemetry transport of one member, then returns what to verify later.
    * @param {object} member `{ client, observer, faults }`
    * @param {string} owner observer owner key
@@ -587,6 +620,17 @@ class OutcomeCase {
   }
 
   /**
+   * Waits for the client's first Push attempt on the faulted socket after the fault was armed.
+   * @param {object} fault the record from `inject`
+   * @returns {Promise<object>} that attempt
+   */
+  attempted(fault) {
+    return this.find(`the post-injection ${fault.mode} Push attempt`, 8000, () =>
+      fault.record.attempts.find((r) => r.apiKey === 72 && r.at >= fault.injectedAt)
+    )
+  }
+
+  /**
    * A telemetry-only failure must retire only its own socket, resume on a new one with the same
    * UUID and a new accepted normal Push, and leave every normal-work socket open, bar a seed the
    * pool retired after discovery. Call it while the application still uses every connection (before
@@ -597,9 +641,7 @@ class OutcomeCase {
    */
   async recover(member, fault) {
     const { observer } = member
-    const attempted = await this.find(`the post-injection ${fault.mode} Push attempt`, 8000, () =>
-      fault.record.attempts.find((r) => r.apiKey === 72 && r.at >= fault.injectedAt)
-    )
+    const attempted = await this.attempted(fault)
     const injected =
       fault.mode === 'blackhole'
         ? null
@@ -688,17 +730,25 @@ class OutcomeCase {
           () => consumer.client.connect(),
         ])
       )
+      // Both clients read Metadata first (the consumer by joining, the producer by sending the
+      // first record), so a fault lands on the telemetry socket each keeps.
+      await bounded(scope, 10000, () => corpus.startConsuming(consumer.client))
+      await bounded(scope, 10000, () => corpus.produce(producer.client, 0, 1))
       const uuids = {}
       if (enabled && this.mode === 'configured')
         for (const kind of ['producer', 'consumer'])
-          uuids[kind] = await this.establish(members[kind])
+          uuids[kind] = fault
+            ? await this.establishListed(members[kind])
+            : await this.establish(members[kind])
       const faults = []
       if (fault)
         for (const kind of ['producer', 'consumer'])
           faults.push(this.inject(members[kind], `${name}-${kind}`, fault, uuids[kind]))
-      await bounded(scope, 15000, () => corpus.produce(producer.client))
+      // Records 1..N are produced and consumed only once each fault has met its Push.
+      await Promise.all(faults.map((f) => this.attempted(f)))
+      await bounded(scope, 15000, () => corpus.produce(producer.client, 1))
       await bounded(scope, 30000, (inner) =>
-        corpus.consume(consumer.client, (ms, check) =>
+        corpus.consumed((ms, check) =>
           pollUntil(inner, ms, check, { delayMs: 100, label: 'All records handled' })
         )
       )

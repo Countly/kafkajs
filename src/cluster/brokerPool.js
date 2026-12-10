@@ -735,8 +735,9 @@ module.exports = class BrokerPool {
    * published.
    *
    * The table and the cache are written first, then the replaced handles retire (they refuse
-   * queued work and reserve their drains), and only then are the telemetry owner and the routing
-   * listeners told, each once. A broker that only hints added retires once no cached partition is
+   * queued work and reserve their drains), and only then are the partition listeners, the
+   * telemetry owner and the routing listeners told, so a disconnect a listener starts awaits the
+   * replaced handles' drains. A broker that only hints added retires once no cached partition is
    * led by it.
    *
    * A hinted address is not bound to its epoch: a later image that names the broker elsewhere
@@ -797,15 +798,18 @@ module.exports = class BrokerPool {
       advertised ||= hinted.changed
       if (hinted.replaced) retired.push(hinted.replaced)
     }
-    for (const { topic, partition, cached, leaderId, leaderEpoch } of accepted) {
-      this.metadataCache.writeLeader(topic, partition, cached, leaderId, leaderEpoch)
-    }
+    const moved = accepted.filter(({ cached, leaderId, leaderEpoch }) =>
+      this.metadataCache.storeLeader(cached, leaderId, leaderEpoch)
+    )
     for (const id of this.topology.hintOnly) {
       if (this.metadataCache.leads(Number(id))) continue
       retired.push(this.topology.brokers[id])
       advertised = true
     }
     for (const broker of retired) this.closeObsolete(broker)
+    for (const { topic, partition } of moved) {
+      this.metadataCache.publishPartitionRouted(topic, partition)
+    }
     if (advertised) this.notifyTelemetryAdvertisements()
     this.metadataCache.publishRoutingChange()
     return accepted.length
@@ -944,7 +948,9 @@ module.exports = class BrokerPool {
    * - an ordinary broker is connected: the advertisements of the connected ordinary brokers;
    * - else the bootstrap broker is connected: its advertisement alone (node id null), the address
    *   and versions it already negotiated, used only as the address of telemetry's own connection;
-   * - else none: telemetry waits until the application connects a broker.
+   * - else none: telemetry waits until the application connects a broker. Once a Metadata image
+   *   names brokers the bootstrap broker is gone, so telemetry waits for a listed broker and
+   *   opens its own connection to it as soon as the application connects one.
    *
    * Revisions are issued on pool/generation/node changes and never reused on this owner, so a
    * rebuilt or rotated bootstrap broker is a new endpoint.
@@ -960,6 +966,21 @@ module.exports = class BrokerPool {
     const bootstrap = result.length === 0 && this.seedBroker
     const advertisement = bootstrap ? this.advertisementOf(bootstrap) : null
     return Object.freeze(advertisement ? [advertisement] : result)
+  }
+
+  /**
+   * Whether Metadata still advertises a telemetry candidate's endpoint, read from memory. While the
+   * table is empty (before the first image, or after a rebootstrap before the next) nothing is
+   * withdrawn; otherwise the table must still hold the candidate's node at its host and port, so
+   * the bootstrap address (node id null) is withdrawn by the first image that names brokers.
+   * @param {{ nodeId: number|null, host: string, port: number }} candidate
+   * @returns {boolean} false once a Metadata image or hint moved or removed that node
+   */
+  telemetryAdvertised({ nodeId, host, port }) {
+    if (keys(this.brokers).length === 0) return true
+    if (nodeId === null) return false
+    const pool = this.brokers[nodeId]?.connectionPool
+    return pool?.host === host && pool?.port === port
   }
 
   /**

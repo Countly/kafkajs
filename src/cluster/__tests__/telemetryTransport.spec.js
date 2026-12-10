@@ -454,7 +454,7 @@ describe('telemetry targets', () => {
   /**
    * Opens telemetry's own connection to the bootstrap address and holds its first Get, then has
    * the application read Metadata and connect both listed brokers.
-   * @returns {Promise<object>} the cluster, the manual clock, the held Get and the spied builder
+   * @returns {Promise<object>} the cluster, the scripted cluster, the manual clock and the spied builder
    */
   const telemetryOnBootstrapThenOrdinary = async () => {
     const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry', nodes: 2 })
@@ -463,26 +463,26 @@ describe('telemetry targets', () => {
     const manual = telemetryOn(cluster)
     fire(manual)
     expect(await hold.executed()).not.toBeNull()
-    const handle = manual.client.handle
     await applicationConnects(cluster, 0)
     await cluster.brokerPool.brokers[1].connect()
     for (let attempt = 0; attempt < 10; attempt++) await turn()
-    return { cluster, scripted, manual, hold, built, handle }
+    return { cluster, scripted, manual, built }
   }
 
-  it('telemetry stays on its own connection to the bootstrap address when listed brokers connect', async () => {
-    const { cluster, scripted, manual, hold, built, handle } =
-      await telemetryOnBootstrapThenOrdinary()
+  it('telemetry leaves its own connection to the bootstrap address on the first Metadata answer that lists brokers and sends its Get to a connected listed broker', async () => {
+    const { cluster, scripted, manual, built } = await telemetryOnBootstrapThenOrdinary()
     try {
-      expect(manual.client.handle).toBe(handle)
-      hold.deliver()
-      await until(() => manual.client.state !== 'GETTING')
-      for (let attempt = 0; attempt < 10; attempt++) await turn()
-
+      expect(manual.client.candidate).toBeNull()
+      expect(manual.client.handle).toBeNull()
       expect(built).toHaveBeenCalledTimes(1)
       expect(built.mock.calls[0][0]).toMatchObject({ nodeId: null, host: 'node0' })
-      expect(manual.client.handle).toBe(handle)
-      expect(telemetryGets(scripted).map(connectionOf)).toEqual(['0/2'])
+
+      fire(manual)
+      await until(() => telemetryGets(scripted).length === 2)
+
+      expect(built).toHaveBeenCalledTimes(2)
+      expect(built.mock.calls[1][0].nodeId).not.toBeNull()
+      expect(connectionOf(telemetryGets(scripted)[1])).not.toBe('0/2')
     } finally {
       scripted.cancelReplyHolds()
       manual.client.suspend()
@@ -490,20 +490,32 @@ describe('telemetry targets', () => {
     }
   })
 
-  it('telemetry moves to a connected listed broker only when its own connection fails', async () => {
-    const { cluster, scripted, manual, built } = await telemetryOnBootstrapThenOrdinary()
+  it('after its own connection to a listed broker is lost, telemetry backs off and sends its next Get on a new connection to a listed broker', async () => {
+    const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry', nodes: 2 })
+    await applicationConnects(cluster, 0)
+    await cluster.brokerPool.brokers[1].connect()
+    const built = jest.spyOn(cluster.connectionPoolBuilder, 'buildTelemetry')
+    const hold = scripted.holdReply({ api: 'GetTelemetrySubscriptions' })
+    const manual = telemetryOn(cluster)
     try {
+      fire(manual)
+      const lost = await hold.executed()
       expect(built).toHaveBeenCalledTimes(1)
+      expect(built.mock.calls[0][0].nodeId).toBe(lost.node)
 
-      scripted.clientLoss(0, 2)
+      scripted.clientLoss(lost.node, lost.generation)
       await until(() => manual.client.state === 'BACKOFF')
+      expect(manual.client.handle).toBeNull()
+      expect(manual.client.failures).toBe(1)
       expect(built).toHaveBeenCalledTimes(1)
       fire(manual)
       await until(() => telemetryGets(scripted).length === 2)
 
       expect(built).toHaveBeenCalledTimes(2)
-      expect(built.mock.calls[1][0].nodeId).not.toBeNull()
-      expect(connectionOf(telemetryGets(scripted)[1])).not.toBe('0/2')
+      expect([0, 1]).toContain(built.mock.calls[1][0].nodeId)
+      const [, next] = telemetryGets(scripted)
+      expect(connectionOf(next)).not.toBe(connectionOf(lost))
+      expect([0, 1]).toContain(next.node)
     } finally {
       scripted.cancelReplyHolds()
       manual.client.suspend()

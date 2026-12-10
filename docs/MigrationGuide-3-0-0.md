@@ -1762,9 +1762,31 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   versions that connection already negotiated: without the telemetry APIs it reports them
   unsupported with no request and no dial; with them it opens its own connection to the bootstrap
   address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
-  stays on the broker it picked and moves only when that connection fails; when it fails after the
-  bootstrap connection closed and no listed broker is connected, telemetry waits until the
-  application connects one.
+  stays on the broker it picked and moves only when that connection fails, when Metadata moves
+  that broker to another address or drops it, or, for its own connection to the bootstrap
+  address, when the first Metadata answer lists brokers, as the Java client does. Its client
+  instance id and subscription are kept across a move. When no listed broker is connected at that
+  point, telemetry stays idle until the application connects one, and then opens its own
+  connection to it at once, sends nothing until its next request is due and keeps its push
+  schedule. So a client that sends and then closes can still send its final telemetry push, on a
+  best-effort basis: close uses that connection, or waits within its telemetry budget for an open
+  that began before close to finish. Close itself never starts a connection.
+
+- **A request queued unwritten on a replaced broker connection is refused, not written on the old
+  socket.** When Metadata or a leader hint moves a broker to another address or drops it, a
+  rebootstrap retires the broker table, or the bootstrap connection closes, every request that
+  connection had queued but not yet written fails at once with a retriable `KafkaJSConnectionError`
+  (`This broker connection was replaced`), and the client's retry sends it to the broker's current
+  address. Requests already written still get their answer on the old socket. Before, an
+  ordinary broker's old connection wrote the queued requests once the written ones settled. The
+  refusal counts as one attempt of the `retry` budget:
+  with `retry.retries: 0`, a producer batch that was never written now rejects with
+  `KafkaJSNumberOfRetriesExceeded` around this refusal. Requests queued on a coordinator
+  connection, or on client telemetry's own connection, when it is retired already failed unwritten;
+  they now fail with this `KafkaJSConnectionError` instead of `KafkaJSConnectionClosedError`.
+  *What to do:* keep `retry.retries` above 0 for a producer that must ride out a broker moving to
+  another address, and match connection failures with `instanceof KafkaJSConnectionError` or
+  `retriable`, not with the name `KafkaJSConnectionClosedError`.
 
 - **A consumer's subscription check and its group leader's topic read retry like every other
   discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every

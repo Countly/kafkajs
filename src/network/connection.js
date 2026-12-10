@@ -271,6 +271,8 @@ module.exports = class Connection {
       beginSetup || (() => new SetupAttempt({ address: this.broker, policy: this.setupPolicy }))
     this.setupAttempt = null
     this.authEpisode = null
+    /** @type {(() => Error)|null} set once by `revokeAdmission`: builds each later request's refusal */
+    this.admissionRevoked = null
     this.reauthenticationThreshold = reauthenticationThreshold
     this.instrumentationEmitter = instrumentationEmitter
     this.onAuthenticationFailure = onAuthenticationFailure
@@ -1615,7 +1617,7 @@ module.exports = class Connection {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
       try {
-        this.failIfNotConnected(attempt)
+        this.failIfNotAdmitted(attempt)
         const entry = {
           apiKey,
           apiName,
@@ -1658,6 +1660,31 @@ module.exports = class Connection {
   }
 
   /**
+   * Ends this connection's admission for good: every request still queued unwritten is rejected
+   * now, and every request that reaches the queue later is rejected before any write, each with
+   * its own error from `createRefusal`. Requests already written keep their reply and deadline,
+   * so a drain still settles them on this socket. The first call's `createRefusal` stays.
+   * @public
+   * @param {() => Error} createRefusal builds the retriable refusal of one unwritten request
+   * @returns {number} number of pending requests detached and rejected
+   */
+  revokeAdmission(createRefusal) {
+    this.admissionRevoked ??= createRefusal
+    return this.requestQueue.revokeAllPending(this.admissionRevoked)
+  }
+
+  /**
+   * @private
+   * @param {number} attempt the `connectAttempt` a request was sent under
+   * @throws {KafkaJSConnectionError} see `failIfNotConnected`
+   * @throws {Error} a new refusal from the factory `revokeAdmission` recorded
+   */
+  failIfNotAdmitted(attempt) {
+    this.failIfNotConnected(attempt)
+    if (this.admissionRevoked) throw this.admissionRevoked()
+  }
+
+  /**
    * Pushes a membership request framed synchronously at dispatch into the request queue. Releases
    * the built frame immediately at write and invokes `onSent` right after `socket.write` accepts
    * the bytes.
@@ -1690,7 +1717,7 @@ module.exports = class Connection {
     const { apiKey, apiName, apiVersion } = request
     const answered = new Promise((resolve, reject) => {
       try {
-        this.failIfNotConnected(attempt)
+        this.failIfNotAdmitted(attempt)
         const entry = {
           apiKey,
           apiName,

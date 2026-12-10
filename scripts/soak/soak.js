@@ -846,6 +846,32 @@ const offsetStateReader = (kafka) => {
 }
 
 /**
+ * The connection pools a cluster owns now, each once, by role: the brokers of its table, its
+ * bootstrap broker, its coordinator transports, and every broker, pool or coordinator transport
+ * still draining after a replacement, a removal or a disconnect. A pool is counted in the first
+ * role that names it, in that order.
+ * @param {{ brokerPool: object, coordinatorRegistry?: object }} cluster a client's private cluster
+ * @returns {{ ordinary: object[], bootstrap: object[], coordinator: object[], draining: object[] }}
+ */
+const clusterPools = ({ brokerPool, coordinatorRegistry }) => {
+  const seen = new Set()
+  const take = (pools) => pools.filter((pool) => pool && !seen.has(pool) && seen.add(pool))
+  const transports = (map) => [...(map?.keys() ?? [])].map(({ pool }) => pool)
+  return {
+    ordinary: take(Object.values(brokerPool.brokers).map(({ connectionPool }) => connectionPool)),
+    bootstrap: take([brokerPool.seedBroker?.connectionPool]),
+    coordinator: take(
+      [...(coordinatorRegistry?.transports.values() ?? [])].map(({ pool }) => pool)
+    ),
+    draining: take([
+      ...[...brokerPool.draining.keys()].map(({ connectionPool }) => connectionPool),
+      ...brokerPool.drainingPools.keys(),
+      ...transports(coordinatorRegistry?.draining),
+    ]),
+  }
+}
+
+/**
  * Builds a client whose sockets and clusters are counted, and the probe that reads them. The driver
  * holds no socket the client destroyed and no cluster the client let go (a cluster is held through
  * a `WeakRef`), so what it measures is not inflated by what it keeps.
@@ -928,13 +954,24 @@ const instrument = (
     }
     return live
   }
+  const pools = () => (publicOnly ? [] : liveClusters()).map(clusterPools)
   const queues = () => [
     ...(originalQueues?.() ?? []),
-    ...(publicOnly ? [] : liveClusters())
-      .flatMap(({ brokerPool }) => [...Object.values(brokerPool.brokers), brokerPool.seedBroker])
-      .filter(Boolean)
-      .flatMap(({ connectionPool }) => connectionPool.pool.map(({ requestQueue }) => requestQueue)),
+    ...pools()
+      .flatMap((roles) => Object.values(roles).flat())
+      .flatMap((pool) => pool.pool.map(({ requestQueue }) => requestQueue)),
   ]
+  /** Pools by role across the live clusters, and the open sockets of the draining ones. */
+  const poolCensus = () => {
+    const census = { ordinary: 0, bootstrap: 0, coordinator: 0, draining: 0, retiredSockets: 0 }
+    for (const roles of pools()) {
+      for (const [role, owned] of Object.entries(roles)) census[role] += owned.length
+      for (const pool of roles.draining) {
+        census.retiredSockets += pool.pool.filter((connection) => connection.isConnected()).length
+      }
+    }
+    return census
+  }
   const unique = (items) => [...new Set(items)]
 
   /** Open sockets and their listeners by event, plus the caller's owned resources, by role. */
@@ -999,17 +1036,19 @@ const instrument = (
      */
     probe.snapshot = async () => {
       const live = openSockets().map((socket) => identities.get(socket))
-      const nodes = liveClusters().flatMap(({ brokerPool }) => [
-        ...(brokerPool.metadata?.brokers || []).map(({ host, port }) => `${host}:${port}`),
-        ...[brokerPool.seedBroker]
-          .filter(Boolean)
-          .map(({ connectionPool }) => connectionPool.brokerAddress),
+      const nodes = liveClusters().flatMap((cluster) => [
+        ...(cluster.brokerPool.metadata?.brokers || []).map(({ host, port }) => `${host}:${port}`),
+        ...Object.values(clusterPools(cluster))
+          .flat()
+          .map(({ brokerAddress }) => brokerAddress),
       ])
+      const census = publicOnly ? null : poolCensus()
       const row = await snapshot()
       return {
         ...row,
         sockets: { ...row.sockets, live },
         socketNodes: unique(nodes),
+        ...(census && { pools: census }),
       }
     }
   }
