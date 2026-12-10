@@ -381,17 +381,21 @@ async function retained({
 /**
  * Tests the real heap observer with a deliberately large retained object array.
  * Run untimed after ordinary candidate/sessionless readings, using identical GC spacing.
+ * The array is read while held and again after it is dropped, never the other way round: garbage
+ * from earlier work in the process can outlive one reading's two collections, so it only ever
+ * shrinks between the two readings and can add to the difference but never hide the array.
  * @param {object} [options] same observer inputs as retained()
  * @returns {Promise<number>} observed retained increase, strictly above 3 MiB
  * @throws {Error} blind observer or inadequate retained increase
  */
 async function memoryControl(options) {
-  const before = await retained(options)
-  const held = Array.from({ length: 2097152 }, (_, value) => ({ value }))
-  const after = await retained(options)
+  let held = Array.from({ length: 2097152 }, (_, value) => ({ value }))
+  const withHeld = await retained(options)
   if (held.length !== 2097152 || held[2097151].value !== 2097151)
     throw new Error('Incomplete memory control')
-  const delta = after - before
+  held = null
+  const withoutHeld = await retained(options)
+  const delta = withHeld - withoutHeld
   if (delta <= 3 * 1024 * 1024) throw new Error('Retained memory observer is blind')
   return delta
 }

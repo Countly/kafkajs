@@ -611,7 +611,7 @@ describe('BrokerPool > rebootstrap', () => {
       let fail
       pool.findBroker = jest.fn(() => new Promise((resolve, reject) => (fail = reject)))
       const bail = jest.fn((error) => ({ bailed: error }))
-      const finding = pool.discoverOnce(bail, options)
+      const finding = pool.discoverOnce(bail, { disconnects: pool.disconnects, ...options })
       return { pool, events, bail, finding, fail: () => fail(refused()) }
     }
 
