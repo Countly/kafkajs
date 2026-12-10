@@ -667,4 +667,45 @@ describe('BrokerPool > discoverOnce', () => {
       }
     )
   })
+
+  describe('when the pool is disconnected during the pass', () => {
+    /**
+     * A pool whose only table broker, when asked for, disconnects the pool and then fails, as a
+     * broker whose connection a close ended does.
+     * @returns {BrokerPool}
+     */
+    const disconnectedByLookup = () => {
+      const pool = newPool()
+      pool.brokers = { 1: { isConnected: () => false, retire: jest.fn(async () => {}) } }
+      pool.findBroker = jest.fn(async () => {
+        await pool.disconnect()
+        throw retriesSpent(new KafkaJSRequestTimeoutError('ApiVersions timed out'))
+      })
+      return pool
+    }
+
+    it('ends before it dials a bootstrap broker, so no socket opens on the closed pool', async () => {
+      const pool = disconnectedByLookup()
+      const seed = { ...bootstrapBroker(), isConnected: () => false }
+      pool.bootstrap.replace = jest.fn(async () => (pool.seedBroker = seed))
+      const bail = newBail()
+
+      const result = await pool.discoverOnce(bail)
+
+      expect(seed.connect).not.toHaveBeenCalled()
+      expect(result.bailed).toBeInstanceOf(KafkaJSConnectionError)
+      expect(result.bailed.message).toBe('The cluster was disconnected during discovery')
+    })
+
+    it('still dials the bootstrap broker for a pass that began after the disconnect (control)', async () => {
+      const pool = newPool()
+      await pool.disconnect()
+      const seed = bootstrapBroker()
+      pool.seedBroker = seed
+
+      await expect(pool.discoverOnce(newBail())).resolves.toBe(seed)
+
+      expect(seed.connect).toHaveBeenCalledTimes(1)
+    })
+  })
 })

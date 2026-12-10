@@ -1159,7 +1159,14 @@ module.exports = class BrokerPool {
     checked(null)
     const entryRefusal = evaluateGuard(guard)
     if (entryRefusal) return bail(entryRefusal)
-    const attempt = { fence, guard, connectOptions, retryCount, retryTime }
+    const attempt = {
+      fence,
+      guard,
+      connectOptions,
+      retryCount,
+      retryTime,
+      disconnects: this.disconnects,
+    }
     if (keys(this.brokers).length === 0) return this.connectBootstrap(bail, attempt)
     return this.connectOrdinary(bail, {
       ...attempt,
@@ -1179,10 +1186,16 @@ module.exports = class BrokerPool {
    * @param {object|null} options.connectOptions what the bootstrap broker's `connect` gets
    * @param {number} options.retryCount
    * @param {number} options.retryTime
+   * @param {number} [options.disconnects] the pool's disconnect count when the pass began; a
+   *   disconnect since then ends the pass before it dials, so it never opens a socket on a pool
+   *   that was closed under it
    * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
    * @throws {Error} a retriable failure, for the caller's retrier
    */
-  async connectBootstrap(bail, { fence, guard, connectOptions, retryCount, retryTime }) {
+  async connectBootstrap(
+    bail,
+    { fence, guard, connectOptions, retryCount, retryTime, disconnects = this.disconnects }
+  ) {
     let seedBroker = this.seedBroker
     if (!seedBroker) {
       try {
@@ -1193,6 +1206,10 @@ module.exports = class BrokerPool {
         if (describeThrown(buildError, 'retriable') === 'true') throw buildError
         return bail(buildError)
       }
+    }
+
+    if (this.disconnects !== disconnects) {
+      return bail(new KafkaJSConnectionError('The cluster was disconnected during discovery'))
     }
 
     try {
