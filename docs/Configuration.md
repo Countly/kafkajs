@@ -458,12 +458,12 @@ An idempotent producer - the default - allows at most 5. A producer that did not
 
 ## Queued requests and memory
 
-Each broker connection keeps a queue of requests that wait to be written. The queue has no size limit. A request waits there while the connection has `maxInFlightRequests` requests in flight, and while a broker throttle asks the client to hold back. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
+Each broker connection keeps a queue of requests that wait to be written. The queue has no size limit. A request waits there while the connection has `maxInFlightRequests` requests in flight, while a broker throttle asks the client to hold back, and, whatever `maxInFlightRequests` says, after a write the socket did not accept in full (`write()` returned `false`): nothing more is written on that connection until the socket drains. Node returns `false` once the socket's buffer reaches its high-water mark (Node's default for streams), so a request frame that large holds the next requests back for about one event-loop turn even on a healthy connection, and a broker that stops reading holds at most the high-water mark plus one request in the socket's buffer. A wait for the drain that lasts longer than `requestTimeout` closes the connection, as a request timeout does. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
 
 | Setting | What it bounds | What it does not bound |
 |---|---|---|
 | `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
-| `maxInFlightRequests` | How many written requests wait for an answer on one connection. | How many requests wait to be written, or how many bytes they hold. |
+| `maxInFlightRequests` | How many written requests wait for an answer on one connection. A write the socket did not accept in full also holds requests back until it drains, whatever this limit. | How many requests wait to be written, or how many bytes they hold. |
 
 With `enforceRequestTimeout: false`, a written request is not timed out either.
 

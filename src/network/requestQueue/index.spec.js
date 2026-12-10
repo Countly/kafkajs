@@ -496,4 +496,252 @@ describe('Network > RequestQueue', () => {
       })
     })
   })
+
+  describe('socket back-pressure', () => {
+    let drains, removed, writes
+
+    /** A queue whose socket hands each drain callback to `drains` and its removal to `removed`. */
+    const gatedQueue = (args = {}) => {
+      drains = []
+      removed = []
+      writes = []
+      return createRequestQueue({
+        whenDrained: (callback) => {
+          drains.push(callback)
+          return () => removed.push(callback)
+        },
+        ...args,
+      })
+    }
+
+    /**
+     * A request whose write returns `written` and is recorded in `writes` under `name`.
+     * @param {string} name
+     * @param {boolean|undefined} written what the socket write returns
+     * @param {boolean} [expectResponse=false]
+     */
+    const requestOf = (name, written, expectResponse = false) => ({
+      sendRequest: () => {
+        writes.push(name)
+        return written
+      },
+      entry: createEntry(),
+      expectResponse,
+    })
+
+    /** Lets every queued promise callback run. */
+    const flush = async () => {
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers()
+    })
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('a request without an answer that the socket did not take stays in flight until the socket drains', () => {
+      requestQueue = gatedQueue()
+      const request = requestOf('first', false)
+
+      requestQueue.push(request)
+      expect(request.entry.resolve).not.toHaveBeenCalled()
+      expect(requestQueue.inflight.size).toEqual(1)
+      expect(drains).toHaveLength(1)
+
+      drains[0]()
+      expect(request.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(request.entry.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({ size: 0, payload: null })
+      )
+      expect(requestQueue.inflight.size).toEqual(0)
+    })
+
+    it('nothing is written after a write the socket did not take, until it drains, whatever maxInFlightRequests is', () => {
+      requestQueue = gatedQueue({ maxInFlightRequests: null })
+
+      requestQueue.push(requestOf('first', false, true))
+      requestQueue.push(requestOf('second', true, true))
+      requestQueue.push(requestOf('third', true, true))
+      expect(writes).toEqual(['first'])
+      expect(requestQueue.pending).toHaveLength(2)
+
+      drains[0]()
+      expect(writes).toEqual(['first', 'second', 'third'])
+      expect(requestQueue.pending).toHaveLength(0)
+      expect(requestQueue.inflight.size).toEqual(3)
+    })
+
+    it('a request without an answer that the socket took completes at once', () => {
+      requestQueue = gatedQueue()
+
+      for (const written of [true, undefined]) {
+        const request = requestOf('taken', written)
+        requestQueue.push(request)
+        expect(request.entry.resolve).toHaveBeenCalledTimes(1)
+      }
+      expect(drains).toHaveLength(0)
+      expect(requestQueue.inflight.size).toEqual(0)
+    })
+
+    it('waitForPendingRequests resolves once the waiting request drains, not before', async () => {
+      requestQueue = gatedQueue()
+      requestQueue.push(requestOf('first', false))
+      let resolved = false
+      const waiting = requestQueue.waitForPendingRequests().then(() => {
+        resolved = true
+      })
+
+      await flush()
+      expect(resolved).toBe(false)
+      drains[0]()
+      await waiting
+      expect(resolved).toBe(true)
+    })
+
+    it('a request waiting for drain times out once and a later drain changes nothing', () => {
+      const onRequestTimeout = jest.fn()
+      requestQueue = gatedQueue({
+        enforceRequestTimeout: true,
+        requestTimeout: 100,
+        onRequestTimeout,
+      })
+      requestQueue.scheduleRequestTimeoutCheck()
+      const request = requestOf('first', false)
+      requestQueue.push(request)
+
+      jest.advanceTimersByTime(250)
+      expect(onRequestTimeout).toHaveBeenCalledTimes(1)
+      expect(request.entry.reject).toHaveBeenCalledTimes(1)
+      expect(request.entry.reject.mock.calls[0][0].name).toEqual('KafkaJSRequestTimeoutError')
+
+      drains[0]()
+      expect(request.entry.resolve).not.toHaveBeenCalled()
+      expect(request.entry.reject).toHaveBeenCalledTimes(1)
+    })
+
+    it('a drain that never comes after the waiting request was answered closes the connection once requestTimeout has passed', () => {
+      const onRequestTimeout = jest.fn(() => requestQueue.rejectAll(new Error('closed')))
+      requestQueue = gatedQueue({
+        enforceRequestTimeout: true,
+        requestTimeout: 100,
+        onRequestTimeout,
+      })
+      requestQueue.scheduleRequestTimeoutCheck()
+      const answered = requestOf('answered', false, true)
+      const queued = requestOf('queued', true, true)
+      requestQueue.push(answered)
+      requestQueue.push(queued)
+      requestQueue.fulfillRequest({
+        correlationId: answered.entry.correlationId,
+        payload: null,
+        size: 0,
+      })
+      expect(answered.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(requestQueue.inflight.size).toEqual(0)
+      expect(requestQueue.pending).toHaveLength(1)
+
+      jest.advanceTimersByTime(150)
+      expect(onRequestTimeout).not.toHaveBeenCalled()
+
+      jest.advanceTimersByTime(100)
+      expect(onRequestTimeout).toHaveBeenCalledTimes(1)
+      expect(removed).toEqual([drains[0]])
+      expect(queued.entry.reject).toHaveBeenCalledTimes(1)
+      expect(queued.entry.reject.mock.calls[0][0].message).toEqual('closed')
+      expect(writes).toEqual(['answered'])
+
+      jest.advanceTimersByTime(500)
+      expect(onRequestTimeout).toHaveBeenCalledTimes(1)
+      expect(requestQueue.isIdle()).toBe(true)
+    })
+
+    it.each([
+      ['teardown', (queue) => queue.rejectAll(new Error('closed'))],
+      ['a dispatch failure', (queue) => queue.dispatchFailed(new Error('dispatch failed'))],
+      [
+        'a timeout',
+        (queue) => {
+          queue.scheduleRequestTimeoutCheck()
+          jest.advanceTimersByTime(250)
+        },
+      ],
+    ])(
+      '%s settles a waiting request once, removes its drain listener, and its stale drain changes nothing',
+      (_, end) => {
+        requestQueue = gatedQueue({ enforceRequestTimeout: true, requestTimeout: 100 })
+        const request = requestOf('first', false)
+        requestQueue.push(request)
+
+        end(requestQueue)
+        expect(request.entry.reject).toHaveBeenCalledTimes(1)
+        expect(removed).toEqual([drains[0]])
+
+        const next = requestOf('next', false)
+        requestQueue.push(next)
+        expect(drains).toHaveLength(2)
+        drains[0]()
+        expect(next.entry.resolve).not.toHaveBeenCalled()
+        expect(requestQueue.inflight.size).toEqual(1)
+        expect(request.entry.resolve).not.toHaveBeenCalled()
+        expect(request.entry.reject).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('a throwing request listener at drain still sends what waited and empties the queue', () => {
+      const emitter = new InstrumentationEventEmitter()
+      const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+      requestQueue = gatedQueue({ instrumentationEmitter: emitter, logger })
+      const first = requestOf('first', false)
+      const second = requestOf('second', true)
+      emitter.addListener(events.NETWORK_REQUEST, (event) => {
+        if (event.payload.correlationId === first.entry.correlationId) {
+          throw new Error('listener failed')
+        }
+      })
+      const emptied = jest.fn()
+      requestQueue.on('requestQueueEmpty', emptied)
+
+      requestQueue.push(first)
+      requestQueue.push(second)
+      expect(writes).toEqual(['first'])
+      drains[0]()
+
+      expect(writes).toEqual(['first', 'second'])
+      expect(first.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(second.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(requestQueue.isIdle()).toBe(true)
+      expect(emptied).toHaveBeenCalled()
+      expect(logger.error).toHaveBeenCalledWith('A queue observer failed', expect.any(Object))
+    })
+
+    it('repeated drain cycles keep write order', () => {
+      requestQueue = gatedQueue()
+      const requests = ['a', 'b', 'c'].map((name) => requestOf(name, false))
+      for (const request of requests) requestQueue.push(request)
+      expect(writes).toEqual(['a'])
+
+      drains[0]()
+      expect(writes).toEqual(['a', 'b'])
+      drains[1]()
+      expect(writes).toEqual(['a', 'b', 'c'])
+      drains[2]()
+
+      expect(drains).toHaveLength(3)
+      for (const request of requests) expect(request.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(requestQueue.isIdle()).toBe(true)
+    })
+
+    it('no check timer runs while the queue waits for drain', () => {
+      requestQueue = gatedQueue({ maxInFlightRequests: 1 })
+
+      requestQueue.push(requestOf('first', false, true))
+      requestQueue.push(requestOf('second', true, true))
+
+      expect(requestQueue.pending).toHaveLength(1)
+      expect(jest.getTimerCount()).toEqual(0)
+    })
+  })
 })

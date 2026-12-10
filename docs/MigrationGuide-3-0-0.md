@@ -109,6 +109,22 @@ notice and what, if anything, to do.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
   restores it (and turns idempotence off for a producer — see the producer items).
 
+- **A write the socket did not accept in full holds back every later request.** After
+  `socket.write()` returns `false`, the connection writes nothing more until the socket emits
+  `drain`, whatever `maxInFlightRequests` says, as the Java client does. kafkajs 2.2.4 kept
+  writing, so a broker that stopped reading let unsent bytes grow without limit. Node returns
+  `false` once the socket's buffer reaches its high-water mark, so this is not only a slow-peer
+  case: on a healthy connection every request frame at or above that mark holds the next requests
+  back for about one event-loop turn, until the drain that follows. A request that expects no
+  answer, such as a `send()` with `acks: 0`, now completes when the connection has taken its
+  bytes, not when it is handed to the socket: it keeps its `bufferMemory` until then. If
+  `requestTimeout` passes first, or the connection closes while it waits, it fails once with
+  `KafkaJSDeliveryTimeout`, `outcome: 'unknown'`, and is not sent again.
+  *What to do:* nothing with the built-in sockets. A custom `socketFactory` whose socket returns
+  `false` from `write()` must emit `drain` later: a drain that does not come within
+  `requestTimeout` closes the connection, as a request timeout does (with
+  `enforceRequestTimeout: false`, nothing ends the wait).
+
 - **Produce errors carry per-record detail.** When a matched broker answer identifies at least
   one record of a failed batch, each participating `send()` or `sendBatch()` gets a fresh native
   `KafkaJSProtocolError`. An idempotent delivery timeout around that answer gives each send a

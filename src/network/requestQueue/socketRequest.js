@@ -143,16 +143,22 @@ module.exports = class SocketRequest {
     return evaluateGuard(this.guard, this.frameLength)
   }
 
+  /**
+   * Writes the request and marks it sent.
+   * @returns {*} what the socket write returned: `false` when the socket did not take it all
+   * @throws {Error} what the write threw
+   */
   send() {
     this.throwIfInvalidState({
       accepted: [REQUEST_STATE.PENDING],
       next: REQUEST_STATE.SENT,
     })
 
-    this.sendRequest()
+    const written = this.sendRequest()
     this.sentAt = Date.now()
     this.pendingDuration = this.sentAt - this.createdAt
     this[PRIVATE.STATE] = REQUEST_STATE.SENT
+    return written
   }
 
   /**
