@@ -59,7 +59,7 @@ jobs:
       run: ${{ steps.scope.outputs.run }}
       telemetry: ${{ steps.scope.outputs.telemetry }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
       - uses: actions/setup-node@v4
@@ -178,7 +178,7 @@ jobs:
       # coverage-frozen's base lookup bounds its wait by this job's time limit, counted from here.
       - name: Record the job start
         run: echo "JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -458,7 +458,7 @@ jobs:
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 26

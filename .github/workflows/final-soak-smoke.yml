@@ -42,7 +42,7 @@ jobs:
       TF1_CACHE: ${{ github.workspace }}/.tmp/telemetry-cache
       TELEMETRY_JAVA_CACHE: ${{ github.workspace }}/.tmp/telemetry-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 2
       - uses: actions/setup-node@v4
         timeout-minutes: 2
