@@ -87,7 +87,10 @@ describe('Cluster > setup state ownership', () => {
 
     scripted.down(2)
     const departed = cluster.brokerPool.brokers[2]
+    // The shuffle puts node 2 first; the refresh after the failure must still try node 1 first.
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0)
     await expect(cluster.findBroker({ nodeId: 2 })).rejects.toThrow()
+    random.mockRestore()
     expect(states.state(address, states.now()).failures).toBe(1)
     expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
 

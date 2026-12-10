@@ -575,7 +575,9 @@ module.exports = class BrokerPool {
   /**
    * Reissues slots after transient collector reset for the current ordinary pools, including ready
    * sockets that need no new setup. Only Metadata-named brokers carry a node slot: the bootstrap
-   * broker never has one, and retired pools and the dedicated telemetry pool stay fenced.
+   * broker's slot is always null (see `bindTelemetryNode`) and a reset leaves its observer in
+   * place, so there is nothing of it to reissue. Retired pools and the dedicated telemetry pool
+   * stay fenced.
    * @returns {void} bounded to the current broker inventory; no network or request-path work
    */
   rebindTelemetryNodes() {
@@ -923,7 +925,7 @@ module.exports = class BrokerPool {
 
   /**
    * Connects a broker discovery can use, retrying: an ordinary broker once Metadata named any (each
-   * attempt tries all of them in shuffled order), else the bootstrap broker, built on the next
+   * attempt tries all of them, those in setup backoff last), else the bootstrap broker, built on the next
    * configured seed when the slot is empty and rotated to the next seed on a connection failure.
    * Nothing happens when a broker is connected already.
    *
@@ -1143,7 +1145,29 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * One attempt of `discoverOnce` over the ordinary table: tries the brokers in shuffled order and
+   * The table's node ids in the order one discovery pass tries them: shuffled, then by remaining
+   * setup backoff, so a broker that can be dialled now comes before one that would first wait out
+   * its backoff. The Java client's `NetworkClient#leastLoadedNode` likewise never picks a node in
+   * reconnect backoff while another can connect.
+   * @private
+   * @returns {string[]}
+   */
+  discoveryOrder() {
+    const nodeIds = shuffle(keys(this.brokers))
+    const states = this.setupStates
+    if (!states) return nodeIds
+    const now = states.now()
+    const wait = new Map(
+      nodeIds.map((nodeId) => {
+        const address = this.brokers[nodeId].connectionPool?.brokerAddress
+        return [nodeId, address ? states.state(address, now).waitMs : 0]
+      })
+    )
+    return nodeIds.sort((a, b) => wait.get(a) - wait.get(b))
+  }
+
+  /**
+   * One attempt of `discoverOnce` over the ordinary table: tries the brokers in `discoveryOrder` and
    * resolves with the first that connects. A broker that fails to connect is logged and skipped,
    * whatever the failure, except one that `stopsThePass`: a rejected credential or a failed token
    * provider is this client's, and `REBOOTSTRAP_REQUIRED` is the whole client's, not one broker's,
@@ -1185,7 +1209,7 @@ module.exports = class BrokerPool {
       ...(preDialCancel ? { preDialCancel } : null),
     }
     const pass = {
-      nodeIds: shuffle(keys(this.brokers)),
+      nodeIds: this.discoveryOrder(),
       recoveries: this.recoveries,
       publications: this.metadataPublications,
     }
