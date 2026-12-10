@@ -26,6 +26,7 @@ const {
   WORKER_TOKEN,
   compactRuns,
   controlManifest,
+  describeError,
   labelOf,
   logInputs,
   recordId,
@@ -2525,10 +2526,34 @@ describe('telemetry profile worker', () => {
     const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
     const { worker, ordinary } = make({ current, tap })
     await expect(worker.retire({ tick: 0 })).rejects.toThrow(
-      'no telemetry stream on a listed broker within 4000 ms'
+      'no telemetry stream on a listed broker within 4000 ms: the one open telemetry socket (2) has no accepted Get or Push'
     )
     expect(ordinary.core).not.toHaveBeenCalled()
     expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('says that no Metadata was read when a core request of an idle lifecycle read none', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: no Metadata answer has been read'
+    )
+    expect(ordinary.core).toHaveBeenCalledTimes(1)
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('fits every wait of the retire stage inside its budget, so the inner step names the failure', async () => {
+    const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
+    const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
+    const tap = { retire: () => fault, telemetry: () => [{ segment: current.id, ordinal: 3 }] }
+    const { worker } = make({ current, tap })
+    let now = 0
+    worker.clock = { now: () => (now += 2000) }
+    const error = await worker.retire({ tick: 3 }).catch((e) => e)
+    expect(error.message).toMatch(/^producer: no core request beside the fault within \d+ ms$/)
+    expect(Number(/within (\d+) ms/.exec(error.message)[1])).toBeLessThan(8000)
   })
 
   test.each([new Error('core failed'), undefined, null, false, 0])(
@@ -2820,6 +2845,38 @@ describe('telemetry profile worker', () => {
     await expect(
       new TelemetryWorkerProcess({ kind: 'admin', soak: {}, proc: {}, env }).run()
     ).rejects.toThrow('needs its parent channel')
+  })
+})
+
+describe('telemetry failure descriptions', () => {
+  test('names the inner errors and causes of a nested aggregate in order', () => {
+    const inner = new AggregateError(
+      [new Error('first real cause'), new TypeError('second')],
+      'Telemetry cleanup failed'
+    )
+    const outer = new AggregateError(
+      [inner, new Error('late', { cause: new RangeError('why late') })],
+      'Telemetry churn failed'
+    )
+    expect(describeError(outer)).toBe(
+      'Telemetry churn failed; AggregateError: Telemetry cleanup failed; Error: first real cause; ' +
+        'TypeError: second; Error: late; RangeError: why late'
+    )
+  })
+
+  test('gives a plain error its message alone and bounds the fan-out, the depth and a message', () => {
+    expect(describeError(new Error('boom'))).toBe('boom')
+    expect(describeError(undefined)).toBe('undefined')
+    const wide = new AggregateError(
+      Array.from({ length: 40 }, (_, i) => new Error(`e${i}`)),
+      'wide'
+    )
+    expect(describeError(wide).split('; ')).toHaveLength(16)
+    const long = new AggregateError([new Error('x'.repeat(5000))], 'long')
+    expect(describeError(long)).toBe(`long; Error: ${'x'.repeat(1024)}`)
+    const loop = new Error('loop')
+    loop.cause = loop
+    expect(describeError(loop).split('; ')).toHaveLength(5)
   })
 })
 

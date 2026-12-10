@@ -28,7 +28,7 @@ const {
   TelemetryWireObserver,
   OBSERVER_LIMITS,
   checkedResource,
-  listedTelemetry,
+  judgeListedTelemetry,
   readExports,
   readMetadata,
 } = require('../../testHelpers/telemetryFixtures')
@@ -92,6 +92,8 @@ const KILL_JOIN_MS = 5000
  */
 const RESULT_RESERVE_MS = 50000
 const STAGE_MS = Object.freeze({ lifecycle: 12000, retire: 8000, confirm: 10000 })
+/** Kept back from a stage budget for the command and its reply to cross the process boundary. */
+const STAGE_RESERVE_MS = 500
 const DECODER_SLOTS = 4
 const DECODE_BUDGET_MS = 6000
 const MESSAGE_BYTES = 8 * 1024 * 1024
@@ -318,6 +320,32 @@ const within = async (work, ms, label) => {
   } finally {
     clearTimeout(timer)
   }
+}
+
+/**
+ * Names an error together with the errors inside it, so a failure record shows the first real
+ * cause of an `AggregateError` and not only its headline. Failure paths only.
+ * @param {*} error the thrown value
+ * @returns {string} the error's message, which is all a plain error gives, then `Name: message` of
+ *   each nested `errors` entry and `cause` in order, joined by `; `; nesting is cut at depth 4,
+ *   nested entries at 16 and each nested message at 1024 characters
+ */
+const describeError = (error) => {
+  const parts = [String(error?.message ?? error)]
+  const visit = (value, depth) => {
+    if (depth > 4) return
+    const inner = [...(Array.isArray(value?.errors) ? value.errors : [])]
+    if (value?.cause != null) inner.push(value.cause)
+    for (const entry of inner) {
+      if (parts.length >= 16) return
+      parts.push(
+        `${entry?.name ?? typeof entry}: ${String(entry?.message ?? entry).slice(0, 1024)}`
+      )
+      visit(entry, depth + 1)
+    }
+  }
+  visit(error, 1)
+  return parts.join('; ')
 }
 
 /**
@@ -2711,7 +2739,7 @@ class TelemetryProcesses {
       stdoutTail: worker.stdout,
       lastMessage: worker.lastMessage,
       messages: Object.fromEntries(worker.counts),
-      error: worker.error && { name: worker.error.name, message: worker.error.message },
+      error: worker.error && { name: worker.error.name, message: describeError(worker.error) },
       disconnectedAt: worker.disconnectedAt,
       exitedAt: worker.exitedAt,
       unhandled: worker.messages.filter((m) => m.type === 'unhandled').length,
@@ -2917,14 +2945,16 @@ class TelemetryWorker {
   /**
    * Polls a lookup until it returns a truthy value.
    * @param {string} label what is awaited @param {number} ms bound @param {function():*} lookup
+   * @param {function():string} [why] which condition still fails, appended to the timeout message
    * @returns {Promise<*>} the truthy result @throws {Error} when the bound passes first
    */
-  async find(label, ms, lookup) {
+  async find(label, ms, lookup, why) {
     const deadline = this.clock.now() + ms
     for (;;) {
       const found = lookup()
       if (found) return found
-      if (this.clock.now() > deadline) throw new Error(`${this.kind}: no ${label} within ${ms} ms`)
+      if (this.clock.now() > deadline)
+        throw new Error(`${this.kind}: no ${label} within ${ms} ms${why ? `: ${why()}` : ''}`)
       await this.sleep(50)
     }
   }
@@ -3105,50 +3135,67 @@ class TelemetryWorker {
   /**
    * Waits until telemetry runs on the socket it keeps after this lifecycle read Metadata, so a
    * fault never lands on a bootstrap-address socket telemetry is about to leave. A lifecycle that
-   * has read no Metadata first sends one core request: an idle producer reads none on its own.
+   * has read no Metadata first sends one core request: `connect()` reads none and a closed
+   * lifecycle drops the metadata cache, so the first core request of a reopened producer or admin
+   * reads it. A failed wait names the condition that still failed.
    * @param {object} segment the selected segment
+   * @param {function():number} left milliseconds left in the caller's stage budget
    * @returns {Promise<object>} the one open telemetry socket record
-   * @throws {Error} a failed core request, or no established stream within `LISTED_MS`
+   * @throws {Error} a failed or late core request, or no established stream within `LISTED_MS` or
+   *   the stage budget
    */
-  async establish(segment) {
+  async establish(segment, left) {
     if (!readMetadata(segment.observer.readTranscript()))
-      await this.target(() => this.ordinary.core(this.coreN++))
-    return this.find('telemetry stream on a listed broker', LISTED_MS, () =>
-      listedTelemetry(
+      await within(
+        () => this.target(() => this.ordinary.core(this.coreN++)),
+        left(),
+        `The ${this.kind} core request before the telemetry wait`
+      )
+    const judge = () =>
+      judgeListedTelemetry(
         segment.observer.readTranscript(),
         this.tap.telemetry().filter((r) => r.segment === segment.id),
         this.uuid
       )
+    return this.find(
+      'telemetry stream on a listed broker',
+      Math.min(LISTED_MS, left()),
+      () => judge().socket,
+      () => judge().waiting
     )
   }
 
   /**
    * Faults the one captured telemetry socket while ordinary work continues, and proves the
    * replacement Get on a new socket of the same lifecycle. The fault is armed only on an
-   * established listed stream (`establish`).
+   * established listed stream (`establish`). Every inner wait shares the stage budget
+   * `STAGE_MS.retire`, so a slow run fails with the inner error that names its step before the
+   * parent gives up on the stage.
    * @param {{tick:number}} command the stage command
    * @returns {Promise<object>} the facts of the stage
    * @throws {Error} without an established telemetry socket, a failed core operation or no
    *   replacement Get
    */
   async retire(command) {
+    const deadline = this.clock.now() + STAGE_MS.retire - STAGE_RESERVE_MS
+    const left = () => Math.max(0, deadline - this.clock.now())
     const segment = this.segments.current()
-    await this.establish(segment)
+    await this.establish(segment, left)
     const after = segment.observer.checkpoint()
     const fault = this.tap.retire()
     const working = this.target(() => this.ordinary.core(this.coreN++)).then(
       () => ({ status: 'fulfilled' }),
       (reason) => ({ status: 'rejected', reason })
     )
-    const faultedAt = await within(fault.hit, 8000, `The ${this.kind} telemetry fault`)
-    const coreResult = await working
+    const faultedAt = await within(fault.hit, left(), `The ${this.kind} telemetry fault`)
+    const coreResult = await within(working, left(), `The ${this.kind} core request`)
     if (coreResult.status === 'rejected') throw coreResult.reason
-    const core = await this.find('core request beside the fault', 8000, () =>
+    const core = await this.find('core request beside the fault', left(), () =>
       segment.observer
         .normalRequests({ after })
         .find((r) => r.writeAt >= fault.declaredAt && r.response?.responseAt !== undefined)
     )
-    const get = await this.find('replacement Get after the retirement', 12000, () =>
+    const get = await this.find('replacement Get after the retirement', left(), () =>
       TelemetryProofs.gets(segment.observer.readTranscript({ after }), this.uuid).find(
         (r) => r.socketId !== fault.ordinal
       )
@@ -4336,8 +4383,8 @@ class TelemetryChurn {
    */
   judge(results, shutdown, timeline, schedule) {
     const { warmupMs, measureMs, cleanupMs: cleanupBound, caseMs } = this.limits
-    const violations = this.failed ? [String(this.cause?.message ?? this.cause)] : []
-    violations.push(...shutdown.errors.map((error) => String(error?.message ?? error)))
+    const violations = this.failed ? [describeError(this.cause)] : []
+    violations.push(...shutdown.errors.map(describeError))
     const workers = []
     for (const kind of KINDS) {
       const messages = this.processes.workers.get(kind)?.messages ?? []
@@ -5032,12 +5079,9 @@ class TelemetryWorkerProcess {
           native: { journal: journal.summary(), sampler: sampler.summary() },
           failures: causes.map((cause) => ({
             name: cause?.name ?? typeof cause,
-            message: String(cause?.message ?? cause).slice(0, 2048),
+            message: describeError(cause).slice(0, 2048),
           })),
-          message: causes
-            .map((c) => String(c?.message ?? c))
-            .join('; ')
-            .slice(0, 2048),
+          message: causes.map(describeError).join('; ').slice(0, 2048),
         },
         { flush: true }
       )
@@ -5097,6 +5141,7 @@ module.exports = {
   checkLog,
   compactRuns,
   controlManifest,
+  describeError,
   runCatalogue,
   hostContext,
   indexOf,

@@ -6,6 +6,7 @@ const os = require('os')
 const path = require('path')
 const {
   canonicalUuid,
+  judgeListedTelemetry,
   listedTelemetry,
   readCreatedTopicConfig,
   readMetadata,
@@ -4910,10 +4911,56 @@ describe('listed telemetry stream', () => {
       [connect(1, 3, 1), get(2, 3), metadata(3, 25)],
       [listed],
     ],
+    [
+      'a Push written before the Metadata answer but answered after it',
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        push(3, 3, { writeAt: 5, response: { errorCode: 0, responseAt: 15 } }),
+      ],
+      [listed],
+    ],
+    [
+      'an unanswered Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { response: undefined })],
+      [listed],
+    ],
+    [
+      'a Get answered for another client',
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        get(3, 3, {
+          response: { errorCode: 0, uuid: canonicalUuid('AAAAAAAAAAAAAAAAAAAAAA'), responseAt: 31 },
+        }),
+      ],
+      [listed],
+    ],
     ['the bootstrap socket still open beside it', established, [{ ordinal: 2 }, listed]],
     ['no open telemetry socket', established, []],
   ])('refuses %s', (_name, records, open) => {
     expect(listedTelemetry(records, open, ID)).toBeUndefined()
+  })
+
+  test.each([
+    ['no Metadata answer', [connect(2, 3, 11), push(3, 3)], [listed], /no Metadata answer/],
+    ['no open telemetry socket', established, [], /0 open telemetry sockets/],
+    [
+      'two open telemetry sockets',
+      established,
+      [{ ordinal: 2 }, listed],
+      /2 open telemetry sockets/,
+    ],
+    [
+      'an open socket without an exchange after the answer',
+      [metadata(1, 10), connect(2, 3, 11)],
+      [listed],
+      /telemetry socket \(3\) has no accepted Get or Push/,
+    ],
+  ])('names the failing condition for %s', (_name, records, open, reason) => {
+    expect(judgeListedTelemetry(records, open, ID)).toEqual({
+      waiting: expect.stringMatching(reason),
+    })
   })
 
   test('reads no Metadata from a transcript without an answered Metadata request', () => {

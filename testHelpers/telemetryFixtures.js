@@ -2085,30 +2085,43 @@ const verifyMetricWindows = ({ kind, samples, requests, connects, delta }) => {
 }
 
 /**
+ * The observer does not parse Metadata, so any answered Metadata request counts. That equals "an
+ * answer that lists brokers", which the product acts on, because a Metadata response always
+ * carries the broker list (`Brokers` is non-nullable in every version).
+ * @param {object[]} records one observer transcript
+ * @returns {object|undefined} the first answered Metadata request on any of the client's sockets
+ */
+const firstMetadataAnswer = (records) =>
+  records.find((r) => r.type === 'request' && r.apiKey === 3 && r.response)
+
+/**
  * @param {object[]} records one observer transcript
  * @returns {boolean} whether the client has read a Metadata answer on any of its sockets
  */
-const readMetadata = (records) =>
-  records.some((r) => r.type === 'request' && r.apiKey === 3 && r.response)
+const readMetadata = (records) => Boolean(firstMetadataAnswer(records))
 
 /**
- * The telemetry socket a client keeps once it has read Metadata. Telemetry starts on the bootstrap
- * address and, when the client processes the first Metadata answer that lists brokers, closes a
- * socket it no longer uses at once and reopens on a listed broker. The stream is established when
- * the one open telemetry socket carried a successful exchange written after that answer: an
- * accepted nonempty Push, or a successful Get (an empty subscription sends no Push). Its own answer
- * comes a round trip later, so a socket telemetry was leaving is closed by then.
+ * Judges the telemetry socket a client keeps once it has read Metadata. Telemetry starts on the
+ * bootstrap address and, when the client processes the first Metadata answer, closes a socket it no
+ * longer uses at once and reopens on a listed broker. The stream is established when the one open
+ * telemetry socket carried a successful exchange written after that answer: an accepted nonempty
+ * Push, or a successful Get (an empty subscription sends no Push). Its own answer comes a round
+ * trip later, so a socket telemetry was leaving is closed by then.
  * @param {object[]} records the client's observer transcript
  * @param {{ordinal:number}[]} open the open sockets classified as telemetry by a 71/72 frame;
  *   `ordinal` is the observer socket id
  * @param {string} uuid the client instance ID
- * @returns {object|undefined} the one open socket when established
+ * @returns {{socket: object}|{waiting: string}} the one open socket when established, else which
+ *   condition still fails
  */
-const listedTelemetry = (records, open, uuid) => {
-  if (open.length !== 1) return undefined
+const judgeListedTelemetry = (records, open, uuid) => {
+  const metadata = firstMetadataAnswer(records)
+  if (!metadata) return { waiting: 'no Metadata answer has been read' }
+  if (open.length !== 1)
+    return {
+      waiting: `${open.length} open telemetry sockets, expected one (telemetry has not left a socket, or has sent nothing on a new one)`,
+    }
   const [socket] = open
-  const metadata = records.find((r) => r.type === 'request' && r.apiKey === 3 && r.response)
-  if (!metadata) return undefined
   const wanted = canonicalUuid(uuid)
   const carried = records.some(
     (r) =>
@@ -2120,12 +2133,25 @@ const listedTelemetry = (records, open, uuid) => {
       ((r.apiKey === 71 && r.response.uuid === wanted) ||
         (r.apiKey === 72 && !r.terminating && r.metricsBytes > 0))
   )
-  return carried ? socket : undefined
+  return carried
+    ? { socket }
+    : {
+        waiting: `the one open telemetry socket (${socket.ordinal}) has no accepted Get or Push written and answered after the Metadata answer`,
+      }
 }
+
+/**
+ * @param {object[]} records the client's observer transcript @param {{ordinal:number}[]} open the
+ *   open telemetry sockets @param {string} uuid the client instance ID
+ * @returns {object|undefined} the one open socket when the stream is established (see
+ *   `judgeListedTelemetry`)
+ */
+const listedTelemetry = (records, open, uuid) => judgeListedTelemetry(records, open, uuid).socket
 
 module.exports = {
   readCreatedTopicConfig,
   canonicalUuid,
+  judgeListedTelemetry,
   listedTelemetry,
   readMetadata,
   checkedResource,

@@ -29133,8 +29133,19 @@
         "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream keeps a socket dialed before the Metadata answer that telemetry still pushes on after it",
         "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses a bootstrap-address socket whose accepted Push was written before the Metadata answer",
         "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses the bootstrap socket still open beside it",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses a Push written before the Metadata answer but answered after it",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses an unanswered Push",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses a Get answered for another client",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream names the failing condition for no Metadata answer",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream names the failing condition for no open telemetry socket",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream names the failing condition for two open telemetry sockets",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream names the failing condition for an open socket without an exchange after the answer",
         "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker arms the fault of an idle lifecycle only after a core request moved telemetry to a listed broker",
-        "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker never arms a fault on a bootstrap-address socket telemetry has not left"
+        "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker never arms a fault on a bootstrap-address socket telemetry has not left",
+        "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker says that no Metadata was read when a core request of an idle lifecycle read none",
+        "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker fits every wait of the retire stage inside its budget, so the inner step names the failure",
+        "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry failure descriptions names the inner errors and causes of a nested aggregate in order",
+        "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry failure descriptions gives a plain error its message alone and bounds the fan-out, the depth and a message"
       ],
       "capMinutes": 85,
       "allowedSkips": [
