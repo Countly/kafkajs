@@ -38,6 +38,10 @@ module.exports = class RequestQueue extends EventEmitter {
    *   from the queue's own dispatch timer threw (the write, or an observer of it); the owner ends
    *   the transport (the connection fails its generation). Whatever the owner leaves unsettled is
    *   then rejected with the same error.
+   * @param {((callback: () => void) => () => void)|null} [options.whenDrained] Calls `callback` once
+   *   the socket written to has room again (`'drain'`) and returns what removes that listener.
+   *   With it, a write that returns `false` closes the queue's gate until then; without it, write
+   *   results are ignored.
    */
   constructor({
     instrumentationEmitter = null,
@@ -50,6 +54,7 @@ module.exports = class RequestQueue extends EventEmitter {
     isConnected = () => true,
     onRequestTimeout = () => {},
     onDispatchFailure = () => {},
+    whenDrained = null,
   }) {
     super()
     this.instrumentationEmitter = instrumentationEmitter
@@ -62,6 +67,14 @@ module.exports = class RequestQueue extends EventEmitter {
     this.isConnected = isConnected
     this.onRequestTimeout = onRequestTimeout
     this.onDispatchFailure = onDispatchFailure
+    this.whenDrained = whenDrained
+
+    /**
+     * The write the socket did not take at once, while the gate is closed: nothing more is written
+     * until the socket drains or the wait ends with its request. At most one exists.
+     * @type {{ socketRequest: SocketRequest, remove: (() => void)|null }|null}
+     */
+    this.drainWait = null
     this.afterTimeout = (socketRequest) => {
       this.onRequestTimeout(socketRequest)
       this.emitQueueState()
@@ -256,10 +269,14 @@ module.exports = class RequestQueue extends EventEmitter {
           throw new KafkaJSInvariantViolation('Correlation id already exists')
         }
         this.inflight.set(correlationId, socketRequest)
-        sendRequest()
+        return sendRequest()
       },
       timeout: () => {
         this.inflight.delete(correlationId)
+        if (this.drainWait?.socketRequest === socketRequest) {
+          this.clearDrainWait()
+          this.scheduleCheckPendingRequests()
+        }
       },
       afterTimeout: this.afterTimeout,
     })
@@ -369,6 +386,9 @@ module.exports = class RequestQueue extends EventEmitter {
    * normal outermost release, any suppressed `requestQueueEmpty` notification (such as a
    * synchronous `rejectAll` inside `sendRequest`) is discharged once the queue is idle.
    *
+   * A write that returns `false` closes the gate until the socket drains (see `awaitDrain`); a
+   * request that expects no answer then completes at the drain, not here.
+   *
    * @param {SocketRequest} socketRequest captured pending request
    * @param {{ queued?: boolean }} [options]
    * @returns {void}
@@ -409,8 +429,9 @@ module.exports = class RequestQueue extends EventEmitter {
         }
       }
 
+      let written
       try {
-        socketRequest.send()
+        written = socketRequest.send()
       } catch (error) {
         if (this.inflight.get(socketRequest.correlationId) === socketRequest) {
           this.inflight.delete(socketRequest.correlationId)
@@ -437,7 +458,9 @@ module.exports = class RequestQueue extends EventEmitter {
         }
       }
 
+      const waiting = written === false && this.awaitDrain(socketRequest)
       if (
+        !waiting &&
         !socketRequest.expectResponse &&
         this.inflight.get(socketRequest.correlationId) === socketRequest
       ) {
@@ -466,6 +489,92 @@ module.exports = class RequestQueue extends EventEmitter {
       if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
         this.scheduleEmptyHandoff()
       }
+    }
+  }
+
+  /**
+   * Closes the gate after a write the socket did not take at once: nothing more is written until
+   * it drains, whatever `maxInFlightRequests` allows. A request that expects no answer stays in
+   * flight until then, so the request timeout applies to it. The listener belongs to the queue:
+   * the wait's end removes it, and its timer-free registration does not inherit the requesting
+   * invocation's lifetime.
+   * @private
+   * @param {SocketRequest} socketRequest the request whose write returned `false`
+   * @returns {boolean} whether the gate closed: false without `whenDrained`, or when registering
+   *   the listener threw, which is reported
+   */
+  awaitDrain(socketRequest) {
+    if (this.whenDrained === null) return false
+    const wait = { socketRequest, remove: null }
+    this.drainWait = wait
+    try {
+      wait.remove = sharedSetup(() => this.whenDrained(() => this.drained(wait)))
+    } catch (error) {
+      if (this.drainWait === wait) this.drainWait = null
+      this.reportObserverFailure(error)
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Opens the gate once the socket drained, as `fulfillRequest` frees a slot: sends what waited,
+   * then completes the waiting request if it expects no answer. That request is counted in
+   * `settlingCount` until it has completed, so no observer hears the queue is empty first. It runs
+   * from the socket's event, so nothing escapes: a failing observer of the completion is reported,
+   * and a failed send ends the transport (`dispatchFailed`). A drain for a wait already ended does
+   * nothing.
+   * @private
+   * @param {{ socketRequest: SocketRequest, remove: (() => void)|null }} wait
+   * @returns {void}
+   */
+  drained(wait) {
+    if (this.drainWait !== wait) return
+    this.drainWait = null
+    const { socketRequest } = wait
+    const completes =
+      !socketRequest.expectResponse &&
+      this.inflight.get(socketRequest.correlationId) === socketRequest
+    if (completes) {
+      this.inflight.delete(socketRequest.correlationId)
+      this.settlingCount += 1
+    }
+
+    try {
+      try {
+        this.checkPendingRequests()
+      } finally {
+        if (completes) {
+          this.lastActivityAt = Date.now()
+          try {
+            socketRequest.completed({ size: 0, payload: null })
+          } catch (error) {
+            this.reportObserverFailure(error)
+          } finally {
+            this.settlingCount -= 1
+          }
+        }
+      }
+    } catch (error) {
+      this.dispatchFailed(error)
+      return
+    }
+    this.emitQueueState()
+  }
+
+  /**
+   * Ends the drain wait, if any, and removes its listener; a failing removal is reported.
+   * @private
+   * @returns {void}
+   */
+  clearDrainWait() {
+    const wait = this.drainWait
+    if (wait === null) return
+    this.drainWait = null
+    try {
+      wait.remove?.()
+    } catch (error) {
+      this.reportObserverFailure(error)
     }
   }
 
@@ -573,7 +682,8 @@ module.exports = class RequestQueue extends EventEmitter {
    * Rejects every in-flight and pending request, in send order, with `error`, after the queue was
    * emptied. Rejections do not emit queue instrumentation or drain events directly, though a
    * throwing rejection callback is caught and reported to the logger via `reportObserverFailure`
-   * before remaining entries finish settling. Throttle timer cleanup runs in `finally`.
+   * before remaining entries finish settling. Throttle timer cleanup runs in `finally`. A drain
+   * wait ends first and its listener is removed, so a later drain changes nothing.
    * @public
    * @param {Error} error
    */
@@ -581,6 +691,7 @@ module.exports = class RequestQueue extends EventEmitter {
     const requests = [...this.inflight.values(), ...this.pending]
     this.pending = []
     this.inflight.clear()
+    this.clearDrainWait()
 
     this.settleDetachedRequests(requests, error)
   }
@@ -790,8 +901,13 @@ module.exports = class RequestQueue extends EventEmitter {
     this.throttleCheckTimeoutId = null
   }
 
+  /**
+   * @returns {boolean} whether a request may be written now: the socket is not waiting to drain,
+   *   a slot is free and no throttle is in effect
+   */
   canSendSocketRequestImmediately() {
     const shouldEnqueue =
+      this.drainWait !== null ||
       (this.maxInFlightRequests != null && this.inflight.size >= this.maxInFlightRequests) ||
       this.throttledUntil > Date.now()
 
@@ -872,12 +988,14 @@ module.exports = class RequestQueue extends EventEmitter {
    * Reconciles upstream PRs #1755, #1768, #1667 and #1572 with Countly's production patch:
    * an idle, unthrottled queue schedules nothing (#1704/#1556 busy loop) and the delay is
    * always non-negative (#1751 TimeoutNegativeWarning on Node >= 24). The timer belongs to
-   * the queue and must not inherit the requesting invocation's lifetime.
+   * the queue and must not inherit the requesting invocation's lifetime. Nothing is scheduled
+   * while the socket is waiting to drain: the drain checks again.
+   * @returns {void}
    */
   scheduleCheckPendingRequests() {
     // If there is already something scheduled we assume that it will be fine, and potentially
     // fix up a new timeout if needed at that time.
-    if (this.throttleCheckTimeoutId) {
+    if (this.throttleCheckTimeoutId || this.drainWait !== null) {
       return
     }
 

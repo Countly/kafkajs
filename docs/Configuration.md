@@ -458,12 +458,12 @@ An idempotent producer - the default - allows at most 5. A producer that did not
 
 ## Queued requests and memory
 
-Each broker connection keeps a queue of requests that wait to be written. The queue has no size limit. A request waits there while the connection has `maxInFlightRequests` requests in flight, and while a broker throttle asks the client to hold back. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
+Each broker connection keeps a queue of requests that wait to be written. The queue has no size limit. A request waits there while the connection has `maxInFlightRequests` requests in flight, while a broker throttle asks the client to hold back, and, whatever `maxInFlightRequests` says, while the socket is full: after a write the socket did not fully take, nothing more is written on that connection until it drains. So a broker that stops reading holds at most the socket's high-water mark plus one request in the socket's buffer. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
 
 | Setting | What it bounds | What it does not bound |
 |---|---|---|
 | `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
-| `maxInFlightRequests` | How many written requests wait for an answer on one connection. | How many requests wait to be written, or how many bytes they hold. |
+| `maxInFlightRequests` | How many written requests wait for an answer on one connection. A full socket also holds requests back, whatever this limit. | How many requests wait to be written, or how many bytes they hold. |
 
 With `enforceRequestTimeout: false`, a written request is not timed out either.
 
