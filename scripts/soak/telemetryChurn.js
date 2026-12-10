@@ -28,7 +28,9 @@ const {
   TelemetryWireObserver,
   OBSERVER_LIMITS,
   checkedResource,
+  listedTelemetry,
   readExports,
+  readMetadata,
 } = require('../../testHelpers/telemetryFixtures')
 const { pollUntil } = require('../../src/producer/__tests__/fixtures/bounded')
 const { setShareGroupConfigs, resetShareGroupConfigs } = require('../../testHelpers/shareFixtures')
@@ -102,6 +104,7 @@ const INITIAL_SELECTION = SUBSCRIPTIONS[2]
 const CUSTOM_PREFIX = SUBSCRIPTIONS[0]
 const PUSH_INTERVAL_MS = 1000
 const TICK_PROOF_MS = 5000
+const LISTED_MS = 4000
 const MIB = 1048576
 const ROOT = path.resolve(__dirname, '../..')
 /** Native compression rows one worker journals: one per Push of a 360 s run at 1 s, with room. */
@@ -3100,14 +3103,37 @@ class TelemetryWorker {
   }
 
   /**
+   * Waits until telemetry runs on the socket it keeps after this lifecycle read Metadata, so a
+   * fault never lands on a bootstrap-address socket telemetry is about to leave. A lifecycle that
+   * has read no Metadata first sends one core request: an idle producer reads none on its own.
+   * @param {object} segment the selected segment
+   * @returns {Promise<object>} the one open telemetry socket record
+   * @throws {Error} a failed core request, or no established stream within `LISTED_MS`
+   */
+  async establish(segment) {
+    if (!readMetadata(segment.observer.readTranscript()))
+      await this.target(() => this.ordinary.core(this.coreN++))
+    return this.find('telemetry stream on a listed broker', LISTED_MS, () =>
+      listedTelemetry(
+        segment.observer.readTranscript(),
+        this.tap.telemetry().filter((r) => r.segment === segment.id),
+        this.uuid
+      )
+    )
+  }
+
+  /**
    * Faults the one captured telemetry socket while ordinary work continues, and proves the
-   * replacement Get on a new socket of the same lifecycle.
+   * replacement Get on a new socket of the same lifecycle. The fault is armed only on an
+   * established listed stream (`establish`).
    * @param {{tick:number}} command the stage command
    * @returns {Promise<object>} the facts of the stage
-   * @throws {Error} without an open telemetry socket, a failed core operation or no replacement Get
+   * @throws {Error} without an established telemetry socket, a failed core operation or no
+   *   replacement Get
    */
   async retire(command) {
     const segment = this.segments.current()
+    await this.establish(segment)
     const after = segment.observer.checkpoint()
     const fault = this.tap.retire()
     const working = this.target(() => this.ordinary.core(this.coreN++)).then(
