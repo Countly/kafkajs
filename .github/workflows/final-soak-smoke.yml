@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         timeout-minutes: 2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 2
         with:
           node-version: ${{ inputs.node || '26' }}
