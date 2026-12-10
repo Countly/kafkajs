@@ -43,7 +43,7 @@ class SocketOwners {
   }
 
   /**
-   * Records only the first connect, with at most eight repository frames and no socket reference.
+   * Records only the first connect, with at most sixteen repository frames and no socket reference.
    * @param {import('net').Socket} socket Connecting TCP or TLS client.
    * @param {Function} connect Hook frame to omit from the creation stack.
    * @returns {void}
@@ -60,7 +60,8 @@ class SocketOwners {
       stack: trace.stack
         .split('\n')
         .filter((frame) => frame.includes(root) && !frame.includes('node_modules'))
-        .slice(0, 8)
+        // The first eight are network frames; the rest name the client and test that connected.
+        .slice(0, 16)
         .map((frame) => frame.trim().replace(root, '')),
     })
   }
@@ -76,16 +77,41 @@ class SocketOwners {
       `; socket owners JEST_WORKER_ID=${workerProcess.env.JEST_WORKER_ID ?? 'unknown'} pid=${workerProcess.pid} testFiles=${JSON.stringify(files)}`,
     ]
     for (const socket of workerProcess._getActiveHandles()) {
-      if (!(socket instanceof net.Socket)) continue
-      const owner = this.owners.get(socket)
-      const identity = owner
-        ? `file=${JSON.stringify(owner.file ? path.relative(root, owner.file) : null)} test=${JSON.stringify(owner.test ?? null)} time=${owner.time} stack=${JSON.stringify(owner.stack)}`
-        : 'unregistered'
-      lines.push(
-        `socket local=${socket.localAddress ?? '-'}:${socket.localPort ?? '-'} remote=${socket.remoteAddress ?? '-'}:${socket.remotePort ?? '-'} destroyed=${socket.destroyed} readyState=${socket.readyState} ${identity}`
-      )
+      if (socket instanceof net.Socket) lines.push(this.line(socket))
     }
     return lines.join('\n')
+  }
+
+  /**
+   * Destroys every client socket the given file connected that is not already destroyed, so the
+   * next file of this worker never counts it as its own resource.
+   * @param {string} file Jest test path of the file that is ending.
+   * @returns {string[]} one `describe` line per socket that was still live, taken before destroying
+   */
+  closeLeftovers(file) {
+    const left = workerProcess
+      ._getActiveHandles()
+      .filter(
+        (socket) =>
+          socket instanceof net.Socket &&
+          !socket.destroyed &&
+          this.owners.get(socket)?.file === file
+      )
+    const lines = left.map((socket) => this.line(socket))
+    for (const socket of left) socket.destroy()
+    return lines
+  }
+
+  /**
+   * @param {import('net').Socket} socket Live socket.
+   * @returns {string} Its endpoints, state and recorded owner, or `unregistered`.
+   */
+  line(socket) {
+    const owner = this.owners.get(socket)
+    const identity = owner
+      ? `file=${JSON.stringify(owner.file ? path.relative(root, owner.file) : null)} test=${JSON.stringify(owner.test ?? null)} time=${owner.time} stack=${JSON.stringify(owner.stack)}`
+      : 'unregistered'
+    return `socket local=${socket.localAddress ?? '-'}:${socket.localPort ?? '-'} remote=${socket.remoteAddress ?? '-'}:${socket.remotePort ?? '-'} destroyed=${socket.destroyed} readyState=${socket.readyState} ${identity}`
   }
 }
 
