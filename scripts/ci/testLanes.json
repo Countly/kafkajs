@@ -110,7 +110,8 @@
   ],
   "heavy": [
     "scripts/soak/__tests__/finalSoakRehearsal.spec.js",
-    "scripts/soak/__tests__/originalSharePriming.spec.js"
+    "scripts/soak/__tests__/originalSharePriming.spec.js",
+    "src/network/__tests__/stalledSocket.spec.js"
   ],
   "workflowOnly": ["scripts/e2e/telemetry/__tests__/retainedSettlement.spec.js"],
   "unitOnly": [

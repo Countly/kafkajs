@@ -2419,3 +2419,123 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await fixture.accumulator.close()
   })
 })
+
+describe('Producer > the buffer > a socket that does not take an acks 0 request', () => {
+  const { Kafka } = require('../../../../index')
+  const apiKeys = require('../../../protocol/requests/apiKeys')
+  const { TOPIC: SCRIPTED_TOPIC } = require('../../../consumer/__tests__/fixtures/fetchHarness')
+  const {
+    createScriptedCluster,
+    producerScript,
+  } = require('../../../../testHelpers/scriptedCluster')
+
+  // Charge: 1536 (send) + 21 + 64 + 1 (key) + 2 + 1500 (value) + 1 (headers) = 3125 of 4096, so
+  // two such sends cannot be held at once.
+  const MESSAGES = [{ value: 'x'.repeat(1500) }]
+  let cluster, producer, full
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: 0, doNotFake: ['nextTick', 'setImmediate'] })
+  })
+
+  afterEach(async () => {
+    try {
+      full = false
+      for (const socket of cluster?.sockets() ?? []) if (!socket.destroyed) socket.emit('drain')
+      if (producer) {
+        const closing = producer.disconnect({ timeout: 0 })
+        await jest.advanceTimersByTimeAsync(1000)
+        await closing
+      }
+      cluster?.assertClean()
+    } finally {
+      producer = cluster = undefined
+      jest.useRealTimers()
+    }
+  })
+
+  const until = async (predicate) => {
+    for (let i = 0; i < 200 && !predicate(); i += 1) {
+      await jest.advanceTimersByTimeAsync(1)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(predicate()).toBe(true)
+  }
+
+  const produceRequests = () => cluster.requests().filter(({ api }) => api === 'Produce')
+
+  /**
+   * Connects a plain producer with `bufferMemory: 4096` to a broker that never answers a Produce
+   * request, as a broker does not answer one with acks 0. While `full`, every socket answers a
+   * Produce write as not taken.
+   * @param {object} [kafka] Kafka options over the cluster's
+   * @param {object} [options] producer options
+   */
+  const start = async (kafka = {}, options = {}) => {
+    full = true
+    cluster = producerScript(
+      createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
+    )
+    cluster.answer('Produce', () => new Promise(() => {}))
+    const socketFactory = (args) => {
+      const socket = cluster.socketFactory(args)
+      const write = socket.write
+      socket.write = (buffer, ...rest) => {
+        const taken = write(buffer, ...rest)
+        return full && buffer.readInt16BE(4) === apiKeys.Produce ? false : taken
+      }
+      return socket
+    }
+    producer = new Kafka({ ...cluster.kafkaOptions(), socketFactory, ...kafka }).producer({
+      linger: 0,
+      idempotent: false,
+      bufferMemory: 4096,
+      ...options,
+    })
+    const connected = watch(producer.connect())
+    await until(() => connected.state === 'fulfilled')
+  }
+
+  /** Lets every socket take writes again and tells it so. */
+  const drain = () => {
+    full = false
+    for (const socket of cluster.sockets()) if (!socket.destroyed) socket.emit('drain')
+  }
+
+  test('an acks 0 send keeps its bufferMemory until the stalled socket drains', async () => {
+    await start()
+    const first = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
+    await until(() => produceRequests().length === 1)
+    const second = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
+    await jest.advanceTimersByTimeAsync(100)
+    await flushAll()
+
+    expect(first.state).toBe('pending')
+    expect(second.state).toBe('pending')
+    expect(produceRequests()).toHaveLength(1)
+
+    drain()
+    await until(() => second.state !== 'pending')
+    expect(first).toEqual({ state: 'fulfilled', value: [] })
+    expect(second).toEqual({ state: 'fulfilled', value: [] })
+    expect(produceRequests()).toHaveLength(2)
+  })
+
+  test('an acks 0 send that times out waiting for drain fails once with outcome unknown and is not resent', async () => {
+    await start({ requestTimeout: 1000 }, { retry: { initialRetryTime: 10, maxRetryTime: 10 } })
+    const sent = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
+    await until(() => produceRequests().length === 1)
+    expect(sent.state).toBe('pending')
+
+    await jest.advanceTimersByTimeAsync(1200)
+    await until(() => sent.state !== 'pending')
+    await jest.advanceTimersByTimeAsync(100)
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(sent.value.outcome).toBe('unknown')
+    expect(sent.value.cause.name).toBe('KafkaJSRequestTimeoutError')
+    expect(produceRequests()).toHaveLength(1)
+  })
+})
