@@ -1301,7 +1301,9 @@ class DrainLoop {
    * whose deadline passed, then drains every broker that leads a partition whose first queued
    * batch is out of its backoff, a request per drain, until the manager has nothing left for it or
    * the broker holds `MAX_REQUESTS_PER_BROKER` requests. Arming an error state rejects the queued
-   * batches itself, and the manager drains nothing while one is armed.
+   * batches itself, and the manager drains nothing while one is armed. When no producer id is
+   * held after the drains - none yet, or a sequence reclaim gave it up at the epoch ceiling - it
+   * starts acquiring one and passes again once that settles.
    * @returns {Promise<void>}
    */
   async #pass() {
@@ -1318,10 +1320,6 @@ class DrainLoop {
     }
     if (this.#abandonIfNotConnected(manager)) {
       return
-    }
-
-    if (!manager.isInitialized()) {
-      this.#watch(manager.ensureProducerId())
     }
 
     const now = Date.now()
@@ -1372,6 +1370,10 @@ class DrainLoop {
         }
         this.#dispatch(nodeId, drained)
       }
+    }
+
+    if (!manager.isInitialized()) {
+      this.#watch(manager.ensureProducerId())
     }
   }
 
