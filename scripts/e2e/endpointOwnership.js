@@ -289,15 +289,16 @@ class Lane {
 
   /**
    * @param {string} role
-   * @returns {Function} a log creator keeping this lane's last 40 warning and error entries
+   * @returns {Function} a log creator keeping this lane's first 30 and last 10 warning and error
+   *   entries
    */
   logCreator(role) {
     return () =>
-      ({ namespace, label, log: { message, nodeId, broker, error, retryCount } }) => {
+      ({ namespace, label, log: { message, nodeId, broker, error, retryCount, reason } }) => {
         this.log.push(
-          `${label} ${role} ${namespace}: ${message} ${JSON.stringify({ nodeId, broker, error, retryCount })}`
+          `${label} ${role} ${namespace}: ${message} ${JSON.stringify({ nodeId, broker, error, retryCount, reason })}`
         )
-        if (this.log.length > 40) this.log.shift()
+        if (this.log.length > 40) this.log.splice(30, 1)
       }
   }
 
