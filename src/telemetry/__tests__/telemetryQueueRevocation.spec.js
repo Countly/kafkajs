@@ -52,9 +52,15 @@ const fire = ({ clock, timers }) => {
   timer.fn()
 }
 
-/** @returns {number} armed schedule timers, the 30 second watchdog left out */
-const armed = ({ timers }) =>
-  timers.filter(({ cleared, fired, delay }) => !cleared && !fired && delay !== 30000).length
+/** @returns {object[]} armed schedule timers, the 30 second watchdog left out */
+const armedTimers = ({ timers }) =>
+  timers.filter(({ cleared, fired, delay }) => !cleared && !fired && delay !== 30000)
+
+/** @returns {number} how many schedule timers are armed */
+const armed = (manual) => armedTimers(manual).length
+
+/** @returns {object|undefined} the armed schedule timer `fire` would run */
+const next = (manual) => armedTimers(manual)[0]
 
 const TELEMETRY_APIS = ['GetTelemetrySubscriptions', 'PushTelemetry']
 
@@ -329,29 +335,81 @@ describe('Telemetry leaves an endpoint Metadata withdrew', () => {
     expect(built.mock.calls.map(([candidate]) => candidate.port)).toEqual([9092, 9192])
   })
 
-  test('telemetry on the bootstrap address stays there when the first Metadata answer lists brokers', async () => {
+  test('after a move, an abandoned Get runs again at once and a written push runs again only after the push interval', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual, node1 } = env
+    await onNode1(env)
+
+    const heldGet = scripted.holdReply({ api: 'GetTelemetrySubscriptions' })
+    client.resume()
+    fire(manual)
+    await heldGet.executed()
+    node1.port = 9192
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+
+    expect(client.running).toBeNull()
+    expect(armed(manual)).toBe(1)
+    expect(next(manual).delay).toBe(0)
+
+    await cluster.brokerPool.brokers[1].connect()
+    fire(manual)
+    await until(() => client.state === 'READY')
+    const heldPush = scripted.holdReply({ api: 'PushTelemetry' })
+    fire(manual)
+    await heldPush.executed()
+    expect(client.running.written).toBe(true)
+    node1.port = 9092
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+
+    expect(client.running).toBeNull()
+    expect(client.interval()).toBeGreaterThan(0)
+    expect(armed(manual)).toBe(1)
+    expect(next(manual).delay).toBe(client.interval())
+  })
+
+  test('telemetry leaves the bootstrap address on the first Metadata answer that lists brokers, keeps its client instance id and subscription, and stays idle until the application connects a listed broker', async () => {
     env = await start()
     const { scripted, cluster, client, manual, checks, built } = env
     await cluster.connect()
 
-    const hold = scripted.holdReply({ api: 'GetTelemetrySubscriptions' })
     client.resume()
     fire(manual)
-    const getRecord = await hold.executed()
+    await until(() => client.state === 'READY')
     expect(client.candidate).toMatchObject({ nodeId: null, host: 'node0', port: 9092 })
+    const [getRecord] = scripted.requests().filter(({ api }) => api === 'GetTelemetrySubscriptions')
+    const { uuid, subscription } = client
+    expect(subscription).not.toBeNull()
 
     await cluster.brokerPool.refreshMetadata([])
-    await cluster.brokerPool.brokers[1].connect()
     await settle()
 
-    expect(checks).toContainEqual({ nodeId: null, table: 2, result: true })
-    expect(client.candidate).toMatchObject({ nodeId: null, host: 'node0', port: 9092 })
-    expect(scripted.socketOf(0, getRecord.generation).destroyed).toBe(false)
+    expect(checks).toContainEqual({ nodeId: null, table: 2, result: false })
+    expect(client.candidate).toBeNull()
+    expect(client.handle).toBeNull()
+    expect(scripted.socketOf(0, getRecord.generation).destroyed).toBe(true)
+    expect(client.uuid).toBe(uuid)
+    expect(client.subscription).toBe(subscription)
 
-    hold.deliver()
-    await until(() => client.state === 'READY')
-    expect(getRecord.answeredOrder).toBeDefined()
-    expect(built).toHaveBeenCalledTimes(1)
+    fire(manual)
+    await settle()
+    expect(client.state).toBe('DORMANT')
+    expect(armed(manual)).toBe(0)
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => armed(manual) === 1)
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry') === 1)
+
+    expect(env.telemetry()).toEqual([
+      ['GetTelemetrySubscriptions', 0],
+      ['PushTelemetry', 1],
+    ])
+    expect(client.uuid).toBe(uuid)
+    expect(client.subscription).toBe(subscription)
+    expect(built.mock.calls.map(([candidate]) => candidate.nodeId)).toEqual([null, 1])
   })
 
   test('telemetry stays on a listed broker while the broker table is empty', async () => {

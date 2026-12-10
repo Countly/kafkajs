@@ -944,7 +944,8 @@ module.exports = class BrokerPool {
    * - an ordinary broker is connected: the advertisements of the connected ordinary brokers;
    * - else the bootstrap broker is connected: its advertisement alone (node id null), the address
    *   and versions it already negotiated, used only as the address of telemetry's own connection;
-   * - else none: telemetry waits until the application connects a broker.
+   * - else none: telemetry waits until the application connects a broker. Once a Metadata image
+   *   names brokers the bootstrap broker is gone, so telemetry waits for a listed broker.
    *
    * Revisions are issued on pool/generation/node changes and never reused on this owner, so a
    * rebuilt or rotated bootstrap broker is a new endpoint.
@@ -963,15 +964,16 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Whether Metadata still advertises a telemetry candidate's endpoint, read from memory. The
-   * bootstrap address stays usable as telemetry's own address, and while the table is empty (after
-   * a rebootstrap, before the next image) nothing is withdrawn; otherwise the table must still hold
-   * the candidate's node at its host and port.
+   * Whether Metadata still advertises a telemetry candidate's endpoint, read from memory. While the
+   * table is empty (before the first image, or after a rebootstrap before the next) nothing is
+   * withdrawn; otherwise the table must still hold the candidate's node at its host and port, so
+   * the bootstrap address (node id null) is withdrawn by the first image that names brokers.
    * @param {{ nodeId: number|null, host: string, port: number }} candidate
    * @returns {boolean} false once a Metadata image or hint moved or removed that node
    */
   telemetryAdvertised({ nodeId, host, port }) {
-    if (nodeId === null || keys(this.brokers).length === 0) return true
+    if (keys(this.brokers).length === 0) return true
+    if (nodeId === null) return false
     const pool = this.brokers[nodeId]?.connectionPool
     return pool?.host === host && pool?.port === port
   }

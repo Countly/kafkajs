@@ -152,8 +152,12 @@ request on any application connection. It picks from the current connected broke
 advertisements, or, while only the bootstrap connection is up, from that connection's
 address and negotiated versions; it requires version 0 of both telemetry APIs, then
 negotiates again on the dedicated socket and completes a successful Get. It stays on
-that broker until the dedicated socket fails. When the socket fails while no broker
-is connected, telemetry waits until the application connects one.
+that broker until the dedicated socket fails or Metadata moves or drops that broker;
+a dedicated socket to the bootstrap address is left on the first Metadata answer that
+lists brokers. The client instance ID and subscription are kept across a move: a Get,
+or a push not yet written, runs again at once on a current broker, and a push already
+written is followed by the next one after the push interval. When no listed broker is
+connected, telemetry stays idle until the application connects one.
 A missing exporter leaves telemetry dormant. A successful Get with no matching
 CLIENT_METRICS resource keeps its UUID and polls without sending Push requests.
 Telemetry remains opt-in through the public factory options below.

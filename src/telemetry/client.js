@@ -98,7 +98,11 @@ module.exports = class ClientTelemetry {
       : Object.assign(new KafkaJSNonRetriableError('Telemetry ' + reason), { reason })
   }
 
-  /** @returns {void} arms after foreground usability; active calls are idempotent */
+  /**
+   * Arms after foreground usability; active calls are idempotent. A subscription kept from before a
+   * broker move resumes with a push (an unknown-subscription answer then asks for a fresh Get).
+   * @returns {void}
+   */
   resume() {
     if (this.config.enableMetricsPush === false || this.stopped) return
     if (this.connected && this.state !== 'DORMANT') return
@@ -111,8 +115,9 @@ module.exports = class ClientTelemetry {
         ? { revision: this.issue(), lifecycle: this.lifecycle, used: false }
         : null
     }
+    const push = !this.unsupported && this.subscription?.requestedMetrics.length > 0
     this.unsupported = false
-    this.schedule('get', 0)
+    this.schedule(push ? 'push' : 'get', 0)
   }
 
   /** @returns {void} crash suspension retains UUID/descriptors but sends no final */
@@ -148,8 +153,9 @@ module.exports = class ClientTelemetry {
   /**
    * Leaves an endpoint the cluster no longer advertises (its broker moved or left): the running
    * request is abandoned and the dedicated socket closes at once, so nothing still unwritten on it
-   * is written, then the same action runs again at once on a current candidate. A written push
-   * stays counted, as on a failed connection. The bootstrap address is never withdrawn.
+   * is written, then the same action runs again on a current candidate: at once, except a push
+   * already written, which stays counted and runs again at the push interval. The client instance
+   * id and subscription are kept.
    * @returns {void}
    */
   leaveWithdrawnCandidate() {
@@ -175,7 +181,7 @@ module.exports = class ClientTelemetry {
     this.transportRevision = this.issue()
     this.payload.retire()
     if (handle) this.observeRetire(handle)
-    if (op) this.schedule(op.action, 0)
+    if (op) this.schedule(op.action, op.written ? this.interval() : 0)
   }
 
   /** @param {object} handle captured dedicated socket @returns {void} rejection observed immediately */

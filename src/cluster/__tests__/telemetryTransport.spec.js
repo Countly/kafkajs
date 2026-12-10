@@ -454,7 +454,7 @@ describe('telemetry targets', () => {
   /**
    * Opens telemetry's own connection to the bootstrap address and holds its first Get, then has
    * the application read Metadata and connect both listed brokers.
-   * @returns {Promise<object>} the cluster, the manual clock, the held Get and the spied builder
+   * @returns {Promise<object>} the cluster, the scripted cluster, the manual clock and the spied builder
    */
   const telemetryOnBootstrapThenOrdinary = async () => {
     const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry', nodes: 2 })
@@ -463,41 +463,20 @@ describe('telemetry targets', () => {
     const manual = telemetryOn(cluster)
     fire(manual)
     expect(await hold.executed()).not.toBeNull()
-    const handle = manual.client.handle
     await applicationConnects(cluster, 0)
     await cluster.brokerPool.brokers[1].connect()
     for (let attempt = 0; attempt < 10; attempt++) await turn()
-    return { cluster, scripted, manual, hold, built, handle }
+    return { cluster, scripted, manual, built }
   }
 
-  it('telemetry stays on its own connection to the bootstrap address when listed brokers connect', async () => {
-    const { cluster, scripted, manual, hold, built, handle } =
-      await telemetryOnBootstrapThenOrdinary()
-    try {
-      expect(manual.client.handle).toBe(handle)
-      hold.deliver()
-      await until(() => manual.client.state !== 'GETTING')
-      for (let attempt = 0; attempt < 10; attempt++) await turn()
-
-      expect(built).toHaveBeenCalledTimes(1)
-      expect(built.mock.calls[0][0]).toMatchObject({ nodeId: null, host: 'node0' })
-      expect(manual.client.handle).toBe(handle)
-      expect(telemetryGets(scripted).map(connectionOf)).toEqual(['0/2'])
-    } finally {
-      scripted.cancelReplyHolds()
-      manual.client.suspend()
-      await cluster.disconnect()
-    }
-  })
-
-  it('telemetry moves to a connected listed broker only when its own connection fails', async () => {
+  it('telemetry leaves its own connection to the bootstrap address on the first Metadata answer that lists brokers and sends its Get to a connected listed broker', async () => {
     const { cluster, scripted, manual, built } = await telemetryOnBootstrapThenOrdinary()
     try {
+      expect(manual.client.candidate).toBeNull()
+      expect(manual.client.handle).toBeNull()
       expect(built).toHaveBeenCalledTimes(1)
+      expect(built.mock.calls[0][0]).toMatchObject({ nodeId: null, host: 'node0' })
 
-      scripted.clientLoss(0, 2)
-      await until(() => manual.client.state === 'BACKOFF')
-      expect(built).toHaveBeenCalledTimes(1)
       fire(manual)
       await until(() => telemetryGets(scripted).length === 2)
 
