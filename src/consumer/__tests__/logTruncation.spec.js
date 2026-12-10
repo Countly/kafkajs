@@ -8,6 +8,7 @@ const {
   prepareRecordBatches,
   fetchResponse,
   offsetForLeaderEpochResponse,
+  scriptedEpochLog,
   createFetchGroup,
   trackFixtures,
 } = require('./fixtures/fetchHarness')
@@ -193,11 +194,13 @@ describe('Consumer > position validation', () => {
     expect(requestRejoin).not.toHaveBeenCalled()
   })
 
-  test('a reposition that fails leaves the partition unvalidated, and the next round applies it', async () => {
+  test('a rewind that fails leaves the partition unvalidated, and the next round applies it', async () => {
     const events = []
     const { group, offsetManager } = await createGroup({ validationScenario: 'truncated' })
     group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
-    jest.spyOn(offsetManager, 'reposition').mockRejectedValueOnce(new Error('coordinator is down'))
+    jest.spyOn(offsetManager, 'seekLocally').mockImplementationOnce(() => {
+      throw new Error('the position could not be written')
+    })
 
     await group.fetch(NODE_ID)
 
@@ -286,107 +289,83 @@ describe('Consumer > position validation', () => {
 
     test('undefined: reset per fromBeginning and emit the event with a null diverging offset', async () => {
       const events = []
-      const { group, offsetManager } = await createGroup({ validationScenario: 'reset' })
+      const { group, offsetManager, offsetCommit } = await createGroup({
+        validationScenario: 'reset',
+      })
+      const resetLocally = jest.spyOn(offsetManager, 'resetLocally')
       const setDefaultOffset = jest.spyOn(offsetManager, 'setDefaultOffset')
       group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
 
       await group.fetch(NODE_ID)
 
-      expect(setDefaultOffset).toHaveBeenCalledWith(
-        { topic: TOPIC, partition: 0 },
-        expect.objectContaining({ guard: expect.any(Function) })
-      )
+      expect(resetLocally).toHaveBeenCalledWith(TOPIC, 0)
+      expect(setDefaultOffset).not.toHaveBeenCalled()
+      expect(offsetCommit).not.toHaveBeenCalled()
       expect(events).toEqual([
         { topic: TOPIC, partition: 0, offset: '120', divergingOffset: null, leaderEpoch: -1 },
       ])
     })
 
-    test('truncated: a reposition that a newer seek superseded emits no LOG_TRUNCATION and marks nothing changed, while one that applies emits exactly one', async () => {
+    test('truncated: a partition reset or sought while its answer was in flight is not rewound and emits nothing, while its sibling is rewound and emits exactly one', async () => {
       const events = []
-      const { group, offsetManager, offsetCommit } = await createGroup({
+      const { group, offsetManager, offsetCommit, setValidationResponse } = await createGroup({
         validationScenario: 'truncated',
-        autoCommit: true,
         partitions: [0, 1],
       })
       group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
-      const markChanged = jest.spyOn(group, 'markChanged')
-      const reposition = jest.spyOn(offsetManager, 'reposition')
-      // Partition 0's commit is answered after a seek to the earliest offset was applied to the
-      // same partition. That newer operation supersedes the reposition, which resolves false.
-      offsetCommit.mockImplementationOnce(async () => {
-        await offsetManager.seek({ topic: TOPIC, partition: 0, offset: '-2' })
-        return { topics: [] }
+      const markSought = jest.spyOn(group, 'markSought')
+      setValidationResponse((partitions) => {
+        // What applying a reset or a seek of partition 0 stamps while the answer is on its way.
+        group.markChanged(TOPIC, 0)
+        return offsetForLeaderEpochResponse(
+          partitions.map((partition) => ({ partition, endOffset: '100' }))
+        )
       })
 
       await group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
 
-      expect(reposition.mock.calls.map(([{ partition }]) => partition)).toEqual([0, 1])
-      await expect(reposition.mock.results[0].value).resolves.toBe(false)
-      await expect(reposition.mock.results[1].value).resolves.toBe(true)
       expect(events).toEqual([
         { topic: TOPIC, partition: 1, offset: '120', divergingOffset: '100', leaderEpoch: 4 },
       ])
-      expect(markChanged.mock.calls).toEqual([[TOPIC, 1]])
-    })
-
-    test('truncated: a reposition superseded by a newer publication at the same position still emits LOG_TRUNCATION and marks the partition changed', async () => {
-      const events = []
-      const { group, offsetManager, offsetCommit } = await createGroup({
-        validationScenario: 'truncated',
-        autoCommit: true,
-      })
-      group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
-      const markChanged = jest.spyOn(group, 'markChanged')
-      const reposition = jest.spyOn(offsetManager, 'reposition')
-      // While the rewind's commit is held, another participant of the group (a transactional
-      // producer) begins and confirms a newer offset publication for the same cell at 120, the
-      // position the truncation was detected at. It supersedes the rewind without moving it.
-      offsetCommit.mockImplementationOnce(async () => {
-        const ledger = offsetManager.operations
-        const ticket = ledger.begin([{ topic: TOPIC, partition: 0 }], { mutation: true })
-        ledger.publish(ticket, TOPIC, 0, '120')
-        ledger.apply(ticket, TOPIC, 0)
-        ledger.end(ticket)
-        return { topics: [] }
-      })
-
-      await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
-
-      await expect(reposition.mock.results[0].value).resolves.toBe(false)
+      expect(markSought.mock.calls).toEqual([[TOPIC, 1]])
       expect(offsetManager.positionOf(TOPIC, 0)).toEqual('120')
-      expect(events).toEqual([
-        { topic: TOPIC, partition: 0, offset: '120', divergingOffset: '100', leaderEpoch: 4 },
-      ])
-      expect(markChanged.mock.calls).toEqual([[TOPIC, 0]])
+      expect(offsetManager.positionOf(TOPIC, 1)).toEqual('100')
+      expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+      expect(group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
+      expect(offsetCommit).not.toHaveBeenCalled()
     })
 
-    test('truncated: a newer publication of the same offset in another spelling still emits LOG_TRUNCATION and marks the partition changed', async () => {
-      const events = []
-      const { group, offsetManager, offsetCommit } = await createGroup({
-        validationScenario: 'truncated',
-        autoCommit: true,
-      })
-      group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
-      const markChanged = jest.spyOn(group, 'markChanged')
-      const reposition = jest.spyOn(offsetManager, 'reposition')
-      offsetCommit.mockImplementationOnce(async () => {
-        const ledger = offsetManager.operations
-        const ticket = ledger.begin([{ topic: TOPIC, partition: 0 }], { mutation: true })
-        ledger.publish(ticket, TOPIC, 0, '0120')
-        ledger.apply(ticket, TOPIC, 0)
-        ledger.end(ticket)
-        return { topics: [] }
-      })
+    test.each(['120', '0120'])(
+      'truncated: a newer group publication of the same position as %s while the answer is in flight does not stop the rewind, and validation writes no commit',
+      async (spelling) => {
+        const events = []
+        const { group, offsetManager, offsetCommit, setValidationResponse } = await createGroup({
+          validationScenario: 'truncated',
+          autoCommit: true,
+        })
+        group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
+        // Another participant of the group (a transactional producer) confirms an offset
+        // publication for the same cell at the position the check was asked for.
+        setValidationResponse((partitions) => {
+          const ledger = offsetManager.operations
+          const ticket = ledger.begin([{ topic: TOPIC, partition: 0 }], { mutation: true })
+          ledger.publish(ticket, TOPIC, 0, spelling)
+          ledger.apply(ticket, TOPIC, 0)
+          ledger.end(ticket)
+          return offsetForLeaderEpochResponse(
+            partitions.map((partition) => ({ partition, endOffset: '100' }))
+          )
+        })
 
-      await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+        await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
 
-      await expect(reposition.mock.results[0].value).resolves.toBe(false)
-      expect(BigInt(offsetManager.positionOf(TOPIC, 0))).toEqual(120n)
-      expect(events).toEqual([
-        { topic: TOPIC, partition: 0, offset: '120', divergingOffset: '100', leaderEpoch: 4 },
-      ])
-      expect(markChanged.mock.calls).toEqual([[TOPIC, 0]])
-    })
+        expect(offsetManager.positionOf(TOPIC, 0)).toEqual('100')
+        expect(events).toEqual([
+          { topic: TOPIC, partition: 0, offset: '120', divergingOffset: '100', leaderEpoch: 4 },
+        ])
+        expect(offsetCommit).not.toHaveBeenCalled()
+      }
+    )
 
     test('retriable exhausted: the epoch is cleared, the offset is not moved, the partition is fetched', async () => {
       const { group, offsetManager } = await createGroup({
@@ -415,10 +394,10 @@ describe('Consumer > position validation', () => {
     expect(fetchRequestOffsets()).toEqual(['100'])
   })
 
-  test('with autoCommit the truncated partition is dropped from this round and resumes from the corrected offset', async () => {
+  test('with autoCommit the truncated partition is fetched from the divergence point in the same round, and nothing is committed', async () => {
     const {
       group,
-      broker,
+      offsetCommit,
       fetchRequestPartitions,
       fetchRequestOffsets,
       setResponse,
@@ -431,14 +410,6 @@ describe('Consumer > position validation', () => {
         partitions.map((partition) => ({ partition, endOffset: partition === 0 ? '100' : '200' }))
       )
     )
-    setResponse(fetchResponse([{ partition: 1, errorCode: 0 }]))
-
-    await group.fetch(NODE_ID)
-    expect(fetchRequestPartitions()).toEqual([1]) // the committed-offset filter dropped it
-
-    jest.spyOn(broker, 'offsetFetch').mockResolvedValue({
-      responses: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '100', metadata: '' }] }],
-    })
     setResponse(
       fetchResponse([
         { partition: 0, errorCode: 0 },
@@ -447,7 +418,10 @@ describe('Consumer > position validation', () => {
     )
 
     await group.fetch(NODE_ID)
-    expect(fetchRequestOffsets()).toContain('100')
+
+    expect(fetchRequestPartitions()).toEqual([0, 1])
+    expect(fetchRequestOffsets()).toEqual(['100', '120'])
+    expect(offsetCommit).not.toHaveBeenCalled()
   })
 
   test('a queued seek wins over the validation outcome, and a partition carrying one is not validated', async () => {
@@ -678,5 +652,215 @@ describe('Consumer > position validation', () => {
 
     expect(request).not.toHaveBeenCalled()
     expect(nextOffset).not.toHaveBeenCalled()
+  })
+})
+
+/**
+ * Spies on every offset manager path that writes an OffsetCommit for a single cell.
+ * @param {import('../offsetManager')} offsetManager
+ * @returns {jest.SpyInstance[]}
+ */
+const commitPaths = (offsetManager) =>
+  ['setDefaultOffset', 'commitAndClear', 'commitSeek', 'publishSeek'].map((name) =>
+    jest.spyOn(offsetManager, name)
+  )
+
+/**
+ * The harness with an undefined validation answer, a coordinator that still holds the committed
+ * offset 120 with epoch 4, and a ListOffsets that answers 150 for every partition.
+ * @param {object} [options] over `createGroup`
+ * @returns {Promise<object>} the harness plus `events`, the LOG_TRUNCATION payloads
+ */
+const resetHarness = async (options = {}) => {
+  const harness = await createGroup({ validationScenario: 'reset', ...options })
+  const events = []
+  harness.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
+  harness.cluster.fetchTopicsOffset = jest.fn(async (requests) =>
+    requests.map(({ topic, partitions }) => ({
+      topic,
+      partitions: partitions.map(({ partition }) => ({ partition, offset: '150' })),
+    }))
+  )
+  jest.spyOn(harness.broker, 'offsetFetch').mockResolvedValue({
+    responses: [
+      {
+        topic: TOPIC,
+        partitions: [{ partition: 0, offset: '120', committedLeaderEpoch: 4, metadata: '' }],
+      },
+    ],
+  })
+  return { ...harness, events }
+}
+
+describe('Consumer > validation outcome publication', () => {
+  test('a rewind writes no OffsetCommit frame, and the next auto-commit writes the divergence point with the leader epoch', async () => {
+    const { group, offsetManager, offsetCommit, setValidationResponse } = await createGroup({
+      position: '120',
+      autoCommit: true,
+    })
+    // The leader holds epoch 3 from offset 0 and epoch 5 from offset 100, so the consumed epoch 4
+    // ends at 100, answered with the epoch 3 that precedes it.
+    setValidationResponse(
+      scriptedEpochLog({
+        epochs: [
+          [3, 0],
+          [5, 100],
+        ],
+        logEnd: 150,
+      }).answer
+    )
+    const paths = commitPaths(offsetManager)
+
+    await group.fetch(NODE_ID)
+
+    expect(offsetCommit).not.toHaveBeenCalled()
+    for (const path of paths) expect(path).not.toHaveBeenCalled()
+    expect(offsetManager.positionOf(TOPIC, 0)).toEqual('100')
+    expect(offsetManager.lastConsumedEpoch(TOPIC, 0)).toEqual(3)
+
+    await offsetManager.commitOffsets({}, { auto: true })
+
+    expect(offsetCommit).toHaveBeenCalledTimes(1)
+    expect(offsetCommit.mock.calls[0][0].topics).toEqual([
+      { topic: TOPIC, partitions: [{ partition: '0', offset: '100', leaderEpoch: 3 }] },
+    ])
+  })
+
+  test('a fatal sibling row does not mark validated a partition whose rewind was refused', async () => {
+    const events = []
+    const { group, offsetManager, setValidationResponse } = await createGroup({
+      validationScenario: 'truncated',
+      partitions: [0, 1],
+    })
+    group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
+    setValidationResponse((partitions) => {
+      // Partition 0 is reset or sought while the answer is on its way, so its rewind is refused;
+      // partition 1 is answered TOPIC_AUTHORIZATION_FAILED.
+      group.markChanged(TOPIC, 0)
+      return offsetForLeaderEpochResponse(
+        partitions.map((partition) =>
+          partition === 0 ? { partition, endOffset: '100' } : { partition, errorCode: 29 }
+        )
+      )
+    })
+
+    await group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
+
+    expect(events).toEqual([])
+    expect(offsetManager.positionOf(TOPIC, 0)).toEqual('120')
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+    expect(group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
+    expect(group.positionValidator.validatedAgainst(TOPIC, 1)).toEqual(5)
+  })
+
+  test('a Fetch built by a second node in the same turn as the answer uses the rewound position', async () => {
+    const { group } = await createGroup({ validationScenario: 'truncated', autoCommit: true })
+    const validator = group.positionValidator
+    const complete = validator.complete.bind(validator)
+    let built
+    jest.spyOn(validator, 'complete').mockImplementation((...args) => {
+      const outcome = complete(...args)
+      Promise.resolve().then(() => {
+        built = group.buildFetchRequests([{ topic: TOPIC, partitions: [0] }])
+      })
+      return outcome
+    })
+
+    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+
+    expect(built).toEqual([
+      { topic: TOPIC, partitions: [expect.objectContaining({ partition: 0, fetchOffset: '100' })] },
+    ])
+  })
+
+  test('an undefined answer under latest installs a local reset: no OffsetCommit frame, a ListOffsets in the next preparation, the next Fetch frame at the reset offset, and one LOG_TRUNCATION with divergingOffset null', async () => {
+    const { group, cluster, offsetManager, offsetCommit, fetchRequestOffsets, events } =
+      await resetHarness()
+    const paths = commitPaths(offsetManager)
+
+    await group.fetch(NODE_ID)
+
+    expect(cluster.fetchTopicsOffset).not.toHaveBeenCalled()
+    expect(offsetCommit).not.toHaveBeenCalled()
+    expect(events).toEqual([
+      { topic: TOPIC, partition: 0, offset: '120', divergingOffset: null, leaderEpoch: -1 },
+    ])
+
+    await group.fetch(NODE_ID)
+
+    expect(cluster.fetchTopicsOffset).toHaveBeenCalledTimes(1)
+    expect(cluster.fetchTopicsOffset.mock.calls[0][0]).toEqual([
+      { topic: TOPIC, partitions: [{ partition: 0 }], fromBeginning: false },
+    ])
+    expect(fetchRequestOffsets()).toEqual(['150'])
+    expect(offsetCommit).not.toHaveBeenCalled()
+    for (const path of paths) expect(path).not.toHaveBeenCalled()
+    expect(events).toHaveLength(1)
+  })
+
+  test('an idle reset with no later record leaves nothing for the next commit to write', async () => {
+    const { group, offsetManager, offsetCommit, fetchRequestOffsets } = await resetHarness({
+      autoCommit: true,
+    })
+
+    await group.fetch(NODE_ID)
+    await group.fetch(NODE_ID)
+    expect(fetchRequestOffsets()).toEqual(['150'])
+
+    expect(offsetManager.uncommittedOffsets().topics).toEqual([])
+    await offsetManager.commitOffsets({}, { auto: true })
+    expect(offsetCommit).not.toHaveBeenCalled()
+  })
+
+  test('an undefined answer under a by_duration policy resolves the policy timestamp in the next preparation and commits nothing', async () => {
+    const { group, cluster, offsetManager, offsetCommit, fetchRequestOffsets } = await resetHarness(
+      { autoCommit: true }
+    )
+    const policy = { resetPolicy: { kind: 'by_duration', durationMs: 60000 } }
+    group.topicConfigurations[TOPIC] = policy
+    offsetManager.topicConfigurations[TOPIC] = policy
+
+    await group.fetch(NODE_ID)
+
+    expect(cluster.fetchTopicsOffset).not.toHaveBeenCalled()
+    expect(offsetCommit).not.toHaveBeenCalled()
+
+    await group.fetch(NODE_ID)
+
+    expect(cluster.fetchTopicsOffset.mock.calls[0][0]).toEqual([
+      {
+        topic: TOPIC,
+        partitions: [{ partition: 0, timestamp: expect.any(Number) }],
+        fromBeginning: false,
+      },
+    ])
+    expect(fetchRequestOffsets()).toEqual(['150'])
+    expect(offsetCommit).not.toHaveBeenCalled()
+  })
+
+  test('a LOG_TRUNCATION listener sees the rewound position and its fence, and a seek it makes replaces the rewound position', async () => {
+    const { group, offsetManager, fetchRequestOffsets } = await createGroup({
+      validationScenario: 'truncated',
+    })
+    const clock = group.acquireClock
+    const seen = []
+    group.instrumentationEmitter.addListener(LOG_TRUNCATION, () => {
+      seen.push({
+        position: offsetManager.positionOf(TOPIC, 0),
+        epoch: offsetManager.lastConsumedEpoch(TOPIC, 0),
+        sought: group.acquired.get(`${TOPIC}|0`).soughtAt > clock,
+        validated: group.positionValidator.validatedAgainst(TOPIC, 0),
+      })
+      group.seek({ topic: TOPIC, partition: 0, offset: '500' })
+    })
+
+    await group.fetch(NODE_ID)
+
+    expect(seen).toEqual([{ position: '100', epoch: 4, sought: true, validated: 5 }])
+
+    await group.fetch(NODE_ID)
+
+    expect(fetchRequestOffsets()).toEqual(['500'])
+    expect(seen).toHaveLength(1)
   })
 })

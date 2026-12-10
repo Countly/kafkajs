@@ -914,10 +914,10 @@ describe('scripts/mutants/generate.js', () => {
         ],
       ],
       [
-        'offset manager: a log truncation repositions the partition',
+        'offset manager: a log truncation at an unknown point resets the partition locally',
         'src/consumer/offsetManager/index.js',
-        'async reposition(',
-        '  async reposition({ topic, partition, offset }, preparation) {',
+        'resetLocally(',
+        '  resetLocally(topic, partition) {',
         'early-return',
         ['src/consumer/__tests__/logTruncation.spec.js', `${OFFSETS}/commitOffsets.spec.js`],
       ],
