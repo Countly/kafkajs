@@ -286,7 +286,8 @@ async function drive(round, spec) {
     const record = await publicOutcome(round, 'disconnect', [round.closeOptions(1000)])
     expect(record.actual).toEqual({ kind: 'return', value: undefined })
   } else {
-    round.tick()
+    // A fault in `run` itself stops telemetry as soon as a socket reopen calls it, leaving no timer.
+    if (round.machine.state !== 'STOPPED') round.tick()
     await round.until(() => !round.machine.running)
   }
 }
