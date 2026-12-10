@@ -205,6 +205,23 @@ const clusterOn = (scripted, options = {}) =>
   })
 
 /**
+ * Every client a role started, so a test that fails before its `close` does not leave the
+ * client running into the next test.
+ * @type {Array<{ disconnect: () => Promise<void> }>}
+ */
+const clients = []
+
+/**
+ * @template T
+ * @param {T} client
+ * @returns {T} the client, disconnected after the test whatever its outcome
+ */
+const owned = (client) => {
+  clients.push(client)
+  return client
+}
+
+/**
  * The client work of each role and the sockets and negotiations it adds to `n` warm brokers.
  * `settle` runs the work up to its steady state, `repeat` repeats it and `close` disconnects.
  */
@@ -216,13 +233,15 @@ const ROLES = {
     /** One group coordinator beside both slots of every broker. */
     settled: (n) => 2 * n + 1,
     start: async (cluster, scripted) => {
-      const consumer = createConsumer({
-        cluster,
-        groupId: GROUP,
-        maxWaitTimeInMs: 10,
-        logger: newLogger(),
-        retry: RETRY,
-      })
+      const consumer = owned(
+        createConsumer({
+          cluster,
+          groupId: GROUP,
+          maxWaitTimeInMs: 10,
+          logger: newLogger(),
+          retry: RETRY,
+        })
+      )
       await consumer.connect()
       await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
       consumer.run({ eachMessage: async () => {} })
@@ -262,12 +281,14 @@ const ROLES = {
     /** The transaction and the group coordinator beside the control slot of every broker. */
     settled: (n) => n + 2,
     start: async (cluster) => {
-      const producer = createProducer({
-        cluster,
-        logger: newLogger(),
-        retry: PRODUCER_RETRY,
-        transactionalId: 'census-tx',
-      })
+      const producer = owned(
+        createProducer({
+          cluster,
+          logger: newLogger(),
+          retry: PRODUCER_RETRY,
+          transactionalId: 'census-tx',
+        })
+      )
       await producer.connect()
       const commit = async (offset) => {
         const transaction = await producer.transaction()
@@ -296,7 +317,7 @@ const ROLES = {
     /** A one-shot call keeps no coordinator once it settled. */
     settled: (n) => n,
     start: async (cluster, scripted) => {
-      const admin = createAdmin({ cluster, logger: newLogger(), retry: RETRY })
+      const admin = owned(createAdmin({ cluster, logger: newLogger(), retry: RETRY }))
       await admin.connect()
       const fetchOffsets = () => admin.fetchOffsets({ groupId: GROUP, topics: [TOPIC] })
       const hold = scripted.holdReply({ api: 'OffsetFetch' })
@@ -338,6 +359,7 @@ describe('Endpoint ownership census', () => {
 
   afterEach(async () => {
     for (const scripted of scripts.splice(0)) scripted.cancelReplyHolds()
+    await Promise.all(clients.splice(0).map((client) => client.disconnect().catch(() => {})))
     await Promise.all(
       clusters.splice(0).map((cluster) => cluster.disconnect({ drainTimeout: 0 }).catch(() => {}))
     )
