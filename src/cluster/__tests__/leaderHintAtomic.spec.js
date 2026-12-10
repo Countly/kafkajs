@@ -1,6 +1,7 @@
 const Cluster = require('../index')
 const createProducer = require('../../producer')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const { KafkaJSDeliveryTimeout } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { newLogger } = require('testHelpers')
@@ -9,6 +10,8 @@ const HOST = '127.0.0.1'
 const NOT_LEADER_OR_FOLLOWER = 6
 const TOPIC_A = '11111111-1111-4111-8111-111111111111'
 const TOPIC_A2 = '22222222-2222-4222-8222-222222222222'
+/** The id a Metadata answer gives a topic it knows no id for. */
+const NO_TOPIC_ID = '00000000-0000-0000-0000-000000000000'
 const RETRY = { retries: 3, initialRetryTime: 1, maxRetryTime: 5 }
 
 /**
@@ -34,16 +37,17 @@ const hint = (partition, leaderId, leaderEpoch) => ({
 })
 
 /**
- * @param {{ topicId: string, leaderId: number, leaderEpoch: number }} topic
- * @returns {object} the Metadata row of topic `a`, with two partitions led alike
+ * @param {{ name?: string, topicId: string, leaderId: number, leaderEpoch: number,
+ *   partitions?: number[] }} topic `a` with partitions 0 and 1 unless named otherwise
+ * @returns {object} the Metadata row of the topic, its partitions led alike
  */
-const topicRow = ({ topicId, leaderId, leaderEpoch }) => ({
+const topicRow = ({ name = 'a', topicId, leaderId, leaderEpoch, partitions = [0, 1] }) => ({
   errorCode: 0,
-  name: 'a',
+  name,
   topicId,
   isInternal: false,
   topicAuthorizedOperations: -2147483648,
-  partitions: [0, 1].map((partitionIndex) => ({
+  partitions: partitions.map((partitionIndex) => ({
     errorCode: 0,
     partitionIndex,
     leaderId,
@@ -70,6 +74,80 @@ const view = (cluster) => ({
   a0: [cluster.metadataCache.leader('a', 0), cluster.metadataCache.leaderEpoch('a', 0)],
   a1: [cluster.metadataCache.leader('a', 1), cluster.metadataCache.leaderEpoch('a', 1)],
 })
+
+/**
+ * @param {Cluster} cluster
+ * @returns {object[]} what the routing listeners were told from now on, as `view` sees it
+ */
+const observe = (cluster) => {
+  const notes = []
+  cluster.onRoutingChange(() => notes.push(view(cluster)))
+  return notes
+}
+
+/**
+ * A scripted Produce answerer. It answers a node's next entry of `state.produce[node]`: each
+ * partition the entry names fails with NOT_LEADER_OR_FOLLOWER and carries its leader hint, the
+ * answer carries `nodeEndpoints`, and `arrive` runs first, as leadership moving on the broker; other
+ * partitions succeed. A node with no entry left accepts every partition. Topics keep the key the
+ * request gave them: a name below v13, an id from v13.
+ * @param {{ produce: Record<number, object[]> }} state
+ * @returns {(fields: object, record: { node: number }) => object}
+ */
+const answerProduce =
+  (state) =>
+  ({ topics }, { node }) => {
+    const { leaders = {}, nodeEndpoints = [], arrive } = state.produce[node]?.shift() ?? {}
+    arrive?.()
+    return {
+      responses: topics.map(({ partitions, ...key }) => ({
+        ...key,
+        partitions: partitions.map(({ partition }) => {
+          const leader = leaders[partition] ?? null
+          return {
+            partition,
+            errorCode: leader ? NOT_LEADER_OR_FOLLOWER : 0,
+            baseOffset: leader ? '-1' : '0',
+            logAppendTime: '-1',
+            logStartOffset: leader ? '-1' : '0',
+            leader,
+          }
+        }),
+      })),
+      nodeEndpoints,
+    }
+  }
+
+/**
+ * @param {ScriptedCluster} scripted
+ * @returns {Array<[number, number, Array<[string, number[]]>]>} every Produce request written, in
+ *   order: its listener, its version, and each topic's key (a name, or from v13 an id) with the
+ *   partitions it carried
+ */
+const produceWrites = (scripted) =>
+  scripted
+    .requests()
+    .filter(({ api }) => api === 'Produce')
+    .map(({ node, version, fields }) => [
+      node,
+      version,
+      fields.topics.map(({ topic, topicId, partitions }) => [
+        topic ?? topicId,
+        partitions.map(({ partition }) => partition),
+      ]),
+    ])
+
+/**
+ * Lets the event loop turn until `condition` holds, then asserts it does.
+ * @param {() => boolean} condition
+ * @returns {Promise<void>}
+ */
+const until = async (condition) => {
+  for (let turn = 0; turn < 200 && !condition(); turn += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  expect(condition()).toBe(true)
+}
 
 describe('Cluster > leader hints of one Produce answer', () => {
   const clusters = []
@@ -127,27 +205,7 @@ describe('Cluster > leader hints of one Produce answer', () => {
       }
     })
     scripted.answer('InitProducerId', () => ({ producerId: '1000', producerEpoch: 0 }))
-    scripted.answer('Produce', ({ topics }, { node }) => {
-      const { leaders = {}, nodeEndpoints = [], arrive } = state.produce[node]?.shift() ?? {}
-      arrive?.()
-      return {
-        responses: topics.map(({ partitions, ...key }) => ({
-          ...key,
-          partitions: partitions.map(({ partition }) => {
-            const leader = leaders[partition] ?? null
-            return {
-              partition,
-              errorCode: leader ? NOT_LEADER_OR_FOLLOWER : 0,
-              baseOffset: leader ? '-1' : '0',
-              logAppendTime: '-1',
-              logStartOffset: leader ? '-1' : '0',
-              leader,
-            }
-          }),
-        })),
-        nodeEndpoints,
-      }
-    })
+    scripted.answer('Produce', answerProduce(state))
     await cluster.connect()
     await cluster.addTargetTopic('a')
     return { scripted, cluster, state }
@@ -159,13 +217,6 @@ describe('Cluster > leader hints of one Produce answer', () => {
     producers.push(producer)
     await producer.connect()
     return producer
-  }
-
-  /** @returns {object[]} what the routing listeners were told from now on */
-  const observe = (cluster) => {
-    const notes = []
-    cluster.onRoutingChange(() => notes.push(view(cluster)))
-    return notes
   }
 
   /** @returns {number[]} the listeners Produce requests were written to, in order of first use */
@@ -301,6 +352,195 @@ describe('Cluster > leader hints of one Produce answer', () => {
     expect(notes).toEqual([{ brokers: { 1: 9092, 2: 9093 }, a0: [2, 6], a1: [2, 6] }])
     expect(produceTo(scripted)).toEqual([1, 2])
   })
+})
+
+describe('Cluster > leader hints of Produce answers, by producer kind', () => {
+  const clusters = []
+  const producers = []
+  const scripts = []
+  const KINDS = {
+    plain: { idempotent: false },
+    idempotent: { idempotent: true },
+    transactional: { transactionalId: 'txn' },
+  }
+
+  afterEach(async () => {
+    for (const scripted of scripts.splice(0)) scripted.cancelReplyHolds()
+    await Promise.all(producers.splice(0).map((producer) => producer.disconnect().catch(() => {})))
+    await Promise.all(
+      clusters.splice(0).map((cluster) => cluster.disconnect({ drainTimeout: 0 }).catch(() => {}))
+    )
+  })
+
+  /**
+   * A real `Cluster` and a connected producer of `kind` over scripted brokers holding the image
+   * `[1:9092, 2:9093]`, topic `a` with both partitions led by node 1 at epoch 5, and topic `b`,
+   * which has no id, with its one partition led by node 2 at epoch 5. A plain or idempotent
+   * producer's brokers offer Produce v11 to v13, so a request whose topics all have ids goes at v13
+   * and any other at v11; a transactional producer runs on transaction version 2 (Produce v12).
+   * Metadata answers `state.image` and `state.topic`; Produce answers as `answerProduce` says. Each
+   * send's delivery deadline is 1 s.
+   * @param {'plain'|'idempotent'|'transactional'} kind
+   * @returns {Promise<{ scripted: ScriptedCluster, cluster: Cluster, state: object, producer: object }>}
+   */
+  const ready = async (kind) => {
+    const scripted = new ScriptedCluster({
+      schedule: new Schedule(),
+      nodes: LISTENERS,
+      ...(kind === 'transactional' ? { profile: 'tv2' } : { advertise: { Produce: [11, 13] } }),
+    })
+    scripts.push(scripted)
+    const state = {
+      image: [row(1, 9092), row(2, 9093)],
+      topic: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 5 },
+      produce: {},
+    }
+    const cluster = new Cluster({
+      brokers: [`${HOST}:9092`],
+      clientId: 'leader-hint-test',
+      socketFactory: scripted.socketFactory,
+      logger: newLogger(),
+      connectionTimeout: 5000,
+      authenticationTimeout: 5000,
+      requestTimeout: 5000,
+      enforceRequestTimeout: false,
+      metadataMaxAge: 300000,
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+      retry: RETRY,
+    })
+    clusters.push(cluster)
+    scripted.answer('Metadata', () => ({
+      brokers: state.image,
+      controllerId: 1,
+      topics: [
+        topicRow(state.topic),
+        topicRow({ name: 'b', topicId: NO_TOPIC_ID, leaderId: 2, leaderEpoch: 5, partitions: [0] }),
+      ],
+      errorCode: 0,
+    }))
+    scripted.answer('InitProducerId', () => ({ producerId: '1000', producerEpoch: 0 }))
+    scripted.answer('Produce', answerProduce(state))
+    await cluster.connect()
+    await cluster.addMultipleTargetTopics(['a', 'b'])
+    const producer = createProducer({
+      cluster,
+      logger: newLogger(),
+      retry: RETRY,
+      deliveryTimeout: 1000,
+      ...KINDS[kind],
+    })
+    producers.push(producer)
+    await producer.connect()
+    return { scripted, cluster, state, producer }
+  }
+
+  test.each(['plain', 'idempotent'])(
+    'Mixed v11/v13 partition results bind name/ID to the wire attempt before ordinary and expired-delivery settlement (%s send)',
+    async (kind) => {
+      const { scripted, cluster, state, producer } = await ready(kind)
+      const published = jest.spyOn(cluster, 'publishLeaderHints')
+      state.produce[1] = [
+        { leaders: { 0: { leaderId: 2, leaderEpoch: 6 } }, nodeEndpoints: [row(2, 9093)] },
+      ]
+      state.produce[2] = [
+        { leaders: { 0: { leaderId: 1, leaderEpoch: 6 } }, nodeEndpoints: [row(1, 9092)] },
+      ]
+      const late = scripted.holdReply({ api: 'Produce', node: 2 })
+      const recreated = scripted.holdReply({ api: 'Produce', node: 1 })
+
+      // b has no id, so its request goes by name at v11; a's goes by id at v13.
+      const expired = producer
+        .send({ topic: 'b', messages: [{ partition: 0, value: 'y' }] })
+        .catch((error) => error)
+      await late.executed()
+      const sent = producer.send({ topic: 'a', messages: [{ partition: 0, value: 'x' }] })
+      await recreated.executed()
+
+      // a is recreated while its request is on the wire: its answer's hint describes the old one.
+      state.topic = { topicId: TOPIC_A2, leaderId: 1, leaderEpoch: 5 }
+      await cluster.refreshMetadata()
+      recreated.deliver()
+      const acknowledged = await sent
+
+      // b's delivery ends while its answer is held; the late answer is judged by its own write.
+      const timedOut = await expired
+      expect(timedOut).toBeInstanceOf(KafkaJSDeliveryTimeout)
+      expect(timedOut.outcome).toBe('unknown')
+      expect(published).toHaveBeenCalledTimes(1)
+      late.deliver()
+      await until(() => published.mock.calls.length === 2)
+
+      expect(
+        published.mock.calls.map(([answer, request]) => [answer.hints, request.topicIds])
+      ).toEqual([
+        [[hint(0, 2, 6)], new Map([['a', TOPIC_A]])],
+        [[{ topic: 'b', partition: 0, leaderId: 1, leaderEpoch: 6 }], new Map([['b', null]])],
+      ])
+      expect(published.mock.results.map(({ value }) => value)).toEqual([0, 1])
+      expect(view(cluster)).toMatchObject({ a0: [1, 5] })
+      expect(cluster.metadataCache.leaderEpoch('b', 0)).toBe(6)
+      expect(acknowledged).toEqual([
+        expect.objectContaining({ topicName: 'a', partition: 0, errorCode: 0 }),
+      ])
+      // a goes again to node 1, under its new id; b, settled, is never written again.
+      expect(produceWrites(scripted)).toEqual([
+        [2, 11, [['b', [0]]]],
+        [1, 13, [[TOPIC_A, [0]]]],
+        [1, 13, [[TOPIC_A2, [0]]]],
+      ])
+    }
+  )
+
+  test.each(['plain', 'idempotent', 'transactional'])(
+    '%s send: a moved leader is published with its answer, a hint whose leader the answer names at two endpoints is refused, and each batch is written, acknowledged and settled once',
+    async (kind) => {
+      const { scripted, cluster, state, producer } = await ready(kind)
+      state.produce[1] = [
+        {
+          leaders: { 0: { leaderId: 2, leaderEpoch: 6 }, 1: { leaderId: 3, leaderEpoch: 6 } },
+          nodeEndpoints: [row(2, 9093), row(3, 9094), row(3, 9098)],
+          arrive: () => {
+            state.topic = { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 6 }
+          },
+        },
+      ]
+      const transaction = kind === 'transactional' ? await producer.transaction() : null
+      const notes = observe(cluster)
+
+      const acknowledged = await (transaction ?? producer).send({
+        topic: 'a',
+        messages: [
+          { partition: 0, value: 'x' },
+          { partition: 1, value: 'y' },
+        ],
+      })
+      await transaction?.commit()
+
+      // The answer's own publication moves only partition 0; the refresh it asks for moves 1.
+      expect(notes[0]).toEqual({ brokers: { 1: 9092, 2: 9093 }, a0: [2, 6], a1: [1, 5] })
+      expect(view(cluster)).toEqual({ brokers: { 1: 9092, 2: 9093 }, a0: [2, 6], a1: [2, 6] })
+      expect(acknowledged.map(({ partition, errorCode }) => [partition, errorCode]).sort()).toEqual(
+        [
+          [0, 0],
+          [1, 0],
+        ]
+      )
+      // Each partition is written once to node 1 and once to node 2, in one request or two.
+      const [version, key] = kind === 'transactional' ? [12, 'a'] : [13, TOPIC_A]
+      const written = produceWrites(scripted).flatMap(([node, at, topics]) =>
+        topics.flatMap(([topic, partitions]) =>
+          partitions.map((partition) => [node, at, topic, partition])
+        )
+      )
+      expect(written.sort()).toEqual([
+        [1, version, key, 0],
+        [1, version, key, 1],
+        [2, version, key, 0],
+        [2, version, key, 1],
+      ])
+    }
+  )
 })
 
 describe('Cluster > leader hint publication', () => {

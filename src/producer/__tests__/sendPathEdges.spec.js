@@ -89,7 +89,6 @@ const written = (request) => {
 const createSender = ({ idempotent = false, produce = written, generation, callbacks, budget }) => {
   const logger = newLogger()
   const cluster = createFakeCluster({ partitions: 2, produce })
-  cluster.applyLeaderHint = jest.fn(async () => true)
   const connection = { status: CONNECTION_STATUS.CONNECTED }
   const eosManager = createEosManager({ logger, cluster, transactional: false, retry: RETRY })
   const sender = createSendMessages({
@@ -456,7 +455,7 @@ describe('Producer > send path edges', () => {
           })
         },
       })
-      cluster.applyLeaderHint.mockImplementation(async () => {
+      cluster.publishLeaderHints.mockImplementation(() => {
         throw new Error('The hint names an unknown node')
       })
       cluster.refreshMetadata.mockImplementationOnce(async () => {
@@ -472,10 +471,21 @@ describe('Producer > send path edges', () => {
       held.resolve()
       await jest.advanceTimersByTimeAsync(0)
 
-      expect(cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
-      expect(cluster.applyLeaderHint).toHaveBeenCalledWith(
-        expect.objectContaining({ topic: TOPIC, partition: 0, leaderId: 0, leaderEpoch: 1 }),
-        { fence: generation }
+      // Both hints of the late answer go out together, judged against the write that carried them.
+      expect(cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
+      expect(cluster.publishLeaderHints).toHaveBeenCalledWith(
+        {
+          hints: [
+            { topic: TOPIC, partition: 0, leaderId: 0, leaderEpoch: 1 },
+            { topic: TOPIC, partition: 1, leaderId: 0, leaderEpoch: 1 },
+          ],
+          nodeEndpoints: undefined,
+        },
+        {
+          write: { disconnects: 0, recoveries: 0, revision: 0 },
+          topicIds: new Map([[TOPIC, null]]),
+          fence: generation,
+        }
       )
       expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
     })

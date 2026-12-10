@@ -78,25 +78,6 @@ const refreshesMetadata = (e) =>
     describeThrown(e, 'retriable') === 'true')
 
 /**
- * The topic ids of a produce request, when every topic in it has one: the request can then be
- * negotiated at v13, which keys topics by id (KIP-516).
- * @param {import("../../types").Cluster} cluster
- * @param {Iterable<string>} topics
- * @returns {Map<string, string>|undefined} undefined when any topic's id is unknown
- */
-const topicIdsOf = (cluster, topics) => {
-  const topicIds = new Map()
-  for (const topic of topics) {
-    const topicId = cluster.topicId(topic)
-    if (topicId === undefined) {
-      return undefined
-    }
-    topicIds.set(topic, topicId)
-  }
-  return topicIds
-}
-
-/**
  * What the leader hints of a Produce answer are judged against.
  * @typedef {object} HintedRequest
  * @property {Map<string, string|null>} topicIds each topic's id when the request was handed to
@@ -108,7 +89,7 @@ const topicIdsOf = (cluster, topics) => {
 /**
  * Captures the topic ids of a request about to be handed to its broker, for its answer's hints.
  * @param {import("../../types").Cluster} cluster
- * @param {{ topic: string }[]} topicData
+ * @param {{ topic: string }[]} topicData the request's topics or batches; a topic may repeat
  * @returns {HintedRequest}
  */
 const hintedRequestOf = (cluster, topicData) => {
@@ -129,6 +110,42 @@ const knownTopicIds = (topicIds) => {
     if (topicId === null) return undefined
   }
   return topicIds
+}
+
+/**
+ * Publishes the KIP-951 leader hints a Produce answer's failing partitions carry, as one commit
+ * judged against the attempt that carried the request (`HintedRequest`): its topic ids, keyed by
+ * the name each answer row resolves to through that same request, and its write. Callers publish
+ * before any batch of the answer settles, a batch whose delivery already ended included, so a batch
+ * sent again routes by them. Best effort: a failure is logged and never changes how the batches
+ * settle.
+ * @param {import("../../types").Cluster} cluster
+ * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined} results
+ *   the answer; anything but an array carries no hint
+ * @param {HintedRequest} request
+ * @param {import('./generation')} [fence] the producer lifecycle the request was sent under
+ * @param {import('../../types').Logger} logger
+ * @returns {void}
+ */
+const publishAnswerHints = (cluster, results, request, fence, logger) => {
+  if (!Array.isArray(results)) return
+  let hints = null
+  let nodeEndpoints
+  for (const { error } of results) {
+    if (!error?.currentLeader) continue
+    const { leaderId, leaderEpoch } = error.currentLeader
+    ;(hints ??= []).push({ topic: error.topic, partition: error.partition, leaderId, leaderEpoch })
+    nodeEndpoints = error.nodeEndpoints
+  }
+  if (hints === null) return
+  try {
+    cluster.publishLeaderHints(
+      { hints, nodeEndpoints },
+      { write: request.write, topicIds: request.topicIds, fence }
+    )
+  } catch (error) {
+    logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
+  }
 }
 
 /**
@@ -1734,7 +1751,7 @@ class DrainLoop {
     }
     const manager = this.#eosManager.stateManager
     const results = Array.isArray(answer) ? answer : []
-    this.#publishHints(results, request)
+    publishAnswerHints(this.#cluster, results, request, this.#generation, this.#logger)
     for (const batch of batches) {
       deliveryOf(batch).dispatched = false
     }
@@ -1766,38 +1783,6 @@ class DrainLoop {
         this.#failed(manager, batch, result.error, result, occurrence)
       }
     })
-  }
-
-  /**
-   * Publishes the KIP-951 leader hints a response's failing partitions carry, as one commit. Best
-   * effort: a failure is logged and never changes how the batches settle.
-   * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} results
-   * @param {HintedRequest} request
-   * @returns {void}
-   */
-  #publishHints(results, request) {
-    let hints = null
-    let nodeEndpoints
-    for (const { error } of results) {
-      if (!error?.currentLeader) continue
-      const { leaderId, leaderEpoch } = error.currentLeader
-      ;(hints ??= []).push({
-        topic: error.topic,
-        partition: error.partition,
-        leaderId,
-        leaderEpoch,
-      })
-      nodeEndpoints = error.nodeEndpoints
-    }
-    if (hints === null) return
-    try {
-      this.#cluster.publishLeaderHints(
-        { hints, nodeEndpoints },
-        { write: request.write, topicIds: request.topicIds, fence: this.#generation }
-      )
-    } catch (error) {
-      this.#logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
-    }
   }
 
   /**
@@ -2004,7 +1989,7 @@ class DrainLoop {
   /**
    * Routing work a failure asks for before the next drain: a closed connection's broker is
    * dropped, and stale metadata is refreshed. Leader hints are published with their whole
-   * response (`#publishHints`). All best effort. Its callers run it only while the loop's
+   * response (`publishAnswerHints`). All best effort. Its callers run it only while the loop's
    * lifecycle is open, in the turn they check it.
    * @param {Error} e
    * @returns {void}
@@ -2301,8 +2286,9 @@ const createSendMessages = ({
 
   /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
-   * always has: a closed connection's broker is dropped, a leader hint is applied, a disconnected
-   * cluster reconnects and refreshes its metadata, and stale metadata is refreshed.
+   * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
+   * refreshes its metadata, and stale metadata is refreshed. Leader hints were published with
+   * their whole answer (`publishAnswerHints`), before any of its batches settled.
    * @param {Error} e the attempt's error
    * @param {(error: Error) => void} bail the retrier's bail
    * @param {number} retryCount
@@ -2317,33 +2303,6 @@ const createSendMessages = ({
     generation?.check()
     if (e.name === 'KafkaJSConnectionClosedError') {
       cluster.removeBroker({ host: e.host, port: e.port, source: failureSourceOf(e) })
-    }
-
-    // KIP-951: the broker told us which node now leads this partition. Applying it updates
-    // the leader-epoch cache and the broker table, so the next attempt - scheduled by the
-    // retrier below, on its normal backoff - routes there. Nothing about the retry unit or
-    // the backoff changes. Best-effort, same reasoning as the other side channels below: a
-    // rejection here (e.g. a bad address in `nodeEndpoints`) must not replace the original
-    // produce error's `type`/`code`/`retriable` and skip the `staleMetadata` fall-through
-    // below.
-    if (e.name === 'KafkaJSProtocolError' && e.currentLeader) {
-      await cluster
-        .applyLeaderHint(
-          {
-            topic: e.topic,
-            partition: e.partition,
-            leaderId: e.currentLeader.leaderId,
-            leaderEpoch: e.currentLeader.leaderEpoch,
-            nodeEndpoints: e.nodeEndpoints,
-          },
-          ...fenceArgs(generation)
-        )
-        .catch((hintError) => {
-          logger.debug(
-            `Best-effort leader hint application failed, continuing with the original error: ${hintError.message}`
-          )
-        })
-      generation?.check()
     }
 
     if (!cluster.isConnected()) {
@@ -2400,26 +2359,21 @@ const createSendMessages = ({
   /**
    * The produce arguments of one non-idempotent request to `broker`, past its topic data.
    * Topic ids are decided per broker request, not per send(): a global rule would downgrade one
-   * broker's request because a *different* broker's topic had an unknown id.
-   * @param {string[]} topics the request's topics
+   * broker's request because a *different* broker's topic had an unknown id. They are the ids the
+   * request's answer hints are judged against.
+   * @param {HintedRequest} request the request's captured topic ids
    * @returns {object}
    */
-  const plainRequestOf = (topics) => {
+  const plainRequestOf = ({ topicIds }) => {
     const isTransactional = eosManager.isTransactional()
-    let topicIds
-    let maxVersion = PRODUCE_TOPIC_NAMES_MAX_VERSION
-
-    if (!isTransactional) {
-      topicIds = topicIdsOf(cluster, topics)
-      maxVersion = topicIds === undefined ? PRODUCE_TOPIC_NAMES_MAX_VERSION : undefined
-    }
+    const known = isTransactional ? undefined : knownTopicIds(topicIds)
 
     return {
       transactionalId: isTransactional ? eosManager.getTransactionalId() : undefined,
       producerId: eosManager.getProducerId(),
       producerEpoch: eosManager.getProducerEpoch(),
-      topicIds,
-      maxVersion,
+      topicIds: known,
+      maxVersion: known === undefined ? PRODUCE_TOPIC_NAMES_MAX_VERSION : undefined,
     }
   }
 
@@ -2814,26 +2768,15 @@ const createSendMessages = ({
       else timer.arm(delivery.deadline)
     }
 
-    /** Routing side effects also apply to late errors. @param {Error} error @returns {Promise<void>} */
+    /**
+     * Routing side effects also apply to late errors; leader hints were published with their whole
+     * answer. @param {Error} error @returns {Promise<void>}
+     */
     const sideChannels = async (error) => {
       if (generation?.closed) return
       if (error.name === 'KafkaJSConnectionClosedError')
         cluster.removeBroker({ host: error.host, port: error.port, source: failureSourceOf(error) })
-      if (error.currentLeader) {
-        await Promise.resolve(
-          cluster.applyLeaderHint(
-            {
-              topic: error.topic,
-              partition: error.partition,
-              leaderId: error.currentLeader.leaderId,
-              leaderEpoch: error.currentLeader.leaderEpoch,
-              nodeEndpoints: error.nodeEndpoints,
-            },
-            ...fenceArgs(generation)
-          )
-        ).catch(() => {})
-      }
-      if (!generation?.closed && refreshesMetadata(error))
+      if (refreshesMetadata(error))
         await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(() => {})
     }
 
@@ -2844,16 +2787,18 @@ const createSendMessages = ({
      * @param {ProduceAttempt} attempt
      * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} owned the
      *   batches' records, taken over
+     * @param {HintedRequest} hinted the request's topic ids; its write is captured at the
+     *   physical write
      * @returns {object}
      */
-    const requestOf = (sent, attempt, owned) => {
+    const requestOf = (sent, attempt, owned, hinted) => {
       const topicData = topicDataOf(
         sent,
         owned,
         batchCodecs(codec, compression, attempt, callbacks)
       )
       return {
-        ...plainRequestOf(topicData.map(({ topic }) => topic)),
+        ...plainRequestOf(hinted),
         acks,
         timeout,
         compression,
@@ -2868,6 +2813,9 @@ const createSendMessages = ({
         perPartitionResults: true,
         guard: attempt.guard,
         [OWNER]: attempt.owner,
+        [ON_WRITE]: () => {
+          hinted.write = cluster.hintWrite()
+        },
       }
     }
 
@@ -3016,9 +2964,10 @@ const createSendMessages = ({
         delivery.carried = true
       })
       let results
+      const hinted = hintedRequestOf(cluster, sent)
       try {
         attempt.bindTransport(broker)
-        const answer = broker.produce(requestOf(sent, attempt, owned))
+        const answer = broker.produce(requestOf(sent, attempt, owned, hinted))
         owned = null
         results = await answer
       } catch (error) {
@@ -3057,6 +3006,7 @@ const createSendMessages = ({
         sent.forEach((batch) => settle(batch, undefined))
         return null
       }
+      publishAnswerHints(cluster, results, hinted, generation, logger)
       let retriable = null
       let seen = false
       for (let index = 0; index < sent.length; index += 1) {

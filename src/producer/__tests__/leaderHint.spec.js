@@ -5,11 +5,7 @@ const createSendMessages = require('../sendMessages')
 const createRetry = require('../../retry')
 const Generation = require('../generation')
 const createDefaultPartitioner = require('../partitioners/default')
-const {
-  decode: decodeProduceV11,
-  parse: parseProduceV11Response,
-} = require('../../protocol/requests/produce/v11/response')
-const v10NotLeaderFixture = require('../../protocol/requests/produce/fixtures/v10_response_not_leader.json')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { partitionResults } = require('../../protocol/requests/produce/partitionResults')
 const { newLogger, connectionOpts } = require('../../../testHelpers')
 
@@ -107,8 +103,10 @@ const createPool = (options) => {
 
 /**
  * A real `Cluster` with a real `MetadataCache`, primed with the given metadata, with only broker
- * discovery stubbed. `answer` decides what each produce request gets back; it is called with the
- * responding node id, the raw request and a running count of every produce call made so far.
+ * discovery stubbed. `answer` decides what each produce request gets back, as
+ * `Broker#produce({ perPartitionResults: true })` resolves it; it is called with the responding
+ * node id, the raw request and a running count of every produce call made so far. A request's
+ * write hook runs first, as a real write does.
  */
 const createHintCluster = ({
   answer,
@@ -165,6 +163,7 @@ const createHintCluster = ({
       },
       metadata: async () => metadataResponse.last,
       produce: async (request) => {
+        request[ON_WRITE]()
         produced.push({ nodeId, request })
         return answer({ nodeId, request, attempt: produced.length })
       },
@@ -197,6 +196,7 @@ const createHintCluster = ({
     },
     metadata: async () => metadataResponse.last,
     produce: async (request) => {
+      request[ON_WRITE]()
       produced.push({ nodeId, request })
       return answer({ nodeId, request, attempt: produced.length })
     },
@@ -209,31 +209,30 @@ const createHintCluster = ({
 }
 
 /**
- * Decodes the committed v10 "not leader" fixture through the real v11 codec and returns the
- * rejection it throws, with `currentLeader`/`nodeEndpoints` overridden to the case's values (a
- * value left `undefined` keeps whatever the fixture itself carries).
+ * The answer to a request for 'test-topic' partition 0 that failed with NOT_LEADER_FOR_PARTITION
+ * and carries a leader hint, as `Broker#produce({ perPartitionResults: true })` resolves it.
+ * @param {{ leaderId?: number, leaderEpoch?: number, nodeEndpoints?: object[] }} [hint]
+ * @returns {import('../../protocol/requests/produce/partitionResults').PartitionResult[]}
  */
-const parseProduceV11 = async (fixture, { leaderId, leaderEpoch, nodeEndpoints } = {}) => {
-  const data = await decodeProduceV11(Buffer.from(fixture.data))
-
-  try {
-    await parseProduceV11Response(data)
-  } catch (e) {
-    if (leaderId !== undefined || leaderEpoch !== undefined) {
-      e.currentLeader = { leaderId, leaderEpoch }
-    }
-    if (nodeEndpoints !== undefined) {
-      e.nodeEndpoints = nodeEndpoints
-    }
-    return e
-  }
-
-  throw new Error('expected the fixture to decode into a rejection')
-}
-
-/** The error a v11 produce response with a leader hint parses into. */
 const notLeaderWithHint = ({ leaderId = 2, leaderEpoch = 6, nodeEndpoints } = {}) =>
-  parseProduceV11(v10NotLeaderFixture, { leaderId, leaderEpoch, nodeEndpoints })
+  partitionResults({
+    nodeEndpoints,
+    topics: [
+      {
+        topicName: 'test-topic',
+        partitions: [
+          {
+            partition: 0,
+            errorCode: 6,
+            baseOffset: '-1',
+            logAppendTime: '-1',
+            logStartOffset: '-1',
+            currentLeader: { leaderId, leaderEpoch },
+          },
+        ],
+      },
+    ],
+  })
 
 /** The minimal EosManager surface `sendMessages` calls, for a non-transactional producer. */
 const eosManagerStub = ({ updateSequence = jest.fn() } = {}) => ({
@@ -265,7 +264,7 @@ describe('Producer > KIP-951 leader hint', () => {
   test('an accepted hint changes the leader the next retrier attempt routes to', async () => {
     const { cluster, produced } = createHintCluster({
       answer: async ({ request, attempt }) => {
-        if (attempt === 1) throw await notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
+        if (attempt === 1) return notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
         return acceptAll({ request })
       },
     })
@@ -281,25 +280,26 @@ describe('Producer > KIP-951 leader hint', () => {
     const generation = new Generation()
     const { cluster } = createHintCluster({
       answer: async ({ request, attempt }) => {
-        if (attempt === 1) throw await notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
+        if (attempt === 1) return notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
         return acceptAll({ request })
       },
     })
-    const applied = jest.spyOn(cluster, 'applyLeaderHint')
+    const published = jest.spyOn(cluster, 'publishLeaderHints')
 
     const send = createSend({ cluster, generation })
     await send({ acks: -1, timeout: 30000, topicMessages })
 
-    expect(applied).toHaveBeenCalledWith(
-      expect.objectContaining({ topic: 'test-topic', partition: 0, leaderId: 2, leaderEpoch: 6 }),
-      { fence: generation }
+    expect(published).toHaveBeenCalledWith(
+      { hints: [{ topic: 'test-topic', partition: 0, leaderId: 2, leaderEpoch: 6 }] },
+      expect.objectContaining({ fence: generation })
     )
+    expect(published.mock.results[0].value).toBe(1)
   })
 
   test('a lower-epoch hint is ignored and the attempt routes unchanged', async () => {
     const { cluster, produced } = createHintCluster({
       answer: async ({ request, attempt }) => {
-        if (attempt <= 2) throw await notLeaderWithHint({ leaderId: 2, leaderEpoch: 4 })
+        if (attempt <= 2) return notLeaderWithHint({ leaderId: 2, leaderEpoch: 4 })
         return acceptAll({ request })
       },
     })
@@ -531,7 +531,7 @@ describe('Producer > KIP-951 leader hint', () => {
       const { cluster, produced } = createHintCluster({
         metadataRecoveryStrategy,
         answer: async ({ request, attempt }) => {
-          if (attempt === 1) throw await notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
+          if (attempt === 1) return notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
           return acceptAll({ request })
         },
       })
@@ -548,12 +548,12 @@ describe('Producer > KIP-951 leader hint', () => {
       const { cluster, produced } = createHintCluster({
         answer: async ({ request, attempt }) => {
           if (attempt === 1) {
-            const error = await notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
+            const results = notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
             if (!withHint) {
-              delete error.currentLeader
-              delete error.nodeEndpoints
+              delete results[0].error.currentLeader
+              delete results[0].error.nodeEndpoints
             }
-            throw error
+            return results
           }
           return acceptAll({ request })
         },
@@ -581,7 +581,7 @@ describe('Producer > KIP-951 leader hint', () => {
       initialMetadata: twoLeadersMetadataResponse(),
       answer: async ({ nodeId, request, attempt }) => {
         if (nodeId === 1 && attempt === 2) {
-          throw await notLeaderWithHint({
+          return notLeaderWithHint({
             leaderId: 2,
             leaderEpoch: 6,
             nodeEndpoints: [{ nodeId: 2, host: '127.0.0.9', port: 9099, rack: null }],
@@ -608,19 +608,19 @@ describe('Producer > KIP-951 leader hint', () => {
     expect(updateSequence).not.toHaveBeenCalled()
   })
 
-  test('a rejecting applyLeaderHint does not replace the produce error or skip the staleMetadata fall-through', async () => {
+  test('a throwing hint publication does not replace the produce error or skip the staleMetadata fall-through', async () => {
     const { cluster, produced } = createHintCluster({
       answer: async ({ request, attempt }) => {
-        if (attempt === 1) throw await notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
+        if (attempt === 1) return notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
         return acceptAll({ request })
       },
     })
 
-    // Simulates any throw inside the hint path (a bad address, a rejecting disconnect, ...):
-    // sendMessages' best-effort `.catch()` must swallow it locally, never touching the produce
-    // error `e` the outer catch is already handling.
-    cluster.applyLeaderHint = jest.fn(async () => {
-      throw new Error('applyLeaderHint rejected')
+    // Simulates any throw inside the hint path (a bad address, a throwing listener, ...):
+    // sendMessages' best-effort catch must swallow it locally, never touching the partition's
+    // produce error that settles or retries the batch.
+    cluster.publishLeaderHints = jest.fn(() => {
+      throw new Error('hint publication failed')
     })
     const refreshMetadataSpy = jest.spyOn(cluster, 'refreshMetadata')
 
@@ -629,7 +629,7 @@ describe('Producer > KIP-951 leader hint', () => {
       expect.objectContaining({ topicName: 'test-topic', partition: 0, errorCode: 0 }),
     ])
 
-    expect(cluster.applyLeaderHint).toHaveBeenCalled()
+    expect(cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
     // The staleMetadata fall-through still ran - the rejection did not skip it.
     expect(refreshMetadataSpy).toHaveBeenCalled()
     // The hint was never actually applied, so routing stays on node 1; the retrier's own backoff
@@ -637,14 +637,12 @@ describe('Producer > KIP-951 leader hint', () => {
     expect(produced.map(({ nodeId }) => nodeId)).toEqual([1, 1])
   })
 
-  test('a rejecting applyLeaderHint leaves the produce error as what the retries ran out on', async () => {
+  test('a throwing hint publication leaves the produce error as what the retries ran out on', async () => {
     const { cluster } = createHintCluster({
-      answer: async () => {
-        throw await notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 })
-      },
+      answer: async () => notLeaderWithHint({ leaderId: 2, leaderEpoch: 6 }),
     })
-    cluster.applyLeaderHint = jest.fn(async () => {
-      throw new Error('applyLeaderHint rejected')
+    cluster.publishLeaderHints = jest.fn(() => {
+      throw new Error('hint publication failed')
     })
     // One attempt and no retry: whatever the first attempt throws is what the call ends with. A
     // hint failure that replaced the produce error would end it with that failure instead.
@@ -657,6 +655,6 @@ describe('Producer > KIP-951 leader hint', () => {
       name: 'KafkaJSProtocolError',
       type: 'NOT_LEADER_FOR_PARTITION',
     })
-    expect(cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
+    expect(cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
   })
 })

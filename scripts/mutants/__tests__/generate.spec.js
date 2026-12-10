@@ -1049,8 +1049,8 @@ describe('scripts/mutants/generate.js', () => {
       [
         'producer send: a request keyed by topic id only when every id is known',
         'src/producer/sendMessages.js',
-        'const topicIdsOf',
-        '    if (topicId === undefined) {',
+        'const knownTopicIds',
+        '    if (topicId === null) return undefined',
         'negated-condition',
         [
           `${PRODUCER}/sendMessages.spec.js`,
