@@ -1,6 +1,7 @@
 const Cluster = require('../index')
 const { runWithDeadline, currentDeadline } = require('../../admin/deadline')
 const BrokerPool = require('../brokerPool')
+const MetadataHold = require('../metadataHold')
 const ClientTelemetry = require('../../telemetry/client')
 const TelemetryMetrics = require('../../telemetry/metrics')
 const builderFactory = require('../connectionPoolBuilder')
@@ -151,6 +152,7 @@ describe('dedicated telemetry transport', () => {
     const pool = Object.create(BrokerPool.prototype)
     pool.telemetryEndpointRevision = 0n
     pool.telemetryAdvertisements = new WeakMap()
+    pool.metadataHold = new MetadataHold(() => {})
     let ready = true
     const broker = {
       nodeId: 1,
