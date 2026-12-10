@@ -4865,9 +4865,14 @@ describe('listed telemetry stream', () => {
   const listed = { segment: 's', ordinal: 3 }
   const established = [metadata(1, 10), connect(2, 3, 11), push(3, 3)]
 
-  test('returns the one open socket that connected after Metadata and carried an accepted Push', () => {
+  test('returns the one open socket that carried an accepted Push written after the Metadata answer', () => {
     expect(listedTelemetry(established, [listed], ID)).toBe(listed)
     expect(readMetadata(established)).toBe(true)
+  })
+
+  test('keeps a socket dialed before the Metadata answer that telemetry still pushes on after it', () => {
+    const kept = [connect(1, 3, 5), metadata(2, 10), push(3, 3)]
+    expect(listedTelemetry(kept, [listed], ID)).toBe(listed)
   })
 
   test.each([
@@ -4878,8 +4883,8 @@ describe('listed telemetry stream', () => {
       [listed],
     ],
     [
-      'a bootstrap-address socket that connected before the Metadata answer',
-      [connect(1, 3, 5), metadata(2, 10), push(3, 3)],
+      'a bootstrap-address socket whose accepted Push was written before the Metadata answer',
+      [connect(1, 3, 1), push(2, 3), metadata(3, 25)],
       [listed],
     ],
     ['no accepted Push on the socket', [metadata(1, 10), connect(2, 3, 11)], [listed]],

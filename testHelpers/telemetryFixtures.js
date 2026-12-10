@@ -2132,10 +2132,10 @@ const readMetadata = (records) =>
 
 /**
  * The telemetry socket a client keeps once it has read Metadata. Telemetry starts on the bootstrap
- * address and leaves it on the first Metadata answer that lists brokers, then opens its own socket
- * on a listed broker. The stream is established there when that socket is the one open telemetry
- * socket, it connected after the first Metadata answer, and it carried an accepted nonempty Push.
- * A bootstrap-address socket always connected before that answer, so it never qualifies.
+ * address and, when the client processes the first Metadata answer that lists brokers, closes a
+ * socket it no longer uses at once and reopens on a listed broker. The stream is established when
+ * the one open telemetry socket carried an accepted nonempty Push written after that answer: the
+ * Push's own answer comes a round trip later, so a socket telemetry was leaving is closed by then.
  * @param {object[]} records the client's observer transcript
  * @param {{ordinal:number}[]} open the open sockets classified as telemetry by a 71/72 frame;
  *   `ordinal` is the observer socket id
@@ -2146,14 +2146,14 @@ const listedTelemetry = (records, open, uuid) => {
   if (open.length !== 1) return undefined
   const [socket] = open
   const metadata = records.find((r) => r.type === 'request' && r.apiKey === 3 && r.response)
-  const connect = records.find((r) => r.type === 'connect' && r.socketId === socket.ordinal)
-  if (!metadata || !connect || connect.at <= metadata.response.responseAt) return undefined
+  if (!metadata) return undefined
   const wanted = canonicalUuid(uuid)
   const pushed = records.some(
     (r) =>
       r.type === 'request' &&
       r.apiKey === 72 &&
       r.socketId === socket.ordinal &&
+      r.writeAt > metadata.response.responseAt &&
       !r.terminating &&
       r.uuid === wanted &&
       r.metricsBytes > 0 &&

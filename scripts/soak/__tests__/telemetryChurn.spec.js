@@ -2448,7 +2448,7 @@ describe('telemetry profile worker', () => {
     writeAt,
     response: { errorCode: 0, responseAt: writeAt + 2 },
   })
-  /** A lifecycle that read Metadata and keeps telemetry on listed socket 3 with an accepted Push. */
+  /** A lifecycle that read Metadata and then had an accepted Push on telemetry socket 3. */
   const listedRecords = () => [metadataRecord(1, 5), connectRecord(2, 3, 6), pushRecord(3, 3)]
 
   test('faults one telemetry socket beside ordinary work and proves the recovery Get', async () => {
@@ -2520,7 +2520,7 @@ describe('telemetry profile worker', () => {
   })
 
   test('never arms a fault on a bootstrap-address socket telemetry has not left', async () => {
-    const records = [connectRecord(1, 2, 1), metadataRecord(2, 5), pushRecord(3, 2)]
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2), metadataRecord(3, 25)]
     const current = { id: 'producer-lc-2', observer: observerOf(records) }
     const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
     const { worker, ordinary } = make({ current, tap })

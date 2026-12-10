@@ -29109,8 +29109,9 @@
         "src/telemetry/__tests__/telemetryQueueRevocation.spec.js › Telemetry re-attaches to a listed broker after leaving the bootstrap address an attach to a broker that lacks the telemetry APIs refuses that broker, so later broker events do not dial it again",
         "src/cluster/__tests__/telemetryTransport.spec.js › telemetry targets after its own connection to a listed broker is lost, telemetry backs off and sends its next Get on a new connection to a listed broker",
         "src/network/connectionPool.spec.js › ConnectionPool structural invariant retiring refuses what is queued unwritten on both slots and what reaches a connection later, each with its own error before any reply, and still answers the written requests",
-        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream returns the one open socket that connected after Metadata and carried an accepted Push",
-        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses a bootstrap-address socket that connected before the Metadata answer",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream returns the one open socket that carried an accepted Push written after the Metadata answer",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream keeps a socket dialed before the Metadata answer that telemetry still pushes on after it",
+        "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses a bootstrap-address socket whose accepted Push was written before the Metadata answer",
         "testHelpers/__tests__/telemetryFixtures.spec.js › listed telemetry stream refuses the bootstrap socket still open beside it",
         "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker arms the fault of an idle lifecycle only after a core request moved telemetry to a listed broker",
         "scripts/soak/__tests__/telemetryChurn.spec.js › telemetry profile worker never arms a fault on a bootstrap-address socket telemetry has not left"
