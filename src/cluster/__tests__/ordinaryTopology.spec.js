@@ -866,7 +866,9 @@ describe('Cluster > ordinary topology', () => {
     const update = jest.spyOn(cluster.metadataCache, 'update')
     const telemetry = jest.spyOn(pool, 'notifyTelemetryAdvertisements')
     const notes = []
-    cluster.onRoutingChange(() => notes.push(pool.metadata.topicMetadata.map(({ topic }) => topic)))
+    // The image keeps the answer's row order, which neither the client nor the broker defines.
+    const imageTopics = () => pool.metadata.topicMetadata.map(({ topic }) => topic).sort()
+    cluster.onRoutingChange(() => notes.push(imageTopics()))
     followUp.deliver()
     await Promise.all([b, c])
 
@@ -874,7 +876,7 @@ describe('Cluster > ordinary topology', () => {
     expect(update).toHaveBeenCalledTimes(1)
     expect(telemetry).toHaveBeenCalledTimes(1)
     expect(notes).toEqual([['b', 'c']])
-    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['b', 'c'])
+    expect(imageTopics()).toEqual(['b', 'c'])
     expect([cluster.metadataCache.leader('b', 0), cluster.metadataCache.leader('c', 0)]).toEqual([
       1, 2,
     ])
