@@ -290,6 +290,7 @@ const createDroppingBroker = (log, { maxInFlightRequests } = {}) => {
     generation: 0,
     isConnected: () => connection.isConnected(),
     isAuthenticated: () => true,
+    throwIfRetired: () => {},
     getConnection: async () => {
       if (!connection.isConnected()) {
         await connection.connect()

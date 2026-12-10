@@ -175,6 +175,7 @@ describe('Broker > findGroupCoordinator answer', () => {
       },
     })
     harnesses.push(harness)
+    await harness.broker.connect()
 
     const ownerA = { probe: 'A' }
     const ownerB = { probe: 'B' }

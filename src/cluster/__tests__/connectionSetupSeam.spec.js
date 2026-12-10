@@ -81,6 +81,8 @@ it.each(['direct Fetch', 'periodic reauthentication'])(
     const acquiring = broker.connectionPool.getConnection(1)
     await jest.advanceTimersByTimeAsync(5)
     const connection = await acquiring
+    // Dialled outside Broker#connect, this socket negotiated nothing; the node answers alike.
+    connection.setVersions(broker.versions)
     if (mode === 'periodic reauthentication') {
       const authentication = connection.authenticate()
       await jest.advanceTimersByTimeAsync(5)

@@ -3411,9 +3411,10 @@ module.exports = class Broker {
    * `connect()`'s non-reentrant lock. Per request this costs one slot lookup and one generation
    * comparison.
    *
-   * The connection is then acquired, which dials it again only if it closed after its setup. Only
-   * then is the generation captured and the request handed to the pool's established-send path,
-   * which has no await or reconnect before Connection#send. ApiVersions uses the same acquisition
+   * The connection is then acquired. A socket that closed or was re-dialled between its setup and
+   * its acquisition is set up once more and acquired again, so a request is never written on a
+   * socket that did not negotiate. Only then is the generation captured and the request handed to
+   * the pool's established-send path, which has no await or reconnect before Connection#send. ApiVersions uses the same acquisition
    * and snapshot without re-entering the negotiation lock. A late reconnect leaves the slot's
    * table stale so its next request negotiates again; this already-built request keeps its chosen
    * version.
@@ -3486,20 +3487,29 @@ module.exports = class Broker {
         pool.throwIfRetired()
         pool.throwIfAuthenticationBlackedOut(connection)
       } else {
-        if (negotiates) {
-          const index = pool.connectionIndexFor(apiKey)
-          if (!pool.pool[index].isConnected() || !this.slotNegotiated(pool, index)) {
+        const index = negotiates ? pool.connectionIndexFor(apiKey) : 0
+        // A second pass only when the socket closed or was re-dialled between setup and acquisition.
+        for (let pass = 0; ; pass += 1) {
+          if (
+            negotiates &&
+            (!pool.pool[index].isConnected() || !this.slotNegotiated(pool, index))
+          ) {
             await this.connect(setupGuard ? { apiKey, guard: setupGuard } : { apiKey })
             this.throwIfReplaced(pool)
             currentDeadline()?.check()
           }
+          connection = await (guard
+            ? pool.getConnectionByRequest(protocolRequest, { guard })
+            : pool.getConnectionByRequest(protocolRequest))
+          this.throwIfReplaced(pool)
+          currentDeadline()?.check()
+          if (
+            !negotiates ||
+            pass === 1 ||
+            (connection.isConnected() && this.slotNegotiated(pool, index))
+          )
+            break
         }
-
-        connection = await (guard
-          ? pool.getConnectionByRequest(protocolRequest, { guard })
-          : pool.getConnectionByRequest(protocolRequest))
-        this.throwIfReplaced(pool)
-        currentDeadline()?.check()
       }
 
       this.throwIfRefused(guard)

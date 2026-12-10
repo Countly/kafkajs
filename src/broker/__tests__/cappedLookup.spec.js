@@ -53,7 +53,7 @@ const createBroker = (brokerVersions = versions) => {
     logger: newLogger(),
     versions: brokerVersions,
   })
-  pinVersions(broker, brokerVersions)
+  if (brokerVersions) pinVersions(broker, brokerVersions)
   return broker
 }
 
@@ -142,8 +142,7 @@ describe('Broker > capped lookup and negotiated version', () => {
     // however many versions the codec implements - including after a later task extends Fetch
     // toward v18.
     test('answers null before the broker has negotiated anything', () => {
-      const broker = createBroker()
-      broker.versions = null
+      const broker = createBroker(null)
 
       // Documented as total: a caller reads null as "not available here" and degrades.
       expect(broker.negotiatedVersion(apiKeys.Fetch, requests.Fetch)).toBeNull()
