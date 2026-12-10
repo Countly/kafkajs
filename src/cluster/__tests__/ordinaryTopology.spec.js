@@ -2,11 +2,15 @@ const Cluster = require('../index')
 const OrdinaryTopology = require('../ordinaryTopology')
 const MetadataRequests = require('../metadataRequests')
 const {
+  KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
   KafkaJSMetadataNotLoaded,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRequestTimeoutError,
+  KafkaJSTimeout,
 } = require('../../errors')
+const Generation = require('../../producer/generation')
+const { runWithDeadline } = require('../../admin/deadline')
 const { ON_WRITE } = require('../../broker/privateOptions')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
@@ -833,6 +837,286 @@ describe('Cluster > ordinary topology', () => {
     expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['x'])
     expect(cluster.topicId('y')).toBeUndefined()
   })
+
+  test("refreshes that share one Metadata answer publish it once: one broker table, one cache write, one routing note, and the image holds every refresh's rows", async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    await cluster.findBroker({ nodeId: 1 })
+    const pool = cluster.brokerPool
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const first = pool.refreshMetadata(['a'])
+    await hold.executed()
+    const b = pool.refreshMetadata(['b'])
+    const c = pool.refreshMetadata(['c'])
+    const followUp = scripted.holdReply({ api: 'Metadata' })
+    await turns()
+    hold.deliver()
+    await first
+    expect(askedFor(await followUp.executed())).toEqual(['b', 'c'])
+
+    const publish = jest.spyOn(pool.topology, 'publish')
+    const update = jest.spyOn(cluster.metadataCache, 'update')
+    const telemetry = jest.spyOn(pool, 'notifyTelemetryAdvertisements')
+    const notes = []
+    cluster.onRoutingChange(() => notes.push(pool.metadata.topicMetadata.map(({ topic }) => topic)))
+    followUp.deliver()
+    await Promise.all([b, c])
+
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(telemetry).toHaveBeenCalledTimes(1)
+    expect(notes).toEqual([['b', 'c']])
+    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['b', 'c'])
+    expect([cluster.metadataCache.leader('b', 0), cluster.metadataCache.leader('c', 0)]).toEqual([
+      1, 2,
+    ])
+  })
+
+  /** @returns {object[]} `rows` as given, or reversed */
+  const ordered = (rows, order) => (order === 'reverse' ? [...rows].reverse() : rows)
+
+  const ALIAS_CASES = ['forward', 'reverse'].flatMap((metadataOrder) =>
+    ['forward', 'reverse'].flatMap((hintOrder) =>
+      ['with', 'without'].flatMap((endpoint) =>
+        ['left out', 'removed', 'moved'].map((action) => [
+          metadataOrder,
+          hintOrder,
+          endpoint,
+          action,
+        ])
+      )
+    )
+  )
+
+  // Listener 1 is A (9092, the seed address) and listener 2 is B (9093); the image names 1/B, 2/A.
+  test.each(ALIAS_CASES)(
+    '%s Metadata rows, %s hint rows, hint %s an endpoint for 2, node 2 %s during its held setup: the bootstrap alias keeps 1/B and 2/A exclusive at their listeners and next sends, and the obsolete handle is disposed once',
+    async (metadataOrder, hintOrder, endpoint, action) => {
+      const { scripted, cluster, state } = open()
+      state.image = ordered([row(1, 9093), row(2, 9092)], metadataOrder)
+      state.topics = {
+        a: { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 0 },
+        b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      }
+      await cluster.connect()
+      const pool = cluster.brokerPool
+      const bootstrap = pool.seedBroker
+      const retireBootstrap = jest.spyOn(bootstrap, 'retire')
+      const sends = () =>
+        metadataRequests(scripted).map(({ node, generation }) => `${node}/${generation}`)
+
+      await cluster.refreshMetadata()
+      const one = await pool.findBroker({ nodeId: 1 })
+      const two = await pool.findBroker({ nodeId: 2 })
+      expect(pool.seedBroker).toBeUndefined()
+      expect(two).not.toBe(bootstrap)
+      expect([one.connectionPool.port, two.connectionPool.port]).toEqual([9093, 9092])
+      await one.metadata(['b'])
+      await two.metadata(['a'])
+      expect(sends()).toEqual(['1/1', '2/1', '1/2'])
+
+      // Node 2's next setup at A is held.
+      const retireTwo = jest.spyOn(two, 'retire')
+      scripted.brokerDisconnect(1, 2)
+      await turns()
+      expect(two.isConnected()).toBe(false)
+      scripted.blackhole(1)
+      const setup = pool.findBroker({ nodeId: 2 }).then(
+        () => null,
+        (error) => error
+      )
+      await turns()
+      expect(scripted.heldDialsTo(1)).toBe(1)
+
+      const { revision } = pool.topology
+      const hints = ordered(
+        [
+          { topic: 'a', partition: 0, leaderId: 2, leaderEpoch: 1 },
+          { topic: 'b', partition: 0, leaderId: 1, leaderEpoch: 1 },
+        ],
+        hintOrder
+      )
+      const endpoints = ordered(
+        [row(1, 9093), ...(endpoint === 'with' ? [row(2, 9092)] : [])],
+        hintOrder
+      )
+      const topicIds = new Map([
+        ['a', TOPIC_A],
+        ['b', TOPIC_B],
+      ])
+      expect(pool.publishLeaderHints(hints, endpoints, { write: pool.hintWrite(), topicIds })).toBe(
+        2
+      )
+      expect(pool.brokers[1]).toBe(one)
+      expect(pool.brokers[2]).toBe(two)
+      expect(pool.topology.revision).toBe(revision)
+      expect(scripted.heldDialsTo(1)).toBe(1)
+
+      if (action === 'left out') {
+        state.image = [row(1, 9093)]
+        state.topics.a = { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 2 }
+        await cluster.refreshMetadata()
+      } else if (action === 'removed') {
+        cluster.removeBroker({ host: HOST, port: 9092 })
+      } else {
+        state.image = ordered([row(1, 9093), row(2, 9094)], metadataOrder)
+        await cluster.refreshMetadata()
+      }
+      await turns()
+
+      expect(await setup).toBeInstanceOf(KafkaJSConnectionError)
+      expect(two.retired).toBe(true)
+      expect(retireTwo).toHaveBeenCalledTimes(1)
+      expect(scripted.heldDialsTo(1)).toBe(0)
+      scripted.release(1)
+      await turns(20)
+      expect(
+        scripted.requests().filter(({ node, generation }) => node === 1 && generation > 2)
+      ).toEqual([])
+
+      await one.metadata(['b'])
+      expect(sends().at(-1)).toBe('2/1')
+      if (action === 'moved') {
+        const moved = await pool.findBroker({ nodeId: 2 })
+        expect(moved).not.toBe(two)
+        expect(moved.connectionPool.port).toBe(9094)
+        await moved.metadata(['a'])
+        expect(sends().at(-1)).toBe('3/1')
+      } else {
+        await expect(pool.findBroker({ nodeId: 2 })).rejects.toBeInstanceOf(KafkaJSBrokerNotFound)
+      }
+
+      await cluster.refreshMetadata()
+      expect(retireTwo).toHaveBeenCalledTimes(1)
+      expect(retireBootstrap).toHaveBeenCalledTimes(1)
+      expect(Object.values(pool.brokers)).not.toContain(bootstrap)
+      expect(Object.values(pool.brokers)).not.toContain(two)
+      expect(scripted.socketsOpenedTo({ host: HOST, port: 9092 })).toBe(3)
+    }
+  )
+
+  // Node 2 is at A (9093, listener 2) and a hint moves it to B (9094, listener 3).
+  test.each([
+    'B dial released first',
+    'A reply delivered first',
+    'fresh sends time out before B connects',
+  ])(
+    '%s: a cancelled waiter during the N/A→B setup leaves B authoritative; a repeated B keeps its handle, fresh controller and partition sends use B or time out unwritten, and the request written on A receives its own reply',
+    async (sequence) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const { scripted, cluster, state } = open({ options: { requestTimeout: 30000 } })
+      state.image = [row(2, 9093), row(1, 9092)]
+      state.topics = { a: { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 0 } }
+      await cluster.connect()
+      await cluster.refreshMetadata()
+      const pool = cluster.brokerPool
+      await pool.findBroker({ nodeId: 1 })
+      const old = await pool.findBroker({ nodeId: 2 })
+      expect(pool.metadata.controllerId).toBe(2)
+      const topicIds = new Map([['a', TOPIC_A]])
+      const hint = (leaderEpoch) =>
+        pool.publishLeaderHints(
+          [{ topic: 'a', partition: 0, leaderId: 2, leaderEpoch }],
+          [row(2, 9094)],
+          { write: pool.hintWrite(), topicIds }
+        )
+
+      // A refresh written on A; its reply, an image that names 2 at A, is kept.
+      jest.spyOn(pool, 'findConnectedBroker').mockResolvedValueOnce(old)
+      const reply = scripted.holdReply({ api: 'Metadata', node: 2 })
+      const refresh = pool.refreshMetadata(['a'])
+      const written = await reply.executed()
+      state.image = [row(2, 9094), row(1, 9092)]
+
+      scripted.blackhole(3)
+      expect(hint(1)).toBe(1)
+      const moved = pool.brokers[2]
+      expect(moved).not.toBe(old)
+      expect(moved.connectionPool.port).toBe(9094)
+      expect(old.retired).toBe(true)
+      expect(cluster.metadataCache.leader('a', 0)).toBe(2)
+
+      const timesOut = sequence === 'fresh sends time out before B connects'
+      const send = (name, find) =>
+        runWithDeadline(name, timesOut ? 1000 : 60000, async () =>
+          (await find()).metadata(['a'])
+        ).then(
+          () => null,
+          (error) => error
+        )
+      const partition = send('partition', () =>
+        pool.findBroker({ nodeId: cluster.metadataCache.leader('a', 0) })
+      )
+      const controller = send('controller', () => cluster.findControllerBroker())
+      const fence = new Generation()
+      const left = new Error('the waiter left')
+      const cancelled = runWithDeadline(
+        'cancelled',
+        60000,
+        () => pool.findBroker({ nodeId: 2 }),
+        fence
+      ).then(
+        () => null,
+        (error) => error
+      )
+      await turns()
+      expect(scripted.heldDialsTo(3)).toBe(1)
+      fence.close(left)
+      expect(await cancelled).toBe(left)
+
+      expect(hint(2)).toBe(1)
+      expect(pool.brokers[2]).toBe(moved)
+      expect(scripted.heldDialsTo(3)).toBe(1)
+
+      const atB = () => metadataRequests(scripted).filter(({ node }) => node === 3).length
+      const deliverA = async () => {
+        reply.deliver()
+        await expect(refresh).resolves.toBeUndefined()
+        expect(typeof written.answeredOrder).toBe('number')
+        expect(pool.brokers[2]).toBe(moved)
+      }
+      if (sequence === 'B dial released first') {
+        scripted.release(3)
+        expect(await partition).toBeNull()
+        expect(await controller).toBeNull()
+        expect(atB()).toBe(2)
+        await deliverA()
+      } else if (sequence === 'A reply delivered first') {
+        await deliverA()
+        expect(atB()).toBe(0)
+        scripted.release(3)
+        expect(await partition).toBeNull()
+        expect(await controller).toBeNull()
+        expect(atB()).toBe(2)
+      } else {
+        await jest.advanceTimersByTimeAsync(1000)
+        expect(await partition).toBeInstanceOf(KafkaJSTimeout)
+        expect(await controller).toBeInstanceOf(KafkaJSTimeout)
+        await deliverA()
+        scripted.release(3)
+        await turns(20)
+        expect(atB()).toBe(0)
+        const again = await pool.findBroker({ nodeId: 2 })
+        expect(again).toBe(moved)
+        await again.metadata(['a'])
+        expect(atB()).toBe(1)
+      }
+
+      expect(pool.brokers[2]).toBe(moved)
+      expect(
+        scripted.requests().filter(({ node, order }) => node === 2 && order > written.order)
+      ).toEqual([])
+      expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
+    }
+  )
 
   test('a refresh that waited behind another request, and so sent nothing, asks again on the new lifecycle when a rebootstrap closes the line', async () => {
     const { scripted, cluster, state } = open()

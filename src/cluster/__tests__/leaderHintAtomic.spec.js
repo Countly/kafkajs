@@ -1,5 +1,6 @@
 const Cluster = require('../index')
 const createProducer = require('../../producer')
+const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { newLogger } = require('testHelpers')
@@ -437,4 +438,229 @@ describe('Cluster > leader hint publication', () => {
 
     expect(view(cluster)).toMatchObject({ a0: [2, 6], a1: [2, 6] })
   })
+})
+
+describe('Cluster > endpoint sources', () => {
+  const clusters = []
+  const scripts = []
+  const LISTENER_AT = { 9092: 1, 9093: 2, 9094: 3, 9096: 12 }
+  const GROUP = 'group-G'
+  // Node 2 starts at P; the first source names Q, the second Q again (equal) or R (divergent).
+  const P = 9093
+  const Q = 9094
+  const R = 9096
+
+  afterEach(async () => {
+    for (const scripted of scripts.splice(0)) scripted.cancelReplyHolds()
+    await Promise.all(
+      clusters.splice(0).map((cluster) => cluster.disconnect({ drainTimeout: 0 }).catch(() => {}))
+    )
+  })
+
+  /**
+   * A real `Cluster` over scripted brokers, seeded at 9092 by a dynamic seed list, holding the
+   * image `[1:9092, 2:P]` and topic `a` led by node 1 at epoch 5. Metadata answers `state.image`,
+   * FindCoordinator names node 2 at `state.coordinator`.
+   * @returns {Promise<{ scripted: ScriptedCluster, cluster: Cluster, state: object }>}
+   */
+  const ready = async () => {
+    const scripted = new ScriptedCluster({ schedule: new Schedule(), nodes: LISTENERS })
+    scripts.push(scripted)
+    const state = { image: [row(1, 9092), row(2, P)], seeds: [`${HOST}:9092`], coordinator: null }
+    scripted.answer('Metadata', () => ({
+      brokers: state.image,
+      controllerId: 1,
+      topics: [topicRow({ topicId: TOPIC_A, leaderId: 1, leaderEpoch: 5 })],
+      errorCode: 0,
+    }))
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      throttleTime: 0,
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: 2,
+        host: HOST,
+        port: state.coordinator,
+        errorCode: 0,
+        errorMessage: '',
+      })),
+    }))
+    scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
+    const cluster = new Cluster({
+      brokers: async () => state.seeds,
+      clientId: 'leader-hint-test',
+      socketFactory: scripted.socketFactory,
+      logger: newLogger(),
+      connectionTimeout: 5000,
+      authenticationTimeout: 5000,
+      requestTimeout: 5000,
+      enforceRequestTimeout: false,
+      metadataMaxAge: 300000,
+      allowAutoTopicCreation: false,
+      maxInFlightRequests: 5,
+      retry: { retries: 0, initialRetryTime: 1, maxRetryTime: 1 },
+    })
+    clusters.push(cluster)
+    await cluster.connect()
+    await cluster.addTargetTopic('a')
+    return { scripted, cluster, state }
+  }
+
+  /**
+   * One source of node 2's address. `begin` writes its request, keeping a broker's reply, and
+   * `finish` applies its answer. A seed is a rebootstrap to a seed at `port` and its discovery,
+   * done in `begin`. A hint and a Metadata request also move the broker's own image to `port`.
+   * @returns {{ begin: () => Promise<void>, finish: () => Promise<void> }}
+   */
+  const source = (kind, port, { scripted, cluster, state }, seen) => {
+    let hold = null
+    let done = null
+    let write = null
+    if (kind === 'Metadata') {
+      return {
+        begin: async () => {
+          state.image = [row(1, 9092), row(2, port)]
+          hold = scripted.holdReply({ api: 'Metadata' })
+          done = cluster.refreshMetadata()
+          await hold.executed()
+        },
+        finish: async () => {
+          hold.deliver()
+          await done
+        },
+      }
+    }
+    if (kind === 'hint') {
+      return {
+        begin: async () => {
+          state.image = [row(1, 9092), row(2, port)]
+          write = cluster.hintWrite()
+        },
+        finish: async () => {
+          seen.hinted = cluster.publishLeaderHints(
+            { hints: [hint(0, 2, 6)], nodeEndpoints: [row(2, port)] },
+            { write, topicIds: new Map([['a', TOPIC_A]]) }
+          )
+        },
+      }
+    }
+    if (kind === 'coordinator answer') {
+      return {
+        begin: async () => {
+          state.coordinator = port
+          seen.lease = cluster.acquireCoordinatorLease({
+            coordinatorType: COORDINATOR_TYPES.GROUP,
+            key: GROUP,
+          })
+          hold = scripted.holdReply({ api: 'FindCoordinator' })
+          done = cluster.resolveCoordinator(seen.lease)
+          await hold.executed()
+        },
+        finish: async () => {
+          hold.deliver()
+          await done
+        },
+      }
+    }
+    return {
+      begin: async () => {
+        state.seeds = [`${HOST}:${port}`]
+        await cluster.brokerPool.rebootstrap('required')
+        await cluster.refreshMetadata()
+        seen.seed = {
+          node: LISTENER_AT[port],
+          generation: scripted.socketsOpenedTo({ host: HOST, port }),
+        }
+      },
+      finish: async () => {},
+    }
+  }
+
+  const KINDS = ['Metadata', 'hint', 'coordinator answer', 'seed']
+  const PAIRS = KINDS.flatMap((kind, i) => KINDS.slice(i + 1).map((other) => [kind, other]))
+  const CASES = PAIRS.flatMap(([x, y]) => [
+    [x, y],
+    [y, x],
+  ]).flatMap(([first, second]) => [
+    [first, second, 'equal'],
+    [first, second, 'divergent'],
+  ])
+
+  test.each(CASES)(
+    '%s then %s, %s addresses: a stale hint falls back, a fresh hint wins, the coordinator follows its answer and the seed only discovers, by the actual sends',
+    async (first, second, addresses) => {
+      const env = await ready()
+      const { scripted, cluster } = env
+      const ports = [Q, addresses === 'equal' ? Q : R]
+      const seen = {}
+      const [early, late] = [
+        source(first, ports[0], env, seen),
+        source(second, ports[1], env, seen),
+      ]
+
+      // The first source's answer arrives after the second's, except that a Metadata or coordinator
+      // request is never left in flight across a rebootstrap.
+      if (second === 'seed' && first !== 'hint') {
+        await early.begin()
+        await early.finish()
+        await late.begin()
+      } else {
+        await early.begin()
+        await late.begin()
+        await late.finish()
+        await early.finish()
+      }
+
+      // Ordinary routing follows the newest image or hint; a hint written before an image that
+      // moved the broker elsewhere, or before a rebootstrap, moves nothing.
+      const pair = [first, second]
+      let ordinary = P
+      pair.forEach((kind, i) => {
+        if (kind === 'Metadata' || kind === 'hint') ordinary = ports[i]
+      })
+      const stale =
+        first === 'hint' && ((second === 'Metadata' && ports[0] !== ports[1]) || second === 'seed')
+      if (pair.includes('hint')) expect(seen.hinted).toBe(stale ? 0 : 1)
+
+      const two = await cluster.brokerPool.findBroker({ nodeId: 2 })
+      expect(two.connectionPool.port).toBe(ordinary)
+      await two.metadata(['a'])
+      const sent = scripted
+        .requests()
+        .filter(({ api }) => api === 'Metadata')
+        .at(-1)
+      expect(sent.node).toBe(LISTENER_AT[ordinary])
+
+      if (pair.includes('coordinator answer')) {
+        const answered = ports[pair.indexOf('coordinator answer')]
+        if (first === 'coordinator answer' && second === 'seed') {
+          seen.lease.release()
+          seen.lease = cluster.acquireCoordinatorLease({
+            coordinatorType: COORDINATOR_TYPES.GROUP,
+            key: GROUP,
+          })
+          await cluster.resolveCoordinator(seen.lease)
+        }
+        await cluster.sendToCoordinator(seen.lease, (broker) =>
+          broker.heartbeat({ groupId: GROUP, groupGenerationId: 1, memberId: 'member' })
+        )
+        const beat = scripted
+          .requests()
+          .filter(({ api }) => api === 'Heartbeat')
+          .at(-1)
+        expect(beat.node).toBe(LISTENER_AT[answered])
+        seen.lease.release()
+      }
+
+      // Each bootstrap connection carried only discovery.
+      for (const { node, generation } of [{ node: 1, generation: 1 }, seen.seed].filter(Boolean)) {
+        const apis = scripted
+          .requests()
+          .filter((request) => request.node === node && request.generation === generation)
+          .map(({ api }) => api)
+        expect(apis).toContain('Metadata')
+        expect(apis.filter((api) => api !== 'ApiVersions' && api !== 'Metadata')).toEqual([])
+        expect([sent.node, sent.generation]).not.toEqual([node, generation])
+      }
+    }
+  )
 })

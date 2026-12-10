@@ -230,8 +230,8 @@ describe('Cluster > metadata cache wiring', () => {
     // Source-level proof, not a timing race: the order test above cannot see an await inserted
     // between the assignment and update(). This asserts the no-intervening-await guarantee
     // directly, by inspecting the method body between the two statements for a bare `await`.
-    const source = BrokerPool.prototype.publishMetadata.toString()
-    const assignmentText = 'this.metadata = response'
+    const source = BrokerPool.prototype.publishAnswer.toString()
+    const assignmentText = 'this.metadata ='
     const assignmentIndex = source.lastIndexOf(assignmentText)
     const updateIndex = source.indexOf('this.metadataCache.update(', assignmentIndex)
 

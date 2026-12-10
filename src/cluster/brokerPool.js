@@ -1755,23 +1755,34 @@ module.exports = class BrokerPool {
             allowAutoTopicCreation: allowAutoTopicCreation ?? broker.allowAutoTopicCreation,
             broker,
             refusal,
-          }
-          try {
-            await this.requestMetadata(demand, (response) => {
+            judge: (response) => {
               fence?.check()
-              check()
-              if (!applicable()) return
-              this.publishMetadata(response, {
+              const refused = guard?.()
+              if (refused) throw refused
+              if (!applicable()) return null
+              return this.judgeMetadata(response, {
                 topics,
                 accept,
                 establishment,
                 allowLeaderless,
-                applicable,
-                fence,
-                guard,
-                onMetadata,
               })
-            })
+            },
+            published: (metadata, publication) => {
+              const isLatest = () =>
+                applicable() &&
+                this.metadataPublications === publication &&
+                !fence?.closed &&
+                !guard?.()
+              if (!isLatest()) return
+              onMetadata?.(metadata)
+              if (!isLatest()) return
+              this.metadataExpireAt = Date.now() + this.metadataMaxAge
+            },
+          }
+          try {
+            const failed = await this.requestMetadata(demand)
+            check()
+            if (failed) throw failed
             return
           } catch (e) {
             fence?.check()
@@ -1848,6 +1859,7 @@ module.exports = class BrokerPool {
           select: (preferred, avoided) => this.metadataSender(preferred, avoided),
           bound: this.requestTimeout + METADATA_BOUND_MARGIN_MS,
           timeout: this.requestTimeout,
+          publish: (answer, demands) => this.publishAnswer(answer, demands),
         }),
       }
     }
@@ -1906,91 +1918,140 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Sends one refresh's Metadata request on this lifecycle's line and publishes its answer before
-   * the line's next request can start. An image that a leader hint overtook after the request was
-   * written is not published: the refresh joins the next request once, and fails as retriable,
-   * for its own retrier, when that image was overtaken too.
+   * Sends one refresh's Metadata request on this lifecycle's line and takes what the line's one
+   * publication of the answer (`publishAnswer`) gave it. An image that a leader hint overtook
+   * after the request was written is not published: the refresh joins the next request once, and
+   * fails as retriable, for its own retrier, when that image was overtaken too.
    * @private
    * @param {import('./metadataRequests').MetadataDemand} demand
-   * @param {(response: object) => void} publish synchronous; runs before the next request starts
-   * @returns {Promise<void>}
+   * @returns {Promise<Error|null>} the refresh's own failure in that publication, else null
    * @throws {Error} the request's failure, the demand's refusal, or the overtaken image's failure
    */
-  async requestMetadata(demand, publish) {
+  async requestMetadata(demand) {
     const requests = this.metadataRequests()
     let ticket = requests.enroll(demand)
     try {
-      const overtaken = ({ response, writtenAt }) =>
-        writtenAt !== null && this.topology.conflicts(response.brokers ?? [], writtenAt)
       let answer = await waitOf(() => ticket.answer)
-      if (overtaken(answer)) {
+      if (answer.published.overtaken) {
         const stale = ticket
         ticket = requests.enroll(demand)
         stale.release()
         answer = await waitOf(() => ticket.answer)
-        if (overtaken(answer)) {
+        if (answer.published.overtaken) {
           throw MetadataRequests.retry('A leader hint overtook the metadata image')
         }
       }
-      publish(answer.response)
+      return answer.published.failures.get(demand) ?? null
     } finally {
       ticket.release()
     }
   }
 
   /**
-   * Publishes one refresh's answer: its own topics are judged by the refresh's rules, the image
-   * becomes `this.metadata`, its brokers the ordinary table and its topics the cache, in that
-   * order and synchronously, before any listener runs.
+   * Publishes one Metadata answer once for every refresh still waiting on it, before any of them
+   * resumes. An image a leader hint overtook after the request was written publishes nothing.
+   * Each refresh judges its own topics by its own rules (`judgeMetadata`); one that refuses or is
+   * no longer current installs nothing and keeps its own failure. The rows the others accept form
+   * one image: `this.metadata`, the broker table and the cache are written once, in that order and
+   * synchronously, and the telemetry owner and the routing listeners are told once. Then each of
+   * those refreshes takes the image (`published`), in the order they joined. It serves several
+   * callers, so it runs outside the scope of each.
    * @private
-   * @param {object} response the decoded answer; topic and partition errors retained for a request
-   *   that named topics
+   * @param {{ response: object, writtenAt: number|null }} answer the decoded answer, topic and
+   *   partition errors retained for a request that named topics, and the endpoint revision at its
+   *   write
+   * @param {import('./metadataRequests').MetadataDemand[]} demands the refreshes still waiting
+   * @returns {{ overtaken: boolean, failures?: Map<object, Error> }} whether a hint overtook the
+   *   image, and each refresh's own failure
+   */
+  publishAnswer({ response, writtenAt }, demands) {
+    if (writtenAt !== null && this.topology.conflicts(response.brokers ?? [], writtenAt)) {
+      return { overtaken: true }
+    }
+    return sharedSetup(() => {
+      const failures = new Map()
+      const accepted = []
+      const rows = new Set()
+      let merge = false
+      let full = false
+      for (const demand of demands) {
+        let judged
+        try {
+          judged = demand.judge(response)
+        } catch (error) {
+          failures.set(demand, error)
+          continue
+        }
+        if (!judged) continue
+        accepted.push(demand)
+        merge ||= judged.merge
+        full ||= judged.full
+        for (const row of judged.rows) rows.add(row)
+      }
+      if (accepted.length === 0) return { overtaken: false, failures }
+
+      const own = response.topicMetadata.filter((row) => rows.has(row))
+      if (merge) {
+        const replaced = new Set(own.map(({ topic }) => topic))
+        const retained = (this.metadata?.topicMetadata || []).filter(
+          ({ topic }) => !replaced.has(topic)
+        )
+        this.metadata = { ...response, topicMetadata: [...retained, ...own] }
+      } else {
+        this.metadata =
+          own.length === response.topicMetadata.length
+            ? response
+            : { ...response, topicMetadata: own }
+      }
+      // Read once: a listener below can start a rebootstrap that nulls `this.metadata`.
+      const metadata = this.metadata
+      const publication = ++this.metadataPublications
+      // The broker table first, so the routing listeners the cache wakes find every broker the
+      // image names; neither step awaits. Only an answer to a request for every topic, installed
+      // whole, is full: the cache prunes what it does not carry.
+      this.publishOrdinary(metadata.brokers)
+      this.metadataCache.update(metadata, { full: full && !merge })
+      for (const demand of accepted) {
+        try {
+          demand.published(metadata, publication)
+        } catch (error) {
+          failures.set(demand, error)
+        }
+      }
+      return { overtaken: false, failures }
+    })
+  }
+
+  /**
+   * What one refresh installs from an answer, by its own rules: a producer's targets with their
+   * topic errors settled (kept beside the earlier image's other rows), a consumer's established
+   * targets, a plain refresh's own named topics, or the whole answer of a request for every
+   * topic.
+   * @private
+   * @param {object} response decoded answer, topic and partition errors retained
    * @param {object} refresh the refresh's captured rules, see `refreshMetadataUnshared`
-   * @returns {void}
+   * @returns {{ rows: object[], merge: boolean, full: boolean }} the answer's rows it installs,
+   *   whether the earlier image's other rows stay, and whether it is a whole answer for every topic
    * @throws {import('../errors').KafkaJSProtocolError} the refresh's first topic or partition error
    */
-  publishMetadata(
-    response,
-    { topics, accept, establishment, allowLeaderless, applicable, fence, guard, onMetadata }
-  ) {
+  judgeMetadata(response, { topics, accept, establishment, allowLeaderless }) {
     if (accept) {
       const settled = this.settleTopicErrors(response.topicMetadata, accept)
       checkPartitions(settled, { allowLeaderless })
-      const incoming = settled.filter(({ topic }) => accept(topic))
-      const replaced = new Set(incoming.map(({ topic }) => topic))
-      const retained = (this.metadata?.topicMetadata || []).filter(
-        ({ topic }) => !replaced.has(topic)
-      )
-      this.metadata = { ...response, topicMetadata: [...retained, ...incoming] }
-    } else if (establishment) {
-      this.metadata = {
-        ...response,
-        topicMetadata: this.isolateUnknownTopics(response.topicMetadata, establishment, {
-          allowLeaderless,
-        }),
-      }
-    } else if (topics?.length > 0) {
-      this.metadata = this.ownTopics(response, topics, { allowLeaderless })
-    } else {
-      this.metadata = response
+      const rows = settled.filter(({ topic }) => accept(topic))
+      return { rows, merge: true, full: false }
     }
-    // Read once: a listener below can start a rebootstrap that nulls `this.metadata`.
-    const metadata = this.metadata
-    const publication = ++this.metadataPublications
-    const isLatest = () =>
-      applicable() && this.metadataPublications === publication && !fence?.closed && !guard?.()
-    // The broker table first, so the routing listeners the cache wakes find every broker the
-    // image names; neither step awaits. An empty topic list is encoded as the null array, which
-    // asks for every topic in the cluster - the cache prunes what such a response does not carry.
-    this.publishOrdinary(metadata.brokers)
-    this.metadataCache.update(metadata, {
-      full: !accept && (!topics || topics.length === 0),
-      isCurrent: applicable,
-    })
-    if (!isLatest()) return
-    onMetadata?.(metadata)
-    if (!isLatest()) return
-    this.metadataExpireAt = Date.now() + this.metadataMaxAge
+    if (establishment) {
+      const rows = this.isolateUnknownTopics(response.topicMetadata, establishment, {
+        allowLeaderless,
+      })
+      return { rows, merge: false, full: false }
+    }
+    if (topics?.length > 0) {
+      const rows = this.ownTopics(response, topics, { allowLeaderless })
+      return { rows, merge: false, full: false }
+    }
+    return { rows: response.topicMetadata, merge: false, full: true }
   }
 
   /**
@@ -2003,7 +2064,7 @@ module.exports = class BrokerPool {
    * @param {object} response decoded answer, topic and partition errors retained
    * @param {string[]} topics this refresh's names
    * @param {{ allowLeaderless?: boolean }} options
-   * @returns {object} the response, or a copy that carries only this refresh's rows
+   * @returns {object[]} this refresh's rows
    * @throws {import('../errors').KafkaJSProtocolError} this refresh's first topic or partition error
    */
   ownTopics(response, topics, { allowLeaderless }) {
@@ -2014,9 +2075,7 @@ module.exports = class BrokerPool {
     )
     if (refused) throw createErrorFromCode(refused.topicErrorCode)
     checkPartitions(mine, { allowLeaderless })
-    return mine.length === response.topicMetadata.length
-      ? response
-      : { ...response, topicMetadata: mine }
+    return mine
   }
 
   /**

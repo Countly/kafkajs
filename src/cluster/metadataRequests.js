@@ -22,6 +22,10 @@ const RESELECT = new WeakSet()
  * @property {() => Error|null} refusal why it no longer wants an answer; null while it does
  * @property {boolean} [sent] set by the line when a request carrying the demand starts, and
  *   restored when that request fails before it was written and the demand goes to another one
+ * @property {(response: object) => object|null} [judge] what the line's publisher installs for
+ *   the demand from an answer, null for nothing; it throws the demand's own failure
+ * @property {(metadata: object, publication: number) => void} [published] told, synchronously,
+ *   of the image the publisher installed with the demand's rows
  */
 
 /**
@@ -118,7 +122,8 @@ class Entry {
  * that discards an overtaken image joins the very next request. A request holds a waiting demand
  * at most `bound` milliseconds from its write (or from its start while it is not written): then it
  * fails as a failed send on its broker and a late answer is discarded. A request no demand waits
- * for keeps its place on the line with its bound paused, so it holds no timer.
+ * for keeps its place on the line with its bound paused, so it holds no timer. With a `publish`
+ * hook, an answer is published once for all the demands waiting on it, before any of them resumes.
  */
 class MetadataRequests {
   /**
@@ -160,12 +165,17 @@ class MetadataRequests {
    *   milliseconds
    * @param {number} [options.timeout] the request timeout the user set, named in the timeout error;
    *   defaults to `bound`
+   * @param {((answer: { response: object, writtenAt: number|null }, demands: MetadataDemand[]) =>
+   *   object)|null} [options.publish] called once per answer, synchronously, with the demands still
+   *   waiting on it; what it returns reaches each of them as the answer's `published`. A throw
+   *   fails every one of them with it
    */
-  constructor({ revision, select, bound, timeout = bound }) {
+  constructor({ revision, select, bound, timeout = bound, publish = null }) {
     this.revision = revision
     this.select = select
     this.bound = bound
     this.timeout = timeout
+    this.publish = publish
     /** @type {Error|null} set once the line is closed: nothing starts on it any more */
     this.closed = null
     /** @type {Round|null} the request on the wire, or settled and not yet taken */
@@ -178,8 +188,9 @@ class MetadataRequests {
    * Places a demand in the follow-up of its shape, and starts it when nothing is outstanding.
    * Every enrolment must be released once, after its answer was published or the demand left.
    * @param {MetadataDemand} demand
-   * @returns {{ answer: Promise<{ response: object, writtenAt: number }>, release: () => void }}
-   *   the decoded answer and the endpoint revision at its write; rejects with the request's
+   * @returns {{ answer: Promise<{ response: object, writtenAt: number, published?: object }>, release: () => void }}
+   *   the decoded answer, the endpoint revision at its write and, with a `publish` hook, what it
+   *   returned; one object for every demand of the request; rejects with the request's
    *   failure, the demand's own refusal when it stopped wanting the answer first, or a reselect
    *   failure (`isReselect`) when no broker could carry it
    */
@@ -375,12 +386,35 @@ class MetadataRequests {
     }
     this.armBound(round)
     new Promise((resolve) => resolve(sharedSetup(() => sender.metadata(topics, options)))).then(
-      (response) =>
-        round.settled ||
-        this.settle(round, (entry) => entry.resolve({ response, writtenAt: round.writtenAt })),
+      (response) => round.settled || this.answered(round, response),
       (error) => round.settled || this.fail(round, error)
     )
     return true
+  }
+
+  /**
+   * Hands a broker's answer to the demands still waiting on it, after the `publish` hook, if any,
+   * published it once for all of them. The hook can reach code that closes the line; the outcome
+   * that close gave then stands.
+   * @private
+   * @param {Round} round
+   * @param {object} response
+   * @returns {void}
+   */
+  answered(round, response) {
+    const answer = { response, writtenAt: round.writtenAt }
+    if (this.publish) {
+      const demands = []
+      for (const entry of round.entries) if (!entry.released) demands.push(entry.demand)
+      try {
+        answer.published = this.publish(answer, demands)
+      } catch (error) {
+        if (!round.settled) this.settle(round, (entry) => entry.reject(error))
+        return
+      }
+      if (round.settled) return
+    }
+    this.settle(round, (entry) => entry.resolve(answer))
   }
 
   /**
