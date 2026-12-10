@@ -443,8 +443,8 @@ describe('Producer > KIP-951 leader hint', () => {
       order.push('buildAddressed')
       return createPool(d)
     })
-    const write = cluster.metadataCache.writeLeader.bind(cluster.metadataCache)
-    cluster.metadataCache.writeLeader = (...args) => {
+    const write = cluster.metadataCache.storeLeader.bind(cluster.metadataCache)
+    cluster.metadataCache.storeLeader = (...args) => {
       order.push('writeLeader')
       return write(...args)
     }
