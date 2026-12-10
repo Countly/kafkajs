@@ -2646,9 +2646,10 @@ const createSendMessages = ({
    * A partition's batches go out in order, one per request: the first one not settled, so a batch
    * that waits for a retry stays ahead of the later ones and one that failed for good lets the next
    * go. A batch of a later call goes out once every earlier batch on its partition is written or
-   * holds its place, unwritten, in the same broker connection's write order, which a connection
-   * takes before it encodes a request and writes in, so one partition keeps up to
-   * `maxInFlightRequests` requests in flight. A batch that cannot go yet does not wait for the
+   * took its place, unwritten, ahead of it in the same broker connection's write order, which a
+   * connection takes before it encodes a request and pushes its frames in, so one partition keeps
+   * up to `maxInFlightRequests` requests in flight. The write guard refuses a frame that would still
+   * go ahead of an earlier batch. A batch that cannot go yet does not wait for the
    * answers of its attempt's requests: it goes in the same attempt once it may. A broker's batches
    * go out in as many requests as the plan of `maxRequestSize` needs, each within it; a request
    * refused at its write as too large is divided as the idempotent path divides one (see
@@ -2850,9 +2851,9 @@ const createSendMessages = ({
 
     /**
      * Whether `batch` may go out now (to `broker` when given): it is the head of its partition's
-     * unwritten order, or every batch ahead of it holds its place in a connection's write order
-     * (`broker`'s when given), so it can take the next place. After a refusal as out of order it
-     * waits to be the head.
+     * unwritten order, or every batch ahead of it took its place, in order, in one connection's
+     * write order (`broker`'s when given), so it can take the next place. O(1). After a refusal as
+     * out of order it waits to be the head.
      * @param {object} batch
      * @param {object} [broker]
      * @returns {boolean}
@@ -3007,9 +3008,9 @@ const createSendMessages = ({
      * records are taken over first; a batch whose records cannot be read any more fails alone,
      * unwritten, and the request carries the others. Every candidate is the head of its
      * partition's unwritten order or follows every batch ahead of it in this broker connection's
-     * write order (`mayGo`). If one of those does not write first (revoked, failed, or sent on
-     * another connection), the write guard refuses this one unwritten as out of order, and its
-     * batches then wait to be the head.
+     * write order (`mayGo`). If one of those does not write first (revoked, failed, sent on
+     * another connection, or overtaken in the request queue), the write guard refuses this one
+     * unwritten as out of order, and its batches then wait to be the head.
      * With `acks: 0`, a batch whose request was written is never sent again: the broker may have
      * it (see `settleWritten`).
      * @param {object} broker the broker already looked up
@@ -3162,6 +3163,7 @@ const createSendMessages = ({
             let waiting = 0
             let liveLeft = null
             let errors = null
+            const requests = []
             try {
               await cluster.refreshMetadataIfNecessary({ fence: generation, background: true })
               generation?.check()
@@ -3273,7 +3275,6 @@ const createSendMessages = ({
                 if (unattemptedEligible) continue
                 throw new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
               }
-              const requests = []
               /** @param {Map<object, object[]>} byBroker @returns {void} */
               const dispatch = (byBroker) => {
                 for (const [broker, owned] of byBroker) {
@@ -3323,6 +3324,8 @@ const createSendMessages = ({
               }
               errors = await Promise.all(requests)
             } catch (error) {
+              // A request still out holds its batches, so the round, and their retirement, waits.
+              if (requests.length > 0) await Promise.allSettled(requests)
               if (unsettled.size === 0) {
                 await sideChannels(error)
                 return

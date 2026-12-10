@@ -1154,9 +1154,12 @@ module.exports = class Connection {
    *                         commit callback); never called at encode, enqueue or response
    * @param {(() => void)|null} [protocol.onQueued=null] trusted private, called once and
    *                         synchronously when an authenticated request takes its place in the
-   *                         connection's write order, before it is encoded: its frame is pushed
-   *                         after the frame of every earlier call, and before any later one, unless
-   *                         it is refused or fails unwritten first
+   *                         connection's write order, before it is encoded: its frame is pushed to
+   *                         the request queue after the frame of every earlier call, and before any
+   *                         later one, unless it is refused or fails unwritten first. The queue may
+   *                         still write a later frame first (a freed in-flight slot, the end of a
+   *                         throttle), and a connect or close starts a new order, so the caller's
+   *                         write guard must refuse a frame that would go ahead
    * @param {((decoded: object) => void)|null} [protocol.onDecoded=null] trusted private observer of
    *                         the decoded reply, called once in the continuation of decode, before
    *                         the response guard, the throttle and parse, so a caller refused after

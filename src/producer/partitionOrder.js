@@ -10,11 +10,14 @@ const RESOLVED = Promise.resolve()
  * entry in that partition's queue.
  *
  * A connection gives each request a place in its write order when the request reaches it, before
- * encoding, and writes the frames in that order. So a batch whose earlier entries all hold places,
- * unwritten, in one broker's write order may take the next place (`mayFollow`) without waiting for
- * their writes: that keeps several requests per partition in flight, as `maxInFlightRequests`
- * allows. The write-time check (`hasBlocker`) stays the authority: a frame that would still write
- * ahead of an earlier batch is refused unwritten.
+ * encoding, and pushes the frames to its request queue in that order. So a batch whose earlier
+ * entries all took places, unwritten, in one broker's write order before it may take the next place
+ * (`mayFollow`) without waiting for their writes: that keeps several requests per partition in
+ * flight, as `maxInFlightRequests` allows. Each place records whether it extends such an unbroken
+ * chain, so the check looks one entry back only. The connection does not always write in push
+ * order (a freed in-flight slot, the end of a throttle, a reconnect), and a chain mark can go
+ * stale when an earlier entry withdraws; the write-time check (`hasBlocker`) stays the authority
+ * and refuses unwritten any frame that would still write ahead of an earlier batch.
  */
 class PartitionOrder {
   /** @type {Map<string, Map<number, { head: ?object, tail: ?object }>>} */
@@ -68,7 +71,9 @@ class PartitionOrder {
 
   /**
    * Records that `attempt`'s request, which carries `entry`'s batch, holds its place in the write
-   * order of `target`'s connection, and wakes the later entries that may now follow it.
+   * order of `target`'s connection, and wakes the next entry, which may now follow it. The place is
+   * `chained` when every earlier unwritten entry already held a chained place on `target`, so it
+   * took its place behind all of them. O(1): it reads the previous entry only.
    * @param {object|null|undefined} entry
    * @param {object} attempt the request attempt that carries the batch
    * @param {object} target the broker whose connection took the request
@@ -76,11 +81,10 @@ class PartitionOrder {
    */
   queued(entry, attempt, target) {
     if (!entry || entry.released) return
-    entry.queuedOn = { attempt, target }
-    for (let next = entry.next; next !== null; next = next.next) {
-      this.#wake(next)
-      if (next.queuedOn === null) break
-    }
+    const before = entry.prev?.queuedOn
+    const chained = entry.prev === null || (before?.target === target && before.chained)
+    entry.queuedOn = { attempt, target, chained }
+    if (entry.next !== null) this.#wake(entry.next)
   }
 
   /**
@@ -95,25 +99,23 @@ class PartitionOrder {
   }
 
   /**
-   * Whether `entry`'s batch may go out now: it is the head, or every earlier unwritten entry of
-   * its partition holds a place in a write order - `target`'s when given, so the connection writes
-   * them first.
+   * Whether `entry`'s batch may go out now: it is the head, or the previous entry holds a chained
+   * place (see `queued`) in one broker's write order - `target`'s when given - so every earlier
+   * unwritten entry took its place there first. O(1). A stale chain only leads to a refusal at the
+   * write; a missing one only waits for the head.
    * @param {object|null|undefined} entry
-   * @param {object} [target] the broker the batch would be sent to; any broker when omitted
+   * @param {object} [target] the broker the batch would be sent to; any one broker when omitted
    * @returns {boolean}
    */
   mayFollow(entry, target) {
     if (this.isHead(entry)) return true
-    for (let prev = entry.prev; prev !== null; prev = prev.prev) {
-      if (prev.queuedOn === null) return false
-      if (target !== undefined && prev.queuedOn.target !== target) return false
-    }
-    return true
+    const before = entry.prev.queuedOn
+    return before !== null && before.chained && (target === undefined || before.target === target)
   }
 
   /**
-   * Resolves once `entry` becomes the head of its partition's queue or is released, or an earlier
-   * entry's frame is queued (see `queued`); the caller checks again what it may do.
+   * Resolves once `entry` becomes the head of its partition's queue or is released, or the entry
+   * just before it takes a place (see `queued`); the caller checks again what it may do.
    * @param {object|null|undefined} entry
    * @returns {Promise<void>}
    */
@@ -204,11 +206,11 @@ class PartitionOrder {
   /**
    * Creates one unlinkable queue entry for `(topic, partition)`.
    *
-   * Its `wait()` method returns a Promise that resolves once the entry either becomes the head of
-   * its partition's queue, is released, or an earlier entry is queued (whichever comes first). It
-   * returns a shared resolved
-   * Promise immediately when already at the head or released, allocates at most one pending Promise
-   * per wait cycle, and clears its resolver references when woken.
+   * Its `wait()` method returns a Promise that resolves once the entry becomes the head of its
+   * partition's queue, is released, or the entry before it takes a place, whichever comes first.
+   * It returns a shared resolved Promise immediately when already at the head or released,
+   * allocates at most one pending Promise per wait cycle, and clears its resolver references when
+   * woken.
    * @param {string} topic
    * @param {number} partition
    * @param {{ head: ?object, tail: ?object }} queue
@@ -222,12 +224,15 @@ class PartitionOrder {
       prev: null,
       next: null,
       released: false,
-      /** @type {{ attempt: object, target: object }|null} the write order holding its request */
+      /**
+       * @type {{ attempt: object, target: object, chained: boolean }|null} the write order holding
+       *   its request, and whether every earlier entry took its place there first
+       */
       queuedOn: null,
       done: null,
       wake: null,
       /**
-       * Waits until this entry becomes head or is released.
+       * Waits until this entry becomes head, is released, or the entry before it takes a place.
        * @returns {Promise<void>}
        */
       wait() {

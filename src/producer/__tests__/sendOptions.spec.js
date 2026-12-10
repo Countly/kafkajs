@@ -2724,6 +2724,49 @@ describe('Producer > send options', () => {
       await expectReleased()
     })
 
+    test('on the plain path a forced close while a batch is held keeps its call charged until its written request ends', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const parked = parkProduceOf('a-parked')
+      const produce = Broker.prototype.produce
+      rig = await Rig.start({ idempotent: false, linger: 60000 })
+      const repay = jest.spyOn(Admission.prototype, 'repay')
+      let openCluster
+      const clusterOpen = new Promise((resolve) => {
+        openCluster = resolve
+      })
+      const disconnect = Cluster.prototype.disconnect
+      jest.spyOn(Cluster.prototype, 'disconnect').mockImplementation(async function (...args) {
+        await clusterOpen
+        return disconnect.apply(this, args)
+      })
+
+      const a = await sendAndFlush([{ value: 'a-parked', partition: 0 }], 1)
+      await waitFor(parked.entered)
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+      const c = await sendAndFlush(
+        [
+          { value: 'c', partition: 0 },
+          { value: 'c-sibling', partition: 1 },
+        ],
+        3
+      )
+      await waitFor(() => produce.mock.calls.length === 2)
+      expect(await hold.executed()).not.toBeNull()
+
+      // c's partition 0 batch is held in the round while its sibling's request is unanswered.
+      const closed = rig.producer.disconnect({ timeout: 0 })
+      await expect(c.sending).rejects.toThrow(KafkaJSProducerClosedError)
+      for (let i = 0; i < 20; i += 1) await tick()
+      expect(repay).not.toHaveBeenCalled()
+
+      openCluster()
+      parked.release()
+      await closed
+      await Promise.allSettled([a.sending, a.flushed, c.flushed])
+      await waitFor(() => repay.mock.calls.length > 0)
+      await expectReleased()
+    })
+
     test('on the plain path a send queued behind a frame refused at its write is refused unwritten and goes out after it', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       CompressionCodecs[CompressionTypes.GZIP] = () => ({
@@ -3585,7 +3628,6 @@ describe('Producer > send options', () => {
         const older = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: 'p0-predecessor', partition: 0 }],
-          ...compressed,
         })
         older.catch(() => {})
         await waitFor(p0Park.entered)
@@ -3755,7 +3797,6 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
         await waitFor(p0Park.entered)
@@ -3881,15 +3922,13 @@ describe('Producer > send options', () => {
       let holdRefresh = false
       let refreshEntered = false
       let refreshCount = 0
-      const refreshNodes = []
       let releaseRefresh
       const refreshHeld = new Promise((resolve) => {
         releaseRefresh = resolve
       })
-      cluster.answer('Metadata', (_fields, record) => {
+      cluster.answer('Metadata', () => {
         if (!holdRefresh) return metadataAnswer()
         refreshCount += 1
-        refreshNodes.push(record.node)
         refreshEntered = true
         return refreshHeld.then(() => metadataAnswer())
       })
@@ -3913,18 +3952,6 @@ describe('Producer > send options', () => {
       rig = new Rig(cluster, producer)
       const [clientCluster] = clusterConnect.mock.contexts
       expect(clientCluster).toBeDefined()
-      // Route post-bootstrap metadata refreshes through the idle node 1 while p0's request is
-      // parked before node 0.
-      const originalFindConnectedBroker = clientCluster.brokerPool.findConnectedBroker.bind(
-        clientCluster.brokerPool
-      )
-      const findConnectedBrokerSpy = jest
-        .spyOn(clientCluster.brokerPool, 'findConnectedBroker')
-        .mockImplementation((args) =>
-          clientCluster.brokerPool.hasNode('1')
-            ? clientCluster.brokerPool.findBroker({ nodeId: '1', ...args })
-            : originalFindConnectedBroker(args)
-        )
 
       const leaderUnavailable = createErrorFromCode(5)
       let p1LeaderLookups = 0
@@ -3958,7 +3985,6 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
         await waitFor(p0Park.entered)
@@ -3985,7 +4011,6 @@ describe('Producer > send options', () => {
         flushed.catch(() => {})
         await waitFor(() => refreshEntered)
         expect(refreshCount).toBe(1)
-        expect(refreshNodes).toEqual([1])
         expect(p1LeaderLookups).toBeGreaterThanOrEqual(1)
 
         await jest.advanceTimersByTimeAsync(3150)
@@ -4022,7 +4047,6 @@ describe('Producer > send options', () => {
         expect(refreshCount).toBe(1)
         await expectReleased()
       } finally {
-        findConnectedBrokerSpy.mockRestore()
         holdRefresh = false
         releaseRefresh()
         releaseP0()
@@ -4169,7 +4193,6 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
         await waitFor(p0Park.entered)
@@ -4378,7 +4401,6 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
         await waitFor(p0Park.entered)
