@@ -104,6 +104,20 @@ describe('NodeSetupStates bounds', () => {
     release()
   })
 
+  test('a lookup after a blackout ended removes it and stops the timer before the timer ran', () => {
+    let clock = 0
+    const manual = new NodeSetupStates(policy, { now: () => clock })
+    manual.recordAuthenticationFailure('late:1', 'auth', 1000)
+    expect(manual.blackout('late:1')).toEqual({ remainingMs: 1000, errorMessage: 'auth' })
+    expect(jest.getTimerCount()).toBe(1)
+
+    clock = 1000
+
+    expect(manual.blackout('late:1')).toBeNull()
+    expect(manual.blackouts.has('late:1')).toBe(false)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
   test('a late token report after clear changes nothing', () => {
     const token = states.begin('c:1')
     states.clear()
@@ -127,6 +141,26 @@ describe('NodeSetupStates bounds', () => {
 
     await pool.destroy({ drainTimeout: 0 })
     expect(states.refs.get('p:1')).toBe(1)
+    pool.retire()
+    await pool.destroy({ drainTimeout: 0 })
+    expect(states.refs.has('p:1')).toBe(false)
+  })
+
+  test('assigning a pool the state it already holds keeps that state, its blackout and its single reference', async () => {
+    const pool = new ConnectionPool({ host: 'p', port: 1, clientId: 'c', logger: newLogger() })
+    pool.recordAuthenticationFailure('auth')
+    const own = pool.setupStates
+
+    pool.setupStates = own
+    expect(pool.setupStates).toBe(own)
+    expect(own.blackout('p:1')).toMatchObject({ errorMessage: 'auth' })
+    expect(own.refs.get('p:1')).toBe(1)
+
+    pool.setupStates = states
+    pool.setupStates = states
+    expect(states.refs.get('p:1')).toBe(1)
+    expect(own.refs.size).toBe(0)
+
     pool.retire()
     await pool.destroy({ drainTimeout: 0 })
     expect(states.refs.has('p:1')).toBe(false)

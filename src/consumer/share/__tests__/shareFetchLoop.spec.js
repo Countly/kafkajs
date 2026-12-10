@@ -1333,6 +1333,40 @@ describe('share node socket integration', () => {
       expect(real.cluster.cachedLeader('topic-a', 1)).toBe(2)
     })
 
+    test('a leader-hint publication that throws is logged at debug, the answer is still delivered and one refresh settles its move', async () => {
+      const logger = keepLog()
+      h = await harness({ nodes: 3, loop: { logger } })
+      const [n0] = h.members
+      n0.want = [A0, A1]
+      const real = await h.realCluster(served())
+      h.scriptNodes('ShareFetch', {
+        0: [
+          fetchAnswer(
+            [part({ partition: 0, code: 6, leader: hint(2, 8) }), acquire(1, 20, ['b'])],
+            { nodeEndpoints: endpoints }
+          ),
+        ],
+      })
+      jest.spyOn(real.cluster, 'publishLeaderHints').mockImplementationOnce(() => {
+        throw new Error('publication failed')
+      })
+      real.table.get('topic-a').partitions[0] = { leader: 2, epoch: 9 }
+
+      await n0.loop.poll()
+
+      expect(logger.lines.filter(({ level }) => level === 'debug')).toContainEqual({
+        level: 'debug',
+        message: 'Best-effort leader hint publication failed',
+        error: 'publication failed',
+      })
+      expect(n0.handled.map(({ value }) => value)).toEqual(['b'])
+      expect(real.refreshes()).toBe(1)
+      expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
+      expect(n0.moves).toEqual([
+        { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+      ])
+    })
+
     test('a session reset while the refresh after a refused hint awaits reports only the moves its publication made', async () => {
       h = await harness({ nodes: 3 })
       const [n0] = h.members

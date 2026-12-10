@@ -880,6 +880,47 @@ describe('Cluster > ordinary topology', () => {
     ])
   })
 
+  test("a refresh whose snapshot observer throws fails with that error alone; the image and the other refreshes' outcomes stand", async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    state.topics = {
+      a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },
+      b: { topicId: TOPIC_B, leaderId: 1, leaderEpoch: 0 },
+      c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
+    }
+    await cluster.connect()
+    await cluster.refreshMetadata()
+    await cluster.findBroker({ nodeId: 1 })
+    const pool = cluster.brokerPool
+    const observerFailure = new Error('observer failed')
+
+    const hold = scripted.holdReply({ api: 'Metadata' })
+    const first = pool.refreshMetadata(['a'])
+    await hold.executed()
+    const failing = pool.refreshMetadata(['b'], {
+      onMetadata: () => {
+        throw observerFailure
+      },
+    })
+    const healthy = pool.refreshMetadata(['c'])
+    const followUp = scripted.holdReply({ api: 'Metadata' })
+    await turns()
+    hold.deliver()
+    await first
+    await followUp.executed()
+    followUp.deliver()
+    const [failed, served] = await Promise.allSettled([failing, healthy])
+
+    expect(failed.status).toBe('rejected')
+    expect(failed.reason).toBe(observerFailure)
+    expect(served.status).toBe('fulfilled')
+    const topics = pool.metadata.topicMetadata.map(({ topic }) => topic).sort()
+    expect(topics).toEqual(['b', 'c'])
+    expect([cluster.metadataCache.leader('b', 0), cluster.metadataCache.leader('c', 0)]).toEqual([
+      1, 2,
+    ])
+  })
+
   /** @returns {object[]} `rows` as given, or reversed */
   const ordered = (rows, order) => (order === 'reverse' ? [...rows].reverse() : rows)
 
@@ -1570,6 +1611,107 @@ describe('MetadataRequests', () => {
 
     await expect(closeWith(unwrittenBroker)).resolves.toBeUndefined()
     await expect(closeWith(writtenBroker)).resolves.toBe(true)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a demand whose refusal check throws is refused with what it threw', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const replies = []
+    const broker = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            replies.push(resolve)
+          })
+      ),
+    }
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+    const failure = new Error('refusal check failed')
+    let throwing = false
+    const first = line.enroll(demandOf(['a'], broker))
+    const checked = line.enroll(
+      demandOf(['b'], broker, () => {
+        if (throwing) throw failure
+        return null
+      })
+    )
+    throwing = true
+
+    replies[0]({ brokers: [], topicMetadata: [] })
+    await first.answer
+    first.release()
+
+    await expect(checked.answer).rejects.toBe(failure)
+    checked.release()
+    expect(broker.metadata).toHaveBeenCalledTimes(1)
+    expect(line.current).toBeNull()
+    expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a publish hook that throws fails every demand waiting on the answer with its error', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const replies = []
+    const broker = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            replies.push(resolve)
+          })
+      ),
+    }
+    const failure = new Error('publish failed')
+    const publish = jest.fn(() => {
+      throw failure
+    })
+    const line = new MetadataRequests({
+      revision: () => 0,
+      select: () => broker,
+      bound: 5000,
+      publish,
+    })
+    const demand = demandOf(['a'], broker)
+    const enrolled = line.enroll(demand)
+    const response = { brokers: [], topicMetadata: [] }
+
+    replies[0](response)
+
+    await expect(enrolled.answer).rejects.toBe(failure)
+    enrolled.release()
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect(publish.mock.calls[0][0]).toMatchObject({ response })
+    expect(publish.mock.calls[0][1]).toEqual([demand])
+    expect(line.current).toBeNull()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a publish hook that closes the line and then throws still rejects with the close’s connection error and leaves no timer', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const replies = []
+    const broker = {
+      metadata: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            replies.push(resolve)
+          })
+      ),
+    }
+    const line = new MetadataRequests({
+      revision: () => 0,
+      select: () => broker,
+      bound: 5000,
+      publish: () => {
+        line.close()
+        throw new Error('publish failed after the close')
+      },
+    })
+    const enrolled = line.enroll(demandOf(['a'], broker))
+
+    replies[0]({ brokers: [], topicMetadata: [] })
+
+    await expect(enrolled.answer).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    enrolled.release()
+    expect(line.current).toBeNull()
     expect(jest.getTimerCount()).toBe(0)
   })
 })
