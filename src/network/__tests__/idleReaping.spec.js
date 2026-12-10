@@ -250,6 +250,43 @@ describe.each(['default', 'sasl'])('Idle reconnect through %s', (profile) => {
   })
 })
 
+test('a fetch-only broker holds one socket, reaps it when idle and negotiates its replacement', async () => {
+  const apiKeys = require('../../protocol/requests/apiKeys')
+  const node = { id: 0, host: 'localhost', port: 9092 }
+  const cluster = createScriptedCluster({ nodes: [node] })
+  const pool = new ConnectionPool({
+    ...node,
+    logger: newLogger(),
+    socketFactory: cluster.socketFactory,
+    connectionTimeout: 1000,
+    requestTimeout: 1000,
+    enforceRequestTimeout: false,
+    connectionsMaxIdle: 100,
+  })
+  const broker = new Broker({ connectionPool: pool, logger: newLogger(), nodeId: 0 })
+  try {
+    await broker.connect({ apiKey: apiKeys.Fetch })
+    const socket = pool.pool[1].socket
+    expect(cluster.sockets()).toHaveLength(1)
+    expect(pool.pool[0].isConnected()).toBe(false)
+
+    await jest.advanceTimersByTimeAsync(100)
+    expect(socket.destroyed).toBe(true)
+    expect(broker.isConnected()).toBe(false)
+
+    await broker.connect({ apiKey: apiKeys.Fetch })
+    expect(pool.pool[1].socket).not.toBe(socket)
+    expect(pool.pool[0].isConnected()).toBe(false)
+    expect(cluster.requests().map(({ generation, api }) => `${generation}:${api}`)).toEqual([
+      '1:ApiVersions',
+      '2:ApiVersions',
+    ])
+  } finally {
+    await broker.disconnect({ drainTimeout: 0 })
+    cluster.assertClean()
+  }
+})
+
 test('an external reauthentication protects a socket while its token provider is pending', async () => {
   const node = { id: 0, host: 'localhost', port: 9092 }
   const cluster = createScriptedCluster({ nodes: [node], profile: 'sasl' })

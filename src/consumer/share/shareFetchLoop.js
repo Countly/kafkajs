@@ -779,8 +779,9 @@ class ShareFetchLoop {
   /**
    * Opens the data connection for an unbound session under the original guard, rechecking the
    * original pool and authority after every await, then binds only the originating open to the
-   * selected socket and its generation. An established session never comes here, so it cannot
-   * silently reconnect and keep its epoch.
+   * selected socket and its generation. Only the data socket is set up, with ApiVersions on
+   * itself. An established session never comes here, so it cannot silently reconnect and keep its
+   * epoch.
    * @private
    * @param {Exchange} exchange The request.
    * @returns {Promise<void>}
@@ -795,8 +796,8 @@ class ShareFetchLoop {
       const refused = guard() || (broker.connectionPool !== pool && this.replaced(pool))
       if (refused) throw refused
     }
-    if (!broker.isConnected()) {
-      await operation.wait(() => broker.connect({ guard }))
+    if (!broker.isConnected({ apiKey })) {
+      await operation.wait(() => broker.connect({ guard, apiKey }))
       recheck()
     }
     this.assertCapable(broker)

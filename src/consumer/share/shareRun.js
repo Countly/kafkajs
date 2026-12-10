@@ -556,7 +556,11 @@ class ShareRun {
       const broker = await node.operation.retry(async () => {
         if (!cluster.hasNode(node.id))
           await cluster.refreshMetadata({ fence: node.operation, allowLeaderless: true })
-        return cluster.findBroker({ nodeId: node.id, fence: node.operation })
+        return cluster.findBroker({
+          nodeId: node.id,
+          fence: node.operation,
+          apiKey: apiKeys.ShareFetch,
+        })
       }, retry)
       node.operation.check()
       node.session = new ShareSession({

@@ -383,7 +383,7 @@ authentication mechanism.
 
 A broker must become ready within one setup timeout, covering TCP, TLS, ApiVersions and SASL. With no explicit timeout, the base is 10000 ms and grows per address on consecutive physical setup failures, with ±20% jitter, up to `connectionTimeoutMax` (30000 ms). Any successful ready at that address resets the policy. A refused/reset connection still fails immediately; a blackholed node can take about 10, 20 and 30 seconds on successive attempts.
 
-An explicit `connectionTimeout` without `connectionTimeoutMax` is flat with no jitter: `connectionTimeout: 1000` restores exactly the legacy flat timeout value. Setting a maximum opts into growth. A maximum alone uses base `Math.min(10000, connectionTimeoutMax)`. A directly opened Fetch socket's setup budget ends at TCP/TLS; authentication has its own whole-SASL cap.
+An explicit `connectionTimeout` without `connectionTimeoutMax` is flat with no jitter: `connectionTimeout: 1000` restores exactly the legacy flat timeout value. Setting a maximum opts into growth. A maximum alone uses base `Math.min(10000, connectionTimeoutMax)`. Every connection, the Fetch connection included, gets one setup budget covering TCP, TLS, ApiVersions and SASL.
 
 | Option | Range and behavior | Default |
 |---|---|---|

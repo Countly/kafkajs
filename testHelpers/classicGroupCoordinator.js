@@ -3,7 +3,6 @@ const Connection = require('../src/network/connection')
 const ConnectionPool = require('../src/network/connectionPool')
 const { KafkaJSConnectionClosedError } = require('../src/errors')
 const apiKeys = require('../src/protocol/requests/apiKeys')
-const { lookup } = require('../src/protocol/requests')
 const { responseHeaderVersion } = require('../src/protocol/headers')
 const {
   createLogger,
@@ -12,6 +11,7 @@ const {
 const LoggerConsole = require('../src/loggers/console')
 const { createFakeSocketFactory, respondWithFrame, readRequestHeader } = require('./fakeSocket')
 const setupPool = require('./setupPool')
+const pinVersions = require('./pinVersions')
 const joinGroupV8 = require('./wire/joinGroupV8')
 const syncGroupV5 = require('./wire/syncGroupV5')
 const heartbeatV4 = require('./wire/heartbeatV4')
@@ -346,8 +346,7 @@ class ClassicGroupCoordinator {
       ])
     )
     const broker = new Broker({ connectionPool: setupPool(pool), logger, nodeId: 0, versions })
-    broker.lookupRequest = lookup(versions)
-    broker.versionsGeneration = pool.generation
+    pinVersions(broker, versions)
     const handle = { broker, id, close: () => pool.destroy() }
     this.connections.push(handle)
     return handle

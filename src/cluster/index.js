@@ -1462,12 +1462,16 @@ module.exports = class Cluster {
    * @param {string} options.nodeId
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: its
    *   close ends the connection attempts and the refresh a failure would start
+   * @param {number} [options.apiKey] private: readies only the connection this API's requests
+   *   use, so a broker used only for fetching opens no other socket
    * @returns {Promise<import("../../types").Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence }) {
+  async findBroker({ nodeId, fence, apiKey }) {
     try {
-      return await this.brokerPool.findBroker({ nodeId, fence })
+      return await this.brokerPool.findBroker(
+        apiKey === undefined ? { nodeId, fence } : { nodeId, fence, apiKey }
+      )
     } catch (e) {
       fence?.check()
       checked(null)

@@ -1088,7 +1088,11 @@ module.exports = class ConsumerGroup {
    * @throws {Error} the operation's refusal or the transport failure; the caller logs it
    */
   async sendSessionClose(nodeId, fields, operation) {
-    const broker = await this.cluster.findBroker({ nodeId, fence: operation })
+    const broker = await this.cluster.findBroker({
+      nodeId,
+      fence: operation,
+      apiKey: apiKeys.Fetch,
+    })
     operation.check()
     await broker.fetch({
       ...fields,
@@ -3097,7 +3101,9 @@ module.exports = class ConsumerGroup {
         })
       }
 
-      const broker = await authority.wait(this.cluster.findBroker({ nodeId, fence: authority }))
+      const broker = await authority.wait(
+        this.cluster.findBroker({ nodeId, fence: authority, apiKey: apiKeys.Fetch })
+      )
       prepared.check()
 
       let usesTopicIds = null

@@ -5,7 +5,7 @@ const { ON_WRITE, OWNER } = require('../privateOptions')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const Encoder = require('../../protocol/encoder')
-const { lookup } = require('../../protocol/requests')
+const pinVersions = require('../../../testHelpers/pinVersions')
 const { responseHeaderVersion } = require('../../protocol/headers')
 const findCoordinatorV6 = require('../../../testHelpers/wire/findCoordinatorV6')
 const {
@@ -233,10 +233,7 @@ describe('Broker > findGroupCoordinator answer', () => {
       nodeId: 1,
     })
     await pool.getConnection(0)
-    broker.versions = versions
-    broker.versionsGeneration = pool.generation
-    broker.lookupRequest = lookup(versions)
-    pool.setVersions(versions)
+    pinVersions(broker, versions)
 
     const writes = []
     const first = broker.findGroupCoordinator({

@@ -197,7 +197,6 @@ test('a protocol error noted for another request stays local, even from the Init
 const renegotiatingCoordinator = ({ apiVersions, handshake }) => {
   const Broker = require('../../broker')
   const Connection = require('../../network/connection')
-  const { lookup } = require('../../protocol/requests')
   const logger = createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} })
   const table = {
     [apiKeys.ApiVersions]: { minVersion: 0, maxVersion: 4 },
@@ -226,6 +225,9 @@ const renegotiatingCoordinator = ({ apiVersions, handshake }) => {
     isConnected: () => true,
     isAuthenticated: () => false,
     connect: async () => {},
+    setVersions(versions) {
+      this.versions = versions
+    },
     finishSetup: () => {},
     markReady: () => {},
     authenticate(options) {
@@ -254,14 +256,17 @@ const renegotiatingCoordinator = ({ apiVersions, handshake }) => {
     isAuthenticated: () => false,
     authenticationBlackoutEntry: () => null,
     beginSetup: () => attempt,
-    setVersions: () => {},
+    connectionIndexFor: () => 0,
+    generationAt() {
+      return this.generation
+    },
     throwIfRetired: () => {},
     getConnectionByRequest: async () => connection,
     send: jest.fn(async () => ({ producerId: '9007199254740993', producerEpoch: 8 })),
   }
   const broker = new Broker({ connectionPool: pool, logger, nodeId: 1, versions: table })
-  broker.lookupRequest = lookup(table)
-  broker.versionsGeneration = 1
+  // Learned on an earlier socket of the slot, so the request negotiates again first.
+  broker.recordSlotVersions(0, 1, table)
   return { broker, sent, thrown, send: pool.send }
 }
 

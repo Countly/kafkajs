@@ -146,7 +146,7 @@ describe('Broker > per-socket ApiVersions re-negotiation', () => {
 
     // The send path noticed the stale generation and re-negotiated on the way.
     expect(countApiVersionsRequests(sockets[0].state)).toEqual(2)
-    expect(broker.versionsGeneration).toEqual(pool.generation)
+    expect(broker.slotTables[0].generation).toEqual(pool.generationAt(0))
   })
 
   test('ApiVersions itself does not re-enter connect()', async () => {

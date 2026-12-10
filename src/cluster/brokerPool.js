@@ -970,9 +970,10 @@ module.exports = class BrokerPool {
    * @returns {Readonly<object>|null} the immutable advertisement, null while the broker is not ready
    */
   advertisementOf(broker) {
+    // A connected broker has a slot negotiated on its current socket, so `versions` is current.
     if (broker.retired || !broker.isConnected()) return null
     const pool = broker.connectionPool
-    if (pool.retired || broker.versionsGeneration !== pool.generation) return null
+    if (pool.retired) return null
     let entry = this.telemetryAdvertisements.get(broker)
     if (
       !entry ||
@@ -2378,10 +2379,12 @@ module.exports = class BrokerPool {
    * @param {string} options.nodeId
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: its
    *   close ends the connection attempts, and a closed one is refused
+   * @param {number} [options.apiKey] readies only the connection this API's requests use (see
+   *   `Broker#connect`), so a broker used only for fetching opens no other socket
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence, preDialGuard, preDialCancel }) {
+  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey }) {
     fence?.check()
     checked(null)
     const broker = this.brokers[nodeId]
@@ -2391,11 +2394,12 @@ module.exports = class BrokerPool {
     }
 
     const connectOptions =
-      fence || preDialGuard || preDialCancel
+      fence || preDialGuard || preDialCancel || apiKey !== undefined
         ? {
             ...(fence ? { fence } : null),
             ...(preDialGuard ? { preDialGuard } : null),
             ...(preDialCancel ? { preDialCancel } : null),
+            ...(apiKey !== undefined ? { apiKey } : null),
           }
         : null
     await this.connectBroker(broker, ...(connectOptions ? [connectOptions] : []))
@@ -2517,19 +2521,21 @@ module.exports = class BrokerPool {
    * @param {Broker} broker
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] see `findBroker`
+   * @param {number} [options.apiKey] see `findBroker`
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, preDialGuard, preDialCancel } = {}) {
-    if (broker.isConnected()) {
+  async connectBroker(broker, { fence, preDialGuard, preDialCancel, apiKey } = {}) {
+    if (broker.isConnected(apiKey === undefined ? undefined : { apiKey })) {
       return
     }
 
     const connectOptions =
-      fence || preDialGuard || preDialCancel
+      fence || preDialGuard || preDialCancel || apiKey !== undefined
         ? {
             ...(fence ? { guard: fence.guard } : null),
             ...(preDialGuard ? { preDialGuard } : null),
             ...(preDialCancel ? { preDialCancel } : null),
+            ...(apiKey !== undefined ? { apiKey } : null),
           }
         : null
 
@@ -2570,9 +2576,8 @@ module.exports = class BrokerPool {
 
         if (isIllegalSaslState(e)) {
           // Rebuild the connection pool since it can't recover from illegal SASL state.
-          // replaceConnectionPool also resets versionsGeneration, so the next connect() always
-          // re-negotiates against the replacement pool (KIP-35 rule 7) rather than comparing
-          // against the generation the old, discarded pool had reached.
+          // replaceConnectionPool also drops the slot tables, so each socket of the replacement
+          // pool negotiates on itself (KIP-35 rule 7) rather than reusing the old pool's tables.
           const previousPool = broker.connectionPool
           const isCurrent = () => broker.connectionPool === previousPool
           const replacement = await this.buildConnectionPool(

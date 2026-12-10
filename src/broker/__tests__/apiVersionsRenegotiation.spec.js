@@ -103,23 +103,6 @@ describe('Broker > connect (KIP-35 rule 7)', () => {
     expect(pool.generation).toEqual(3)
   })
 
-  test('re-negotiates when only the other socket has been reconnected, even though the control socket is still up', async () => {
-    const broker = new Broker({ connectionPool: setupPool(pool), logger: newLogger() })
-
-    await broker.connect()
-    // The pool re-establishes index 1 (Fetch) on its own; the control socket (index 0) is
-    // untouched. isConnected() now also compares the negotiated generation against the pool's,
-    // so this alone is enough to report not-connected and force a re-negotiation on both sockets.
-    await pool.getConnection(1)
-
-    expect(broker.isConnected()).toBe(false)
-
-    await broker.connect()
-
-    expect(apiVersionsCalls).toEqual(2)
-    expect(pool.generation).toEqual(2)
-  })
-
   test('re-negotiates even when versions were injected by the broker pool', async () => {
     const broker = new Broker({
       connectionPool: setupPool(pool),
@@ -133,16 +116,16 @@ describe('Broker > connect (KIP-35 rule 7)', () => {
     expect(broker.versions[18].maxVersion).toEqual(4)
   })
 
-  test('rebuilds lookupRequest from the fresh table and shares it with both sockets', async () => {
+  test("rebuilds the slot's lookup from the fresh table", async () => {
     const broker = new Broker({ connectionPool: setupPool(pool), logger: newLogger() })
 
     await broker.connect()
-    const first = broker.lookupRequest
+    const first = broker.slotTables[0]
     connections[0].connected = false
     await broker.connect()
 
-    expect(broker.lookupRequest).not.toBe(first)
-    expect(pool.setVersions).toHaveBeenLastCalledWith(broker.versions)
+    expect(broker.slotTables[0].lookup).not.toBe(first.lookup)
+    expect(broker.tableFor(apiKeys.Fetch)).toBe(broker.slotTables[0])
   })
 
   test('re-negotiates after the connection pool is replaced wholesale, even if the new pool reaches the same generation number', async () => {
@@ -150,11 +133,11 @@ describe('Broker > connect (KIP-35 rule 7)', () => {
 
     await broker.connect()
     expect(apiVersionsCalls).toEqual(1)
-    expect(broker.versionsGeneration).toEqual(1)
+    expect(broker.slotTables[0].generation).toEqual(1)
 
-    // This fake pool counts from 0, so after one connect it reaches 1 — the exact number
-    // `versionsGeneration` already holds. Without resetting it on replacement, connect() would
-    // wrongly treat the new pool's table as already negotiated.
+    // This fake pool counts from 0, so after one connect it reaches 1 — the exact number the
+    // slot table already holds. Without dropping the tables on replacement, connect() would
+    // wrongly treat the new pool's socket as already negotiated.
     const replacementConnections = [
       createFakeConnection(onApiVersions),
       createFakeConnection(onApiVersions),
@@ -162,13 +145,13 @@ describe('Broker > connect (KIP-35 rule 7)', () => {
     const replacementPool = createFakePool(replacementConnections)
     broker.replaceConnectionPool(setupPool(replacementPool))
 
-    expect(broker.versionsGeneration).toBeNull()
+    expect(broker.slotTables).toEqual([])
 
     await broker.connect()
 
     expect(apiVersionsCalls).toEqual(2)
     expect(replacementPool.generation).toEqual(1)
-    expect(broker.versionsGeneration).toEqual(1)
+    expect(broker.slotTables[0].generation).toEqual(1)
   })
 
   test('isConnected() stays false while negotiation is still in flight, even though the socket already reports connected (BrokerPool#connectBroker must not skip connect() and hit notInitializedLookup)', async () => {

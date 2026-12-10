@@ -4,7 +4,11 @@ const Connection = require('./connection')
 const { ConnectionSetupPolicy, NodeSetupStates, SetupAttempt } = require('./connectionSetup')
 const { evaluateGuard, throwIfRefused } = require('./evaluateGuard')
 
-/** Fetch and share data use the second slot; coordinator requests use the first. @type {number} */
+/**
+ * Fetch and share data use the second slot, every other request the first, so a long-poll fetch
+ * never holds up the requests queued behind it. Each slot is dialled only when a request needs it.
+ * @type {number}
+ */
 const POOL_SIZE = 2
 const { KafkaJSConnectionError, KafkaJSSASLAuthenticationError } = require('../errors')
 
@@ -202,11 +206,11 @@ module.exports = class ConnectionPool {
   }
 
   /**
-   * Changes whenever any socket in this pool is (re)established. Version information is only
-   * valid for the connection it was learned on (KIP-35), so Broker keys its negotiated table on
-   * this value rather than on one connection. It counts on from `generationBase`, which a
-   * replacement pool inherits. Before its first connection it can equal the old baseline;
-   * an established sending generation advances beyond that baseline.
+   * Changes whenever any socket in this pool is (re)established. It identifies the pool's state as
+   * a whole: a failure is attributed to it and a sibling is retired only while it is unchanged.
+   * Version tables are kept per slot instead, on `generationAt`. It counts on from
+   * `generationBase`, which a replacement pool inherits. Before its first connection it can equal
+   * the old baseline; an established sending generation advances beyond that baseline.
    * @returns {number}
    */
   get generation() {
@@ -225,7 +229,18 @@ module.exports = class ConnectionPool {
    * @returns {number} The pool baseline plus the selected connection's generation.
    */
   generationFor(apiKey) {
-    return this.generationBase + this.pool[this.connectionIndexFor(apiKey)].generation
+    return this.generationAt(this.connectionIndexFor(apiKey))
+  }
+
+  /**
+   * Reads the generation of one slot's socket, without opening it. It changes only when that
+   * socket is (re)established, so Broker keys the version table a slot negotiated on its own
+   * socket on it (KIP-35: versions are valid only for the connection they were learned on).
+   * @param {number} index slot index, below `poolSize`
+   * @returns {number} The pool baseline plus that connection's generation.
+   */
+  generationAt(index) {
+    return this.generationBase + this.pool[index].generation
   }
 
   /**
@@ -257,10 +272,6 @@ module.exports = class ConnectionPool {
 
   isAuthenticated() {
     return this.pool.some((c) => c.isAuthenticated())
-  }
-
-  setVersions(versions) {
-    this.map((c) => c.setVersions(versions))
   }
 
   map(callback) {
