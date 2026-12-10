@@ -419,8 +419,13 @@ describe('Consumer > position validation', () => {
 
     await group.fetch(NODE_ID)
 
-    expect(fetchRequestPartitions()).toEqual([0, 1])
-    expect(fetchRequestOffsets()).toEqual(['100', '120'])
+    // A full Fetch frame lists its partitions in shuffled order (KIP-74).
+    const offsets = fetchRequestOffsets()
+    const sent = fetchRequestPartitions().map((partition, index) => [partition, offsets[index]])
+    expect(sent.sort(([a], [b]) => a - b)).toEqual([
+      [0, '100'],
+      [1, '120'],
+    ])
     expect(offsetCommit).not.toHaveBeenCalled()
   })
 
