@@ -265,7 +265,10 @@ module.exports = ({
    * The records are read once, at this call (`Accumulator.snapshot`): changing a record, its
    * headers or a `Date` or `Long` timestamp afterwards changes neither what is sent nor what is
    * charged against `bufferMemory`. Each Buffer gets a private view. Small views of large stores
-   * are copied into one store (`SendCopy`).
+   * and views of resizable or growable stores are copied into one store (`SendCopy`), so a later
+   * write, shrink or growth of those stores changes nothing. A Buffer already detached or out of
+   * bounds rejects the call with `KafkaJSInvalidConfigurationError`, before the closed-producer
+   * and connection checks.
    * @param {SendBatchRequest} request
    * @returns {Promise}
    * @throws {KafkaJSInvalidConfigurationError} as a rejection, an option `sendOptions.js` refuses
@@ -317,10 +320,13 @@ module.exports = ({
   /**
    * Converts a send's options, validates it and appends it to the accumulator. Everything the
    * caller's code can touch is read first; a caller getter or conversion that throws propagates
-   * unchanged, leaving any nested effect (such as `abort()`) intact and admitting nothing. For a
-   * completed capture, every refusal is decided (`refusal`, the topic, the config rule for `acks`,
-   * the records, the connection status); only then does the send change anything. A successful
-   * admission can downgrade idempotence for acks other than -1.
+   * unchanged, leaving any nested effect (such as `abort()`) intact and admitting nothing. A Buffer
+   * already detached or out of bounds is invalid input in the same way: capture refuses it with
+   * `KafkaJSInvalidConfigurationError` before `refusal` and the connection status are asked, so a
+   * closed or disconnected producer reports that Buffer, where it reports an unencodable field
+   * only after them. For a completed capture, every refusal is decided (`refusal`, the topic, the
+   * config rule for `acks`, the records, the connection status); only then does the send change
+   * anything. A successful admission can downgrade idempotence for acks other than -1.
    * @param {number} startedAt when the public call began, in epoch ms
    * @param {ProduceRequest|SendBatchRequest} request
    * @param {boolean} single

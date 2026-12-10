@@ -1,6 +1,5 @@
-const v8 = require('v8')
-const vm = require('vm')
 const { Kafka } = require('../../../index')
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const Broker = require('../../broker')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { KafkaJSConnectionClosedError, KafkaJSTimeout } = require('../../errors')
@@ -364,8 +363,7 @@ describe('Admin > fetchTopicMetadata through DescribeTopicPartitions > one deadl
 
   test('the pages read before the deadline are dropped when it passes', async () => {
     await connect({ enforceRequestTimeout: false })
-    v8.setFlagsFromString('--expose-gc')
-    const gc = vm.runInNewContext('gc')
+    const gc = exposedGc()
     const original = Broker.prototype.describeTopicPartitions
     let firstPage
     Broker.prototype.describeTopicPartitions = async function (...args) {

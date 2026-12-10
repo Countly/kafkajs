@@ -5,6 +5,7 @@ const Generation = require('../../producer/generation')
 const ConnectionPool = require('../../network/connectionPool')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { ON_WRITE } = require('../../broker/privateOptions')
+const { CLUSTER_REBOOTSTRAP } = require('../instrumentationEvents')
 const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../errors')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { newLogger } = require('testHelpers')
@@ -1086,15 +1087,19 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(pool.findConnectedBroker).toHaveBeenCalledTimes(1)
   })
 
-  it('a caller refusal after a rebootstrap wins over the overtaken error when the held reply settles', async () => {
+  it('a caller refusal after a rebootstrap wins over the overtaken error when the closed line ends the held request', async () => {
     const { pool, replies } = acrossRebootstrap()
     const refusal = new Error('caller left')
     let refused = null
     const refreshing = outcome(pool.refreshMetadata([], { guard: () => refused }))
     await settled()
 
+    // The rebootstrap closes the line, which fails the held request at once; the caller refuses
+    // from the rebootstrap's event, before the refresh takes that failure.
+    jest.spyOn(pool, 'emit').mockImplementation((eventName) => {
+      if (eventName === CLUSTER_REBOOTSTRAP) refused = refusal
+    })
     await pool.rebootstrap('required')
-    refused = refusal
     replies[0].resolve(answer('old', [SEED_NODE, OLD_PEER], ['old-topic']))
 
     expect((await refreshing).error).toBe(refusal)
@@ -1143,7 +1148,9 @@ describe('Metadata answers across a rebootstrap', () => {
   })
 
   it('a disconnect after a rebootstrap still resolves an earlier refresh silently', async () => {
-    // A held answer that arrives after both returns from the attempt and reaches the success path.
+    // The rebootstrap's closed line fails the held request at once; a disconnect from the
+    // rebootstrap's event lands before the refresh takes that failure, and its late answer is
+    // discarded.
     const answered = acrossRebootstrap()
     const answeredHooks = [
       jest.spyOn(answered.pool, 'onMetadataSuccess'),
@@ -1151,8 +1158,12 @@ describe('Metadata answers across a rebootstrap', () => {
     ]
     const refreshing = outcome(answered.pool.refreshMetadata([]))
     await settled()
+    let disconnecting = null
+    jest.spyOn(answered.pool, 'emit').mockImplementation((eventName) => {
+      if (eventName === CLUSTER_REBOOTSTRAP) disconnecting = answered.pool.disconnect()
+    })
     await answered.pool.rebootstrap('required')
-    await answered.pool.disconnect()
+    await disconnecting
     answered.replies[0].resolve(answer('old', [SEED_NODE, OLD_PEER], ['old-topic']))
 
     expect(await refreshing).toEqual({ value: undefined })

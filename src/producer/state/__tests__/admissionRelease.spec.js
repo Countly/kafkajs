@@ -880,7 +880,7 @@ describe('Producer > the buffer > a join that fails while planning', () => {
    * entry, at the partition it names. The send path records what each call carried, then answers
    * and retires every batch. A `budget` given replaces that request budget.
    */
-  const planningFailure = ({ batchSize, linger = 0, budget: given }) => {
+  const planningFailure = ({ batchSize, linger = 0, budget: given, expired }) => {
     const admission = new Admission({ capacity: 65536, maxBlockMs: 0 })
     const failure = new RangeError('chunk capacity failed')
     const capacity = { calls: 0, failAt: 0 }
@@ -918,6 +918,7 @@ describe('Producer > the buffer > a join that fails while planning', () => {
       batchSize,
       admission,
       budget,
+      expired,
       partition: async ({ records }) =>
         records.flatMap(({ topic, messages }) =>
           messages.map((message) => ({ topic, partition: message.partition, messages: [message] }))
@@ -1192,6 +1193,23 @@ describe('Producer > the buffer > a join that fails while planning', () => {
     expect(closed.state).toBe('fulfilled')
     expect(sendPartitioned).not.toHaveBeenCalled()
   })
+
+  test('a record above the chunk capacity at planning goes through the expiry hook once, so a transaction is armed with the error the send rejects with', async () => {
+    const expired = jest.fn((error) => error)
+    const budget = {
+      maxRequestSize: 1000,
+      chunkCapacity: jest.fn().mockReturnValueOnce(1000).mockReturnValue(24),
+    }
+    const { send } = planningFailure({ batchSize: 16384, budget, expired })
+
+    const sent = send([{ topic: TOPIC, messages: [{ value: 'a', partition: 0 }] }])
+    await flushAll()
+
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSRecordTooLargeError)
+    expect(expired).toHaveBeenCalledTimes(1)
+    expect(expired.mock.calls[0][0]).toBe(sent.value)
+  })
 })
 
 describe('Producer > the buffer > a custom partitioner that changes a record', () => {
@@ -1332,8 +1350,12 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
    * Sends `a`, which waits `LINGER` ms in its batch, then `b` with a header, whose record the
    * partitioner changes with `change` and puts in the same batch.
    */
-  const shareBatch = async (change) => {
-    const fixture = pinnedAccumulator(sameBatch(change), { linger: LINGER, batchSize: 16384 })
+  const shareBatch = async (change, options = {}) => {
+    const fixture = pinnedAccumulator(sameBatch(change), {
+      linger: LINGER,
+      batchSize: 16384,
+      ...options,
+    })
     const earlier = watch(fixture.send({ topic: TOPIC, messages: [{ value: 'a' }] }))
     await flushAll()
     const changed = watch(
@@ -1592,6 +1614,22 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await expectEarlierWrittenAlone(fixture)
   })
 
+  test('a record that grew past what its send was charged goes through the expiry hook once, so a transaction is armed with the error the send rejects with', async () => {
+    const expired = jest.fn((error) => error)
+    const fixture = await shareBatch(
+      (message) => {
+        message.value = 'x'.repeat(4096)
+      },
+      { expired }
+    )
+
+    expect(fixture.changed.state).toBe('rejected')
+    expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(expired).toHaveBeenCalledTimes(1)
+    expect(expired.mock.calls[0][0]).toBe(fixture.changed.value)
+    await expectEarlierWrittenAlone(fixture)
+  })
+
   test('a Buffer view into a large store with a spoofed own buffer property is charged against its real backing store and refused before adoption', async () => {
     const store = new ArrayBuffer(65536)
     const fixture = await shareBatch((message) => {
@@ -1703,7 +1741,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await fixture.accumulator.close()
   })
 
-  test('a resizable Buffer shrunk before join is refused as changed-size instead of sending empty bytes, while shrink-then-regrow and an ordinary empty Buffer succeed', async () => {
+  test('a resizable Buffer shrunk after the call, also when regrown and rewritten before encode, is sent with its bytes at the call, while one already out of bounds at the call is refused and an empty Buffer succeeds', async () => {
     const { producer, cluster, admission } = bufferedProducer({
       linger: LINGER,
       batchSize: 16384,
@@ -1715,48 +1753,26 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     const shrunkView = new Uint8Array(shrunkStore, 4, 4)
     shrunkView.set([0x61, 0x62, 0x63, 0x64])
     Object.setPrototypeOf(shrunkView, Buffer.prototype)
-
-    const stayedShrunk = watch(
-      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
-    )
-    shrunkStore.resize(2)
-    await flushAll()
-    await jest.advanceTimersByTimeAsync(LINGER)
-    await flushAll()
-
-    expect(stayedShrunk.state).toBe('rejected')
-    expect(stayedShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
-    expect(stayedShrunk.value.message).toBe('A Buffer changed size while its send was being read')
-    expect(calls).toHaveLength(0)
-
-    const alreadyShrunk = watch(
-      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
-    )
-    await flushAll()
-    await jest.advanceTimersByTimeAsync(LINGER)
-    await flushAll()
-
-    expect(alreadyShrunk.state).toBe('rejected')
-    expect(alreadyShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
-    expect(alreadyShrunk.value.message).toBe('A Buffer changed size while its send was being read')
-    expect(calls).toHaveLength(0)
-
     const regrownStore = new ArrayBuffer(16, { maxByteLength: 32 })
     const regrownView = new Uint8Array(regrownStore, 4, 4)
     regrownView.set([0x77, 0x78, 0x79, 0x7a])
     Object.setPrototypeOf(regrownView, Buffer.prototype)
 
+    const stayedShrunk = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
+    )
     const regrown = watch(
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: regrownView }] })
     )
     const empty = watch(
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: Buffer.alloc(0) }] })
     )
+    shrunkStore.resize(2)
     regrownStore.resize(2)
     await flushAll()
 
     regrownStore.resize(16)
-    regrownView.set([0x77, 0x78, 0x79, 0x7a])
+    regrownView.set([0x51, 0x51, 0x51, 0x51])
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
@@ -1766,14 +1782,112 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     await flushAll()
 
     const [decoded] = await sent.read()
+    expect(stayedShrunk.state).toBe('fulfilled')
     expect(regrown.state).toBe('fulfilled')
     expect(empty.state).toBe('fulfilled')
-    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['wxyz', ''])
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['abcd', 'wxyz', ''])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+
+    const alreadyShrunk = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: shrunkView }] })
+    )
+    await flushAll()
+
+    expect(alreadyShrunk.state).toBe('rejected')
+    expect(alreadyShrunk.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(alreadyShrunk.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+    expect(calls).toHaveLength(1)
+    await producer.disconnect()
+  })
+
+  test('a resizable ArrayBuffer or growable SharedArrayBuffer that grows after the call is sent with its bytes at the call, instead of refusing the send as changed after it was charged', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const resizable = new ArrayBuffer(16, { maxByteLength: 32 })
+    const growable = new SharedArrayBuffer(16, { maxByteLength: 32 })
+    const [resizableView, growableView] = [resizable, growable].map((store, i) => {
+      const view = new Uint8Array(store, 4, 4)
+      view.set(Buffer.from(['abcd', 'efgh'][i]))
+      Object.setPrototypeOf(view, Buffer.prototype)
+      return view
+    })
+
+    const resized = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: resizableView }] })
+    )
+    const grown = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: growableView }] })
+    )
+    resizable.resize(32)
+    growable.grow(32)
+    resizableView.set([0x51, 0x51, 0x51, 0x51])
+    growableView.set([0x52, 0x52, 0x52, 0x52])
+    await flushAll()
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(resized.state).toBe('fulfilled')
+    expect(grown.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['abcd', 'efgh'])
     expect(countersOf(admission)).toEqual(quiescent(admission))
     await producer.disconnect()
   })
 
-  test('an initially out-of-bounds length-tracking or fixed Buffer that regrows before linger expires is still refused as changed-size without copying uncharged bytes', async () => {
+  test('a Buffer whose fixed-length store is transferred after the call is refused alone when it joins, and the send coalesced with it is written', async () => {
+    const { producer, cluster, admission } = bufferedProducer({
+      linger: LINGER,
+      batchSize: 16384,
+    })
+    const calls = holdProduce(cluster)
+    await producer.connect()
+
+    const store = new ArrayBuffer(16)
+    const view = Buffer.from(store, 4, 4)
+    const healthy = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'healthy' }] })
+    )
+    const transferred = watch(
+      producer.send({ topic: TOPIC, messages: [{ partition: 0, value: view }] })
+    )
+    structuredClone(store, { transfer: [store] })
+    await flushAll()
+
+    expect(transferred.state).toBe('rejected')
+    expect(transferred.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+    expect(transferred.value.message).toBe('A Buffer changed size while its send was being read')
+    expect(healthy.state).toBe('pending')
+    expect(calls).toHaveLength(0)
+
+    await jest.advanceTimersByTimeAsync(LINGER)
+    await flushAll()
+
+    expect(calls).toHaveLength(1)
+    const sent = takeSent(calls[0].request)
+    calls[0].answer()
+    await flushAll()
+
+    const [decoded] = await sent.read()
+    expect(healthy.state).toBe('fulfilled')
+    expect(decoded.records.map(({ value }) => value.toString())).toEqual(['healthy'])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test('an initially out-of-bounds length-tracking or fixed Buffer is refused at the call with nothing charged, and a regrow before linger expires sends nothing', async () => {
     const { producer, cluster, admission } = bufferedProducer({
       capacity: 8192,
       linger: LINGER,
@@ -1792,12 +1906,13 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: trackingView }] })
     )
     await flushAll()
+    expect(trackingSend.state).toBe('rejected')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
     trackingStore.resize(32768)
     trackingView.fill(0x61)
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
-    expect(trackingSend.state).toBe('rejected')
     expect(trackingSend.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
     expect(trackingSend.value.message).toBe('A Buffer changed size while its send was being read')
     expect(calls).toHaveLength(0)
@@ -1811,12 +1926,13 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
       producer.send({ topic: TOPIC, messages: [{ partition: 0, value: fixedView }] })
     )
     await flushAll()
+    expect(fixedSend.state).toBe('rejected')
+    expect(countersOf(admission)).toEqual(quiescent(admission))
     fixedStore.resize(32768)
     fixedView.fill(0x62)
     await jest.advanceTimersByTimeAsync(LINGER)
     await flushAll()
 
-    expect(fixedSend.state).toBe('rejected')
     expect(fixedSend.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
     expect(fixedSend.value.message).toBe('A Buffer changed size while its send was being read')
     expect(calls).toHaveLength(0)
@@ -1877,6 +1993,43 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     )
     await expectEarlierWrittenAlone(fixture)
   })
+
+  test.each([
+    [
+      'a detached',
+      () => {
+        const store = new ArrayBuffer(4)
+        const view = new Uint8Array(store)
+        structuredClone(store, { transfer: [store] })
+        return view
+      },
+    ],
+    [
+      'an out-of-bounds',
+      () => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const view = new Uint8Array(store, 4, 4)
+        store.resize(2)
+        return view
+      },
+    ],
+  ])(
+    '%s Buffer the partitioner puts in a record refuses that send alone before its batch changes, and the earlier send sharing its batch is written without it',
+    async (_, make) => {
+      const view = make()
+      Object.setPrototypeOf(view, Buffer.prototype)
+      const fixture = await shareBatch((message) => {
+        message.value = view
+      })
+
+      expect(fixture.changed.state).toBe('rejected')
+      expect(fixture.changed.value).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(fixture.changed.value.message).toBe(
+        'A Buffer changed size while its send was being read'
+      )
+      await expectEarlierWrittenAlone(fixture)
+    }
+  )
 
   test('a Uint16Array with Buffer.prototype is rejected before copying, admission or adoption and leaves a healthy coalesced send deliverable', async () => {
     const smallU16 = new Uint16Array(new ArrayBuffer(8), 0, 2)
@@ -1949,7 +2102,7 @@ describe('Producer > the buffer > a custom partitioner that changes a record', (
     }
   })
 
-  test('splitting a batch with a wrapped Buffer view or a revoked Buffer retires head and tail independently and releases all reservations and topic pins', async () => {
+  test('splitting a batch with a wrapped Buffer view or a detached Buffer retires head and tail independently and releases all reservations and topic pins', async () => {
     const wrapped = Buffer.allocUnsafeSlow(100).fill(0x77)
     Object.defineProperty(wrapped, 'copy', {
       value() {

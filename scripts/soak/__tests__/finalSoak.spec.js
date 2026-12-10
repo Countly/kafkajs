@@ -1815,10 +1815,7 @@ describe('final soak driver', () => {
   })
 
   describe('weak bookkeeping', () => {
-    const gc = () => {
-      require('node:v8').setFlagsFromString('--expose-gc')
-      return require('node:vm').runInNewContext('gc')
-    }
+    const gc = () => require('../../../testHelpers/exposedGc').exposedGc()
     const settle = async (collect) => {
       for (let i = 0; i < 5; i++) {
         await new Promise((resolve) => setImmediate(resolve))

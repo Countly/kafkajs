@@ -1,6 +1,5 @@
-const v8 = require('v8')
-const vm = require('vm')
 const { Kafka } = require('../../../index')
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const Accumulator = require('../state/accumulator')
 const createProducer = require('../index')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
@@ -48,8 +47,7 @@ const watch = (promise) => {
 
 /** Collects the garbage a spec made, as many passes as the weak references need to clear. */
 const collect = async () => {
-  v8.setFlagsFromString('--expose-gc')
-  const gc = vm.runInNewContext('gc')
+  const gc = exposedGc()
   for (let pass = 0; pass < 5; pass++) {
     await new Promise((resolve) => setImmediate(resolve))
     gc()
