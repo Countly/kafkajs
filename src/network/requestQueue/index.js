@@ -33,7 +33,9 @@ module.exports = class RequestQueue extends EventEmitter {
    * @param {(socketRequest: SocketRequest) => void} [options.onRequestTimeout] Called when a request
    *   exceeds its timeout, after that request was rejected with its own timeout error and before
    *   the `NETWORK_REQUEST_TIMEOUT` event. The queue does nothing else about the timeout: the owner
-   *   decides what happens to the requests that remain (the connection fails its generation).
+   *   decides what happens to the requests that remain (the connection fails its generation). Also
+   *   called, with the request whose write is waiting (it may be settled already), when the socket
+   *   has not drained for `requestTimeout` after a write it did not take in full.
    * @param {(error: Error) => void} [options.onDispatchFailure] Called when sending a queued request
    *   from the queue's own dispatch timer threw (the write, or an observer of it); the owner ends
    *   the transport (the connection fails its generation). Whatever the owner leaves unsettled is
@@ -70,9 +72,10 @@ module.exports = class RequestQueue extends EventEmitter {
     this.whenDrained = whenDrained
 
     /**
-     * The write the socket did not take at once, while the gate is closed: nothing more is written
-     * until the socket drains or the wait ends with its request. At most one exists.
-     * @type {{ socketRequest: SocketRequest, remove: (() => void)|null }|null}
+     * The write the socket did not take in full, while the gate is closed: nothing more is written
+     * until the socket drains, the wait ends with its request, or the timeout sweep finds it older
+     * than `requestTimeout`. At most one exists.
+     * @type {{ socketRequest: SocketRequest, remove: (() => void)|null, since: number }|null}
      */
     this.drainWait = null
     this.afterTimeout = (socketRequest) => {
@@ -192,6 +195,12 @@ module.exports = class RequestQueue extends EventEmitter {
               this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
             }
           })
+
+          const wait = this.drainWait
+          if (wait !== null && Date.now() - wait.since > this.requestTimeout) {
+            this.clearDrainWait()
+            this.afterTimeout(wait.socketRequest)
+          }
 
           if (!this.isConnected()) {
             this.destroy()
@@ -386,8 +395,10 @@ module.exports = class RequestQueue extends EventEmitter {
    * normal outermost release, any suppressed `requestQueueEmpty` notification (such as a
    * synchronous `rejectAll` inside `sendRequest`) is discharged once the queue is idle.
    *
-   * A write that returns `false` closes the gate until the socket drains (see `awaitDrain`); a
-   * request that expects no answer then completes at the drain, not here.
+   * A write the socket did not accept in full (`write()` returned `false`) closes the gate until
+   * the socket drains (see `awaitDrain`); a request that expects no answer then completes at the
+   * drain, not here. Node returns `false` once its buffer reaches the high-water mark, so a frame
+   * that large closes the gate for a tick even on a healthy socket.
    *
    * @param {SocketRequest} socketRequest captured pending request
    * @param {{ queued?: boolean }} [options]
@@ -493,9 +504,10 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
-   * Closes the gate after a write the socket did not take at once: nothing more is written until
+   * Closes the gate after a write the socket did not accept in full: nothing more is written until
    * it drains, whatever `maxInFlightRequests` allows. A request that expects no answer stays in
-   * flight until then, so the request timeout applies to it. The listener belongs to the queue:
+   * flight until then, so the request timeout applies to it; a wait that outlives `requestTimeout`
+   * fails the generation even when its request was answered. The listener belongs to the queue:
    * the wait's end removes it, and its timer-free registration does not inherit the requesting
    * invocation's lifetime.
    * @private
@@ -505,7 +517,7 @@ module.exports = class RequestQueue extends EventEmitter {
    */
   awaitDrain(socketRequest) {
     if (this.whenDrained === null) return false
-    const wait = { socketRequest, remove: null }
+    const wait = { socketRequest, remove: null, since: Date.now() }
     this.drainWait = wait
     try {
       wait.remove = sharedSetup(() => this.whenDrained(() => this.drained(wait)))
@@ -559,7 +571,7 @@ module.exports = class RequestQueue extends EventEmitter {
       this.dispatchFailed(error)
       return
     }
-    this.emitQueueState()
+    this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
   }
 
   /**
