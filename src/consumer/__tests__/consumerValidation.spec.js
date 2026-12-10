@@ -28,6 +28,7 @@ const createCluster = () => {
     topicId: () => undefined,
     onTopicRecreated: (handler) =>
       instrumentationEmitter.addListener(CLUSTER_TOPIC_RECREATED, handler),
+    onPartitionRouted: () => () => {},
   }
 }
 

@@ -419,7 +419,7 @@ describe('Producer > rack-aware partitioning > the partition functions', () => {
       7, 7,
     ])
 
-    // `MetadataCache.applyLeaderHint` changes the cached partition in place: same array, new leader
+    // An accepted leader hint changes the cached partition in place: same array, new leader
     partitionMetadata[1].leader = 0
 
     expect(pick(partitioner, partitionMetadata)).toBe(11)

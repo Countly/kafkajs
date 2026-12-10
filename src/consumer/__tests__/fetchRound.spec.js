@@ -2,15 +2,24 @@ const { compressedBatch } = require('../../protocol/message/compression/fixtures
 const { bombOf, MIB } = require('../../protocol/message/compression/fixtures/hostileCases')
 const {
   TOPIC,
+  TOPIC_ID,
   NODE_ID,
   createFetchGroup,
   prepareRecordBatches,
   fetchResponse,
+  offsetForLeaderEpochResponse,
   trackFixtures,
+  withheldAnswer,
 } = require('./fixtures/fetchHarness')
+const {
+  events: { LOG_TRUNCATION },
+} = require('../instrumentationEvents')
 const { mulberry32 } = require('../../../testHelpers/fuzz')
+const Batch = require('../batch')
 const ConsumerGroup = require('../consumerGroup')
+const PositionValidator = require('../positionValidator')
 const SubscriptionState = require('../subscriptionState')
+const { newLogger } = require('../../../testHelpers')
 const { KafkaJSError } = require('../../errors')
 
 /** Hand-built magic 2 batch at offset 0, one record `A`, correct CRC32C. */
@@ -345,13 +354,19 @@ function oracleReadReplicas(topic, partitions, routing) {
 }
 
 /**
- * The request builder this client shipped before, with its whole-assignment active set, kept
- * verbatim as the oracle.
+ * The request builder this client shipped before, with its whole-assignment active set, kept as
+ * the oracle. Its validation filter reads nothing of the group's validator: the test's own record
+ * of each partition's validation and routing events says whether, and at which epoch, the
+ * partition stands validated, and the expected request entry carries a validated entry of that
+ * epoch.
  * @this {ConsumerGroup}
  * @param {{topic: string, partitions: number[]}[]} topicPartitions
+ * @param {(topic: string, partition: number) => number|undefined} admittedAt the epoch the
+ *   partition was last validated against when no routing change or new check has ended that since,
+ *   `undefined` otherwise
  * @returns {object[]}
  */
-function oracleBuildFetchRequests(topicPartitions) {
+function oracleBuildFetchRequests(topicPartitions, admittedAt) {
   const manager = this.offsetManager
   const activeTopicPartitions = {}
   this.subscriptionState.active().forEach(({ topic, partitions }) => {
@@ -363,10 +378,11 @@ function oracleBuildFetchRequests(topicPartitions) {
       topic,
       partitions: partitions.reduce((requests, partition) => {
         const baseline = manager.heldOffsetAt(topic, partition)
+        const epoch = admittedAt(topic, partition)
         if (
           baseline != null &&
           activeTopicPartitions[topic].has(partition) &&
-          !this.positionValidator.isAwaiting(topic, partition) &&
+          epoch !== undefined &&
           (this.haltedPartitions.size === 0 ||
             !this.haltedPartitions.has(`${topic}|${partition}`)) &&
           !(this.hasSeekGates() && this.isSeekGated(topic, partition))
@@ -374,8 +390,9 @@ function oracleBuildFetchRequests(topicPartitions) {
           requests.push({
             partition,
             fetchOffset: manager.nextOffset(topic, partition, baseline).toString(),
-            currentLeaderEpoch: this.cluster.leaderEpoch(topic, partition),
+            currentLeaderEpoch: epoch,
             maxBytes: this.maxBytesPerPartition,
+            admittedUnder: { validatedAgainst: epoch, admitted: true, pending: null },
           })
         }
         return requests
@@ -481,6 +498,35 @@ describe('Consumer > ConsumerGroup > fetch-round derivation', () => {
       if (random() < 0.3) state.hold([{ topic: topics[0], partitions: [0, 1] }], {})
       const coin = (salt) => (topic, partition) =>
         mulberry32(seed * 1000 + salt + partition)() < 0.15
+      // Each partition's history, applied to a real validator and recorded in the test's own
+      // model: never validated; validated and standing; validated, then dropped by a routing change
+      // (a leader that moved away and back to the same epoch); validated, dropped and validated
+      // again at the same epoch; or validated, then checked again and awaiting the answer.
+      const validator = new PositionValidator({ logger: newLogger() })
+      const standing = new Map()
+      for (const { topic, partitions } of assignment) {
+        for (const partition of partitions) {
+          if (coin(2)(topic, partition)) continue
+          const epoch = partition % 3
+          validator.markValidated(topic, partition, epoch)
+          standing.set(`${topic}|${partition}`, epoch)
+          if (coin(4)(topic, partition)) {
+            validator.revoke(topic, partition)
+            standing.delete(`${topic}|${partition}`)
+            if (coin(6)(topic, partition)) {
+              validator.markValidated(topic, partition, epoch)
+              standing.set(`${topic}|${partition}`, epoch)
+            }
+          } else if (coin(5)(topic, partition)) {
+            validator.request(topic, partition, {
+              offset: '4',
+              trackedEpoch: 1,
+              currentLeaderEpoch: epoch + 1,
+            })
+            standing.delete(`${topic}|${partition}`)
+          }
+        }
+      }
       const group = derivationGroup({
         subscriptionState: state,
         offsetManager: {
@@ -488,7 +534,7 @@ describe('Consumer > ConsumerGroup > fetch-round derivation', () => {
           nextOffset: (topic, partition, baseline) => BigInt(baseline) + BigInt(partition),
         },
         obligations: { current: (topic) => (topic === 't5' ? null : {}) },
-        positionValidator: { isAwaiting: coin(2) },
+        positionValidator: validator,
         haltedPartitions: new Set(random() < 0.5 ? ['t0|2', 't1|0'] : []),
         hasSeekGates: () => true,
         isSeekGated: coin(3),
@@ -499,8 +545,11 @@ describe('Consumer > ConsumerGroup > fetch-round derivation', () => {
         topic,
         partitions: partitions.filter(() => random() < 0.6),
       }))
+      const admittedAt = (topic, partition) => standing.get(`${topic}|${partition}`)
       try {
-        expect(group.buildFetchRequests(parts)).toEqual(oracleBuildFetchRequests.call(group, parts))
+        expect(group.buildFetchRequests(parts)).toEqual(
+          oracleBuildFetchRequests.call(group, parts, admittedAt)
+        )
       } catch (error) {
         error.message += ` seed=${seed}`
         throw error
@@ -513,12 +562,13 @@ describe('Consumer > ConsumerGroup > fetch-round derivation', () => {
     const cluster = { findTopicPartitionMetadata: () => rows, leaderEpoch: () => 0 }
     const state = new SubscriptionState()
     state.assign([{ topic: 't', partitions: [0, 1, 2] }])
+    const validated = { validatedAgainst: 0, admitted: true }
     const group = derivationGroup({
       cluster,
       subscriptionState: state,
       offsetManager: { heldOffsetAt: () => '0', nextOffset: () => 0n },
       obligations: { current: () => ({}) },
-      positionValidator: { isAwaiting: () => false },
+      positionValidator: { entryOf: () => validated },
     })
     const route = () => group.filterPartitionsByNode(1, state.assigned())[0].partitions
     const fetched = () =>
@@ -546,7 +596,15 @@ describe('Consumer > ConsumerGroup > fetch-round derivation', () => {
     expect(group.buildFetchRequests([{ topic: 't', partitions: [0, 1] }])).toEqual([
       {
         topic: 't',
-        partitions: [{ partition: 1, fetchOffset: '0', currentLeaderEpoch: 0, maxBytes: 1024 }],
+        partitions: [
+          {
+            partition: 1,
+            fetchOffset: '0',
+            currentLeaderEpoch: 0,
+            maxBytes: 1024,
+            admittedUnder: validated,
+          },
+        ],
       },
     ])
   })
@@ -585,7 +643,7 @@ describe('Consumer > ConsumerGroup > fetch-round derivation', () => {
       subscriptionState: state,
       offsetManager: { heldOffsetAt: () => '0', nextOffset: () => 0n },
       obligations: { current: () => ({}) },
-      positionValidator: { isAwaiting: () => false },
+      positionValidator: { entryOf: () => ({ validatedAgainst: 0, admitted: true }) },
       cluster: { leaderEpoch: () => 0 },
     })
     const parts = assignment.map(({ topic }) => ({
@@ -619,7 +677,12 @@ describe('Consumer > ConsumerGroup > fetch round over the wire', () => {
     const rig = await createFetchGroup({ partitions, partitionLeaders, knownNodes: [0, 1, 2] })
     if (oracle) {
       rig.group.findReadReplicaForPartitions = oracleReadReplicas
-      rig.group.buildFetchRequests = oracleBuildFetchRequests
+      // No routing changes here: each partition of the round stands validated against the cached
+      // epoch, which the round's own preparation checked it against.
+      rig.group.buildFetchRequests = (parts) =>
+        oracleBuildFetchRequests.call(rig.group, parts, (topic, partition) =>
+          rig.cluster.leaderEpoch(topic, partition)
+        )
     }
     rig.group.pause([
       { topic: TOPIC, partitions: partitions.filter((p) => p !== 0 && random() < 0.2) },
@@ -682,5 +745,294 @@ describe('Consumer > ConsumerGroup > fetch round over the wire', () => {
 
     expect(batches).toHaveLength(300)
     expect(reads.count).toBeLessThanOrEqual(5 * partitions.length)
+  })
+})
+
+describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was admitted at', () => {
+  /** Lets queued work run until `condition` holds, or fails the test. */
+  const until = async (condition) => {
+    for (let turns = 0; turns < 200 && !condition(); turns++) {
+      await new Promise(setImmediate)
+    }
+    if (!condition()) throw new Error('the round never reached its hold point')
+  }
+
+  /** A Metadata image of TOPIC partition 0 alone. */
+  const image = (brokers, leader, leaderEpoch) => ({
+    brokers: brokers.map((nodeId) => ({ nodeId })),
+    topicMetadata: [
+      {
+        topic: TOPIC,
+        topicId: TOPIC_ID,
+        partitionMetadata: [{ partitionId: 0, leader, leaderEpoch, offlineReplicas: [] }],
+      },
+    ],
+  })
+
+  const moves = [
+    ['a metadata refresh at a newer leader epoch', (h) => h.installRouting(), 6],
+    [
+      'a leader that moves away and back at the admitted epoch',
+      (h) => {
+        // An older image that no longer names the leader makes it unknown; the next names it again.
+        h.metadataCache.update(image([1], NODE_ID, 4))
+        expect(h.metadataCache.leader(TOPIC, 0)).toBe(-1)
+        h.metadataCache.update(image([NODE_ID], NODE_ID, 5))
+      },
+      5,
+    ],
+  ]
+
+  it.each(moves)(
+    '%s while the Fetch is in flight: the answer delivers nothing, and the next round asks at the validated epoch and delivers',
+    async (_, move, nextEpoch) => {
+      const h = await createFetchGroup({ liveRouting: true })
+      const debug = jest.spyOn(h.logger, 'debug')
+      const held = withheldAnswer()
+      h.setResponse(() => held.promise)
+
+      const round = h.group.fetch(NODE_ID)
+      await until(() => h.fetchFrames().length === 1)
+      expect(h.lastFetchRequest()[0].currentLeaderEpoch).toBe(5)
+
+      move(h)
+      expect([h.metadataCache.leader(TOPIC, 0), h.metadataCache.leaderEpoch(TOPIC, 0)]).toEqual([
+        NODE_ID,
+        nextEpoch,
+      ])
+      held.resolve(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+
+      expect(await round).toEqual([])
+      expect(debug).toHaveBeenCalledWith(
+        'Dropping fetched partition',
+        expect.objectContaining({ topic: TOPIC, partition: 0, reason: 'validation' })
+      )
+
+      h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+      const next = await h.group.fetch(NODE_ID)
+
+      expect(h.lastFetchRequest()[0].currentLeaderEpoch).toBe(nextEpoch)
+      expect(h.group.positionValidator.validatedAgainst(TOPIC, 0)).toBe(nextEpoch)
+      expect(next.map(({ partition }) => partition)).toEqual([0])
+      expect(next[0].messages.length).toBeGreaterThan(0)
+    }
+  )
+
+  it('a routing change after the answer was walked ends the admission of the batch it returned', async () => {
+    const h = await createFetchGroup({ liveRouting: true })
+    h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+
+    const [batch] = await h.group.fetch(NODE_ID)
+    expect(Batch.admissionOf(batch).admitted).toBe(true)
+
+    h.installRouting()
+
+    expect(Batch.admissionOf(batch).admitted).toBe(false)
+    expect(h.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
+  })
+
+  it('a stopped run revokes every admission it recorded and stops listening to routing', async () => {
+    const h = await createFetchGroup({ liveRouting: true })
+    h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+    const [batch] = await h.group.fetch(NODE_ID)
+    expect(h.metadataCache.partitionListeners.size).toBe(1)
+
+    h.group.onStopRequested()
+
+    expect(Batch.admissionOf(batch).admitted).toBe(false)
+    expect(h.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
+    expect(h.metadataCache.partitionListeners.size).toBe(0)
+  })
+
+  /** A Metadata image of TOPIC partitions 0 and 1, both led by NODE_ID, at these epochs. */
+  const twoPartitionImage = (epoch0, epoch1) => ({
+    brokers: [{ nodeId: NODE_ID, host: `kafka${NODE_ID}`, port: 9092 }],
+    topicMetadata: [
+      {
+        topic: TOPIC,
+        topicId: TOPIC_ID,
+        partitionMetadata: [
+          { partitionId: 0, leader: NODE_ID, leaderEpoch: epoch0, offlineReplicas: [] },
+          { partitionId: 1, leader: NODE_ID, leaderEpoch: epoch1, offlineReplicas: [] },
+        ],
+      },
+    ],
+  })
+
+  /** @param {object} frame a decoded Fetch frame @returns {number[][]} [partition, epoch] pairs */
+  const sentPairs = (frame) =>
+    frame.topics
+      .flatMap(({ partitions }) => partitions)
+      .map(({ partition, currentLeaderEpoch }) => [partition, currentLeaderEpoch])
+      .sort((a, b) => a[0] - b[0])
+
+  /**
+   * Starts a round with the node's broker lookup held, so the request is built and waits before
+   * its frame exists; moves partition 1 to epoch 6 while it waits, then lets it go.
+   * @param {object} h the harness
+   * @returns {Promise<import('../batch')[]>} the round
+   */
+  const roundWithPartitionOneMovedBeforeTheWrite = async (h) => {
+    const lookups = h.findBrokerCalls.length
+    const frames = h.fetchFrames().length
+    const release = h.holdBrokerLookup(NODE_ID)
+    const round = h.group.fetch(NODE_ID)
+    await until(() => h.findBrokerCalls.length === lookups + 1)
+    const lapsing = h.group.positionValidator.entryOf(TOPIC, 1)
+    expect(lapsing.admitted).toBe(true)
+
+    h.metadataCache.update(twoPartitionImage(5, 6))
+    expect(lapsing.admitted).toBe(false)
+    expect(h.fetchFrames()).toHaveLength(frames)
+    release()
+    return round
+  }
+
+  it('a partition whose leader epoch moves after the request was built and before its frame is written is left out of that frame; the round still fetches the partition that kept its admission', async () => {
+    const h = await createFetchGroup({ partitions: [0, 1], liveRouting: true })
+    h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+
+    const batches = await roundWithPartitionOneMovedBeforeTheWrite(h)
+
+    expect(h.fetchFrames().map(sentPairs)).toEqual([[[0, 5]]])
+    expect(batches.map(({ partition }) => partition)).toEqual([0])
+
+    h.setResponse(
+      fetchResponse([
+        { partition: 0, errorCode: 0 },
+        { partition: 1, errorCode: 0, records: true },
+      ])
+    )
+    const next = await h.group.fetch(NODE_ID)
+
+    expect(sentPairs(h.fetchFrames()[1])).toEqual([
+      [0, 5],
+      [1, 6],
+    ])
+    expect(next.find(({ partition }) => partition === 1).messages.length).toBeGreaterThan(0)
+  })
+
+  it('with a Fetch session, a partition whose leader epoch moves before the frame is written is forgotten in that incremental frame instead of staying in the session at its old epoch, and is added back at the new epoch', async () => {
+    const h = await createFetchGroup({ partitions: [0, 1], liveRouting: true, fetchSessions: true })
+    const shape = (frame) => ({
+      sessionId: frame.sessionId,
+      sessionEpoch: frame.sessionEpoch,
+      sent: sentPairs(frame),
+      forgotten: frame.forgottenTopics.flatMap(({ partitions }) => partitions),
+    })
+    h.setResponse(
+      fetchResponse(
+        [
+          { partition: 0, errorCode: 0 },
+          { partition: 1, errorCode: 0 },
+        ],
+        { sessionId: 7 }
+      )
+    )
+    await h.group.fetch(NODE_ID)
+
+    h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }], { sessionId: 7 }))
+    const batches = await roundWithPartitionOneMovedBeforeTheWrite(h)
+
+    expect(batches.map(({ partition }) => partition)).toEqual([0])
+
+    h.setResponse(fetchResponse([{ partition: 1, errorCode: 0, records: true }], { sessionId: 7 }))
+    const next = await h.group.fetch(NODE_ID)
+
+    expect(h.fetchFrames().map(shape)).toEqual([
+      {
+        sessionId: 0,
+        sessionEpoch: 0,
+        sent: [
+          [0, 5],
+          [1, 5],
+        ],
+        forgotten: [],
+      },
+      { sessionId: 7, sessionEpoch: 1, sent: [], forgotten: [1] },
+      { sessionId: 7, sessionEpoch: 2, sent: [[1, 6]], forgotten: [] },
+    ])
+    expect(next.map(({ partition }) => partition)).toEqual([1])
+  })
+
+  /** The leader epochs each OffsetForLeaderEpoch frame asked partition 0 at, oldest first. */
+  const askedEpochs = (h) =>
+    h.validationRequests().map(({ topics }) => topics[0].partitions[0].currentLeaderEpoch)
+
+  it('a validation answer that arrives after a routing change applies nothing; the preparation validates again at the new epoch and fetches there', async () => {
+    const h = await createFetchGroup({ liveRouting: true, committedEpoch: 4, position: '120' })
+    const truncations = []
+    h.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => truncations.push(e.payload))
+    const seek = jest.spyOn(h.offsetManager, 'seekLocally')
+    const reset = jest.spyOn(h.offsetManager, 'resetLocally')
+    const held = withheldAnswer()
+    h.setValidationResponse(() => {
+      // Every later frame is answered: the position exists at the new epoch.
+      h.setValidationResponse((partitions) =>
+        offsetForLeaderEpochResponse(
+          partitions.map((partition) => ({ partition, leaderEpoch: 6, endOffset: '200' }))
+        )
+      )
+      return held.promise
+    })
+
+    const round = h.group.fetch(NODE_ID)
+    await until(() => h.validationRequests().length === 1)
+    h.installRouting()
+    // A divergence below the position: applied, it would rewind the partition to 100.
+    held.resolve(offsetForLeaderEpochResponse([{ partition: 0, endOffset: '100' }]))
+    await round
+
+    expect(seek).not.toHaveBeenCalled()
+    expect(reset).not.toHaveBeenCalled()
+    expect(truncations).toEqual([])
+    expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
+    expect(askedEpochs(h)).toEqual([5, 6])
+    expect(h.group.positionValidator.validatedAgainst(TOPIC, 0)).toBe(6)
+    expect(h.fetchFrames()).toHaveLength(1)
+    expect(h.lastFetchRequest()[0]).toMatchObject({ fetchOffset: '120', currentLeaderEpoch: 6 })
+  })
+
+  it('an attempt a routing change dropped is not recorded as validated when its answer leaves the partition out', async () => {
+    const h = await createFetchGroup({ liveRouting: true, committedEpoch: 4, position: '10' })
+    // Each answer arrives after the routing moved on: every attempt of the preparation is dropped.
+    h.setValidationResponse(() => {
+      h.installRouting()
+      return offsetForLeaderEpochResponse([])
+    })
+
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+
+    expect(askedEpochs(h)).toEqual([5, 6])
+    expect(h.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
+    expect(h.fetchFrames()).toHaveLength(0)
+    expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
+  })
+
+  it('a row the request did not carry is dropped before any of its effects', async () => {
+    const h = await createFetchGroup({ partitions: [0, 1] })
+    const debug = jest.spyOn(h.logger, 'debug')
+    const batches = []
+
+    const refresh = await h.group.handleFetchedPartition(
+      { partition: 1, errorCode: 6, highWatermark: '0', messages: [] },
+      {
+        topicName: TOPIC,
+        requestedPartitions: new Map(),
+        preferredReadReplicas: {},
+        hintsMoved: false,
+        batches,
+        debug: false,
+      }
+    )
+
+    expect(refresh).toBe(false)
+    expect(batches).toEqual([])
+    expect([...h.group.consecutiveFetchErrors.keys()]).toEqual([])
+    expect(debug).toHaveBeenCalledWith('Dropping fetched partition', {
+      topic: TOPIC,
+      partition: 1,
+      reason: 'unrequested',
+    })
   })
 })

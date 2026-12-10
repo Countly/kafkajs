@@ -11,6 +11,7 @@ const createRetry = require('../../retry')
 const createProducer = require('../index')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const { DefaultPartitioner } = require('../partitioners')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { PRODUCTION_RETRY_DEFAULTS } = require('../../../testHelpers/compatBaseline/capture')
 const { createLogger, LEVELS } = require('../../loggers')
 const {
@@ -83,7 +84,13 @@ describe('Producer > options: the idempotent default and the settings that confl
       const [[nonIdempotent]] = lastCluster().broker.produce.mock.calls
       expect(nonIdempotent.guard).toEqual(expect.any(Function))
       expect(downgraded.guard).not.toBe(nonIdempotent.guard)
-      expect(downgraded).toEqual({ ...nonIdempotent, guard: expect.any(Function) })
+      expect(nonIdempotent[ON_WRITE]).toEqual(expect.any(Function))
+      expect(downgraded[ON_WRITE]).not.toBe(nonIdempotent[ON_WRITE])
+      expect(downgraded).toEqual({
+        ...nonIdempotent,
+        guard: expect.any(Function),
+        [ON_WRITE]: expect.any(Function),
+      })
       expect(downgraded).toMatchObject({ producerId: -1, producerEpoch: 0 })
     })
 

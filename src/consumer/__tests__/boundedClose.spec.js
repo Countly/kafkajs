@@ -441,17 +441,6 @@ describe('consumer control operation lifetime', () => {
       expect(h.pool.seedBroker).toBe(previous)
       expect(previous.retire).not.toHaveBeenCalled()
     })
-    test('an endpoint hint after retirement builds no pool and installs no broker', async () => {
-      const error = new KafkaJSCommitFailedError('Run retired')
-      const op = scope()
-      const h = heldBuilder()
-      op.retire(error)
-      await expect(
-        h.pool.applyNodeEndpoints([{ nodeId: 1, host: 'broker', port: 9092 }], { fence: op })
-      ).rejects.toBe(error)
-      expect(h.pool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
-      expect(h.pool.brokers).toEqual({})
-    })
     test('a replacement pool built after retirement is disposed and attached to no broker', async () => {
       const error = new KafkaJSCommitFailedError('Run retired')
       const op = scope()

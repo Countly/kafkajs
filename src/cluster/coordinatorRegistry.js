@@ -1259,11 +1259,9 @@ module.exports = class CoordinatorRegistry {
       port,
       role: direct ? 'ordinary' : 'coordinator',
       poolSize: direct ? 2 : 1,
-      authenticationBlackout: brokerPool.authenticationBlackout,
       authenticationTimeout: brokerPool.authenticationTimeout,
     })
-    const setupStates = brokerPool.ensureSetupStates(pool.setupPolicy)
-    pool.setupStates = setupStates
+    pool.setupStates = brokerPool.ensureSetupStates(pool.setupPolicy)
 
     const broker = new Broker({
       connectionPool: pool,
@@ -1300,24 +1298,7 @@ module.exports = class CoordinatorRegistry {
       activeDrainTimeout: Infinity,
     }
     this.transports.set(key, transport)
-    brokerPool.retainSetupEndpoints()
     return transport
-  }
-
-  /**
-   * Returns the broker addresses (`host:port`) of all live, non-retired coordinator transports so
-   * `BrokerPool#retainSetupEndpoints` keeps shared setup backoff state alive for active bindings
-   * pointing at unlisted coordinator addresses.
-   * @returns {string[]}
-   */
-  activeEndpoints() {
-    const endpoints = []
-    for (const transport of this.transports.values()) {
-      if (!transport.retired && transport.lifecycle === this.lifecycle) {
-        endpoints.push(`${transport.host}:${transport.port}`)
-      }
-    }
-    return endpoints
   }
 
   /**
@@ -1654,7 +1635,6 @@ module.exports = class CoordinatorRegistry {
     if (this.transports.get(transport.key) === transport) {
       this.transports.delete(transport.key)
     }
-    this.cluster.brokerPool.retainSetupEndpoints()
 
     const requested = options?.drainTimeout
     const bound = typeof requested === 'number' ? requested : (this.drainTimeout ?? Infinity)

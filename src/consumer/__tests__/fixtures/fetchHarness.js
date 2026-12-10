@@ -2,6 +2,7 @@ const { types } = require('node:util')
 const Broker = require('../../../broker')
 const setupPool = require('../../../../testHelpers/setupPool')
 const Connection = require('../../../network/connection')
+const ConnectionPool = require('../../../network/connectionPool')
 const Decoder = require('../../../protocol/decoder')
 const Encoder = require('../../../protocol/encoder')
 const ConsumerGroup = require('../../consumerGroup')
@@ -1056,10 +1057,9 @@ const buildFakeBroker = (answer, chunks) => {
     isAuthenticated: () => true,
     getConnection: connected,
     getConnectionByRequest: connected,
-    send: async (protocolRequest) => {
-      refuseIfClosed()
-      return connection.send(protocolRequest)
-    },
+    // The production send, so what `Broker` passes beside the request (the write-time guard, the
+    // owner, the write hook) reaches the connection as it does on a real pool.
+    send: (...args) => ConnectionPool.prototype.send.apply(connectionPool, args),
     setVersions: () => {},
     destroy: async (options) => connection.disconnect(options),
   })
@@ -1408,16 +1408,18 @@ const buildConsumerGroup = ({
  *
  * @param {object} [options]
  * @param {number[]} [options.partitions] the assigned partitions, all led by `NODE_ID` initially
- * @param {number[]} [options.knownNodes] node ids `cluster.hasNode` answers `true` for
+ * @param {number[]} [options.knownNodes] the node ids the stand-in cluster holds brokers for
  * @param {boolean} [options.checkCrcs]
  * @param {number} [options.maxDecompressedBatchBytes] the group's decompression bound
  * @param {number} [options.fetchMaxVersion] the highest Fetch version the fake broker advertises,
  *   which is the version the client then negotiates
- * @param {boolean} [options.applyLeaderHintResolves] what `cluster.applyLeaderHint` resolves to;
- *   `false` is how the cache rejects a hint that does not advance the partition's leader epoch
- * @param {number} [options.applyLeaderHintMovesLeaderTo] when set, an applied leader hint also
- *   rewrites the hinted partition's leader in the metadata the cluster answers with, so the next
- *   round's routing follows the hint the way it would against a real cluster
+ * @param {boolean} [options.acceptLeaderHints] whether `cluster.publishLeaderHints` moves the
+ *   hinted partitions, as `Cluster#publishLeaderHints` does: one whose leader it can reach (an
+ *   endpoint in the answer names it, or it is in `knownNodes`) and whose topic id and newer epoch
+ *   the metadata cache accepts; `false` refuses every hint
+ * @param {number} [options.leaderHintMovesTo] when set, a moved partition's leader becomes this
+ *   node in the metadata the cluster answers with, so the next round's routing follows the hint
+ *   the way it would against a real cluster
  * @param {boolean} [options.autoCommit] the group's and the offset manager's auto-commit setting
  * @param {object} [options.retry] the group's own retry options
  * @param {string} [options.position] the committed offset every partition starts from
@@ -1428,9 +1430,9 @@ const buildConsumerGroup = ({
  *   metadata cache starts at
  * @param {boolean} [options.liveRouting] when true, the metadata cache is the one routing source:
  *   `cluster.leaderEpoch`, `findLeaderForPartitions` and `findTopicPartitionMetadata` read it, so
- *   `installRouting` and an accepted leader hint move the leader and epoch the group sees;
- *   `cluster.applyLeaderHint` resolves to the cache's verdict (the two hint options are unused)
- *   and `cluster.forgetLeaderEpoch` forgets the epoch there. By default the epoch stays
+ *   `installRouting` and an accepted leader hint move the leader and epoch the group sees
+ *   (`leaderHintMovesTo` is unused) and `cluster.forgetLeaderEpoch` forgets
+ *   the epoch there. By default the epoch stays
  *   `leaderEpoch`, routing follows `leaders`, and the forget only records the call
  * @param {boolean} [options.validationBrokers] when true, `cluster.findBroker` answers each node
  *   id with its own fake broker and connection (node `NODE_ID` keeps the shared one), so each
@@ -1452,7 +1454,7 @@ const buildConsumerGroup = ({
  * @returns {Promise<{ teardown: () => Promise<void>, group: ConsumerGroup, cluster: object,
  *   broker: Broker, logger: object,
  *   metadataCache: MetadataCache, leaders: Map<number, number>,
- *   installRouting: (leaders: Record<number, number>) => void,
+ *   installRouting: (leaders?: Record<number, number>) => void,
  *   offsetManager: OffsetManager, offsetCommit: jest.SpyInstance, joinAndSync: jest.SpyInstance,
  *   requestRejoin: jest.Mock,
  *   setResponse: (body: Buffer|(() => Buffer)) => void,
@@ -1476,8 +1478,8 @@ const createFetchGroup = async ({
   checkCrcs = true,
   maxDecompressedBatchBytes,
   fetchMaxVersion = 18,
-  applyLeaderHintResolves = true,
-  applyLeaderHintMovesLeaderTo,
+  acceptLeaderHints = true,
+  leaderHintMovesTo,
   autoCommit = false,
   retry = { retries: 0 },
   position = '0',
@@ -1662,7 +1664,7 @@ const createFetchGroup = async ({
   )
   const findBrokerCalls = []
   // The production cache publishes every routing change to the group, so a spec moves a leader by
-  // installing metadata or applying a hint through it, as `Cluster` does. `leaders` is what the
+  // installing metadata or publishing a hint through it, as `Cluster` does. `leaders` is what the
   // next `installRouting` publishes; by default it is also the routing the stand-in cluster
   // answers with, and with `liveRouting` the cache's rows are, as in `Cluster`.
   const metadataCache = new MetadataCache({ logger: newLogger() })
@@ -1673,7 +1675,7 @@ const createFetchGroup = async ({
   const leaderOf = liveRouting
     ? (partition) => metadataCache.leader(TOPIC, partition)
     : (partition) => leaders.get(partition)
-  let metadataEpoch = leaderEpoch
+  const epochs = new Map(partitions.map((partition) => [partition, leaderEpoch]))
   const routingMetadata = () => ({
     brokers: knownNodes.map((nodeId) => ({ nodeId, host: `kafka${nodeId}`, port: 9092 })),
     topicMetadata: [
@@ -1683,16 +1685,25 @@ const createFetchGroup = async ({
         partitionMetadata: partitions.map((partitionId) => ({
           partitionId,
           leader: leaders.get(partitionId),
-          leaderEpoch: metadataEpoch,
+          leaderEpoch: epochs.get(partitionId),
           offlineReplicas: [],
         })),
       },
     ],
   })
   metadataCache.update(routingMetadata())
+  /**
+   * Installs a metadata refresh. A leader epoch is per partition, as in Kafka: only the partitions
+   * named take a newer epoch (and their new leader); with none named, every partition does.
+   * @param {Record<number, number>} [moved] the new leader of each partition that moves
+   * @returns {void}
+   */
   const installRouting = (moved = {}) => {
-    for (const [partition, leader] of Object.entries(moved)) leaders.set(Number(partition), leader)
-    metadataEpoch += 1
+    const named = Object.keys(moved).map(Number)
+    for (const partition of named) leaders.set(partition, moved[partition])
+    for (const partition of named.length ? named : partitions) {
+      epochs.set(partition, (epochs.get(partition) ?? leaderEpoch) + 1)
+    }
     metadataCache.update(routingMetadata())
   }
   const coordinator = {
@@ -1718,6 +1729,7 @@ const createFetchGroup = async ({
   const cluster = withCoordinatorLeases({
     metadataCache,
     onRoutingChange: (handler) => metadataCache.onRoutingChange(handler),
+    onPartitionRouted: (handler) => metadataCache.onPartitionRouted(handler),
     refreshMetadataIfNecessary: async () => {},
     refreshMetadata: jest.fn(async () => {}),
     findBroker: async (args) => {
@@ -1767,22 +1779,27 @@ const createFetchGroup = async ({
         ? (topic, partition) => metadataCache.forgetLeaderEpoch(topic, partition)
         : () => true
     ),
-    applyLeaderHint: jest.fn(async ({ topic, partition, leaderId, leaderEpoch: hintEpoch }) => {
-      if (liveRouting) {
-        const applied = metadataCache.applyLeaderHint(topic, partition, {
-          leaderId,
-          leaderEpoch: hintEpoch,
-        })
-        if (applied) leaders.set(partition, leaderId)
-        return applied
+    hintWrite: jest.fn(() => ({ disconnects: 0, recoveries: 0, revision: 0 })),
+    publishLeaderHints: jest.fn(({ hints, nodeEndpoints }, { write, topicIds, fence }) => {
+      if (write === null || fence?.closed || !acceptLeaderHints) return 0
+      const reachable = (leaderId) =>
+        knownNodes.includes(leaderId) ||
+        (nodeEndpoints ?? []).some(({ nodeId }) => nodeId === leaderId)
+      const moved = []
+      for (const { topic, partition, leaderId, leaderEpoch: hintEpoch } of hints) {
+        if (!reachable(leaderId)) continue
+        const topicId = topicIds.get(topic) ?? null
+        const cached = metadataCache.hintTarget(topic, partition, topicId, hintEpoch)
+        if (cached) moved.push({ topic, cached, partition, leaderId, hintEpoch })
       }
-      if (applyLeaderHintResolves && applyLeaderHintMovesLeaderTo != null) {
-        leaders.set(partition, applyLeaderHintMovesLeaderTo)
+      for (const { topic, cached, partition, leaderId, hintEpoch } of moved) {
+        metadataCache.writeLeader(topic, partition, cached, leaderId, hintEpoch)
+        if (liveRouting) leaders.set(partition, leaderId)
+        else if (leaderHintMovesTo != null) leaders.set(partition, leaderHintMovesTo)
       }
-      metadataCache.applyLeaderHint(topic, partition, { leaderId, leaderEpoch: hintEpoch })
-      return applyLeaderHintResolves
+      if (moved.length > 0) metadataCache.publishRoutingChange()
+      return moved.length
     }),
-    hasNode: jest.fn((nodeId) => knownNodes.includes(Number(nodeId))),
     getNodeIds: () => knownNodes,
     removeBroker: jest.fn(),
   })

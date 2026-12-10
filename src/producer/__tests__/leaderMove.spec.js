@@ -46,16 +46,16 @@ describeLive('Producer > leader move (live)', () => {
   let kafka
   let producer
   let admin
-  let applyLeaderHintSpy
+  let publishLeaderHintsSpy
   let refreshMetadataSpy
 
   beforeAll(() => {
-    applyLeaderHintSpy = jest.spyOn(Cluster.prototype, 'applyLeaderHint')
+    publishLeaderHintsSpy = jest.spyOn(Cluster.prototype, 'publishLeaderHints')
     refreshMetadataSpy = jest.spyOn(Cluster.prototype, 'refreshMetadata')
   })
 
   afterAll(async () => {
-    applyLeaderHintSpy && applyLeaderHintSpy.mockRestore()
+    publishLeaderHintsSpy && publishLeaderHintsSpy.mockRestore()
     refreshMetadataSpy && refreshMetadataSpy.mockRestore()
     producer && (await producer.disconnect().catch(() => {}))
     admin && (await admin.disconnect().catch(() => {}))
@@ -133,13 +133,16 @@ describeLive('Producer > leader move (live)', () => {
 
     expect(results).toHaveLength(total)
 
-    const hintCallIndex = applyLeaderHintSpy.mock.calls.findIndex(
-      ([hint]) =>
-        hint.topic === topic && hint.leaderId === newLeader && hint.leaderEpoch > before.leaderEpoch
-    )
-    expect(hintCallIndex).toBeGreaterThanOrEqual(0)
+    const observedHint = publishLeaderHintsSpy.mock.calls
+      .flatMap(([{ hints }]) => hints)
+      .find(
+        (hint) =>
+          hint.topic === topic &&
+          hint.leaderId === newLeader &&
+          hint.leaderEpoch > before.leaderEpoch
+      )
+    expect(observedHint).toBeDefined()
 
-    const [observedHint] = applyLeaderHintSpy.mock.calls[hintCallIndex]
     console.log('KIP-951 leader-move hint observed', {
       topic,
       previousLeaderId: before.leader,

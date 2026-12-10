@@ -914,10 +914,10 @@ describe('scripts/mutants/generate.js', () => {
         ],
       ],
       [
-        'offset manager: a log truncation repositions the partition',
+        'offset manager: a log truncation at an unknown point resets the partition locally',
         'src/consumer/offsetManager/index.js',
-        'async reposition(',
-        '  async reposition({ topic, partition, offset }, preparation) {',
+        'resetLocally(',
+        '  resetLocally(topic, partition) {',
         'early-return',
         ['src/consumer/__tests__/logTruncation.spec.js', `${OFFSETS}/commitOffsets.spec.js`],
       ],
@@ -1015,7 +1015,7 @@ describe('scripts/mutants/generate.js', () => {
         'aged metadata: a disconnect clears what the pool installed',
         'src/cluster/brokerPool.js',
         'async disconnect(',
-        '    this.authenticationBlackout.clear()',
+        '      this.setupStates?.clear()',
         'removed-call',
         [
           `${PRODUCER}/__tests__/agedMetadata.spec.js`,
@@ -1026,7 +1026,7 @@ describe('scripts/mutants/generate.js', () => {
         'aged metadata: a refresh begun before a disconnect installs nothing',
         'src/cluster/brokerPool.js',
         'async refreshMetadataUnshared(',
-        '        if (!applicable()) return',
+        '          if (!applicable()) return',
         'negated-condition',
         [
           `${PRODUCER}/__tests__/agedMetadata.spec.js`,
@@ -1049,8 +1049,8 @@ describe('scripts/mutants/generate.js', () => {
       [
         'producer send: a request keyed by topic id only when every id is known',
         'src/producer/sendMessages.js',
-        'const topicIdsOf',
-        '    if (topicId === undefined) {',
+        'const knownTopicIds',
+        '    if (topicId === null) return undefined',
         'negated-condition',
         [
           `${PRODUCER}/sendMessages.spec.js`,

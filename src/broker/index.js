@@ -918,6 +918,8 @@ module.exports = class Broker {
    * @param {boolean} [options.retainTopicErrors=false] keeps every topic and partition error in
    *   data for the caller to judge, topics first (see the Metadata `checkPartitions`); only a
    *   top-level error throws
+   * @param {() => (() => void)|void} [options[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   immediately before the request is written to the socket
    * @returns {Promise<object>} decoded response; no cache installation
    * @throws {Error} original transport/auth/parse failure or guard refusal
    */
@@ -940,18 +942,17 @@ module.exports = class Broker {
         : undefined
     const metadata = this.lookupRequestWithMax(apiKeys.Metadata, requests.Metadata, cap)
     const shuffledTopics = shuffle(topics)
-    return await this[PRIVATE.SEND_REQUEST](
-      metadata({
-        topics: shuffledTopics,
-        allowAutoTopicCreation,
-        lenient,
-        allowLeaderless,
-        retainTopicErrors,
-        includeTopicAuthorizedOperations,
-        includeClusterAuthorizedOperations,
-      }),
-      guard
-    )
+    const protocolRequest = metadata({
+      topics: shuffledTopics,
+      allowAutoTopicCreation,
+      lenient,
+      allowLeaderless,
+      retainTopicErrors,
+      includeTopicAuthorizedOperations,
+      includeClusterAuthorizedOperations,
+    })
+    if (options[ON_WRITE]) protocolRequest.onWrite = options[ON_WRITE]
+    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
   }
 
   /**
@@ -1049,6 +1050,8 @@ module.exports = class Broker {
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check;
    *   the complete encoded frame length is supplied only at transmission
    * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
+   * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   synchronously, at the physical write, after the final guard
    * @param {boolean} [request.perPartitionResults=false] resolve every partition's outcome, a
    *   failing one included, instead of throwing the first failing partition's error. With
    *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way. An
@@ -1080,6 +1083,7 @@ module.exports = class Broker {
     perPartitionResults = false,
     guard,
     [OWNER]: owner,
+    [ON_WRITE]: onWrite,
   }) {
     this.throwIfRefused(guard)
     // The ceiling is permanent, not scaffolding: `Broker` is a public type and
@@ -1143,6 +1147,7 @@ module.exports = class Broker {
       producerEpoch,
     })
     if (owner != null) protocolRequest.owner = owner
+    if (onWrite) protocolRequest.onWrite = onWrite
     // The request lives until its answer arrives; its records are not needed after the encoding.
     const { encode } = protocolRequest.request
     protocolRequest.request.encode = async () => {
@@ -1230,6 +1235,8 @@ module.exports = class Broker {
    *   partitions removed from the session; a `topicId` is the one recorded when they were added
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   consumer's fetch round; an error it returns rejects this one request before it is written
+   * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   synchronously, at the physical write, after the final guard
    * @returns {Promise<object>} `{ responses: [{ topicName, partitions }] }` at every version. An
    *   id this request did not ask for (a broker bug) comes back as `topicName: null` with its
    *   `topicId` intact; deciding what to do about that belongs to the caller, which is why nothing
@@ -1260,6 +1267,7 @@ module.exports = class Broker {
     sessionEpoch = -1,
     forgottenTopics = [],
     guard,
+    [ON_WRITE]: onWrite,
   }) {
     this.throwIfRefused(guard)
     // Ids are what v13+ is keyed by, so a request without them cannot be sent above v12. A caller
@@ -1316,6 +1324,7 @@ module.exports = class Broker {
       maxDecompressedBatchBytes,
       expansionTurn,
     })
+    if (onWrite) built.onWrite = onWrite
 
     const response = await this[PRIVATE.SEND_REQUEST](built, guard)
 
@@ -1429,10 +1438,12 @@ module.exports = class Broker {
    *   bytes, and for each decoded part of the answer across its compressed batches.
    * @param {object} [options] Private send context, never serialized.
    * @param {(frameLength?: number) => Error|null} [options.guard] The caller's pre-write refusal.
+   * @param {() => void} [options.onWrite] Called once, synchronously, at the physical write, after
+   *   the final guard.
    * @returns {Promise<object>} The decoded response, with acquired ranges, hints and endpoints intact.
    * @throws {Error} The guard's refusal, an unsupported version, or an encoding or transport failure.
    */
-  async shareFetch(request, { guard } = {}) {
+  async shareFetch(request, { guard, onWrite } = {}) {
     this.throwIfRefused(guard)
     const { checkCrcs = true, maxDecompressedBatchBytes, ...fields } = request
     const build = this.lookupRequest(apiKeys.ShareFetch, requests.ShareFetch)
@@ -1440,6 +1451,7 @@ module.exports = class Broker {
     const response = built.response
     const decodeOptions = { checkCrcs, maxDecompressedBatchBytes }
     built.response = { ...response, decode: (bytes) => response.decode(bytes, decodeOptions) }
+    if (onWrite) built.onWrite = onWrite
     return await this[PRIVATE.SEND_REQUEST](built, guard)
   }
 

@@ -52,6 +52,41 @@ test('unchanged active partitions poll and accepted increments advance exactly o
     expect(s.epoch).toBe(epoch + 1)
   }
 })
+test('withdraw takes back an unwritten build: the next build diffs against what the broker accepted, at the same epoch', () => {
+  const s = active()
+  const previous = s.partitions
+  const unwritten = build(s, [])
+  expect(unwritten.wire.forgottenTopics).toEqual([
+    { topic: '__proto__', topicId: 'old-id', partitions: [0] },
+  ])
+
+  s.withdraw(unwritten.token, previous)
+
+  expect(s.current(unwritten.token)).toBe(false)
+  expect(s.partitions).toBe(previous)
+  expect(s.epoch).toBe(1)
+  const next = build(s, request('6'))
+  expect(next.wire).toMatchObject({ sessionId: 42, sessionEpoch: 1, forgottenTopics: [] })
+  expect(next.wire.topics[0].partitions).toEqual([
+    expect.objectContaining({ partition: 0, fetchOffset: '6' }),
+  ])
+  expect(s.handleResponse(next.token, response(42, [0]))).toBe(true)
+  expect(s.epoch).toBe(2)
+})
+test('withdraw of a request that is no longer the pending one changes nothing', () => {
+  const s = active()
+  const previous = s.partitions
+  const stale = build(s, [])
+  const current = build(s, request('6'))
+
+  s.withdraw(stale.token, previous)
+
+  expect(s.current(current.token)).toBe(true)
+  expect(s.partitions).not.toBe(previous)
+  expect([...s.partitions.values()]).toEqual([
+    expect.objectContaining({ partition: 0, fetchOffset: '6' }),
+  ])
+})
 test('accepted maximum epoch wraps to one without changing request sequence', () => {
   const s = active()
   s.epoch = 2147483647

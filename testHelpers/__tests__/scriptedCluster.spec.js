@@ -426,14 +426,27 @@ describe('ScriptedCluster', () => {
       }
     })
 
-    test.each([[[12, 13]], [[13, 12]], [[12]], [[12, 12, 12]], [[-1, -1]], [[1.5, 1.5]], [null]])(
-      'rejects an advertise override that does not select one non-negative integer version: %j',
+    test.each([[[13, 12]], [[12]], [[12, 12, 12]], [[-1, -1]], [[1.5, 1.5]], [[12, 13.5]], [null]])(
+      'rejects an advertise override that is not one non-negative integer version or an ascending range of them: %j',
       (range) => {
         expect(() =>
           createScriptedCluster({ nodes: NODES, advertise: { Metadata: range } })
         ).toThrow('ScriptedCluster: advertise Metadata must select one version')
       }
     )
+
+    test('advertises an ascending range of an API, but never of ApiVersions', () => {
+      const cluster = createScriptedCluster({ nodes: NODES, advertise: { Produce: [11, 13] } })
+
+      expect(cluster.apiVersionsTable().find(({ apiKey }) => apiKey === 0)).toEqual({
+        apiKey: 0,
+        minVersion: 11,
+        maxVersion: 13,
+      })
+      expect(() =>
+        createScriptedCluster({ nodes: NODES, advertise: { ApiVersions: [3, 4] } })
+      ).toThrow('ScriptedCluster: advertise ApiVersions must select one version')
+    })
 
     test('copies an advertise override so later caller edits do not change the profile', () => {
       const range = [12, 12]

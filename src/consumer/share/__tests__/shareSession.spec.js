@@ -956,7 +956,7 @@ describe('share session socket integration', () => {
       await unchanged(old, next, before, stale)
     })
 
-    test('an old leader-hint lookup installs no routing after its run retired', async () => {
+    test('an old answer publishes no leader hint after its run retired', async () => {
       h = await harness({ nodes: 3 })
       const [old] = h.members
       old.want = [{ topicId: A, partition: 0 }]
@@ -965,25 +965,16 @@ describe('share session socket integration', () => {
       })
       h.scriptNodes('ShareFetch', {
         0: [
-          fetchAnswer([part({ partition: 0, code: 6, leader: hint(1, 9) })], {
-            nodeEndpoints: [{ nodeId: 1, host: 'node1', port: 9092, rack: null }],
-          }),
           acquiresTen(),
           fetchAnswer([part({ partition: 0, code: 6, leader: hint(2, 8) })], {
             nodeEndpoints: [{ nodeId: 2, host: 'node2', port: 9092, rack: null }],
           }),
         ],
       })
-      const original = real.cluster.applyLeaderHint.bind(real.cluster)
-      const entered = deferred()
-      const held = deferred()
-      jest.spyOn(real.cluster, 'applyLeaderHint').mockImplementationOnce(async (...args) => {
-        entered.resolve()
-        await held.promise
-        return original(...args)
-      })
+      const published = jest.spyOn(real.cluster, 'publishLeaderHints')
+      const gate = h.hold({ api: 'ShareFetch' })
       const stale = settled(old.loop.poll())
-      await entered.promise
+      await gate.arrived()
       const next = await replaced(old)
       const move = {
         topic: 'topic-a',
@@ -996,9 +987,15 @@ describe('share session socket integration', () => {
       expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(8)
       expect(next.moves).toEqual([move])
       const before = state(next)
-      held.resolve()
+      // The old answer names a newer epoch than the replacement installed.
+      gate.release(
+        fetchAnswer([part({ partition: 0, code: 6, leader: hint(1, 9) })], {
+          nodeEndpoints: [{ nodeId: 1, host: 'node1', port: 9092, rack: null }],
+        })
+      )
       expect((await stale).error.message).toBe('run closed')
       await flush()
+      expect(published).toHaveBeenCalledTimes(1)
       expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
       expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(8)
       expect(old.moves).toEqual([])

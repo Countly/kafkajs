@@ -110,10 +110,10 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
   let admin
   let producer
   let consumer
-  let applyLeaderHintSpy
+  let publishLeaderHintsSpy
 
   beforeEach(() => {
-    applyLeaderHintSpy = jest.spyOn(Cluster.prototype, 'applyLeaderHint')
+    publishLeaderHintsSpy = jest.spyOn(Cluster.prototype, 'publishLeaderHints')
   })
 
   // The spy is restored only after the consumer is down: `eachMessage` reads its call count on
@@ -123,8 +123,8 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
     try {
       admitted && (await disconnectAll([consumer, producer, admin], DISCONNECT_BUDGET_MS))
     } finally {
-      applyLeaderHintSpy && applyLeaderHintSpy.mockRestore()
-      applyLeaderHintSpy = consumer = producer = admin = kafka = adminKafka = null
+      publishLeaderHintsSpy && publishLeaderHintsSpy.mockRestore()
+      publishLeaderHintsSpy = consumer = producer = admin = kafka = adminKafka = null
     }
   })
 
@@ -192,7 +192,7 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
         requests.push({ apiName: payload.apiName, broker: payload.broker, observedAt: Date.now() })
       )
 
-      // Every delivery carries the number of rejoins and the number of applied leader hints seen up
+      // Every delivery carries the number of rejoins and the number of leader hint publications seen up
       // to that point, which is what turns "no GROUP_JOIN between the move and the next delivered
       // batch" into an assertion about ordering rather than about a final total.
       const received = []
@@ -203,7 +203,7 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
             received.push({
               offset: Number(message.offset),
               groupJoinsSoFar: groupJoins.length,
-              hintsSoFar: applyLeaderHintSpy.mock.calls.length,
+              hintsSoFar: publishLeaderHintsSpy.mock.calls.length,
             })
           },
         })
@@ -219,7 +219,7 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
       producer = null
 
       const groupJoinsBeforeMove = groupJoins.length
-      const hintsBeforeMove = applyLeaderHintSpy.mock.calls.length
+      const hintsBeforeMove = publishLeaderHintsSpy.mock.calls.length
       const electionTriggeredAt = Date.now()
       reassignPreferredReplica(topic, before.replicas, newLeaderId)
       await waitForReassignmentToComplete()
@@ -228,16 +228,17 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
       // The hint path: a real hinted NOT_LEADER_OR_FOLLOWER naming the new leader reached this
       // consumer. Waiting for it here - rather than asserting on it at the end - is what makes
       // everything produced below provably post-move.
-      const matchesTheMove = ([hint]) =>
+      const theMove = (hint) =>
         hint.topic === topic &&
         hint.leaderId === newLeaderId &&
         hint.leaderEpoch > before.leaderEpoch
+      const matchesTheMove = ([{ hints }]) => hints.some(theMove)
       const gotHint = await waitForCondition(
-        () => applyLeaderHintSpy.mock.calls.some(matchesTheMove),
+        () => publishLeaderHintsSpy.mock.calls.some(matchesTheMove),
         HINT_BUDGET
       )
       expect(gotHint).toBe(true)
-      const hintCallIndex = applyLeaderHintSpy.mock.calls.findIndex(matchesTheMove)
+      const hintCall = publishLeaderHintsSpy.mock.calls.find(matchesTheMove)
 
       const after = await readLeader()
       expect(after.leader).toEqual(newLeaderId)
@@ -284,7 +285,7 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
         previousLeaderId: before.leader,
         previousLeaderEpoch: before.leaderEpoch,
         newLeaderId,
-        hintedLeaderEpoch: applyLeaderHintSpy.mock.calls[hintCallIndex][0].leaderEpoch,
+        hintedLeaderEpoch: hintCall[0].hints.find(theMove).leaderEpoch,
         validationBroker: validation.broker,
         msFromElectionTriggerToHint: Date.now() - electionTriggeredAt,
         msFromElectionTriggerToValidation: validation.observedAt - electionTriggeredAt,

@@ -7,6 +7,7 @@ const {
   respondWithFrame,
 } = require('testHelpers')
 const ConnectionPool = require('./connectionPool')
+const { ConnectionSetupPolicy, NodeSetupStates } = require('./connectionSetup')
 
 describe('ConnectionPool', () => {
   /** @type {ConnectionPool} */
@@ -58,27 +59,33 @@ describe('ConnectionPool authentication blackout', () => {
     jest.useRealTimers()
   })
 
-  it('a new authentication failure drops the expired pauses of other addresses', () => {
+  /** @returns {NodeSetupStates} shared setup state on the fake wall clock */
+  const sharedStates = () =>
+    new NodeSetupStates(ConnectionSetupPolicy.resolve({}), { now: () => Date.now() })
+
+  it('ended pauses of other addresses leave without further access, and a new failure records its own', () => {
     jest.useFakeTimers({ now: 0 })
-    const blackout = new Map()
+    const setupStates = sharedStates()
+    const blackout = setupStates.blackouts
     for (let index = 0; index < 200; index++) {
-      blackout.set(`broker-${index}:9092`, { until: 500, errorMessage: 'x' })
+      setupStates.recordAuthenticationFailure(`broker-${index}:9092`, 'x', 500)
     }
-    const pool = new ConnectionPool(
-      connectionOpts({ host: 'failing', port: 9092, authenticationBlackout: blackout })
-    )
+    const pool = new ConnectionPool(connectionOpts({ host: 'failing', port: 9092, setupStates }))
     jest.advanceTimersByTime(1000)
+    expect(blackout.size).toBe(0)
 
     pool.recordAuthenticationFailure('m')
 
     expect([...blackout.keys()]).toEqual(['failing:9092'])
     expect(blackout.get('failing:9092')).toEqual({ until: 2000, errorMessage: 'm' })
+    setupStates.clear()
   })
 
   it('a pause that has not ended survives another address’s failure and a pool rebuild', () => {
     jest.useFakeTimers({ now: 0 })
-    const blackout = new Map()
-    const options = { port: 9092, authenticationBlackout: blackout }
+    const setupStates = sharedStates()
+    const blackout = setupStates.blackouts
+    const options = { port: 9092, setupStates }
     new ConnectionPool(connectionOpts({ ...options, host: 'first' })).recordAuthenticationFailure(
       'first failed'
     )
@@ -94,6 +101,53 @@ describe('ConnectionPool authentication blackout', () => {
       remainingMs: 500,
       errorMessage: 'first failed',
     })
+    setupStates.clear()
+  })
+})
+
+describe('ConnectionPool private setup state', () => {
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  it('a private state is cleared at the final close, so its retention timer does not outlive the pool', async () => {
+    jest.useFakeTimers({ now: 0 })
+    const pool = new ConnectionPool(connectionOpts({ host: 'private', port: 9092 }))
+    pool.recordAuthenticationFailure('m')
+    expect(jest.getTimerCount()).toBe(1)
+
+    pool.retire()
+    await pool.destroy()
+
+    expect(jest.getTimerCount()).toBe(0)
+    expect(pool.setupStates.blackout('private:9092')).toBeNull()
+  })
+
+  it('a private state is cleared when the owner replaces it with its shared state', () => {
+    jest.useFakeTimers({ now: 0 })
+    const pool = new ConnectionPool(connectionOpts({ host: 'moved', port: 9092 }))
+    pool.recordAuthenticationFailure('m')
+    const privateStates = pool.setupStates
+    expect(jest.getTimerCount()).toBe(1)
+
+    pool.setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+
+    expect(privateStates.blackouts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('a shared state keeps its blackout and its timer after the pool closes finally', async () => {
+    jest.useFakeTimers({ now: 0 })
+    const setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+    const pool = new ConnectionPool(connectionOpts({ host: 'shared', port: 9092, setupStates }))
+    pool.recordAuthenticationFailure('m')
+
+    pool.retire()
+    await pool.destroy()
+
+    expect(setupStates.blackout('shared:9092')).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(1)
+    setupStates.clear()
   })
 })
 

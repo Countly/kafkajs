@@ -606,8 +606,11 @@ describe('a Fetch that crosses a withhold', () => {
     h = await opened({ partitions: [0, 1], knownNodes: [0, 1] })
     h.setResponse(reply(42, [0, 1]))
     await h.group.fetch(NODE_ID)
-    const hint = gate()
-    h.cluster.applyLeaderHint = jest.fn(() => hint.promise)
+    // The withhold lands inside the answer's hint publication, before any row is handled.
+    h.cluster.publishLeaderHints.mockImplementationOnce(() => {
+      h.group.withholdAssignment(refusal())
+      return 1
+    })
     h.setResponse(
       reply(42, [
         {
@@ -619,11 +622,8 @@ describe('a Fetch that crosses a withhold', () => {
         1,
       ])
     )
-    const pending = h.group.fetch(NODE_ID)
-    await until(() => h.cluster.applyLeaderHint.mock.calls.length === 1)
-    h.group.withholdAssignment(refusal())
-    hint.release(true)
-    expect(await pending).toEqual([])
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
 
     await heal(h, [0, 1])
     h.setResponse(reply(42, [0, 1]))
