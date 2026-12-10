@@ -963,7 +963,8 @@ describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was ad
     const h = await createFetchGroup({ liveRouting: true, committedEpoch: 4, position: '120' })
     const truncations = []
     h.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => truncations.push(e.payload))
-    const reposition = jest.spyOn(h.offsetManager, 'reposition')
+    const seek = jest.spyOn(h.offsetManager, 'seekLocally')
+    const reset = jest.spyOn(h.offsetManager, 'resetLocally')
     const held = withheldAnswer()
     h.setValidationResponse(() => {
       // Every later frame is answered: the position exists at the new epoch.
@@ -982,7 +983,8 @@ describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was ad
     held.resolve(offsetForLeaderEpochResponse([{ partition: 0, endOffset: '100' }]))
     await round
 
-    expect(reposition).not.toHaveBeenCalled()
+    expect(seek).not.toHaveBeenCalled()
+    expect(reset).not.toHaveBeenCalled()
     expect(truncations).toEqual([])
     expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
     expect(askedEpochs(h)).toEqual([5, 6])
