@@ -78,6 +78,16 @@ const bootstrapBroker = (connect = async () => {}) => ({
   versions: { double: 'bootstrap' },
 })
 
+/**
+ * One pass for an operation that begins now.
+ * @param {BrokerPool} pool
+ * @param {Function} bail
+ * @param {object} [options] more `discoverOnce` options
+ * @returns {Promise<*>} what the pass returns
+ */
+const discover = (pool, bail, options) =>
+  pool.discoverOnce(bail, { disconnects: pool.disconnects, ...options })
+
 /** @returns {jest.Mock} a `bail` that returns what it was given, where the retrier's would throw */
 const newBail = () => jest.fn((error) => ({ bailed: error }))
 
@@ -129,7 +139,7 @@ describe('BrokerPool > discoverOnce', () => {
       const seed = bootstrapBroker()
       pool.seedBroker = seed
 
-      await expect(pool.discoverOnce(newBail())).resolves.toBe(seed)
+      await expect(discover(pool, newBail())).resolves.toBe(seed)
 
       expect(seed.connect).toHaveBeenCalledWith()
       expect(pool.versions).toBe(seed.versions)
@@ -146,7 +156,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.bootstrap.replace = jest.fn()
       const bail = newBail()
 
-      const result = await pool.discoverOnce(bail, { guard: () => refusal })
+      const result = await discover(pool, bail, { guard: () => refusal })
 
       expect(result.bailed).toBe(refusal)
       expect(pool.bootstrap.replace).not.toHaveBeenCalled()
@@ -160,7 +170,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.bootstrap.replace = jest.fn().mockRejectedValue(failure)
       const bail = newBail()
 
-      const result = await pool.discoverOnce(bail)
+      const result = await discover(pool, bail)
 
       expect(result.bailed).toBe(failure)
       expect(bail).toHaveBeenCalledTimes(1)
@@ -172,7 +182,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.bootstrap.replace = jest.fn().mockRejectedValue(failure)
       const bail = newBail()
 
-      await expect(pool.discoverOnce(bail)).rejects.toBe(failure)
+      await expect(discover(pool, bail)).rejects.toBe(failure)
 
       expect(bail).not.toHaveBeenCalled()
     })
@@ -185,7 +195,7 @@ describe('BrokerPool > discoverOnce', () => {
         throw new KafkaJSNonRetriableError('no seed can be built')
       })
 
-      const result = await pool.discoverOnce(newBail(), { guard })
+      const result = await discover(pool, newBail(), { guard })
 
       expect(result.bailed).toBe(refusal)
     })
@@ -199,7 +209,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.bootstrap.replace = jest.fn().mockRejectedValue(rotation)
       const bail = newBail()
 
-      await expect(pool.discoverOnce(bail)).rejects.toBe(rotation)
+      await expect(discover(pool, bail)).rejects.toBe(rotation)
 
       expect(bail).not.toHaveBeenCalled()
     })
@@ -213,7 +223,7 @@ describe('BrokerPool > discoverOnce', () => {
         throw new KafkaJSNonRetriableError('the next seed cannot be built')
       })
 
-      const result = await pool.discoverOnce(newBail(), { guard })
+      const result = await discover(pool, newBail(), { guard })
 
       expect(result.bailed).toBe(refusal)
       expect(pool.bootstrap.replace).toHaveBeenCalledWith(seed, expect.anything())
@@ -225,7 +235,7 @@ describe('BrokerPool > discoverOnce', () => {
       const { guard, refuse } = switchableGuard()
       pool.bootstrap.replace = jest.fn(async () => refuse())
 
-      const result = await pool.discoverOnce(newBail(), { guard })
+      const result = await discover(pool, newBail(), { guard })
 
       expect(result.bailed).toBe(refusal)
     })
@@ -237,7 +247,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.seedBroker = bootstrapBroker(unsupportedMechanism)
       pool.bootstrap.replace = jest.fn()
 
-      const { bailed } = await pool.discoverOnce(newBail())
+      const { bailed } = await discover(pool, newBail())
 
       expectUnsupportedMechanism(bailed)
       expect(pool.bootstrap.replace).not.toHaveBeenCalled()
@@ -250,7 +260,7 @@ describe('BrokerPool > discoverOnce', () => {
       const guard = jest.fn(() => null)
       const preDialGuard = jest.fn(() => refusal)
 
-      await pool.discoverOnce(newBail(), { guard, preDialGuard })
+      await discover(pool, newBail(), { guard, preDialGuard })
       const dialGuard = pool.findBroker.mock.calls[0][0].preDialGuard
 
       expect(dialGuard(64)).toBe(refusal)
@@ -268,7 +278,7 @@ describe('BrokerPool > discoverOnce', () => {
       const pool = tablePool()
       const preDialCancel = jest.fn()
 
-      await pool.discoverOnce(newBail(), { preDialCancel })
+      await discover(pool, newBail(), { preDialCancel })
 
       expect(pool.findBroker).toHaveBeenCalledWith(
         expect.objectContaining({ nodeId: '1', preDialCancel })
@@ -284,7 +294,7 @@ describe('BrokerPool > discoverOnce', () => {
         })
       )
 
-      const result = await pool.discoverOnce(newBail(), { guard })
+      const result = await discover(pool, newBail(), { guard })
 
       expect(result.bailed).toBe(refusal)
     })
@@ -293,7 +303,7 @@ describe('BrokerPool > discoverOnce', () => {
       const pool = tablePool(jest.fn().mockRejectedValue('boom'))
       const bail = newBail()
 
-      const { bailed } = await pool.discoverOnce(bail)
+      const { bailed } = await discover(pool, bail)
 
       expect(bailed).toBeInstanceOf(KafkaJSNonRetriableError)
       expect(bailed.cause).toBe('boom')
@@ -369,7 +379,7 @@ describe('BrokerPool > discoverOnce', () => {
         })
         const bail = newBail()
 
-        await expect(pool.discoverOnce(bail)).resolves.toBe(ordinary)
+        await expect(discover(pool, bail)).resolves.toBe(ordinary)
 
         expect(bail).not.toHaveBeenCalled()
         expect(pool.versions).toBe(ordinary.versions)
@@ -385,7 +395,7 @@ describe('BrokerPool > discoverOnce', () => {
       const skipWarn = jest.spyOn(skipping.logger, 'warn')
       const skipError = jest.spyOn(skipping.logger, 'error')
 
-      await skipping.discoverOnce(newBail())
+      await discover(skipping, newBail())
 
       expect(skipWarn).toHaveBeenCalledTimes(1)
       expect(skipWarn.mock.calls[0][1]).toMatchObject({ nodeId: '1' })
@@ -396,7 +406,7 @@ describe('BrokerPool > discoverOnce', () => {
       })
       const failError = jest.spyOn(failing.logger, 'error')
 
-      await failing.discoverOnce(newBail())
+      await discover(failing, newBail())
 
       expect(failError).toHaveBeenCalledTimes(1)
       expect(failError.mock.calls[0][0]).toContain('every known broker')
@@ -410,7 +420,7 @@ describe('BrokerPool > discoverOnce', () => {
           return ordinary
         })
 
-        await expect(pool.discoverOnce(newBail())).resolves.toBe(ordinary)
+        await expect(discover(pool, newBail())).resolves.toBe(ordinary)
       }
     )
 
@@ -423,7 +433,7 @@ describe('BrokerPool > discoverOnce', () => {
       const seed = { ...bootstrapBroker(), isConnected: () => false }
       pool.seedBroker = seed
 
-      await expect(pool.discoverOnce(newBail())).resolves.toBe(seed)
+      await expect(discover(pool, newBail())).resolves.toBe(seed)
 
       expect(pool.findBroker).toHaveBeenCalledTimes(2)
       expect(seed.connect).toHaveBeenCalledTimes(1)
@@ -458,7 +468,7 @@ describe('BrokerPool > discoverOnce', () => {
         })
         const bail = newBail()
 
-        const result = await pool.discoverOnce(bail).catch((error) => ({ thrown: error }))
+        const result = await discover(pool, bail).catch((error) => ({ thrown: error }))
 
         expect(result.bailed ?? result.thrown).toBe(failure)
         expect(tried(pool)).toEqual(order.slice(0, order.indexOf('1') + 1))
@@ -473,7 +483,7 @@ describe('BrokerPool > discoverOnce', () => {
           throw refusedConnection()
         })
 
-        const result = await pool.discoverOnce(newBail()).catch((error) => ({ thrown: error }))
+        const result = await discover(pool, newBail()).catch((error) => ({ thrown: error }))
 
         expectUnsupportedMechanism(result.bailed)
         expect(tried(pool)).toEqual(order.slice(0, order.indexOf('1') + 1))
@@ -491,7 +501,7 @@ describe('BrokerPool > discoverOnce', () => {
         const rebootstrap = rebuildsTo(pool, seed)
         const bail = newBail()
 
-        await expect(pool.discoverOnce(bail)).resolves.toBe(seed)
+        await expect(discover(pool, bail)).resolves.toBe(seed)
 
         expect(rebootstrap).toHaveBeenCalledTimes(1)
         expect(rebootstrap).toHaveBeenCalledWith('required', { fence: undefined })
@@ -510,7 +520,7 @@ describe('BrokerPool > discoverOnce', () => {
       const pool = pairPool(['1', '2'], () => answersRequired(pool, '1', createErrorFromCode(129)))
       const rebootstrap = rebuildsTo(pool, seed)
 
-      const { bailed } = await pool.discoverOnce(newBail())
+      const { bailed } = await discover(pool, newBail())
 
       expect(bailed).toBe(seedAnswer)
       expect(seed.connect).toHaveBeenCalledTimes(1)
@@ -523,7 +533,7 @@ describe('BrokerPool > discoverOnce', () => {
       const pool = pairPool(['1', '2'], () => answersRequired(pool, '1', answer))
       pool.rebootstrap = jest.fn().mockRejectedValue(new KafkaJSConnectionError('no seed resolves'))
 
-      const { bailed } = await pool.discoverOnce(newBail())
+      const { bailed } = await discover(pool, newBail())
 
       expect(bailed).toBe(answer)
       expect(pool.rebootstrap).toHaveBeenCalledTimes(1)
@@ -536,7 +546,7 @@ describe('BrokerPool > discoverOnce', () => {
       rebuildsTo(pool, seed, { 3: idleBroker() })
       const bail = newBail()
 
-      const failure = await pool.discoverOnce(bail).catch((error) => error)
+      const failure = await discover(pool, bail).catch((error) => error)
 
       expect(failure).toBeInstanceOf(KafkaJSConnectionError)
       expect(failure.retriable).toBe(true)
@@ -566,7 +576,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.rebootstrap = jest.fn()
       const bail = newBail()
 
-      await expect(pool.discoverOnce(bail)).resolves.toBe(seed)
+      await expect(discover(pool, bail)).resolves.toBe(seed)
 
       expect(pool.rebootstrap).not.toHaveBeenCalled()
       expect(seed.connect).toHaveBeenCalledTimes(1)
@@ -581,7 +591,7 @@ describe('BrokerPool > discoverOnce', () => {
       )
       const bail = newBail()
 
-      const failure = await pool.discoverOnce(bail).catch((error) => error)
+      const failure = await discover(pool, bail).catch((error) => error)
 
       expect(failure).toBeInstanceOf(KafkaJSConnectionError)
       expect(failure.retriable).toBe(true)
@@ -600,7 +610,7 @@ describe('BrokerPool > discoverOnce', () => {
       )
       pool.rebootstrap = jest.fn()
 
-      await expect(pool.discoverOnce(newBail())).resolves.toBe(ordinary)
+      await expect(discover(pool, newBail())).resolves.toBe(ordinary)
 
       expect(tried(pool)).toEqual(['1', '2'])
       expect(pool.rebootstrap).not.toHaveBeenCalled()
@@ -616,7 +626,7 @@ describe('BrokerPool > discoverOnce', () => {
         })
         const bail = newBail()
 
-        await expect(pool.discoverOnce(bail)).rejects.toBe(refused)
+        await expect(discover(pool, bail)).rejects.toBe(refused)
 
         expect(bail).not.toHaveBeenCalled()
         expect(pool.findBroker).toHaveBeenCalledTimes(2)
@@ -634,7 +644,7 @@ describe('BrokerPool > discoverOnce', () => {
           throw nodeId === '1' ? answered : fatal
         })
 
-        await expect(pool.discoverOnce(newBail())).rejects.toBe(answered)
+        await expect(discover(pool, newBail())).rejects.toBe(answered)
       }
     )
 
@@ -647,7 +657,7 @@ describe('BrokerPool > discoverOnce', () => {
           throw nodeId === '1' ? slow : fatal
         })
 
-        const result = await pool.discoverOnce(newBail())
+        const result = await discover(pool, newBail())
 
         expect(result.bailed).toBe(slow)
       }
@@ -663,38 +673,110 @@ describe('BrokerPool > discoverOnce', () => {
           throw nodeId === '1' ? first : second
         })
 
-        await expect(pool.discoverOnce(newBail())).rejects.toBe(first)
+        await expect(discover(pool, newBail())).rejects.toBe(first)
       }
     )
   })
 
-  describe('when the pool is disconnected during the pass', () => {
+  describe('when the pool is disconnected during an operation', () => {
+    const DISCONNECTED = 'The cluster was disconnected during discovery'
+
     /**
-     * A pool whose only table broker, when asked for, disconnects the pool and then is gone from
-     * the table, as a broker a close removed is.
-     * @returns {BrokerPool}
+     * Lets the pool's real bootstrap transport build: the builder returns connection-pool doubles
+     * and each bootstrap broker built on one is a double whose connection is refused.
+     * @param {BrokerPool} pool
+     * @param {() => Promise<void>} [duringFirstBuild] runs inside the first build
+     * @returns {object[]} every bootstrap broker built, in order
      */
-    const disconnectedByLookup = () => {
+    const realTransport = (pool, duringFirstBuild = async () => {}) => {
+      const built = []
+      let first = true
+      pool.connectionPoolBuilder.build.mockImplementation(async () => {
+        if (first) {
+          first = false
+          await duringFirstBuild()
+        }
+        return { retire: jest.fn(), destroy: jest.fn(async () => {}) }
+      })
+      pool.createBroker = jest.fn(({ connectionPool }) => {
+        const broker = {
+          connectionPool,
+          connect: jest.fn(async () => {
+            throw new KafkaJSConnectionError('connection refused')
+          }),
+          retire: jest.fn(async () => {}),
+          isConnected: () => false,
+        }
+        built.push(broker)
+        return broker
+      })
+      return built
+    }
+
+    /**
+     * One pass of an operation that began at `disconnects`, as its retrier runs it.
+     * @param {BrokerPool} pool
+     * @param {number} disconnects
+     * @returns {Promise<{ bailed?: Error, thrown?: Error }>}
+     */
+    const attempt = (pool, disconnects) =>
+      pool.discoverOnce(newBail(), { disconnects }).catch((thrown) => ({ thrown }))
+
+    it('needs the disconnect count of its operation', async () => {
+      await expect(newPool().discoverOnce(newBail())).rejects.toThrow(
+        new TypeError('discoverOnce needs the disconnect count its operation began with')
+      )
+    })
+
+    it('ends before it builds or dials a bootstrap broker when the disconnect lands in a broker lookup', async () => {
       const pool = newPool()
       pool.brokers = { 1: { isConnected: () => false, retire: jest.fn(async () => {}) } }
       pool.findBroker = jest.fn(async () => {
         await pool.disconnect()
         throw new KafkaJSBrokerNotFound('Broker 1 not found')
       })
-      return pool
-    }
+      const built = realTransport(pool)
 
-    it('ends before it dials a bootstrap broker, so no socket opens on the closed pool', async () => {
-      const pool = disconnectedByLookup()
-      const seed = { ...bootstrapBroker(), isConnected: () => false }
-      pool.bootstrap.replace = jest.fn(async () => (pool.seedBroker = seed))
-      const bail = newBail()
+      const result = await attempt(pool, pool.disconnects)
 
-      const result = await pool.discoverOnce(bail)
-
-      expect(seed.connect).not.toHaveBeenCalled()
+      expect(pool.findBroker).toHaveBeenCalledTimes(1)
       expect(result.bailed).toBeInstanceOf(KafkaJSConnectionError)
-      expect(result.bailed.message).toBe('The cluster was disconnected during discovery')
+      expect(result.bailed.message).toBe(DISCONNECTED)
+      expect(built).toEqual([])
+      expect(pool.connectionPoolBuilder.build).not.toHaveBeenCalled()
+    })
+
+    it('ends the operation, not just the pass, when the disconnect lands in the bootstrap build', async () => {
+      const pool = newPool()
+      const built = realTransport(pool, () => pool.disconnect())
+      const disconnects = pool.disconnects
+
+      const first = await attempt(pool, disconnects)
+      const retry = await attempt(pool, disconnects)
+
+      expect(first.bailed?.message).toBe(DISCONNECTED)
+      expect(retry.bailed?.message).toBe(DISCONNECTED)
+      expect(pool.connectionPoolBuilder.build).toHaveBeenCalledTimes(1)
+      expect(built).toEqual([])
+      expect(pool.seedBroker).toBeUndefined()
+    })
+
+    it('builds and dials nothing on a retry that starts after a disconnect between two attempts', async () => {
+      const pool = newPool()
+      const built = realTransport(pool)
+      const disconnects = pool.disconnects
+
+      const first = await attempt(pool, disconnects)
+      await pool.disconnect()
+      const retry = await attempt(pool, disconnects)
+
+      expect(first.thrown).toBeInstanceOf(KafkaJSConnectionError)
+      expect(built).toHaveLength(2)
+      expect(built[0].connect).toHaveBeenCalledTimes(1)
+      expect(built[1].connect).not.toHaveBeenCalled()
+      expect(retry.bailed?.message).toBe(DISCONNECTED)
+      expect(pool.connectionPoolBuilder.build).toHaveBeenCalledTimes(2)
+      expect(pool.seedBroker).toBeUndefined()
     })
 
     it('still dials the bootstrap broker for a pass that began after the disconnect (control)', async () => {
@@ -703,7 +785,7 @@ describe('BrokerPool > discoverOnce', () => {
       const seed = bootstrapBroker()
       pool.seedBroker = seed
 
-      await expect(pool.discoverOnce(newBail())).resolves.toBe(seed)
+      await expect(discover(pool, newBail())).resolves.toBe(seed)
 
       expect(seed.connect).toHaveBeenCalledTimes(1)
     })
