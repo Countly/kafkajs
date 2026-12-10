@@ -694,8 +694,8 @@ says so, `groupProtocol: 'consumer'`.
   `consumer.partition_halted` event with reason `'offset-out-of-range'` whose
   `KafkaJSNoOffsetError` carries `offset` (the position) and `divergingOffset` (the first offset
   known to diverge, `null` when unknown), and nothing is delivered from it until you seek it.
-  *What to do:* under `none`, seek a halted partition to `error.divergingOffset`, or wherever you
-  choose, to resume it. Under any other policy, if the log diverged, the partition moves to the
+  *What to do:* under `none`, seek a halted partition to `error.divergingOffset` when it is not
+  `null`, or wherever you choose, to resume it. Under any other policy, if the log diverged, the partition moves to the
   first offset known to diverge, with the leader epoch the new leader answered; if the divergence
   point cannot be determined, the partition follows its reset policy (earliest, latest and
   `by_duration` resolve a new position at the next fetch round, ignoring the committed offset).
