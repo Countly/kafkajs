@@ -7,9 +7,13 @@ const {
   createFetchGroup,
   prepareRecordBatches,
   fetchResponse,
+  offsetForLeaderEpochResponse,
   trackFixtures,
   withheldAnswer,
 } = require('./fixtures/fetchHarness')
+const {
+  events: { LOG_TRUNCATION },
+} = require('../instrumentationEvents')
 const { mulberry32 } = require('../../../testHelpers/fuzz')
 const Batch = require('../batch')
 const ConsumerGroup = require('../consumerGroup')
@@ -949,5 +953,84 @@ describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was ad
       { sessionId: 7, sessionEpoch: 2, sent: [[1, 6]], forgotten: [] },
     ])
     expect(next.map(({ partition }) => partition)).toEqual([1])
+  })
+
+  /** The leader epochs each OffsetForLeaderEpoch frame asked partition 0 at, oldest first. */
+  const askedEpochs = (h) =>
+    h.validationRequests().map(({ topics }) => topics[0].partitions[0].currentLeaderEpoch)
+
+  it('a validation answer that arrives after a routing change applies nothing; the preparation validates again at the new epoch and fetches there', async () => {
+    const h = await createFetchGroup({ liveRouting: true, committedEpoch: 4, position: '120' })
+    const truncations = []
+    h.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => truncations.push(e.payload))
+    const reposition = jest.spyOn(h.offsetManager, 'reposition')
+    const held = withheldAnswer()
+    h.setValidationResponse(() => {
+      // Every later frame is answered: the position exists at the new epoch.
+      h.setValidationResponse((partitions) =>
+        offsetForLeaderEpochResponse(
+          partitions.map((partition) => ({ partition, leaderEpoch: 6, endOffset: '200' }))
+        )
+      )
+      return held.promise
+    })
+
+    const round = h.group.fetch(NODE_ID)
+    await until(() => h.validationRequests().length === 1)
+    h.installRouting()
+    // A divergence below the position: applied, it would rewind the partition to 100.
+    held.resolve(offsetForLeaderEpochResponse([{ partition: 0, endOffset: '100' }]))
+    await round
+
+    expect(reposition).not.toHaveBeenCalled()
+    expect(truncations).toEqual([])
+    expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
+    expect(askedEpochs(h)).toEqual([5, 6])
+    expect(h.group.positionValidator.validatedAgainst(TOPIC, 0)).toBe(6)
+    expect(h.fetchFrames()).toHaveLength(1)
+    expect(h.lastFetchRequest()[0]).toMatchObject({ fetchOffset: '120', currentLeaderEpoch: 6 })
+  })
+
+  it('an attempt a routing change dropped is not recorded as validated when its answer leaves the partition out', async () => {
+    const h = await createFetchGroup({ liveRouting: true, committedEpoch: 4, position: '10' })
+    // Each answer arrives after the routing moved on: every attempt of the preparation is dropped.
+    h.setValidationResponse(() => {
+      h.installRouting()
+      return offsetForLeaderEpochResponse([])
+    })
+
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+
+    expect(askedEpochs(h)).toEqual([5, 6])
+    expect(h.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
+    expect(h.fetchFrames()).toHaveLength(0)
+    expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
+  })
+
+  it('a row the request did not carry is dropped before any of its effects', async () => {
+    const h = await createFetchGroup({ partitions: [0, 1] })
+    const debug = jest.spyOn(h.logger, 'debug')
+    const batches = []
+
+    const refresh = await h.group.handleFetchedPartition(
+      { partition: 1, errorCode: 6, highWatermark: '0', messages: [] },
+      {
+        topicName: TOPIC,
+        requestedPartitions: new Map(),
+        preferredReadReplicas: {},
+        hintsMoved: false,
+        batches,
+        debug: false,
+      }
+    )
+
+    expect(refresh).toBe(false)
+    expect(batches).toEqual([])
+    expect([...h.group.consecutiveFetchErrors.keys()]).toEqual([])
+    expect(debug).toHaveBeenCalledWith('Dropping fetched partition', {
+      topic: TOPIC,
+      partition: 1,
+      reason: 'unrequested',
+    })
   })
 })

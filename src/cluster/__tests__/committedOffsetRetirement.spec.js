@@ -1336,6 +1336,7 @@ function createConsumerHarness({
     connect: async () => {},
     disconnect,
     metadata: async () => ({ topicMetadata: [] }),
+    onPartitionRouted: () => () => {},
     stageMetadata: async ({ topics }) => ({
       topicMetadata: topics.map((topic) => ({
         topic,
