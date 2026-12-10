@@ -16,6 +16,7 @@ const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { newLogger } = require('testHelpers')
+const { publishHint } = require('../../../testHelpers/leaderHint')
 
 const HOST = '127.0.0.1'
 const GROUP_G = 'group-G'
@@ -317,12 +318,19 @@ describe('Cluster > ordinary topology', () => {
     scripted.down(4)
     await cluster.connect()
     await cluster.refreshMetadata()
+    const written = cluster.hintWrite()
     await cluster.brokerPool.rebootstrap('required')
     const { topology } = cluster.brokerPool
     const { revision } = topology
 
     // A Produce answer written before the rebootstrap names node 2 at an address that is down.
-    await cluster.brokerPool.applyNodeEndpoints([row(2, 9095)])
+    const answer = {
+      hints: [{ topic: 'a', partition: 0, leaderId: 2, leaderEpoch: 9 }],
+      nodeEndpoints: [row(2, 9095)],
+    }
+    expect(
+      cluster.publishLeaderHints(answer, { write: written, topicIds: new Map([['a', null]]) })
+    ).toBe(0)
     expect(cluster.brokerPool.brokers).toEqual({})
     expect(topology.revision).toBe(revision)
     expect(cluster.brokerPool.seedBroker).toBeDefined()
@@ -426,15 +434,11 @@ describe('Cluster > ordinary topology', () => {
     await turns()
     expect(metadataRequests(scripted)).toHaveLength(2)
 
-    await expect(
-      cluster.applyLeaderHint({
-        topic: 'a',
-        partition: 0,
-        leaderId: 2,
-        leaderEpoch: 6,
-        nodeEndpoints: [row(2, 9096)],
-      })
-    ).resolves.toBe(true)
+    expect(
+      publishHint(cluster, { topic: 'a', partition: 0, leaderId: 2, leaderEpoch: 6 }, [
+        row(2, 9096),
+      ])
+    ).toBe(1)
     expect(topology.brokers[2].connectionPool.port).toBe(9096)
     const publish = jest.spyOn(topology, 'publish')
 
@@ -694,13 +698,7 @@ describe('Cluster > ordinary topology', () => {
       const pool = cluster.brokerPool
       const { topology } = pool
       const hint = (port, leaderEpoch) =>
-        cluster.applyLeaderHint({
-          topic: 'a',
-          partition: 0,
-          leaderId: 2,
-          leaderEpoch,
-          nodeEndpoints: [row(2, port)],
-        })
+        publishHint(cluster, { topic: 'a', partition: 0, leaderId: 2, leaderEpoch }, [row(2, port)])
       const before = metadataRequests(scripted).length
 
       const firstReply = scripted.holdReply({ api: 'Metadata' })
@@ -709,11 +707,11 @@ describe('Cluster > ordinary topology', () => {
         (error) => error
       )
       await firstReply.executed()
-      await expect(hint(9096, 6)).resolves.toBe(true)
+      expect(hint(9096, 6)).toBe(1)
       const secondReply = scripted.holdReply({ api: 'Metadata' })
       firstReply.deliver()
       await secondReply.executed()
-      await expect(hint(9097, 7)).resolves.toBe(true)
+      expect(hint(9097, 7)).toBe(1)
       state.image = [row(1, 9092), row(2, 9097)]
       secondReply.deliver()
       const error = await refresh

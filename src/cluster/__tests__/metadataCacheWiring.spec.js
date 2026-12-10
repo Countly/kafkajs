@@ -7,6 +7,9 @@ const consumerEvents = require('../../consumer/instrumentationEvents')
 const producerEvents = require('../../producer/instrumentationEvents')
 const adminEvents = require('../../admin/instrumentationEvents')
 const { newLogger, connectionOpts } = require('testHelpers')
+const { publishHint } = require('../../../testHelpers/leaderHint')
+
+const TO_NODE_2 = { topic: 'test-topic', partition: 0, leaderId: 2, leaderEpoch: 6 }
 
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const ID_B = '11121314-1516-1718-191a-1b1c1d1e1f20'
@@ -97,9 +100,7 @@ describe('Cluster > metadata cache wiring', () => {
     expect(cluster.metadataCache.leaderEpoch('test-topic', 0)).toEqual(5)
     expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 1: [0] })
 
-    expect(
-      cluster.metadataCache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })
-    ).toBe(true)
+    expect(publishHint(cluster, TO_NODE_2)).toBe(1)
     expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 2: [0] })
   })
 
@@ -109,7 +110,7 @@ describe('Cluster > metadata cache wiring', () => {
       metadata({ topicId: ID_A, leader: 1, leaderEpoch: 5 }),
     ])
     await cluster.brokerPool.refreshMetadata(['test-topic'])
-    cluster.metadataCache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })
+    expect(publishHint(cluster, TO_NODE_2)).toBe(1)
 
     await cluster.brokerPool.refreshMetadata(['test-topic'])
     expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 2: [0] })
@@ -390,18 +391,14 @@ describe('Cluster > metadata cache wiring', () => {
   test('a leader hint that offers no leader is refused before any endpoint is installed', async () => {
     stubBrokers(cluster, [metadata({ topicId: ID_A, leader: 1, leaderEpoch: 5 })])
     await cluster.brokerPool.refreshMetadata(['test-topic'])
-    const endpoints = jest.spyOn(cluster.brokerPool, 'applyNodeEndpoints')
+    const built = jest.spyOn(cluster.brokerPool, 'createOrdinaryBroker')
 
-    const applied = await cluster.applyLeaderHint({
-      topic: 'test-topic',
-      partition: 0,
-      leaderId: -1,
-      leaderEpoch: 9,
-      nodeEndpoints: [{ nodeId: 3, host: '127.0.0.1', port: 9096, rack: null }],
-    })
+    const moved = publishHint(cluster, { ...TO_NODE_2, leaderId: -1, leaderEpoch: 9 }, [
+      { nodeId: 3, host: '127.0.0.1', port: 9096, rack: null },
+    ])
 
-    expect(applied).toBe(false)
-    expect(endpoints).not.toHaveBeenCalled()
+    expect(moved).toBe(0)
+    expect(built).not.toHaveBeenCalled()
     expect(cluster.hasNode(3)).toBe(false)
     expect(cluster.metadataCache.leaderEpoch('test-topic', 0)).toEqual(5)
     expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 1: [0] })

@@ -174,7 +174,6 @@ describe('Cluster > findGroupCoordinator under a lifecycle fence', () => {
       return held.then(() => found(coordinator))
     })
     const pool = cluster.brokerPool
-    const applyNodeEndpoints = jest.spyOn(pool, 'applyNodeEndpoints')
     const findBroker = jest.spyOn(pool, 'findBroker')
     const fence = new Generation()
     const closed = new Error('lifecycle closed')
@@ -186,7 +185,6 @@ describe('Cluster > findGroupCoordinator under a lifecycle fence', () => {
     release()
 
     expect(await outcome).toBe(closed)
-    expect(applyNodeEndpoints).not.toHaveBeenCalled()
     expect(pool.hasNode(elsewhere.nodeId)).toBe(false)
     expect(findBroker).toHaveBeenCalledTimes(askedNodes)
   })

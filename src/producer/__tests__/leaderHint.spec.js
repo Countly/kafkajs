@@ -8,6 +8,10 @@ const createDefaultPartitioner = require('../partitioners/default')
 const { ON_WRITE } = require('../../broker/privateOptions')
 const { partitionResults } = require('../../protocol/requests/produce/partitionResults')
 const { newLogger, connectionOpts } = require('../../../testHelpers')
+const { publishHint } = require('../../../testHelpers/leaderHint')
+
+/** Moves the fixture's 'test-topic' partition 0 to node 2, one epoch past every image here. */
+const TO_NODE_2 = { topic: 'test-topic', partition: 0, leaderId: 2, leaderEpoch: 6 }
 
 const BROKERS_METADATA = [
   { nodeId: 1, host: '127.0.0.1', port: 9091, rack: null },
@@ -311,14 +315,18 @@ describe('Producer > KIP-951 leader hint', () => {
     expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 1: [0] })
   })
 
-  test('applyNodeEndpoints replaces a broker whose host/port/rack moved, and preserves the blackout', async () => {
+  test('a hint at a moved address replaces the broker whose host/port/rack moved, and preserves the blackout', async () => {
     const { cluster, brokers } = createHintCluster({ answer: acceptAll })
     const pool = cluster.brokerPool
     const before = brokers[2]
     const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
     states.recordAuthenticationFailure('127.0.0.1:9092', 'auth', 60000)
 
-    await pool.applyNodeEndpoints([{ nodeId: 2, host: '127.0.0.2', port: 9095, rack: 'rack-b' }])
+    expect(
+      publishHint(cluster, TO_NODE_2, [
+        { nodeId: 2, host: '127.0.0.2', port: 9095, rack: 'rack-b' },
+      ])
+    ).toBe(1)
 
     expect(pool.brokers[2]).not.toBe(before)
     expect(before.disconnect).toHaveBeenCalled()
@@ -338,7 +346,9 @@ describe('Producer > KIP-951 leader hint', () => {
     const { cluster, brokers } = createHintCluster({ answer: acceptAll })
     const pool = cluster.brokerPool
 
-    await pool.applyNodeEndpoints([{ nodeId: 2, host: '127.0.0.1', port: 9092, rack: null }])
+    expect(
+      publishHint(cluster, TO_NODE_2, [{ nodeId: 2, host: '127.0.0.1', port: 9092, rack: null }])
+    ).toBe(1)
 
     expect(pool.brokers[2]).toBe(brokers[2])
     expect(pool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
@@ -347,15 +357,6 @@ describe('Producer > KIP-951 leader hint', () => {
   describe('a broker that moves while requests are outstanding on it', () => {
     const MOVED = [{ nodeId: 2, host: '127.0.0.2', port: 9095, rack: null }]
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-    /** Whether `promise` settles within a short wait. */
-    const settlesSoon = (promise) =>
-      Promise.race([
-        promise.then(
-          () => true,
-          () => true
-        ),
-        wait(30).then(() => false),
-      ])
     /** A promise that stays pending until `release()`, standing for a request still on the wire. */
     const outstandingRequest = () => {
       let release
@@ -374,9 +375,7 @@ describe('Producer > KIP-951 leader hint', () => {
         closed = true
       })
 
-      const applying = pool.applyNodeEndpoints(MOVED)
-
-      await expect(settlesSoon(applying)).resolves.toBe(true)
+      expect(publishHint(cluster, TO_NODE_2, MOVED)).toBe(1)
       expect(pool.brokers[2]).not.toBe(old)
       expect(old.disconnect).toHaveBeenCalledTimes(1)
       expect(closed).toBe(false)
@@ -388,11 +387,10 @@ describe('Producer > KIP-951 leader hint', () => {
 
     test('a broker whose close rejects is logged and does not fail the hint', async () => {
       const { cluster, brokers } = createHintCluster({ answer: acceptAll })
-      const pool = cluster.brokerPool
-      const warn = jest.spyOn(pool.logger, 'warn')
+      const warn = jest.spyOn(cluster.brokerPool.logger, 'warn')
       brokers[2].disconnect.mockRejectedValue(new Error('close failed'))
 
-      await expect(pool.applyNodeEndpoints(MOVED)).resolves.toBeUndefined()
+      expect(publishHint(cluster, TO_NODE_2, MOVED)).toBe(1)
       await wait(10)
 
       expect(warn).toHaveBeenCalledTimes(1)
@@ -413,11 +411,10 @@ describe('Producer > KIP-951 leader hint', () => {
     describe('a broker close that cannot be reported cleanly', () => {
       const applyWithFailingClose = async (rejectWith, warnImpl) => {
         const { cluster, brokers } = createHintCluster({ answer: acceptAll })
-        const pool = cluster.brokerPool
-        const warn = jest.spyOn(pool.logger, 'warn').mockImplementation(warnImpl)
+        const warn = jest.spyOn(cluster.brokerPool.logger, 'warn').mockImplementation(warnImpl)
         brokers[2].disconnect.mockRejectedValue(rejectWith)
 
-        await expect(pool.applyNodeEndpoints(MOVED)).resolves.toBeUndefined()
+        expect(publishHint(cluster, TO_NODE_2, MOVED)).toBe(1)
         await flushTicks()
         return warn
       }
@@ -438,7 +435,7 @@ describe('Producer > KIP-951 leader hint', () => {
     })
   })
 
-  test('applyNodeEndpoints runs before the cache write - no window where routing names a node with no Broker', async () => {
+  test('the hinted broker is built before the cache write - no window where routing names a node with no Broker', async () => {
     const { cluster } = createHintCluster({ answer: acceptAll })
     const order = []
     const builder = cluster.brokerPool.connectionPoolBuilder
@@ -446,83 +443,60 @@ describe('Producer > KIP-951 leader hint', () => {
       order.push('buildAddressed')
       return createPool(d)
     })
-    const apply = cluster.metadataCache.applyLeaderHint.bind(cluster.metadataCache)
-    cluster.metadataCache.applyLeaderHint = (...args) => {
-      order.push('applyLeaderHint')
-      return apply(...args)
+    const write = cluster.metadataCache.writeLeader.bind(cluster.metadataCache)
+    cluster.metadataCache.writeLeader = (...args) => {
+      order.push('writeLeader')
+      return write(...args)
     }
 
-    await cluster.applyLeaderHint({
-      topic: 'test-topic',
-      partition: 0,
-      leaderId: 2,
-      leaderEpoch: 6,
-      nodeEndpoints: [{ nodeId: 3, host: '127.0.0.3', port: 9098, rack: null }],
-    })
+    expect(
+      publishHint(cluster, { ...TO_NODE_2, leaderId: 3 }, [
+        { nodeId: 3, host: '127.0.0.3', port: 9098, rack: null },
+      ])
+    ).toBe(1)
 
-    expect(order).toEqual(['buildAddressed', 'applyLeaderHint'])
+    expect(order).toEqual(['buildAddressed', 'writeLeader'])
     // Adding an unknown node id is allowed: node 3 was never in the table before this hint.
     expect(cluster.brokerPool.brokers[3]).toBeTruthy()
   })
 
-  test('a hint for a partition the cache does not know is rejected, but only after the endpoint work already ran', async () => {
-    // Cluster#applyLeaderHint's pre-check only sees the epoch, not whether the topic/partition is
-    // known at all - that check lives inside MetadataCache#applyLeaderHint, which runs *after* the
-    // endpoint work. A hint for an unknown partition therefore still pays for `applyNodeEndpoints`
-    // even though it is ultimately rejected - the opposite of "a rejected hint costs nothing",
-    // true only for the epoch-rejection case.
-    const { cluster } = createHintCluster({ answer: acceptAll })
+  test('a hint for a partition the cache does not know moves nothing and builds no pool', async () => {
+    const { cluster, brokers } = createHintCluster({ answer: acceptAll })
 
-    await expect(
-      cluster.applyLeaderHint({
-        topic: 'unknown-topic',
-        partition: 0,
-        leaderId: 2,
-        leaderEpoch: 6,
-        nodeEndpoints: [{ nodeId: 2, host: '127.0.0.9', port: 9099, rack: null }],
-      })
-    ).resolves.toBe(false)
+    expect(
+      publishHint(cluster, { ...TO_NODE_2, topic: 'unknown-topic' }, [
+        { nodeId: 2, host: '127.0.0.9', port: 9099, rack: null },
+      ])
+    ).toBe(0)
 
-    expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).toHaveBeenCalled()
+    expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
+    expect(cluster.brokerPool.brokers[2]).toBe(brokers[2])
   })
 
   test.each([[undefined], [[]]])(
     'nodeEndpoints %p is a no-op and the hint still applies',
     async (nodeEndpoints) => {
       const { cluster } = createHintCluster({ answer: acceptAll })
+      const request = { write: cluster.hintWrite(), topicIds: new Map([['test-topic', null]]) }
 
-      await expect(
-        cluster.applyLeaderHint({
-          topic: 'test-topic',
-          partition: 0,
-          leaderId: 2,
-          leaderEpoch: 6,
-          nodeEndpoints,
-        })
-      ).resolves.toBe(true)
+      expect(cluster.publishLeaderHints({ hints: [TO_NODE_2], nodeEndpoints }, request)).toBe(1)
 
       expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
       expect(cluster.findLeaderForPartitions('test-topic', [0])).toEqual({ 2: [0] })
     }
   )
 
-  test('a hint with an unknown epoch is not short-circuited by the pre-check', async () => {
-    // The two guards must agree at -1: the cache accepts against an unknown cached epoch, so the
-    // pre-check must not reject before the endpoint work runs.
+  test('a hint against an unknown cached epoch applies, and a hint without an epoch does not', async () => {
     const { cluster } = createHintCluster({ answer: acceptAll })
     cluster.metadataCache.update(metadataResponse({ leader: 1, leaderEpoch: -1 }))
+    const moved = [{ nodeId: 2, host: '127.0.0.9', port: 9099, rack: null }]
 
-    await expect(
-      cluster.applyLeaderHint({
-        topic: 'test-topic',
-        partition: 0,
-        leaderId: 2,
-        leaderEpoch: -1,
-        nodeEndpoints: [{ nodeId: 2, host: '127.0.0.9', port: 9099, rack: null }],
-      })
-    ).resolves.toBe(true)
+    expect(publishHint(cluster, { ...TO_NODE_2, leaderEpoch: -1 }, moved)).toBe(0)
+    expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).not.toHaveBeenCalled()
 
+    expect(publishHint(cluster, { ...TO_NODE_2, leaderEpoch: 0 }, moved)).toBe(1)
     expect(cluster.brokerPool.connectionPoolBuilder.buildAddressed).toHaveBeenCalled()
+    expect(cluster.leaderEpoch('test-topic', 0)).toBe(0)
   })
 
   test.each([['rebootstrap'], ['none']])(
@@ -572,7 +546,7 @@ describe('Producer > KIP-951 leader hint', () => {
     expect(withHint.produced).toHaveLength(without.produced.length)
   })
 
-  test('a Broker that applyNodeEndpoints replaced takes the retry, without the partition it already answered, and no sequence is touched', async () => {
+  test('a Broker that a hint replaced takes the retry, without the partition it already answered, and no sequence is touched', async () => {
     // 'test-topic-2' (leader 2) succeeds before 'test-topic' (leader 1) fails with a hint that
     // moves its leadership to node 2 and hands node 2 a new address. The retry goes to node 2's
     // replacement Broker and carries 'test-topic' alone: a partition already answered is never

@@ -8,6 +8,7 @@ const { ON_WRITE } = require('../../broker/privateOptions')
 const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../errors')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { newLogger } = require('testHelpers')
+const { hintEndpoints } = require('../../../testHelpers/leaderHint')
 
 /**
  * Pairs an observable broker double with a real connection pool, without opening sockets.
@@ -207,9 +208,9 @@ describe('Obsolete broker dispatch', () => {
     const { pool } = build()
     const old = broker(1)
     pool.brokers[1] = old
-    await pool.applyNodeEndpoints([{ nodeId: 1, host: 'next', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 1, host: 'next', port: 9092 }])).toBe(1)
     const middle = pool.brokers[1]
-    await pool.applyNodeEndpoints([{ nodeId: 1, host: 'last', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 1, host: 'last', port: 9092 }])).toBe(1)
     const last = pool.brokers[1]
     expect(old.retire).toHaveBeenCalledTimes(1)
     expect(middle.retire).toHaveBeenCalledTimes(1)
@@ -230,7 +231,7 @@ describe('Obsolete broker dispatch', () => {
     const old = broker(1)
     pool.brokers[1] = old
 
-    await pool.applyNodeEndpoints([bad, { nodeId: 2, host: 'valid', port: 9093 }])
+    hintEndpoints(pool, [bad, { nodeId: 2, host: 'valid', port: 9093 }])
 
     expect(pool.brokers[1]).toBe(old)
     expect(old.retire).not.toHaveBeenCalled()
@@ -246,7 +247,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, builder } = build()
     pool.brokers = { 1: broker(1) }
 
-    await pool.applyNodeEndpoints([{ nodeId, host: 'next', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId, host: 'next', port: 9092 }])).toBe(0)
 
     expect(Object.keys(pool.brokers)).toEqual(['1'])
     expect(builder.buildAddressed).not.toHaveBeenCalled()
@@ -256,7 +257,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, builder } = build()
     pool.brokers = { 1: broker(1) }
 
-    await pool.applyNodeEndpoints([{ nodeId: 3, host: 'next', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 3, host: 'next', port: 9092 }])).toBe(1)
 
     expect(builder.buildAddressed).toHaveBeenCalledWith(
       expect.objectContaining({ host: 'next', port: 9092 })
@@ -268,7 +269,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, seed } = build()
     pool.brokers = { 1: broker(1, 'peer') }
     const seedPool = seed.connectionPool
-    await pool.applyNodeEndpoints([{ nodeId: 0, host: 'seed', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 0, host: 'seed', port: 9092 }])).toBe(1)
     expect(pool.seedBroker).toBe(seed)
     expect(seed.connectionPool).toBe(seedPool)
     expect(pool.brokers[0]).not.toBe(seed)
@@ -627,9 +628,8 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
         })
       } else {
         // The disconnect emptied the table, and a hint never makes the first member.
-        await cluster.brokerPool.applyNodeEndpoints([
-          { nodeId: 2, host: 'node2', port: 9092, rack: null },
-        ])
+        const endpoint = { nodeId: 2, host: 'node2', port: 9092, rack: null }
+        expect(hintEndpoints(cluster.brokerPool, [endpoint])).toBe(0)
         expect(cluster.brokerPool.brokers[2]).toBeUndefined()
         expect(seam.socketsOpenedTo({ host: 'node2', port: 9092 })).toBe(0)
       }
@@ -652,13 +652,20 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
 
 describe('a closed producer lifecycle and a leader hint', () => {
   const closed = new Error('the producer was closed')
-  const HINT = {
-    topic: 't',
-    partition: 0,
-    leaderId: 42,
-    leaderEpoch: 2,
+  const ANSWER = {
+    hints: [{ topic: 't', partition: 0, leaderId: 42, leaderEpoch: 2 }],
     nodeEndpoints: [{ nodeId: 42, host: 'late', port: 9092, rack: null }],
   }
+  /**
+   * @param {Cluster} cluster
+   * @param {Generation} generation the producer lifecycle the request was sent under
+   * @returns {object} the request the answer is judged against
+   */
+  const sentUnder = (cluster, generation) => ({
+    write: cluster.hintWrite(),
+    topicIds: new Map([['t', null]]),
+    fence: generation,
+  })
   /** @returns {object} a fresh Metadata response, as the cache keeps what it is given */
   const metadata = () => ({
     throttleTime: 0,
@@ -709,32 +716,13 @@ describe('a closed producer lifecycle and a leader hint', () => {
     const { cluster, generation } = await lateCluster()
     const built = jest.spyOn(cluster.connectionPoolBuilder, 'buildAddressed')
     try {
+      const request = sentUnder(cluster, generation)
       generation.close(closed)
-      const { error } = await outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
 
+      expect(cluster.publishLeaderHints(ANSWER, request)).toBe(0)
       expect(cluster.leaderEpoch('t', 0)).toBe(1)
-      expect(error).toBe(closed)
       expect(cluster.brokerPool.brokers[42]).toBeUndefined()
       expect(built).not.toHaveBeenCalled()
-    } finally {
-      await cluster.disconnect({ drainTimeout: 0 })
-    }
-  })
-
-  it('a hint whose lifecycle closes as the endpoint work ends does not update the cached epoch', async () => {
-    const { cluster, generation } = await lateCluster()
-    const apply = cluster.brokerPool.applyNodeEndpoints.bind(cluster.brokerPool)
-    cluster.brokerPool.applyNodeEndpoints = async (...args) => {
-      await apply(...args)
-      generation.close(closed)
-    }
-    try {
-      const hint = await outcome(
-        cluster.applyLeaderHint({ ...HINT, nodeEndpoints: [] }, { fence: generation })
-      )
-
-      expect(cluster.leaderEpoch('t', 0)).toBe(1)
-      expect(hint.error).toBe(closed)
     } finally {
       await cluster.disconnect({ drainTimeout: 0 })
     }
@@ -743,9 +731,7 @@ describe('a closed producer lifecycle and a leader hint', () => {
   it('a hint on an open lifecycle still installs its broker and advances the epoch', async () => {
     const { cluster, generation } = await lateCluster()
     try {
-      const hint = outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
-
-      expect(await hint).toEqual({ value: true })
+      expect(cluster.publishLeaderHints(ANSWER, sentUnder(cluster, generation))).toBe(1)
       expect(cluster.leaderEpoch('t', 0)).toBe(2)
       expect(cluster.brokerPool.brokers[42].connectionPool).toMatchObject({
         host: 'late',
@@ -1346,7 +1332,7 @@ describe('Metadata answers across a rebootstrap', () => {
     await settled()
     expect(builder.build).toHaveBeenCalledTimes(1)
 
-    await pool.applyNodeEndpoints([{ nodeId: 7, host: 'late', port: 9092, rack: null }])
+    expect(hintEndpoints(pool, [{ nodeId: 7, host: 'late', port: 9092, rack: null }])).toBe(1)
     const late = pool.brokers[7]
     expect(late.connectionPool.host).toBe('late')
     releaseSeed()

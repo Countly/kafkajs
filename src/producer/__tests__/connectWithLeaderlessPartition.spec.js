@@ -10,6 +10,7 @@ const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger, connectionOpts } = require('testHelpers')
 const { Kafka } = require('../../../index')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
+const { publishHint } = require('../../../testHelpers/leaderHint')
 
 const LEADER_NOT_AVAILABLE = 5
 const TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53
@@ -33,6 +34,12 @@ const addressOf = ({ host, port }) => `${host}:${port}`
  */
 const skipCoordinatorSetup = (cluster) =>
   jest.spyOn(cluster.coordinatorRegistry, 'ensureTransportConnected').mockResolvedValue(undefined)
+
+/**
+ * A hint moving partition 0 of `healthy` past the epoch every image here carries.
+ * @param {number} leaderId
+ */
+const hintTo = (leaderId) => ({ topic: 'healthy', partition: 0, leaderId, leaderEpoch: 1 })
 
 const topicMetadata = (topic, partitionErrorCode = 0) => ({
   topicErrorCode: 0,
@@ -340,7 +347,7 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
     const { seedBroker } = cluster.brokerPool
     const brokersCreated = created.length
 
-    await cluster.brokerPool.applyNodeEndpoints([SEED])
+    expect(publishHint(cluster, hintTo(SEED.nodeId), [SEED])).toBe(0)
 
     expect(cluster.brokerPool.brokers).toEqual({})
     expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
@@ -359,7 +366,7 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
     expect(cluster.brokerPool.brokers[SEED.nodeId]).not.toBe(seedBroker)
     expect(seedBroker.disconnect).toHaveBeenCalledTimes(1)
 
-    await cluster.brokerPool.applyNodeEndpoints([{ ...SEED, nodeId: 4 }])
+    expect(publishHint(cluster, hintTo(4), [{ ...SEED, nodeId: 4 }])).toBe(1)
     const stray = cluster.brokerPool.brokers[4]
     expect(stray).not.toBe(cluster.brokerPool.brokers[SEED.nodeId])
 

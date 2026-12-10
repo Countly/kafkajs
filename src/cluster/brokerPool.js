@@ -708,61 +708,6 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Applies the broker endpoints a leadership error carried (KIP-951), so the client can talk to
-   * a new leader without waiting for a metadata refresh.
-   *
-   * Each endpoint is written into the ordinary table synchronously, as a Metadata image's row is: a
-   * broker at the same address keeps its handle and takes the new rack; a new or moved one gets a
-   * fresh unconnected handle, built with the negotiated `versions` so the request the hint makes
-   * fast pays no extra ApiVersions round trip, and the moved one retires in the background. It
-   * refuses new work while requests already in flight finish within the drain bound, then its
-   * sockets close and queued work rejects; recovery never waits for that drain.
-   *
-   * The bootstrap broker is never adopted, whatever its address: it stays discovery-only.
-   * Coordinators are never added here: they live on their own coordinator transports. An endpoint
-   * with no usable address is skipped (a blank host or a port that is not positive would make the
-   * builder pick a configured seed), as is one whose node id is not an integer of 0 or more (a
-   * broker that names no node says -1).
-   *
-   * Adding an unknown node id is allowed; removing one is not - only a metadata response may
-   * shrink the broker table. A hint updates a cluster a Metadata image already named: while the
-   * table is empty (before the first image, or after a rebootstrap or disconnect) it changes
-   * nothing, so the table is nonempty only once this lifecycle has published an image and
-   * discovery keeps using the bootstrap broker until then.
-   *
-   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
-   * @public
-   * @param {{ nodeId: number, host: string, port: number, rack: string|null }[]} [nodeEndpoints]
-   * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] captured producer lifecycle; a closed
-   *   one changes no routing state
-   * @returns {Promise<void>}
-   * @throws {Error} the lifecycle's close error
-   */
-  async applyNodeEndpoints(nodeEndpoints, { fence } = {}) {
-    fence?.check()
-    checked(null)
-    if (!nodeEndpoints || nodeEndpoints.length === 0) {
-      return
-    }
-    // A hint updates a cluster an image already named; it never makes the first member, or a hint
-    // written before a rebootstrap would make the table nonempty and divert discovery from the
-    // bootstrap broker.
-    if (keys(this.topology.brokers).length === 0) return
-
-    let changed = false
-    for (const endpoint of nodeEndpoints) {
-      if (!usableEndpoint(endpoint)) continue
-      const hinted = this.topology.hint(endpoint, (address) => this.createOrdinaryBroker(address))
-      if (!hinted.changed) continue
-      const { replaced } = hinted
-      changed = true
-      if (replaced) this.closeObsolete(replaced)
-    }
-    if (changed) this.notifyTelemetryAdvertisements()
-  }
-
-  /**
    * Captures what an answer's leader hints are judged against. Called at the request's physical
    * write.
    * @returns {HintWrite}

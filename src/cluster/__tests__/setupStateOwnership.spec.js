@@ -4,6 +4,7 @@ const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
+const { hintEndpoints } = require('../../../testHelpers/leaderHint')
 const { newLogger } = require('testHelpers')
 
 const HOST = '127.0.0.1'
@@ -153,9 +154,9 @@ describe('Cluster > setup state ownership', () => {
 
     // An image that changes no handle publishes nothing new for telemetry to reconsider.
     listener.mockClear()
-    await pool.applyNodeEndpoints([row(2, 9093)])
+    expect(hintEndpoints(pool, [row(2, 9093)])).toBe(1)
     expect(listener).not.toHaveBeenCalled()
-    await pool.applyNodeEndpoints([row(1, 9094)])
+    expect(hintEndpoints(pool, [row(1, 9094)])).toBe(1)
     expect(listener).toHaveBeenCalledTimes(1)
   })
 

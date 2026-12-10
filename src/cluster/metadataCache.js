@@ -311,7 +311,7 @@ module.exports = class MetadataCache {
    * `update()` applies. It never seats a `decoded` reference - the response's partition objects
    * are not the ones the routing path reads - and never releases, prunes or re-stamps another
    * entry. A pair it accepts *is* written through to an existing `decoded`, exactly as
-   * `applyLeaderHint` does, so the cached view and the routing view cannot diverge. Every name it
+   * `writeLeader` does, so the cached view and the routing view cannot diverge. Every name it
    * resolves to a usable id that the client does not target is marked pending, whether this call
    * created its entry or an earlier refresh did, so a scoped refresh cannot drop it before its
    * owner registers it. Rows with a topic error or no name are skipped, as in `update()`.
@@ -511,42 +511,6 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Applies a leader hint the broker attached to a produce error (KIP-951). Synchronous, and the
-   * write-through onto the decoded partition object makes it visible to every cluster route
-   * immediately - `findLeaderForPartitions`, `fetchTopicsOffset` and the consumer's read-replica
-   * selection all read that object. A topic whose `decoded` reference was released (it was absent
-   * from the last response) still updates the cached pair; the next refresh that carries the
-   * topic re-seats `decoded` and the routing structure catches up there.
-   *
-   * @param {string} topic
-   * @param {number} partition
-   * @param {{ leaderId: number, leaderEpoch: number }} hint
-   * @returns {boolean} true when the hint advanced the epoch and was applied
-   */
-  applyLeaderHint(topic, partition, { leaderId, leaderEpoch }) {
-    // ProduceResponse's CurrentLeader defaults to { LeaderId: -1, LeaderEpoch: -1 } when the
-    // broker has no hint to offer - never a real leader, regardless of the cached epoch.
-    if (leaderId === NO_LEADER_ID) {
-      return false
-    }
-
-    const entry = this.topics.get(topic)
-    const cached = entry && entry.partitions.get(partition)
-
-    if (!cached) {
-      return false
-    }
-
-    if (cached.leaderEpoch > UNKNOWN_EPOCH && leaderEpoch <= cached.leaderEpoch) {
-      return false
-    }
-
-    this.writeLeader(cached, leaderId, leaderEpoch)
-    this.publishRoutingChange()
-    return true
-  }
-
-  /**
    * The cached partition a leader hint may move, or null: the topic is still the incarnation the
    * hinted request was written for, and the hint's epoch is newer than the cached one. Any epoch
    * is newer than an unknown cached one.
@@ -621,7 +585,7 @@ module.exports = class MetadataCache {
     cached.leaderEpoch = UNKNOWN_EPOCH
 
     // `decoded` is null for a topic released by `releaseTopicsAbsentFrom`; guarded exactly as
-    // `applyLeaderHint` guards it.
+    // `writeLeader` guards it.
     if (cached.decoded) {
       cached.decoded.leaderEpoch = UNKNOWN_EPOCH
     }
