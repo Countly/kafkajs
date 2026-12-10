@@ -3029,12 +3029,18 @@ export class KafkaJSNoOffsetError extends KafkaJSNonRetriableError {
   readonly topic: string
   readonly partition: number
   readonly reason: 'no-offset' | 'offset-out-of-range'
+  /** On a log truncation only: the fetch position the leader no longer holds */
+  readonly offset?: string
+  /** On a log truncation only: the first offset known to diverge, `null` when unknown */
+  readonly divergingOffset?: string | null
   constructor(
     e: Error | string,
     options: {
       topic: string
       partition: number
       reason: KafkaJSNoOffsetError['reason']
+      offset?: string
+      divergingOffset?: string | null
     }
   )
 }

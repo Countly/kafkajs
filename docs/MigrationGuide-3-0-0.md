@@ -689,10 +689,17 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Log truncation is detected and acted on.** After a leader change the consumer now checks that
   its position still exists on the new leader, using the leader epoch of the last record it
-  consumed. If the log diverged, the partition moves to the first offset known to diverge, with the
-  leader epoch the new leader answered; if the divergence point cannot be determined, the
-  partition follows its reset policy (`none` halts it; earliest, latest and `by_duration` resolve
-  a new position at the next fetch round, ignoring the committed offset). The check writes no
+  consumed. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
+  the divergence point is known, as the Java client raises `LogTruncationException`: one
+  `consumer.partition_halted` event with reason `'offset-out-of-range'` whose
+  `KafkaJSNoOffsetError` carries `offset` (the position) and `divergingOffset` (the first offset
+  known to diverge, `null` when unknown), and nothing is delivered from it until you seek it.
+  *What to do:* under `none`, seek a halted partition to `error.divergingOffset`, or wherever you
+  choose, to resume it. Under any other policy, if the log diverged, the partition moves to the
+  first offset known to diverge, with the leader epoch the new leader answered; if the divergence
+  point cannot be determined, the partition follows its reset policy (earliest, latest and
+  `by_duration` resolve a new position at the next fetch round, ignoring the committed offset).
+  The check writes no
   offset commit: the new position reaches the coordinator with the next automatic commit or your
   own commit, and with `autoCommit: false` nothing is saved until you commit. A default commit
   compares offsets only, so a rewind to the offset already committed sends nothing, and a position
@@ -705,8 +712,9 @@ says so, `groupProtocol: 'consumer'`.
   instrumentation event,
   `consumer.events.LOG_TRUNCATION`, whose payload is
   `{ topic, partition, offset, divergingOffset, leaderEpoch }`: `offset` is where the consumer was
-  when the divergence was found, and `divergingOffset` is where it resumes — `null` in the reset
-  case, where the resume point comes from the reset policy rather than from the broker. It is new in
+  when the divergence was found, and `divergingOffset` is the first offset known to diverge, where
+  it resumes unless the policy is `none` — `null` in the reset case, where the resume point comes
+  from the reset policy rather than from the broker. It is new in
   3.0.0 and exists on the consumer only. Previously the records past the divergence point were
   silently skipped or silently redelivered, with nothing in the log to say so. A paused partition
   can be repositioned this way and stays paused. The check is served by a protocol call the client

@@ -10351,6 +10351,15 @@
         "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none halts first and announces no unknown divergence once the log sink withholds the assignment during it",
         "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none halts only the uncommitted partition and derives no position or request for it",
         "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none halts unknown divergence without a reset request",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none halts a known divergence with the position and divergence point on its error, and moves and commits nothing",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none halts a known divergence published without a fetch preparation",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none halts an unknown divergence published without a fetch preparation",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a under earliest a known divergence still rewinds and an unknown one still resets, halting nothing",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a under latest a known divergence still rewinds and an unknown one still resets, halting nothing",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a a validation reply with a known divergence under none halts the partition in a fetch round and leaves its position",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a a validation reply with a known divergence under none halts the partition without a fetch round and leaves its position",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a a validation reply with an unknown divergence under none halts the partition in a fetch round and leaves its position",
+        "src/consumer/__tests__/offsetResetHalt.spec.js \u203a a validation reply with an unknown divergence under none halts the partition without a fetch round and leaves its position",
         "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none refuses an unresolved partition without ListOffsets and keeps a committed sibling",
         "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none retries an out-of-range follower once before halting the leader result",
         "src/consumer/__tests__/offsetResetHalt.spec.js \u203a none still announces an unknown divergence when the log sink seeks the partition, without a withdrawal",
@@ -29205,7 +29214,7 @@
         "src/consumer/__tests__/pollGuardLive.spec.js \u203a Consumer > poll-interval guard (live) consumer protocol resets a static member locally, sends what its protocol demands, and rejoins",
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > leader move during consumption (live) keeps consuming through a leader move, takes the hint path, and revalidates",
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) detects the truncation, emits LOG_TRUNCATION, resumes at the diverging offset and keeps consuming",
-        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence still resumes at the diverging offset and halts nothing",
+        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence halts the partition with the divergence point on its error until a seek resumes it there",
         "src/consumer/__tests__/rackAwareLive.spec.js \u203a Consumer > rack-aware range assignment (live) keeps ownership unchanged without usable consumer or intersecting replica racks",
         "src/consumer/__tests__/rackAwareLive.spec.js \u203a Consumer > rack-aware range assignment (live) matches the Java range vector on nonuniform replica racks",
         "src/consumer/__tests__/rackAwareLive.spec.js \u203a Consumer > rack-aware range assignment (live) uses an online in-rack follower on the next Fetch with either assignment flag",
@@ -30332,7 +30341,7 @@
         "src/consumer/__tests__/pollGuardLive.spec.js \u203a Consumer > poll-interval guard (live) consumer protocol resets a static member locally, sends what its protocol demands, and rejoins",
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > leader move during consumption (live) keeps consuming through a leader move, takes the hint path, and revalidates",
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) detects the truncation, emits LOG_TRUNCATION, resumes at the diverging offset and keeps consuming",
-        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence still resumes at the diverging offset and halts nothing",
+        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence halts the partition with the divergence point on its error until a seek resumes it there",
         "src/consumer/__tests__/prototypeTopics.spec.js \u203a Consumer > topics named like Object.prototype members on docker __proto__ under the consumer group protocol, an assignment that grows to take it on delivers its records",
         "src/consumer/__tests__/prototypeTopics.spec.js \u203a Consumer > topics named like Object.prototype members on docker __proto__ a preferred read replica of it is kept for it alone",
         "src/consumer/__tests__/prototypeTopics.spec.js \u203a Consumer > topics named like Object.prototype members on docker constructor under the consumer group protocol, an assignment that grows to take it on delivers its records",
@@ -31198,7 +31207,7 @@
       "capMinutes": 60,
       "allowedSkips": [
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) detects the truncation, emits LOG_TRUNCATION, resumes at the diverging offset and keeps consuming",
-        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence still resumes at the diverging offset and halts nothing"
+        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence halts the partition with the divergence point on its error until a seek resumes it there"
       ]
     },
     {
@@ -31220,7 +31229,7 @@
       "evidence": [],
       "titles": [
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) detects the truncation, emits LOG_TRUNCATION, resumes at the diverging offset and keeps consuming",
-        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence still resumes at the diverging offset and halts nothing"
+        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence halts the partition with the divergence point on its error until a seek resumes it there"
       ],
       "capMinutes": 60,
       "allowedSkips": [
@@ -34336,7 +34345,7 @@
         "src/consumer/__tests__/longHandlerLive.spec.js \u203a Consumer > long handler (live) consumer protocol documents the limit: a handler that blocks the event loop is evicted, and the poll guard cannot fire",
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > leader move during consumption (live) keeps consuming through a leader move, takes the hint path, and revalidates",
         "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) detects the truncation, emits LOG_TRUNCATION, resumes at the diverging offset and keeps consuming",
-        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence still resumes at the diverging offset and halts nothing",
+        "src/consumer/__tests__/positionValidationLive.spec.js \u203a Consumer > unclean leader election (live) with the none policy a known divergence halts the partition with the divergence point on its error until a seek resumes it there",
         "src/consumer/__tests__/rackAwareLive.spec.js \u203a Consumer > rack-aware range assignment (live) matches the Java range vector on nonuniform replica racks",
         "src/consumer/__tests__/rackAwareLive.spec.js \u203a Consumer > rack-aware range assignment (live) uses an online in-rack follower on the next Fetch with either assignment flag",
         "src/consumer/__tests__/rackAwareLive.spec.js \u203a Consumer > rack-aware range assignment (live) keeps ownership unchanged without usable consumer or intersecting replica racks",
