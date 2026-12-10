@@ -51,7 +51,7 @@ describe('decoder release-drift workflow', () => {
     expect(node.outputs).toEqual({ version: expr('steps.node.outputs.version') })
     const resolve = node.steps.find(({ id }) => id === 'node')
     expect(resolve.run).toBe(
-      'echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT" || exit 1'
+      'v=$(node -p process.versions.node) && [ -n "$v" ] || exit 1\necho "version=$v" >> "$GITHUB_OUTPUT"\n'
     )
     const setup = measure.steps.find(({ uses }) => uses?.startsWith('actions/setup-node'))
     expect(setup.with['node-version']).toBe(expr('needs.node.outputs.version'))

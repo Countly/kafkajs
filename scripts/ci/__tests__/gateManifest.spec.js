@@ -420,7 +420,7 @@ printf '%s' "$STUB_PR"
       const resolve = jobs.plan.steps.find(({ id }) => id === 'node')
       expect(resolve.if).toBeUndefined()
       expect(resolve.run).toBe(
-        'echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT" || exit 1'
+        'v=$(node -p process.versions.node) && [ -n "$v" ] || exit 1\necho "version=$v" >> "$GITHUB_OUTPUT"\n'
       )
       const setup = steps.find(({ uses }) => uses?.startsWith('actions/setup-node'))
       expect(setup.with['node-version']).toBe('$' + '{{ needs.plan.outputs.node }}')
