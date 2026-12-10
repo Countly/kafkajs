@@ -181,8 +181,8 @@ notice and what, if anything, to do.
   `transaction()` call rejects with the error and the next call tries again. kafkajs 2.2.4 kept
   the sequence of every partition an idempotent producer ever wrote. *What to do:* treat a
   rejected `transaction()` as retriable, as for a failed coordinator lookup; monitoring that
-  alerts on an epoch change should expect one after a partition goes quiet for 300 s once more
-  than 10000 are held.
+  alerts on an epoch change should expect one after a partition goes quiet for 300 s, at the next
+  check.
 
 - **`idempotent: true` plus `acks` 0 or 1 still throws, with a new class.** The error is now
   `KafkaJSInvalidConfigurationError`, still a `KafkaJSNonRetriableError`, with the same message.
