@@ -104,6 +104,20 @@ describe('NodeSetupStates bounds', () => {
     release()
   })
 
+  test('a lookup after a blackout ended removes it and stops the timer before the timer ran', () => {
+    let clock = 0
+    const manual = new NodeSetupStates(policy, { now: () => clock })
+    manual.recordAuthenticationFailure('late:1', 'auth', 1000)
+    expect(manual.blackout('late:1')).toEqual({ remainingMs: 1000, errorMessage: 'auth' })
+    expect(jest.getTimerCount()).toBe(1)
+
+    clock = 1000
+
+    expect(manual.blackout('late:1')).toBeNull()
+    expect(manual.blackouts.has('late:1')).toBe(false)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
   test('a late token report after clear changes nothing', () => {
     const token = states.begin('c:1')
     states.clear()

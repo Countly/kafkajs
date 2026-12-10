@@ -728,6 +728,17 @@ describe('Consumer > ConsumerGroup > guards and fallbacks', () => {
     expect(changed).toHaveBeenCalledTimes(1)
   })
 
+  test('a run is refused, with no authority granted, by a cluster that cannot publish partition routing changes', () => {
+    const group = createGroup()
+    group.cluster.onPartitionRouted = undefined
+    const startRun = jest.spyOn(group.ownership, 'startRun')
+
+    expect(() => group.createRun()).toThrow(
+      new TypeError('The cluster must publish partition routing changes (onPartitionRouted)')
+    )
+    expect(startRun).not.toHaveBeenCalled()
+  })
+
   test('refreshCluster defaults to a leaderless-tolerant metadata refresh', async () => {
     const group = createGroup()
     await group.refreshCluster()

@@ -717,6 +717,79 @@ describe('Network > RequestQueue', () => {
       expect(logger.error).toHaveBeenCalledWith('A queue observer failed', expect.any(Object))
     })
 
+    it('a socket that cannot register a drain listener does not close the gate, and the failure is reported', () => {
+      const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+      const registrationFailure = new Error('registration failed')
+      requestQueue = gatedQueue({
+        logger,
+        whenDrained: () => {
+          throw registrationFailure
+        },
+      })
+      const first = requestOf('first', false)
+      const second = requestOf('second', true)
+
+      requestQueue.push(first)
+      requestQueue.push(second)
+
+      expect(writes).toEqual(['first', 'second'])
+      expect(first.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(second.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(requestQueue.drainWait).toBeNull()
+      expect(requestQueue.isIdle()).toBe(true)
+      expect(logger.error).toHaveBeenCalledWith(
+        'A queue observer failed',
+        expect.objectContaining({ cause: registrationFailure })
+      )
+    })
+
+    it('a send that fails after a drain ends the transport, and the request that waited still completes', () => {
+      const onDispatchFailure = jest.fn()
+      requestQueue = gatedQueue({ onDispatchFailure })
+      const first = requestOf('first', false)
+      const sendFailure = new Error('send failed')
+      const second = {
+        sendRequest: () => {
+          throw sendFailure
+        },
+        entry: createEntry(),
+        expectResponse: true,
+      }
+
+      requestQueue.push(first)
+      requestQueue.push(second)
+      expect(first.entry.resolve).not.toHaveBeenCalled()
+      drains[0]()
+
+      expect(first.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(second.entry.reject).toHaveBeenCalledWith(sendFailure)
+      expect(onDispatchFailure).toHaveBeenCalledTimes(1)
+      expect(onDispatchFailure).toHaveBeenCalledWith(sendFailure)
+      expect(requestQueue.isIdle()).toBe(true)
+    })
+
+    it('a drain listener that fails to unregister is reported while teardown still settles the request', () => {
+      const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+      const removalFailure = new Error('removal failed')
+      requestQueue = gatedQueue({
+        logger,
+        whenDrained: () => () => {
+          throw removalFailure
+        },
+      })
+      const request = requestOf('first', false)
+      requestQueue.push(request)
+
+      requestQueue.rejectAll(new Error('closed'))
+
+      expect(request.entry.reject).toHaveBeenCalledTimes(1)
+      expect(requestQueue.drainWait).toBeNull()
+      expect(logger.error).toHaveBeenCalledWith(
+        'A queue observer failed',
+        expect.objectContaining({ cause: removalFailure })
+      )
+    })
+
     it('repeated drain cycles keep write order', () => {
       requestQueue = gatedQueue()
       const requests = ['a', 'b', 'c'].map((name) => requestOf(name, false))

@@ -1,4 +1,5 @@
 const ProducerStateManager = require('..')
+const ProducerIdAndEpoch = require('../producerIdAndEpoch')
 const { createErrorFromCode } = require('../../../protocol/error')
 const {
   READY,
@@ -225,6 +226,29 @@ describe('Producer > state > sequence state reclaim', () => {
     expect(manager.producerEpoch).toEqual(0)
     expect(manager.sequencer.entryCount()).toEqual(2 * FLOOR + 3)
     expect(reclaims(debug)).toEqual([])
+  })
+
+  test('a bump that moves neither the producer id nor the epoch forgets no partition and logs nothing', async () => {
+    const clock = createClock()
+    const logger = newLogger()
+    const debug = jest.spyOn(logger, 'debug')
+    const manager = await idempotentManager({ logger, clock })
+    acknowledge(manager, 0, FLOOR)
+    clock.time = IDLE + 1
+    const bump = jest.spyOn(ProducerIdAndEpoch.prototype, 'bumpEpoch').mockImplementation(() => {})
+
+    try {
+      const [next] = send(manager, createBatch(FLOOR))
+
+      expect(bump).toHaveBeenCalled()
+      expect(manager.producerEpoch).toEqual(0)
+      expect(next).toMatchObject({ firstSequence: 0, producerId: '1000', producerEpoch: 0 })
+      expect(manager.sequencer.entry(TOPIC, 0)).not.toBeNull()
+      expect(manager.sequencer.entryCount()).toEqual(FLOOR + 1)
+      expect(reclaims(debug)).toEqual([])
+    } finally {
+      bump.mockRestore()
+    }
   })
 
   test('after a burst of 10001 partitions, a small steady set makes no new entry, and the burst is forgotten once it was idle 300 s at a timed check', async () => {
