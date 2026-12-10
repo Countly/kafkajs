@@ -986,7 +986,8 @@ describe('Metadata answers across a rebootstrap', () => {
   it('setup backoff and pauses of the old cluster outlive a rebootstrap with their retention timer', async () => {
     const { pool } = build()
     const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
-    states.failed('old-peer:9092', performance.now(), states.begin('old-peer:9092'))
+    // On the states' own clock, which their expiry is measured against.
+    states.failed('old-peer:9092', states.now(), states.begin('old-peer:9092'))
     states.recordAuthenticationFailure('old-peer:9092', 'denied', 1000)
     const timer = states.timer
     expect(timer).not.toBeNull()
@@ -994,7 +995,7 @@ describe('Metadata answers across a rebootstrap', () => {
     await pool.rebootstrap('required')
 
     expect(pool.setupStates).toBe(states)
-    expect(states.state('old-peer:9092', performance.now()).failures).toBe(1)
+    expect(states.state('old-peer:9092', states.now()).failures).toBe(1)
     expect(states.blackout('old-peer:9092')).toMatchObject({ errorMessage: 'denied' })
     expect(states.timer).toBe(timer)
     states.clear()

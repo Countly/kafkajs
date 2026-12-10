@@ -1,4 +1,5 @@
 const Cluster = require('../index')
+const BrokerPool = require('../brokerPool')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
@@ -87,7 +88,10 @@ describe('Cluster > setup state ownership', () => {
 
     scripted.down(2)
     const departed = cluster.brokerPool.brokers[2]
+    // The shuffle puts node 2 first; the refresh after the failure must still try node 1 first.
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0)
     await expect(cluster.findBroker({ nodeId: 2 })).rejects.toThrow()
+    random.mockRestore()
     expect(states.state(address, states.now()).failures).toBe(1)
     expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
 
@@ -171,5 +175,67 @@ describe('Cluster > setup state ownership', () => {
     expect(Object.values(pool.brokers).filter((broker) => broker.isConnected())).toHaveLength(1)
     expect(cluster.isConnected()).toBe(true)
     expect(scripted.sockets()).toHaveLength(2)
+  })
+
+  test('withBroker tries a broker it can dial now before one in setup backoff', async () => {
+    const { scripted, cluster, state } = open()
+    state.image = [row(1, 9092), row(2, 9093)]
+    await cluster.connect()
+    await cluster.refreshMetadata()
+
+    scripted.down(2)
+    // The shuffle puts node 2 first for every pass below.
+    jest.spyOn(Math, 'random').mockReturnValue(0)
+    await expect(cluster.findBroker({ nodeId: 2 })).rejects.toThrow()
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
+
+    const callback = jest.fn(async ({ nodeId }) => nodeId)
+    await expect(cluster.brokerPool.withBroker(callback)).resolves.toBe('1')
+    expect(callback).toHaveBeenCalledTimes(1)
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9093 })).toBe(1)
+  })
+})
+
+describe('BrokerPool > discoveryOrder', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  /**
+   * Runs `discoveryOrder` over nodes 1, 2 and 3 at `host:<nodeId>`; node `bare` has no connection
+   * pool. `random` fixes the shuffle: 0 gives ['2', '3', '1'] and 0.99 keeps ['1', '2', '3'].
+   * @returns {string[]}
+   */
+  const order = ({ waits = null, random, bare = null }) => {
+    jest.spyOn(Math, 'random').mockReturnValue(random)
+    const brokers = {}
+    for (const nodeId of ['1', '2', '3']) {
+      brokers[nodeId] =
+        nodeId === bare ? {} : { connectionPool: { brokerAddress: `host:${nodeId}` } }
+    }
+    const setupStates = waits && {
+      now: () => 1000,
+      state: (address, now) => {
+        expect(now).toBe(1000)
+        return { waitMs: waits[address] ?? 0 }
+      },
+    }
+    return BrokerPool.prototype.discoveryOrder.call({ brokers, setupStates })
+  }
+
+  test('without setup states the order is the shuffle', () => {
+    expect(order({ random: 0 })).toEqual(['2', '3', '1'])
+    expect(order({ random: 0.99 })).toEqual(['1', '2', '3'])
+  })
+
+  test('when every broker is in backoff the shortest wait comes first', () => {
+    const waits = { 'host:1': 300, 'host:2': 100, 'host:3': 200 }
+    expect(order({ waits, random: 0 })).toEqual(['2', '3', '1'])
+    expect(order({ waits, random: 0.99 })).toEqual(['2', '3', '1'])
+  })
+
+  test('brokers with equal waits keep the shuffle order, and one without a connection pool waits 0', () => {
+    const waits = { 'host:3': 500 }
+    expect(order({ waits, random: 0 })).toEqual(['2', '1', '3'])
+    expect(order({ waits, random: 0.99 })).toEqual(['1', '2', '3'])
+    expect(order({ waits: { 'host:1': 500 }, random: 0.99, bare: '1' })).toEqual(['1', '2', '3'])
   })
 })
