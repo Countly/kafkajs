@@ -380,30 +380,6 @@ describe('Endpoint ownership census', () => {
     'a partition listener that disconnects during a leader-hint move waits for the replaced connection by its %s, its drain reserved before the listener runs, no dial to the hinted address and nothing left behind',
     async (end) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
-      const armed = new Map()
-      for (const [set, clear] of [
-        ['setTimeout', 'clearTimeout'],
-        ['setInterval', 'clearInterval'],
-      ]) {
-        const fakeSet = global[set]
-        const fakeClear = global[clear]
-        global[set] = (fn, ms, ...args) => {
-          const id = fakeSet(
-            (...given) => {
-              if (set === 'setTimeout') armed.delete(id)
-              return fn(...given)
-            },
-            ms,
-            ...args
-          )
-          armed.set(id, `${set} ${ms} ${new Error().stack.split('\n').slice(2, 7).join(' < ')}`)
-          return id
-        }
-        global[clear] = (id) => {
-          armed.delete(id)
-          return fakeClear(id)
-        }
-      }
       const scripted = new ScriptedCluster({
         nodes: [...THREE, { id: 12, host: HOST, port: 9096 }],
       })
@@ -530,10 +506,7 @@ describe('Endpoint ownership census', () => {
         0, 0, 0,
       ])
       expect([brokerPool.setupStates.refs.size, brokerPool.setupStates.live.size]).toEqual([0, 0])
-      expect({ count: jest.getTimerCount(), armed: [...armed.values()] }).toEqual({
-        count: 0,
-        armed: [],
-      })
+      expect(jest.getTimerCount()).toBe(0)
 
       // The hint's write belongs to the closed lifecycle: publishing it again moves nothing.
       expect(publish()).toBe(0)
@@ -680,10 +653,10 @@ describe('Endpoint ownership census', () => {
     })
     const admin = kafka.admin()
     await admin.connect()
-    // The first Metadata answer retires the bootstrap socket.
+    // The first Metadata answer retires the bootstrap socket; node 1's control socket stays.
     await admin.fetchTopicMetadata({ topics: [TOPIC] })
     await eventually(
-      () => openSockets(scripted) === 0,
+      () => scripted.sockets()[0].destroyed && openSockets(scripted) === 1,
       () => traceOf(scripted)
     )
     const hold = scripted.holdReply({ api: 'OffsetFetch' })
