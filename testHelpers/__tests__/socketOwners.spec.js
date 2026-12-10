@@ -88,7 +88,7 @@ describe('socket owner diagnostics', () => {
     }
   )
 
-  test('the spec environment closes and reports only live client sockets of the ending file at run_finish', async () => {
+  test('the spec environment closes and reports only live client sockets of the ending file at run_finish; a socket the client already ended is closed but not reported', async () => {
     const SpecEnvironment = require('../environment')
     const file = expect.getState().testPath
     const environment = Object.assign(Object.create(SpecEnvironment.prototype), { testPath: file })
@@ -97,6 +97,7 @@ describe('socket owner diagnostics', () => {
     server.on('connection', (peer) => peers.push(peer))
     let own
     let foreign
+    let ended
     try {
       server.listen(0, '127.0.0.1')
       await once(server, 'listening')
@@ -106,6 +107,9 @@ describe('socket owner diagnostics', () => {
       foreign = net.connect(options)
       await once(foreign, 'connect')
       workerProcess[registryKey].owners.get(foreign).file = path.join(__dirname, 'other.spec.js')
+      ended = net.connect(options)
+      await once(ended, 'connect')
+      ended.end()
       const ownPort = own.localPort
 
       const early = { unhandledErrors: [] }
@@ -125,6 +129,7 @@ describe('socket owner diagnostics', () => {
       expect(lines[0]).toContain('file="testHelpers/__tests__/socketOwners.spec.js"')
       expect(lines[0]).toContain(`test=${JSON.stringify(expect.getState().currentTestName)}`)
       expect(own.destroyed).toBe(true)
+      expect(ended.destroyed).toBe(true)
       expect(foreign.destroyed).toBe(false)
       expect(peers.every((peer) => !peer.destroyed)).toBe(true)
 
@@ -132,7 +137,7 @@ describe('socket owner diagnostics', () => {
       environment.handleTestEvent({ name: 'run_finish' }, after)
       expect(after.unhandledErrors).toEqual([])
     } finally {
-      const closed = [own, foreign, ...peers].filter(Boolean).map((socket) => {
+      const closed = [own, foreign, ended, ...peers].filter(Boolean).map((socket) => {
         const done = once(socket, 'close')
         socket.destroy()
         return socket.closed ? null : done

@@ -69,7 +69,9 @@ jobs:
       # Resolved once: the decoder partitions are combined only when they ran on the same Node
       # build, and runners can resolve a bare major to different releases.
       - id: node
-        run: echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT" || exit 1
+        run: |
+          v=$(node -p process.versions.node) && [ -n "$v" ] || exit 1
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
       # push to a branch other than master runs coverage-frozen and the coordinator cache check; a
       # push skips the decoder rows; telemetry runs only with the full gate or a dispatch. A full

@@ -84,9 +84,10 @@ class SocketOwners {
 
   /**
    * Destroys every client socket the given file connected that is not already destroyed, so the
-   * next file of this worker never counts it as its own resource.
+   * next file of this worker never counts it as its own resource. A socket the client already
+   * ended is only waiting for its close, so it is destroyed but not reported.
    * @param {string} file Jest test path of the file that is ending.
-   * @returns {string[]} one `describe` line per socket that was still live, taken before destroying
+   * @returns {string[]} one `describe` line per socket the file left open, taken before destroying
    */
   closeLeftovers(file) {
     const left = workerProcess
@@ -97,7 +98,7 @@ class SocketOwners {
           !socket.destroyed &&
           this.owners.get(socket)?.file === file
       )
-    const lines = left.map((socket) => this.line(socket))
+    const lines = left.filter((socket) => !socket.writableEnded).map((socket) => this.line(socket))
     for (const socket of left) socket.destroy()
     return lines
   }

@@ -33,7 +33,9 @@ jobs:
         with:
           node-version: 26
       - id: node
-        run: echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT" || exit 1
+        run: |
+          v=$(node -p process.versions.node) && [ -n "$v" ] || exit 1
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
   measure:
     needs: node
