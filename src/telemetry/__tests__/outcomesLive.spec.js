@@ -620,6 +620,17 @@ class OutcomeCase {
   }
 
   /**
+   * Waits for the client's first Push attempt on the faulted socket after the fault was armed.
+   * @param {object} fault the record from `inject`
+   * @returns {Promise<object>} that attempt
+   */
+  attempted(fault) {
+    return this.find(`the post-injection ${fault.mode} Push attempt`, 8000, () =>
+      fault.record.attempts.find((r) => r.apiKey === 72 && r.at >= fault.injectedAt)
+    )
+  }
+
+  /**
    * A telemetry-only failure must retire only its own socket, resume on a new one with the same
    * UUID and a new accepted normal Push, and leave every normal-work socket open, bar a seed the
    * pool retired after discovery. Call it while the application still uses every connection (before
@@ -630,9 +641,7 @@ class OutcomeCase {
    */
   async recover(member, fault) {
     const { observer } = member
-    const attempted = await this.find(`the post-injection ${fault.mode} Push attempt`, 8000, () =>
-      fault.record.attempts.find((r) => r.apiKey === 72 && r.at >= fault.injectedAt)
-    )
+    const attempted = await this.attempted(fault)
     const injected =
       fault.mode === 'blackhole'
         ? null
@@ -735,6 +744,8 @@ class OutcomeCase {
       if (fault)
         for (const kind of ['producer', 'consumer'])
           faults.push(this.inject(members[kind], `${name}-${kind}`, fault, uuids[kind]))
+      // Records 1..N are produced and consumed only once each fault has met its Push.
+      await Promise.all(faults.map((f) => this.attempted(f)))
       await bounded(scope, 15000, () => corpus.produce(producer.client, 1))
       await bounded(scope, 30000, (inner) =>
         corpus.consumed((ms, check) =>
