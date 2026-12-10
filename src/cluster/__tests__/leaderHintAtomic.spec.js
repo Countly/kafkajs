@@ -977,7 +977,10 @@ const RECREATED_ID = '33333333-3333-4333-8333-333333333333'
  * scripted brokers. Topic partitions 0 and 1 start led by `from` at epoch 5; `to` is the other
  * leader the hints name, and every answer carries `to`'s endpoint as the table already holds it.
  * @typedef {object} Family
- * @property {boolean} duplicates whether an answer can name a partition twice
+ * @property {boolean} duplicates whether an answer can name a partition twice. Such an answer is
+ *   refused before any publication: Fetch refuses the whole answer as retriable (its coverage
+ *   check), ShareFetch skips the repeated partition. Produce refuses one the same way and is not
+ *   driven with one here
  * @property {boolean} recreationPublishes whether an answer for a recreated topic is still
  *   published (and refused): a request that named the topic by name or kept its name does; a
  *   ShareFetch answer names only the old id, which the client no longer maps to a name
@@ -1365,10 +1368,11 @@ describe('Cluster > Produce v11/v13, Fetch and ShareFetch admit a mixed response
       await cluster.refreshMetadata()
     })
 
-    // The answer is judged once, by the identity of the request that carried it.
-    expect(publications).toHaveLength(
-      mixed.interpose?.(env).recreated && !recreationPublishes ? 0 : 1
-    )
+    // The answer is judged once, by the identity of the request that carried it, unless it was
+    // refused before publication.
+    const unpublished =
+      mixed.duplicates || (mixed.interpose?.(env).recreated && !recreationPublishes)
+    expect(publications).toHaveLength(unpublished ? 0 : 1)
     expect(publications.flat()).toEqual(mixed.note ? [mixed.note(env)] : [])
     const [node, key] = mixed.next(env)
     expect(await env.next()).toEqual([node, env.keyOf(key)])
