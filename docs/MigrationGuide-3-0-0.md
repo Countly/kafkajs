@@ -728,10 +728,17 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Log truncation is detected and acted on.** After a leader change the consumer now checks that
   its position still exists on the new leader, using the leader epoch of the last record it
-  consumed. If the log diverged, the partition moves to the first offset known to diverge, with the
-  leader epoch the new leader answered; if the divergence point cannot be determined, the
-  partition follows its reset policy (`none` halts it; earliest, latest and `by_duration` resolve
-  a new position at the next fetch round, ignoring the committed offset). The check writes no
+  consumed. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
+  the divergence point is known, as the Java client raises `LogTruncationException`: one
+  `consumer.partition_halted` event with reason `'offset-out-of-range'` whose
+  `KafkaJSNoOffsetError` carries `offset` (the position) and `divergingOffset` (the first offset
+  known to diverge, `null` when unknown), and nothing is delivered from it until you seek it.
+  *What to do:* under `none`, seek a halted partition to `error.divergingOffset` when it is not
+  `null`, or wherever you choose, to resume it. Under any other policy, if the log diverged, the partition moves to the
+  first offset known to diverge, with the leader epoch the new leader answered; if the divergence
+  point cannot be determined, the partition follows its reset policy (earliest, latest and
+  `by_duration` resolve a new position at the next fetch round, ignoring the committed offset).
+  The check writes no
   offset commit: the new position reaches the coordinator with the next automatic commit or your
   own commit, and with `autoCommit: false` nothing is saved until you commit. A default commit
   compares offsets only, so a rewind to the offset already committed sends nothing, and a position
@@ -744,8 +751,9 @@ says so, `groupProtocol: 'consumer'`.
   instrumentation event,
   `consumer.events.LOG_TRUNCATION`, whose payload is
   `{ topic, partition, offset, divergingOffset, leaderEpoch }`: `offset` is where the consumer was
-  when the divergence was found, and `divergingOffset` is where it resumes — `null` in the reset
-  case, where the resume point comes from the reset policy rather than from the broker. It is new in
+  when the divergence was found, and `divergingOffset` is the first offset known to diverge, where
+  it resumes unless the policy is `none` — `null` in the reset case, where the resume point comes
+  from the reset policy rather than from the broker. It is new in
   3.0.0 and exists on the consumer only. Previously the records past the divergence point were
   silently skipped or silently redelivered, with nothing in the log to say so. A paused partition
   can be repositioned this way and stays paused. The check is served by a protocol call the client
@@ -1762,9 +1770,50 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   versions that connection already negotiated: without the telemetry APIs it reports them
   unsupported with no request and no dial; with them it opens its own connection to the bootstrap
   address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
-  stays on the broker it picked and moves only when that connection fails; when it fails after the
-  bootstrap connection closed and no listed broker is connected, telemetry waits until the
-  application connects one.
+  stays on the broker it picked and moves only when that connection fails, when Metadata moves
+  that broker to another address or drops it, or, for its own connection to the bootstrap
+  address, when the first Metadata answer lists brokers, as the Java client does. Its client
+  instance id and subscription are kept across a move. When no listed broker is connected at that
+  point, telemetry stays idle until the application connects one, and then opens its own
+  connection to it at once, sends nothing until its next request is due and keeps its push
+  schedule. So a client that sends and then closes can still send its final telemetry push, on a
+  best-effort basis: close uses that connection, or waits within its telemetry budget for an open
+  that began before close to finish. Close itself never starts a connection.
+
+- **A request queued unwritten on a replaced broker connection is refused, not written on the old
+  socket.** When Metadata or a leader hint moves a broker to another address or drops it, a
+  rebootstrap retires the broker table, or the bootstrap connection closes, every request that
+  connection had queued but not yet written fails at once with a retriable `KafkaJSConnectionError`
+  (`This broker connection was replaced`), and the client's retry sends it to the broker's current
+  address. Requests already written still get their answer on the old socket. Before, an
+  ordinary broker's old connection wrote the queued requests once the written ones settled. The
+  refusal counts as one attempt of the `retry` budget:
+  with `retry.retries: 0`, a producer batch that was never written now rejects with
+  `KafkaJSNumberOfRetriesExceeded` around this refusal. Requests queued on a coordinator
+  connection, or on client telemetry's own connection, when it is retired already failed unwritten;
+  they now fail with this `KafkaJSConnectionError` instead of `KafkaJSConnectionClosedError`.
+  *What to do:* keep `retry.retries` above 0 for a producer that must ride out a broker moving to
+  another address, and match connection failures with `instanceof KafkaJSConnectionError` or
+  `retriable`, not with the name `KafkaJSConnectionClosedError`.
+
+- **Coordinator requests use connections of their own to the coordinator's advertised listener.**
+  Group (classic and consumer protocol), share-group, transaction and coordinator-directed admin
+  requests go to the host and port that the coordinator's FindCoordinator answer names, on a
+  connection apart from the client's ordinary connection to that broker. A coordinator whose
+  listener moves to another port, or one the broker table does not list, is reached where it now
+  is, and a group or transaction coordinator moves independently of partition leaders and of the
+  other coordinators. A group request the broker holds open (a JoinGroup waiting for a rebalance)
+  no longer shares a socket with Metadata, Fetch or Produce to the same broker. The cost is
+  connections: a consumer or a share consumer opens one more connection than in kafkajs 2.2.4,
+  for its group coordinator; a transactional producer opens one for its transaction coordinator
+  and one for each distinct coordinator address its `sendOffsets` groups use; an admin call to a
+  group or transaction coordinator opens one that closes after the call when nothing else in the
+  client holds it. Every new connection makes its own ApiVersions exchange, and its SASL exchange
+  when SASL is configured, so broker metrics and logs show more of them, and a client looks a
+  coordinator up again after it dropped one. Event names and payloads are unchanged. *What to
+  do:* make every advertised listener, coordinators included, reachable from the client, and check
+  the brokers' `max.connections.per.ip`, `max.connections` and `max.connection.creation.rate`
+  against the larger connection count, most of all where many clients share one address.
 
 - **A consumer's subscription check and its group leader's topic read retry like every other
   discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every

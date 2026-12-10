@@ -328,6 +328,8 @@ const TRUNCATION_CLEANUP_BUDGET_MS =
 const TRUTH_MS = 10000
 /** How many times the unclean election command runs before the case fails. */
 const ELECTION_ATTEMPTS = 3
+/** How long a halted partition must deliver nothing with records waiting, ms: several fetch rounds. */
+const HALT_HOLD_MS = 5000
 /** A request to a paused broker fails after this, so a read moves on to a live one. */
 const TRUTH_REQUEST_MS = 2000
 
@@ -408,6 +410,8 @@ class TruncationArm {
     /** @type {Array<{topic: string, partition: number, offset: string, value: string}>} */
     this.received = []
     this.truncations = []
+    /** @type {Array<object>} the PARTITION_HALTED payloads, with `receivedCount` at the event */
+    this.halts = []
     this.crashes = []
     this.joins = []
     this.requests = []
@@ -635,6 +639,9 @@ class TruncationArm {
     consumer.on(consumer.events.LOG_TRUNCATION, (event) =>
       this.truncations.push({ ...event.payload, receivedCount: this.received.length })
     )
+    consumer.on(consumer.events.PARTITION_HALTED, (event) =>
+      this.halts.push({ ...event.payload, receivedCount: this.received.length })
+    )
     consumer.on(consumer.events.CRASH, (event) => this.crashes.push(event.payload))
     consumer.on(consumer.events.GROUP_JOIN, (event) => this.joins.push(event.payload))
     consumer.on(consumer.events.REQUEST, ({ payload }) =>
@@ -717,6 +724,12 @@ class TruncationArm {
         acknowledged: this.acknowledged,
         received: this.received,
         truncations: this.truncations,
+        halts: this.halts.map(({ error, ...halt }) => ({
+          ...halt,
+          error: describeError(error),
+          errorOffset: error?.offset,
+          errorDivergingOffset: error?.divergingOffset,
+        })),
         crashes: this.crashes.map((crash) => describeError(crash.error ?? crash)),
         joins: this.joins.length,
         requests: this.requests,
@@ -963,6 +976,27 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
         expect(truncation.divergingOffset).toEqual(String(firstBatch.length))
         expect(typeof truncation.leaderEpoch).toBe('number')
 
+        // Under none the partition halts at its position, as the Java consumer raises
+        // LogTruncationException, and the error names the position and the divergence point.
+        const halting = arm.subscription.offsetReset === 'none'
+        if (halting) {
+          expect(arm.halts).toHaveLength(1)
+          expect(arm.halts[0]).toMatchObject({
+            topic,
+            partition: 0,
+            reason: 'offset-out-of-range',
+            offset: String(consumedBeforeTruncation),
+            receivedCount: truncation.receivedCount,
+          })
+          expect(arm.halts[0].error).toMatchObject({
+            name: 'KafkaJSNoOffsetError',
+            offset: String(consumedBeforeTruncation),
+            divergingOffset: String(firstBatch.length),
+          })
+        } else {
+          expect(arm.halts).toEqual([])
+        }
+
         // It resumes at the diverging offset and keeps consuming: the records written after the
         // election reuse the offsets the truncation gave back.
         arm.at('rebuild the producer')
@@ -970,6 +1004,16 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
         arm.at('produce the third batch')
         const thirdBatch = await arm.produce('third', 5)
         phase('third batch produced')
+
+        if (halting) {
+          // The halted partition delivers nothing until the application seeks it.
+          arm.at('hold the halt')
+          await delay(arm.scope, HALT_HOLD_MS)
+          expect(arm.received).toHaveLength(truncation.receivedCount)
+          arm.at('seek the halted partition')
+          arm.consumer.seek({ topic, partition: 0, offset: arm.halts[0].error.divergingOffset })
+          phase('halted partition sought')
+        }
 
         const resumed = () => arm.received.slice(truncation.receivedCount)
         arm.at('wait for the resumed batch')
@@ -1013,7 +1057,7 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
   )
 
   it(
-    'with the none policy a known divergence still resumes at the diverging offset and halts nothing',
+    'with the none policy a known divergence halts the partition with the divergence point on its error until a seek resumes it there',
     truncationCase({ offsetReset: 'none' }, ({ admin, topic, groupId }) =>
       admin.setOffsets({ groupId, topic, partitions: [{ partition: 0, offset: '0' }] })
     ),

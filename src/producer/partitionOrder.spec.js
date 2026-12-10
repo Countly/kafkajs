@@ -136,4 +136,120 @@ describe('Producer > PartitionOrder', () => {
     order.release(earlier)
     expect(order.isHead(half)).toBe(true)
   })
+
+  test('mayFollow lets an entry follow earlier entries queued on the same target only', () => {
+    const brokerA = {}
+    const brokerB = {}
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+    const third = order.enqueue(delivery())
+
+    expect(order.mayFollow(first, brokerA)).toBe(true)
+    expect(order.mayFollow(second)).toBe(false)
+
+    order.queued(first, {}, brokerA)
+    expect(order.mayFollow(second)).toBe(true)
+    expect(order.mayFollow(second, brokerA)).toBe(true)
+    expect(order.mayFollow(second, brokerB)).toBe(false)
+    expect(order.mayFollow(third, brokerA)).toBe(false)
+    expect(order.hasBlocker([{ order: second }])).toBe(true)
+
+    // second took a place on another broker, so the chain behind first is broken there.
+    order.queued(second, {}, brokerB)
+    expect(order.mayFollow(third)).toBe(false)
+    expect(order.mayFollow(third, brokerA)).toBe(false)
+    expect(order.mayFollow(third, brokerB)).toBe(false)
+
+    order.release(first)
+    order.queued(second, {}, brokerB)
+    expect(order.mayFollow(third)).toBe(true)
+    expect(order.mayFollow(third, brokerB)).toBe(true)
+  })
+
+  test('mayFollow reads one entry back however long the chain ahead of it is', () => {
+    const size = 1000
+    const entries = Array.from({ length: size }, () => order.enqueue(delivery()))
+    let reads = 0
+    for (const entry of entries) {
+      let mark = entry.queuedOn
+      Object.defineProperty(entry, 'queuedOn', {
+        get() {
+          reads += 1
+          return mark
+        },
+        set(value) {
+          mark = value
+        },
+      })
+    }
+
+    for (const entry of entries) {
+      expect(order.mayFollow(entry, 'broker')).toBe(true)
+      order.queued(entry, {}, 'broker')
+    }
+
+    // A walk over every queued entry ahead would read about size² / 2 = 500000 marks.
+    expect(reads).toBeLessThanOrEqual(2 * size)
+    reads = 0
+    expect(order.mayFollow(entries[size - 1], 'broker')).toBe(true)
+    expect(reads).toBe(1)
+  })
+
+  test('a place taken before an earlier entry took its own does not chain', () => {
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+    const third = order.enqueue(delivery())
+    const fourth = order.enqueue(delivery())
+
+    order.queued(first, {}, 'broker')
+    order.queued(third, {}, 'broker')
+    order.queued(second, {}, 'broker')
+
+    // third's frame went ahead of second's, so a batch behind third would be refused at its write.
+    expect(order.mayFollow(third, 'broker')).toBe(true)
+    expect(order.mayFollow(fourth, 'broker')).toBe(false)
+    order.release(first)
+    order.release(second)
+    expect(order.mayFollow(fourth, 'broker')).toBe(false)
+    order.release(third)
+    expect(order.mayFollow(fourth, 'broker')).toBe(true)
+  })
+
+  test('withdraw forgets only its own attempt, and release clears the mark', () => {
+    const attempt = {}
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+
+    order.queued(first, attempt, 'broker')
+    order.withdraw(first, {})
+    expect(order.mayFollow(second, 'broker')).toBe(true)
+    order.withdraw(first, attempt)
+    expect(order.mayFollow(second, 'broker')).toBe(false)
+
+    order.queued(first, attempt, 'broker')
+    order.release(first)
+    expect(first.queuedOn).toBe(null)
+    order.queued(first, attempt, 'broker')
+    expect(first.queuedOn).toBe(null)
+  })
+
+  test('queued wakes only the next entry', async () => {
+    const first = order.enqueue(delivery())
+    const second = order.enqueue(delivery())
+    const third = order.enqueue(delivery())
+    const woke = []
+    order.waitTurn(second).then(() => woke.push('second'))
+    order.waitTurn(third).then(() => woke.push('third'))
+
+    order.queued(first, {}, 'broker')
+    await Promise.resolve()
+    expect(woke).toEqual(['second'])
+    expect(order.mayFollow(second, 'broker')).toBe(true)
+    expect(order.mayFollow(third, 'broker')).toBe(false)
+
+    order.queued(second, {}, 'broker')
+    await Promise.resolve()
+    expect(woke).toEqual(['second', 'third'])
+    expect(order.mayFollow(third, 'broker')).toBe(true)
+  })
 })

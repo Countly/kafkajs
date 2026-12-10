@@ -304,6 +304,41 @@ describe('Producer > send path edges', () => {
       expect(closed).toBeInstanceOf(KafkaJSProducerClosedError)
       expect(closed.outcome).toBe('unknown')
     })
+
+    test.each([
+      [CONNECTION_STATUS.CONNECTED, 1],
+      [CONNECTION_STATUS.DISCONNECTING, 0],
+      [CONNECTION_STATUS.DISCONNECTED, 0],
+    ])(
+      'a late answer that asks for fresh metadata while the producer is %s refreshes it %i times',
+      async (status, refreshes) => {
+        jest.useFakeTimers({ now: 0, ...FAKE_TIME })
+        const held = deferred()
+        let lateAnswers = 0
+        const { sender, cluster, connection, eosManager } = createSender({
+          idempotent: true,
+          produce: async (request) => {
+            const refused = request.guard(100)
+            if (refused) throw refused
+            await held.promise
+            lateAnswers++
+            return answer(request, NOT_LEADER_OR_FOLLOWER)
+          },
+        })
+        await eosManager.initProducerId()
+
+        const outcome = send(sender, [batch(0)]).catch((error) => error)
+        await jest.advanceTimersByTimeAsync(DELIVERY_TIMEOUT)
+        expect(await outcome).toBeInstanceOf(KafkaJSDeliveryTimeout)
+        connection.status = status
+        held.resolve()
+        await jest.advanceTimersByTimeAsync(0)
+
+        expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+        expect(lateAnswers).toBe(1)
+        expect(cluster.refreshMetadata).toHaveBeenCalledTimes(refreshes)
+      }
+    )
   })
 
   describe('the plain path', () => {

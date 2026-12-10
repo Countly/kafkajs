@@ -735,8 +735,9 @@ module.exports = class BrokerPool {
    * published.
    *
    * The table and the cache are written first, then the replaced handles retire (they refuse
-   * queued work and reserve their drains), and only then are the telemetry owner and the routing
-   * listeners told, each once. A broker that only hints added retires once no cached partition is
+   * queued work and reserve their drains), and only then are the partition listeners, the
+   * telemetry owner and the routing listeners told, so a disconnect a listener starts awaits the
+   * replaced handles' drains. A broker that only hints added retires once no cached partition is
    * led by it.
    *
    * A hinted address is not bound to its epoch: a later image that names the broker elsewhere
@@ -797,15 +798,18 @@ module.exports = class BrokerPool {
       advertised ||= hinted.changed
       if (hinted.replaced) retired.push(hinted.replaced)
     }
-    for (const { topic, partition, cached, leaderId, leaderEpoch } of accepted) {
-      this.metadataCache.writeLeader(topic, partition, cached, leaderId, leaderEpoch)
-    }
+    const moved = accepted.filter(({ cached, leaderId, leaderEpoch }) =>
+      this.metadataCache.storeLeader(cached, leaderId, leaderEpoch)
+    )
     for (const id of this.topology.hintOnly) {
       if (this.metadataCache.leads(Number(id))) continue
       retired.push(this.topology.brokers[id])
       advertised = true
     }
     for (const broker of retired) this.closeObsolete(broker)
+    for (const { topic, partition } of moved) {
+      this.metadataCache.publishPartitionRouted(topic, partition)
+    }
     if (advertised) this.notifyTelemetryAdvertisements()
     this.metadataCache.publishRoutingChange()
     return accepted.length
@@ -944,7 +948,9 @@ module.exports = class BrokerPool {
    * - an ordinary broker is connected: the advertisements of the connected ordinary brokers;
    * - else the bootstrap broker is connected: its advertisement alone (node id null), the address
    *   and versions it already negotiated, used only as the address of telemetry's own connection;
-   * - else none: telemetry waits until the application connects a broker.
+   * - else none: telemetry waits until the application connects a broker. Once a Metadata image
+   *   names brokers the bootstrap broker is gone, so telemetry waits for a listed broker and
+   *   opens its own connection to it as soon as the application connects one.
    *
    * Revisions are issued on pool/generation/node changes and never reused on this owner, so a
    * rebuilt or rotated bootstrap broker is a new endpoint.
@@ -960,6 +966,21 @@ module.exports = class BrokerPool {
     const bootstrap = result.length === 0 && this.seedBroker
     const advertisement = bootstrap ? this.advertisementOf(bootstrap) : null
     return Object.freeze(advertisement ? [advertisement] : result)
+  }
+
+  /**
+   * Whether Metadata still advertises a telemetry candidate's endpoint, read from memory. While the
+   * table is empty (before the first image, or after a rebootstrap before the next) nothing is
+   * withdrawn; otherwise the table must still hold the candidate's node at its host and port, so
+   * the bootstrap address (node id null) is withdrawn by the first image that names brokers.
+   * @param {{ nodeId: number|null, host: string, port: number }} candidate
+   * @returns {boolean} false once a Metadata image or hint moved or removed that node
+   */
+  telemetryAdvertised({ nodeId, host, port }) {
+    if (keys(this.brokers).length === 0) return true
+    if (nodeId === null) return false
+    const pool = this.brokers[nodeId]?.connectionPool
+    return pool?.host === host && pool?.port === port
   }
 
   /**
@@ -1055,6 +1076,7 @@ module.exports = class BrokerPool {
    *   attempt reported (see `connectOrdinary`)
    */
   async connectDiscovery({ fence, guard, retryScope, preDialGuard, preDialCancel } = {}) {
+    const disconnects = this.disconnects
     fence?.check()
     checked(null)
     throwIfRefused(guard)
@@ -1065,7 +1087,7 @@ module.exports = class BrokerPool {
     fence?.check()
     checked(null)
     throwIfRefused(guard)
-    if (keys(this.brokers).length === 0 && !this.seedBroker) {
+    if (keys(this.brokers).length === 0 && !this.seedBroker && this.disconnects === disconnects) {
       await this.bootstrap.replace(null, { fence, guard })
     }
 
@@ -1079,6 +1101,7 @@ module.exports = class BrokerPool {
           preDialCancel,
           retryCount,
           retryTime,
+          disconnects,
         }),
       retryScope
     )
@@ -1118,6 +1141,9 @@ module.exports = class BrokerPool {
    * implementation behind `connectDiscovery`'s retries and behind callers that own their own retry
    * loop or deadline (`Cluster#stageMetadata`, `Cluster#groupMetadata`).
    *
+   * A disconnect since the caller's operation began ends the pass before it builds or dials a
+   * bootstrap broker, so no retry of an operation of a closed pool opens a socket on it.
+   *
    * It is the one place of trigger (c), KIP-899's "all brokers unavailable": when every ordinary
    * broker is unreachable, the pass rebootstraps under `shouldRebootstrapOnAllBrokersUnavailable`
    * and goes on to the new bootstrap broker, so a client whose whole cluster moved reaches the
@@ -1125,7 +1151,9 @@ module.exports = class BrokerPool {
    * @public
    * @param {(error: Error) => any} bail the caller retrier's bail: ends the attempt with a final
    *   error and returns
-   * @param {object} [options]
+   * @param {object} options
+   * @param {number} options.disconnects the pool's `disconnects` when the caller's operation (its
+   *   whole retry loop) began; required
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking
    * @param {() => Error|null} [options.guard] caller refusal, checked before and after every step
    * @param {object} [options.retryScope] private call scope that owns the dial's cancellation
@@ -1135,11 +1163,24 @@ module.exports = class BrokerPool {
    * @param {number} [options.retryTime] the caller's current backoff, for log context
    * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
    * @throws {Error} a retriable failure of this pass, for the caller's retrier to retry
+   * @throws {TypeError} when `disconnects` is missing
    */
   async discoverOnce(
     bail,
-    { fence, guard, retryScope, preDialGuard, preDialCancel, retryCount = 0, retryTime = 0 } = {}
+    {
+      fence,
+      guard,
+      retryScope,
+      preDialGuard,
+      preDialCancel,
+      retryCount = 0,
+      retryTime = 0,
+      disconnects,
+    } = {}
   ) {
+    if (!Number.isInteger(disconnects)) {
+      throw new TypeError('discoverOnce needs the disconnect count its operation began with')
+    }
     const effectivePreDialGuard =
       guard && preDialGuard
         ? (frameLength) =>
@@ -1160,7 +1201,17 @@ module.exports = class BrokerPool {
     checked(null)
     const entryRefusal = evaluateGuard(guard)
     if (entryRefusal) return bail(entryRefusal)
-    const attempt = { fence, guard, connectOptions, retryCount, retryTime }
+    if (this.disconnects !== disconnects) {
+      return bail(new KafkaJSConnectionError('The cluster was disconnected during discovery'))
+    }
+    const attempt = {
+      fence,
+      guard,
+      connectOptions,
+      retryCount,
+      retryTime,
+      disconnects,
+    }
     if (keys(this.brokers).length === 0) return this.connectBootstrap(bail, attempt)
     return this.connectOrdinary(bail, {
       ...attempt,
@@ -1180,21 +1231,36 @@ module.exports = class BrokerPool {
    * @param {object|null} options.connectOptions what the bootstrap broker's `connect` gets
    * @param {number} options.retryCount
    * @param {number} options.retryTime
+   * @param {number} options.disconnects the pool's disconnect count when the caller's operation
+   *   began; a disconnect since then ends the pass (a bail, not a retry) before it builds or dials,
+   *   so it never creates a broker or opens a socket on a pool that was closed under it
    * @returns {Promise<Broker|undefined>} the connected broker; undefined once `bail` was called
    * @throws {Error} a retriable failure, for the caller's retrier
    */
-  async connectBootstrap(bail, { fence, guard, connectOptions, retryCount, retryTime }) {
+  async connectBootstrap(
+    bail,
+    { fence, guard, connectOptions, retryCount, retryTime, disconnects }
+  ) {
+    const disconnected = () =>
+      this.disconnects !== disconnects &&
+      new KafkaJSConnectionError('The cluster was disconnected during discovery')
+    const before = disconnected()
+    if (before) return bail(before)
+
     let seedBroker = this.seedBroker
     if (!seedBroker) {
       try {
         seedBroker = await this.bootstrap.replace(null, { fence, guard })
       } catch (buildError) {
-        const buildRefusal = evaluateGuard(guard)
+        const buildRefusal = evaluateGuard(guard) || disconnected()
         if (buildRefusal) return bail(buildRefusal)
         if (describeThrown(buildError, 'retriable') === 'true') throw buildError
         return bail(buildError)
       }
     }
+
+    const afterBuild = disconnected()
+    if (afterBuild) return bail(afterBuild)
 
     try {
       await seedBroker.connect(...(connectOptions ? [connectOptions] : []))

@@ -2959,6 +2959,29 @@ describe('required live archive dimensions and semantics', () => {
     delete a.oracles.subscriptionDeletions
     expect(() => a.verify()).toThrow('Unqualified final subscription error')
   })
+  test('accepts a zero-byte Push after every custom point is unregistered only with its own client instance id', () => {
+    const a = customArchive()
+    const transcript = a.streams.producer.transcript
+    const last = transcript.records.at(-1)
+    a.files['case-required/producer/push-r60.bin'] = Buffer.alloc(0)
+    a.record.zeroPushes = [
+      { owner: 'producer', requestKey: 'r60', disposition: 'all-custom-points-unregistered' },
+    ]
+    transcript.records.push({
+      ...clone(last),
+      requestKey: 'r60',
+      index: 60,
+      metricsBytes: 0,
+      metricsSha256: hash(Buffer.alloc(0)),
+      compressionType: 0,
+      terminating: false,
+      writeAt: 6001,
+      response: { errorCode: 0, responseAt: 6002 },
+    })
+    a.verify()
+    transcript.records.at(-1).uuid = '11111111-2222-3333-4444-555555555555'
+    expect(() => a.verify()).toThrow('Zero-byte Push without its successful subscription')
+  })
   test.each([
     ['metric', 'Custom metric count differs'],
     ['series', 'Custom total point count differs'],

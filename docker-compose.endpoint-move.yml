@@ -1,0 +1,123 @@
+# 3-node KRaft cluster for the listener-move runner (scripts/e2e/endpointOwnership.js). It is the
+# base cluster with these differences: kafka2's three client listeners take their ports from
+# KAFKA2_PLAINTEXT_PORT, KAFKA2_SSL_PORT and KAFKA2_SASL_SSL_PORT, so the runner can recreate kafka2
+# on other ports while it keeps its node id, host and controller listener; every node keeps its log
+# on the image's /var/lib/kafka/data volume, which Compose carries over when it recreates a
+# container, so a moved node comes back with its data and its quorum state; and the SASL_SSL
+# listeners also take OAUTHBEARER (the unsecured validator of docker-compose.oauthbearer.yml).
+# With ENDPOINT_OWNERSHIP_GSSAPI=1 and COMPOSE_PROFILES=gssapi they also take GSSAPI, with the KDC
+# of docker-compose.kerberos.yml (KDC_IMAGE, KERBEROS_FIXTURE_DIR) started before the brokers.
+x-kafka-common: &kafka-common
+  image: apache/kafka:${KAFKA_VERSION:-4.4.0}
+  stop_grace_period: 60s
+  depends_on:
+    kdc:
+      condition: service_healthy
+      required: false
+  environment: &kafka-env
+    KAFKA_PROCESS_ROLES: 'broker,controller'
+    KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka1:19093,2@kafka2:19093,3@kafka3:19093'
+    KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+    KAFKA_INTER_BROKER_LISTENER_NAME: 'INTERNAL'
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,SSL_HOST:SSL,SASL_SSL_HOST:SASL_SSL'
+    CLUSTER_ID: '9JrAXWqaTk-meTZW2p46oA'
+    KAFKA_LOG_DIRS: '/var/lib/kafka/data'
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    KAFKA_DEFAULT_REPLICATION_FACTOR: '2'
+    KAFKA_NUM_PARTITIONS: '2'
+    KAFKA_DELETE_TOPIC_ENABLE: 'true'
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0'
+    KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS: '500'
+    KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS: '500'
+    KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS: '6000'
+    KAFKA_GROUP_CONSUMER_MIN_SESSION_TIMEOUT_MS: '6000'
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '2'
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '2'
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+    KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: '2'
+    KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: '1'
+    KAFKA_AUTHORIZER_CLASS_NAME: 'org.apache.kafka.metadata.authorizer.StandardAuthorizer'
+    KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'true'
+    KAFKA_SUPER_USERS: 'User:ANONYMOUS'
+    KAFKA_SSL_KEYSTORE_LOCATION: '/etc/kafka/secrets/kafka.server.keystore.jks'
+    KAFKA_SSL_KEYSTORE_PASSWORD: 'testtest'
+    KAFKA_SSL_KEY_PASSWORD: 'testtest'
+    KAFKA_SSL_TRUSTSTORE_LOCATION: '/etc/kafka/secrets/kafka.server.truststore.jks'
+    KAFKA_SSL_TRUSTSTORE_PASSWORD: 'testtest'
+    KAFKA_SASL_ENABLED_MECHANISMS: 'PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER${ENDPOINT_OWNERSHIP_GSSAPI:+,GSSAPI}'
+    # The image maps `_` to `.` and `__` to `_`: listener.name.sasl_ssl_host.<mechanism>.sasl.jaas.config.
+    KAFKA_LISTENER_NAME_SASL__SSL__HOST_OAUTHBEARER_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required unsecuredLoginStringClaim_sub="admin";'
+    KAFKA_SASL_KERBEROS_SERVICE_NAME: 'kafka'
+    KAFKA_LISTENER_NAME_SASL__SSL__HOST_GSSAPI_SASL_JAAS_CONFIG: 'com.sun.security.auth.module.Krb5LoginModule required useKeyTab=true storeKey=true doNotPrompt=true keyTab="/state/kafka.keytab" principal="kafka/localhost@KAFKAJS.TEST";'
+    KAFKA_OPTS: '-Djava.security.auth.login.config=/etc/kafka/secrets/server-jaas.conf -Djava.security.properties=/etc/kafka/dns.security -Djava.security.krb5.conf=/etc/krb5.conf'
+  volumes:
+    - ./testHelpers/certs/kafka.server.keystore.jks:/etc/kafka/secrets/kafka.server.keystore.jks:ro,z
+    - ./testHelpers/certs/kafka.server.truststore.jks:/etc/kafka/secrets/kafka.server.truststore.jks:ro,z
+    - ./testHelpers/kafka/dns.security:/etc/kafka/dns.security:ro,z
+    - ./testHelpers/kafka/server-jaas.conf:/etc/kafka/secrets/server-jaas.conf:ro,z
+    - ./testHelpers/kerberos/krb5.kdc.conf:/etc/krb5.conf:ro
+    # The KDC's keytab directory; without a KDC it is a harmless read-only fixture directory.
+    - ${KERBEROS_FIXTURE_DIR:-./testHelpers/kerberos}:/state:ro
+    - /var/lib/kafka/data
+
+services:
+  kdc:
+    profiles: ['gssapi']
+    image: ${KDC_IMAGE:-gate-kdc:local}
+    pull_policy: never
+    container_name: kafkajs-kdc
+    hostname: kdc
+    labels: ['custom.project=kafkajs', 'custom.service=kdc']
+    ports: ['127.0.0.1:88:88/tcp', '127.0.0.1:88:88/udp']
+    volumes:
+      - ${KERBEROS_FIXTURE_DIR:-./testHelpers/kerberos}:/state
+      - ./testHelpers/kerberos/krb5.kdc.conf:/etc/krb5.conf:ro
+      - ./testHelpers/kerberos/kdc.conf:/var/lib/krb5kdc/kdc.conf:ro
+      - ./testHelpers/kerberos/start-kdc.sh:/fixture/start-kdc.sh:ro
+    environment:
+      KRB5_KDC_PROFILE: /var/lib/krb5kdc/kdc.conf
+    command: ['bash', '/fixture/start-kdc.sh']
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/state/ready']
+      interval: 1s
+      timeout: 1s
+      retries: 60
+
+  kafka1:
+    <<: *kafka-common
+    hostname: kafka1
+    container_name: kafka1
+    labels: ['custom.project=kafkajs', 'custom.service=kafka1']
+    ports: ['9092:9092', '9093:9093', '9094:9094']
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: '1'
+      KAFKA_LISTENERS: 'PLAINTEXT_HOST://0.0.0.0:9092,SSL_HOST://0.0.0.0:9093,SASL_SSL_HOST://0.0.0.0:9094,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:19093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT_HOST://localhost:9092,SSL_HOST://localhost:9093,SASL_SSL_HOST://localhost:9094,INTERNAL://kafka1:29092'
+
+  kafka2:
+    <<: *kafka-common
+    hostname: kafka2
+    container_name: kafka2
+    labels: ['custom.project=kafkajs', 'custom.service=kafka2']
+    ports:
+      - '${KAFKA2_PLAINTEXT_PORT:-9095}:${KAFKA2_PLAINTEXT_PORT:-9095}'
+      - '${KAFKA2_SSL_PORT:-9096}:${KAFKA2_SSL_PORT:-9096}'
+      - '${KAFKA2_SASL_SSL_PORT:-9097}:${KAFKA2_SASL_SSL_PORT:-9097}'
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: '2'
+      KAFKA_LISTENERS: 'PLAINTEXT_HOST://0.0.0.0:${KAFKA2_PLAINTEXT_PORT:-9095},SSL_HOST://0.0.0.0:${KAFKA2_SSL_PORT:-9096},SASL_SSL_HOST://0.0.0.0:${KAFKA2_SASL_SSL_PORT:-9097},INTERNAL://0.0.0.0:29095,CONTROLLER://0.0.0.0:19093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT_HOST://localhost:${KAFKA2_PLAINTEXT_PORT:-9095},SSL_HOST://localhost:${KAFKA2_SSL_PORT:-9096},SASL_SSL_HOST://localhost:${KAFKA2_SASL_SSL_PORT:-9097},INTERNAL://kafka2:29095'
+
+  kafka3:
+    <<: *kafka-common
+    hostname: kafka3
+    container_name: kafka3
+    labels: ['custom.project=kafkajs', 'custom.service=kafka3']
+    ports: ['9098:9098', '9099:9099', '9100:9100']
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: '3'
+      KAFKA_LISTENERS: 'PLAINTEXT_HOST://0.0.0.0:9098,SSL_HOST://0.0.0.0:9099,SASL_SSL_HOST://0.0.0.0:9100,INTERNAL://0.0.0.0:29098,CONTROLLER://0.0.0.0:19093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT_HOST://localhost:9098,SSL_HOST://localhost:9099,SASL_SSL_HOST://localhost:9100,INTERNAL://kafka3:29098'

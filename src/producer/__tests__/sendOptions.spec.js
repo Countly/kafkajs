@@ -1836,6 +1836,32 @@ describe('Producer > send options', () => {
       return { compress, release, finished }
     }
 
+    /**
+     * Parks the first Produce request that carries a record whose value contains `marker` before
+     * it reaches its connection, so it holds no place in any write order until `release()`.
+     * @param {string} marker
+     * @returns {{ entered: () => boolean, release: () => void }}
+     */
+    const parkProduceOf = (marker) => {
+      let release
+      const parked = new Promise((resolve) => {
+        release = resolve
+      })
+      let entered = false
+      const produce = Broker.prototype.produce
+      jest.spyOn(Broker.prototype, 'produce').mockImplementation(function (request) {
+        const carries = request.topicData.some(({ partitions }) =>
+          partitions.some(({ messages }) =>
+            messages.some(({ value }) => String(value).includes(marker))
+          )
+        )
+        if (entered || !carries) return produce.call(this, request)
+        entered = true
+        return parked.then(() => produce.call(this, request))
+      })
+      return { entered: () => entered, release: () => release() }
+    }
+
     const compressed = compression(CompressionTypes.GZIP)()
     const externalActions = ['abort', 'force-close', 'commit', 'graceful close']
 
@@ -2378,24 +2404,23 @@ describe('Producer > send options', () => {
       const firstFlush = rig.producer.flush()
       await waitFor(() => badEntered)
 
-      const originalWaitTurn = PartitionOrder.prototype.waitTurn
-      let orderWaits = 0
-      jest.spyOn(PartitionOrder.prototype, 'waitTurn').mockImplementation(function (entry) {
-        orderWaits += 1
-        return originalWaitTurn.call(this, entry)
-      })
+      // later-c follows good-a in the connection's write order while good-a is being encoded.
+      const produce = jest.spyOn(Broker.prototype, 'produce')
       const laterC = rig.producer.send({
         topic: TOPIC,
         messages: [{ value: 'later-c', partition: 0 }],
       })
       await waitFor(() => debit.mock.calls.length === 3)
       const secondFlush = rig.producer.flush()
-      await waitFor(() => orderWaits === 1)
+      await waitFor(() => produce.mock.calls.length === 1)
       expect(rig.produced()).toEqual([])
 
+      // good-a's request fails unwritten, so later-c is refused at its write and goes again
+      // once good-a, sent again, is written.
       rejectBad(thrown)
       expect(await badB).toBe(thrown)
       await expect(Promise.all([goodA, laterC, firstFlush, secondFlush])).resolves.toBeDefined()
+      expect(produce.mock.calls.map(partitionsOf)).toEqual([[0], [0], [0]])
 
       const p0Batches = rig
         .produced()
@@ -2565,6 +2590,231 @@ describe('Producer > send options', () => {
       } finally {
         releaseFirst()
       }
+    })
+
+    /** @param {object[]} call a `Broker#produce` spy call @returns {number[]} its partitions */
+    const partitionsOf = ([{ topicData }]) =>
+      topicData.flatMap(({ partitions }) => partitions.map(({ partition }) => partition))
+
+    /**
+     * Sends `messages` and hands their batches on with `flush()` once the accumulator holds them.
+     * @param {object[]} messages
+     * @param {number} batches how many batches the accumulator has opened by then
+     * @param {object} [extra] more send fields
+     * @returns {Promise<{ sending: Promise<object[]>, flushed: Promise<void> }>}
+     */
+    const sendAndFlush = async (messages, batches, extra = {}) => {
+      const sending = rig.producer.send({ topic: TOPIC, messages, ...extra })
+      sending.catch(() => {})
+      await waitFor(() => debit.mock.calls.length === batches)
+      return { sending, flushed: rig.producer.flush() }
+    }
+
+    /** @returns {Promise<string[]>} the record values written to partition 0, in write order */
+    const writtenToP0 = async () => {
+      const values = []
+      for (const { partition, batch } of rig.produced().flatMap(({ partitions }) => partitions)) {
+        if (partition !== 0) continue
+        const { records } = await RecordBatchDecoder(new Decoder(batch))
+        values.push(...records.map(({ value }) => String(value)))
+      }
+      return values
+    }
+
+    test('on the plain path a later send queues behind an earlier unwritten batch of its partition held in the same write queue', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const produce = jest.spyOn(Broker.prototype, 'produce')
+      rig = await Rig.start({ idempotent: false, maxInFlightRequests: 1, linger: 60000 })
+      let queueSize = 0
+      rig.producer.on(rig.producer.events.REQUEST_QUEUE_SIZE, ({ payload }) => {
+        queueSize = payload.queueSize
+      })
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+
+      const a = await sendAndFlush([{ value: 'a', partition: 0 }], 1)
+      expect(await hold.executed()).not.toBeNull()
+      const b = await sendAndFlush([{ value: 'b', partition: 0 }], 2)
+      await waitFor(() => queueSize === 1)
+      const c = await sendAndFlush(
+        [
+          { value: 'c', partition: 0 },
+          { value: 'c-sibling', partition: 1 },
+        ],
+        4
+      )
+      await waitFor(() => produce.mock.calls.length === 3)
+
+      // The batch for partition 0 goes with its sibling, queued behind b, not after b's answer.
+      expect([...partitionsOf(produce.mock.calls[2])].sort()).toEqual([0, 1])
+      await waitFor(() => queueSize === 2)
+      expect(produceRequests()).toHaveLength(1)
+
+      hold.deliver()
+      await expect(
+        Promise.all([a, b, c].flatMap(({ sending, flushed }) => [sending, flushed]))
+      ).resolves.toBeDefined()
+      expect(produce).toHaveBeenCalledTimes(3)
+      expect(produceRequests()).toHaveLength(3)
+      expect(await writtenToP0()).toEqual(['a', 'b', 'c'])
+      await expectReleased()
+    })
+
+    test('on the plain path a later send follows an earlier batch of its partition still being encoded, in one request with its sibling', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const held = holdCodec()
+      const produce = jest.spyOn(Broker.prototype, 'produce')
+      rig = await Rig.start({ idempotent: false, linger: 60000 })
+
+      const a = await sendAndFlush([{ value: 'a', partition: 0 }], 1, compressed)
+      await waitFor(() => held.compress.mock.calls.length === 1)
+      const c = await sendAndFlush(
+        [
+          { value: 'c', partition: 0 },
+          { value: 'c-sibling', partition: 1 },
+        ],
+        3
+      )
+
+      // c is encoded first, but its request keeps its place behind a's on the connection.
+      await waitFor(() => produce.mock.calls.length === 2)
+      expect([...partitionsOf(produce.mock.calls[1])].sort()).toEqual([0, 1])
+      for (let i = 0; i < 10; i += 1) await tick()
+      expect(produceRequests()).toHaveLength(0)
+
+      held.release()
+      await expect(
+        Promise.all([a, c].flatMap(({ sending, flushed }) => [sending, flushed]))
+      ).resolves.toBeDefined()
+      expect(produce).toHaveBeenCalledTimes(2)
+      expect(await writtenToP0()).toEqual(['a', 'c'])
+      await expectReleased()
+    })
+
+    test('on the plain path a held batch goes as soon as its predecessor takes its place, while its sibling request is unanswered', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const parked = parkProduceOf('a-parked')
+      const produce = Broker.prototype.produce
+      rig = await Rig.start({ idempotent: false, linger: 60000 })
+
+      const a = await sendAndFlush([{ value: 'a-parked', partition: 0 }], 1)
+      await waitFor(parked.entered)
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+      const c = await sendAndFlush(
+        [
+          { value: 'c', partition: 0 },
+          { value: 'c-sibling', partition: 1 },
+        ],
+        3
+      )
+      await waitFor(() => produce.mock.calls.length === 2)
+      expect(partitionsOf(produce.mock.calls[1])).toEqual([1])
+      expect(await hold.executed()).not.toBeNull()
+
+      // c's partition 0 batch follows a within its round, before the sibling's answer.
+      parked.release()
+      await waitFor(() => produce.mock.calls.length === 3)
+      expect(partitionsOf(produce.mock.calls[2])).toEqual([0])
+
+      hold.deliver()
+      await expect(
+        Promise.all([a, c].flatMap(({ sending, flushed }) => [sending, flushed]))
+      ).resolves.toBeDefined()
+      expect(produce).toHaveBeenCalledTimes(3)
+      expect(await writtenToP0()).toEqual(['a-parked', 'c'])
+      await expectReleased()
+    })
+
+    test('on the plain path a forced close while a batch is held keeps its call charged until its written request ends', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const parked = parkProduceOf('a-parked')
+      const produce = Broker.prototype.produce
+      rig = await Rig.start({ idempotent: false, linger: 60000 })
+      const repay = jest.spyOn(Admission.prototype, 'repay')
+      let openCluster
+      const clusterOpen = new Promise((resolve) => {
+        openCluster = resolve
+      })
+      const disconnect = Cluster.prototype.disconnect
+      jest.spyOn(Cluster.prototype, 'disconnect').mockImplementation(async function (...args) {
+        await clusterOpen
+        return disconnect.apply(this, args)
+      })
+
+      const a = await sendAndFlush([{ value: 'a-parked', partition: 0 }], 1)
+      await waitFor(parked.entered)
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+      const c = await sendAndFlush(
+        [
+          { value: 'c', partition: 0 },
+          { value: 'c-sibling', partition: 1 },
+        ],
+        3
+      )
+      await waitFor(() => produce.mock.calls.length === 2)
+      expect(await hold.executed()).not.toBeNull()
+
+      // c's partition 0 batch is held in the round while its sibling's request is unanswered.
+      const closed = rig.producer.disconnect({ timeout: 0 })
+      await expect(c.sending).rejects.toThrow(KafkaJSProducerClosedError)
+      for (let i = 0; i < 20; i += 1) await tick()
+      expect(repay).not.toHaveBeenCalled()
+
+      openCluster()
+      parked.release()
+      await closed
+      await Promise.allSettled([a.sending, a.flushed, c.flushed])
+      await waitFor(() => repay.mock.calls.length > 0)
+      await expectReleased()
+    })
+
+    test('on the plain path a send queued behind a frame refused at its write is refused unwritten and goes out after it', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      CompressionCodecs[CompressionTypes.GZIP] = () => ({
+        ...gzip,
+        async compress(encoder, ...rest) {
+          const both =
+            encoder.buffer.includes(Buffer.from('big-1')) &&
+            encoder.buffer.includes(Buffer.from('big-2'))
+          return both ? Buffer.alloc(5000) : gzip.compress(encoder, ...rest)
+        },
+      })
+      const produce = jest.spyOn(Broker.prototype, 'produce')
+      rig = await Rig.start({
+        idempotent: false,
+        maxInFlightRequests: 1,
+        linger: 60000,
+        maxRequestSize: 4096,
+      })
+      let queueSize = 0
+      rig.producer.on(rig.producer.events.REQUEST_QUEUE_SIZE, ({ payload }) => {
+        queueSize = payload.queueSize
+      })
+      const hold = rig.cluster.holdReply({ api: 'Produce' })
+
+      const first = await sendAndFlush([{ value: 'first', partition: 1 }], 1)
+      expect(await hold.executed()).not.toBeNull()
+      const big = await sendAndFlush(
+        [
+          { value: 'big-1', partition: 0 },
+          { value: 'big-2', partition: 0 },
+        ],
+        2,
+        compressed
+      )
+      await waitFor(() => queueSize === 1)
+      const after = await sendAndFlush([{ value: 'after', partition: 0 }], 3)
+      await waitFor(() => queueSize === 2)
+      expect(produce).toHaveBeenCalledTimes(3)
+
+      // The too large frame is refused at its write, so the one queued behind it is refused too.
+      hold.deliver()
+      await expect(
+        Promise.all([first, big, after].flatMap(({ sending, flushed }) => [sending, flushed]))
+      ).resolves.toBeDefined()
+      expect(await writtenToP0()).toEqual(['big-1', 'big-2', 'after'])
+      expect(produce.mock.calls.map(partitionsOf)).toEqual([[1], [0], [0], [0], [0], [0]])
+      expect(produceRequests()).toHaveLength(4)
+      await expectReleased()
     })
 
     test('an implicit downgrade preserves partition order behind an unwritten idempotent batch', async () => {
@@ -3296,21 +3546,10 @@ describe('Producer > send options', () => {
     })
 
     test('a plain send waits for a blocked partition after a sibling settles terminally during broker lookup', async () => {
-      let releaseP0
-      let p0Entered = false
-      const p0Parked = new Promise((resolve) => {
-        releaseP0 = resolve
-      })
-      CompressionCodecs[CompressionTypes.GZIP] = () => ({
-        ...gzip,
-        async compress(encoder, ...rest) {
-          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
-            p0Entered = true
-            await p0Parked
-          }
-          return gzip.compress(encoder, ...rest)
-        },
-      })
+      // The predecessor's request waits before its connection: it holds no place in a write
+      // order, so the successor is blocked behind it.
+      const p0Park = parkProduceOf('p0-predecessor')
+      const releaseP0 = p0Park.release
       const nodes = [
         { id: 0, host: 'node0', port: 9092 },
         { id: 1, host: 'node1', port: 9093 },
@@ -3389,10 +3628,9 @@ describe('Producer > send options', () => {
         const older = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: 'p0-predecessor', partition: 0 }],
-          ...compressed,
         })
         older.catch(() => {})
-        await waitFor(() => p0Entered)
+        await waitFor(p0Park.entered)
         expect(rig.produced()).toEqual([])
 
         let groupedSettled = false
@@ -3443,21 +3681,10 @@ describe('Producer > send options', () => {
     test('a plain send waits for a blocked partition after an expired sibling leaves a retryable lookup failure', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
-      let releaseP0
-      let p0Entered = false
-      const p0Parked = new Promise((resolve) => {
-        releaseP0 = resolve
-      })
-      CompressionCodecs[CompressionTypes.GZIP] = () => ({
-        ...gzip,
-        async compress(encoder, ...rest) {
-          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
-            p0Entered = true
-            await p0Parked
-          }
-          return gzip.compress(encoder, ...rest)
-        },
-      })
+      // The predecessor's request waits before its connection: it holds no place in a write
+      // order, so the successor is blocked behind it.
+      const p0Park = parkProduceOf('p0-predecessor')
+      const releaseP0 = p0Park.release
       const nodes = [
         { id: 0, host: 'node0', port: 9092 },
         { id: 1, host: 'node1', port: 9093 },
@@ -3570,10 +3797,9 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
-        await waitFor(() => p0Entered)
+        await waitFor(p0Park.entered)
         expect(rig.produced()).toEqual([])
         await jest.advanceTimersByTimeAsync(500)
 
@@ -3643,21 +3869,10 @@ describe('Producer > send options', () => {
     test('a plain send does not exhaust retries when a retryable lookup failure loses its owner during metadata recovery', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
-      let releaseP0
-      let p0Entered = false
-      const p0Parked = new Promise((resolve) => {
-        releaseP0 = resolve
-      })
-      CompressionCodecs[CompressionTypes.GZIP] = () => ({
-        ...gzip,
-        async compress(encoder, ...rest) {
-          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
-            p0Entered = true
-            await p0Parked
-          }
-          return gzip.compress(encoder, ...rest)
-        },
-      })
+      // The predecessor's request waits before its connection: it holds no place in a write
+      // order, so the successor is blocked behind it.
+      const p0Park = parkProduceOf('p0-predecessor')
+      const releaseP0 = p0Park.release
       const nodes = [
         { id: 0, host: 'node0', port: 9092 },
         { id: 1, host: 'node1', port: 9093 },
@@ -3707,15 +3922,13 @@ describe('Producer > send options', () => {
       let holdRefresh = false
       let refreshEntered = false
       let refreshCount = 0
-      const refreshNodes = []
       let releaseRefresh
       const refreshHeld = new Promise((resolve) => {
         releaseRefresh = resolve
       })
-      cluster.answer('Metadata', (_fields, record) => {
+      cluster.answer('Metadata', () => {
         if (!holdRefresh) return metadataAnswer()
         refreshCount += 1
-        refreshNodes.push(record.node)
         refreshEntered = true
         return refreshHeld.then(() => metadataAnswer())
       })
@@ -3739,18 +3952,6 @@ describe('Producer > send options', () => {
       rig = new Rig(cluster, producer)
       const [clientCluster] = clusterConnect.mock.contexts
       expect(clientCluster).toBeDefined()
-      // Route post-bootstrap metadata refreshes through the idle node 1 while node 0's
-      // connection queue is parked behind p0's codec call.
-      const originalFindConnectedBroker = clientCluster.brokerPool.findConnectedBroker.bind(
-        clientCluster.brokerPool
-      )
-      const findConnectedBrokerSpy = jest
-        .spyOn(clientCluster.brokerPool, 'findConnectedBroker')
-        .mockImplementation((args) =>
-          clientCluster.brokerPool.hasNode('1')
-            ? clientCluster.brokerPool.findBroker({ nodeId: '1', ...args })
-            : originalFindConnectedBroker(args)
-        )
 
       const leaderUnavailable = createErrorFromCode(5)
       let p1LeaderLookups = 0
@@ -3784,10 +3985,9 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
-        await waitFor(() => p0Entered)
+        await waitFor(p0Park.entered)
         expect(rig.produced()).toEqual([])
         await jest.advanceTimersByTimeAsync(900)
 
@@ -3811,7 +4011,6 @@ describe('Producer > send options', () => {
         flushed.catch(() => {})
         await waitFor(() => refreshEntered)
         expect(refreshCount).toBe(1)
-        expect(refreshNodes).toEqual([1])
         expect(p1LeaderLookups).toBeGreaterThanOrEqual(1)
 
         await jest.advanceTimersByTimeAsync(3150)
@@ -3848,7 +4047,6 @@ describe('Producer > send options', () => {
         expect(refreshCount).toBe(1)
         await expectReleased()
       } finally {
-        findConnectedBrokerSpy.mockRestore()
         holdRefresh = false
         releaseRefresh()
         releaseP0()
@@ -3858,21 +4056,10 @@ describe('Producer > send options', () => {
     test('a plain send ignores an expired sibling lookup failure after a routed produce request completes', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
-      let releaseP0
-      let p0Entered = false
-      const p0Parked = new Promise((resolve) => {
-        releaseP0 = resolve
-      })
-      CompressionCodecs[CompressionTypes.GZIP] = () => ({
-        ...gzip,
-        async compress(encoder, ...rest) {
-          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
-            p0Entered = true
-            await p0Parked
-          }
-          return gzip.compress(encoder, ...rest)
-        },
-      })
+      // The predecessor's request waits before its connection: it holds no place in a write
+      // order, so the successor is blocked behind it.
+      const p0Park = parkProduceOf('p0-predecessor')
+      const releaseP0 = p0Park.release
       const nodes = [
         { id: 0, host: 'node0', port: 9092 },
         { id: 1, host: 'node1', port: 9093 },
@@ -4006,10 +4193,9 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
-        await waitFor(() => p0Entered)
+        await waitFor(p0Park.entered)
         expect(rig.produced()).toEqual([])
         await jest.advanceTimersByTimeAsync(500)
 
@@ -4084,21 +4270,10 @@ describe('Producer > send options', () => {
     test('a plain send exhausts retries when a retryable lookup failure still has a live owner after a routed produce request completes', async () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       const p0PredecessorValue = `p0-predecessor-${'x'.repeat(64)}`
-      let releaseP0
-      let p0Entered = false
-      const p0Parked = new Promise((resolve) => {
-        releaseP0 = resolve
-      })
-      CompressionCodecs[CompressionTypes.GZIP] = () => ({
-        ...gzip,
-        async compress(encoder, ...rest) {
-          if (encoder.buffer.includes(Buffer.from('p0-predecessor'))) {
-            p0Entered = true
-            await p0Parked
-          }
-          return gzip.compress(encoder, ...rest)
-        },
-      })
+      // The predecessor's request waits before its connection: it holds no place in a write
+      // order, so the successor is blocked behind it.
+      const p0Park = parkProduceOf('p0-predecessor')
+      const releaseP0 = p0Park.release
       const nodes = [
         { id: 0, host: 'node0', port: 9092 },
         { id: 1, host: 'node1', port: 9093 },
@@ -4226,10 +4401,9 @@ describe('Producer > send options', () => {
         const p0Predecessor = rig.producer.send({
           topic: TOPIC,
           messages: [{ value: p0PredecessorValue, partition: 0 }],
-          ...compressed,
         })
         p0Predecessor.catch(() => {})
-        await waitFor(() => p0Entered)
+        await waitFor(p0Park.entered)
         expect(rig.produced()).toEqual([])
         await jest.advanceTimersByTimeAsync(500)
 

@@ -3983,16 +3983,18 @@ module.exports = class ConsumerGroup {
    * @param {string} topic
    * @param {import('./offsetManager')} manager the manager that asks
    * @param {FetchPreparation} [preparation] the fetch round the resolution belongs to
+   * @param {number} [requestClock] the acquisition clock of an earlier request the context speaks
+   *   for; the current clock by default
    * @returns {{manager: object, guard: Function|null, token: number, assignmentEpoch: number,
    *   requestClock: number, topicId: string|undefined}} an immutable record
    */
-  captureResetContext(topic, manager, preparation) {
+  captureResetContext(topic, manager, preparation, requestClock = this.acquireClock) {
     return {
       manager,
       guard: preparation?.guard ?? null,
       token: preparation?.ownershipToken ?? this.ownership.token(),
       assignmentEpoch: preparation?.assignmentEpoch ?? this.assignmentEpoch,
-      requestClock: this.acquireClock,
+      requestClock,
       topicId: this.cluster.topicId(topic),
     }
   }
@@ -5149,17 +5151,22 @@ module.exports = class ConsumerGroup {
    * was not sought, reset, acquired again or recreated since the request. Otherwise the entry
    * returns to unvalidated, so the next round asks again, and nothing else changes.
    *
-   * When it applies, the effect is installed first: a known divergence moves the position to it
-   * with the epoch the leader answered (`OffsetManager#seekLocally`); an unknown one drops the
+   * When it applies, the effect is installed first. Under `none` the partition halts with its
+   * position left in place, or stays halted when it already was, whether or not the divergence
+   * point is known, as the Java consumer raises `LogTruncationException`; the halt's error carries
+   * the position and the divergence point. Otherwise a known divergence moves the position to it
+   * with the epoch the leader answered (`OffsetManager#seekLocally`), and an unknown one drops the
    * position for a local reset that the next resolution resolves by the topic's policy, ignoring
-   * the committed offset (`OffsetManager#resetLocally`); under `none` the partition halts, or stays
-   * halted when it already was. Then the partition is validated against the requested leader epoch
-   * and, when something changed, stamped as sought (`markSought`), which fences every batch
-   * fetched, offset resolved and commit selected before it. Only then do the halt event (for a new
-   * halt), the warning and `LOG_TRUNCATION` run, so a listener sees the
-   * new position with its fence, and a seek it makes replaces the effect. Nothing is announced
+   * the committed offset (`OffsetManager#resetLocally`). Then the partition is validated against
+   * the requested leader epoch and, when something changed, stamped as sought (`markSought`), which
+   * fences every batch fetched, offset resolved and commit selected before it. Only then do the
+   * halt event (for a new halt), the warning and `LOG_TRUNCATION` run, so a listener sees the new
+   * position or halt with its fence, and a seek it makes replaces the effect. Nothing is announced
    * when the assignment was withheld since this call began, also by user code it ran (the log
    * sink, a halt listener).
+   *
+   * Without a preparation a halt is judged against the membership and assignment current at the
+   * call, and against the request's acquisition clock.
    *
    * @private
    * @param {string} topic
@@ -5174,19 +5181,23 @@ module.exports = class ConsumerGroup {
     const { partition, entry, currentLeaderEpoch, generation, requestClock } = attempt
     const { withholdSeq } = this.ownership
     const manager = preparation?.manager ?? this.offsetManager
+    const { divergingOffset } = outcome
     const halt =
-      outcome.action === 'reset' && this.topicConfigurations[topic]?.resetPolicy?.kind === 'none'
+      this.topicConfigurations[topic]?.resetPolicy?.kind === 'none'
         ? {
             offset,
             reason: 'offset-out-of-range',
-            error: new KafkaJSNoOffsetError('Log truncated at an unknown point; seek to resume', {
-              topic,
-              partition,
-              reason: 'offset-out-of-range',
-            }),
+            error: new KafkaJSNoOffsetError(
+              divergingOffset === null
+                ? `Log truncated at an unknown point before offset ${offset}; seek to resume`
+                : `Log truncated at offset ${divergingOffset}, before offset ${offset}; seek to resume`,
+              { topic, partition, reason: 'offset-out-of-range', offset, divergingOffset }
+            ),
           }
         : null
-    const context = halt && preparation ? this.fetchedResetContext(preparation, requestClock) : null
+    const context = halt
+      ? this.captureResetContext(topic, manager, preparation, requestClock)
+      : null
 
     if (
       preparation?.guard() ||
@@ -5203,8 +5214,9 @@ module.exports = class ConsumerGroup {
     // With a current context, a halt is refused only when the partition is already halted: that
     // halt is the effect, so nothing is installed or reported again.
     const changed = halt ? this.acceptHalt(topic, partition, halt, context) : true
-    if (outcome.action === 'truncated') {
-      manager.seekLocally(topic, partition, outcome.divergingOffset, outcome.leaderEpoch)
+    // Under none the halt is the whole effect: the position stays where the leader refused it.
+    if (!halt && outcome.action === 'truncated') {
+      manager.seekLocally(topic, partition, divergingOffset, outcome.leaderEpoch)
     } else if (!halt) {
       manager.resetLocally(topic, partition)
     }
@@ -5212,13 +5224,21 @@ module.exports = class ConsumerGroup {
     if (changed) this.markSought(topic, partition)
 
     if (halt && changed) this.reportHalt(topic, partition, halt)
-    if (outcome.action === 'truncated') {
+    if (halt) {
+      this.logger.warn('Log truncation detected, halting the partition under the none policy', {
+        groupId: this.groupId,
+        topic,
+        partition,
+        offset,
+        divergingOffset,
+      })
+    } else if (outcome.action === 'truncated') {
       this.logger.warn('Log truncation detected, rewinding the partition to the divergence point', {
         groupId: this.groupId,
         topic,
         partition,
         offset,
-        divergingOffset: outcome.divergingOffset,
+        divergingOffset,
       })
     } else {
       this.logger.warn('Log truncation detected but the divergence point is unknown, resetting', {
@@ -5234,7 +5254,7 @@ module.exports = class ConsumerGroup {
       topic,
       partition,
       offset,
-      divergingOffset: outcome.divergingOffset,
+      divergingOffset,
       leaderEpoch: outcome.leaderEpoch,
     })
     return true

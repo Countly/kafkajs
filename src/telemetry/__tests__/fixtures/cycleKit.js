@@ -819,7 +819,9 @@ class NativeResultFamily {
 
   /**
    * Runs one public close with an immediate reopen, waits until the replacement's Get is answered
-   * and the machine is idle, then runs one ordinary foreground action and journals the row.
+   * and the machine is idle, then runs one ordinary foreground action, waits until the machine is
+   * idle again (that action's Metadata moves telemetry off the bootstrap address, and telemetry
+   * reopens its socket on the listed broker the action connects) and journals the row.
    * @param {number} index attempt number
    * @param {{defer?: boolean}} [options] `defer` delays the reconnect by one await, as a control
    * @returns {Promise<object>} the journaled row
@@ -836,6 +838,7 @@ class NativeResultFamily {
         round.wire.tally('GetTelemetrySubscriptions', 'answered') > gets && !round.machine.running
     )
     const identity = await round.wait(() => foreground.act(index), 30000)
+    await round.until(() => !round.machine.running)
     const row = await this.ledger.record(index, identity, { reopen, floor })
     assert.deepEqual(this.held(), [], 'the held shell stayed occupied')
     return row

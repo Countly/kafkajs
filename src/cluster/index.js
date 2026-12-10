@@ -459,6 +459,11 @@ module.exports = class Cluster {
        *   any application connection; see `BrokerPool#telemetryCandidates`
        */
       candidates: () => source.telemetryCandidates(),
+      /**
+       * @param {object} candidate an advertisement `candidates` returned
+       * @returns {boolean} whether Metadata still advertises it; see `BrokerPool#telemetryAdvertised`
+       */
+      isAdvertised: (candidate) => source.telemetryAdvertised(candidate),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
         source.telemetryAdvertisementListener = listener ? () => sharedSetup(listener) : null
@@ -925,10 +930,16 @@ module.exports = class Cluster {
       delay: (ms) => naps.delay(ms),
     }
     const discover = async () => {
+      const disconnects = this.brokerPool.disconnects
       await this.brokerPool.awaitBootstrapReady({ guard: refusal })
       return createRetry(this.retryOptions)(
         (bail, retryCount, retryTime) =>
-          this.brokerPool.discoverOnce(bail, { guard: refusal, retryCount, retryTime }),
+          this.brokerPool.discoverOnce(bail, {
+            guard: refusal,
+            retryCount,
+            retryTime,
+            disconnects,
+          }),
         scope
       )
     }
@@ -1046,6 +1057,7 @@ module.exports = class Cluster {
    *   budget is spent
    */
   async stageMetadata({ topics, guard }) {
+    const disconnects = this.brokerPool.disconnects
     await this.brokerPool.awaitBootstrapReady({ guard })
     return this.retrier(async (bail) => {
       const before = guard?.()
@@ -1055,7 +1067,7 @@ module.exports = class Cluster {
         // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
           Object.values(this.brokerPool.brokers).find((candidate) => candidate.isConnected()) ||
-          (await this.brokerPool.discoverOnce(bail, { guard }))
+          (await this.brokerPool.discoverOnce(bail, { guard, disconnects }))
         if (!broker) return undefined
 
         const brokerGuard = guard && (() => guard())

@@ -663,7 +663,7 @@ module.exports = class RequestQueue extends EventEmitter {
    *
    * @private
    * @param {SocketRequest[]} requests detached entries to reject in order
-   * @param {Error} error rejection reason
+   * @param {Error|(() => Error)} error rejection reason, or a factory that gives each entry its own
    * @returns {void}
    */
   settleDetachedRequests(requests, error) {
@@ -675,7 +675,7 @@ module.exports = class RequestQueue extends EventEmitter {
     try {
       for (const socketRequest of requests) {
         try {
-          socketRequest.rejected(error)
+          socketRequest.rejected(typeof error === 'function' ? error() : error)
         } catch (callbackError) {
           this.reportObserverFailure(callbackError)
         } finally {
@@ -756,6 +756,30 @@ module.exports = class RequestQueue extends EventEmitter {
     this.settleDetachedRequests(matched, error)
     this.emitQueueState()
     return matched.length
+  }
+
+  /**
+   * Detaches and rejects every pending (not yet written) request, whatever its owner, as
+   * `revokePending` does for one owner, each with its own error; in-flight requests keep their
+   * reply and deadline.
+   * @public
+   * @param {() => Error} createError builds one unwritten request's rejection reason (required)
+   * @returns {number} number of pending requests detached and rejected
+   * @throws {KafkaJSInvariantViolation} when `createError` is not a function
+   */
+  revokeAllPending(createError) {
+    if (typeof createError !== 'function') {
+      throw new KafkaJSInvariantViolation('revokeAllPending requires an error factory')
+    }
+    if (this.pending.length === 0) {
+      return 0
+    }
+
+    const detached = this.pending
+    this.pending = []
+    this.settleDetachedRequests(detached, createError)
+    this.emitQueueState()
+    return detached.length
   }
 
   /**

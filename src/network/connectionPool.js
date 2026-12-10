@@ -182,15 +182,21 @@ module.exports = class ConnectionPool {
   }
 
   /**
-   * Marks this pool as replaced. From now on it opens no connection and sends nothing: a caller
-   * that held a reference across an await gets a retriable connection error and looks the broker
-   * up again. It stays retired; the connections it holds are closed by `destroy()`.
+   * Marks this pool as replaced. From now on it opens no connection and writes nothing new: a
+   * request still queued unwritten on one of its connections, or reaching one later, is rejected
+   * with the retriable connection error a caller holding a reference gets, so it looks the broker
+   * up again. Requests already written keep their reply and deadline. It stays retired; the
+   * connections it holds are closed by `destroy()`.
    * @public
    * @returns {void}
    */
   retire() {
     this.retired = true
-    this.map((connection) => connection.cancelSetup())
+    const refusal = () => this.replacedError()
+    for (const connection of this.pool) {
+      connection.cancelSetup()
+      connection.revokeAdmission(refusal)
+    }
   }
 
   /**
@@ -199,10 +205,18 @@ module.exports = class ConnectionPool {
    */
   throwIfRetired() {
     if (this.retired) {
-      throw new KafkaJSConnectionError('This broker connection was replaced', {
-        broker: this.brokerAddress,
-      })
+      throw this.replacedError()
     }
+  }
+
+  /**
+   * @private
+   * @returns {KafkaJSConnectionError} the retriable refusal of a request on this retired pool
+   */
+  replacedError() {
+    return new KafkaJSConnectionError('This broker connection was replaced', {
+      broker: this.brokerAddress,
+    })
   }
 
   /**
