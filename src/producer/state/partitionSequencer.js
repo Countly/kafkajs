@@ -193,6 +193,8 @@ const restartedSinceSent = (entry) =>
 class PartitionSequencer {
   #logger
   #incarnation = 0
+  /** Partition entries created since the last `reclaim()` or `resetAll()`. */
+  #created = 0
   #maxInFlightPerPartition
   /** @type {Map<string, Map<number, PartitionEntry>>} */
   #topics = new Map()
@@ -682,6 +684,54 @@ class PartitionSequencer {
 
     this.#topics = kept
     this.#unresolved.clear()
+    this.#created = 0
+  }
+
+  /**
+   * Forgets the partitions that hold nothing, once the caller has moved the producer id or epoch:
+   * a partition with nothing queued, nothing in flight and no unresolved sequence is deleted, and
+   * its next batch numbers from 0 under the new pair. Every other partition is kept and marked
+   * stale by the `markAllStale` rule, so one with batches in flight numbers nothing new until they
+   * have settled under their old pair. A partition with an unresolved sequence is never deleted.
+   * Resets the count `entriesCreated()` reads.
+   * @returns {{ before: number, after: number }} the partition entries held before and after
+   */
+  reclaim() {
+    let before = 0
+    let after = 0
+    for (const [topic, partitions] of this.#topics) {
+      for (const entry of partitions.values()) {
+        before += 1
+        if (
+          entry.inFlight.length === 0 &&
+          entry.queued.size === 0 &&
+          entry.unresolvedNextSequence === null
+        ) {
+          partitions.delete(entry.partition)
+          continue
+        }
+
+        after += 1
+        if (!restartedSinceSent(entry)) {
+          entry.stale = true
+        }
+      }
+      if (partitions.size === 0) {
+        this.#topics.delete(topic)
+      }
+    }
+
+    this.#created = 0
+    return { before, after }
+  }
+
+  /**
+   * How many partition entries were created since the last `reclaim()` or `resetAll()`, a
+   * partition dropped and written again counting once more: what the sequence state grew by.
+   * @returns {number}
+   */
+  entriesCreated() {
+    return this.#created
   }
 
   /**
@@ -989,6 +1039,7 @@ class PartitionSequencer {
     if (entry === undefined) {
       entry = createEntry(topic, id, ++this.#incarnation)
       partitions.set(id, entry)
+      this.#created += 1
     }
 
     return entry

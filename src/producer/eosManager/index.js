@@ -691,6 +691,34 @@ const createEosManager = ({
   }
 
   /**
+   * Re-initializes a transaction-version-1 producer whose sequence state passed the reclaim
+   * threshold, before its next transaction: one InitProducerId bumps the epoch and every
+   * partition's sequences restart. A failure is logged and tried again at the next begin; it
+   * rejects only when it made the producer fatal.
+   * @param {import('../generation')} [generation] the lifecycle the caller captured
+   * @returns {Promise<void>}
+   * @throws {Error} the re-initialization's error, when it armed `FATAL_ERROR`
+   */
+  const reclaimIfDue = async (generation) => {
+    if (!stateManager.reclaimDue()) {
+      return
+    }
+
+    try {
+      await bumping(generation, () => stateManager.reinitialize())
+    } catch (error) {
+      generation?.check()
+      if (stateManager.state() === STATES.FATAL_ERROR) {
+        throw error
+      }
+      logger.warn(
+        'Could not re-initialize the producer id to forget the sequences of idle partitions; the next transaction tries again',
+        { error: error.message }
+      )
+    }
+  }
+
+  /**
    * An abort whose outcome is unknown - its EndTxn failed, or a close cut it short - and whose
    * EndTxn is sent again before the next transaction: its transaction version, and whether the
    * transaction was confirmed to have started; null when none is owed. Kept until the coordinator
@@ -981,9 +1009,11 @@ const createEosManager = ({
      * sent again first (`resendAbortOwed`). When the version moved from 1 to 2, or an epoch bump
      * is still owed, the producer id is then re-initialized (KIP-360). A failure of either rejects
      * the call, leaves the producer `READY` - `FATAL_ERROR` when it was fatal - and keeps what was
-     * owed for the next call. A lookup that fails retriably, a connection reset above all, is
-     * retried under the producer's `retry` settings; one that is not retriable, or whose retries
-     * ran out, rejects the call the same way.
+     * owed for the next call. Under version 1 a producer whose sequence state passed the reclaim
+     * threshold is re-initialized too (`reclaimIfDue`); that failure only rejects when fatal. A
+     * lookup that fails retriably, a connection reset above all, is retried under the producer's
+     * `retry` settings; one that is not retriable, or whose retries ran out, rejects the call the
+     * same way.
      * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense
      * @returns {Promise<void>}
      * @throws {import('../../errors').KafkaJSNonRetriableError} outside `READY`, or on a producer
@@ -1018,6 +1048,8 @@ const createEosManager = ({
         generation?.check()
       }
       await bumpIfOwed(generation)
+      generation?.check()
+      await reclaimIfDue(generation)
       generation?.check()
       stateManager.transitionTo(STATES.IN_TRANSACTION)
     },

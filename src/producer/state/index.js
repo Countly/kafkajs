@@ -39,6 +39,13 @@ const UNACKED_MESSAGES =
 /** Returned by `ensureProducerId()` while a producer id is held; never rejects. */
 const HELD = Promise.resolve()
 
+/**
+ * The fewest partition entries the sequencer creates before the producer reclaims them, a few MB
+ * of sequence state. Fixed, not an option: the reclaim keeps memory bounded by the partitions in
+ * use, and a larger floor only delays it.
+ */
+const RECLAIM_FLOOR = 10000
+
 const ignore = () => {}
 
 /**
@@ -95,6 +102,8 @@ class ProducerStateManager {
   #transaction
   #version
   #offsets
+  /** Entries the sequencer may create before the next reclaim. */
+  #reclaimAt = RECLAIM_FLOOR
 
   /**
    * @param {object} options
@@ -411,10 +420,12 @@ class ProducerStateManager {
 
   /**
    * The batches that may go to `broker` now, numbered and stamped. Settles any unresolved
-   * sequence first, and drains nothing while an error state is armed or no producer id is held.
-   * While armed it also rejects every batch still queued with the armed error, a re-send the
-   * caller requeued after the response that armed included; Java's sender likewise aborts
-   * undrained batches on every pass while an error is armed.
+   * sequence first, then reclaims the sequence state of an idempotent-only producer when it is
+   * due, and drains nothing while an error state is armed or no producer id is held - a reclaim
+   * at the epoch ceiling gives the producer id up. While armed it also rejects every batch still
+   * queued with the armed error, a re-send the caller requeued after the response that armed
+   * included; Java's sender likewise aborts undrained batches on every pass while an error is
+   * armed.
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java
    * @param {{ nodeId: number|string }} broker
    * @param {LeaderMap} leaders
@@ -428,6 +439,7 @@ class ProducerStateManager {
       this.sequencer.abortQueued(this.transaction.armedError())
       return []
     }
+    this.#reclaimIfDue()
 
     return this.sequencer.drain(broker.nodeId, leaders, {
       now: Date.now(),
@@ -743,6 +755,60 @@ class ProducerStateManager {
     } else {
       this.sequencer.resetAll()
     }
+  }
+
+  /**
+   * Whether a transaction-version-1 producer should re-initialize before its next transaction to
+   * bound its sequence state: more partition entries were created since its last reset than the
+   * reclaim threshold, and nothing is in flight. Under version 1 the epoch moves only through
+   * InitProducerId, so `reinitialize()`, which resets every partition, is its reclaim.
+   * @returns {boolean}
+   */
+  reclaimDue() {
+    return (
+      this.#transactional &&
+      this.version.current() === 1 &&
+      this.sequencer.entriesCreated() > this.#reclaimAt &&
+      !this.sequencer.hasInFlight()
+    )
+  }
+
+  /**
+   * Bounds an idempotent-only producer's sequence state. Once more partition entries were created
+   * since the last reclaim than the larger of `RECLAIM_FLOOR` and the entries that reclaim kept,
+   * it bumps the epoch locally, as after a sequence error, and forgets the partitions that hold
+   * nothing; the others restart at 0 once their batches in flight have settled. At the int16
+   * ceiling the bump gives up the producer id and acquires a new one. Nothing happens for a
+   * transactional producer, without a producer id, while one is being acquired, or when the bump
+   * moved nothing: no partition is forgotten under the epoch it was numbered in.
+   * @returns {void}
+   */
+  #reclaimIfDue() {
+    if (this.#transactional || this.sequencer.entriesCreated() <= this.#reclaimAt) {
+      return
+    }
+    if (!this.#identity.isValid() || this.#acquisition !== null || this.#recovery !== null) {
+      return
+    }
+
+    const { producerId, producerEpoch } = this.#identity
+    this.#identity.bumpEpoch()
+    if (
+      this.#identity.producerId === producerId &&
+      this.#identity.producerEpoch === producerEpoch
+    ) {
+      return
+    }
+
+    const { before, after } = this.sequencer.reclaim()
+    this.#reclaimAt = Math.max(RECLAIM_FLOOR, after)
+    this.#logger.info('Producer epoch bumped to forget the sequences of idle partitions', {
+      entriesBefore: before,
+      entriesAfter: after,
+      producerId,
+      producerEpoch,
+      newProducerEpoch: this.#identity.producerEpoch,
+    })
   }
 
   /**

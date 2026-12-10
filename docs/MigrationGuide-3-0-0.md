@@ -169,6 +169,16 @@ notice and what, if anything, to do.
   (about 30 µs on a 1.5 ms send) than with `idempotent: false`, which removes that cost and gives
   up the protection against duplicates and reordering on retry.
 
+- **An idempotent producer's sequence state is bounded.** After more than 10000 new partition
+  entries since its last reclaim (or more than that reclaim kept, if larger), the producer bumps
+  its epoch locally and forgets the partitions that hold nothing; a busy partition finishes its
+  batches in flight under the old epoch, then restarts at sequence 0. The producer epoch you see
+  in logs and broker state therefore moves without an error. A transactional producer on transaction version 1 re-initializes its producer id at
+  `transaction()` start when over the same threshold (one extra InitProducerId; a failure is
+  logged and retried at the next start). kafkajs 2.2.4 kept the sequence of every partition an
+  idempotent producer ever wrote. *What to do:* nothing; monitoring that alerts on an epoch change
+  of an idempotent producer should expect one reclaim per 10000 new partitions.
+
 - **`idempotent: true` plus `acks` 0 or 1 still throws, with a new class.** The error is now
   `KafkaJSInvalidConfigurationError`, still a `KafkaJSNonRetriableError`, with the same message.
   *What to do:* catch blocks keying on `KafkaJSNonRetriableError` are unaffected; the new class is
