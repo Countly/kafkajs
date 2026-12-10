@@ -2142,11 +2142,12 @@ class PublicTelemetryRound {
    * Reads Metadata, which closes the bootstrap connection, and connects the ordinary broker it
    * names, as a producer's first send or an admin's next request does. Telemetry leaves its own
    * socket to the bootstrap address on that answer, so a machine that has not opened one yet opens
-   * it on the listed broker instead.
+   * it on the listed broker instead. It reads the broker list through the broker pool, because the
+   * cluster's own refresh sends nothing for a producer that has no target topic yet.
    * @returns {Promise<void>}
    */
   async connectListedBroker() {
-    await this.cluster.refreshMetadata()
+    await this.cluster.brokerPool.refreshMetadata([])
     await this.cluster.findConnectedBroker()
   }
 
