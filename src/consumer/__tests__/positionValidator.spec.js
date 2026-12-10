@@ -598,5 +598,34 @@ describe('Consumer > PositionValidator', () => {
       expect(validator.isAwaitingWith(TOPIC, 0, second)).toBe(false)
       expect(validator.isAwaitingWith(TOPIC, 0, validator.entryOf(TOPIC, 0))).toBe(false)
     })
+
+    it('revision advances once each time an admitting entry stops admitting, and for nothing else', () => {
+      const validator = create()
+      const revisionAfter = (change) => {
+        const before = validator.revision
+        change()
+        return validator.revision - before
+      }
+
+      expect(revisionAfter(() => validator.markValidated(TOPIC, 0, 5))).toBe(0)
+      expect(revisionAfter(() => validator.markValidated(TOPIC, 0, 5))).toBe(1)
+      expect(
+        revisionAfter(() =>
+          validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 6 })
+        )
+      ).toBe(1)
+      // Replacing or dropping an entry that does not admit (a pending one) changes nothing.
+      expect(revisionAfter(() => validator.revoke(TOPIC, 0))).toBe(0)
+      expect(revisionAfter(() => validator.revoke(TOPIC, 0))).toBe(0)
+
+      validator.markValidated(TOPIC, 0, 5)
+      validator.markValidated(TOPIC, 1, 5)
+      expect(revisionAfter(() => validator.revoke(TOPIC, 1))).toBe(1)
+      expect(revisionAfter(() => validator.forgetTopic(TOPIC, [0]))).toBe(1)
+
+      validator.markValidated(TOPIC, 0, 5)
+      validator.markValidated(TOPIC, 1, 5)
+      expect(revisionAfter(() => validator.clear())).toBe(2)
+    })
   })
 })

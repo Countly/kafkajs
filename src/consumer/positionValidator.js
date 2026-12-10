@@ -33,7 +33,9 @@ const UNKNOWN_EPOCH = -1
  * does synchronously. The consumer group calls `revoke()` from the metadata cache's notification of
  * each change of the partition's leader or leader epoch, so a leader that moved away and back to
  * the same epoch ends the entry too. A holder of the entry answers "may this data still be used"
- * with one field read.
+ * with one field read. `revision` advances each time an admitting entry stops admitting, so a
+ * holder of many entries that saw them all admit at one revision knows they still do while the
+ * revision is unchanged, without reading any of them.
  *
  * Every mutation is idempotent per key and last-writer-wins: fetchers run one per node and a
  * partition normally belongs to one of them per round, but that is best-effort rather than an
@@ -52,6 +54,20 @@ module.exports = class PositionValidator {
     this.entries = new Map()
     this.assignmentGeneration = 0
     this.disabled = false
+    /** @type {number} advances each time an admitting entry stops admitting */
+    this.revision = 0
+  }
+
+  /**
+   * Ends the admission of an entry that is being replaced or dropped, advancing `revision` when it
+   * admitted.
+   * @param {{admitted: boolean}} entry
+   * @returns {void}
+   */
+  #end(entry) {
+    if (!entry.admitted) return
+    entry.admitted = false
+    this.revision++
   }
 
   /**
@@ -62,7 +78,7 @@ module.exports = class PositionValidator {
    */
   #put(key, next) {
     const previous = this.entries.get(key)
-    if (previous !== undefined) previous.admitted = false
+    if (previous !== undefined) this.#end(previous)
     this.entries.set(key, next)
   }
 
@@ -74,7 +90,7 @@ module.exports = class PositionValidator {
   #drop(key) {
     const previous = this.entries.get(key)
     if (previous === undefined) return
-    previous.admitted = false
+    this.#end(previous)
     this.entries.delete(key)
   }
 
@@ -409,7 +425,7 @@ module.exports = class PositionValidator {
    * @returns {void}
    */
   clear() {
-    for (const entry of this.entries.values()) entry.admitted = false
+    for (const entry of this.entries.values()) this.#end(entry)
     this.entries.clear()
     this.disabled = false
     this.assignmentGeneration++

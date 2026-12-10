@@ -839,4 +839,115 @@ describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was ad
     expect(h.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
     expect(h.metadataCache.partitionListeners.size).toBe(0)
   })
+
+  /** A Metadata image of TOPIC partitions 0 and 1, both led by NODE_ID, at these epochs. */
+  const twoPartitionImage = (epoch0, epoch1) => ({
+    brokers: [{ nodeId: NODE_ID, host: `kafka${NODE_ID}`, port: 9092 }],
+    topicMetadata: [
+      {
+        topic: TOPIC,
+        topicId: TOPIC_ID,
+        partitionMetadata: [
+          { partitionId: 0, leader: NODE_ID, leaderEpoch: epoch0, offlineReplicas: [] },
+          { partitionId: 1, leader: NODE_ID, leaderEpoch: epoch1, offlineReplicas: [] },
+        ],
+      },
+    ],
+  })
+
+  /** @param {object} frame a decoded Fetch frame @returns {number[][]} [partition, epoch] pairs */
+  const sentPairs = (frame) =>
+    frame.topics
+      .flatMap(({ partitions }) => partitions)
+      .map(({ partition, currentLeaderEpoch }) => [partition, currentLeaderEpoch])
+      .sort((a, b) => a[0] - b[0])
+
+  /**
+   * Starts a round with the node's broker lookup held, so the request is built and waits before
+   * its frame exists; moves partition 1 to epoch 6 while it waits, then lets it go.
+   * @param {object} h the harness
+   * @returns {Promise<import('../batch')[]>} the round
+   */
+  const roundWithPartitionOneMovedBeforeTheWrite = async (h) => {
+    const lookups = h.findBrokerCalls.length
+    const frames = h.fetchFrames().length
+    const release = h.holdBrokerLookup(NODE_ID)
+    const round = h.group.fetch(NODE_ID)
+    await until(() => h.findBrokerCalls.length === lookups + 1)
+    const lapsing = h.group.positionValidator.entryOf(TOPIC, 1)
+    expect(lapsing.admitted).toBe(true)
+
+    h.metadataCache.update(twoPartitionImage(5, 6))
+    expect(lapsing.admitted).toBe(false)
+    expect(h.fetchFrames()).toHaveLength(frames)
+    release()
+    return round
+  }
+
+  it('a partition whose leader epoch moves after the request was built and before its frame is written is left out of that frame; the round still fetches the partition that kept its admission', async () => {
+    const h = await createFetchGroup({ partitions: [0, 1], liveRouting: true })
+    h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+
+    const batches = await roundWithPartitionOneMovedBeforeTheWrite(h)
+
+    expect(h.fetchFrames().map(sentPairs)).toEqual([[[0, 5]]])
+    expect(batches.map(({ partition }) => partition)).toEqual([0])
+
+    h.setResponse(
+      fetchResponse([
+        { partition: 0, errorCode: 0 },
+        { partition: 1, errorCode: 0, records: true },
+      ])
+    )
+    const next = await h.group.fetch(NODE_ID)
+
+    expect(sentPairs(h.fetchFrames()[1])).toEqual([
+      [0, 5],
+      [1, 6],
+    ])
+    expect(next.find(({ partition }) => partition === 1).messages.length).toBeGreaterThan(0)
+  })
+
+  it('with a Fetch session, a partition whose leader epoch moves before the frame is written is forgotten in that incremental frame instead of staying in the session at its old epoch, and is added back at the new epoch', async () => {
+    const h = await createFetchGroup({ partitions: [0, 1], liveRouting: true, fetchSessions: true })
+    const shape = (frame) => ({
+      sessionId: frame.sessionId,
+      sessionEpoch: frame.sessionEpoch,
+      sent: sentPairs(frame),
+      forgotten: frame.forgottenTopics.flatMap(({ partitions }) => partitions),
+    })
+    h.setResponse(
+      fetchResponse(
+        [
+          { partition: 0, errorCode: 0 },
+          { partition: 1, errorCode: 0 },
+        ],
+        { sessionId: 7 }
+      )
+    )
+    await h.group.fetch(NODE_ID)
+
+    h.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }], { sessionId: 7 }))
+    const batches = await roundWithPartitionOneMovedBeforeTheWrite(h)
+
+    expect(batches.map(({ partition }) => partition)).toEqual([0])
+
+    h.setResponse(fetchResponse([{ partition: 1, errorCode: 0, records: true }], { sessionId: 7 }))
+    const next = await h.group.fetch(NODE_ID)
+
+    expect(h.fetchFrames().map(shape)).toEqual([
+      {
+        sessionId: 0,
+        sessionEpoch: 0,
+        sent: [
+          [0, 5],
+          [1, 5],
+        ],
+        forgotten: [],
+      },
+      { sessionId: 7, sessionEpoch: 1, sent: [], forgotten: [1] },
+      { sessionId: 7, sessionEpoch: 2, sent: [[1, 6]], forgotten: [] },
+    ])
+    expect(next.map(({ partition }) => partition)).toEqual([1])
+  })
 })

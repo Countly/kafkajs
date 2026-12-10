@@ -852,6 +852,47 @@ module.exports = class ConsumerGroup {
   }
 
   /**
+   * Checks a request against the admission rule at the moment its frame is about to be written,
+   * including the partitions a Fetch session carries without sending them: one field read per
+   * entry.
+   * @private
+   * @param {{topic: string, partitions: {partition: number, admittedUnder: {admitted: boolean}}[]}[]}
+   *   requests the request's full desired entries
+   * @returns {KafkaJSError|null} a retriable refusal naming the first partition no longer admitted
+   *   under the entry it was built with, so the frame is not written; null otherwise
+   */
+  lapsedAdmission(requests) {
+    for (const { topic, partitions } of requests) {
+      for (const { partition, admittedUnder } of partitions) {
+        if (!admittedUnder.admitted) {
+          return new KafkaJSError(
+            `Fetch not sent: ${topic} partition ${partition} changed leader or validation after the request was built`,
+            { retriable: true }
+          )
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * The request entries still admitted, after a frame was refused at its write: the others are
+   * left out of this round and validated again in the next.
+   * @private
+   * @param {{topic: string, partitions: {admittedUnder: {admitted: boolean}}[]}[]} requests
+   * @returns {{topic: string, partitions: object[]}[]} a new list; a topic left with nothing is
+   *   absent
+   */
+  stillAdmitted(requests) {
+    const kept = []
+    for (const { topic, partitions } of requests) {
+      const admitted = partitions.filter(({ admittedUnder }) => admittedUnder.admitted)
+      if (admitted.length !== 0) kept.push({ topic, partitions: admitted })
+    }
+    return kept
+  }
+
+  /**
    * The fetch authority: the one fence every Fetch captures at entry and checks wherever it would
    * otherwise check the run's fence. Owned by `GroupOwnership`: it closes with its run or at a
    * withhold, and only the next usable install opens another.
@@ -3019,6 +3060,8 @@ module.exports = class ConsumerGroup {
       prepared.check()
       const { assignmentEpoch } = prepared
       requestClock = this.acquireClock
+      // Every request entry is built under an entry that admits at this revision.
+      let verifiedAt = this.positionValidator.revision
       const resolved = this.resolveTopicIds(this.buildFetchRequests(prepared.parts))
       const { requests, missing } = resolved
       if (missing) {
@@ -3060,61 +3103,92 @@ module.exports = class ConsumerGroup {
       const broker = await authority.wait(this.cluster.findBroker({ nodeId, fence: authority }))
       prepared.check()
 
-      let tracked = null
+      let usesTopicIds = null
       if (registry) {
         const version = this.negotiatedFetchVersion(broker, maxVersion)
         if (version == null || version < FETCH_SESSION_MIN_VERSION) {
           registry.release(nodeId)
           if (!requests.length) return await this.idleFetchRound(prepared, run, missing !== null)
         } else {
-          tracked = this.trackFetch(
-            registry,
-            nodeId,
-            requests,
-            topicIds,
-            version >= FETCH_TOPIC_IDS_MIN_VERSION
-          )
+          usesTopicIds = version >= FETCH_TOPIC_IDS_MIN_VERSION
         }
       }
 
-      const expansionTurn =
-        this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(requests)
+      // The frame is checked once more where it is written (the guard is given the frame length
+      // only there). A partition whose admission lapsed while the request waited for its broker,
+      // its authentication or a full queue keeps that frame off the wire: the session takes back
+      // the unwritten diff, and the partitions still admitted are sent at once without it. Each
+      // refusal leaves out at least one partition for good (a lapsed entry never admits again), so
+      // a round prepares at most one frame per partition plus one. While no admitting entry
+      // stopped admitting since `verifiedAt`, the check is one comparison.
+      let sent = requests
+      let lapsed = null
+      const guard = (frameLength) => {
+        const refusal = prepared.guard()
+        if (refusal || frameLength === undefined) return refusal
+        if (lapsed !== null) return lapsed
+        const revision = this.positionValidator.revision
+        if (revision === verifiedAt) return null
+        lapsed = this.lapsedAdmission(sent)
+        if (lapsed === null) verifiedAt = revision
+        return lapsed
+      }
 
       // What the answer's leader hints are judged against: the topic ids the request was built
       // with, and the client's lifecycle and broker table at the physical write.
       let hintWrite = null
+      let tracked = null
+      let expansionTurn = null
       let response
-      try {
-        response = await broker.fetch({
-          guard: prepared.guard,
-          maxWaitTime: this.maxWaitTime,
-          minBytes: this.minBytes,
-          maxBytes: this.maxBytes,
-          isolationLevel: this.isolationLevel,
-          topics: tracked ? tracked.wire.topics : requests,
-          topicIds: tracked ? tracked.wire.topicIds : topicIds,
-          maxVersion,
-          rackId: this.rackId,
-          checkCrcs: this.checkCrcs,
-          maxDecompressedBatchBytes: this.maxDecompressedBatchBytes,
-          expansionTurn,
-          sessionId: tracked?.wire.sessionId,
-          sessionEpoch: tracked?.wire.sessionEpoch,
-          forgottenTopics: tracked?.wire.forgottenTopics,
-          [ON_WRITE]: () => {
-            hintWrite = this.cluster.hintWrite()
-          },
-        })
-      } catch (error) {
-        // A closed authority's failure may only reset the session whose epoch it left unknown:
-        // replica hints and routing belong to whoever holds the next one.
-        if (tracked && authority.closed) {
-          tracked.session.handleError(tracked.token)
-          return []
+      for (;;) {
+        tracked =
+          usesTopicIds === null
+            ? null
+            : this.trackFetch(registry, nodeId, sent, topicIds, usesTopicIds)
+        expansionTurn = this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(sent)
+        try {
+          response = await broker.fetch({
+            guard,
+            maxWaitTime: this.maxWaitTime,
+            minBytes: this.minBytes,
+            maxBytes: this.maxBytes,
+            isolationLevel: this.isolationLevel,
+            topics: tracked ? tracked.wire.topics : sent,
+            topicIds: tracked ? tracked.wire.topicIds : topicIds,
+            maxVersion,
+            rackId: this.rackId,
+            checkCrcs: this.checkCrcs,
+            maxDecompressedBatchBytes: this.maxDecompressedBatchBytes,
+            expansionTurn,
+            sessionId: tracked?.wire.sessionId,
+            sessionEpoch: tracked?.wire.sessionEpoch,
+            forgottenTopics: tracked?.wire.forgottenTopics,
+            [ON_WRITE]: () => {
+              hintWrite = this.cluster.hintWrite()
+            },
+          })
+          break
+        } catch (error) {
+          // A closed authority's failure may only reset the session whose epoch it left unknown:
+          // replica hints and routing belong to whoever holds the next one.
+          if (tracked && authority.closed) {
+            tracked.session.handleError(tracked.token)
+            return []
+          }
+          if (lapsed !== null && error === lapsed) {
+            // Written nowhere: the broker's session is still where the previous frame left it.
+            tracked?.session.withdraw(tracked.token, tracked.previous)
+            lapsed = null
+            verifiedAt = this.positionValidator.revision
+            sent = this.stillAdmitted(sent)
+            if (sent.length === 0) return []
+            prepared.check()
+            continue
+          }
+          // A stale session's failure belongs to a node or run that moved on: it recovers nothing.
+          if (tracked && !this.failTrackedFetch(tracked, sent)) return []
+          throw error
         }
-        // A stale session's failure belongs to a node or run that moved on: it recovers nothing.
-        if (tracked && !this.failTrackedFetch(tracked, requests)) return []
-        throw error
       }
 
       // A response that outlived its authority (a stop, a withheld assignment) is dropped whole: it
@@ -3156,7 +3230,7 @@ module.exports = class ConsumerGroup {
       // Hoisted out of the per-partition loop: the response row below is the hot path, and its
       // payload must not be built once per partition per round only to be discarded.
       const debug = this.logger.debugEnabled()
-      const requestsByTopic = indexFirstBy(requests, 'topic')
+      const requestsByTopic = indexFirstBy(sent, 'topic')
 
       for (const { topicName, topicId, partitions } of responses) {
         if (topicName == null) {
