@@ -3414,10 +3414,10 @@ module.exports = class Broker {
    * The connection is then acquired. A socket that closed or was re-dialled between its setup and
    * its acquisition is set up once more and acquired again, so a request is never written on a
    * socket that did not negotiate. Only then is the generation captured and the request handed to
-   * the pool's established-send path, which has no await or reconnect before Connection#send. ApiVersions uses the same acquisition
-   * and snapshot without re-entering the negotiation lock. A late reconnect leaves the slot's
-   * table stale so its next request negotiates again; this already-built request keeps its chosen
-   * version.
+   * the pool's established-send path, which has no await or reconnect before Connection#send.
+   * ApiVersions uses the same acquisition and snapshot without re-entering the negotiation lock. A
+   * late reconnect leaves the slot's table stale so its next request negotiates again; this
+   * already-built request keeps its chosen version.
    *
    * The request is bound to the pool it started on: every acquisition and the send go through that
    * one pool, and after each await the pool is checked to still be the broker's. If it was
