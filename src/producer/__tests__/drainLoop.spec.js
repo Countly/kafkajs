@@ -453,6 +453,7 @@ const createUnreliableCluster = (random, log) => {
  * @param {number} [options.deliveryTimeout]
  * @param {Function} [options.partitioner]
  * @param {Generation} [options.generation] the producer lifecycle every send runs under
+ * @param {() => number} [options.now] the state manager's clock; `Date.now()` when absent
  */
 const createHarness = ({
   layout = { [TOPIC]: { 0: 1, 1: 2 } },
@@ -462,6 +463,7 @@ const createHarness = ({
   deliveryTimeout,
   partitioner = byMessage,
   generation,
+  now,
 } = {}) => {
   const logger = newLogger()
   const produced = []
@@ -522,6 +524,7 @@ const createHarness = ({
     transactional,
     transactionalId: transactional ? 'transactional-a' : undefined,
     retry,
+    now,
   })
   let status = CONNECTION_STATUS.CONNECTED
   const sendMessages = createSendMessages({
@@ -2154,6 +2157,38 @@ describe('Producer > the idempotent drain loop', () => {
       await expect(Promise.all([first, second])).resolves.toHaveLength(2)
       expect(harness.coordinator.initProducerId).toHaveBeenCalledTimes(1)
       expect(harness.produced.map(({ request }) => request.producerId)).toEqual(['2000'])
+    })
+
+    test('a sequence reclaim that gives up the producer id at the epoch ceiling acquires a new one and drains', async () => {
+      let skew = 0
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1 } },
+        retry: {},
+        now: () => Date.now() + skew,
+      })
+      harness.coordinator.initProducerId.mockResolvedValueOnce({
+        producerId: '1000',
+        producerEpoch: 32767,
+      })
+      await harness.start()
+      for (let partition = 0; partition < 10000; partition += 1) {
+        harness.manager.advance('topic-b', partition, 1)
+      }
+      skew = 300001
+      const acquired = deferred()
+      harness.coordinator.initProducerId.mockImplementationOnce(() => acquired.promise)
+
+      const sending = harness.send([{ topic: TOPIC, messages: records(0) }])
+      await settle()
+      expect(harness.produced).toEqual([])
+      acquired.resolve({ producerId: '2000', producerEpoch: 0 })
+      await settle()
+      await settle()
+
+      expect(harness.produced.map(({ request }) => request.producerId)).toEqual(['2000'])
+      await expect(sending).resolves.toHaveLength(1)
+      expect(harness.coordinator.initProducerId).toHaveBeenCalledTimes(2)
+      expect(harness.manager.sequencer.entry('topic-b', 0)).toBeNull()
     })
   })
 

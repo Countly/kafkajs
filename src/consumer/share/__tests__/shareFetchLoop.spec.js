@@ -1269,6 +1269,70 @@ describe('share node socket integration', () => {
       expect(real.refreshes()).toBe(0)
     })
 
+    test('an answer with one hinted move and one unhinted move reports the first before the handlers and the second after the refresh, each once', async () => {
+      h = await harness({ nodes: 3 })
+      const [n0] = h.members
+      const A2 = { topicId: A, partition: 2 }
+      n0.want = [A0, A1, A2]
+      const real = await h.realCluster({
+        'topic-a': {
+          topicId: A,
+          partitions: [
+            { leader: 0, epoch: 5 },
+            { leader: 0, epoch: 5 },
+            { leader: 0, epoch: 5 },
+          ],
+        },
+      })
+      h.scriptNodes('ShareFetch', {
+        0: [
+          fetchAnswer(
+            [
+              part({ partition: 0, code: 6, leader: hint(2, 8) }),
+              part({ partition: 1, code: 6, leader: hint(-1, -1) }),
+              acquire(2, 20, ['c']),
+            ],
+            { nodeEndpoints: endpoints }
+          ),
+        ],
+      })
+      // The refresh the unhinted move waits for serves both new leaders.
+      real.table.get('topic-a').partitions[0] = { leader: 2, epoch: 8 }
+      real.table.get('topic-a').partitions[1] = { leader: 2, epoch: 9 }
+      const events = []
+      const handle = n0.dispatch
+      n0.dispatch = async (rows) => {
+        events.push({
+          at: 'handlers',
+          partitions: rows.map(({ partition }) => partition),
+          moves: [...n0.moves],
+        })
+        await handle(rows)
+      }
+      const refresh = real.cluster.refreshMetadata.bind(real.cluster)
+      jest.spyOn(real.cluster, 'refreshMetadata').mockImplementation(async (...args) => {
+        events.push({ at: 'refresh', moves: [...n0.moves] })
+        return refresh(...args)
+      })
+      await n0.loop.poll()
+      const move = (partition) => ({
+        topic: 'topic-a',
+        topicId: A,
+        partition,
+        leaderId: 2,
+        reason: 'leader-moved',
+      })
+      // Partition 0 is reported when its hint publishes, ahead of the handlers; partition 1 only
+      // once the refresh after the handlers has run.
+      expect(events).toEqual([
+        { at: 'handlers', partitions: [2], moves: [move(0)] },
+        { at: 'refresh', moves: [move(0)] },
+      ])
+      expect(n0.moves).toEqual([move(0), move(1)])
+      expect(real.refreshes()).toBe(1)
+      expect(real.cluster.cachedLeader('topic-a', 1)).toBe(2)
+    })
+
     test('a session reset while the refresh after a refused hint awaits reports only the moves its publication made', async () => {
       h = await harness({ nodes: 3 })
       const [n0] = h.members

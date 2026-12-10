@@ -442,16 +442,20 @@ const addPartitions = async ({ topic, partitions }) => {
   const cmd = `TOPIC=${topic} PARTITIONS=${partitions} ./scripts/addPartitions.sh`
   const cluster = createCluster()
 
-  await cluster.connect()
-  await cluster.addTargetTopic(topic)
+  try {
+    await cluster.connect()
+    await cluster.addTargetTopic(topic)
 
-  execSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 10 * 1024 * 1024 })
+    execSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 10 * 1024 * 1024 })
 
-  waitFor(async () => {
-    await cluster.refreshMetadata()
-    const partitionMetadata = cluster.findTopicPartitionMetadata(topic)
-    return partitionMetadata.length === partitions
-  })
+    await waitFor(async () => {
+      await cluster.refreshMetadata()
+      const partitionMetadata = cluster.findTopicPartitionMetadata(topic)
+      return partitionMetadata.length === partitions
+    })
+  } finally {
+    await cluster.disconnect()
+  }
 }
 
 const flakyTest = (description, callback, testFn = test) =>

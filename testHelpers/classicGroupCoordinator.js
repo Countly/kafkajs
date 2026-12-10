@@ -1,5 +1,6 @@
 const Broker = require('../src/broker')
 const Connection = require('../src/network/connection')
+const ConnectionPool = require('../src/network/connectionPool')
 const { KafkaJSConnectionClosedError } = require('../src/errors')
 const apiKeys = require('../src/protocol/requests/apiKeys')
 const { lookup } = require('../src/protocol/requests')
@@ -329,11 +330,12 @@ class ClassicGroupCoordinator {
         return connection
       },
       getConnectionByRequest: async () => pool.getConnection(),
-      send: async (protocolRequest, _connection, options) => {
-        const established = await pool.getConnection()
-        const guard = options?.guard
-        return established.send(guard ? { ...protocolRequest, guard } : protocolRequest)
-      },
+      throwIfRetired: () => {},
+      // The production send, so the guard, write hook, owner and revalidation `Broker` passes
+      // beside the request are composed with the request's own, as on a real pool.
+      // A supplied connection is dropped so a closed double still refuses via `getConnection`.
+      send: (protocolRequest, _connection, ...rest) =>
+        ConnectionPool.prototype.send.apply(pool, [protocolRequest, null, ...rest]),
       setVersions: () => {},
       destroy: async () => connection.disconnect({ drainTimeout: 0 }),
     }

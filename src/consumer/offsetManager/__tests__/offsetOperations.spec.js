@@ -402,6 +402,94 @@ describe('Consumer > OffsetOperations', () => {
     })
   })
 
+  describe('a begin that fails changes nothing', () => {
+    // Throws on the nth `set` into one of this ledger's own topic maps; every other map is untouched.
+    const failNthCellSet = (ledger, nth) => {
+      const set = Map.prototype.set
+      let calls = 0
+      return jest.spyOn(Map.prototype, 'set').mockImplementation(function (key, value) {
+        const own = [...ledger.topics.values()].includes(this)
+        if (own && ++calls === nth) throw new RangeError('Map maximum size exceeded')
+        return set.call(this, key, value)
+      })
+    }
+
+    test('a begin that throws on its second cell leaves no ticket, cell or topic behind', () => {
+      const idleTopics = []
+      operations.onTopicIdle = (topic) => idleTopics.push(topic)
+      const before = { clock: operations.clock, intent: operations.intent }
+
+      const spy = failNthCellSet(operations, 2)
+      let thrown
+      try {
+        operations.begin([cell(0, 'a'), cell(0, 'b')], { mutation: true })
+      } catch (error) {
+        thrown = error
+      } finally {
+        spy.mockRestore()
+      }
+
+      expect(thrown).toBeInstanceOf(RangeError)
+      expect(operations.openTickets).toBe(0)
+      expect(operations.size()).toBe(0)
+      expect(operations.topics.size).toBe(0)
+      expect({ clock: operations.clock, intent: operations.intent }).toEqual(before)
+      expect(operations.isIdle()).toBe(true)
+      expect(idleTopics).toEqual([])
+
+      const ticket = operations.begin([cell(0, 'a'), cell(0, 'b')], { mutation: true })
+      expect(ticket.began).toBe(1)
+      expect(ticket.intent).toBe(1)
+      operations.end(ticket)
+      expect(operations.isIdle()).toBe(true)
+      expect(operations.topics.size).toBe(0)
+      expect(idleTopics).toEqual(['a', 'b'])
+    })
+
+    test('a failed begin does not disturb a cell an earlier ticket holds', () => {
+      const held = operations.begin([cell(0)])
+
+      const spy = failNthCellSet(operations, 1)
+      try {
+        expect(() => operations.begin([cell(0), cell(1)])).toThrow(RangeError)
+      } finally {
+        spy.mockRestore()
+      }
+
+      expect(operations.state(T, 0).open).toBe(1)
+      expect(operations.state(T, 1)).toBeUndefined()
+      expect(operations.openTickets).toBe(1)
+      expect(operations.size()).toBe(1)
+
+      operations.end(held)
+      expect(operations.size()).toBe(0)
+      expect(operations.topics.size).toBe(0)
+      expect(operations.isIdle()).toBe(true)
+    })
+
+    test('begin and end over normal cells behave as before', () => {
+      const idleTopics = []
+      operations.onTopicIdle = (topic) => idleTopics.push(topic)
+
+      const mutation = operations.begin([cell(0), cell(1), cell(0, 'other')], { mutation: true })
+      const read = operations.begin([cell(1)])
+
+      expect(mutation).toMatchObject({ began: 1, intent: 1, mutation: true, ended: false })
+      expect(read).toMatchObject({ began: 2, intent: 0, mutation: false })
+      expect(operations.openTickets).toBe(2)
+      expect(operations.size()).toBe(3)
+      expect(operations.state(T, 1).open).toBe(2)
+
+      operations.end(mutation)
+      expect(idleTopics).toEqual(['other'])
+      expect(operations.size()).toBe(1)
+
+      operations.end(read)
+      expect(idleTopics).toEqual(['other', T])
+      expect(operations.isIdle()).toBe(true)
+    })
+  })
+
   describe('attached obligations', () => {
     test('an applied mutation discharges the matching partition of every attached table', () => {
       const first = new ResetObligations()

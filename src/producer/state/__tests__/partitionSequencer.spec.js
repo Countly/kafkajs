@@ -1735,3 +1735,103 @@ describe('settlement without a live numbered range', () => {
     expect(sequencer.resolveUnresolved()).toEqual([{ topic: TOPIC, partition: 0, outcome: 'gap' }])
   })
 })
+
+describe('PartitionSequencer reclaim()', () => {
+  test('drops idle partitions, marks queued and busy ones stale, and reports the entries before and after', () => {
+    const sequencer = build({ now: () => 0 })
+    const acked = send(
+      sequencer,
+      createBatch(),
+      createBatch({ partition: 1 }),
+      createBatch({ partition: 2 })
+    )
+    acked.forEach((batch) => sequencer.complete(batch, { baseOffset: '0' }))
+    const [busy] = send(sequencer, createBatch({ partition: 2 }))
+    const waiting = createBatch({ partition: 1 })
+    const behindBusy = createBatch({ partition: 2 })
+    sequencer.enqueue([waiting, behindBusy])
+
+    expect(sequencer.reclaim(1)).toEqual({ before: 3, after: 2 })
+
+    expect(sequencer.entry(TOPIC, 0)).toBeNull()
+    expect(sequencer.entry(TOPIC, 1)).toMatchObject({ stale: true, queued: [waiting] })
+    expect(sequencer.entry(TOPIC, 2)).toMatchObject({ stale: true, inFlight: [busy] })
+    expect(busy).toMatchObject({ firstSequence: 5, ...PAIR })
+    expect(drain(sequencer, BUMPED)).toEqual([waiting])
+    expect(waiting).toMatchObject({ firstSequence: 0, ...BUMPED })
+
+    sequencer.complete(busy, { baseOffset: '5' })
+    expect(drain(sequencer, BUMPED)).toEqual([behindBusy])
+    expect(behindBusy).toMatchObject({ firstSequence: 0, ...BUMPED })
+  })
+
+  test('never deletes a partition with an unresolved sequence: it is kept stale and restarts at 0', () => {
+    const { sequencer, next } = expiredInRetry()
+    sequencer.complete(next, { baseOffset: '5' })
+    expect(sequencer.entry(TOPIC, 0)).toMatchObject({ inFlight: [], unresolvedNextSequence: 5 })
+
+    expect(sequencer.reclaim(Number.MAX_SAFE_INTEGER)).toEqual({ before: 1, after: 1 })
+
+    expect(sequencer.entry(TOPIC, 0)).toMatchObject({ stale: true, unresolvedNextSequence: 5 })
+    expect(sequencer.resolveUnresolved()).toEqual([
+      { topic: TOPIC, partition: 0, outcome: 'cleared' },
+    ])
+    const fresh = createBatch()
+    sequencer.enqueue([fresh])
+    expect(drain(sequencer, BUMPED)).toEqual([fresh])
+    expect(fresh).toMatchObject({ firstSequence: 0, ...BUMPED })
+  })
+
+  test('keeps an idle partition used at or after the cutoff, stale, and hasIdleBefore() finds only one used earlier', () => {
+    let time = 0
+    const sequencer = build({ now: () => time })
+    const [old] = send(sequencer, createBatch())
+    sequencer.complete(old, { baseOffset: '0' })
+    sequencer.enqueue([createBatch({ partition: 1 })])
+    const [recent] = drain(sequencer, { now: 100 })
+    sequencer.complete(recent, { baseOffset: '0' })
+    time = 50
+    sequencer.advance(OTHER, 0, 5)
+
+    expect(sequencer.hasIdleBefore(0)).toBe(false)
+    expect(sequencer.hasIdleBefore(1)).toBe(true)
+    expect(sequencer.reclaim(51)).toEqual({ before: 3, after: 1 })
+    expect(sequencer.entry(TOPIC, 0)).toBeNull()
+    expect(sequencer.entry(OTHER, 0)).toBeNull()
+    expect(sequencer.entry(TOPIC, 1)).toMatchObject({ stale: true, nextSequence: 5 })
+    expect(sequencer.hasIdleBefore(100)).toBe(false)
+  })
+
+  test('leaves a partition whose batches in flight were all restarted since they were sent unmarked', () => {
+    const sequencer = build({ now: () => 0 })
+    const [busy] = send(sequencer, createBatch())
+    sequencer.restartPartition(TOPIC, 0)
+
+    expect(sequencer.reclaim(1)).toEqual({ before: 1, after: 1 })
+
+    expect(sequencer.entry(TOPIC, 0)).toMatchObject({ stale: false, inFlight: [busy] })
+    expect(busy).toMatchObject({ firstSequence: 0, producerId: null, producerEpoch: null })
+  })
+
+  test('entriesCreated() counts every entry ever made, re-creations included, and entryCount() the entries held', () => {
+    const sequencer = build({ now: () => 0 })
+    sequencer.advance(TOPIC, 0, 5)
+    sequencer.advance(TOPIC, 0, -5)
+    sequencer.advance(TOPIC, 0, 5)
+    sequencer.advance(OTHER, 0, 5)
+    expect(sequencer.entriesCreated()).toEqual(3)
+    expect(sequencer.entryCount()).toEqual(2)
+
+    sequencer.reclaim(1)
+    expect(sequencer.entriesCreated()).toEqual(3)
+    expect(sequencer.entryCount()).toEqual(0)
+    sequencer.advance(TOPIC, 1, 5)
+    sequencer.enqueue([createBatch({ partition: 2 })])
+    expect(sequencer.entriesCreated()).toEqual(5)
+    expect(sequencer.entryCount()).toEqual(2)
+
+    sequencer.resetAll()
+    expect(sequencer.entriesCreated()).toEqual(5)
+    expect(sequencer.entryCount()).toEqual(1)
+  })
+})

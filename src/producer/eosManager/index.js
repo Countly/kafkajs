@@ -344,6 +344,8 @@ const captureOffsets = (request) => {
  *   fenced (47 or 90) or its transactional id refused (53), called with the armed error this
  *   manager is about to reject with, so the
  *   producer can make its other identity and its lifecycle fatal too
+ * @param {() => number} [options.now] the state manager's wall clock, in ms; `Date.now()` when
+ *   absent
  * @returns {EosManager}
  */
 const createEosManager = ({
@@ -356,6 +358,7 @@ const createEosManager = ({
   deliveryRetries,
   getGeneration = () => undefined,
   onFenced,
+  now,
 }) => {
   if (transactional && !transactionalId) {
     throw new KafkaJSNonRetriableError('Cannot manage transactions without a transactionalId')
@@ -601,6 +604,7 @@ const createEosManager = ({
       )
     },
     getGeneration,
+    ...(now ? { now } : {}),
   })
 
   const transactionalGuard = () => {
@@ -981,9 +985,12 @@ const createEosManager = ({
      * sent again first (`resendAbortOwed`). When the version moved from 1 to 2, or an epoch bump
      * is still owed, the producer id is then re-initialized (KIP-360). A failure of either rejects
      * the call, leaves the producer `READY` - `FATAL_ERROR` when it was fatal - and keeps what was
-     * owed for the next call. A lookup that fails retriably, a connection reset above all, is
-     * retried under the producer's `retry` settings; one that is not retriable, or whose retries
-     * ran out, rejects the call the same way.
+     * owed for the next call. Under version 1 a producer whose sequence state holds partitions
+     * idle for more than 300 s owes that bump too, to forget them (`reclaimDue`), with the same
+     * retries and the same rejection: going on under the old epoch after an InitProducerId whose
+     * answer was lost would be fenced. A lookup that fails retriably, a connection reset above
+     * all, is retried under the producer's `retry` settings; one that is not retriable, or whose
+     * retries ran out, rejects the call the same way.
      * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense
      * @returns {Promise<void>}
      * @throws {import('../../errors').KafkaJSNonRetriableError} outside `READY`, or on a producer
@@ -1016,6 +1023,9 @@ const createEosManager = ({
       if (abortOwed !== null) {
         await resendAbortOwed(generation)
         generation?.check()
+      }
+      if (!bumpOwed && stateManager.reclaimDue()) {
+        bumpOwed = true
       }
       await bumpIfOwed(generation)
       generation?.check()

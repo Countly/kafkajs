@@ -81,6 +81,7 @@ To use GSSAPI, install `kerberos@7.0.0` yourself. The client loads this optional
 - `kafka.producer({ maxRequestSize: null })` now throws `KafkaJSInvalidConfigurationError`, like any other `maxRequestSize` that is not an integer in range. kafkajs 2.2.4 had no `maxRequestSize` option and ignored what was passed, `null` included: omit the option (or pass `undefined`) to take the default
 - Keyless records now stay on one partition until about `batchSize` bytes have gone to it, then move on, so batches are larger and fewer. With `adaptive: false` (or equal queues) the per-partition spread is even over time, not per record; the default weighs queues (next item) and may favor faster partitions. To keep the previous placement use `createPartitioner: Partitioners.DefaultPartitioner`
 - **The default partitioner weighs each partition's queue (adaptive partitioning, KIP-794).** When it picks the next partition for keyless records, a partition with more batches waiting is less likely, so a slow broker's partitions get fewer records, which reduces pressure on the buffer; a full buffer still refuses sends as described above. Keyed records and records with an explicit `partition` are placed as before. *What to do:* nothing; for the previous non-adaptive sticky behavior, pass `createPartitioner: Partitioners.UniformStickyPartitioner({ stickyBytes: 16384, adaptive: false })` with your `batchSize` as `stickyBytes` (16384 is the default `batchSize`)
+- **`DefaultPartitioner` and `LegacyPartitioner` restart a topic's round robin after it has had no record without a key for more than 300 000 ms.** They now drop an idle topic's counter, as 2.2.4 never did, so a producer writing to many short-lived topics no longer holds one counter per topic for its life; the topic's next record without a key starts at a new random partition, as a new topic does. A topic that gets such a record less often than every 300 000 ms is spread at random rather than in strict rotation; nothing is dropped while fewer than 64 topics hold a counter. Keyed records and records with an explicit `partition` are unaffected. *What to do:* nothing. See [Default Partitioners](Producing.md#default-partitioners)
 - **A producer forgets the metadata of topics it has not produced to, and has no work for, for `metadataMaxIdle` (300 000 ms).** Nothing to change; the first send to a forgotten topic loads its metadata again.
 - **Sends no longer wait at the `metadataMaxAge` mark.** When the cached metadata names every topic the producer targets (each topic it has sent to and not yet forgotten after `metadataMaxIdle`), metadata older than `metadataMaxAge` is refreshed in the background while the send uses the known leaders. New partitions of a known topic are picked up after that background refresh, not by the send that noticed the age. Nothing to change; a send to an unknown topic still waits for its metadata.
 - **The error for a record without a `value` names the topic and the record's zero-based index.** It reads `Invalid message without value for topic "t" at index 1` and no longer prints the record. It is still a `KafkaJSNonRetriableError`. If you match the full error message, update your match to this format.
@@ -107,6 +108,22 @@ notice and what, if anything, to do.
   default and has no option for it. No ordering guarantee is claimed by this change.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
   restores it (and turns idempotence off for a producer — see the producer items).
+
+- **A write the socket did not accept in full holds back every later request.** After
+  `socket.write()` returns `false`, the connection writes nothing more until the socket emits
+  `drain`, whatever `maxInFlightRequests` says, as the Java client does. kafkajs 2.2.4 kept
+  writing, so a broker that stopped reading let unsent bytes grow without limit. Node returns
+  `false` once the socket's buffer reaches its high-water mark, so this is not only a slow-peer
+  case: on a healthy connection every request frame at or above that mark holds the next requests
+  back for about one event-loop turn, until the drain that follows. A request that expects no
+  answer, such as a `send()` with `acks: 0`, now completes when the connection has taken its
+  bytes, not when it is handed to the socket: it keeps its `bufferMemory` until then. If
+  `requestTimeout` passes first, or the connection closes while it waits, it fails once with
+  `KafkaJSDeliveryTimeout`, `outcome: 'unknown'`, and is not sent again.
+  *What to do:* nothing with the built-in sockets. A custom `socketFactory` whose socket returns
+  `false` from `write()` must emit `drain` later: a drain that does not come within
+  `requestTimeout` closes the connection, as a request timeout does (with
+  `enforceRequestTimeout: false`, nothing ends the wait).
 
 - **Produce errors carry per-record detail.** When a matched broker answer identifies at least
   one record of a failed batch, each participating `send()` or `sendBatch()` gets a fresh native
@@ -168,6 +185,21 @@ notice and what, if anything, to do.
   At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes about 2 % longer
   (about 30 µs on a 1.5 ms send) than with `idempotent: false`, which removes that cost and gives
   up the protection against duplicates and reordering on retry.
+
+- **An idempotent producer's sequence state is bounded.** When the producer holds partitions
+  with nothing queued or in flight and no batch numbered for more than 300 s, it bumps its epoch
+  locally and forgets them; every other partition restarts at sequence 0, a busy one after its
+  batches in flight finish under the old epoch. It looks after as many new partition entries as
+  it held at its last check (at least 10000), and every 300 s while it holds more than 10000; a
+  steady set of partitions of any size never moves the epoch. The producer epoch you see in logs
+  and broker state therefore moves without an error. A transactional producer on transaction
+  version 1 re-initializes its producer id at `transaction()` start under the same rule, one
+  extra InitProducerId, retried like any owed epoch bump. If it still fails, that
+  `transaction()` call rejects with the error and the next call tries again. kafkajs 2.2.4 kept
+  the sequence of every partition an idempotent producer ever wrote. *What to do:* treat a
+  rejected `transaction()` as retriable, as for a failed coordinator lookup; monitoring that
+  alerts on an epoch change should expect one after a partition goes quiet for 300 s, at the next
+  check.
 
 - **`idempotent: true` plus `acks` 0 or 1 still throws, with a new class.** The error is now
   `KafkaJSInvalidConfigurationError`, still a `KafkaJSNonRetriableError`, with the same message.
@@ -356,6 +388,13 @@ notice and what, if anything, to do.
   partitioners return an explicit `message.partition` as it is, so a message with an invalid
   `message.partition` is rejected the same way. *What to do:* make the partitioner return a
   partition id, and give messages only valid `partition` values.
+
+- **An `acks: 0` send can now reject with `outcome: 'unknown'`.** 2.2.4 resolved an `acks: 0`
+  send as soon as its request was written and never sent it again. 3.0.0 still never sends a
+  written `acks: 0` batch again, but when the connection fails before the write is confirmed, the
+  send rejects with `KafkaJSDeliveryTimeout` and `outcome: 'unknown'`: the records may or may not
+  have reached the broker. A batch refused before its write is retried as usual. *What to do:* if
+  you use `acks: 0`, treat such a rejection as "maybe delivered", not as a failed send to repeat.
 
 ### Transactions
 

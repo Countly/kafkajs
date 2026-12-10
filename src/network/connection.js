@@ -343,6 +343,11 @@ module.exports = class Connection {
         }
       },
       onDispatchFailure: (error) => this.failGeneration(error),
+      whenDrained: (callback) => {
+        const socket = this.socket
+        socket.once('drain', callback)
+        return () => socket.removeListener('drain', callback)
+      },
     })
 
     this.versions = null
@@ -1638,9 +1643,7 @@ module.exports = class Connection {
           telemetrySlot,
           onWrite,
           onQueued,
-          sendRequest: () => {
-            this.socket.write(requestPayload.buffer, 'binary')
-          },
+          sendRequest: () => this.socket.write(requestPayload.buffer, 'binary'),
         })
       } catch (e) {
         reject(e)
@@ -1724,7 +1727,7 @@ module.exports = class Connection {
           sendRequest: () => {
             const buffer = built.buffer
             built = null
-            this.socket.write(buffer, 'binary')
+            const taken = this.socket.write(buffer, 'binary')
             onSent?.()
             try {
               this.logDebug(`Request ${requestInfo(request)}`, {
@@ -1733,6 +1736,7 @@ module.exports = class Connection {
                 size: Buffer.byteLength(buffer),
               })
             } catch {}
+            return taken
           },
         })
       } catch (e) {

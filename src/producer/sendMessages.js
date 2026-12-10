@@ -1302,7 +1302,9 @@ class DrainLoop {
    * whose deadline passed, then drains every broker that leads a partition whose first queued
    * batch is out of its backoff, a request per drain, until the manager has nothing left for it or
    * the broker holds `MAX_REQUESTS_PER_BROKER` requests. Arming an error state rejects the queued
-   * batches itself, and the manager drains nothing while one is armed.
+   * batches itself, and the manager drains nothing while one is armed. When no producer id is
+   * held after the drains - none yet, or a sequence reclaim gave it up at the epoch ceiling - it
+   * starts acquiring one and passes again once that settles.
    * @returns {Promise<void>}
    */
   async #pass() {
@@ -1319,10 +1321,6 @@ class DrainLoop {
     }
     if (this.#abandonIfNotConnected(manager)) {
       return
-    }
-
-    if (!manager.isInitialized()) {
-      this.#watch(manager.ensureProducerId())
     }
 
     const now = Date.now()
@@ -1373,6 +1371,10 @@ class DrainLoop {
         }
         this.#dispatch(nodeId, drained)
       }
+    }
+
+    if (!manager.isInitialized()) {
+      this.#watch(manager.ensureProducerId())
     }
   }
 
@@ -2963,12 +2965,38 @@ const createSendMessages = ({
     }
 
     /**
+     * Fails each live batch of an `acks: 0` request that was written, so the retriable `error` it
+     * ended with resends only the unwritten ones: `acks: 0` delivers at most once, and the broker
+     * may already have a written batch. The send rejects with `KafkaJSDeliveryTimeout`,
+     * `outcome: 'unknown'`, `error` as `cause`.
+     * @param {object[]} sent the request's batches
+     * @param {Error} error what ended the request
+     * @returns {void}
+     */
+    const settleWritten = (sent, error) => {
+      for (const batch of sent) {
+        const delivery = deliveries.get(batch)
+        if (!unsettled.has(batch) || !delivery.everWritten) continue
+        settle(
+          batch,
+          undefined,
+          new KafkaJSDeliveryTimeout(
+            `Gave up on ${batch.topic} partition ${batch.partition}: its acks 0 request was written and may have reached the broker, so it is not sent again`,
+            { cause: error, outcome: 'unknown' }
+          )
+        )
+      }
+    }
+
+    /**
      * Builds one request with fixed membership after filtering all prior awaits. Each batch's
      * records are taken over first; a batch whose records cannot be read any more fails alone,
      * unwritten, and the request carries the others. Every candidate is the head of its
      * partition's unwritten order or queued behind the frames of every batch ahead of it on this
      * broker (`mayGo`). If one of those frames does not write first (revoked or failed), the write
      * guard refuses this one unwritten as out of order, and its batches then wait to be the head.
+     * With `acks: 0`, a batch whose request was written is never sent again: the broker may have
+     * it (see `settleWritten`).
      * @param {object} broker the broker already looked up
      * @param {object[]} candidates batches proposed for this broker
      * @returns {Promise<Error|null>} a genuine retriable failure, a private refusal, or no failure
@@ -3037,6 +3065,7 @@ const createSendMessages = ({
         }
         if (refused) return error
         for (const delivery of carried) delivery.lastError = error
+        if (acks === 0 && error.retriable) settleWritten(sent, error)
         if (sent.every((batch) => !unsettled.has(batch))) {
           await sideChannels(error)
           return null

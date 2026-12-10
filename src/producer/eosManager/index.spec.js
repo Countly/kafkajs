@@ -1247,6 +1247,138 @@ describe('Epoch bump failure at transaction boundaries', () => {
   })
 })
 
+describe('Sequence state reclaim at a transaction-version-1 begin', () => {
+  const { createFakeCluster } = require('../__tests__/fixtures/fakeCluster')
+  const FLOOR = 10000
+  const IDLE = 300000
+  const TOPIC = 'topic-a'
+  const REQUEST_TIMED_OUT = 7
+  const PRODUCER_FENCED = 90
+
+  /**
+   * A transactional producer in READY under transaction version 1, on a clock at 0, whose
+   * sequencer holds `entries` partition entries made at 0 and never used since. Its coordinator
+   * keeps the epoch as Kafka's `TransactionMetadata` does: an InitProducerId with the current
+   * epoch bumps it, one with the epoch that bump replaced is a retry answered with the current
+   * epoch, any other is fenced; an AddPartitionsToTxn under any epoch but the current one is
+   * fenced.
+   * @param {number} entries
+   * @returns {Promise<object>} manager, broker, clock and the coordinator's `bump`
+   */
+  const fixture = async (entries) => {
+    const clock = { time: 0 }
+    const cluster = createFakeCluster()
+    const broker = cluster.broker
+    broker.negotiatedVersion = () => 5
+    const coordinator = { epoch: -1, replaced: null }
+    const bump = async ({ producerEpoch }) => {
+      if (producerEpoch === coordinator.replaced) {
+        return { producerId: '1000', producerEpoch: coordinator.epoch }
+      }
+      if (producerEpoch !== coordinator.epoch) {
+        throw createErrorFromCode(PRODUCER_FENCED)
+      }
+      coordinator.replaced = coordinator.epoch
+      coordinator.epoch += 1
+      return { producerId: '1000', producerEpoch: coordinator.epoch }
+    }
+    broker.initProducerId.mockImplementation(bump)
+    broker.addPartitionsToTxn.mockImplementation(async ({ producerEpoch }) => {
+      if (producerEpoch !== coordinator.epoch) {
+        throw createErrorFromCode(PRODUCER_FENCED)
+      }
+      return {}
+    })
+    const manager = createEosManager({
+      cluster,
+      logger: newLogger(),
+      transactional: true,
+      transactionalId: 'reclaim',
+      retry: { retries: 0 },
+      now: () => clock.time,
+    })
+    await manager.initProducerId()
+    for (let partition = 0; partition < entries; partition += 1) {
+      manager.stateManager.advance(TOPIC, partition, 1)
+    }
+    broker.initProducerId.mockClear()
+    return { manager, broker, clock, bump }
+  }
+
+  test('a producer holding more than 10000 partition entries re-initializes before its next transaction only once some were idle for more than 300 s', async () => {
+    const { manager, broker, clock } = await fixture(FLOOR)
+    await manager.beginTransaction()
+    manager.stateManager.advance(TOPIC, FLOOR, 1)
+    await manager.abort()
+    await manager.beginTransaction()
+    await manager.abort()
+    expect(broker.initProducerId).not.toHaveBeenCalled()
+
+    clock.time = IDLE + 1
+    await manager.beginTransaction()
+
+    expect(broker.initProducerId).toHaveBeenCalledTimes(1)
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).toBeNull()
+    expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    await manager.abort()
+  })
+
+  test('a failed reclaim re-initialization rejects the begin, leaves the producer READY, and stays owed until one succeeds', async () => {
+    const { manager, broker, clock } = await fixture(FLOOR + 1)
+    clock.time = IDLE + 1
+    broker.initProducerId.mockRejectedValueOnce(createErrorFromCode(REQUEST_TIMED_OUT))
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({ code: REQUEST_TIMED_OUT })
+
+    expect(manager.stateManager.state()).toBe('READY')
+    expect(manager.getProducerEpoch()).toBe(0)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).not.toBeNull()
+    expect(manager.stateManager.reclaimDue()).toBe(false)
+    await manager.beginTransaction()
+    expect(broker.initProducerId).toHaveBeenCalledTimes(2)
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).toBeNull()
+    await manager.abort()
+  })
+
+  test('a reclaim re-initialization whose answer was lost after the coordinator bumped is repeated at the next begin, which takes the bumped epoch and is not fenced', async () => {
+    const { manager, broker, clock, bump } = await fixture(FLOOR + 1)
+    clock.time = IDLE + 1
+    broker.initProducerId.mockImplementationOnce(async (request) => {
+      await bump(request)
+      throw createErrorFromCode(REQUEST_TIMED_OUT)
+    })
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({ code: REQUEST_TIMED_OUT })
+    expect(manager.getProducerEpoch()).toBe(0)
+
+    await manager.beginTransaction()
+    await manager.addPartitionsToTransaction([{ topic: TOPIC, partitions: [{ partition: 0 }] }])
+
+    const sentEpochs = broker.initProducerId.mock.calls.map(([request]) => request.producerEpoch)
+    expect(sentEpochs).toEqual([0, 0])
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(broker.addPartitionsToTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ producerEpoch: 1 })
+    )
+    expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    await manager.abort()
+  })
+
+  test('a fatal answer to the reclaim re-initialization rejects the begin and leaves the producer fatal', async () => {
+    const { manager, broker, clock } = await fixture(FLOOR + 1)
+    clock.time = IDLE + 1
+    broker.initProducerId.mockRejectedValueOnce(createErrorFromCode(47))
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({
+      category: 'applicationRecoverable',
+    })
+
+    expect(manager.stateManager.state()).toBe('FATAL_ERROR')
+  })
+})
+
 describe('Initialization whose lifecycle closes after its retry succeeds', () => {
   const { createFakeCluster } = require('../__tests__/fixtures/fakeCluster')
 
