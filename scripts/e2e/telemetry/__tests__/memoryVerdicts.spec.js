@@ -386,6 +386,70 @@ describe('memory-gates foreground fetch setup ownership', () => {
   })
 })
 
+describe('foreground fetch setup ownership beside other pools on one broker', () => {
+  const request = (socketId, apiKey, extra) => ({
+    type: 'request',
+    owner: 'share',
+    socketId,
+    apiKey,
+    clientId: 'share',
+    ...extra,
+  })
+  const negotiation = (socketId) =>
+    request(socketId, 18, {
+      response: { errorCode: 0, responseAt: 5, ranges: { 78: [0, 2] } },
+    })
+  const bootstrap = { id: 1, node: '1', kind: 'normal', foregroundBootstrap: true }
+  const coordinator = { id: 9, node: '1', kind: 'normal' }
+  const coordinatorWork = request(9, 76, { writeAt: 7, response: {} })
+
+  /** One node: setup sockets 2.., the share fetch socket after them, plus optional pools. */
+  const wire = ({ setups = [2], fetch = 3, withBootstrap, withCoordinator } = {}) => ({
+    owner: 'share',
+    sockets: [
+      ...(withBootstrap ? [bootstrap] : []),
+      ...setups.map((id) => ({ id, node: '1', kind: 'undecided' })),
+      { id: fetch, node: '1', kind: 'normal' },
+      ...(withCoordinator ? [coordinator] : []),
+    ],
+    records: [
+      ...setups.map(negotiation),
+      request(fetch, 78, { writeAt: 6, response: {} }),
+      ...(withCoordinator ? [coordinatorWork] : []),
+    ],
+  })
+
+  test('keeps the two-socket output unchanged', () => {
+    expect(ordinaryOwnership(wire(), SHARE_IDENTITY)).toEqual(['1:bootstrap', '1:ordinary'])
+  })
+  test.each([
+    ['a bootstrap socket', { withBootstrap: true }],
+    ['a coordinator socket', { withCoordinator: true }],
+    ['a bootstrap and a coordinator socket', { withBootstrap: true, withCoordinator: true }],
+  ])('accepts a setup pair beside %s', (_name, options) => {
+    expect(ordinaryOwnership(wire(options), SHARE_IDENTITY)).toEqual(['1:bootstrap', '1:ordinary'])
+  })
+  test.each([
+    ['two setup sockets sharing one fetch socket', { setups: [2, 3], fetch: 4 }, null],
+    [
+      'an unowned extra quiet socket',
+      { withBootstrap: true },
+      (t) => t.sockets.push({ id: 10, node: '1', kind: 'undecided' }),
+    ],
+    [
+      'a fetch written before negotiation completes',
+      { withBootstrap: true, withCoordinator: true },
+      (t) => {
+        t.records[1].writeAt = 4
+      },
+    ],
+  ])('rejects %s', (_name, options, mutate) => {
+    const t = wire(options)
+    if (mutate) mutate(t)
+    expect(() => ordinaryOwnership(t, SHARE_IDENTITY)).toThrow()
+  })
+})
+
 describe('D142 shutdown archive verdicts', () => {
   let archive
   afterEach(() => {
