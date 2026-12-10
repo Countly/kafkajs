@@ -2,6 +2,7 @@ const { types } = require('node:util')
 const Broker = require('../../../broker')
 const setupPool = require('../../../../testHelpers/setupPool')
 const Connection = require('../../../network/connection')
+const ConnectionPool = require('../../../network/connectionPool')
 const Decoder = require('../../../protocol/decoder')
 const Encoder = require('../../../protocol/encoder')
 const ConsumerGroup = require('../../consumerGroup')
@@ -1056,10 +1057,9 @@ const buildFakeBroker = (answer, chunks) => {
     isAuthenticated: () => true,
     getConnection: connected,
     getConnectionByRequest: connected,
-    send: async (protocolRequest) => {
-      refuseIfClosed()
-      return connection.send(protocolRequest)
-    },
+    // The production send, so what `Broker` passes beside the request (the write-time guard, the
+    // owner, the write hook) reaches the connection as it does on a real pool.
+    send: (...args) => ConnectionPool.prototype.send.apply(connectionPool, args),
     setVersions: () => {},
     destroy: async (options) => connection.disconnect(options),
   })
