@@ -159,9 +159,11 @@ or a push not yet written, runs again at once on a current broker, and a push al
 written is followed by the next one after the push interval. When no listed broker is
 connected, telemetry stays idle until the application connects one. While it holds a
 subscription and has no socket, telemetry opens its dedicated socket to a listed broker
-as soon as the application connects one. It sends nothing on that socket until its
-next request is due, and its push schedule does not change. If that open fails,
-telemetry keeps running and its next scheduled request opens a socket as usual.
+as soon as the application connects one, while it is idle between successful requests.
+It sends nothing on that socket until its next request is due, and its push schedule
+does not change. After a failed request it waits for its backoff instead. If that open
+fails, telemetry keeps running and its next scheduled request opens a socket as usual;
+a broker that lacks the telemetry APIs is not tried again while Metadata lists it.
 A missing exporter leaves telemetry dormant. A successful Get with no matching
 CLIENT_METRICS resource keeps its UUID and polls without sending Push requests.
 Telemetry remains opt-in through the public factory options below.
@@ -217,10 +219,9 @@ settles. A later ordinary request captures its own authority for renewal, includ
 all internal SASL writes and readiness publication. It cannot inherit an expired
 opening request or adopt a newer request midway through authentication.
 
-A terminating Push is established-only: close never dials or starts authentication.
-If telemetry's own socket is still opening when close starts (it began before close),
-close lets that open finish within the close budget and sends the final on it. If it
-does not finish in time, no final is sent and the socket is closed.
+Close starts no connection or authentication itself. An open that telemetry began
+before close may still finish, within the close budget, and then carry the final; this
+is best effort. If it does not finish in time, no final is sent and the socket is closed.
 If authentication is due at preparation or becomes due while the final waits in
 the queue, the final is abandoned and only its captured transport is retired.
 An already-authenticated final can write once within the original close budget.

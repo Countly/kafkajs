@@ -191,10 +191,11 @@ module.exports = class ClientTelemetry {
   }
 
   /**
-   * Opens the dedicated socket again, sending nothing, when a subscription is held, nothing runs
-   * and the socket was closed because Metadata withdrew its endpoint: a listed broker the
-   * application has connected is used at once, so the next request and a close's final find an
-   * open socket. Called on every candidate change; one attach runs at a time. The schedule is
+   * Opens the dedicated socket again, sending nothing, when a subscription is held, nothing runs,
+   * no socket is open and telemetry is idle between successful requests (READY or POLL): a listed
+   * broker the application has connected is used at once, so the next request and a close's final
+   * find an open socket. Called on every candidate change; one attach runs at a time. After a
+   * failure (BACKOFF) it does nothing, so the backoff alone paces the next dial. The schedule is
    * unchanged, and a failed or stale attach is dropped without counting a failure, so the next
    * scheduled request opens a socket as usual.
    * @returns {void}
@@ -205,7 +206,7 @@ module.exports = class ClientTelemetry {
       this.handle ||
       this.running ||
       !this.subscription ||
-      ['DISABLED', 'DORMANT', 'STOPPED', 'CLOSING', 'CLOSED'].includes(this.state)
+      !['READY', 'POLL'].includes(this.state)
     )
       return
     this.run('attach').catch(() => this.stop())
@@ -407,7 +408,8 @@ module.exports = class ClientTelemetry {
    * @returns {Promise<object|null>} the open handle, or null when no candidate is usable or the
    *   request lost its authority. With no candidate, a request (not an attach) goes DORMANT, and is
    *   unsupported when a connected broker lacks the APIs.
-   * @throws {Error} the open's own failure; its socket is already retired
+   * @throws {Error} the open's own failure; its socket is already retired. A broker that lacks the
+   *   telemetry APIs (code 35) is refused until Metadata stops advertising it, as in `handleError`.
    */
   async attach(op) {
     const candidates = this.transport.candidates()
@@ -451,6 +453,9 @@ module.exports = class ClientTelemetry {
     })
     try {
       op.handle = await op.opening
+    } catch (error) {
+      if (this.classify(error).code === 35) this.refused.add(candidate.endpointRevision)
+      throw error
     } finally {
       op.opening = null
     }
@@ -774,8 +779,9 @@ module.exports = class ClientTelemetry {
   /**
    * Captures a distinct closing authority synchronously; no retry, setup or reconnect is allowed.
    * Close starts no dial, authentication or Get. An open of the dedicated socket already running
-   * (an attach or a request's open step) is adopted instead of cancelled: it continues under this
-   * close's authority and deadline and carries the final when it completes in time; otherwise no
+   * (an attach or a request's open step) is adopted instead of cancelled, even when its socket
+   * already reports connected: it continues under this close's authority and deadline, so it can no
+   * longer retire that socket, and carries the final when it completes in time; otherwise no
    * final is sent and its socket is retired. The settled episode keeps its result but releases its
    * codec wait and captured data.
    * @param {{deadline?:number,remaining?:Function,zero?:boolean}} budget original core remaining predicate
@@ -785,7 +791,8 @@ module.exports = class ClientTelemetry {
     if (this.closing) return this.closing.promise
     const old = this.handle
     const op = this.running
-    const opening = old?.isConnected() ? null : (op?.opening ?? null)
+    // Adopt by the open itself: its handle reports connected after ApiVersions, before it returns.
+    const opening = op?.opening ?? null
     const subscription = this.subscription
     const eligible = !!(
       (old?.isConnected() || opening) &&

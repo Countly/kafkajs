@@ -287,7 +287,7 @@ async function drive(round, spec) {
     expect(record.actual).toEqual({ kind: 'return', value: undefined })
   } else {
     // A fault in `run` itself stops telemetry as soon as a socket reopen calls it, leaving no timer.
-    if (round.machine.state !== 'STOPPED') round.tick()
+    if (spec !== INJECTORS.O15 || round.machine.state !== 'STOPPED') round.tick()
     await round.until(() => !round.machine.running)
   }
 }

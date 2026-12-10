@@ -1,4 +1,6 @@
 const Cluster = require('../../cluster')
+const Broker = require('../../broker')
+const ConnectionPool = require('../../network/connectionPool')
 const ClientTelemetry = require('../client')
 const TelemetryMetrics = require('../metrics')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
@@ -568,6 +570,32 @@ const holdAttach = ({ scripted }) => {
   return result
 }
 
+/**
+ * Re-attaches on node 1 after the bootstrap move, then lets a push on that socket run past its 30
+ * second watchdog: telemetry is then in BACKOFF with no socket and a Get armed for the backoff.
+ * @param {object} env what `start` returned
+ * @returns {Promise<void>}
+ */
+const timeOutPush = async (env) => {
+  const { scripted, cluster, client, manual } = env
+  await offBootstrap(env)
+  await cluster.brokerPool.brokers[1].connect()
+  await until(() => client.handle?.isConnected() === true)
+  const hold = scripted.holdReply({ api: 'PushTelemetry', node: 1, generation: 2 })
+  fire(manual)
+  await hold.executed()
+  const watchdog = manual.timers.find(
+    ({ cleared, fired, delay }) => !cleared && !fired && delay === 30000
+  )
+  watchdog.fired = true
+  manual.clock.time += 30000
+  watchdog.fn()
+  await until(() => client.state === 'BACKOFF' && client.running === null)
+  await until(() => scripted.socketOf(1, 2).destroyed)
+  expect(client.handle).toBeNull()
+  expect(armed(manual)).toBe(1)
+}
+
 /** @returns {Array<[number, number, boolean]>} each push as `[node, connection, terminating]` */
 const pushes = ({ scripted }) =>
   scripted
@@ -794,5 +822,145 @@ describe('Telemetry re-attaches to a listed broker after leaving the bootstrap a
     expect(scripted.socketOf(1, 2).destroyed).toBe(true)
     expect(client.handle).toBeNull()
     expect(client.state).toBe('CLOSED')
+  })
+
+  test('close after the attach negotiated but before its open returned adopts it and sends exactly one final on that socket', async () => {
+    env = await start()
+    const { scripted, cluster, client } = env
+    await offBootstrap(env)
+    const connect = Broker.prototype.connect
+    let closing = null
+    let connectedAtClose = null
+    jest.spyOn(Broker.prototype, 'connect').mockImplementation(async function (...args) {
+      const result = await connect.apply(this, args)
+      if (!closing && this.connectionPool === env.built.mock.results[1]?.value) {
+        connectedAtClose = client.handle?.isConnected() ?? null
+        closing = client.close()
+      }
+      return result
+    })
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => closing !== null)
+    await closing
+
+    expect(connectedAtClose).toBe(true)
+    expect(pushes(env)).toEqual([[1, 2, true]])
+    expect(opens(env)).toHaveLength(2)
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('CLOSED')
+  })
+
+  test('close while the attach still waits for the old socket to close adopts it before its socket exists, and the socket it then opens carries the one final', async () => {
+    env = await start()
+    const { scripted, cluster, client } = env
+    const destroy = ConnectionPool.prototype.destroy
+    let release
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    jest.spyOn(ConnectionPool.prototype, 'destroy').mockImplementation(function (options) {
+      const done = destroy.call(this, options)
+      return this === env.built.mock.results[0]?.value ? gate.then(() => done) : done
+    })
+    await offBootstrap(env)
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => client.running?.action === 'attach')
+    await settle()
+    expect(opens(env)).toHaveLength(1)
+    expect(client.handle).toBeNull()
+
+    const closing = client.close()
+    expect(client.state).toBe('CLOSING')
+    release()
+    await closing
+
+    expect(pushes(env)).toEqual([[1, 2, true]])
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+    ])
+    expect(scripted.socketOf(1, 2).destroyed).toBe(true)
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('CLOSED')
+  })
+
+  test("close during a Get's own open step adopts it: the open carries the one final and the Get is never sent", async () => {
+    env = await start()
+    const { scripted, client, manual } = env
+    await timeOutPush(env)
+    const open = scripted.holdReply({ api: 'ApiVersions', node: 1, generation: 3 })
+    fire(manual)
+    await open.executed()
+    expect(client.running.action).toBe('get')
+    expect(client.state).toBe('BACKOFF')
+
+    const closing = client.close()
+    await settle()
+    expect(scripted.socketOf(1, 3).destroyed).toBe(false)
+    open.deliver()
+    await closing
+
+    expect(pushes(env)).toEqual([
+      [1, 2, false],
+      [1, 3, true],
+    ])
+    expect(env.telemetry()).toEqual([
+      ['GetTelemetrySubscriptions', 0],
+      ['PushTelemetry', 1],
+      ['PushTelemetry', 1],
+    ])
+    expect(scripted.socketOf(1, 3).destroyed).toBe(true)
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('CLOSED')
+  })
+
+  test('a broker event during the backoff after a failure dials nothing, and the Get opens the socket when the backoff ends', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await timeOutPush(env)
+    const get = next(manual)
+
+    cluster.brokerPool.notifyTelemetryAdvertisements()
+    await settle()
+
+    expect(opens(env)).toHaveLength(2)
+    expect(client.running).toBeNull()
+    expect(client.handle).toBeNull()
+    expect(armedTimers(manual)).toEqual([get])
+
+    fire(manual)
+    await until(() => scripted.tally('GetTelemetrySubscriptions', 'answered') === 2)
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+      [1, 9092],
+    ])
+  })
+
+  test('an attach to a broker that lacks the telemetry APIs refuses that broker, so later broker events do not dial it again', async () => {
+    env = await start()
+    const { scripted, cluster, client } = env
+    await offBootstrap(env)
+    scripted.answer('ApiVersions', (_fields, { node, generation }) => ({
+      apiKeys: scripted
+        .apiVersionsTable()
+        .filter(({ apiKey }) => !(node === 1 && generation === 2 && [71, 72].includes(apiKey))),
+    }))
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => opens(env).length === 2 && client.running === null)
+    await until(() => scripted.socketOf(1, 2).destroyed)
+    expect([...client.refused]).toEqual([client.candidate.endpointRevision])
+
+    cluster.brokerPool.notifyTelemetryAdvertisements()
+    await settle()
+
+    expect(opens(env)).toHaveLength(2)
+    expect(client.handle).toBeNull()
+    expect(client.state).toBe('READY')
+    expect(client.failures).toBe(0)
   })
 })
