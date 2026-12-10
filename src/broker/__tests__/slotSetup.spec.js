@@ -11,6 +11,7 @@ const { newLogger } = require('testHelpers')
 const { createScriptedCluster, shareScript } = require('../../../testHelpers/scriptedCluster')
 const literal = require('../../../testHelpers/wire/expected')
 const { flush } = require('../../../testHelpers/shareHarness')
+const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 
 const NODE = { id: 0, host: 'node0', port: 9092 }
 const SASL = { mechanism: 'plain', username: 'u', password: 'p' }
@@ -254,10 +255,16 @@ describe('Broker > a request built before its slot negotiated', () => {
             : entry
         ),
     }))
-    cluster.answer('Fetch', () => ({ partitions: [] }))
+    cluster.answer('Fetch', () => ({ partitions: [{ partition: 0, errorCode: 0, records: false }] }))
     await broker.connect()
     const fetch = () =>
-      broker.fetch({ maxWaitTime: 0, minBytes: 1, maxBytes: 1024, topics: [], topicIds: new Map() })
+      broker.fetch({
+        maxWaitTime: 0,
+        minBytes: 1,
+        maxBytes: 1024,
+        topics: [{ topic: TOPIC, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1024 }] }],
+        topicIds: new Map([[TOPIC, TOPIC_ID]]),
+      })
     const fetches = () =>
       cluster
         .requests()
