@@ -727,6 +727,16 @@ says so, `groupProtocol: 'consumer'`.
   cost; it is the price of not reading from a replica that may no longer be following the leader you
   think it is.
 
+- **A preferred read replica that cannot serve its partition is dropped.** When a Fetch answer
+  fails a partition with an error that asks for fresh metadata, `OFFSET_NOT_AVAILABLE` included
+  (a follower whose high watermark is behind the fetch position), the consumer drops that
+  partition's preferred read replica, asks for one Metadata refresh and fetches the partition from
+  the leader next round, as the Java client does. The leader names a replica again once one can
+  serve. kafkajs 2.2.4 never dropped a replica on an error: it kept asking the same follower until
+  the entry expired at `metadataMaxAge`, and an `OFFSET_NOT_AVAILABLE` failed the whole fetch
+  round. A follower that keeps lagging can make reads alternate between it and the leader, one
+  round each, as in the Java client.
+
 - **`UNKNOWN_LEADER_EPOCH` no longer loops on offset lookups.** When a broker reports that the
   client is ahead of it — `UNKNOWN_LEADER_EPOCH`, most visibly from `admin.fetchTopicOffsets` and
   from consumer offset resets — the client now forgets its cached leader epoch for the partitions
