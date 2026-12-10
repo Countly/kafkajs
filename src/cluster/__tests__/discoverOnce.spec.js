@@ -670,8 +670,8 @@ describe('BrokerPool > discoverOnce', () => {
 
   describe('when the pool is disconnected during the pass', () => {
     /**
-     * A pool whose only table broker, when asked for, disconnects the pool and then fails, as a
-     * broker whose connection a close ended does.
+     * A pool whose only table broker, when asked for, disconnects the pool and then is gone from
+     * the table, as a broker a close removed is.
      * @returns {BrokerPool}
      */
     const disconnectedByLookup = () => {
@@ -679,7 +679,7 @@ describe('BrokerPool > discoverOnce', () => {
       pool.brokers = { 1: { isConnected: () => false, retire: jest.fn(async () => {}) } }
       pool.findBroker = jest.fn(async () => {
         await pool.disconnect()
-        throw retriesSpent(new KafkaJSRequestTimeoutError('ApiVersions timed out'))
+        throw new KafkaJSBrokerNotFound('Broker 1 not found')
       })
       return pool
     }
