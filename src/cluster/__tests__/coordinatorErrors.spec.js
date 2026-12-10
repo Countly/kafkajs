@@ -288,6 +288,9 @@ describe('Cluster > instrumentation of a request a port move refuses while queue
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
       env = await start()
       const { scripted, broker1, of } = env
+      const node1Metadata = () =>
+        scripted.requests().filter(({ api, node }) => api === 'Metadata' && node === 1)
+      const warm = node1Metadata()
 
       const hold = scripted.holdReply({ api: 'Metadata', node: 1 })
       const held = outcome(broker1.metadata([]))
@@ -329,9 +332,7 @@ describe('Cluster > instrumentation of a request a port move refuses while queue
 
       expect(of('timeout')).toEqual([])
       expect(of('queue').at(-1).queueSize).toBe(0)
-      expect(
-        scripted.requests().filter(({ api, node }) => api === 'Metadata' && node === 1)
-      ).toEqual([written])
+      expect(node1Metadata()).toEqual([...warm, written])
       scripted.assertClean()
     }
   )

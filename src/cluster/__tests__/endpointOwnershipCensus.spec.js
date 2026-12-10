@@ -18,6 +18,8 @@ const HOST = '127.0.0.1'
 const GROUP = 'census-group'
 const TOPIC_A = '11111111-1111-4111-8111-111111111111'
 const RETRY = { retries: 0, initialRetryTime: 1 }
+/** An idempotent producer must allow retries. */
+const PRODUCER_RETRY = { retries: 2, initialRetryTime: 1, maxRetryTime: 5 }
 const REQUEST_TIMEOUT = 1000
 const SASL = { mechanism: 'plain', username: 'u', password: 'p' }
 
@@ -44,6 +46,31 @@ const until = async (condition) => {
   }
   expect(condition()).toBe(true)
 }
+
+/**
+ * Waits on real timers, for up to five seconds, until `condition` holds.
+ * @param {() => boolean} condition
+ * @param {() => object} trace what the failure reports when it never holds
+ * @returns {Promise<void>}
+ * @throws {Error} naming the trace when the condition never held
+ */
+const eventually = async (condition, trace) => {
+  const deadline = Date.now() + 5000
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  if (!condition()) throw new Error(`Condition never held: ${JSON.stringify(trace())}`)
+}
+
+/**
+ * @param {ScriptedCluster} scripted
+ * @returns {object} the requests written, by API, node and socket, and the sockets still open
+ */
+const traceOf = (scripted) => ({
+  requests: scripted.requests().map(({ api, node, generation }) => `${api}@${node}/${generation}`),
+  open: openSockets(scripted),
+  failures: scripted.failures().map(({ message }) => message),
+})
 
 /** Lets every ready microtask and I/O callback run. */
 const flush = async (turns = 6) => {
@@ -164,12 +191,18 @@ const ROLES = {
       consumer.run({ eachMessage: async () => {} })
       await waitForConsumerToJoinGroup(consumer)
       const fetches = () => scripted.requests().filter(({ api }) => api === 'Fetch').length
-      await until(() => fetches() >= 1)
+      await eventually(
+        () => fetches() >= 1,
+        () => traceOf(scripted)
+      )
       return {
         during: null,
         repeat: async () => {
           const before = fetches()
-          await until(() => fetches() >= before + 3)
+          await eventually(
+            () => fetches() >= before + 3,
+            () => traceOf(scripted)
+          )
         },
         close: () => consumer.disconnect(),
       }
@@ -195,7 +228,7 @@ const ROLES = {
       const producer = createProducer({
         cluster,
         logger: newLogger(),
-        retry: RETRY,
+        retry: PRODUCER_RETRY,
         transactionalId: 'census-tx',
       })
       await producer.connect()
@@ -236,12 +269,13 @@ const ROLES = {
       const brokers = Object.keys(cluster.brokerPool.brokers).length
       hold.deliver()
       await call
-      await until(() => openSockets(scripted) === brokers)
+      const settledOpen = () => openSockets(scripted) === brokers
+      await eventually(settledOpen, () => traceOf(scripted))
       return {
         during,
         repeat: async () => {
           await fetchOffsets()
-          await until(() => openSockets(scripted) === brokers)
+          await eventually(settledOpen, () => traceOf(scripted))
         },
         close: () => admin.disconnect(),
       }
@@ -291,7 +325,8 @@ describe('Endpoint ownership census', () => {
       await cluster.connect()
       expect(wire(scripted)).toEqual({ open: 1, opened: 1, negotiations: 1 })
       await cluster.refreshMetadata()
-      await until(() => openSockets(scripted) === 0)
+      const allClosed = () => openSockets(scripted) === 0
+      await eventually(allClosed, () => traceOf(scripted))
       expect(cluster.brokerPool.seedBroker).toBeUndefined()
 
       // Both slots are opened before the first negotiation, so each pool negotiates once.
@@ -331,7 +366,7 @@ describe('Endpoint ownership census', () => {
       expect(wire(scripted)).toEqual(repeated)
 
       await work.close()
-      await until(() => openSockets(scripted) === 0)
+      await eventually(allClosed, () => traceOf(scripted))
       expect(wire(scripted)).toEqual({ ...repeated, open: 0 })
       expect(cluster.coordinatorRegistry.transports.size).toBe(0)
       expect(cluster.brokerPool.draining.size).toBe(0)
@@ -345,6 +380,30 @@ describe('Endpoint ownership census', () => {
     'a partition listener that disconnects during a leader-hint move waits for the replaced connection by its %s, its drain reserved before the listener runs, no dial to the hinted address and nothing left behind',
     async (end) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      const armed = new Map()
+      for (const [set, clear] of [
+        ['setTimeout', 'clearTimeout'],
+        ['setInterval', 'clearInterval'],
+      ]) {
+        const fakeSet = global[set]
+        const fakeClear = global[clear]
+        global[set] = (fn, ms, ...args) => {
+          const id = fakeSet(
+            (...given) => {
+              if (set === 'setTimeout') armed.delete(id)
+              return fn(...given)
+            },
+            ms,
+            ...args
+          )
+          armed.set(id, `${set} ${ms} ${new Error().stack.split('\n').slice(2, 7).join(' < ')}`)
+          return id
+        }
+        global[clear] = (id) => {
+          armed.delete(id)
+          return fakeClear(id)
+        }
+      }
       const scripted = new ScriptedCluster({
         nodes: [...THREE, { id: 12, host: HOST, port: 9096 }],
       })
@@ -471,7 +530,10 @@ describe('Endpoint ownership census', () => {
         0, 0, 0,
       ])
       expect([brokerPool.setupStates.refs.size, brokerPool.setupStates.live.size]).toEqual([0, 0])
-      expect(jest.getTimerCount()).toBe(0)
+      expect({ count: jest.getTimerCount(), armed: [...armed.values()] }).toEqual({
+        count: 0,
+        armed: [],
+      })
 
       // The hint's write belongs to the closed lifecycle: publishing it again moves nothing.
       expect(publish()).toBe(0)
@@ -514,11 +576,12 @@ describe('Endpoint ownership census', () => {
       const { brokerPool, coordinatorRegistry: registry } = cluster
 
       const expectBounded = async () => {
-        await until(
+        await eventually(
           () =>
             registry.draining.size === 0 &&
             brokerPool.draining.size === 0 &&
-            brokerPool.drainingPools.size === 0
+            brokerPool.drainingPools.size === 0,
+          () => traceOf(scripted)
         )
         const { setupStates } = brokerPool
         expect({
@@ -526,16 +589,20 @@ describe('Endpoint ownership census', () => {
           transports: registry.transports.size,
           table: Object.keys(brokerPool.brokers).sort(),
           live: setupStates.live.size,
-          failures: setupStates.entries.size,
+          failed: [...setupStates.entries]
+            .filter(([, { failures }]) => failures > 0)
+            .map(([address]) => address),
           blackouts: setupStates.blackouts.size,
         }).toEqual({
           slots: 0,
           transports: 0,
           table: ids().map(String).sort(),
           live: 0,
-          failures: 0,
+          failed: [],
           blackouts: 0,
         })
+        // An entry a cancelled setup left is kept only while a pool at its address lives.
+        expect(setupStates.entries.size).toBeLessThanOrEqual(THREE.length)
         expect([...setupStates.refs.values()].every((count) => count === 1)).toBe(true)
         expect(setupStates.refs.size).toBeLessThanOrEqual(THREE.length)
         expect(openSockets(scripted)).toBeLessThanOrEqual(THREE.length)
@@ -575,7 +642,10 @@ describe('Endpoint ownership census', () => {
       await cluster.refreshMetadata()
       const rebound = await cluster.resolveCoordinator(lease, { force: true })
       expect(rebound.nodeId).toBe(base + 1)
-      await until(() => registry.draining.size === 0)
+      await eventually(
+        () => registry.draining.size === 0,
+        () => traceOf(scripted)
+      )
       expect(registry.transports.size).toBe(1)
       lease.release()
       await expectBounded()
@@ -591,7 +661,11 @@ describe('Endpoint ownership census', () => {
         0, 0, 0,
       ])
       expect([brokerPool.draining.size, brokerPool.drainingPools.size]).toEqual([0, 0])
-      expect([brokerPool.setupStates.refs.size, brokerPool.setupStates.live.size]).toEqual([0, 0])
+      expect([
+        brokerPool.setupStates.refs.size,
+        brokerPool.setupStates.live.size,
+        brokerPool.setupStates.entries.size,
+      ]).toEqual([0, 0, 0])
       scripted.assertClean()
     },
     30000
@@ -606,10 +680,19 @@ describe('Endpoint ownership census', () => {
     })
     const admin = kafka.admin()
     await admin.connect()
+    // The first Metadata answer retires the bootstrap socket.
+    await admin.fetchTopicMetadata({ topics: [TOPIC] })
+    await eventually(
+      () => openSockets(scripted) === 0,
+      () => traceOf(scripted)
+    )
     const hold = scripted.holdReply({ api: 'OffsetFetch' })
     const call = outcome(admin.fetchOffsets({ groupId: GROUP, topics: [TOPIC] }))
     await hold.executed()
-    await until(() => openSockets(scripted) === 2)
+    await eventually(
+      () => openSockets(scripted) === 2,
+      () => traceOf(scripted)
+    )
     await flush()
 
     const during = await probe.snapshot()
