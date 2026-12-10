@@ -145,4 +145,24 @@ describe('NodeSetupStates bounds', () => {
     await pool.destroy({ drainTimeout: 0 })
     expect(states.refs.has('p:1')).toBe(false)
   })
+
+  test('assigning a pool the state it already holds keeps that state, its blackout and its single reference', async () => {
+    const pool = new ConnectionPool({ host: 'p', port: 1, clientId: 'c', logger: newLogger() })
+    pool.recordAuthenticationFailure('auth')
+    const own = pool.setupStates
+
+    pool.setupStates = own
+    expect(pool.setupStates).toBe(own)
+    expect(own.blackout('p:1')).toMatchObject({ errorMessage: 'auth' })
+    expect(own.refs.get('p:1')).toBe(1)
+
+    pool.setupStates = states
+    pool.setupStates = states
+    expect(states.refs.get('p:1')).toBe(1)
+    expect(own.refs.size).toBe(0)
+
+    pool.retire()
+    await pool.destroy({ drainTimeout: 0 })
+    expect(states.refs.has('p:1')).toBe(false)
+  })
 })

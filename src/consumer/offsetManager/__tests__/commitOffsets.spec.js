@@ -310,4 +310,49 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
     await failDefaultReset(false)
     expect(offsetManager.committedOffsets()[topic1]).toEqual({ 0: '7' })
   })
+
+  describe('a default reset commit that succeeds', () => {
+    let topicId
+
+    beforeEach(() => {
+      topicId = 'id-1'
+      mockCluster.topicId = jest.fn(() => topicId)
+      mockCluster.defaultOffset = jest.fn(() => '0')
+      offsetManager.topicConfigurations = { [topic1]: { fromBeginning: false } }
+      offsetManager.committedOffsets()[topic1] = { 0: '7' }
+    })
+
+    it.each([
+      ['settles the reset of the incarnation it was sent for', 'id-1', 1],
+      ['only fences when the topic was recreated while the commit was in flight', 'id-2', 0],
+    ])('clears the cached offset and %s', async (_, idAfterCommit, applied) => {
+      const apply = jest.spyOn(offsetManager.operations, 'apply')
+      mockCoordinator.offsetCommit.mockImplementation(async () => {
+        topicId = idAfterCommit
+      })
+
+      await offsetManager.setDefaultOffset({ topic: topic1, partition: 0 })
+
+      expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
+      expect(offsetManager.committedOffsets()[topic1]).toEqual({})
+      expect(apply).toHaveBeenCalledTimes(applied)
+    })
+
+    it('leaves the cell and the settlement alone when a newer operation reached the partition while the commit was in flight', async () => {
+      const apply = jest.spyOn(offsetManager.operations, 'apply')
+      mockCoordinator.offsetCommit.mockImplementation(async (request, options) => {
+        options[ON_WRITE]()
+        const newer = offsetManager.operations.begin([{ topic: topic1, partition: 0 }], {
+          mutation: true,
+        })
+        offsetManager.operations.fence(newer, topic1, 0)
+      })
+
+      await offsetManager.setDefaultOffset({ topic: topic1, partition: 0 })
+
+      expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
+      expect(offsetManager.committedOffsets()[topic1]).toEqual({ 0: '7' })
+      expect(apply).not.toHaveBeenCalled()
+    })
+  })
 })
