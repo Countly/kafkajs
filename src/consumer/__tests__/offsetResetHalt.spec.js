@@ -668,13 +668,13 @@ const withValidationBroker = (ctx, { leaderEpoch = -1, endOffset = '-1' } = {}) 
 }
 
 test.each([
-  ['a known', { leaderEpoch: 2, endOffset: '4' }, '4', 'in a fetch round'],
-  ['a known', { leaderEpoch: 2, endOffset: '4' }, '4', 'without a fetch round'],
-  ['an unknown', { leaderEpoch: -1, endOffset: '-1' }, null, 'in a fetch round'],
-  ['an unknown', { leaderEpoch: -1, endOffset: '-1' }, null, 'without a fetch round'],
+  ['a known', 'in a fetch round', { leaderEpoch: 2, endOffset: '4' }, '4'],
+  ['a known', 'without a fetch round', { leaderEpoch: 2, endOffset: '4' }, '4'],
+  ['an unknown', 'in a fetch round', { leaderEpoch: -1, endOffset: '-1' }, null],
+  ['an unknown', 'without a fetch round', { leaderEpoch: -1, endOffset: '-1' }, null],
 ])(
   'a validation reply with %s divergence under none halts the partition %s and leaves its position',
-  async (_, reply, divergingOffset, round) => {
+  async (_, round, reply, divergingOffset) => {
     const ctx = noneGroup({ committed: '7' })
     const { broker } = withValidationBroker(ctx, reply)
     const single = [{ topic: TOPIC, partitions: [0] }]
