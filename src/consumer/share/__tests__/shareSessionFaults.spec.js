@@ -3044,18 +3044,15 @@ class SessionFaultCase extends DataFaultCase {
         'recreation metadata'
       )
     })
-    this.observer.watch(
-      this.realCluster.metadataCache,
-      'update',
-      (cache, [metadata, scope], next) => {
-        // structuredClone would return outer-realm arrays under Jest and break strict equality.
-        this.recreationMetadata = {
-          topicMetadata: metadata.topicMetadata.map(({ topic, topicId }) => ({ topic, topicId })),
-        }
-        this.metadataWasCurrent = scope.isCurrent()
-        return next()
+    this.observer.watch(this.realCluster.metadataCache, 'update', (cache, [metadata], next) => {
+      // structuredClone would return outer-realm arrays under Jest and break strict equality.
+      this.recreationMetadata = {
+        topicMetadata: metadata.topicMetadata.map(({ topic, topicId }) => ({ topic, topicId })),
       }
-    )
+      const { fence } = this.recreationRefresh.scope
+      this.metadataWasCurrent = !fence.closed && fence.guard() === null
+      return next()
+    })
     this.metadataGate = this.holdWire({ api: 'Metadata' })
     this.gate.release(
       fetchAnswer([

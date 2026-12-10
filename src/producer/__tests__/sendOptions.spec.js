@@ -3720,11 +3720,13 @@ describe('Producer > send options', () => {
         return refreshHeld.then(() => metadataAnswer())
       })
       const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
-      // The held refresh must outlive the delivery timeout: the Metadata line bounds a request at
-      // the request timeout even when the connection does not enforce it.
+      // The held refresh must outlive p1's delivery timeout (5000 ms = linger + requestTimeout, the
+      // least allowed), and the Metadata line ends a request 200 ms after the request timeout even
+      // when the connection does not enforce it. So the refresh starts at 1900 ms, within 200 ms of
+      // the linger, and its bound passes at 5100 ms, after p1's deadline.
       const producer = new Kafka({
         ...cluster.kafkaOptions(),
-        requestTimeout: 10000,
+        requestTimeout: 3000,
         enforceRequestTimeout: false,
       }).producer({
         idempotent: false,
@@ -3787,7 +3789,7 @@ describe('Producer > send options', () => {
         p0Predecessor.catch(() => {})
         await waitFor(() => p0Entered)
         expect(rig.produced()).toEqual([])
-        await jest.advanceTimersByTimeAsync(500)
+        await jest.advanceTimersByTimeAsync(900)
 
         let p0SuccessorSettled = false
         const p0Successor = rig.producer.send({
@@ -3812,13 +3814,14 @@ describe('Producer > send options', () => {
         expect(refreshNodes).toEqual([1])
         expect(p1LeaderLookups).toBeGreaterThanOrEqual(1)
 
-        await jest.advanceTimersByTimeAsync(3500)
+        await jest.advanceTimersByTimeAsync(3150)
         expect(await p1).toMatchObject({
           name: 'KafkaJSDeliveryTimeout',
           outcome: 'unsent',
           cause: leaderUnavailable,
         })
         expect(p0SuccessorSettled).toBe(false)
+        expect(refreshCount).toBe(1)
 
         holdRefresh = false
         releaseRefresh()

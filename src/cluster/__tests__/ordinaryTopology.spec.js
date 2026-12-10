@@ -866,7 +866,9 @@ describe('Cluster > ordinary topology', () => {
     const update = jest.spyOn(cluster.metadataCache, 'update')
     const telemetry = jest.spyOn(pool, 'notifyTelemetryAdvertisements')
     const notes = []
-    cluster.onRoutingChange(() => notes.push(pool.metadata.topicMetadata.map(({ topic }) => topic)))
+    // The image keeps the answer's row order, which neither the client nor the broker defines.
+    const imageTopics = () => pool.metadata.topicMetadata.map(({ topic }) => topic).sort()
+    cluster.onRoutingChange(() => notes.push(imageTopics()))
     followUp.deliver()
     await Promise.all([b, c])
 
@@ -874,7 +876,7 @@ describe('Cluster > ordinary topology', () => {
     expect(update).toHaveBeenCalledTimes(1)
     expect(telemetry).toHaveBeenCalledTimes(1)
     expect(notes).toEqual([['b', 'c']])
-    expect(pool.metadata.topicMetadata.map(({ topic }) => topic)).toEqual(['b', 'c'])
+    expect(imageTopics()).toEqual(['b', 'c'])
     expect([cluster.metadataCache.leader('b', 0), cluster.metadataCache.leader('c', 0)]).toEqual([
       1, 2,
     ])
@@ -1166,7 +1168,8 @@ describe('Cluster > ordinary topology', () => {
       c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
     }
     await cluster.connect()
-    await cluster.refreshMetadata()
+    // Targets, so the scoped answer for c keeps a's cached row and only a late answer could move it.
+    await cluster.addMultipleTargetTopics(['a', 'b', 'c'])
     const pool = cluster.brokerPool
     const one = await cluster.findBroker({ nodeId: 1 })
     const two = await cluster.findBroker({ nodeId: 2 })
@@ -1383,6 +1386,58 @@ describe('MetadataRequests', () => {
     next.release()
     expect(line.current).toBeNull()
     expect(line.pending).toEqual([])
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  /** @returns {object} a broker double that writes each Metadata request and never answers */
+  const silentBroker = () => ({
+    metadata: jest.fn(async (topics, options) => {
+      options[ON_WRITE]()
+      return new Promise(() => {})
+    }),
+  })
+
+  test('a written request every demand has left stays outstanding on the line and holds no timer', () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const broker = silentBroker()
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+
+    const abandoned = line.enroll(demandOf(['a'], broker))
+    const outstanding = line.current
+    expect(jest.getTimerCount()).toBe(1)
+    jest.advanceTimersByTime(1000)
+    abandoned.release()
+
+    expect(jest.getTimerCount()).toBe(0)
+    expect(line.current).toBe(outstanding)
+    expect(outstanding.settled).toBe(false)
+    line.close()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test('a demand that enrols after the bound of an abandoned request has passed goes out on the next timer turn', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+    const broker = silentBroker()
+    const line = new MetadataRequests({ revision: () => 0, select: () => broker, bound: 5000 })
+
+    const abandoned = line.enroll(demandOf(['a'], broker))
+    const outstanding = line.current
+    abandoned.release()
+    jest.advanceTimersByTime(6000)
+    expect(line.current).toBe(outstanding)
+    expect(outstanding.settled).toBe(false)
+
+    const next = line.enroll(demandOf(['b'], broker))
+    expect(broker.metadata).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(1)
+    jest.advanceTimersByTime(0)
+    expect(outstanding.settled).toBe(true)
+    expect(broker.metadata).toHaveBeenCalledTimes(2)
+    expect(broker.metadata.mock.calls[1][0]).toEqual(['b'])
+
+    line.close()
+    await expect(next.answer).rejects.toBeInstanceOf(KafkaJSConnectionError)
+    next.release()
     expect(jest.getTimerCount()).toBe(0)
   })
 
