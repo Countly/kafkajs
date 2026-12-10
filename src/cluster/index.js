@@ -459,6 +459,11 @@ module.exports = class Cluster {
        *   any application connection; see `BrokerPool#telemetryCandidates`
        */
       candidates: () => source.telemetryCandidates(),
+      /**
+       * @param {object} candidate an advertisement `candidates` returned
+       * @returns {boolean} whether Metadata still advertises it; see `BrokerPool#telemetryAdvertised`
+       */
+      isAdvertised: (candidate) => source.telemetryAdvertised(candidate),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
         source.telemetryAdvertisementListener = listener ? () => sharedSetup(listener) : null

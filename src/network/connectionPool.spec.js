@@ -7,6 +7,7 @@ const {
   respondWithFrame,
 } = require('testHelpers')
 const ConnectionPool = require('./connectionPool')
+const { KafkaJSConnectionError } = require('../errors')
 const { ConnectionSetupPolicy, NodeSetupStates } = require('./connectionSetup')
 
 describe('ConnectionPool', () => {
@@ -413,6 +414,62 @@ describe('ConnectionPool structural invariant', () => {
       const headerH1 = readRequestHeader(sockets[1].writes[1])
       respondWithFrame(sockets[1], headerH1.correlationId, 0, Buffer.alloc(0))
       await Promise.all([h0, h1])
+    } finally {
+      await widthTwo.destroy({ drainTimeout: 0 })
+    }
+  })
+
+  it('retiring refuses what is queued unwritten on both slots and what reaches a connection later, and still answers the written requests', async () => {
+    const sockets = []
+    const factory = (opts) => {
+      const created = createFakeSocketFactory()
+      sockets.push(created.state)
+      return created.factory(opts)
+    }
+    const widthTwo = new ConnectionPool(
+      connectionOpts({ socketFactory: factory, poolSize: 2, maxInFlightRequests: 1 })
+    )
+    const protocolOf = (apiKey, apiName) => ({
+      request: { apiKey, apiVersion: 0, apiName, encode: async () => new Encoder().writeInt32(1) },
+      response: { decode: async () => ({ ok: true }), parse: async (data) => data },
+    })
+    const heartbeat = () => protocolOf(apiKeys.Heartbeat, 'Heartbeat')
+    const fetch = () => protocolOf(apiKeys.Fetch, 'Fetch')
+    const refusal = (promise) => promise.catch((error) => error)
+
+    try {
+      const control = await widthTwo.getConnectionByRequest({
+        request: { apiKey: apiKeys.Heartbeat },
+      })
+      const fetching = await widthTwo.getConnectionByRequest({ request: { apiKey: apiKeys.Fetch } })
+      const written = [widthTwo.send(heartbeat(), control), widthTwo.send(fetch(), fetching)]
+      await new Promise(setImmediate)
+      const queued = [
+        refusal(widthTwo.send(heartbeat(), control)),
+        refusal(widthTwo.send(fetch(), fetching)),
+      ]
+      await new Promise(setImmediate)
+      expect(control.requestQueue.pending).toHaveLength(1)
+      expect(fetching.requestQueue.pending).toHaveLength(1)
+
+      widthTwo.retire()
+
+      const late = refusal(control.send(heartbeat()))
+      const refused = await Promise.all([...queued, late])
+      for (const error of refused) {
+        expect(error).toBeInstanceOf(KafkaJSConnectionError)
+        expect(error.message).toBe('This broker connection was replaced')
+      }
+      expect(control.requestQueue.pending).toHaveLength(0)
+      expect(fetching.requestQueue.pending).toHaveLength(0)
+
+      for (const socket of sockets) {
+        const { correlationId } = readRequestHeader(socket.writes[0])
+        respondWithFrame(socket, correlationId, 0, Buffer.alloc(0))
+      }
+      await expect(Promise.all(written)).resolves.toEqual([{ ok: true }, { ok: true }])
+      await new Promise(setImmediate)
+      expect(sockets.map(({ writes }) => writes.length)).toEqual([1, 1])
     } finally {
       await widthTwo.destroy({ drainTimeout: 0 })
     }

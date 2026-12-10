@@ -72,6 +72,7 @@ module.exports = class ClientTelemetry {
     this.omittedPoints = 0n
     this.warnedSubscription = null
     this.transport.onCandidatesChanged?.(() => {
+      this.leaveWithdrawnCandidate()
       if (this.connected && this.state === 'DORMANT') this.resume()
     })
   }
@@ -144,6 +145,39 @@ module.exports = class ClientTelemetry {
     this.settleWaiters(reason)
   }
 
+  /**
+   * Leaves an endpoint the cluster no longer advertises (its broker moved or left): the running
+   * request is abandoned and the dedicated socket closes at once, so nothing still unwritten on it
+   * is written, then the same action runs again at once on a current candidate. A written push
+   * stays counted, as on a failed connection. The bootstrap address is never withdrawn.
+   * @returns {void}
+   */
+  leaveWithdrawnCandidate() {
+    const candidate = this.candidate
+    if (
+      !candidate ||
+      !this.connected ||
+      ['DISABLED', 'STOPPED', 'CLOSING', 'CLOSED'].includes(this.state) ||
+      this.transport.isAdvertised(candidate)
+    )
+      return
+    this.candidate = null
+    const op = this.running
+    if (op) {
+      this.running = null
+      this.abandon(op)
+      op.cancel()
+      this.clock.clearTimeout(this.watchdog)
+      this.watchdog = null
+    }
+    const handle = this.handle ?? op?.handle
+    this.handle = null
+    this.transportRevision = this.issue()
+    this.payload.retire()
+    if (handle) this.observeRetire(handle)
+    if (op) this.schedule(op.action, 0)
+  }
+
   /** @param {object} handle captured dedicated socket @returns {void} rejection observed immediately */
   observeRetire(handle) {
     Promise.resolve()
@@ -192,6 +226,7 @@ module.exports = class ClientTelemetry {
   async run(action) {
     if (this.running || !this.connected) return
     const op = {
+      action,
       revision: this.issue(),
       lifecycle: this.lifecycle,
       transport: this.transportRevision,

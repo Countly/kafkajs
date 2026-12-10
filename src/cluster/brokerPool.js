@@ -963,6 +963,20 @@ module.exports = class BrokerPool {
   }
 
   /**
+   * Whether Metadata still advertises a telemetry candidate's endpoint, read from memory. The
+   * bootstrap address stays usable as telemetry's own address, and while the table is empty (after
+   * a rebootstrap, before the next image) nothing is withdrawn; otherwise the table must still hold
+   * the candidate's node at its host and port.
+   * @param {{ nodeId: number|null, host: string, port: number }} candidate
+   * @returns {boolean} false once a Metadata image or hint moved or removed that node
+   */
+  telemetryAdvertised({ nodeId, host, port }) {
+    if (nodeId === null || keys(this.brokers).length === 0) return true
+    const pool = this.brokers[nodeId]?.connectionPool
+    return pool?.host === host && pool?.port === port
+  }
+
+  /**
    * Copies one connected broker's current advertisement. Revisions are issued on
    * pool/generation/node changes and never reused on this owner.
    * @private

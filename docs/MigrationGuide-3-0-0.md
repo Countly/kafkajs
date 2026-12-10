@@ -1723,9 +1723,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   versions that connection already negotiated: without the telemetry APIs it reports them
   unsupported with no request and no dial; with them it opens its own connection to the bootstrap
   address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
-  stays on the broker it picked and moves only when that connection fails; when it fails after the
-  bootstrap connection closed and no listed broker is connected, telemetry waits until the
-  application connects one.
+  stays on the broker it picked and moves only when that connection fails or when Metadata moves
+  that broker to another address or drops it (its own connection to the bootstrap address is
+  never moved this way); when it fails after the bootstrap connection closed and no listed broker
+  is connected, telemetry waits until the application connects one.
 
 - **A consumer's subscription check and its group leader's topic read retry like every other
   discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every

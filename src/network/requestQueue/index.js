@@ -636,6 +636,29 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
+   * Detaches and rejects every pending (not yet written) request, whatever its owner, as
+   * `revokePending` does for one owner; in-flight requests keep their reply and deadline.
+   * @public
+   * @param {Error} error authoritative unwritten rejection reason (required)
+   * @returns {number} number of pending requests detached and rejected
+   * @throws {KafkaJSInvariantViolation} when `error` is missing
+   */
+  revokeAllPending(error) {
+    if (error == null) {
+      throw new KafkaJSInvariantViolation('revokeAllPending requires an error reason')
+    }
+    if (this.pending.length === 0) {
+      return 0
+    }
+
+    const detached = this.pending
+    this.pending = []
+    this.settleDetachedRequests(detached, error)
+    this.emitQueueState()
+    return detached.length
+  }
+
+  /**
    * Tells the observers the queue changed: the queue-size event, then the queue-empty event that
    * releases `waitForPendingRequests`. Holds `settlingCount` across size publication so reentrant
    * immediate work inside a size listener cannot emit `requestQueueEmpty` ahead of size
