@@ -710,6 +710,7 @@
         "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a each connection a factory returns is its own socket, so reconnects reuse IDs safely",
         "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a frames before the start or after the end are outside the measured window",
         "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a full-cycle bytes are summed over three brokers with the declared partition shape",
+        "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a garbage still draining from earlier work cannot hide the held array from the control",
         "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a idle arms refuse records and an L2 arm refuses a window without records",
         "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a idle incremental size and cycle membership have independent controls",
         "scripts/benchmarks/__tests__/fetchSessions.spec.js \u203a idle public arms use ten seconds of warmup then one sixty-second window",

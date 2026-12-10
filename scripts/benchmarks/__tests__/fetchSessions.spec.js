@@ -267,6 +267,13 @@ test('a disabled retained observer fails the large-object sensitivity control', 
     memoryControl({ gc: () => {}, pause: async () => {}, heap: () => 100 })
   ).rejects.toThrow('blind')
 })
+test('garbage still draining from earlier work cannot hide the held array from the control', async () => {
+  const MiB = 1024 * 1024
+  const readings = [400 * MiB, 320 * MiB]
+  await expect(
+    memoryControl({ gc: () => {}, pause: async () => {}, heap: () => readings.shift() })
+  ).resolves.toBe(80 * MiB)
+})
 test('primary Fetch bytes and independent raw transcript agree and no socket counts no frames', () => {
   const result = control()
   expect(result).toMatchObject({ shape: [334, 333, 333], requests: 3, responses: 3 })
