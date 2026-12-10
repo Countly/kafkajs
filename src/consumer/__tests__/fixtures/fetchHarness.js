@@ -1454,7 +1454,7 @@ const buildConsumerGroup = ({
  * @returns {Promise<{ teardown: () => Promise<void>, group: ConsumerGroup, cluster: object,
  *   broker: Broker, logger: object,
  *   metadataCache: MetadataCache, leaders: Map<number, number>,
- *   installRouting: (leaders: Record<number, number>) => void,
+ *   installRouting: (leaders?: Record<number, number>) => void,
  *   offsetManager: OffsetManager, offsetCommit: jest.SpyInstance, joinAndSync: jest.SpyInstance,
  *   requestRejoin: jest.Mock,
  *   setResponse: (body: Buffer|(() => Buffer)) => void,
@@ -1675,7 +1675,7 @@ const createFetchGroup = async ({
   const leaderOf = liveRouting
     ? (partition) => metadataCache.leader(TOPIC, partition)
     : (partition) => leaders.get(partition)
-  let metadataEpoch = leaderEpoch
+  const epochs = new Map(partitions.map((partition) => [partition, leaderEpoch]))
   const routingMetadata = () => ({
     brokers: knownNodes.map((nodeId) => ({ nodeId, host: `kafka${nodeId}`, port: 9092 })),
     topicMetadata: [
@@ -1685,16 +1685,25 @@ const createFetchGroup = async ({
         partitionMetadata: partitions.map((partitionId) => ({
           partitionId,
           leader: leaders.get(partitionId),
-          leaderEpoch: metadataEpoch,
+          leaderEpoch: epochs.get(partitionId),
           offlineReplicas: [],
         })),
       },
     ],
   })
   metadataCache.update(routingMetadata())
+  /**
+   * Installs a metadata refresh. A leader epoch is per partition, as in Kafka: only the partitions
+   * named take a newer epoch (and their new leader); with none named, every partition does.
+   * @param {Record<number, number>} [moved] the new leader of each partition that moves
+   * @returns {void}
+   */
   const installRouting = (moved = {}) => {
-    for (const [partition, leader] of Object.entries(moved)) leaders.set(Number(partition), leader)
-    metadataEpoch += 1
+    const named = Object.keys(moved).map(Number)
+    for (const partition of named) leaders.set(partition, moved[partition])
+    for (const partition of named.length ? named : partitions) {
+      epochs.set(partition, (epochs.get(partition) ?? leaderEpoch) + 1)
+    }
     metadataCache.update(routingMetadata())
   }
   const coordinator = {
