@@ -136,6 +136,8 @@ const createCluster = (broker, partitionMetadata) => ({
   findLeaderForPartitions: (topic, partitions) => ({ [NODE_ID]: partitions.map(Number) }),
   findBroker: async () => broker,
   topicId: () => undefined,
+  hintWrite: () => ({ disconnects: 0, recoveries: 0, revision: 0 }),
+  publishLeaderHints: () => 0,
   targetTopics: new Set(),
   isConnected: () => true,
 })
@@ -467,8 +469,6 @@ const createRealChainSender = async (
     findConnectedBroker: async () => coordinator,
     findGroupCoordinator: async () => coordinator,
     removeBroker: () => {},
-    hintWrite: () => ({ disconnects: 0, recoveries: 0, revision: 0 }),
-    publishLeaderHints: () => 0,
   })
   const eosManager = createEosManager({
     logger,
