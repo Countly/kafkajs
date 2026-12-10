@@ -283,6 +283,22 @@ class Lane {
     this.epochs = []
     this.crashes = []
     this.clients = []
+    /** The clients' last warnings and errors, shown when a step of this lane fails. */
+    this.log = []
+  }
+
+  /**
+   * @param {string} role
+   * @returns {Function} a log creator keeping this lane's last 40 warning and error entries
+   */
+  logCreator(role) {
+    return () =>
+      ({ namespace, label, log: { message, nodeId, broker, error, retryCount } }) => {
+        this.log.push(
+          `${label} ${role} ${namespace}: ${message} ${JSON.stringify({ nodeId, broker, error, retryCount })}`
+        )
+        if (this.log.length > 40) this.log.shift()
+      }
   }
 
   /**
@@ -293,7 +309,8 @@ class Lane {
     return new Kafka({
       clientId: `eo-${this.spec.name}-${role}-${nonce}`,
       brokers: [`${HOST}:${this.spec.seed}`],
-      logLevel: logLevel.NOTHING,
+      logLevel: logLevel.WARN,
+      logCreator: this.logCreator(role),
       retry: RETRY,
       socketFactory: this.census.factory(role),
       ...this.spec.config(),
@@ -520,10 +537,18 @@ describe('endpoint ownership (live)', () => {
     /**
      * @param {string} label
      * @param {(lane: Lane, i: number) => Promise<*>} work
-     * @returns {Promise<*[]>} each lane's result, a failure naming the step and the lane
+     * @returns {Promise<*[]>} each lane's result, a failure naming the step and the lane and
+     *   carrying the lane's last client warnings
      */
     const eachLane = (label, work) =>
-      Promise.all(lanes.map((lane, i) => step(`${label} (${lane.spec.name})`, () => work(lane, i))))
+      Promise.all(
+        lanes.map((lane, i) =>
+          step(`${label} (${lane.spec.name})`, () => work(lane, i)).catch((error) => {
+            error.message += `\nlast client warnings:\n${lane.log.join('\n')}`
+            throw error
+          })
+        )
+      )
     await withCleanup(async () => {
       await eachLane('start', (lane) => lane.start())
       const before = await eachLane('first batch', (lane) => lane.produce('before'))
