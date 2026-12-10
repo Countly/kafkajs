@@ -74,6 +74,7 @@ module.exports = class ClientTelemetry {
     this.transport.onCandidatesChanged?.(() => {
       this.leaveWithdrawnCandidate()
       if (this.connected && this.state === 'DORMANT') this.resume()
+      else this.reattach()
     })
   }
 
@@ -154,9 +155,11 @@ module.exports = class ClientTelemetry {
    * Leaves an endpoint the cluster no longer advertises (its broker moved or left): the running
    * request is abandoned and the dedicated socket closes at once, so nothing still unwritten on it
    * is written, then the same action runs again on a current candidate: at once, except a push
-   * already written, which stays counted and runs again at the push interval. The client instance
-   * id and subscription are kept; the immediate unknown-subscription recovery is available again,
-   * since an earlier one was spent on the endpoint left.
+   * already written, which stays counted and runs again at the push interval. An idle re-attach
+   * that is dropped keeps the schedule, and a request that fell due during it runs at once. The
+   * client instance id and subscription are kept; the immediate unknown-subscription recovery is
+   * available again, since an earlier one was spent on the endpoint left. `reattach` then opens a
+   * socket on a listed broker the application has connected.
    * @returns {void}
    */
   leaveWithdrawnCandidate() {
@@ -183,7 +186,30 @@ module.exports = class ClientTelemetry {
     this.transportRevision = this.issue()
     this.payload.retire()
     if (handle) this.observeRetire(handle)
-    if (op) this.schedule(op.action, op.written ? this.interval() : 0)
+    const action = op?.action === 'attach' ? op.due : op?.action
+    if (action) this.schedule(action, op.written ? this.interval() : 0)
+  }
+
+  /**
+   * Opens the dedicated socket again, sending nothing, when a subscription is held, nothing runs,
+   * no socket is open and telemetry is idle between successful requests (READY or POLL): a listed
+   * broker the application has connected is used at once, so the next request and a close's final
+   * find an open socket. Called on every candidate change; one attach runs at a time. After a
+   * failure (BACKOFF) it does nothing, so the backoff alone paces the next dial. The schedule is
+   * unchanged, and a failed or stale attach is dropped without counting a failure, so the next
+   * scheduled request opens a socket as usual.
+   * @returns {void}
+   */
+  reattach() {
+    if (
+      !this.connected ||
+      this.handle ||
+      this.running ||
+      !this.subscription ||
+      !['READY', 'POLL'].includes(this.state)
+    )
+      return
+    this.run('attach').catch(() => this.stop())
   }
 
   /** @param {object} handle captured dedicated socket @returns {void} rejection observed immediately */
@@ -229,9 +255,12 @@ module.exports = class ClientTelemetry {
 
   /**
    * Captures request authority before candidate lookup or any await. One request owns the watchdog.
-   * @param {'get'|'push'} action next operation @returns {Promise<void>} isolated completion
+   * `attach` only opens the dedicated socket (see `reattach`); a Get or push that falls due while
+   * it runs is remembered and runs at once after it.
+   * @param {'get'|'push'|'attach'} action next operation @returns {Promise<void>} isolated completion
    */
   async run(action) {
+    if (this.running?.action === 'attach') this.running.due = action
     if (this.running || !this.connected) return
     const op = {
       action,
@@ -250,47 +279,8 @@ module.exports = class ClientTelemetry {
     this.running = op
     const current = () => this.current(op)
     const work = async () => {
-      if (!op.handle) {
-        const candidates = this.transport.candidates()
-        this.refused = new Set(
-          [...this.refused].filter((revision) =>
-            candidates.some((c) => c.endpointRevision === revision)
-          )
-        )
-        const candidate = candidates.find(
-          (c) =>
-            !this.refused.has(c.endpointRevision) &&
-            [71, 72].every(
-              (key) => c.versions[key]?.minVersion <= 0 && c.versions[key]?.maxVersion >= 0
-            )
-        )
-        if (!candidate) {
-          this.state = 'DORMANT'
-          // No connected broker is not an answer: wait for one, and call it unsupported only when a
-          // connected broker lacks the APIs.
-          if (!candidates.length) return null
-          this.unsupported = true
-          this.metrics.pauseObservation()
-          this.settleWaiters('unsupported')
-          return null
-        }
-        op.candidate = this.candidate = candidate
-        op.transport = this.transportRevision = this.issue()
-        this.rejectedCodecs.clear()
-        this.payload.resetTransport(op.transport)
-        op.handle = await this.transport.open(candidate, {
-          guard: () => (current() ? null : this.error('closed')),
-          deadline: op.deadline,
-          onAllocated: (handle) => {
-            op.handle = handle
-            if (current()) this.handle = handle
-            else this.observeRetire(handle)
-          },
-        })
-        if (!current()) return null
-        this.handle = op.handle
-      }
-      if (!current()) return null
+      if (!op.handle && !(await this.attach(op))) return null
+      if (!current() || action === 'attach') return null
       const options = { guard: () => (current() ? null : this.error('closed')) }
       if (action === 'get') {
         this.state = 'GETTING'
@@ -358,6 +348,10 @@ module.exports = class ClientTelemetry {
     try {
       const response = await Promise.race([Promise.resolve().then(work), cancelled])
       if (!this.owns(op)) return
+      if (action === 'attach') {
+        if (op.expired || this.clock.now() >= op.deadline) this.retire(op)
+        return
+      }
       if (op.expired || this.clock.now() >= op.deadline)
         throw Object.assign(this.error('timeout'), { retriable: true })
       if (response === null) {
@@ -377,7 +371,8 @@ module.exports = class ClientTelemetry {
         this.schedule('push', this.interval())
       }
     } catch (error) {
-      if (this.owns(op)) {
+      if (this.owns(op) && action === 'attach') this.retire(op)
+      else if (this.owns(op)) {
         const expired = op.expired || this.clock.now() >= op.deadline
         if (!expired && !current()) return
         if (
@@ -398,8 +393,74 @@ module.exports = class ClientTelemetry {
         this.running = null
         this.clock.clearTimeout(this.watchdog)
         this.watchdog = null
+        // Its timer already fired (and waited out any throttle), so the due request runs now.
+        if (op.due) this.run(op.due).catch(() => this.stop())
       }
     }
+  }
+
+  /**
+   * Opens the dedicated socket on the first usable candidate: the open step of every request and
+   * of `reattach`. A close may adopt the open while it runs (`op.episode`, see `close`); the open
+   * then runs under the close's authority and deadline and its socket belongs to the close.
+   * @param {object} op running request; receives its candidate, transport revision, handle and,
+   *   while the open runs, `opening`
+   * @returns {Promise<object|null>} the open handle, or null when no candidate is usable or the
+   *   request lost its authority. With no candidate, a request (not an attach) goes DORMANT, and is
+   *   unsupported when a connected broker lacks the APIs.
+   * @throws {Error} the open's own failure; its socket is already retired. A broker that lacks the
+   *   telemetry APIs (code 35) is refused until Metadata stops advertising it, as in `handleError`.
+   */
+  async attach(op) {
+    const candidates = this.transport.candidates()
+    this.refused = new Set(
+      [...this.refused].filter((revision) =>
+        candidates.some((c) => c.endpointRevision === revision)
+      )
+    )
+    const candidate = candidates.find(
+      (c) =>
+        !this.refused.has(c.endpointRevision) &&
+        [71, 72].every(
+          (key) => c.versions[key]?.minVersion <= 0 && c.versions[key]?.maxVersion >= 0
+        )
+    )
+    if (!candidate) {
+      if (op.action === 'attach') return null
+      this.state = 'DORMANT'
+      // No connected broker is not an answer: wait for one, and call it unsupported only when a
+      // connected broker lacks the APIs.
+      if (!candidates.length) return null
+      this.unsupported = true
+      this.metrics.pauseObservation()
+      this.settleWaiters('unsupported')
+      return null
+    }
+    op.candidate = this.candidate = candidate
+    op.transport = this.transportRevision = this.issue()
+    this.rejectedCodecs.clear()
+    this.payload.resetTransport(op.transport)
+    const live = () => (op.episode ? op.episode.live() : this.current(op))
+    op.opening = this.transport.open(candidate, {
+      guard: () => (live() ? null : this.error('closed')),
+      deadline: op.deadline,
+      onAllocated: (handle) => {
+        op.handle = handle
+        if (!live()) this.observeRetire(handle)
+        else if (op.episode) op.episode.handle = handle
+        else this.handle = handle
+      },
+    })
+    try {
+      op.handle = await op.opening
+    } catch (error) {
+      if (this.classify(error).code === 35) this.refused.add(candidate.endpointRevision)
+      throw error
+    } finally {
+      op.opening = null
+    }
+    if (!this.current(op)) return null
+    return (this.handle = op.handle)
   }
 
   /** @param {object} op captured request @returns {boolean} owner identity excluding deadline */
@@ -717,20 +778,32 @@ module.exports = class ClientTelemetry {
 
   /**
    * Captures a distinct closing authority synchronously; no retry, setup or reconnect is allowed.
-   * The settled episode keeps its result but releases its codec wait and captured data.
+   * Close starts no dial, authentication or Get. An open of the dedicated socket already running
+   * (an attach or a request's open step) is adopted instead of cancelled, even when its socket
+   * already reports connected: it continues under this close's authority and deadline, so it can no
+   * longer retire that socket, and carries the final when it completes in time; otherwise no
+   * final is sent and its socket is retired. Eligibility depends on the socket or open in hand, the
+   * client instance id, a nonempty subscription and no pending reopen, not on whether telemetry was
+   * dormant when that open began. The settled episode keeps its result but releases its codec wait
+   * and captured data.
    * @param {{deadline?:number,remaining?:Function,zero?:boolean}} budget original core remaining predicate
    * @returns {Promise<void>} one captured final within min1000ms/original remaining budget
    */
   close({ remaining = () => Infinity, zero = false } = {}) {
     if (this.closing) return this.closing.promise
     const old = this.handle
+    const op = this.running
+    // Adopt by the open itself: its handle reports connected after ApiVersions, before it returns.
+    const opening = op?.opening ?? null
     const subscription = this.subscription
+    // Decided by the socket or open in hand, not the state label: a push resumed from DORMANT
+    // opens its socket while the state still reads DORMANT.
     const eligible = !!(
-      old?.isConnected() &&
+      (old?.isConnected() || opening) &&
       this.uuid &&
       subscription?.requestedMetrics.length &&
       !this.reopen &&
-      !['DISABLED', 'DORMANT', 'STOPPED'].includes(this.state)
+      !['DISABLED', 'STOPPED'].includes(this.state)
     )
     const deadline = this.clock.now() + Math.max(0, Math.min(1000, zero ? 0 : remaining()))
     const episode = {
@@ -742,17 +815,22 @@ module.exports = class ClientTelemetry {
       attempted: false,
       snapshot: null,
       resources: null,
+      done: false,
     }
+    /** @returns {boolean} this close still owns its budget; an adopted open also checks it */
+    episode.live = () =>
+      !episode.done &&
+      this.closing === episode &&
+      this.state === 'CLOSING' &&
+      this.clock.now() < deadline &&
+      remaining() > 0
+    // Hand the running open to this episode before its own authority is revoked.
+    if (eligible && opening) op.episode = episode
     this.invalidate('closed', eligible)
     this.connected = false
     this.state = 'CLOSING'
     this.closing = episode
-    const current = () =>
-      this.closing === episode &&
-      episode.handle !== null &&
-      this.state === 'CLOSING' &&
-      this.clock.now() < deadline &&
-      remaining() > 0
+    const current = () => episode.live() && episode.handle !== null
     episode.promise = (async () => {
       let cancelIdle = null
       let written = false
@@ -770,7 +848,7 @@ module.exports = class ClientTelemetry {
         )
       })
       try {
-        if (!eligible || !current()) return
+        if (!eligible || !episode.live()) return
         episode.resources = this.config.resources
           ? this.config.resources()
           : { values: [], isCurrent: () => true }
@@ -778,6 +856,7 @@ module.exports = class ClientTelemetry {
         if (!episode.snapshot) return
         this.payload.resetTransport(this.transportRevision)
         const work = async () => {
+          if (opening) await opening
           const idle = this.payload.waitForIdle()
           if (idle) {
             cancelIdle = idle.cancel
@@ -829,6 +908,7 @@ module.exports = class ClientTelemetry {
         await Promise.race([Promise.resolve().then(work), expired])
       } catch {
       } finally {
+        episode.done = true
         this.clock.clearTimeout(timer)
         cancelIdle?.()
         cancelIdle = null

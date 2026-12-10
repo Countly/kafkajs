@@ -742,8 +742,6 @@ describe.each([false, true])('captured close with enforcement %s', (enforceReque
         const gate = enabled ? round.hold('S13', { mode: 'final' }) : null
         await round.start({
           client: kind === 'producer' ? { transactionalId: 'close-tx', linger: 0 } : {},
-          // The held send reads Metadata, which takes telemetry off the bootstrap address.
-          listed: kind === 'producer',
           beforeConnect: (r) => {
             if (kind === 'consumer')
               r.runOptions = { rebalanceListener: { onPartitionsRevoked: async () => {} } }
