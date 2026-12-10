@@ -1727,7 +1727,11 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   that broker to another address or drops it, or, for its own connection to the bootstrap
   address, when the first Metadata answer lists brokers, as the Java client does. Its client
   instance id and subscription are kept across a move. When no listed broker is connected at that
-  point, telemetry stays idle until the application connects one.
+  point, telemetry stays idle until the application connects one, and then opens its own
+  connection to it at once, sends nothing until its next request is due and keeps its push
+  schedule. So a client that sends and then closes can still send its final telemetry push, on a
+  best-effort basis: close uses that connection, or waits within its telemetry budget for an open
+  that began before close to finish. Close itself never starts a connection.
 
 - **A request queued unwritten on a replaced broker connection is refused, not written on the old
   socket.** When Metadata or a leader hint moves a broker to another address or drops it, a

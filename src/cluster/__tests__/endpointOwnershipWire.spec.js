@@ -455,8 +455,12 @@ describe('Endpoint ownership on the wire', () => {
     await env.moveNode1()
     await flush()
 
-    expect(client.candidate).toBeNull()
-    expect(client.handle).toBeNull()
+    // Node 2 is connected, so telemetry reopens its own socket there at once.
+    expect(client.candidate).toMatchObject({ nodeId: 2 })
+    for (let turn = 0; turn < 100 && client.handle?.isConnected() !== true; turn += 1)
+      await flush(1)
+    expect(client.handle?.isConnected()).toBe(true)
+    expect(client.handle).not.toBe(handle)
     expect(queued.done).toBe(true)
     expectReplaced(queued.value)
     expect(await held).toBeInstanceOf(Error)

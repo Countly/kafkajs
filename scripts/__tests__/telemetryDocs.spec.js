@@ -131,8 +131,9 @@ describe('telemetry subscription documentation', () => {
       '117 or 76',
       '16384',
       'persistent client-owned shell',
-      'established-only',
-      'never dials or starts authentication',
+      'terminating Push itself never dials or starts authentication',
+      'close starts no connection',
+      'may still finish, within the close budget, and carry the final',
     ])
       expect(guide.toLowerCase()).toContain(text.toLowerCase())
     expect(read('docs/Configuration.md')).toContain('## Telemetry transport cost')
