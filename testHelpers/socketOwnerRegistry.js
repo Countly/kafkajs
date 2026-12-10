@@ -52,7 +52,11 @@ class SocketOwners {
     if (this.owners.has(socket)) return
     const state = this.getState()
     const trace = {}
+    // V8 keeps ten frames by default, which the network frames alone fill.
+    const limit = Error.stackTraceLimit
+    Error.stackTraceLimit = 40
     Error.captureStackTrace(trace, connect)
+    Error.stackTraceLimit = limit
     this.owners.set(socket, {
       file: state.testPath,
       test: state.currentTestName,
