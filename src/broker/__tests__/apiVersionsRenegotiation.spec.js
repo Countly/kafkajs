@@ -48,7 +48,7 @@ const createFakePool = (connections) => ({
   async getConnectionByRequest({ request: { apiKey } }) {
     return this.getConnection(apiKey === apiKeys.Fetch ? 1 : 0)
   },
-  send: (protocolRequest) => connections[0].send(protocolRequest),
+  send: (...args) => connections[0].send(...args),
   setVersions: jest.fn(),
   destroy: jest.fn(),
 })

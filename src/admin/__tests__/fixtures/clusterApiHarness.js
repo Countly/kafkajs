@@ -1,5 +1,6 @@
 const Broker = require('../../../broker')
 const Connection = require('../../../network/connection')
+const ConnectionPool = require('../../../network/connectionPool')
 const { lookup } = require('../../../protocol/requests')
 const { responseHeaderVersion } = require('../../../protocol/headers')
 const {
@@ -65,6 +66,7 @@ const createClusterApiBroker = ({ versions, respond }) => {
     connectionTimeout: 120000,
     generation: 0,
     isConnected: () => connection.isConnected(),
+    throwIfRetired: () => {},
     isAuthenticated: () => true,
     getConnection: async () => {
       if (!connection.isConnected()) {
@@ -73,9 +75,9 @@ const createClusterApiBroker = ({ versions, respond }) => {
       return connection
     },
     getConnectionByRequest: async () => pool.getConnection(),
-    send: async (protocolRequest) => {
-      const established = await pool.getConnection()
-      const promise = established.send(protocolRequest)
+    // The production send, so the write-time guard and owner `Broker` passes reach the connection.
+    send: async (...args) => {
+      const promise = ConnectionPool.prototype.send.apply(pool, args)
       await new Promise(setImmediate)
       pump()
       return promise
