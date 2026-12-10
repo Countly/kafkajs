@@ -313,47 +313,64 @@ describe('memory-gates bootstrap identity', () => {
 })
 
 describe('memory-gates setup-only socket ownership', () => {
-  const wire = () => ({
+  const request = (socketId, apiKey, at, ranges = { 1: [0, 17], 3: [0, 13], 78: [0, 2] }) => ({
+    type: 'request',
+    owner: 'share',
+    socketId,
+    apiKey,
+    clientId: 'share',
+    writeAt: at,
+    response: apiKey === 18 ? { errorCode: 0, responseAt: at + 1, ranges } : { responseAt: at + 1 },
+  })
+  // Sockets as [id, kind, ...apiKeys]; every socket opens on node 2 after bootstrap socket 1.
+  const wire = (...sockets) => ({
     owner: 'share',
     sockets: [
       { id: 1, node: '1', kind: 'normal', foregroundBootstrap: true },
-      { id: 2, node: '2', kind: 'undecided' },
-      { id: 3, node: '2', kind: 'normal' },
+      ...sockets.map(([id, kind]) => ({ id, node: '2', kind })),
     ],
-    records: [
-      {
-        type: 'request',
-        owner: 'share',
-        socketId: 2,
-        apiKey: 18,
-        clientId: 'share',
-        response: {
-          errorCode: 0,
-          responseAt: 5,
-          ranges: { 78: [0, 2] },
-        },
-      },
-      {
-        type: 'request',
-        owner: 'share',
-        socketId: 3,
-        apiKey: 78,
-        clientId: 'share',
-        writeAt: 6,
-        response: {},
-      },
-    ],
+    records: sockets.flatMap(([id, , ...keys]) =>
+      keys.map((key, i) => request(id, key, id * 10 + i * 2))
+    ),
   })
-  test('rejects a socket that only negotiated, even beside an answered sibling fetch', () => {
-    expect(() => ordinaryOwnership(wire(), SHARE_IDENTITY)).toThrow(
+  const data = (id, key = 78) => [id, 'normal', 18, key]
+  const quiet = (id) => [id, 'undecided', 18]
+
+  test.each([
+    ['a socket that only negotiated, beside an answered fetch', wire(quiet(2), data(3))],
+    [
+      'a quiet socket beside a working slot 0 and its fetch socket',
+      wire(quiet(2), [3, 'normal', 18, 3], data(4)),
+    ],
+    [
+      'a quiet socket between two pools, one with a working slot 0',
+      wire(data(3, 1), quiet(4), [5, 'normal', 18, 10], data(6, 1)),
+    ],
+    [
+      'a quiet socket opened before a fetch socket that redialled alone',
+      wire(data(3), quiet(4), data(5)),
+    ],
+  ])('rejects %s', (_, transcript) => {
+    expect(() => ordinaryOwnership(transcript, SHARE_IDENTITY)).toThrow(
+      'Unowned or additional quiet socket'
+    )
+  })
+  test('rejects a telemetry socket that only negotiated with a broker without telemetry', () => {
+    const transcript = wire(data(2, 1))
+    transcript.sockets.push({ id: 3, node: '2', kind: 'undecided' })
+    transcript.records.push(request(3, 18, 40, { 1: [0, 17] }))
+    expect(() => ordinaryOwnership(transcript, SHARE_IDENTITY)).toThrow(
       'Unowned or additional quiet socket'
     )
   })
   test('owns a node by its one data socket', () => {
-    const t = wire()
-    t.sockets.splice(1, 1)
-    t.records.splice(0, 1)
-    expect(ordinaryOwnership(t, SHARE_IDENTITY)).toEqual(['1:bootstrap', '2:ordinary'])
+    expect(ordinaryOwnership(wire(data(2)), SHARE_IDENTITY)).toEqual(['1:bootstrap', '2:ordinary'])
+  })
+  test('owns a fetch socket that redialled alone and negotiated on its new socket', () => {
+    expect(ordinaryOwnership(wire(data(2, 1), data(3, 1)), SHARE_IDENTITY)).toEqual([
+      '1:bootstrap',
+      '2:ordinary',
+    ])
   })
 })
 

@@ -800,9 +800,10 @@ const assertJavaCaptures = (receipts, directory) => {
 }
 
 /**
- * Proves ownership of every physical connection, including setup-only sockets. The initial
+ * Proves ownership of every physical connection, each on its own evidence. The initial
  * foreground bootstrap is explicit or proven by a successful connect-only share negotiation;
- * every other socket must carry actual ordinary work. All requests must match the identity
+ * every other socket must carry actual ordinary work, so a socket that only negotiated is
+ * rejected whatever its siblings carry. All requests must match the identity
  * configured by the caller, independently of the recorded stream.
  * @param {object} transcript recorded owner, records and physical sockets
  * @param {object} options independent public lifecycle evidence
