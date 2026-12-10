@@ -392,7 +392,8 @@ module.exports = class ClientTelemetry {
         this.running = null
         this.clock.clearTimeout(this.watchdog)
         this.watchdog = null
-        if (op.due) this.schedule(op.due, 0)
+        // Its timer already fired (and waited out any throttle), so the due request runs now.
+        if (op.due) this.run(op.due).catch(() => this.stop())
       }
     }
   }
