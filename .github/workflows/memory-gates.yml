@@ -81,7 +81,7 @@ jobs:
     timeout-minutes: 105
     permissions: { contents: read }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -128,7 +128,7 @@ jobs:
           }) + '\n', { flag: 'wx' })
           fs.appendFileSync(process.env.GITHUB_ENV, `KAFKAJS_SOAK_ORIGIN_FILE=${file}\n`)
           NODE
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
         with: { fetch-depth: 2 }
       - uses: actions/setup-node@v4
@@ -190,7 +190,7 @@ jobs:
       fail-fast: false
       matrix: { profile: [short, full] }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -291,7 +291,7 @@ jobs:
     env:
       TELEMETRY_RESOURCES_ARTIFACT_DIR: ${{ github.workspace }}/.tmp/telemetry-resources
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -342,7 +342,7 @@ jobs:
       ACTIVE_CENSUS_ROOT: ${{ github.workspace }}/.tmp/active-census
       ACTIVE_CENSUS_VARIANT: ${{ matrix.variant }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -380,7 +380,7 @@ jobs:
     env:
       WARMUP_WITNESS_DIR: ${{ github.workspace }}/.tmp/warmup-witnesses/run
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -418,7 +418,7 @@ jobs:
     env:
       JOURNAL_CONTROLS_DIR: ${{ github.workspace }}/.tmp/journal-controls
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -449,7 +449,7 @@ jobs:
       TELEMETRY_RESOURCES_QUIET: '1'
       RETAINED_DIAGNOSTIC_DIR: ${{ github.workspace }}/.tmp/retained-diagnostic/run
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -517,7 +517,7 @@ jobs:
       KAFKAJS_LANE: docker
       TELEMETRY_CHURN_REPORTER: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -621,7 +621,7 @@ jobs:
       KAFKAJS_LANE: docker
       TELEMETRY_CHURN_REPORTER: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -714,7 +714,7 @@ jobs:
       TELEMETRY_CHURN_REPORTER: '1'
       LIVE_CENSUS_ROOT: ${{ github.workspace }}/.tmp/live-census
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -810,7 +810,7 @@ jobs:
       SHARE_PEAK_ROOT: ${{ github.workspace }}/.tmp/share-peak
       SHARE_PEAK_ARM: ${{ matrix.arm }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -906,7 +906,7 @@ jobs:
       LONG_WINDOW_ARM: ${{ matrix.arm }}
       LONG_WINDOW_REPLICATE: ${{ matrix.replicate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -991,7 +991,7 @@ jobs:
     timeout-minutes: 10
     permissions: { contents: read, actions: read }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
@@ -1024,7 +1024,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
       - uses: actions/setup-node@v4
         timeout-minutes: 1
