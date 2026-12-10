@@ -1158,6 +1158,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
           offsetOperations: () => operations,
           addMultipleTargetTopics: async () => {},
           disconnect: async () => {},
+          onPartitionRouted: () => () => {},
         },
         groupId: GROUP_ID,
         logger: newLogger(),
@@ -1545,6 +1546,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
         offsetOperations: jest.fn(() => operations),
         onTopicRecreated: () => () => {},
         findTopicPartitionMetadata: () => [{ partitionId: 0 }],
+        onPartitionRouted: () => () => {},
       }
       const start = jest.spyOn(Runner.prototype, 'start').mockResolvedValue()
       try {

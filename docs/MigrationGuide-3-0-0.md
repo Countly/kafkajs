@@ -705,6 +705,17 @@ says so, `groupProtocol: 'consumer'`.
   consumer asks nothing, logs one notice per broker per assignment, and fetches unvalidated exactly
   as it did before.
 
+- **Fetched records are used only at the leader epoch they were fetched at.** A partition is
+  fetched only after its position was checked against the current leader epoch, and its records
+  count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
+  the consumer drops that partition's records still in flight or queued for a handler, checks the
+  position again against the new leader, and fetches the same records again from there: none are
+  skipped, and none are committed twice because of this. A running `eachMessage` handler finishes
+  the message it is on; the rest of that batch is not delivered and is fetched again. A batch
+  already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek, as in
+  2.2.4. Previously records fetched from a leader that had since lost the partition were delivered
+  as if nothing had changed.
+
 - **Committed offsets now carry the leader epoch.** `consumer.commitOffsets` and auto-commit send
   the epoch of the record whose offset is being committed (the `CommittedLeaderEpoch` field
   OffsetCommit gained at v6, which this client previously always sent as `-1`), and read it back on

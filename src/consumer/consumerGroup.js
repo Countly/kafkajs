@@ -495,8 +495,6 @@ module.exports = class ConsumerGroup {
 
     /** @type {PositionValidator} */
     this.positionValidator = new PositionValidator({ logger: this.logger })
-    /** @type {(() => void)|null} ends the partition routing subscription `watchRouting` made */
-    this.unwatchRouting = null
 
     /**
      * Brokers already logged as unable to serve position validation, so the notice is one per
@@ -784,15 +782,19 @@ module.exports = class ConsumerGroup {
 
   /**
    * Creates one run's idle state and subscribes it to routing changes. The run owns the
-   * unsubscribe: disposing it removes the listener synchronously, so a stopped, restarted or
+   * unsubscribes: disposing it removes the listeners synchronously, so a stopped, restarted or
    * disposed consumer leaves none behind.
    * A cluster without `onRoutingChange` publishes nothing: such a run is woken only by its own
-   * lifecycle events. The run also gets its fetch authority (`GroupOwnership#startRun`).
+   * lifecycle events. The partition routing subscription (`watchPartitions`) is required. The run
+   * also gets its fetch authority (`GroupOwnership#startRun`).
    * @private
-   * @returns {IdleWait} an open run with its routing subscription registered on its fence
+   * @returns {IdleWait} an open run with its routing subscriptions registered on its fence
+   * @throws {TypeError} when the cluster has no `onPartitionRouted`
    */
   createRun() {
+    const unwatchPartitions = this.watchPartitions()
     const run = new IdleWait()
+    run.fence.register(unwatchPartitions)
     this.ownership.startRun(run.fence)
     const unsubscribe = this.cluster.onRoutingChange?.(() => {
       if (!run.fence.closed) this.routingChanged()
@@ -803,35 +805,30 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Subscribes the current run to the routing of single partitions (`Cluster#onPartitionRouted`)
-   * before its first position validation entry is recorded. From then on each change the metadata
-   * cache accepts for a partition (another leader or leader epoch, the partition learned or
-   * forgotten) revokes that partition's validation entry at once (`PositionValidator#revoke`), so
-   * data fetched under it stops being admitted before any routing listener runs. This is how an
-   * admission ends on a routing change.
+   * Subscribes a new run to the routing of single partitions (`Cluster#onPartitionRouted`). Each
+   * change the metadata cache accepts for a partition (another leader or leader epoch, the
+   * partition learned or forgotten) revokes that partition's validation entry at once
+   * (`PositionValidator#revoke`), so data fetched under it stops being admitted before any routing
+   * listener runs. This is how an admission ends on a routing change.
    *
-   * The subscription belongs to the run: it ends when the run's fence closes, and every entry is
-   * revoked with it, because a change made while nothing listened would go unseen. The next run
-   * subscribes again at its first validation.
+   * The subscription belongs to the run: ending it revokes every entry, because a change made
+   * while nothing listened would go unseen. A cluster that cannot publish these changes is refused
+   * here, when the run is created: no admission it granted could ever end.
    * @private
-   * @returns {boolean} whether the run is watched; false once its fence closed
+   * @returns {() => void} ends the subscription and revokes every entry
    * @throws {TypeError} when the cluster has no `onPartitionRouted`
    */
-  watchRouting() {
-    const run = this.idleWait
-    if (run.fence.closed) return false
-    if (this.unwatchRouting !== null) return true
+  watchPartitions() {
+    if (typeof this.cluster.onPartitionRouted !== 'function') {
+      throw new TypeError('The cluster must publish partition routing changes (onPartitionRouted)')
+    }
     const unsubscribe = this.cluster.onPartitionRouted((topic, partition) =>
       this.positionValidator.revoke(topic, partition)
     )
-    const unwatch = () => {
+    return () => {
       unsubscribe()
-      if (this.unwatchRouting === unwatch) this.unwatchRouting = null
       this.positionValidator.revoke()
     }
-    this.unwatchRouting = unwatch
-    run.fence.register(unwatch)
-    return true
   }
 
   /**
@@ -839,7 +836,7 @@ module.exports = class ConsumerGroup {
    * position validation entry that still admits (`PositionValidator`), one recorded as validated
    * against the cached leader epoch and not replaced or dropped since. A new leader or leader
    * epoch, a leader that moved away and back, and a validation redone at the same epoch all end
-   * it (`watchRouting`). The entry is the admission identity: a request entry and its batch carry
+   * it (`watchPartitions`). The entry is the admission identity: a request entry and its batch carry
    * it, the request asks at its `validatedAgainst` epoch, and every later check reads only its
    * `admitted` field.
    * @param {string} topic
@@ -4691,9 +4688,8 @@ module.exports = class ConsumerGroup {
             continue
           }
 
-          // Before the first entry is recorded, so every admission is revocable. A retired run
-          // records nothing: no change would reach what it recorded.
-          if (!this.watchRouting()) return
+          // A retired run's routing subscription has ended: no change would reach what it recorded.
+          if (this.idleWait.fence.closed) return
           const trackedEpoch = manager.lastConsumedEpoch(topic, partition)
           // No early return while validation is disabled: `request()` still answers 'validated'
           // rather than 'unchanged' for a partition whose leader epoch moved, and the
@@ -5056,18 +5052,15 @@ module.exports = class ConsumerGroup {
    * Records a validation attempt that got no usable answer as validated against the epoch it
    * asked under, while its own entry still awaits it (`PositionValidator#isAwaitingWith`) and its
    * generation is current. An attempt whose entry a routing change dropped, or another attempt
-   * replaced, records nothing: the partition is checked again from where it stands. An attempt
-   * captured without an entry (a caller with no validator state) is marked as before.
+   * replaced, records nothing: the partition is checked again from where it stands.
    * @private
    * @param {string} topic
-   * @param {{partition: number, currentLeaderEpoch: number, generation: number, entry?: object}}
+   * @param {{partition: number, currentLeaderEpoch: number, generation: number, entry: object}}
    *   attempt one entry of the round's awaiting list (`validatePositions`)
    * @returns {boolean} whether it was recorded as validated
    */
   settleUnanswered(topic, { partition, currentLeaderEpoch, generation, entry }) {
-    if (entry !== undefined && !this.positionValidator.isAwaitingWith(topic, partition, entry)) {
-      return false
-    }
+    if (!this.positionValidator.isAwaitingWith(topic, partition, entry)) return false
     return this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
   }
 

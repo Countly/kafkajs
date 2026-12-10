@@ -520,13 +520,17 @@ describe('Consumer > position validation', () => {
   test('a partition another fetcher is validating is not in this round request', async () => {
     // Two fetchers can compute the leader map at different moments and both claim a partition, so
     // a partition can be awaiting a reply this fetch round never asked for. That is the state
-    // stubbed here: a single-fetcher round cannot produce it, because the gate blocks first.
+    // recorded here, as the other fetcher's request records it: a single-fetcher round cannot
+    // produce it, because the gate blocks first.
     const { group, setResponse, fetchRequestPartitions } = await createGroup({
       partitions: [0, 1],
     })
-    jest
-      .spyOn(group.positionValidator, 'isAwaiting')
-      .mockImplementation((topic, partition) => partition === 0)
+    group.positionValidator.request(TOPIC, 0, {
+      offset: '10',
+      trackedEpoch: 4,
+      currentLeaderEpoch: 5,
+    })
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(true)
     // A broker answers only the partitions a full request carried.
     setResponse(fetchResponse([{ partition: 1, errorCode: 0 }]))
 
