@@ -146,21 +146,29 @@ class KafkaJSBootstrapResolutionError extends KafkaJSNonRetriableError {
 /**
  * A partition cannot obtain a starting position under the none reset policy.
  * Recovery is an explicit seek or an ordinary halt-lifecycle transition.
+ *
+ * A log truncation found by position validation (the Java client's `LogTruncationException`, an
+ * `OffsetOutOfRangeException`) carries reason `'offset-out-of-range'` plus `offset`, the fetch
+ * position, and `divergingOffset`, the first offset known to diverge (`null` when the leader could
+ * not tell). Both are absent on every other refusal.
  * @class
  */
 class KafkaJSNoOffsetError extends KafkaJSNonRetriableError {
   /**
    * @param {Error|string} e diagnostic or original error
-   * @param {{topic:string,partition:number,reason:'no-offset'|'offset-out-of-range'}} options
+   * @param {{topic: string, partition: number, reason: 'no-offset'|'offset-out-of-range',
+   *   offset?: string, divergingOffset?: string|null}} options
    * @returns {KafkaJSNoOffsetError} non-retriable partition refusal
    * @throws Never for the declared options.
    */
-  constructor(e, { topic, partition, reason }) {
+  constructor(e, { topic, partition, reason, offset, divergingOffset }) {
     super(e)
     this.name = 'KafkaJSNoOffsetError'
     this.topic = topic
     this.partition = partition
     this.reason = reason
+    if (offset !== undefined) this.offset = offset
+    if (divergingOffset !== undefined) this.divergingOffset = divergingOffset
   }
 }
 
