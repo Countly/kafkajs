@@ -22755,6 +22755,7 @@
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers answers is false, promptly, for an address nothing listens on",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers answers is true for a node that negotiates ApiVersions and serves Metadata",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands are the module exports the bouncer uses",
+        "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands execInKafka1Async runs the command in kafka1 through the asynchronous docker CLI, bounded, and through the cluster guard when one is set",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands killBroker runs docker compose kill on the service",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands pauseBroker runs docker compose pause on the service",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands unpauseBroker runs docker compose unpause on the service",
@@ -24983,6 +24984,19 @@
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix keeps max-parallel at 6",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix sets timeout-minutes",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix drops a combination only when every key of an exclude entry matches",
+        "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix runs the listener-move runner in the same ten Kafka-by-Node cells, each on the gate check of its line",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture maps a key to the internal-topic partition the broker computes, including the minimum hash",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture picks only keys whose partition the node both leads and prefers",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the socket census records endpoint, connect, failure, close and each written frame",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a listener move recreates only kafka2 with the new ports and waits for the old port to refuse",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a listener move fails while the old port still answers",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the preferred election covers every partition and is retried until the tool succeeds",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the socket census tags each socket with its client role and keeps each role's peak",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the per-node peak counts every census together, maps both of kafka2's port sets to node 2 and ends a close before an open at the same instant",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the socket budgets and the connection quota follow the documented connection model on three brokers",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a controller move stops the quorum leader, waits for another leader, runs the work and starts the node again",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a controller move starts the stopped node again when the work fails",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the lanes add OAUTHBEARER always and GSSAPI only when the run supplies a KDC",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix covers Kafka 4.0.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 exactly",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix runs every Kafka line but 4.1.2 on at least two Node versions and 4.4.0 on all three",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix weekly includes one Kafka 4.1.2 row on Node 24",
@@ -25021,7 +25035,9 @@
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the focused checks run on the default broker and no -kafka-4-4 id remains",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the four old-broker controls run on Kafka 4.3.2",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the floor checks run on Kafka 4.0.2",
-        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker only the floor checks and the old-broker controls pin a broker version",
+        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker only the floor checks, the old-broker controls and the listener-move runner pin a broker version",
+        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker The gate invokes the listener-move runner on every supported Kafka line and preserves share capability skips",
+        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker The gate runs the listener-move runner under transaction version 1 and with a GSSAPI lane on the default line, with the same live tests",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the tiered storage test-fixtures jar is the 4.4.0 jar in gate.yml and docker-compose.tiered.yml",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the admin tiered spec checks the jar and digest the gate pins",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the consumer-group-state build knows Kafka 4.4.0",
@@ -31371,6 +31387,220 @@
       "capMinutes": 60
     },
     {
+      "id": "e2e-endpoint-ownership",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "env": {},
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "none",
+        "liveTests": [4],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > a share consumer follows a port-only move of its coordinator broker",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {},
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 30
+    },
+    {
+      "id": "e2e-endpoint-ownership-kafka-4-3",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "kafkaVersion": "4.3.2",
+      "env": {},
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "none",
+        "liveTests": [4],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > a share consumer follows a port-only move of its coordinator broker",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {},
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 30
+    },
+    {
+      "id": "e2e-endpoint-ownership-kafka-4-2",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "kafkaVersion": "4.2.2",
+      "env": {},
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "none",
+        "liveTests": [4],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > a share consumer follows a port-only move of its coordinator broker",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {},
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 30
+    },
+    {
+      "id": "e2e-endpoint-ownership-kafka-4-1",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "kafkaVersion": "4.1.2",
+      "env": {},
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "allowed",
+        "liveTests": [3],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {},
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 30
+    },
+    {
+      "id": "e2e-endpoint-ownership-kafka-4-0",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "kafkaVersion": "4.0.2",
+      "env": {},
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "allowed",
+        "liveTests": [3],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {},
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 30
+    },
+    {
+      "id": "e2e-endpoint-ownership-tv1",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "env": {
+        "ENDPOINT_OWNERSHIP_TRANSACTION_VERSION": "1"
+      },
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "none",
+        "liveTests": [4],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > a share consumer follows a port-only move of its coordinator broker",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {},
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 30
+    },
+    {
+      "id": "e2e-endpoint-ownership-gssapi",
+      "kind": "cluster",
+      "compose": "docker-compose.endpoint-move.yml",
+      "env": {
+        "COMPOSE_PROFILES": "gssapi",
+        "ENDPOINT_OWNERSHIP_GSSAPI": "1",
+        "SKIP_SCRAM": "0",
+        "WAIT_FOR_KAFKA_NODES": "kafka1,kafka2,kafka3"
+      },
+      "jest": null,
+      "jestScript": null,
+      "nodeTest": {
+        "blocks": 1,
+        "skipped": "none",
+        "liveTests": [4],
+        "liveNames": [
+          [
+            "endpoint ownership (live)",
+            "endpoint ownership (live) > consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets",
+            "endpoint ownership (live) > a share consumer follows a port-only move of its coordinator broker",
+            "endpoint ownership (live) > no client socket outlives its client",
+            "endpoint ownership (live) > the run stays within the broker connection quota and the memory ceiling"
+          ]
+        ]
+      },
+      "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
+      "needs": {
+        "kerberos": true
+      },
+      "evidence": [
+        "endpoint-ownership"
+      ],
+      "titles": [],
+      "capMinutes": 35
+    },
+    {
       "id": "e2e-cooperative-upgrade",
       "kind": "cluster",
       "compose": "docker-compose.yml",
@@ -33810,6 +34040,19 @@
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix keeps max-parallel at 6",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix sets timeout-minutes",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix drops a combination only when every key of an exclude entry matches",
+        "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix runs the listener-move runner in the same ten Kafka-by-Node cells, each on the gate check of its line",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture maps a key to the internal-topic partition the broker computes, including the minimum hash",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture picks only keys whose partition the node both leads and prefers",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the socket census records endpoint, connect, failure, close and each written frame",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a listener move recreates only kafka2 with the new ports and waits for the old port to refuse",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a listener move fails while the old port still answers",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the preferred election covers every partition and is retried until the tool succeeds",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the socket census tags each socket with its client role and keeps each role's peak",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the per-node peak counts every census together, maps both of kafka2's port sets to node 2 and ends a close before an open at the same instant",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the socket budgets and the connection quota follow the documented connection model on three brokers",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a controller move stops the quorum leader, waits for another leader, runs the work and starts the node again",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture a controller move starts the stopped node again when the work fails",
+        "scripts/e2e/__tests__/endpointOwnershipFixture.spec.js \u203a endpoint ownership fixture the lanes add OAUTHBEARER always and GSSAPI only when the run supplies a KDC",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix covers Kafka 4.0.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 exactly",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix runs every Kafka line but 4.1.2 on at least two Node versions and 4.4.0 on all three",
         "scripts/ci/__tests__/weeklyMatrix.spec.js \u203a weekly matrix weekly includes one Kafka 4.1.2 row on Node 24",
@@ -33848,7 +34091,9 @@
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the focused checks run on the default broker and no -kafka-4-4 id remains",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the four old-broker controls run on Kafka 4.3.2",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the floor checks run on Kafka 4.0.2",
-        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker only the floor checks and the old-broker controls pin a broker version",
+        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker only the floor checks, the old-broker controls and the listener-move runner pin a broker version",
+        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker The gate invokes the listener-move runner on every supported Kafka line and preserves share capability skips",
+        "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker The gate runs the listener-move runner under transaction version 1 and with a GSSAPI lane on the default line, with the same live tests",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the tiered storage test-fixtures jar is the 4.4.0 jar in gate.yml and docker-compose.tiered.yml",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the admin tiered spec checks the jar and digest the gate pins",
         "scripts/ci/__tests__/gateBroker.spec.js \u203a exit gate broker the consumer-group-state build knows Kafka 4.4.0",

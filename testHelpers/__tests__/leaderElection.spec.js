@@ -119,6 +119,42 @@ describe('broker bounce helpers', () => {
       expect(execFileSync.mock.calls[0][1].slice(3)).toEqual([verb, 'kafka2'])
     })
 
+    test('execInKafka1Async runs the command in kafka1 through the asynchronous docker CLI, bounded, and through the cluster guard when one is set', async () => {
+      const execFileSync = jest.fn()
+      const execFile = jest.fn((file, args, options, callback) =>
+        callback(null, { stdout: 'ok', stderr: '' })
+      )
+      let helpers
+      jest.isolateModules(() => {
+        jest.doMock('child_process', () => ({ execFile, execFileSync }))
+        helpers = require('../leaderElection')
+      })
+
+      await expect(helpers.execInKafka1Async(['tool', '--flag'])).resolves.toEqual({
+        stdout: 'ok',
+        stderr: '',
+      })
+      process.env.KAFKAJS_CLUSTER_GUARD = '/guard.js'
+      process.env.KAFKAJS_CLUSTER_MANIFEST = '/manifest.json'
+      await helpers.execInKafka1Async(['tool'])
+
+      expect(execFileSync).not.toHaveBeenCalled()
+      const [[plainFile, plain], [guardedFile, guarded]] = execFile.mock.calls
+      expect([plainFile, guardedFile]).toEqual(['timeout', 'timeout'])
+      expect(plain.slice(0, 3)).toEqual(['--kill-after=10s', '120s', 'docker'])
+      expect(plain.slice(-5)).toEqual(['exec', '-T', 'kafka1', 'tool', '--flag'])
+      expect(guarded).toEqual([
+        '--kill-after=10s',
+        '120s',
+        'node',
+        '/guard.js',
+        'exec',
+        '/manifest.json',
+        'kafka1',
+        'tool',
+      ])
+    })
+
     test('are the module exports the bouncer uses', () => {
       expect([killBroker, pauseBroker, unpauseBroker].map((fn) => typeof fn)).toEqual([
         'function',
