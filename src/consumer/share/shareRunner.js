@@ -200,7 +200,7 @@ class ShareRunner {
    */
   checkCapability(broker, required) {
     const verdict = shareCapability({
-      versions: broker.versions,
+      versions: shareCapability.rangesFor(broker, required),
       finalizedFeatures: broker.finalizedFeatures,
       finalizedFeaturesEpoch: broker.finalizedFeaturesEpoch,
       implemented: IMPLEMENTED,

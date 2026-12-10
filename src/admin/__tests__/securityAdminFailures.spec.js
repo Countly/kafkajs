@@ -1,7 +1,6 @@
 const createAdmin = require('..')
 const Broker = require('../../broker')
 const Connection = require('../../network/connection')
-const { lookup } = require('../../protocol/requests')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { createErrorFromCode } = require('../../protocol/error')
 const { attachResponseSource, responseSourceOf } = require('../../broker/failureSource')
@@ -97,6 +96,9 @@ const setupBroker = (target, code, source) => {
     isConnected: () => true,
     isAuthenticated: () => false,
     connect: async () => {},
+    setVersions(versions) {
+      this.versions = versions
+    },
     finishSetup() {},
     markReady() {},
     authenticate(options) {
@@ -134,14 +136,17 @@ const setupBroker = (target, code, source) => {
     isAuthenticated: () => false,
     authenticationBlackoutEntry: () => null,
     beginSetup: () => attempt,
-    setVersions() {},
+    connectionIndexFor: () => 0,
+    generationAt() {
+      return this.generation
+    },
     throwIfRetired() {},
     getConnectionByRequest: async () => connection,
     send: jest.fn(),
   }
   const broker = new Broker({ connectionPool: pool, logger, nodeId: 1, versions: table })
-  broker.lookupRequest = lookup(table)
-  broker.versionsGeneration = 1
+  // Learned on an earlier socket of the slot, so the request negotiates again first.
+  broker.recordSlotVersions(0, 1, table)
   return { broker, sent, thrown, send: pool.send }
 }
 

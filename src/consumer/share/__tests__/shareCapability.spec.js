@@ -325,3 +325,30 @@ describe('share capability', () => {
     })
   })
 })
+
+describe('share capability > rangesFor', () => {
+  test("reads each key from its own slot's table and leaves an unadvertised key absent", () => {
+    const data = { [apiKeys.ShareFetch]: { minVersion: 1, maxVersion: 2 } }
+    const control = { [apiKeys.ShareGroupHeartbeat]: { minVersion: 1, maxVersion: 1 } }
+    const tables = {
+      [apiKeys.ShareFetch]: data,
+      [apiKeys.ShareAcknowledge]: data,
+      [apiKeys.ShareGroupHeartbeat]: control,
+    }
+    const broker = { versionsFor: (key) => tables[key] ?? null }
+
+    const read = shareCapability.rangesFor(broker, [
+      apiKeys.ShareGroupHeartbeat,
+      apiKeys.ShareFetch,
+      apiKeys.ShareAcknowledge,
+      apiKeys.ShareGroupDescribe,
+    ])
+
+    expect(read).toEqual({
+      [apiKeys.ShareGroupHeartbeat]: control[apiKeys.ShareGroupHeartbeat],
+      [apiKeys.ShareFetch]: data[apiKeys.ShareFetch],
+    })
+    expect(Object.hasOwn(read, apiKeys.ShareAcknowledge)).toBe(false)
+    expect(Object.hasOwn(read, apiKeys.ShareGroupDescribe)).toBe(false)
+  })
+})

@@ -66,3 +66,20 @@ module.exports = function shareCapability({
   if (shareVersion !== null && shareVersion < 1) return refusal('feature-disabled', required[0])
   return { ok: true }
 }
+
+/**
+ * Collects the advertised range of each key from the table of the socket that key's requests use
+ * (`Broker#versionsFor`), into the one map `shareCapability` reads.
+ * @param {{ versionsFor: (apiKey: number) => object|null }} broker A Broker.
+ * @param {number[]} keys The API keys to read.
+ * @returns {Object<number, {minVersion?: number, maxVersion: number}>} Ranges by API key; a key
+ *   its socket does not advertise is absent.
+ */
+module.exports.rangesFor = (broker, keys) => {
+  const ranges = {}
+  for (const key of keys) {
+    const range = broker.versionsFor(key)?.[key]
+    if (range) ranges[key] = range
+  }
+  return ranges
+}

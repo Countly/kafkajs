@@ -798,7 +798,7 @@ describe('directory transport deadline composition', () => {
     'fences %s connection setup and queued transmission',
     async (method) => {
       const Broker = require('../../broker')
-      const { lookup } = require('../../protocol/requests')
+      const pinVersions = require('../../../testHelpers/pinVersions')
       const Queue = require('../../network/requestQueue')
       for (const stage of ['setup', 'queue']) {
         for (const withheld of [false, true]) {
@@ -820,7 +820,9 @@ describe('directory transport deadline composition', () => {
           const connection = { isConnected: () => true }
           const pool = {
             generation: 0,
-            pool: [],
+            pool: [connection],
+            connectionIndexFor: () => 0,
+            generationAt: () => 0,
             setupPolicy: { timeoutCeiling: 30000, waitCeiling: 1000 },
             getConnectionByRequest: jest.fn(() => (stage === 'setup' ? setup : connection)),
             send: jest.fn(
@@ -849,8 +851,7 @@ describe('directory transport deadline composition', () => {
               35: { minVersion: 1, maxVersion: 5 },
             }
             const broker = new Broker({ connectionPool: pool, logger, nodeId: 1, versions })
-            broker.lookupRequest = lookup(versions)
-            broker.versionsGeneration = 0
+            pinVersions(broker, versions)
             const { admin } = fixture(new Map([[1, broker]]))
             const options =
               method === 'describeLogDirs'

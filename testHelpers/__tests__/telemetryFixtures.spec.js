@@ -1010,19 +1010,10 @@ describe('telemetry wire observer', () => {
     expect(observer.closedAt(1)).toBe(42)
   })
 
-  test('proves the foreground negotiation socket paired with a share fetch connection', async () => {
+  test('owns a node by the one socket that negotiated and fetched, and rejects a socket that only negotiated', async () => {
     const { ordinaryOwnership } = require('../../scripts/e2e/telemetry/semantics')
     const { observer } = observe()
-    const setup = open(observer, 19095)
-    send(setup, apiVersions(1))
-    receive(setup, apiVersionsResponse(1, [[78, 0, 0]]))
-    const fetch = open(observer, 19095)
-    send(fetch, frame(header2(78, 0, 2)))
-    receive(fetch, metadataResponse(2))
-    expect(observer.undecided()).toHaveLength(1)
-    observer.confirmForegroundFetchSetup()
-    expect(observer.undecided()).toEqual([])
-    expect(
+    const ownership = () =>
       ordinaryOwnership(
         {
           owner: 'client',
@@ -1031,45 +1022,22 @@ describe('telemetry wire observer', () => {
         },
         { owner: 'client', clientId: 'client' }
       )
-    ).toEqual(['2:bootstrap', '2:ordinary'])
-    setup.emit('close')
+    const fetch = open(observer, 19095)
+    send(fetch, apiVersions(1))
+    receive(fetch, apiVersionsResponse(1, [[78, 0, 0]]))
+    send(fetch, frame(header2(78, 0, 2)))
+    receive(fetch, metadataResponse(2))
+    expect(observer.undecided()).toEqual([])
+    expect(ownership()).toEqual(['2:ordinary'])
+    const quiet = open(observer, 19095)
+    send(quiet, apiVersions(1))
+    receive(quiet, apiVersionsResponse(1, [[78, 0, 0]]))
+    expect(observer.undecided()).toHaveLength(1)
+    expect(ownership).toThrow('Unowned or additional quiet socket')
     fetch.emit('close')
+    quiet.emit('close')
     await observer.dispose()
     observer.assertClean()
-  })
-
-  test.each([
-    'extra socket',
-    'other node',
-    'ordinary sibling',
-    'unanswered fetch',
-    'missing negotiation',
-    'telemetry advertised',
-  ])('rejects an unproven foreground fetch setup: %s', (defect) => {
-    const { observer } = observe()
-    const setup = open(observer, 19095)
-    if (defect !== 'missing negotiation') {
-      send(setup, apiVersions(1))
-      receive(
-        setup,
-        apiVersionsResponse(
-          1,
-          defect === 'telemetry advertised'
-            ? [
-                [78, 0, 0],
-                [71, 0, 0],
-                [72, 0, 0],
-              ]
-            : [[78, 0, 0]]
-        )
-      )
-    }
-    const fetch = open(observer, defect === 'other node' ? 19098 : 19095)
-    send(fetch, defect === 'ordinary sibling' ? metadata(2) : frame(header2(78, 0, 2)))
-    if (defect !== 'unanswered fetch') receive(fetch, metadataResponse(2))
-    if (defect === 'extra socket') open(observer, 19095)
-    expect(() => observer.confirmForegroundFetchSetup()).toThrow('foreground fetch setup')
-    expect(observer.undecided().some((s) => s.socketId === 1)).toBe(true)
   })
 
   test('retains a decoder timeout after detaching every observer listener', async () => {
