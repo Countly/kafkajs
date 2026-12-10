@@ -157,7 +157,13 @@ a dedicated socket to the bootstrap address is left on the first Metadata answer
 lists brokers. The client instance ID and subscription are kept across a move: a Get,
 or a push not yet written, runs again at once on a current broker, and a push already
 written is followed by the next one after the push interval. When no listed broker is
-connected, telemetry stays idle until the application connects one.
+connected, telemetry stays idle until the application connects one. While it holds a
+subscription and has no socket, telemetry opens its dedicated socket to a listed broker
+as soon as the application connects one, while it is idle between successful requests.
+It sends nothing on that socket until its next request is due, and its push schedule
+does not change. After a failed request it waits for its backoff instead. If that open
+fails, telemetry keeps running and its next scheduled request opens a socket as usual;
+a broker that lacks the telemetry APIs is not tried again while Metadata lists it.
 A missing exporter leaves telemetry dormant. A successful Get with no matching
 CLIENT_METRICS resource keeps its UUID and polls without sending Push requests.
 Telemetry remains opt-in through the public factory options below.
@@ -213,7 +219,10 @@ settles. A later ordinary request captures its own authority for renewal, includ
 all internal SASL writes and readiness publication. It cannot inherit an expired
 opening request or adopt a newer request midway through authentication.
 
-A terminating Push is established-only: it never dials or starts authentication.
+The terminating Push itself never dials or starts authentication,
+and close starts no connection. An open that telemetry began before close
+may still finish, within the close budget, and carry the final; this is best
+effort. If it does not finish in time, no final is sent and the socket is closed.
 If authentication is due at preparation or becomes due while the final waits in
 the queue, the final is abandoned and only its captured transport is retired.
 An already-authenticated final can write once within the original close budget.
@@ -285,11 +294,11 @@ Telemetry includes only applicable rack/group/static-member/current-member/trans
 
 The whitelist is `client_rack`, `group_id`, `group_instance_id`, `group_member_id`, `transactional_id`. Consumer without a group omits all group fields; ShareConsumer has no ordinary static-member field; admin omits group and transaction fields. Current membership comes from the lifecycle owner, with issued revision checks. Values over 512 UTF-8 bytes are omitted intact and increase `dropped_attributes_count`. Scope name is `countly-kafkajs`, with the package version. Node IDs label the destination broker's RTT, separately from broker exporter context. Credentials, records, headers, arbitrary options, environment and principal are never collected. Treat group/transaction identities as information disclosed to the configured receiver. Disable telemetry to opt out of the standard attributes; no per-attribute opt-out is added.
 
-Disconnect sends a best-effort terminating telemetry push on an active connected subscription, for at most 1000 ms within the existing close budget; timeout0 sends no final.
+Disconnect sends a best-effort terminating telemetry push on an active connected subscription, for at most 1000 ms within the existing close budget; timeout0 sends no final. The push uses telemetry's own socket when it is open, or when an open that began before close finishes within that budget. A client that closes while no listed broker is connected, before its first successful Get, or while telemetry's socket cannot finish opening in time, sends no final.
 
 Telemetry cleanup starts concurrently with core draining, under the first valid inherited close deadline. It never reserves or subtracts core drain time or changes the original close result/error. Existing close overloads, signal callbacks and natural/unbounded core behavior remain as documented for each client; no new disconnect timeout option is introduced. Use `disconnect({ timeout: 0 })` only on a client whose inherited close supports it, or disable telemetry, to omit the final.
 
-A final never reconnects, authenticates, gets a subscription or retries. Public reconnect retains UUID and registrations and uses nonzero-ID Get; the first successful normal Push establishes the reopened stream. Only its first provisional Push 42 permits one corrective retirement/backoff/Get/additional normal Push. Get cannot replenish this allowance; a second 42 or other fatal result stops only telemetry. No UUID rotation, terminating resend or foreground reconnect is authorized. A provisional close skips another final.
+A final never starts a connection, an authentication, a Get or a retry. Public reconnect retains UUID and registrations and uses nonzero-ID Get; the first successful normal Push establishes the reopened stream. Only its first provisional Push 42 permits one corrective retirement/backoff/Get/additional normal Push. Get cannot replenish this allowance; a second 42 or other fatal result stops only telemetry. No UUID rotation, terminating resend or foreground reconnect is authorized. A provisional close skips another final.
 
 Internal consumer/share crash cleanup suspends telemetry without a final. Expired uncached waiters reject `timeout`, remaining pending waiters reject `not-connected`, and none transfer to a replacement lifecycle. Ordinary transport retry preserves waiter deadlines. `stop()` alone keeps connected telemetry active. Seek, rejoin, topic recreation and reassignment retain the UUID. Existing instrumentation events and diagnostics channels keep their names and payloads; broker telemetry is distinct from the optional OTel integration.
 

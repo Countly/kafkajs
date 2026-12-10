@@ -1155,16 +1155,17 @@ const assertCorpus = (corpus) => {
 /**
  * @param {object} transcript one owner's or segment's wire ledger
  * @param {object} request an accepted Push of that ledger
- * @returns {object|undefined} the last successful Get on the Push's own socket before it was written
+ * @returns {object|undefined} the client's last successful Get in the order sent, among those
+ *   answered before the Push was written, on any of its sockets: telemetry keeps its subscription
+ *   when it moves to another broker or reopens its socket, so a Push need not share a socket with
+ *   its Get. Send order, not answer order: the client adopts only its current Get's answer, so a
+ *   late answer to an older Get must not be chosen
  */
 const lastSubscription = (transcript, request) =>
   transcript.records
     .filter(
       (r) =>
-        r.apiKey === 71 &&
-        r.socketId === request.socketId &&
-        r.response?.errorCode === 0 &&
-        r.response.responseAt <= request.writeAt
+        r.apiKey === 71 && r.response?.errorCode === 0 && r.response.responseAt <= request.writeAt
     )
     .at(-1)
 
@@ -1498,16 +1499,13 @@ const verifyLive = (record, directory, manifest, read) => {
   }
   for (const { owner, requestKey } of zeros) {
     const request = transcripts[owner].records.find((r) => r.requestKey === requestKey)
-    const subscription = transcripts[owner].records
-      .filter(
-        (r) =>
-          r.apiKey === 71 &&
-          r.socketId === request.socketId &&
-          r.response?.errorCode === 0 &&
-          r.response.responseAt <= request.writeAt
-      )
-      .at(-1)
-    assert(subscription && subscription.response.subscriptionId === request.subscriptionId)
+    const subscription = lastSubscription(transcripts[owner], request)
+    assert(
+      subscription &&
+        subscription.response.subscriptionId === request.subscriptionId &&
+        subscription.response.uuid === request.uuid,
+      'Zero-byte Push without its successful subscription'
+    )
     if (manifest.scenario === 'telemetry-prefix')
       assert.deepEqual(subscription.response.requestedMetrics, ['never.matches.telemetry.'])
     else if (manifest.scenario === 'telemetry-custom')
