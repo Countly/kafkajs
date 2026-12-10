@@ -800,6 +800,44 @@ const assertJavaCaptures = (receipts, directory) => {
 }
 
 /**
+ * Finds the fetch socket that a setup-only socket belongs to. The pool negotiates versions on its
+ * first socket and sends Fetch/ShareFetch on its second, so the pair is the later, still unpaired
+ * socket of the same node that carries an answered fetch after the negotiation. Bootstrap and
+ * coordinator sockets of the node never carry a fetch and are judged on their own evidence.
+ * @param {object} socket the undecided socket
+ * @param {object[]} sockets all physical sockets
+ * @param {object[]} records recorded connects and requests
+ * @param {Set<number>} paired fetch sockets already owning a setup socket
+ * @returns {object|undefined} the fetch socket, or undefined when the socket is not a proven setup
+ */
+const fetchSetupSibling = (socket, sockets, records, paired) => {
+  const requests = records.filter((r) => r.type === 'request' && r.socketId === socket.id)
+  const negotiated = requests.findLast((r) => r.apiKey === 18 && r.response?.errorCode === 0)
+  const ranges = negotiated?.response.ranges
+  if (!ranges || ranges[71] || ranges[72] || requests.some((r) => r.apiKey !== 18 || !r.response))
+    return undefined
+  return sockets.find((sibling) => {
+    if (
+      sibling.node !== socket.node ||
+      sibling.kind !== 'normal' ||
+      sibling.foregroundBootstrap ||
+      sibling.id <= socket.id ||
+      paired.has(sibling.id)
+    )
+      return false
+    const fetch = records.find(
+      (r) => r.socketId === sibling.id && [1, 78].includes(r.apiKey) && r.response
+    )
+    return (
+      fetch &&
+      ranges[fetch.apiKey] &&
+      negotiated.response.responseAt < fetch.writeAt &&
+      requests.every((r) => r.clientId === fetch.clientId)
+    )
+  })
+}
+
+/**
  * Proves ownership of every physical connection, including setup-only sockets. The initial
  * foreground bootstrap is explicit or proven by a successful connect-only share negotiation;
  * every other socket must carry actual ordinary work. All requests must match the identity
@@ -904,30 +942,13 @@ const ordinaryOwnership = (
     return [`${socket.node}:refused-bootstrap`]
   }
   const roles = []
+  const paired = new Set()
   for (const socket of sockets) {
     let fetchSetup = false
     if (socket.kind === 'undecided') {
-      const peers = sockets.filter((s) => s.node === socket.node)
-      const sibling = peers.find((s) => s.id !== socket.id)
-      const requests = records.filter((r) => r.type === 'request' && r.socketId === socket.id)
-      const negotiated = requests.findLast((r) => r.apiKey === 18 && r.response?.errorCode === 0)
-      const ranges = negotiated?.response.ranges
-      const fetch = records.find(
-        (r) => r.socketId === sibling?.id && [1, 78].includes(r.apiKey) && r.response
-      )
-      fetchSetup = !!(
-        peers.length === 2 &&
-        sibling?.kind === 'normal' &&
-        negotiated &&
-        requests.every((r) => r.apiKey === 18 && r.response) &&
-        !ranges[71] &&
-        !ranges[72] &&
-        fetch &&
-        ranges[fetch.apiKey] &&
-        negotiated.response.responseAt < fetch.writeAt &&
-        socket.id < sibling.id &&
-        requests.every((r) => r.clientId === fetch.clientId)
-      )
+      const sibling = fetchSetupSibling(socket, sockets, records, paired)
+      if (sibling) paired.add(sibling.id)
+      fetchSetup = !!sibling
     }
     assert(socket.kind === 'normal' || fetchSetup, 'Unowned or additional quiet socket')
     const work = records.filter(
