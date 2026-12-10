@@ -882,7 +882,8 @@ describe('Cluster > ordinary topology', () => {
       c: { topicId: TOPIC_C, leaderId: 2, leaderEpoch: 0 },
     }
     await cluster.connect()
-    await cluster.refreshMetadata()
+    // Targets, so the scoped answer for c keeps a's cached row and only a late answer could move it.
+    await cluster.addMultipleTargetTopics(['a', 'b', 'c'])
     const pool = cluster.brokerPool
     const one = await cluster.findBroker({ nodeId: 1 })
     const two = await cluster.findBroker({ nodeId: 2 })
