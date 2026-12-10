@@ -7,6 +7,7 @@ const {
   KafkaJSError,
   KafkaJSSASLAuthenticationError,
 } = require('../../errors')
+const { withRequestAuthority } = require('../privateOptions')
 const { newLogger } = require('testHelpers')
 const { createScriptedCluster, shareScript } = require('../../../testHelpers/scriptedCluster')
 const literal = require('../../../testHelpers/wire/expected')
@@ -32,9 +33,10 @@ afterEach(async () => {
  * @param {string} [options.profile='share'] what the cluster advertises
  * @param {object} [options.sasl] makes every socket authenticate
  * @param {Record<string, [number, number]>} [options.advertise] versions the cluster accepts
+ * @param {number} [options.poolSize] slot width; 1 is a coordinator transport's pool
  * @returns {{ broker: Broker, pool: ConnectionPool, cluster: object }}
  */
-const open = ({ profile = 'share', sasl, advertise } = {}) => {
+const open = ({ profile = 'share', sasl, advertise, poolSize } = {}) => {
   const cluster = createScriptedCluster({ nodes: [NODE], profile, ...(advertise && { advertise }) })
   if (profile === 'share') {
     shareScript(cluster, [
@@ -52,6 +54,7 @@ const open = ({ profile = 'share', sasl, advertise } = {}) => {
     enforceRequestTimeout: false,
     connectionsMaxIdle: 0,
     ...(sasl && { sasl }),
+    ...(poolSize && { poolSize }),
   })
   const broker = new Broker({ connectionPool: pool, logger: newLogger() })
   opened.push({ broker, cluster })
@@ -238,6 +241,48 @@ describe('Broker > one setup per slot', () => {
     expect(setups()).toBe(2)
     expect(cluster.sockets()).toHaveLength(3)
     expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '3:ApiVersions'])
+  })
+})
+
+describe('Broker > a request scoped to a coordinator transport', () => {
+  /**
+   * A coordinator broker (one slot) whose transport `ensureReady` sets the slot up and then closes
+   * it, while `closes(setup)` says so, before the request acquires it.
+   * @param {(setup: number) => boolean} closes whether the n-th setup (from 1) is undone
+   * @returns {{ cluster: object, send: () => Promise, setups: () => number }}
+   */
+  const scoped = (closes) => {
+    const { broker, pool, cluster } = open({ profile: 'default', poolSize: 1 })
+    let setups = 0
+    const ensureReady = async () => {
+      await broker.connect()
+      setups += 1
+      if (closes(setups)) await pool.pool[0].disconnect({ drainTimeout: 0 })
+    }
+    const send = () => withRequestAuthority({ broker, ensureReady }, () => broker.metadata([]))
+    return { cluster, send, setups: () => setups }
+  }
+
+  test('a slot that closes after both readiness passes refuses the request unwritten and never dials it raw', async () => {
+    const { cluster, send, setups } = scoped(() => true)
+
+    const error = await send().catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSConnectionClosedError)
+    expect(error.retriable).toBe(true)
+    expect(setups()).toBe(2)
+    expect(cluster.sockets()).toHaveLength(2)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions'])
+  })
+
+  test('a slot that closes after its first readiness pass is readied again and the request written on it', async () => {
+    const { cluster, send, setups } = scoped((setup) => setup === 1)
+
+    await expect(send()).resolves.toMatchObject({ brokers: expect.any(Array) })
+
+    expect(setups()).toBe(2)
+    expect(cluster.sockets()).toHaveLength(2)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '2:Metadata'])
   })
 })
 

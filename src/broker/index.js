@@ -3422,16 +3422,16 @@ module.exports = class Broker {
    * written on a socket that did not negotiate.
    *
    * A request is built before it gets here, from its slot's table or, for a slot not negotiated on
-   * this pool yet, from `versions`. When its slot negotiated a new table meanwhile, the request's
-   * version is checked against that table: a version the socket does not advertise is refused
-   * unwritten and retriable, so the caller's retrier builds it again from the socket's own table.
-   * A version the socket does advertise is written as built.
+   * this pool yet, from `versions`. Right before it is written, its version is checked against the
+   * table of the socket it goes out on, whatever that table was built from: a version the socket
+   * does not advertise is refused unwritten and retriable, so the caller's retrier builds it again
+   * from the socket's own table. A version the socket does advertise is written as built.
    *
    * Only then is the generation captured and the request handed to the pool's established-send
    * path, which has no await or reconnect before Connection#send. `ApiVersions` *is* the
    * negotiation request, so it skips the slot setup (it would re-enter `connect()`'s non-reentrant
-   * lock) and is acquired with a plain dial. Per request on a ready slot this costs one slot
-   * lookup, two generation comparisons and one table identity comparison, with no allocation.
+   * lock) and is acquired with a plain dial. Per request on a ready slot this costs two slot
+   * lookups, two generation comparisons and two integer range comparisons, with no allocation.
    *
    * The request is bound to the pool it started on: every acquisition and the send go through that
    * one pool, and after each await the pool is checked to still be the broker's. If it was
@@ -3491,7 +3491,6 @@ module.exports = class Broker {
         currentDeadline()?.check()
       } else {
         const index = pool.connectionIndexFor(apiKey)
-        const builtFrom = this.slotTables[index]
         const ensureReady = scopedAuthority?.ensureReady
         // A second pass only when the socket closed or was re-dialled between setup and acquisition.
         for (let pass = 0; ; pass += 1) {
@@ -3522,9 +3521,7 @@ module.exports = class Broker {
           }
           if (connection.isConnected() && this.slotNegotiated(pool, index)) break
         }
-        if (this.slotTables[index] !== builtFrom) {
-          this.assertVersionSupportedAfterNegotiation(protocolRequest)
-        }
+        this.assertVersionSupportedAfterNegotiation(protocolRequest)
       }
 
       this.throwIfRefused(guard)

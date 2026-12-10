@@ -61,7 +61,7 @@ afterEach(async () => {
   jest.useRealTimers()
 })
 
-it.each(['direct Fetch', 'periodic reauthentication'])(
+it.each(['Fetch-slot setup', 'periodic reauthentication'])(
   'caps %s through the common authentication entry',
   async (mode) => {
     let held = false
@@ -93,7 +93,7 @@ it.each(['direct Fetch', 'periodic reauthentication'])(
       held = true
       sending = connection.send(fetchRequest()).catch(fail)
     } else {
-      // A direct Fetch sets up its own socket: dial, ApiVersions on it, then SASL.
+      // The Fetch slot sets up its own socket: dial, ApiVersions on it, then SASL.
       held = true
       sending = broker.connect({ apiKey: apiKeys.Fetch }).catch(fail)
     }

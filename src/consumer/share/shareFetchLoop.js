@@ -810,7 +810,7 @@ class ShareFetchLoop {
     }
     this.assertCapable(broker)
     const connection = await operation.wait(() =>
-      pool.getConnectionByRequest({ request: { apiKey } }, { guard, dial: false })
+      pool.getConnectionByRequest({ request: { apiKey } }, { dial: false })
     )
     recheck()
     if (!broker.isConnected({ apiKey }))
