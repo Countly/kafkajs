@@ -1,4 +1,5 @@
 const randomBytes = require('./randomBytes')
+const IdleTopics = require('../idleTopics')
 const RackPreference = require('../rackPreference')
 const { register } = require('../builtIn')
 
@@ -23,18 +24,32 @@ const toPositive = (x) => x & 0x7fffffff
  *
  * The producer attaches its private context to the partition function this returns, as it does to
  * every built-in partitioner; a record with a partition or a key never reads a rack.
+ *
+ * Only a keyless record gives its topic a round-robin counter, which `IdleTopics` drops after
+ * 300000 ms without one; the topic's next keyless record starts from a new random value.
  * @param {(key: Buffer|string) => number} murmur2 the key hash
  * @returns {import('../../../../types').ICustomPartitioner} a `createPartitioner`
  */
 module.exports = (murmur2) => () => {
-  // no prototype: a topic may be named `toString` or `__proto__`
-  const counters = Object.create(null)
+  /** @type {IdleTopics<{ value: number, usedAt: number }>} */
+  const counters = new IdleTopics()
   const racks = new RackPreference()
 
+  /**
+   * Moves a topic's round-robin counter on, creating it at a random value when the topic has none.
+   * @param {string} topic
+   * @returns {number} the counter's new value, made positive
+   */
+  const next = (topic) => {
+    const now = Date.now()
+    const counter =
+      counters.get(topic) ??
+      counters.add(topic, { value: randomBytes(32).readUInt32BE(0), usedAt: now }, now)
+    counter.usedAt = now
+    return toPositive(++counter.value)
+  }
+
   const partitioner = ({ topic, partitionMetadata, message }) => {
-    if (!(topic in counters)) {
-      counters[topic] = randomBytes(32).readUInt32BE(0)
-    }
     const numPartitions = partitionMetadata.length
 
     if (message.partition !== null && message.partition !== undefined) {
@@ -47,12 +62,11 @@ module.exports = (murmur2) => () => {
 
     const eligiblePartitions = racks.eligible(partitionMetadata)
     if (eligiblePartitions.length > 0) {
-      const i = toPositive(++counters[topic]) % eligiblePartitions.length
-      return eligiblePartitions[i].partitionId
+      return eligiblePartitions[next(topic) % eligiblePartitions.length].partitionId
     }
 
     // no partitions are available, give a non-available partition
-    return toPositive(++counters[topic]) % numPartitions
+    return next(topic) % numPartitions
   }
 
   /**
