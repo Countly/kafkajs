@@ -219,10 +219,10 @@ settles. A later ordinary request captures its own authority for renewal, includ
 all internal SASL writes and readiness publication. It cannot inherit an expired
 opening request or adopt a newer request midway through authentication.
 
-A terminating Push is established-only: it never dials or starts authentication, and
-close starts no connection or authentication itself. An open that telemetry began
-before close may still finish, within the close budget, and then carry the final; this
-is best effort. If it does not finish in time, no final is sent and the socket is closed.
+The terminating Push itself never dials or starts authentication, and close starts no
+connection. An open that telemetry began before close may still finish, within the
+close budget, and carry the final; this is best effort. If it does not finish in time,
+no final is sent and the socket is closed.
 If authentication is due at preparation or becomes due while the final waits in
 the queue, the final is abandoned and only its captured transport is retired.
 An already-authenticated final can write once within the original close budget.
