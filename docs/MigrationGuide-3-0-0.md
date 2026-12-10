@@ -357,6 +357,13 @@ notice and what, if anything, to do.
   `message.partition` is rejected the same way. *What to do:* make the partitioner return a
   partition id, and give messages only valid `partition` values.
 
+- **An `acks: 0` send can now reject with `outcome: 'unknown'`.** 2.2.4 resolved an `acks: 0`
+  send as soon as its request was written and never sent it again. 3.0.0 still never sends a
+  written `acks: 0` batch again, but when the connection fails before the write is confirmed, the
+  send rejects with `KafkaJSDeliveryTimeout` and `outcome: 'unknown'`: the records may or may not
+  have reached the broker. A batch refused before its write is retried as usual. *What to do:* if
+  you use `acks: 0`, treat such a rejection as "maybe delivered", not as a failed send to repeat.
+
 ### Transactions
 
 Transactions move to the transaction protocol Kafka 4.x brokers speak, and a failed send now ends a
