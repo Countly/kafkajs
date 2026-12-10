@@ -5,7 +5,7 @@ const Long = require('../../utils/long')
 const { runWithDeadline, currentDeadline } = require('../../admin/deadline')
 const ClientTelemetry = require('../../telemetry/client')
 const TelemetryMetrics = require('../../telemetry/metrics')
-const { lookup } = require('../../protocol/requests')
+const pinVersions = require('../../../testHelpers/pinVersions')
 const {
   newLogger,
   createFakeSocketFactory,
@@ -36,9 +36,10 @@ const setup = async (options = {}) => {
   })
   const connection = await pool.getConnection(0)
   const broker = new Broker({ connectionPool: pool, logger: newLogger() })
-  broker.versions = { 71: { minVersion: 0, maxVersion: 0 }, 72: { minVersion: 0, maxVersion: 0 } }
-  broker.versionsGeneration = pool.generation
-  broker.lookupRequest = lookup(broker.versions)
+  pinVersions(broker, {
+    71: { minVersion: 0, maxVersion: 0 },
+    72: { minVersion: 0, maxVersion: 0 },
+  })
   return { fake, pool, broker, connection }
 }
 describe('dedicated broker telemetry requests', () => {

@@ -606,23 +606,25 @@ describe('offset routing isolation', () => {
  */
 const encodedBroker = (version) => {
   const Broker = require('../../broker')
-  const { lookup } = require('../../protocol/requests')
+  const pinVersions = require('../../../testHelpers/pinVersions')
   const bodies = []
   const versions = { 9: { minVersion: version, maxVersion: version } }
+  const connection = { isConnected: () => true, isAuthenticated: () => true }
   const pool = {
     host: 'fixture',
     port: 9092,
     generation: 0,
     sasl: null,
-    pool: [],
+    pool: [connection],
     connectionTimeout: 1000,
     authenticationTimeout: 1000,
     setupPolicy: { timeoutCeiling: 1000, waitCeiling: 1000 },
     isConnected: () => true,
     isAuthenticated: () => true,
-    setVersions() {},
+    connectionIndexFor: () => 0,
+    generationAt: () => 0,
     throwIfRetired() {},
-    getConnectionByRequest: () => ({ isConnected: () => true, isAuthenticated: () => true }),
+    getConnectionByRequest: () => connection,
     async send(protocol) {
       bodies.push({
         version: protocol.request.apiVersion,
@@ -632,8 +634,7 @@ const encodedBroker = (version) => {
     },
   }
   const coordinator = new Broker({ connectionPool: pool, logger, versions, nodeId: 0 })
-  coordinator.lookupRequest = lookup(versions)
-  coordinator.versionsGeneration = 0
+  pinVersions(coordinator, versions)
   return {
     coordinator,
     bodies,

@@ -1,4 +1,5 @@
 const setupPool = require('../../../testHelpers/setupPool')
+const pinVersions = require('../../../testHelpers/pinVersions')
 const Broker = require('../index')
 const ConnectionPool = require('../../network/connectionPool')
 const apiKeys = require('../../protocol/requests/apiKeys')
@@ -52,8 +53,7 @@ const createBroker = (brokerVersions = versions) => {
     logger: newLogger(),
     versions: brokerVersions,
   })
-  broker.lookupRequest = lookup(brokerVersions)
-  broker.versionsGeneration = 0
+  if (brokerVersions) pinVersions(broker, brokerVersions)
   return broker
 }
 
@@ -142,8 +142,7 @@ describe('Broker > capped lookup and negotiated version', () => {
     // however many versions the codec implements - including after a later task extends Fetch
     // toward v18.
     test('answers null before the broker has negotiated anything', () => {
-      const broker = createBroker()
-      broker.versions = null
+      const broker = createBroker(null)
 
       // Documented as total: a caller reads null as "not available here" and degrades.
       expect(broker.negotiatedVersion(apiKeys.Fetch, requests.Fetch)).toBeNull()
@@ -205,9 +204,7 @@ describe('Broker > capped lookup and negotiated version', () => {
       )
 
       // A different table, as a re-negotiation would produce.
-      broker.versions = { [apiKeys.Fetch]: { minVersion: 4, maxVersion: 11 } }
-      broker.lookupRequest = lookup(broker.versions)
-      broker.versionsGeneration = 0
+      pinVersions(broker, { [apiKeys.Fetch]: { minVersion: 4, maxVersion: 11 } })
 
       const rebuilt = broker.lookupRequestWithMax(apiKeys.Fetch, wideFetchLikeDefinition, 12)
       expect(rebuilt).not.toBe(capped)
@@ -258,8 +255,7 @@ describe('Broker > capped lookup and negotiated version', () => {
         logger: newLogger(),
         versions,
       })
-      broker.lookupRequest = lookup(versions)
-      broker.versionsGeneration = 0
+      pinVersions(broker, versions)
       return { broker, sentVersions }
     }
 

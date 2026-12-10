@@ -800,9 +800,10 @@ const assertJavaCaptures = (receipts, directory) => {
 }
 
 /**
- * Proves ownership of every physical connection, including setup-only sockets. The initial
+ * Proves ownership of every physical connection, each on its own evidence. The initial
  * foreground bootstrap is explicit or proven by a successful connect-only share negotiation;
- * every other socket must carry actual ordinary work. All requests must match the identity
+ * every other socket must carry actual ordinary work, so a socket that only negotiated is
+ * rejected whatever its siblings carry. All requests must match the identity
  * configured by the caller, independently of the recorded stream.
  * @param {object} transcript recorded owner, records and physical sockets
  * @param {object} options independent public lifecycle evidence
@@ -905,38 +906,12 @@ const ordinaryOwnership = (
   }
   const roles = []
   for (const socket of sockets) {
-    let fetchSetup = false
-    if (socket.kind === 'undecided') {
-      const peers = sockets.filter((s) => s.node === socket.node)
-      const sibling = peers.find((s) => s.id !== socket.id)
-      const requests = records.filter((r) => r.type === 'request' && r.socketId === socket.id)
-      const negotiated = requests.findLast((r) => r.apiKey === 18 && r.response?.errorCode === 0)
-      const ranges = negotiated?.response.ranges
-      const fetch = records.find(
-        (r) => r.socketId === sibling?.id && [1, 78].includes(r.apiKey) && r.response
-      )
-      fetchSetup = !!(
-        peers.length === 2 &&
-        sibling?.kind === 'normal' &&
-        negotiated &&
-        requests.every((r) => r.apiKey === 18 && r.response) &&
-        !ranges[71] &&
-        !ranges[72] &&
-        fetch &&
-        ranges[fetch.apiKey] &&
-        negotiated.response.responseAt < fetch.writeAt &&
-        socket.id < sibling.id &&
-        requests.every((r) => r.clientId === fetch.clientId)
-      )
-    }
-    assert(socket.kind === 'normal' || fetchSetup, 'Unowned or additional quiet socket')
+    assert(socket.kind === 'normal', 'Unowned or additional quiet socket')
     const work = records.filter(
       (r) => r.type === 'request' && r.socketId === socket.id && ![17, 18, 36].includes(r.apiKey)
     )
-    assert(socket.foregroundBootstrap || fetchSetup || work.length > 0, 'Unowned setup-only socket')
-    roles.push(
-      `${socket.node}:${socket.foregroundBootstrap || fetchSetup ? 'bootstrap' : 'ordinary'}`
-    )
+    assert(socket.foregroundBootstrap || work.length > 0, 'Unowned setup-only socket')
+    roles.push(`${socket.node}:${socket.foregroundBootstrap ? 'bootstrap' : 'ordinary'}`)
   }
   return [...new Set(roles)].sort()
 }

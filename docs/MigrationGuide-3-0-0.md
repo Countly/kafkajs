@@ -57,7 +57,7 @@ What to change to install the package and run it on a Kafka 4.x cluster.
 - **Write IPv6 bootstrap hosts in brackets.** `brokers: ['[::1]:9092']` now works; `'::1:9092'` and an address without a valid port (1 to 65535) fail the first connect with `KafkaJSNonRetriableError` naming the entry's position in the list, not the address text. A host may use only letters, digits, `.`, `_`, `-` and `%` (and `:` inside the brackets of an IPv6 literal), so a URL or an address with user info (`user@host:9092`) is refused before any connection is made. Write an internationalized host name in its ASCII (punycode) form. *What to do:* bracket IPv6 literals and check the host and port of every entry of `brokers`, because every entry is now checked, not only the one in use.
 
 - **Connection readiness timeout.** An omitted `connectionTimeout` now starts at 10000 ms and grows after consecutive physical setup failures at that address, with ±20% jitter, to `connectionTimeoutMax` (30000 ms). A successful ready resets it. A blackholed node therefore takes about 10, 20, 30, 30 and 30 seconds across five attempts, plus reconnect waits, about two minutes in total. A refused or reset connection still fails immediately. *What to do:* set `connectionTimeout: 1000` to restore exactly the old flat timeout value, or set an explicit base alone to another flat value. Setting `connectionTimeoutMax` opts into growth. The wider readiness boundary still applies.
-- **The readiness boundary.** The setup timeout covers TCP, TLS, ApiVersions and SASL. A stalled ApiVersions or SASL phase can now fail before `requestTimeout`, and the retriable connection error identifies the phase and node timeout. A directly opened Fetch socket's setup budget ends at TCP/TLS; its authentication uses the SASL cap. *What to do:* raise `connectionTimeout` or `connectionTimeoutMax` when successful readiness legitimately needs more time.
+- **The readiness boundary.** The setup timeout covers TCP, TLS, ApiVersions and SASL. A stalled ApiVersions or SASL phase can now fail before `requestTimeout`, and the retriable connection error identifies the phase and node timeout. Every connection, the Fetch connection included, gets this whole budget for its own setup. *What to do:* raise `connectionTimeout` or `connectionTimeoutMax` when successful readiness legitimately needs more time.
 - **Reconnect waits.** Failed physical setup at one address delays its next attempt, starting at 50 ms and growing to 1000 ms with ±20% jitter. Other addresses remain independent. *What to do:* use `reconnectBackoff` and `reconnectBackoffMax` to tune this; `reconnectBackoff: 0` disables the wait, and a base alone is flat.
 - **Timeout validation.** `connectionTimeout` and `authenticationTimeout` require integral values from 1 to 2147483647; legacy numeric strings are still accepted and converted. Zero, negative, fractional, non-finite, null and invalid types now throw `KafkaJSInvalidConfigurationError` at construction. The new maximum and backoff options accept numbers only; backoff permits zero. Some legacy authentication values and fractional connection values could work before. *What to do:* supply valid integers and a maximum at least its explicit base.
 - **`authenticationTimeout`.** The whole SASL exchange, including a token callback or IAM signer, now has a default 10000 ms cap. During broker setup it also fits within the remaining readiness budget. It previously sized the lock and credential blackout without enforcing this cap. *What to do:* raise `authenticationTimeout` for a slower callback or signer; OAuth helpers refresh ahead of time. Expiry is a retriable connection error; a broker credential rejection remains a non-retriable authentication error.
@@ -1906,10 +1906,16 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   *What to do:* after fixing credentials, expect the first reconnect to wait out the window.
 
 - **ApiVersions and Metadata are negotiated at newer versions**: ApiVersions from v2 to v4, and
-  Metadata from v6 to v13. ApiVersions is now re-negotiated whenever a broker is (re)connected
-  through `connect()` rather than once per broker object, so each such (re)connect costs one extra
-  round trip per broker. A fetch socket that the connection pool re-establishes on its own, while
-  the broker's other socket stays up, keeps the current version table until the next `connect()`.
+  Metadata from v6 to v13. ApiVersions is now negotiated on every connection the client opens,
+  as part of that connection's setup, rather than once per broker object, so each new connection
+  costs one extra round trip and one more `network.request` instrumentation event. Each
+  connection's requests use the versions negotiated on it.
+
+- **A broker opens only the connections it uses.** Each broker has at most two connections: one
+  for Fetch, ShareFetch and ShareAcknowledge, and one for everything else. Each is opened when the
+  first request that needs it is sent, so a broker that only leads partitions a consumer reads from
+  holds one connection, not two. *What to do:* nothing; expect fewer connections per broker, and
+  adjust anything that counts connections or `network.request` events.
 
 - **`cluster.metadata()` no longer returns `clusterAuthorizedOperations`**. That top-level field
   only exists up to Metadata v10 and was never requested (it was always `-2147483648`); at v11+
@@ -1917,9 +1923,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   `leaderEpoch` keys are additive; every key kafkajs 2.2.4 returned is still there.
 
 - **`Broker#isConnected()` also requires a completed version negotiation**. A `Broker` handed
-  back by `Cluster#findBroker` and friends reports `true` only once its socket is up **and**
-  ApiVersions has been negotiated, so a caller can no longer observe a connected-but-unusable
-  broker. This can only turn a previously wrong `true` into a correct `false`.
+  back by `Cluster#findBroker` and friends reports `true` only once one of its connections is up
+  **and** ApiVersions has been negotiated on that connection, so a caller can no longer observe a
+  connected-but-unusable broker. This can only turn a previously wrong `true` into a correct
+  `false`.
 
 - **Metadata results gain fields**. Partition objects returned by `admin.fetchTopicMetadata()`
   (and `cluster.metadata()`) now include `leaderEpoch`; the topics `cluster.metadata()`

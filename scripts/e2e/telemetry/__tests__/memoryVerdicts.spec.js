@@ -312,77 +312,65 @@ describe('memory-gates bootstrap identity', () => {
   })
 })
 
-describe('memory-gates foreground fetch setup ownership', () => {
-  const wire = () => ({
+describe('memory-gates setup-only socket ownership', () => {
+  const request = (socketId, apiKey, at, ranges = { 1: [0, 17], 3: [0, 13], 78: [0, 2] }) => ({
+    type: 'request',
+    owner: 'share',
+    socketId,
+    apiKey,
+    clientId: 'share',
+    writeAt: at,
+    response: apiKey === 18 ? { errorCode: 0, responseAt: at + 1, ranges } : { responseAt: at + 1 },
+  })
+  // Sockets as [id, kind, ...apiKeys]; every socket opens on node 2 after bootstrap socket 1.
+  const wire = (...sockets) => ({
     owner: 'share',
     sockets: [
       { id: 1, node: '1', kind: 'normal', foregroundBootstrap: true },
-      { id: 2, node: '2', kind: 'undecided' },
-      { id: 3, node: '2', kind: 'normal' },
+      ...sockets.map(([id, kind]) => ({ id, node: '2', kind })),
     ],
-    records: [
-      {
-        type: 'request',
-        owner: 'share',
-        socketId: 2,
-        apiKey: 18,
-        clientId: 'share',
-        response: {
-          errorCode: 0,
-          responseAt: 5,
-          ranges: { 78: [0, 2] },
-        },
-      },
-      {
-        type: 'request',
-        owner: 'share',
-        socketId: 3,
-        apiKey: 78,
-        clientId: 'share',
-        writeAt: 6,
-        response: {},
-      },
-    ],
+    records: sockets.flatMap(([id, , ...keys]) =>
+      keys.map((key, i) => request(id, key, id * 10 + i * 2))
+    ),
   })
-  test('replays setup ownership from an answered sibling fetch without relabelling the archive', () => {
-    const t = wire()
-    expect(ordinaryOwnership(t, SHARE_IDENTITY)).toEqual([
+  const data = (id, key = 78) => [id, 'normal', 18, key]
+  const quiet = (id) => [id, 'undecided', 18]
+
+  test.each([
+    ['a socket that only negotiated, beside an answered fetch', wire(quiet(2), data(3))],
+    [
+      'a quiet socket beside a working slot 0 and its fetch socket',
+      wire(quiet(2), [3, 'normal', 18, 3], data(4)),
+    ],
+    [
+      'a quiet socket between two pools, one with a working slot 0',
+      wire(data(3, 1), quiet(4), [5, 'normal', 18, 10], data(6, 1)),
+    ],
+    [
+      'a quiet socket opened before a fetch socket that redialled alone',
+      wire(data(3), quiet(4), data(5)),
+    ],
+  ])('rejects %s', (_, transcript) => {
+    expect(() => ordinaryOwnership(transcript, SHARE_IDENTITY)).toThrow(
+      'Unowned or additional quiet socket'
+    )
+  })
+  test('rejects a telemetry socket that only negotiated with a broker without telemetry', () => {
+    const transcript = wire(data(2, 1))
+    transcript.sockets.push({ id: 3, node: '2', kind: 'undecided' })
+    transcript.records.push(request(3, 18, 40, { 1: [0, 17] }))
+    expect(() => ordinaryOwnership(transcript, SHARE_IDENTITY)).toThrow(
+      'Unowned or additional quiet socket'
+    )
+  })
+  test('owns a node by its one data socket', () => {
+    expect(ordinaryOwnership(wire(data(2)), SHARE_IDENTITY)).toEqual(['1:bootstrap', '2:ordinary'])
+  })
+  test('owns a fetch socket that redialled alone and negotiated on its new socket', () => {
+    expect(ordinaryOwnership(wire(data(2, 1), data(3, 1)), SHARE_IDENTITY)).toEqual([
       '1:bootstrap',
-      '2:bootstrap',
       '2:ordinary',
     ])
-    expect(t.sockets[1].kind).toBe('undecided')
-  })
-  test.each([
-    ['extra setup socket', (t) => t.sockets.push({ id: 4, node: '2', kind: 'undecided' })],
-    [
-      'telemetry advertisement',
-      (t) => {
-        t.records[0].response.ranges[71] = [0, 0]
-      },
-    ],
-    [
-      'unanswered fetch',
-      (t) => {
-        delete t.records[1].response
-      },
-    ],
-    [
-      'fetch before negotiation',
-      (t) => {
-        t.records[1].writeAt = 4
-      },
-    ],
-    [
-      'foreign client',
-      (t) => {
-        t.records[1].clientId = 'other'
-      },
-    ],
-  ])('rejects %s as setup ownership proof', (_name, mutate) => {
-    const t = wire()
-    mutate(t)
-    expect(() => ordinaryOwnership(t, SHARE_IDENTITY)).toThrow()
   })
 })
 

@@ -27,6 +27,7 @@ const { ConsumerOperation } = require('../../groupProtocol/interface')
 const { requests } = require('../../../protocol/requests')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const {
+  KafkaJSConnectionClosedError,
   KafkaJSError,
   KafkaJSInvariantViolation,
   KafkaJSProtocolError,
@@ -457,6 +458,34 @@ describe('share node socket integration', () => {
       release.resolve()
       await polling
     }
+  })
+
+  test('a data socket that closes after its setup fails the open retriably, unwritten and unbound', async () => {
+    h = await harness()
+    const [m] = h.members
+    m.want = [A0]
+    const pool = m.broker.connectionPool
+    const connect = m.broker.connect.bind(m.broker)
+    const setup = jest.spyOn(m.broker, 'connect').mockImplementationOnce(async (options) => {
+      await connect(options)
+      await pool.pool[pool.connectionIndexFor(apiKeys.ShareFetch)].disconnect({ drainTimeout: 0 })
+    })
+
+    const { value } = await settled(m.loop.poll())
+
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ apiKey: apiKeys.ShareFetch }))
+    expect(value).toMatchObject({ backoff: true, reset: false })
+    expect(value.error).toBeInstanceOf(KafkaJSConnectionClosedError)
+    expect(value.error.retriable).toBe(true)
+    expect(value.error.message).toBe('The share data connection closed after its setup')
+    expect(fetchFrames(h)).toEqual([])
+    expect(m.session.binding).toBeNull()
+    expect(m.session.epoch).toBe(0)
+
+    h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['after-setup'])])])
+    await m.loop.poll()
+    expect(m.handled.map(({ value: handled }) => handled)).toEqual(['after-setup'])
+    expect(fetchFrames(h).map(({ fields }) => fields.shareSessionEpoch)).toEqual([0])
   })
 
   test('a data socket lost between the answer and its handlers skips the handlers and drops the decoded records', async () => {

@@ -10,7 +10,7 @@ const Generation = require('../generation')
 const Broker = require('../../broker')
 const Cluster = require('../../cluster')
 const Connection = require('../../network/connection')
-const { lookup } = require('../../protocol/requests')
+const pinVersions = require('../../../testHelpers/pinVersions')
 const { responseHeaderVersion } = require('../../protocol/headers')
 const { CONNECTION_STATUS } = require('../../network/connectionStatus')
 const { partitionResults } = require('../../protocol/requests/produce/partitionResults')
@@ -290,6 +290,7 @@ const createDroppingBroker = (log, { maxInFlightRequests } = {}) => {
     generation: 0,
     isConnected: () => connection.isConnected(),
     isAuthenticated: () => true,
+    throwIfRetired: () => {},
     getConnection: async () => {
       if (!connection.isConnected()) {
         await connection.connect()
@@ -313,8 +314,7 @@ const createDroppingBroker = (log, { maxInFlightRequests } = {}) => {
     retire: () => {},
   }
   const broker = new Broker({ connectionPool: setupPool(pool), logger: newLogger(), versions })
-  broker.lookupRequest = lookup(versions)
-  broker.versionsGeneration = pool.generation
+  pinVersions(broker, versions)
   let processed = 0
 
   return {

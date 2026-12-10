@@ -69,22 +69,21 @@ describe('Broker > connect re-negotiation over a real ConnectionPool', () => {
 
     await broker.connect()
     expect(apiVersionsRequestCount()).toEqual(1)
-    const firstGeneration = broker.versionsGeneration
-    expect(firstGeneration).toEqual(connectionPool.generation)
+    const firstGeneration = broker.slotTables[0].generation
+    expect(firstGeneration).toEqual(connectionPool.generationAt(0))
 
     // Already connected: no new socket, no new negotiation.
     await broker.connect()
     expect(apiVersionsRequestCount()).toEqual(1)
-    expect(broker.versionsGeneration).toEqual(firstGeneration)
+    expect(broker.slotTables[0].generation).toEqual(firstGeneration)
 
-    // The pool is re-established: its real generation (Connection#generation summed by
-    // ConnectionPool#generation) moves, so connect() re-negotiates.
+    // The socket is re-established: the slot's generation moves, so connect() re-negotiates.
     await broker.disconnect()
     await broker.connect()
 
     expect(apiVersionsRequestCount()).toEqual(2)
-    expect(broker.versionsGeneration).toBeGreaterThan(firstGeneration)
-    expect(broker.versionsGeneration).toEqual(connectionPool.generation)
+    expect(broker.slotTables[0].generation).toBeGreaterThan(firstGeneration)
+    expect(broker.slotTables[0].generation).toEqual(connectionPool.generationAt(0))
 
     await broker.disconnect()
   })

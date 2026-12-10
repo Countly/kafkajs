@@ -525,10 +525,10 @@ module.exports = class Cluster {
             await broker.connect({ guard })
             const refusal = guard()
             if (refusal) throw refusal
-            const paired = [71, 72].every(
-              (key) =>
-                broker.versions[key]?.minVersion <= 0 && broker.versions[key]?.maxVersion >= 0
-            )
+            const paired = [71, 72].every((key) => {
+              const range = broker.versionsFor(key)?.[key]
+              return range?.minVersion <= 0 && range?.maxVersion >= 0
+            })
             if (!paired)
               throw Object.assign(new KafkaJSConnectionError('Telemetry APIs unavailable'), {
                 code: 35,
@@ -1474,12 +1474,16 @@ module.exports = class Cluster {
    * @param {string} options.nodeId
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: its
    *   close ends the connection attempts and the refresh a failure would start
+   * @param {number} [options.apiKey] private: readies only the connection this API's requests
+   *   use, so a broker used only for fetching opens no other socket
    * @returns {Promise<import("../../types").Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence }) {
+  async findBroker({ nodeId, fence, apiKey }) {
     try {
-      return await this.brokerPool.findBroker({ nodeId, fence })
+      return await this.brokerPool.findBroker(
+        apiKey === undefined ? { nodeId, fence } : { nodeId, fence, apiKey }
+      )
     } catch (e) {
       fence?.check()
       checked(null)

@@ -97,6 +97,9 @@ const coordinator = (nodeId = 0) => ({
   },
   finalizedFeatures: { 'share.version': { maxVersionLevel: 1 } },
   finalizedFeaturesEpoch: 7,
+  versionsFor() {
+    return this.versions
+  },
   shareGroupDescribe: jest.fn(async ({ groupIds }) => ({
     groups: groupIds.map((id) => group(id)),
   })),

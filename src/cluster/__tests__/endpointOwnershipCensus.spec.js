@@ -3,6 +3,7 @@ const createAdmin = require('../../admin')
 const createConsumer = require('../../consumer')
 const createProducer = require('../../producer')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const { KafkaJSConnectionClosedError } = require('../../errors')
 const ClientTelemetry = require('../../telemetry/client')
 const TelemetryMetrics = require('../../telemetry/metrics')
@@ -204,6 +205,23 @@ const clusterOn = (scripted, options = {}) =>
   })
 
 /**
+ * Every client a role started, so a test that fails before its `close` does not leave the
+ * client running into the next test.
+ * @type {Array<{ disconnect: () => Promise<void> }>}
+ */
+const clients = []
+
+/**
+ * @template T
+ * @param {T} client
+ * @returns {T} the client, disconnected after the test whatever its outcome
+ */
+const owned = (client) => {
+  clients.push(client)
+  return client
+}
+
+/**
  * The client work of each role and the sockets and negotiations it adds to `n` warm brokers.
  * `settle` runs the work up to its steady state, `repeat` repeats it and `close` disconnects.
  */
@@ -215,13 +233,15 @@ const ROLES = {
     /** One group coordinator beside both slots of every broker. */
     settled: (n) => 2 * n + 1,
     start: async (cluster, scripted) => {
-      const consumer = createConsumer({
-        cluster,
-        groupId: GROUP,
-        maxWaitTimeInMs: 10,
-        logger: newLogger(),
-        retry: RETRY,
-      })
+      const consumer = owned(
+        createConsumer({
+          cluster,
+          groupId: GROUP,
+          maxWaitTimeInMs: 10,
+          logger: newLogger(),
+          retry: RETRY,
+        })
+      )
       await consumer.connect()
       await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
       consumer.run({ eachMessage: async () => {} })
@@ -261,12 +281,14 @@ const ROLES = {
     /** The transaction and the group coordinator beside the control slot of every broker. */
     settled: (n) => n + 2,
     start: async (cluster) => {
-      const producer = createProducer({
-        cluster,
-        logger: newLogger(),
-        retry: PRODUCER_RETRY,
-        transactionalId: 'census-tx',
-      })
+      const producer = owned(
+        createProducer({
+          cluster,
+          logger: newLogger(),
+          retry: PRODUCER_RETRY,
+          transactionalId: 'census-tx',
+        })
+      )
       await producer.connect()
       const commit = async (offset) => {
         const transaction = await producer.transaction()
@@ -295,7 +317,7 @@ const ROLES = {
     /** A one-shot call keeps no coordinator once it settled. */
     settled: (n) => n,
     start: async (cluster, scripted) => {
-      const admin = createAdmin({ cluster, logger: newLogger(), retry: RETRY })
+      const admin = owned(createAdmin({ cluster, logger: newLogger(), retry: RETRY }))
       await admin.connect()
       const fetchOffsets = () => admin.fetchOffsets({ groupId: GROUP, topics: [TOPIC] })
       const hold = scripted.holdReply({ api: 'OffsetFetch' })
@@ -337,6 +359,7 @@ describe('Endpoint ownership census', () => {
 
   afterEach(async () => {
     for (const scripted of scripts.splice(0)) scripted.cancelReplyHolds()
+    await Promise.all(clients.splice(0).map((client) => client.disconnect().catch(() => {})))
     await Promise.all(
       clusters.splice(0).map((cluster) => cluster.disconnect({ drainTimeout: 0 }).catch(() => {}))
     )
@@ -365,15 +388,15 @@ describe('Endpoint ownership census', () => {
       await eventually(allClosed, () => traceOf(scripted))
       expect(cluster.brokerPool.seedBroker).toBeUndefined()
 
-      // Both slots are opened before the first negotiation, so each pool negotiates once.
+      // Each slot is set up on its own socket and negotiates ApiVersions on it, so a warm
+      // broker has negotiated once per slot and the role's Fetch adds no negotiation.
       const slots = fetchSlots ? 2 : 1
       for (const { id } of nodes) {
         const broker = cluster.brokerPool.brokers[id]
-        await broker.connectionPool.getConnection(0)
-        if (fetchSlots) await broker.connectionPool.getConnection(1)
         await broker.connect()
+        if (fetchSlots) await broker.connect({ apiKey: apiKeys.Fetch })
       }
-      const warm = { open: slots * n, opened: 1 + slots * n, negotiations: 1 + n }
+      const warm = { open: slots * n, opened: 1 + slots * n, negotiations: 1 + slots * n }
       expect(wire(scripted)).toEqual(warm)
 
       const work = await start(cluster, scripted)

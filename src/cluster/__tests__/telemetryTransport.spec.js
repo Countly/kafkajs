@@ -151,12 +151,12 @@ describe('dedicated telemetry transport', () => {
     const pool = Object.create(BrokerPool.prototype)
     pool.telemetryEndpointRevision = 0n
     pool.telemetryAdvertisements = new WeakMap()
+    let ready = true
     const broker = {
       nodeId: 1,
       retired: false,
-      isConnected: () => true,
+      isConnected: () => ready,
       connectionPool: { host: 'a', port: 9092, generation: 1 },
-      versionsGeneration: 1,
       versions: { 71: { minVersion: 0, maxVersion: 0 }, 72: { minVersion: 0, maxVersion: 0 } },
     }
     pool.bootstrap = { broker: null }
@@ -168,7 +168,7 @@ describe('dedicated telemetry transport', () => {
     broker.connectionPool = { host: 'a', port: 9092, generation: 1 }
     const b = pool.telemetryCandidates()
     expect(b[0].endpointRevision > a[0].endpointRevision).toBe(true)
-    broker.versionsGeneration = 0
+    ready = false
     expect(pool.telemetryCandidates()).toEqual([])
   })
 })
