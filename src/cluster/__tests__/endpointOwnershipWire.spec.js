@@ -221,7 +221,7 @@ const start = async ({ requestTimeout = 5000, enforceRequestTimeout = false } = 
     generationId: 1,
     leaderId: 'member-1',
     groupProtocol: protocol.name,
-    members: [],
+    members: [{ memberId: 'member-1', groupInstanceId: null, memberMetadata: protocol.metadata }],
   }))
   scripted.answer('ListOffsets', ({ topics }) => ({
     topics: topics.map(({ name, partitions }) => ({
