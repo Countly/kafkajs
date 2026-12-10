@@ -1,8 +1,8 @@
 const { types } = require('node:util')
-const { KafkaJSInvalidConfigurationError, KafkaJSRecordTooLargeError } = require('../../errors')
+const { KafkaJSRecordTooLargeError } = require('../../errors')
 const { Codecs, BUILT_IN, Types } = require('../../protocol/message/compression')
 const snappy = require('../../protocol/message/compression/snappy')
-const { probe, CHANGED } = require('../../protocol/recordBatch/entries')
+const { probe } = require('../../protocol/recordBatch/entries')
 
 /**
  * The sizes the producer charges against `bufferMemory`. A record's wire size is the Java client's
@@ -433,7 +433,7 @@ class SendCopy {
   /**
    * Copies every remembered Buffer into one store and puts its slice in its place.
    * @returns {void}
-   * @throws {KafkaJSInvalidConfigurationError} when a Buffer became unreadable or changed length
+   * @throws {KafkaJSInvalidConfigurationError} when a Buffer became detached or out of bounds
    *   since it was remembered
    */
   copy() {
@@ -447,9 +447,6 @@ class SendCopy {
       const view = slots[i + 2]
       const length = slots[i + 3]
       probe(view)
-      if (lengthOf.call(view) !== length) {
-        throw new KafkaJSInvalidConfigurationError(CHANGED)
-      }
       store.set(view, offset)
       slots[i][slots[i + 1]] = store.subarray(offset, offset + length)
       offset += length
