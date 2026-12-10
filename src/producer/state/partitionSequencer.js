@@ -97,10 +97,12 @@ const offsetOf = (offset) => (offset == null ? NO_OFFSET : Number(offset))
  * @param {string} topic
  * @param {number} partition
  * @param {number} incarnation sequencer-wide creation or reset stamp
+ * @param {number} usedAt when the partition was last used, in ms
  * @returns {PartitionEntry}
  */
-const createEntry = (topic, partition, incarnation) => ({
+const createEntry = (topic, partition, incarnation, usedAt) => ({
   incarnation,
+  usedAt,
   topic,
   partition,
   nextSequence: 0,
@@ -122,6 +124,19 @@ const createEntry = (topic, partition, incarnation) => ({
  */
 const restartedSinceSent = (entry) =>
   entry.inFlight.length > 0 && entry.inFlight.every((batch) => batch.producerEpoch == null)
+
+/**
+ * Whether a partition holds nothing - nothing queued, nothing in flight, no unresolved sequence -
+ * and was last used before `idleBefore`.
+ * @param {PartitionEntry} entry
+ * @param {number} idleBefore in ms
+ * @returns {boolean}
+ */
+const isIdle = (entry, idleBefore) =>
+  entry.usedAt < idleBefore &&
+  entry.inFlight.length === 0 &&
+  entry.queued.size === 0 &&
+  entry.unresolvedNextSequence === null
 
 /**
  * @typedef {Object} PartitionBatch
@@ -171,6 +186,7 @@ const restartedSinceSent = (entry) =>
  * @property {number} lastAckedSequence
  * @property {number} lastAckedOffset an int64 kept as a Number, exact below 2^53
  * @property {boolean} stale
+ * @property {number} usedAt when the entry was created or last numbered a batch, in ms
  * @property {number|null} unresolvedNextSequence
  * @property {PartitionBatch[]} inFlight numbered and not settled - on the wire or waiting for a
  *   re-send - in the order they were numbered, which the wrap keeps from being numeric order
@@ -193,8 +209,11 @@ const restartedSinceSent = (entry) =>
 class PartitionSequencer {
   #logger
   #incarnation = 0
-  /** Partition entries created since the last `reclaim()` or `resetAll()`. */
+  /** Partition entries ever created, re-creations included. */
   #created = 0
+  /** Partition entries held now. */
+  #size = 0
+  #now
   #maxInFlightPerPartition
   /** @type {Map<string, Map<number, PartitionEntry>>} */
   #topics = new Map()
@@ -209,10 +228,13 @@ class PartitionSequencer {
    *   numbered and unacknowledged at once. One keeps a partition in order whatever happens to a
    *   request on its way to the broker: a later batch is numbered only once the one before it was
    *   answered, so it can never reach the broker first.
+   * @param {() => number} [options.now] the clock that stamps a new entry's `usedAt`; the drain
+   *   stamps a numbered batch's entry with its gate's `now`
    */
-  constructor({ logger, maxInFlightPerPartition = 1 }) {
+  constructor({ logger, maxInFlightPerPartition = 1, now = () => Date.now() }) {
     this.#logger = logger
     this.#maxInFlightPerPartition = maxInFlightPerPartition
+    this.#now = now
   }
 
   /**
@@ -309,7 +331,7 @@ class PartitionSequencer {
 
         entry.queued.shift()
         if (head.firstSequence === null) {
-          this.#number(entry, head)
+          this.#number(entry, head, gate.now)
         }
 
         if (head.producerEpoch == null) {
@@ -665,6 +687,7 @@ class PartitionSequencer {
    */
   resetAll() {
     const kept = new Map()
+    let size = 0
     for (const entry of this.#entries()) {
       if (entry.inFlight.length > 0) {
         throw new KafkaJSInvariantViolation(
@@ -673,40 +696,38 @@ class PartitionSequencer {
       }
 
       if (entry.queued.size > 0) {
-        const fresh = createEntry(entry.topic, entry.partition, ++this.#incarnation)
+        const fresh = createEntry(entry.topic, entry.partition, ++this.#incarnation, entry.usedAt)
         fresh.queued = entry.queued
         if (!kept.has(entry.topic)) {
           kept.set(entry.topic, new Map())
         }
         kept.get(entry.topic).set(entry.partition, fresh)
+        size += 1
       }
     }
 
     this.#topics = kept
+    this.#size = size
     this.#unresolved.clear()
-    this.#created = 0
   }
 
   /**
-   * Forgets the partitions that hold nothing, once the caller has moved the producer id or epoch:
-   * a partition with nothing queued, nothing in flight and no unresolved sequence is deleted, and
-   * its next batch numbers from 0 under the new pair. Every other partition is kept and marked
-   * stale by the `markAllStale` rule, so one with batches in flight numbers nothing new until they
-   * have settled under their old pair. A partition with an unresolved sequence is never deleted.
-   * Resets the count `entriesCreated()` reads.
+   * Forgets the partitions idle since before `idleBefore`, once the caller has moved the producer
+   * id or epoch: a partition with nothing queued, nothing in flight, no unresolved sequence and
+   * no use since then is deleted, and its next batch numbers from 0 under the new pair. Every
+   * other partition is kept and marked stale by the `markAllStale` rule, so one with batches in
+   * flight numbers nothing new until they have settled under their old pair. A partition with an
+   * unresolved sequence is never deleted.
+   * @param {number} idleBefore a partition last used before this time, in ms, may be deleted
    * @returns {{ before: number, after: number }} the partition entries held before and after
    */
-  reclaim() {
+  reclaim(idleBefore) {
     let before = 0
     let after = 0
     for (const [topic, partitions] of this.#topics) {
       for (const entry of partitions.values()) {
         before += 1
-        if (
-          entry.inFlight.length === 0 &&
-          entry.queued.size === 0 &&
-          entry.unresolvedNextSequence === null
-        ) {
+        if (isIdle(entry, idleBefore)) {
           partitions.delete(entry.partition)
           continue
         }
@@ -721,17 +742,38 @@ class PartitionSequencer {
       }
     }
 
-    this.#created = 0
+    this.#size = after
     return { before, after }
   }
 
   /**
-   * How many partition entries were created since the last `reclaim()` or `resetAll()`, a
-   * partition dropped and written again counting once more: what the sequence state grew by.
+   * Whether any partition was idle since before `idleBefore`: what `reclaim(idleBefore)` would
+   * delete. Stops at the first one.
+   * @param {number} idleBefore in ms
+   * @returns {boolean}
+   */
+  hasIdleBefore(idleBefore) {
+    for (const entry of this.#entries()) {
+      if (isIdle(entry, idleBefore)) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  /**
+   * How many partition entries were ever created, a partition dropped and written again counting
+   * once more: what the sequence state grew by.
    * @returns {number}
    */
   entriesCreated() {
     return this.#created
+  }
+
+  /** @returns {number} how many partition entries are held now */
+  entryCount() {
+    return this.#size
   }
 
   /**
@@ -907,13 +949,15 @@ class PartitionSequencer {
    * Numbers a batch never sent from the partition's next sequence and puts it in flight.
    * @param {PartitionEntry} entry
    * @param {PartitionBatch} batch a batch never sent; a stale partition restarts first
+   * @param {number} now stamped as the partition's last use
    * @returns {void}
    */
-  #number(entry, batch) {
+  #number(entry, batch, now) {
     if (entry.stale) {
       this.#restart(entry)
     }
 
+    entry.usedAt = now
     batch.entry = entry
     batch.incarnation = entry.incarnation
     batch.firstSequence = entry.nextSequence
@@ -994,6 +1038,7 @@ class PartitionSequencer {
     const partitions = this.#topics.get(entry.topic)
     if (partitions?.get(entry.partition) !== entry) return
     partitions.delete(entry.partition)
+    this.#size -= 1
     if (partitions.size === 0) {
       this.#topics.delete(entry.topic)
     }
@@ -1037,9 +1082,10 @@ class PartitionSequencer {
 
     let entry = partitions.get(id)
     if (entry === undefined) {
-      entry = createEntry(topic, id, ++this.#incarnation)
+      entry = createEntry(topic, id, ++this.#incarnation, this.#now())
       partitions.set(id, entry)
       this.#created += 1
+      this.#size += 1
     }
 
     return entry

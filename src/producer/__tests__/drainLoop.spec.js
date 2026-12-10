@@ -450,6 +450,7 @@ const createUnreliableCluster = (random, log) => {
  * @param {number} [options.deliveryTimeout]
  * @param {Function} [options.partitioner]
  * @param {Generation} [options.generation] the producer lifecycle every send runs under
+ * @param {() => number} [options.now] the state manager's clock; `Date.now()` when absent
  */
 const createHarness = ({
   layout = { [TOPIC]: { 0: 1, 1: 2 } },
@@ -459,6 +460,7 @@ const createHarness = ({
   deliveryTimeout,
   partitioner = byMessage,
   generation,
+  now,
 } = {}) => {
   const logger = newLogger()
   const produced = []
@@ -517,6 +519,7 @@ const createHarness = ({
     transactional,
     transactionalId: transactional ? 'transactional-a' : undefined,
     retry,
+    now,
   })
   let status = CONNECTION_STATUS.CONNECTED
   const sendMessages = createSendMessages({
@@ -2146,7 +2149,12 @@ describe('Producer > the idempotent drain loop', () => {
     })
 
     test('a sequence reclaim that gives up the producer id at the epoch ceiling acquires a new one and drains', async () => {
-      const harness = createHarness({ layout: { [TOPIC]: { 0: 1 } }, retry: {} })
+      let skew = 0
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1 } },
+        retry: {},
+        now: () => Date.now() + skew,
+      })
       harness.coordinator.initProducerId.mockResolvedValueOnce({
         producerId: '1000',
         producerEpoch: 32767,
@@ -2155,6 +2163,7 @@ describe('Producer > the idempotent drain loop', () => {
       for (let partition = 0; partition < 10000; partition += 1) {
         harness.manager.advance('topic-b', partition, 1)
       }
+      skew = 300001
       const acquired = deferred()
       harness.coordinator.initProducerId.mockImplementationOnce(() => acquired.promise)
 

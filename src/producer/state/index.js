@@ -40,11 +40,12 @@ const UNACKED_MESSAGES =
 const HELD = Promise.resolve()
 
 /**
- * The fewest partition entries the sequencer creates before the producer reclaims them, a few MB
- * of sequence state. Fixed, not an option: the reclaim keeps memory bounded by the partitions in
- * use, and a larger floor only delays it.
+ * The fewest new partition entries between two reclaim checks, and the entries held below which
+ * the timed check does not run: a few MB of sequence state. Fixed, not an option.
  */
 const RECLAIM_FLOOR = 10000
+/** How long a partition must hold nothing and number nothing before a reclaim may forget it, in ms. */
+const RECLAIM_IDLE_MS = 300000
 
 const ignore = () => {}
 
@@ -102,8 +103,11 @@ class ProducerStateManager {
   #transaction
   #version
   #offsets
-  /** Entries the sequencer may create before the next reclaim. */
+  #now
+  /** The sequencer's `entriesCreated()` past which the next reclaim check runs. */
   #reclaimAt = RECLAIM_FLOOR
+  /** When the last reclaim check ran, in ms. */
+  #checkedAt
 
   /**
    * @param {object} options
@@ -125,6 +129,8 @@ class ProducerStateManager {
    * @param {() => (import('../generation')|undefined)} [options.getGeneration] the producer's
    *   current lifecycle. Each operation reads it once when it starts - never after an await - and
    *   its retries stop, and its answer changes nothing, once that lifecycle is closed.
+   * @param {() => number} [options.now] the wall clock, in ms: what the drain compares backoffs
+   *   with and the sequence-state reclaim measures idleness by
    */
   constructor({
     logger,
@@ -136,6 +142,7 @@ class ProducerStateManager {
     findBroker,
     addPartitionsToTxn,
     getGeneration = () => undefined,
+    now = () => Date.now(),
   }) {
     this.#logger = logger
     this.#transactional = transactional
@@ -145,7 +152,9 @@ class ProducerStateManager {
     this.#retrier = createRetry(retry)
     this.#getGeneration = getGeneration
     this.#addPartitionsToTxn = addPartitionsToTxn
-    this.#sequencer = new PartitionSequencer({ logger })
+    this.#now = now
+    this.#checkedAt = now()
+    this.#sequencer = new PartitionSequencer({ logger, now })
     this.#transaction = new TransactionState()
     this.#version = new TransactionVersion()
     this.#offsets = new TransactionOffsets(logger)
@@ -439,10 +448,11 @@ class ProducerStateManager {
       this.sequencer.abortQueued(this.transaction.armedError())
       return []
     }
-    this.#reclaimIfDue()
+    const now = this.#now()
+    this.#reclaimIfDue(now)
 
     return this.sequencer.drain(broker.nodeId, leaders, {
-      now: Date.now(),
+      now,
       producerIdValid: this.#identity.isValid(),
       producerId: this.#identity.producerId,
       producerEpoch: this.#identity.producerEpoch,
@@ -758,36 +768,78 @@ class ProducerStateManager {
   }
 
   /**
-   * Whether a transaction-version-1 producer should re-initialize before its next transaction to
-   * bound its sequence state: more partition entries were created since its last reset than the
-   * reclaim threshold, and nothing is in flight. Under version 1 the epoch moves only through
-   * InitProducerId, so `reinitialize()`, which resets every partition, is its reclaim.
+   * Whether a reclaim check is due: more than the larger of `RECLAIM_FLOOR` and the entries held
+   * at the last check were created since it, or `RECLAIM_IDLE_MS` passed since it while more than
+   * `RECLAIM_FLOOR` entries are held. Two compares on the drain path.
+   * @param {number} now in ms
    * @returns {boolean}
    */
-  reclaimDue() {
+  #checkDue(now) {
     return (
-      this.#transactional &&
-      this.version.current() === 1 &&
-      this.sequencer.entriesCreated() > this.#reclaimAt &&
-      !this.sequencer.hasInFlight()
+      this.sequencer.entriesCreated() > this.#reclaimAt ||
+      (now - this.#checkedAt >= RECLAIM_IDLE_MS && this.sequencer.entryCount() > RECLAIM_FLOOR)
     )
   }
 
   /**
-   * Bounds an idempotent-only producer's sequence state. Once more partition entries were created
-   * since the last reclaim than the larger of `RECLAIM_FLOOR` and the entries that reclaim kept,
-   * it bumps the epoch locally, as after a sequence error, and forgets the partitions that hold
-   * nothing; the others restart at 0 once their batches in flight have settled. At the int16
-   * ceiling the bump gives up the producer id and acquires a new one. Nothing happens for a
-   * transactional producer, without a producer id, while one is being acquired, or when the bump
-   * moved nothing: no partition is forgotten under the epoch it was numbered in.
+   * Ends a reclaim check, whatever it found: the next one waits for `max(RECLAIM_FLOOR, held)`
+   * new entries or `RECLAIM_IDLE_MS`, so a working set of any size is walked at most once per
+   * that many creations or that long.
+   * @param {number} now in ms
    * @returns {void}
    */
-  #reclaimIfDue() {
-    if (this.#transactional || this.sequencer.entriesCreated() <= this.#reclaimAt) {
+  #rearm(now) {
+    this.#reclaimAt =
+      this.sequencer.entriesCreated() + Math.max(RECLAIM_FLOOR, this.sequencer.entryCount())
+    this.#checkedAt = now
+  }
+
+  /**
+   * Whether a transaction-version-1 producer should re-initialize before its next transaction to
+   * bound its sequence state: a reclaim check is due (`#checkDue`), nothing is in flight, and some
+   * partition has held nothing and numbered nothing for more than `RECLAIM_IDLE_MS`. Under version
+   * 1 the epoch moves only through InitProducerId, so `reinitialize()`, which resets every
+   * partition, is its reclaim. Ends the check when it runs one, so a steady set of partitions
+   * that are all in use is not walked again at every begin.
+   * @returns {boolean}
+   */
+  reclaimDue() {
+    if (!this.#transactional || this.version.current() !== 1) {
+      return false
+    }
+    const now = this.#now()
+    if (!this.#checkDue(now) || this.sequencer.hasInFlight()) {
+      return false
+    }
+
+    const due = this.sequencer.hasIdleBefore(now - RECLAIM_IDLE_MS)
+    this.#rearm(now)
+    return due
+  }
+
+  /**
+   * Bounds an idempotent-only producer's sequence state. When a reclaim check is due
+   * (`#checkDue`) and some partition has held nothing and numbered nothing for more than
+   * `RECLAIM_IDLE_MS`, it bumps the epoch locally, as after a sequence error, and forgets those
+   * partitions; every other one restarts at 0, once its batches in flight have settled. At the
+   * int16 ceiling the bump gives up the producer id and acquires a new one. With nothing to
+   * forget it neither bumps nor logs. Nothing happens for a transactional producer, without a
+   * producer id, while one is being acquired, or when the bump moved nothing: no partition is
+   * forgotten under the epoch it was numbered in.
+   * @param {number} now in ms
+   * @returns {void}
+   */
+  #reclaimIfDue(now) {
+    if (this.#transactional || !this.#checkDue(now)) {
       return
     }
     if (!this.#identity.isValid() || this.#acquisition !== null || this.#recovery !== null) {
+      return
+    }
+
+    const idleBefore = now - RECLAIM_IDLE_MS
+    if (!this.sequencer.hasIdleBefore(idleBefore)) {
+      this.#rearm(now)
       return
     }
 
@@ -800,9 +852,9 @@ class ProducerStateManager {
       return
     }
 
-    const { before, after } = this.sequencer.reclaim()
-    this.#reclaimAt = Math.max(RECLAIM_FLOOR, after)
-    this.#logger.info('Producer epoch bumped to forget the sequences of idle partitions', {
+    const { before, after } = this.sequencer.reclaim(idleBefore)
+    this.#rearm(now)
+    this.#logger.debug('Producer epoch bumped to forget the sequences of idle partitions', {
       entriesBefore: before,
       entriesAfter: after,
       producerId,
