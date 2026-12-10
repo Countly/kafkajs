@@ -170,13 +170,18 @@ class MetadataRequests {
    *   object)|null} [options.publish] called once per answer, synchronously, with the demands still
    *   waiting on it; what it returns reaches each of them as the answer's `published`. A throw
    *   fails every one of them with it
+   * @param {{ enter: () => void, leave: () => void }|null} [options.hold] entered when a request
+   *   starts and left once its outcome was handled, after `publish`: the sending broker's own
+   *   count ends when the request settles, before the answer is published, and this one covers
+   *   that gap
    */
-  constructor({ revision, select, bound, timeout = bound, publish = null }) {
+  constructor({ revision, select, bound, timeout = bound, publish = null, hold = null }) {
     this.revision = revision
     this.select = select
     this.bound = bound
     this.timeout = timeout
     this.publish = publish
+    this.hold = hold
     /** @type {Error|null} set once the line is closed: nothing starts on it any more */
     this.closed = null
     /** @type {Round|null} the request on the wire, or settled and not yet taken */
@@ -386,9 +391,23 @@ class MetadataRequests {
       },
     }
     this.armBound(round)
+    const hold = this.hold
+    hold?.enter()
     sharedSetup(() => sender.metadata(topics, options)).then(
-      (response) => round.settled || this.answered(round, response),
-      (error) => round.settled || this.fail(round, error)
+      (response) => {
+        try {
+          if (!round.settled) this.answered(round, response)
+        } finally {
+          hold?.leave()
+        }
+      },
+      (error) => {
+        try {
+          if (!round.settled) this.fail(round, error)
+        } finally {
+          hold?.leave()
+        }
+      }
     )
     return true
   }

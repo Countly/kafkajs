@@ -3,6 +3,7 @@ const Broker = require('../../broker')
 const ConnectionPool = require('../../network/connectionPool')
 const ClientTelemetry = require('../client')
 const TelemetryMetrics = require('../metrics')
+const Generation = require('../../producer/generation')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { newLogger } = require('testHelpers')
 
@@ -71,10 +72,11 @@ const TELEMETRY_APIS = ['GetTelemetrySubscriptions', 'PushTelemetry']
  * `node1.listed` changes it; node 11 serves its moved endpoint node1:9192), and a telemetry client
  * on a manual clock. Every check of whether Metadata still advertises a telemetry candidate is
  * recorded with the broker table size it saw.
+ * @param {object} [overrides] cluster options laid over the defaults
  * @returns {Promise<object>} the scripted cluster, cluster, client, clock, node 1 switches, the
  *   recorded checks, the telemetry pool builder spy and `telemetry()`
  */
-const start = async () => {
+const start = async (overrides = {}) => {
   const scripted = createScriptedCluster({
     profile: 'telemetry',
     nodes: [
@@ -108,6 +110,7 @@ const start = async () => {
     retry: { retries: 0 },
     allowAutoTopicCreation: false,
     maxInFlightRequests: 5,
+    ...overrides,
   })
   const pool = cluster.brokerPool
   const advertised = pool.telemetryAdvertised
@@ -992,5 +995,324 @@ describe('Telemetry re-attaches to a listed broker after leaving the bootstrap a
     expect(client.handle).toBeNull()
     expect(client.state).toBe('READY')
     expect(client.failures).toBe(0)
+  })
+})
+
+/**
+ * Holds the reply of the client's next Metadata request and starts the refresh that sends it.
+ * @param {object} env what `start` returned
+ * @param {object} [options] the refresh's options
+ * @returns {Promise<{ hold: object, record: object, refresh: Promise<Error|null> }>} the hold, the
+ *   request once the broker executed it, and the refresh's failure, null when it succeeded
+ */
+const metadataInFlight = async ({ scripted, cluster }, options) => {
+  const hold = scripted.holdReply({ api: 'Metadata' })
+  const refresh = cluster.brokerPool.refreshMetadata([], options).then(
+    () => null,
+    (error) => error
+  )
+  const record = await hold.executed()
+  return { hold, record, refresh }
+}
+
+/**
+ * Resumes telemetry and runs its first Get while a Metadata request is in flight and the broker
+ * table is empty: it opens nothing and waits in DORMANT with nothing armed.
+ * @param {object} env what `start` returned
+ * @returns {Promise<void>}
+ */
+const resumeWhileInFlight = async ({ client, manual, built }) => {
+  client.resume()
+  fire(manual)
+  await settle()
+  expect(built).not.toHaveBeenCalled()
+  expect(client.state).toBe('DORMANT')
+  expect(armed(manual)).toBe(0)
+}
+
+describe('Telemetry opens nothing on the bootstrap address while discovery Metadata is in flight', () => {
+  let env = null
+
+  afterEach(async () => {
+    if (env) {
+      env.scripted.cancelReplyHolds()
+      env.client.suspend()
+      await env.cluster.disconnect()
+      env = null
+    }
+    jest.restoreAllMocks()
+  })
+
+  test('while the first Metadata is in flight telemetry opens nothing, and once the answer lists brokers its one open is on the listed broker the application connects', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await cluster.connect()
+    const { hold, refresh } = await metadataInFlight(env)
+    await resumeWhileInFlight(env)
+
+    hold.deliver()
+    expect(await refresh).toBeNull()
+    await until(() => armed(manual) === 1)
+    fire(manual)
+    await settle()
+    expect(cluster.brokerPool.seedBroker).toBeFalsy()
+    expect(opens(env)).toEqual([])
+    expect(client.state).toBe('DORMANT')
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => armed(manual) === 1)
+    fire(manual)
+    await until(() => scripted.tally('GetTelemetrySubscriptions', 'answered') === 1)
+
+    expect(opens(env)).toEqual([[1, 9092]])
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 1]])
+    expect(client.failures).toBe(0)
+  })
+
+  test.each([
+    [
+      'is answered with no broker',
+      {
+        before: ({ scripted }) =>
+          scripted.answer('Metadata', () => ({
+            brokers: [],
+            controllerId: -1,
+            topics: [],
+            errorCode: 0,
+          })),
+        end: ({ hold }) => hold.deliver(),
+      },
+    ],
+    [
+      'loses its connection',
+      {
+        end: ({ record }, { scripted }) =>
+          scripted.brokerDisconnect(record.node, record.generation),
+      },
+    ],
+    [
+      'times out',
+      {
+        overrides: { requestTimeout: 50, enforceRequestTimeout: true },
+        end: () => {},
+      },
+    ],
+    [
+      "is fenced by its producer lifecycle's close",
+      {
+        fence: true,
+        end: ({ hold, fence }) => {
+          fence.close(new Error('Producer closed'))
+          hold.deliver()
+        },
+      },
+    ],
+  ])(
+    'when the Metadata in flight %s, telemetry is woken and opens on the bootstrap address',
+    async (_name, mode) => {
+      env = await start(mode.overrides)
+      const { scripted, cluster, manual } = env
+      mode.before?.(env)
+      await cluster.connect()
+      const fence = mode.fence ? new Generation() : undefined
+      const inFlight = await metadataInFlight(env, fence && { fence })
+      await resumeWhileInFlight(env)
+
+      mode.end({ ...inFlight, fence }, env)
+      await inFlight.refresh
+      await cluster.connect()
+      await until(() => armed(manual) === 1)
+      fire(manual)
+      await until(() => scripted.tally('GetTelemetrySubscriptions', 'answered') === 1)
+
+      expect(cluster.brokerPool.metadataHold.count).toBe(0)
+      expect(opens(env)).toEqual([[null, 9092]])
+      expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+    }
+  )
+
+  test('after a rebootstrap empties the broker table, the Metadata in flight again keeps telemetry off the new bootstrap address', async () => {
+    env = await start()
+    const { scripted, cluster, manual } = env
+    await cluster.connect()
+    await cluster.brokerPool.refreshMetadata([])
+    expect(cluster.brokerPool.seedBroker).toBeFalsy()
+    await cluster.brokerPool.rebootstrap('required')
+    expect(Object.keys(cluster.brokerPool.brokers)).toEqual([])
+    await cluster.connect()
+    expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
+    const { hold, refresh } = await metadataInFlight(env)
+    await resumeWhileInFlight(env)
+
+    hold.deliver()
+    expect(await refresh).toBeNull()
+    await cluster.brokerPool.brokers[0].connect()
+    await until(() => armed(manual) === 1)
+    fire(manual)
+    await until(() => scripted.tally('GetTelemetrySubscriptions', 'answered') === 1)
+
+    expect(opens(env)).toEqual([[0, 9092]])
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 0]])
+  })
+})
+
+describe('Telemetry lets a request under way on the bootstrap address settle before it leaves', () => {
+  let env = null
+
+  afterEach(async () => {
+    if (env) {
+      env.scripted.cancelReplyHolds()
+      env.client.suspend()
+      await env.cluster.disconnect()
+      env = null
+    }
+    jest.restoreAllMocks()
+  })
+
+  test('a Get written on the bootstrap address when the first Metadata answer lists brokers takes its answer there, then that socket closes and telemetry opens on a listed broker', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await cluster.connect()
+    const held = scripted.holdReply({ api: 'GetTelemetrySubscriptions' })
+    client.resume()
+    fire(manual)
+    const getRecord = await held.executed()
+    expect(getRecord.node).toBe(0)
+
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+
+    expect(client.candidate).toBeNull()
+    expect(client.running?.action).toBe('get')
+    expect(client.handle?.isConnected()).toBe(true)
+    expect(scripted.socketOf(0, getRecord.generation).destroyed).toBe(false)
+
+    await cluster.brokerPool.brokers[1].connect()
+    held.deliver()
+    await until(() => client.candidate?.nodeId === 1 && client.running === null)
+    await until(() => scripted.socketOf(0, getRecord.generation).destroyed)
+
+    expect(getRecord.answeredOrder).toBeDefined()
+    expect(client.subscription).not.toBeNull()
+    expect(client.state).toBe('READY')
+    expect(client.failures).toBe(0)
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+    ])
+
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 1)
+    expect(env.telemetry()).toEqual([
+      ['GetTelemetrySubscriptions', 0],
+      ['PushTelemetry', 1],
+    ])
+  })
+
+  test('a push written on the bootstrap address when the first Metadata answer lists brokers takes its answer there and stays counted, then that socket closes and the next push goes to a listed broker', async () => {
+    env = await start()
+    const { scripted, cluster, client, metrics, manual } = env
+    await cluster.connect()
+    client.resume()
+    fire(manual)
+    await until(() => client.state === 'READY')
+    const held = scripted.holdReply({ api: 'PushTelemetry' })
+    const written = jest.spyOn(metrics, 'written')
+    const abandoned = jest.spyOn(metrics, 'abandon')
+    fire(manual)
+    const pushRecord = await held.executed()
+    expect(pushRecord.node).toBe(0)
+
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+
+    expect(client.running?.written).toBe(true)
+    expect(scripted.socketOf(0, pushRecord.generation).destroyed).toBe(false)
+
+    held.deliver()
+    await until(() => pushRecord.answeredOrder !== undefined && client.running === null)
+    await until(() => scripted.socketOf(0, pushRecord.generation).destroyed)
+
+    expect(client.handle).toBeNull()
+    expect(written).toHaveBeenCalledTimes(1)
+    expect(abandoned).not.toHaveBeenCalled()
+    expect(client.failures).toBe(0)
+    expect(client.state).toBe('READY')
+    expect(armed(manual)).toBe(1)
+    expect(next(manual).delay).toBe(client.interval())
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => client.handle?.isConnected() === true)
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 2)
+    expect(pushes(env)).toEqual([
+      [0, pushRecord.generation, false],
+      [1, 2, false],
+    ])
+  })
+
+  test("telemetry's own open on the bootstrap address that is under way when the first Metadata answer lists brokers finishes its setup and sends nothing there, and the Get then goes to a listed broker", async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await cluster.connect()
+    const open = scripted.holdReply({ api: 'ApiVersions', node: 0, generation: 2 })
+    client.resume()
+    fire(manual)
+    const openRecord = await open.executed()
+
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+
+    expect(client.candidate).toBeNull()
+    expect(client.running?.action).toBe('get')
+    expect(scripted.socketOf(0, 2).destroyed).toBe(false)
+
+    await cluster.brokerPool.brokers[1].connect()
+    open.deliver()
+    await until(() => client.running === null)
+    await until(() => scripted.socketOf(0, 2).destroyed)
+
+    expect(openRecord.answeredOrder).toBeDefined()
+    expect(env.telemetry()).toEqual([])
+    expect(client.failures).toBe(0)
+    expect(armed(manual)).toBe(1)
+    expect(next(manual).delay).toBe(0)
+
+    fire(manual)
+    await until(() => scripted.tally('GetTelemetrySubscriptions', 'answered') === 1)
+    expect(env.telemetry()).toEqual([['GetTelemetrySubscriptions', 1]])
+    expect(opens(env)).toEqual([
+      [null, 9092],
+      [1, 9092],
+    ])
+  })
+
+  test('close while a push settles on the left bootstrap address sends its one final on that socket and dials nothing', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    await cluster.connect()
+    client.resume()
+    fire(manual)
+    await until(() => client.state === 'READY')
+    const held = scripted.holdReply({ api: 'PushTelemetry' })
+    fire(manual)
+    const pushRecord = await held.executed()
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+    expect(client.running?.written).toBe(true)
+    const sockets = scripted.sockets().length
+
+    const closing = client.close()
+    held.deliver()
+    await closing
+
+    expect(pushes(env)).toEqual([
+      [0, pushRecord.generation, false],
+      [0, pushRecord.generation, true],
+    ])
+    expect(scripted.sockets()).toHaveLength(sockets)
+    expect(opens(env)).toEqual([[null, 9092]])
+    expect(scripted.socketOf(0, pushRecord.generation).destroyed).toBe(true)
+    expect(client.state).toBe('CLOSED')
   })
 })

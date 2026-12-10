@@ -1769,10 +1769,13 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   connection is its only dial. When only the bootstrap connection is up, telemetry reads the
   versions that connection already negotiated: without the telemetry APIs it reports them
   unsupported with no request and no dial; with them it opens its own connection to the bootstrap
-  address. A broker with the telemetry APIs that connects later starts telemetry again. Telemetry
+  address, except while a Metadata request of the client is unanswered and no broker is known:
+  then it waits for the answer and opens on a broker it lists. A broker with the telemetry APIs
+  that connects later starts telemetry again. Telemetry
   stays on the broker it picked and moves only when that connection fails, when Metadata moves
   that broker to another address or drops it, or, for its own connection to the bootstrap
-  address, when the first Metadata answer lists brokers, as the Java client does. Its client
+  address, when the first Metadata answer lists brokers, as the Java client does; a request it
+  has under way on that connection finishes there first. Its client
   instance id and subscription are kept across a move. When no listed broker is connected at that
   point, telemetry stays idle until the application connects one, and then opens its own
   connection to it at once, sends nothing until its next request is due and keeps its push

@@ -330,6 +330,8 @@ module.exports = class Broker {
    *   private observer of a `REBOOTSTRAP_REQUIRED` answer to this broker's ApiVersions request,
    *   awaited before the error is thrown; it must not reject. `guard` is the lifecycle check the
    *   failed `connect()` was called with, so recovery can stop when that lifecycle closes
+   * @param {{ enter: () => void, leave: () => void }|null} [options.metadataHold=null] private
+   *   counter of this broker's Metadata requests: entered when one is queued, left when it settles
    */
   constructor({
     connectionPool,
@@ -343,9 +345,11 @@ module.exports = class Broker {
     metadataClusterCheck = true,
     metadataRecoveryStrategy = 'rebootstrap',
     onApiVersionsFailure = null,
+    metadataHold = null,
   }) {
     this.connectionPool = connectionPool
     this.onReady = onReady
+    this.metadataHold = metadataHold
 
     /**
      * Whether this broker was replaced (`retire()`). It never goes back: a pool offered later is
@@ -925,35 +929,42 @@ module.exports = class Broker {
    * @throws {Error} original transport/auth/parse failure or guard refusal
    */
   async metadata(topics = [], options = {}) {
-    const {
-      guard,
-      lenient = false,
-      allowLeaderless = false,
-      retainTopicErrors = false,
-      includeTopicAuthorizedOperations = false,
-      includeClusterAuthorizedOperations = false,
-      allowAutoTopicCreation = this.allowAutoTopicCreation,
-    } = options
-    this.throwIfRefused(guard)
-    const cap =
-      includeClusterAuthorizedOperations &&
-      this.negotiatedVersion(apiKeys.Metadata, requests.Metadata, { [apiKeys.Metadata]: 10 }) !==
-        null
-        ? 10
-        : undefined
-    const metadata = this.lookupRequestWithMax(apiKeys.Metadata, requests.Metadata, cap)
-    const shuffledTopics = shuffle(topics)
-    const protocolRequest = metadata({
-      topics: shuffledTopics,
-      allowAutoTopicCreation,
-      lenient,
-      allowLeaderless,
-      retainTopicErrors,
-      includeTopicAuthorizedOperations,
-      includeClusterAuthorizedOperations,
-    })
-    if (options[ON_WRITE]) protocolRequest.onWrite = options[ON_WRITE]
-    return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
+    // Counted from the call to the settlement, on every exit, so telemetry waits for the answer.
+    const hold = this.metadataHold
+    hold?.enter()
+    try {
+      const {
+        guard,
+        lenient = false,
+        allowLeaderless = false,
+        retainTopicErrors = false,
+        includeTopicAuthorizedOperations = false,
+        includeClusterAuthorizedOperations = false,
+        allowAutoTopicCreation = this.allowAutoTopicCreation,
+      } = options
+      this.throwIfRefused(guard)
+      const cap =
+        includeClusterAuthorizedOperations &&
+        this.negotiatedVersion(apiKeys.Metadata, requests.Metadata, { [apiKeys.Metadata]: 10 }) !==
+          null
+          ? 10
+          : undefined
+      const metadata = this.lookupRequestWithMax(apiKeys.Metadata, requests.Metadata, cap)
+      const shuffledTopics = shuffle(topics)
+      const protocolRequest = metadata({
+        topics: shuffledTopics,
+        allowAutoTopicCreation,
+        lenient,
+        allowLeaderless,
+        retainTopicErrors,
+        includeTopicAuthorizedOperations,
+        includeClusterAuthorizedOperations,
+      })
+      if (options[ON_WRITE]) protocolRequest.onWrite = options[ON_WRITE]
+      return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
+    } finally {
+      hold?.leave()
+    }
   }
 
   /**
