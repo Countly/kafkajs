@@ -1,6 +1,6 @@
 const { AsyncLocalStorage } = require('node:async_hooks')
 const { types } = require('node:util')
-const { KafkaJSNonRetriableError } = require('../errors')
+const { KafkaJSInvalidConfigurationError, KafkaJSNonRetriableError } = require('../errors')
 const { routingBuffer } = require('./state/recordSize')
 
 /** Preserves native Error throws without reflective checks and normalizes non-Error throws. */
@@ -12,7 +12,12 @@ const codecError = (error) =>
 /** Copies the Buffer view while keeping its shared bytes. */
 const routingValue = (value) => (Buffer.isBuffer(value) ? routingBuffer(value) : value)
 
-/** Isolates a custom partitioner's record, including repeated header values. */
+/**
+ * Isolates a custom partitioner's record, including repeated header values.
+ * @param {object} message
+ * @returns {object} a frozen copy
+ * @throws {KafkaJSInvalidConfigurationError} when one of its Buffers is detached or out of bounds
+ */
 const routingRecord = (message) => {
   const { headers } = message
   const copy = { ...message }
@@ -39,9 +44,26 @@ const routingRecord = (message) => {
  */
 const codecFrames = new AsyncLocalStorage()
 
+/**
+ * The refusals of a record whose Buffer became unreadable after its send's call. A `WeakSet`
+ * keeps the mark off the error the caller receives.
+ * @type {WeakSet<Error>}
+ */
+const unreadable = new WeakSet()
+
 /** Tracks custom delivery code for one producer, including its transactions. */
 class DeliveryCallbacks {
   #partitionerDepth = 0
+
+  /**
+   * Whether `error` is the refusal `partitioner` raises for a record whose Buffer became
+   * unreadable after its send's call, as opposed to a failure of the partitioner itself.
+   * @param {unknown} error
+   * @returns {boolean}
+   */
+  static unreadable(error) {
+    return unreadable.has(error)
+  }
 
   /** Throws before a public producer or transaction operation can do work. */
   check = () => {
@@ -72,13 +94,21 @@ class DeliveryCallbacks {
   }
 
   /**
-   * Gives the partitioner private routing inputs and refuses reentry while it runs.
+   * Gives the partitioner private routing inputs and refuses reentry while it runs. A record with
+   * a Buffer that can no longer be read is refused before the partitioner runs, as a partitioner
+   * failure of that send; `DeliveryCallbacks.unreadable` tells that refusal from the partitioner's
+   * own failures.
    * @param {Function} partitioner
-   * @returns {Function}
+   * @returns {Function} which throws `KafkaJSInvalidConfigurationError` for such a record
    */
   partitioner(partitioner) {
     return (routing) => {
-      routing.message = routingRecord(routing.message)
+      try {
+        routing.message = routingRecord(routing.message)
+      } catch (error) {
+        if (error instanceof KafkaJSInvalidConfigurationError) unreadable.add(error)
+        throw error
+      }
       this.#partitionerDepth += 1
       try {
         const partition = partitioner(routing)

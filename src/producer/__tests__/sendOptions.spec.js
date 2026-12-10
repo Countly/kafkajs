@@ -1,7 +1,6 @@
 /* eslint-disable no-new-wrappers -- boxed primitives are inputs under test */
-const v8 = require('v8')
-const vm = require('vm')
 const { Kafka, CompressionTypes, CompressionCodecs } = require('../../../index')
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const {
   KafkaJSApplicationRecoverableError,
   KafkaJSBrokerNotFound,
@@ -2026,7 +2025,7 @@ describe('Producer > send options', () => {
       await expectReleased()
     })
 
-    test('keeps partitioner Buffer views unbranded across prototype mutation, resubmission, and revoked views', async () => {
+    test('keeps partitioner Buffer views unbranded across prototype mutation and resubmission, and refuses an unreadable view before the partitioner', async () => {
       const views = []
       rig = await Rig.start({
         linger: 60000,
@@ -2062,11 +2061,11 @@ describe('Producer > send options', () => {
       await waitFor(() => views.length === 2)
       const retained = views[1].value
       expect(retained).not.toBe(oneByte)
-      expect(retained.buffer).toBe(resizable)
+      expect(retained.buffer).not.toBe(resizable)
+      expect(retained.buffer.byteLength).toBe(1)
       await rig.producer.flush()
       await expect(firstResizable).resolves.toHaveLength(1)
 
-      resizable.resize(20480)
       Object.defineProperty(retained, 'length', {
         get() {
           throw new Error('retained length getter must not run')
@@ -2083,20 +2082,18 @@ describe('Producer > send options', () => {
       const revokedView = new Uint8Array(revokedStore, 4, 4)
       Object.setPrototypeOf(revokedView, Buffer.prototype)
       revokedStore.resize(2)
-      const revokedSent = rig.producer
+      const revokedError = await rig.producer
         .send({
           topic: TOPIC,
           messages: [{ value: revokedView, timestamp: 1000 }],
         })
         .catch((error) => error)
-      await waitFor(() => views.length === 4)
-      expect(views[3].value).not.toBe(revokedView)
-      expect(Buffer.isBuffer(views[3].value)).toBe(true)
-      Object.setPrototypeOf(views[3].value, Uint8Array.prototype)
-      await rig.producer.flush()
-      const revokedError = await revokedSent
       expect(revokedError).toBeInstanceOf(KafkaJSInvalidConfigurationError)
       expect(revokedError.message).toBe('A Buffer changed size while its send was being read')
+      expect(views).toHaveLength(3)
+      revokedStore.resize(32)
+      await rig.producer.flush()
+      expect(views).toHaveLength(3)
 
       const batches = rig.produced().flatMap(({ partitions }) => partitions)
       expect(batches).toHaveLength(3)
@@ -2108,6 +2105,66 @@ describe('Producer > send options', () => {
       )
       expect(decoded).toEqual([['linger-bytes'], ['Z'], ['Z']])
       await expectReleased()
+    })
+
+    test('refuses a Buffer that becomes unreadable after the call when routing reads it, before the partitioner runs, and releases its charge', async () => {
+      const seen = []
+      rig = await Rig.start({
+        linger: 60000,
+        createPartitioner:
+          () =>
+          ({ message }) => {
+            seen.push(message)
+            return 0
+          },
+      })
+      const store = new ArrayBuffer(16)
+      const view = new Uint8Array(store, 4, 4)
+      Object.setPrototypeOf(view, Buffer.prototype)
+
+      const sent = rig.producer.send({ topic: TOPIC, messages: [{ value: view, timestamp: 1000 }] })
+      structuredClone(store, { transfer: [store] })
+      const refusal = await sent.catch((error) => error)
+
+      expect(refusal).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(refusal.message).toBe('A Buffer changed size while its send was being read')
+      expect(seen).toEqual([])
+      await rig.producer.flush()
+      expect(rig.produced()).toEqual([])
+      await expectReleased()
+    })
+
+    test('reports an unreadable Buffer ahead of the disconnected-producer refusal, as it does a throwing getter, but not an unencodable value', async () => {
+      rig = await Rig.start()
+      await rig.producer.disconnect()
+      const store = new ArrayBuffer(16, { maxByteLength: 32 })
+      const view = new Uint8Array(store, 4, 4)
+      Object.setPrototypeOf(view, Buffer.prototype)
+      store.resize(2)
+
+      const unreadable = await rig.producer
+        .send({ topic: TOPIC, messages: [{ value: view }] })
+        .catch((error) => error)
+      expect(unreadable).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(unreadable.message).toBe('A Buffer changed size while its send was being read')
+
+      const throwing = new Error('getter threw')
+      await expect(
+        rig.producer.send({
+          topic: TOPIC,
+          messages: [
+            {
+              get value() {
+                throw throwing
+              },
+            },
+          ],
+        })
+      ).rejects.toBe(throwing)
+
+      await expect(rig.producer.send({ topic: TOPIC, messages: [{ value: 42 }] })).rejects.toThrow(
+        'The producer is disconnected'
+      )
     })
 
     test.each(['partitioner throw', 'partitioner rejection', 'codec throw', 'codec rejection'])(
@@ -2241,6 +2298,48 @@ describe('Producer > send options', () => {
         const batches = rig.produced().flatMap(({ partitions }) => partitions)
         expect(batches.map(({ partition, count }) => [partition, count])).toEqual([[0, 1]])
         expect(await carriesValue(batches[0].body, CompressionTypes.GZIP)).toBe(true)
+        await expectReleased()
+      }
+    )
+
+    test.each(PATHS)(
+      'on %s a codec returning a detached Buffer fails only its own batch; the batch sharing its request is written once',
+      async (_, options) => {
+        const seen = []
+        CompressionCodecs[CompressionTypes.GZIP] = () => ({
+          ...gzip,
+          async compress(encoder, ...rest) {
+            const bad = encoder.buffer.includes(Buffer.from('bad-record'))
+            seen.push(bad ? 'bad' : 'good')
+            const result = await gzip.compress(encoder, ...rest)
+            if (!bad) return result
+            const store = new ArrayBuffer(result.length)
+            const detached = Buffer.from(store)
+            result.copy(detached)
+            structuredClone(store, { transfer: [store] })
+            return detached
+          },
+        })
+        const produce = jest.spyOn(Broker.prototype, 'produce')
+        rig = await Rig.start({ ...options, linger: 60000 })
+        const send = (value, partition) =>
+          rig.producer.send({ topic: TOPIC, messages: [{ value, partition }], ...compressed })
+        const good = send(VALUE, 0)
+        const bad = send('bad-record', 1).catch((error) => error)
+        await waitFor(() => debit.mock.calls.length === 2)
+        await rig.producer.flush()
+
+        const refusal = await bad
+        expect(refusal).toBeInstanceOf(KafkaJSInvalidConfigurationError)
+        expect(refusal.message).toBe('A Buffer changed size while its send was being read')
+        await expect(good).resolves.toEqual([expect.objectContaining({ partition: 0 })])
+        const attempts = produce.mock.calls.map(([{ topicData }]) =>
+          topicData.flatMap(({ partitions }) => partitions.map(({ partition }) => partition))
+        )
+        expect(attempts).toEqual([[0, 1], [0]])
+        expect(seen).toEqual(['good', 'bad', 'good'])
+        const batches = rig.produced().flatMap(({ partitions }) => partitions)
+        expect(batches.map(({ partition, count }) => [partition, count])).toEqual([[0, 1]])
         await expectReleased()
       }
     )
@@ -4612,8 +4711,7 @@ describe('Producer > send options', () => {
     test.each(PATHS)(
       'on %s releases expired batches and producer for collection while a compressor promise stays rooted',
       async (_, options) => {
-        v8.setFlagsFromString('--expose-gc')
-        const gc = vm.runInNewContext('gc')
+        const gc = exposedGc()
         jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
         const neverSettling = new Promise(() => {})
         let compressCalls = 0

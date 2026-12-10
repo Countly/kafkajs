@@ -2,9 +2,8 @@ const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const v8 = require('node:v8')
-const vm = require('node:vm')
 const { KafkaJSCommitFailedError } = require('../../../index')
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const {
   CONSUMER_CHURN,
   ChurnClientLog,
@@ -359,8 +358,7 @@ describe('Consumer churn profile > public probe', () => {
     })
 
     test('keeps no closed socket alive', async () => {
-      v8.setFlagsFromString('--expose-gc')
-      const gc = vm.runInNewContext('gc')
+      const gc = exposedGc()
       const probe = new PublicConsumerProbe({ activeResources: () => ({}) })
       const refs = []
       const factory = probe.wrap(() => {
