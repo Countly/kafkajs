@@ -1,5 +1,6 @@
 const setupPool = require('../../../testHelpers/setupPool')
 const Broker = require('../index')
+const ConnectionPool = require('../../network/connectionPool')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests, lookup, selectVersion } = require('../../protocol/requests')
 const { newLogger } = require('testHelpers')
@@ -226,6 +227,16 @@ describe('Broker > capped lookup and negotiated version', () => {
      */
     const createRecordingBroker = (versions) => {
       const sentVersions = {}
+      const connection = {
+        isConnected: () => true,
+        failIfNotConnected: () => {},
+        send: async (protocolRequest) => {
+          sentVersions[protocolRequest.request.apiKey] = protocolRequest.request.apiVersion
+          // Nothing decodes here: the assertion is about the version that was selected, and a real
+          // response would need a version-specific fixture per case.
+          return { responses: [], topics: [] }
+        },
+      }
       const connectionPool = {
         host: '127.0.0.1',
         port: 9092,
@@ -236,13 +247,10 @@ describe('Broker > capped lookup and negotiated version', () => {
         isAuthenticated: () => true,
         setVersions: () => {},
         destroy: async () => {},
-        getConnectionByRequest: async () => ({ isConnected: () => true }),
-        send: async (protocolRequest) => {
-          sentVersions[protocolRequest.request.apiKey] = protocolRequest.request.apiVersion
-          // Nothing decodes here: the assertion is about the version that was selected, and a real
-          // response would need a version-specific fixture per case.
-          return { responses: [], topics: [] }
-        },
+        throwIfRetired: () => {},
+        getConnectionByRequest: async () => connection,
+        // The production send, so the write-time guard and owner `Broker` passes reach the connection.
+        send: async (...args) => ConnectionPool.prototype.send.apply(connectionPool, args),
       }
 
       const broker = new Broker({

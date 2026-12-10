@@ -1,6 +1,7 @@
 const setupPool = require('../../../testHelpers/setupPool')
 const Broker = require('../index')
 const Connection = require('../../network/connection')
+const ConnectionPool = require('../../network/connectionPool')
 const Encoder = require('../../protocol/encoder')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const {
@@ -94,10 +95,10 @@ const createPool = () => {
     },
     getConnectionByRequest: async ({ request: { apiKey } }) =>
       pool.getConnection({ [apiKeys.Fetch]: 1 }[apiKey] || 0),
-    send: async (protocolRequest) => {
-      const index = { [apiKeys.Fetch]: 1 }[protocolRequest.request.apiKey] || 0
-      const connection = await pool.getConnection(index)
-      const promise = connection.send(protocolRequest)
+    // The production send, so the write-time guard and owner `Broker` passes reach the connection.
+    send: async (...args) => {
+      const index = { [apiKeys.Fetch]: 1 }[args[0].request.apiKey] || 0
+      const promise = ConnectionPool.prototype.send.apply(pool, args)
       await new Promise(setImmediate)
       await pump(index)
       return promise

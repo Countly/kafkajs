@@ -1,6 +1,7 @@
 const setupPool = require('../../../testHelpers/setupPool')
 const Broker = require('../../broker')
 const Connection = require('../../network/connection')
+const ConnectionPool = require('../../network/connectionPool')
 const Encoder = require('../../protocol/encoder')
 const ConsumerGroup = require('../consumerGroup')
 const OffsetManager = require('../offsetManager')
@@ -128,8 +129,9 @@ const createFakeBroker = (answer) => {
       await connection.connect()
       return connection
     },
-    send: async (protocolRequest) => {
-      const promise = connection.send(protocolRequest)
+    // The production send, so the write-time guard and owner `Broker` passes reach the connection.
+    send: async (...args) => {
+      const promise = ConnectionPool.prototype.send.apply(connectionPool, args)
       await new Promise(setImmediate)
       await pump()
       return promise
