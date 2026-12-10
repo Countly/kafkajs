@@ -3,6 +3,7 @@ const { held, share } = require('../recordSize')
 const { interleavings } = require('../../../../testHelpers/schedule')
 const { createErrorFromCode } = require('../../../protocol/error')
 const {
+  KafkaJSBufferExhaustedError,
   KafkaJSConnectionClosedError,
   KafkaJSDeliveryTimeout,
   KafkaJSInvalidConfigurationError,
@@ -2503,21 +2504,23 @@ describe('Producer > the buffer > a socket that does not take an acks 0 request'
   }
 
   test('an acks 0 send keeps its bufferMemory until the stalled socket drains', async () => {
-    await start()
+    await start({}, { maxBlockMs: 0 })
     const first = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
     await until(() => produceRequests().length === 1)
-    const second = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
-    await jest.advanceTimersByTimeAsync(100)
-    await flushAll()
+    const refused = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
+    await until(() => refused.state !== 'pending')
 
+    expect(refused.state).toBe('rejected')
+    expect(refused.value).toBeInstanceOf(KafkaJSBufferExhaustedError)
     expect(first.state).toBe('pending')
-    expect(second.state).toBe('pending')
     expect(produceRequests()).toHaveLength(1)
 
     drain()
-    await until(() => second.state !== 'pending')
+    await until(() => first.state !== 'pending')
     expect(first).toEqual({ state: 'fulfilled', value: [] })
-    expect(second).toEqual({ state: 'fulfilled', value: [] })
+    const next = watch(producer.send({ topic: SCRIPTED_TOPIC, acks: 0, messages: MESSAGES }))
+    await until(() => next.state !== 'pending')
+    expect(next).toEqual({ state: 'fulfilled', value: [] })
     expect(produceRequests()).toHaveLength(2)
   })
 

@@ -13670,6 +13670,7 @@
         "src/network/requestQueue/index.spec.js \u203a Network > RequestQueue socket back-pressure a request without an answer that the socket took completes at once",
         "src/network/requestQueue/index.spec.js \u203a Network > RequestQueue socket back-pressure waitForPendingRequests resolves once the waiting request drains, not before",
         "src/network/requestQueue/index.spec.js \u203a Network > RequestQueue socket back-pressure a request waiting for drain times out once and a later drain changes nothing",
+        "src/network/requestQueue/index.spec.js › Network > RequestQueue socket back-pressure a drain that never comes after the waiting request was answered closes the connection once requestTimeout has passed",
         "src/network/requestQueue/index.spec.js \u203a Network > RequestQueue socket back-pressure teardown settles a waiting request once, removes its drain listener, and its stale drain changes nothing",
         "src/network/requestQueue/index.spec.js \u203a Network > RequestQueue socket back-pressure a dispatch failure settles a waiting request once, removes its drain listener, and its stale drain changes nothing",
         "src/network/requestQueue/index.spec.js \u203a Network > RequestQueue socket back-pressure a timeout settles a waiting request once, removes its drain listener, and its stale drain changes nothing",

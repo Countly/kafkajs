@@ -622,6 +622,42 @@ describe('Network > RequestQueue', () => {
       expect(request.entry.reject).toHaveBeenCalledTimes(1)
     })
 
+    it('a drain that never comes after the waiting request was answered closes the connection once requestTimeout has passed', () => {
+      const onRequestTimeout = jest.fn(() => requestQueue.rejectAll(new Error('closed')))
+      requestQueue = gatedQueue({
+        enforceRequestTimeout: true,
+        requestTimeout: 100,
+        onRequestTimeout,
+      })
+      requestQueue.scheduleRequestTimeoutCheck()
+      const answered = requestOf('answered', false, true)
+      const queued = requestOf('queued', true, true)
+      requestQueue.push(answered)
+      requestQueue.push(queued)
+      requestQueue.fulfillRequest({
+        correlationId: answered.entry.correlationId,
+        payload: null,
+        size: 0,
+      })
+      expect(answered.entry.resolve).toHaveBeenCalledTimes(1)
+      expect(requestQueue.inflight.size).toEqual(0)
+      expect(requestQueue.pending).toHaveLength(1)
+
+      jest.advanceTimersByTime(150)
+      expect(onRequestTimeout).not.toHaveBeenCalled()
+
+      jest.advanceTimersByTime(100)
+      expect(onRequestTimeout).toHaveBeenCalledTimes(1)
+      expect(removed).toEqual([drains[0]])
+      expect(queued.entry.reject).toHaveBeenCalledTimes(1)
+      expect(queued.entry.reject.mock.calls[0][0].message).toEqual('closed')
+      expect(writes).toEqual(['answered'])
+
+      jest.advanceTimersByTime(500)
+      expect(onRequestTimeout).toHaveBeenCalledTimes(1)
+      expect(requestQueue.isIdle()).toBe(true)
+    })
+
     it.each([
       ['teardown', (queue) => queue.rejectAll(new Error('closed'))],
       ['a dispatch failure', (queue) => queue.dispatchFailed(new Error('dispatch failed'))],
