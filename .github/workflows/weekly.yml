@@ -31,6 +31,44 @@ jobs:
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - run: npm ci
       - run: ./scripts/testWithKafka.sh "npm run test:group:$MATRIX_GROUP -- --ci --maxWorkers=4"
+  # The listener-move runner on every Kafka line, in the integration job's Kafka-by-Node cells. Each
+  # cell runs its line's gate check: the command and the per-line test contract come from gate.json.
+  endpoint-ownership:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        node: [22, 24, 26]
+        kafka: ['4.0.2', '4.1.2', '4.2.2', '4.3.2', '4.4.0']
+        exclude:
+          - { node: 26, kafka: '4.0.2' }
+          - { node: 22, kafka: '4.1.2' }
+          - { node: 26, kafka: '4.1.2' }
+          - { node: 22, kafka: '4.2.2' }
+          - { node: 24, kafka: '4.3.2' }
+        include:
+          - { kafka: '4.0.2', check: e2e-endpoint-ownership-kafka-4-0 }
+          - { kafka: '4.1.2', check: e2e-endpoint-ownership-kafka-4-1 }
+          - { kafka: '4.2.2', check: e2e-endpoint-ownership-kafka-4-2 }
+          - { kafka: '4.3.2', check: e2e-endpoint-ownership-kafka-4-3 }
+          - { kafka: '4.4.0', check: e2e-endpoint-ownership }
+    env:
+      KAFKA_VERSION: ${{ matrix.kafka }}
+      CHECK_ID: ${{ matrix.check }}
+      COMPOSE_FILE: docker-compose.endpoint-move.yml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ matrix.node }}', cache: npm }
+      - run: npm ci
+      - name: Run the listener-move runner
+        env:
+          NODE_TEST_REPORT: ${{ runner.temp }}/node-tests.tap
+        run: ./scripts/testWithKafka.sh "$(jq -er --arg id "$CHECK_ID" '.checks[] | select(.id == $id) | .command' scripts/ci/gate.json)"
+      - name: Verify the line's test contract
+        run: node scripts/ci/checkNodeTests.js "$RUNNER_TEMP/node-tests.tap" "$CHECK_ID"
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10

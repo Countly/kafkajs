@@ -1745,6 +1745,25 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   another address, and match connection failures with `instanceof KafkaJSConnectionError` or
   `retriable`, not with the name `KafkaJSConnectionClosedError`.
 
+- **Coordinator requests use connections of their own to the coordinator's advertised listener.**
+  Group (classic and consumer protocol), share-group, transaction and coordinator-directed admin
+  requests go to the host and port that the coordinator's FindCoordinator answer names, on a
+  connection apart from the client's ordinary connection to that broker. A coordinator whose
+  listener moves to another port, or one the broker table does not list, is reached where it now
+  is, and a group or transaction coordinator moves independently of partition leaders and of the
+  other coordinators. A group request the broker holds open (a JoinGroup waiting for a rebalance)
+  no longer shares a socket with Metadata, Fetch or Produce to the same broker. The cost is
+  connections: a consumer or a share consumer opens one more connection than in kafkajs 2.2.4,
+  for its group coordinator; a transactional producer opens one for its transaction coordinator
+  and one for each distinct coordinator address its `sendOffsets` groups use; an admin call to a
+  group or transaction coordinator opens one that closes after the call when nothing else in the
+  client holds it. Every new connection makes its own ApiVersions exchange, and its SASL exchange
+  when SASL is configured, so broker metrics and logs show more of them, and a client looks a
+  coordinator up again after it dropped one. Event names and payloads are unchanged. *What to
+  do:* make every advertised listener, coordinators included, reachable from the client, and check
+  the brokers' `max.connections.per.ip`, `max.connections` and `max.connection.creation.rate`
+  against the larger connection count, most of all where many clients share one address.
+
 - **A consumer's subscription check and its group leader's topic read retry like every other
   discovery.** When no broker was connected, kafkajs 2.2.4 dialled the first known broker on every
   attempt, so one dead broker used up the whole retry budget, and these reads did not wait for

@@ -1,6 +1,7 @@
 const fs = require('fs')
 const path = require('path')
 const { createHash } = require('crypto')
+const yaml = require('js-yaml')
 
 const root = path.join(__dirname, '..', '..', '..')
 const groupStates = path.join('testHelpers', 'consumerGroupStates')
@@ -36,6 +37,13 @@ const storageJars = (text) => [
 /** @returns {string} the digest the workflow pins for the tiered storage jar */
 const tieredJarDigest = () => /^ {2}TIERED_JAR_SHA256: (\S+)$/m.exec(workflow)[1]
 
+/** @returns {string} the broker release of every check that pins none */
+const defaultBroker = () => /^ {2}DEFAULT_KAFKA_VERSION: (\S+)$/m.exec(workflow)[1]
+
+const RUNNER = 'scripts/e2e/endpointOwnership.js'
+const SHARE_TEST =
+  'endpoint ownership (live) > a share consumer follows a port-only move of its coordinator broker'
+
 const FOCUSED = [
   'e2e-api-identity',
   'e2e-txn-offset-commit-v6',
@@ -66,7 +74,7 @@ describe('exit gate broker', () => {
     for (const { kafkaVersion } of floors) expect(kafkaVersion).toBe('4.0.2')
   })
 
-  test('only the floor checks and the old-broker controls pin a broker version', () => {
+  test('only the floor checks, the old-broker controls and the listener-move runner pin a broker version', () => {
     const pins = Object.fromEntries(
       gate.checks
         .filter((entry) => entry.kafkaVersion)
@@ -82,7 +90,48 @@ describe('exit gate broker', () => {
       'e2e-txn-offset-commit-v6-kafka-4-3': '4.3.2',
       'e2e-delete-groups-v3-kafka-4-3': '4.3.2',
       'e2e-rack-aware-producer-kafka-4-3': '4.3.2',
+      'e2e-endpoint-ownership-kafka-4-0': '4.0.2',
+      'e2e-endpoint-ownership-kafka-4-1': '4.1.2',
+      'e2e-endpoint-ownership-kafka-4-2': '4.2.2',
+      'e2e-endpoint-ownership-kafka-4-3': '4.3.2',
     })
+  })
+
+  test('The gate invokes the listener-move runner on every supported Kafka line and preserves share capability skips', () => {
+    const lines = yaml.load(read('.github', 'workflows', 'weekly.yml')).jobs.integration.strategy
+      .matrix.kafka
+    const features = JSON.parse(read('scripts', 'protocol', 'brokerFeatures.json'))
+    const runner = read(...RUNNER.split('/'))
+    const runs = gate.checks.filter(({ command }) => command?.includes(RUNNER))
+    const byLine = new Map(runs.map((entry) => [entry.kafkaVersion ?? defaultBroker(), entry]))
+
+    expect(runs).toHaveLength(lines.length)
+    expect([...byLine.keys()].sort()).toEqual([...lines].sort())
+    for (const [line, entry] of byLine) {
+      const share = (features[line]?.['share.version'] ?? 0) >= 1
+      const [names] = entry.nodeTest.liveNames
+      const tests = names.filter((name) => name.includes(' > '))
+      expect(entry).toMatchObject({
+        kind: 'cluster',
+        compose: 'docker-compose.endpoint-move.yml',
+        jest: null,
+        jestScript: null,
+      })
+      expect(entry.command).toContain(
+        '--test-reporter=tap --test-reporter-destination="$NODE_TEST_REPORT"'
+      )
+      expect([
+        line,
+        entry.nodeTest.blocks,
+        entry.nodeTest.skipped,
+        names.includes(SHARE_TEST),
+      ]).toEqual([line, 1, share ? 'none' : 'allowed', share])
+      expect(entry.nodeTest.liveTests).toEqual([tests.length])
+      for (const name of tests) expect(runner).toContain(`test('${name.split(' > ')[1]}'`)
+    }
+    expect(runner).toMatch(
+      /instanceof KafkaJSShareGroupsNotSupportedError\)\) throw error[\s\S]*t\.skip\(/
+    )
   })
 
   test('the tiered storage test-fixtures jar is the 4.4.0 jar in gate.yml and docker-compose.tiered.yml', () => {
