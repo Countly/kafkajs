@@ -12,7 +12,9 @@
  *   election hands its coordinators back to it, so the coordinator moves independently of the
  *   port move;
  * - the written frames, observed on the sockets themselves, show heartbeats, TxnOffsetCommit and
- *   EndTxn on the new port, recovery Metadata after the move and no connection to the old port.
+ *   EndTxn on the new port, Metadata before the first frame to it and no write to the old port;
+ * - no consumer is fenced or rejoins: none gives up partitions, the classic member id and the
+ *   consumer-protocol membership (one epoch-0 join, epochs never going back) stay the same.
  *
  * The share segment skips, with the broker's refusal as its reason, on a line that cannot run
  * share groups; the gate's per-line contract says which lines must run it. Facts go to
@@ -135,7 +137,8 @@ const coordinatorsBack = (admin, { groups, transactions }) =>
 
 /**
  * One security protocol's clients and what they observed: a census of their sockets, the records
- * each consumer received, the member ids each consumer joined with and any crash.
+ * each consumer received, the member ids each consumer joined with, every partition each consumer
+ * gave up, the member epoch each answered consumer-protocol heartbeat was sent under, and any crash.
  */
 class Lane {
   /**
@@ -151,6 +154,8 @@ class Lane {
     this.census = new SocketCensus()
     this.received = { classic: new Set(), consumer: new Set() }
     this.memberIds = { classic: new Set(), consumer: new Set() }
+    this.givenUp = []
+    this.epochs = []
     this.crashes = []
     this.clients = []
     this.kafka = new Kafka({
@@ -196,6 +201,16 @@ class Lane {
       consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
         this.memberIds[protocol].add(payload.memberId)
       )
+      for (const event of [consumer.events.PARTITIONS_REVOKED, consumer.events.PARTITIONS_LOST]) {
+        consumer.on(event, ({ payload }) =>
+          this.givenUp.push(`${protocol} ${event}: ${JSON.stringify(payload.partitions)}`)
+        )
+      }
+      if (protocol === 'consumer') {
+        consumer.on(consumer.events.HEARTBEAT, ({ payload }) =>
+          this.epochs.push(payload.groupGenerationId)
+        )
+      }
       consumer.on(consumer.events.CRASH, ({ payload }) =>
         this.crashes.push(`${protocol}: ${payload.error?.name}: ${payload.error?.message}`)
       )
@@ -358,6 +373,7 @@ describe('endpoint ownership (live)', () => {
 
       const moveMarks = lanes.map(({ census }) => census.frames.mark())
       const moved = await move.moveTo(PORTS.moved)
+      const readyMarks = lanes.map(({ census }) => census.frames.mark())
 
       const later = await Promise.all(lanes.map((lane) => lane.produce('after')))
       await Promise.all(lanes.map((lane, i) => lane.consumed([...before[i], ...later[i]])))
@@ -377,17 +393,40 @@ describe('endpoint ownership (live)', () => {
         }
         await lane.writtenToMoved(API.HEARTBEAT, electedMarks[i])
         await lane.writtenToMoved(API.CONSUMER_GROUP_HEARTBEAT, electedMarks[i])
+        // Only Metadata names the moved address, so one is written after the move and before the
+        // first frame to that address.
+        const sinceMove = lane.census.written(moveMarks[i])
+        const firstToMoved = sinceMove.findIndex(({ endpoint }) => endpoint === newAddress)
+        assert.ok(firstToMoved > 0, `${name}: nothing written to ${newAddress}`)
         assert.ok(
-          lane.census.endpointsOf(API.METADATA, moveMarks[i]).length > 0,
-          `${name}: no Metadata written after the move`
+          sinceMove.slice(0, firstToMoved).some(({ apiKey }) => apiKey === API.METADATA),
+          `${name}: no Metadata written between the move and the first frame to ${newAddress}`
         )
-        const stale = lane.census.attempts(lane.endpoint('initial'), moved.readyAt)
-        assert.equal(stale.connected, 0, `${name}: connected to the old port after the move`)
+        // The move returns only once the old port refuses, so no new socket can reach it; a write
+        // there means a client kept using a socket the move closed.
+        const oldAddress = lane.endpoint('initial')
+        assert.deepEqual(
+          lane.census.written(readyMarks[i]).filter(({ endpoint }) => endpoint === oldAddress),
+          [],
+          `${name}: written to the old port after the move`
+        )
 
         assert.deepEqual(lane.crashes, [], `${name}: consumer crashed`)
-        for (const protocol of ['classic', 'consumer']) {
-          assert.equal(lane.memberIds[protocol].size, 1, `${name}: ${protocol} member id changed`)
-        }
+        // A fence or rejoin gives the assignment up (PARTITIONS_LOST or PARTITIONS_REVOKED); one
+        // consumer per group never has to.
+        assert.deepEqual(lane.givenUp, [], `${name}: a consumer gave up partitions`)
+        assert.equal(lane.memberIds.classic.size, 1, `${name}: classic member id changed`)
+        // The KIP-848 member id never changes, but every (re)join heartbeat is sent under epoch 0
+        // and the epoch only grows within one membership.
+        assert.equal(
+          lane.epochs.filter((epoch) => epoch === 0).length,
+          1,
+          `${name}: consumer-protocol member joined more than once (epochs ${lane.epochs})`
+        )
+        assert.ok(
+          lane.epochs.every((epoch, at) => at === 0 || epoch >= lane.epochs[at - 1]),
+          `${name}: consumer-protocol member epoch went back (epochs ${lane.epochs})`
+        )
         const [committed] = await lane.admin.fetchOffsets({
           groupId: lane.keys.offsets,
           topics: [lane.topic],
@@ -413,12 +452,13 @@ describe('endpoint ownership (live)', () => {
           `${name}: controller-directed admin call after the move`
         )
         evidence('lane', {
-          lane: name,
+          segment: name,
           move: { from: moved.from, to: moved.to, ms: moved.readyAt - moved.startedAt },
-          oldAddress: { address: lane.endpoint('initial'), ...stale },
+          oldAddress: { address: oldAddress, ...lane.census.attempts(oldAddress, moved.readyAt) },
           memberIds: Object.fromEntries(
             Object.entries(lane.memberIds).map(([protocol, ids]) => [protocol, [...ids]])
           ),
+          memberEpochs: lane.epochs,
           sockets: lane.census.summary(),
         })
       }
@@ -498,6 +538,7 @@ describe('endpoint ownership (live)', () => {
       const oldAddress = `${HOST}:${move.current.plaintext}`
       const newAddress = `${HOST}:${target.plaintext}`
       const moved = await move.moveTo(target)
+      const ready = census.frames.mark()
       all.push(...(await send('after')))
       await consumed()
 
@@ -507,11 +548,14 @@ describe('endpoint ownership (live)', () => {
       await waitUntil(`ShareGroupHeartbeat on ${newAddress}`, 30000, () =>
         census.endpointsOf(API.SHARE_GROUP_HEARTBEAT, elected).includes(newAddress)
       )
-      const stale = census.attempts(oldAddress, moved.readyAt)
-      assert.equal(stale.connected, 0, 'share client connected to the old port after the move')
+      assert.deepEqual(
+        census.written(ready).filter(({ endpoint }) => endpoint === oldAddress),
+        [],
+        'share client wrote to the old port after the move'
+      )
       evidence('share', {
         move: { from: moved.from, to: moved.to, ms: moved.readyAt - moved.startedAt },
-        oldAddress: { address: oldAddress, ...stale },
+        oldAddress: { address: oldAddress, ...census.attempts(oldAddress, moved.readyAt) },
         sockets: census.summary(),
       })
     }, close)

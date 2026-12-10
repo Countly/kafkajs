@@ -66,9 +66,27 @@ jobs:
       - name: Run the listener-move runner
         env:
           NODE_TEST_REPORT: ${{ runner.temp }}/node-tests.tap
+          # The cluster stays up for its logs; the stop step below removes it.
+          DO_NOT_STOP: '1'
         run: ./scripts/testWithKafka.sh "$(jq -er --arg id "$CHECK_ID" '.checks[] | select(.id == $id) | .command' scripts/ci/gate.json)"
       - name: Verify the line's test contract
         run: node scripts/ci/checkNodeTests.js "$RUNNER_TEMP/node-tests.tap" "$CHECK_ID"
+      - name: Collect compose logs
+        if: failure()
+        run: docker compose -f "$COMPOSE_FILE" logs --no-color > "$RUNNER_TEMP/compose.log" 2>&1
+      - name: Stop cluster
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" down --volumes --remove-orphans
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: endpoint-ownership-${{ matrix.kafka }}-node-${{ matrix.node }}
+          retention-days: 14
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/node-tests.tap
+            ${{ runner.temp }}/compose.log
+            .tmp/e2e/
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10

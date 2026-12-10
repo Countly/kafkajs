@@ -22704,6 +22704,7 @@
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers answers is false, promptly, for an address nothing listens on",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers answers is true for a node that negotiates ApiVersions and serves Metadata",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands are the module exports the bouncer uses",
+        "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands execInKafka1Async runs the command in kafka1 through the asynchronous docker CLI, bounded, and through the cluster guard when one is set",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands killBroker runs docker compose kill on the service",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands pauseBroker runs docker compose pause on the service",
         "testHelpers/__tests__/leaderElection.spec.js \u203a broker bounce helpers the compose commands unpauseBroker runs docker compose unpause on the service",
@@ -31304,7 +31305,9 @@
       },
       "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
       "needs": {},
-      "evidence": [],
+      "evidence": [
+        "endpoint-ownership"
+      ],
       "titles": [],
       "capMinutes": 30
     },
@@ -31331,7 +31334,9 @@
       },
       "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
       "needs": {},
-      "evidence": [],
+      "evidence": [
+        "endpoint-ownership"
+      ],
       "titles": [],
       "capMinutes": 30
     },
@@ -31358,7 +31363,9 @@
       },
       "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
       "needs": {},
-      "evidence": [],
+      "evidence": [
+        "endpoint-ownership"
+      ],
       "titles": [],
       "capMinutes": 30
     },
@@ -31384,7 +31391,9 @@
       },
       "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
       "needs": {},
-      "evidence": [],
+      "evidence": [
+        "endpoint-ownership"
+      ],
       "titles": [],
       "capMinutes": 30
     },
@@ -31410,7 +31419,9 @@
       },
       "command": "node --test --test-reporter=tap --test-reporter-destination=\"$NODE_TEST_REPORT\" --test-reporter=spec --test-reporter-destination=stdout scripts/e2e/endpointOwnership.js",
       "needs": {},
-      "evidence": [],
+      "evidence": [
+        "endpoint-ownership"
+      ],
       "titles": [],
       "capMinutes": 30
     },

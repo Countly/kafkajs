@@ -148,6 +148,15 @@ describe('weekly matrix', () => {
       'npm ci',
       './scripts/testWithKafka.sh "$(jq -er --arg id "$CHECK_ID" \'.checks[] | select(.id == $id) | .command\' scripts/ci/gate.json)"',
       'node scripts/ci/checkNodeTests.js "$RUNNER_TEMP/node-tests.tap" "$CHECK_ID"',
+      'docker compose -f "$COMPOSE_FILE" logs --no-color > "$RUNNER_TEMP/compose.log" 2>&1',
+      'docker compose -f "$COMPOSE_FILE" down --volumes --remove-orphans',
+    ])
+    const upload = runner.steps.find(({ uses }) => uses?.startsWith('actions/upload-artifact'))
+    expect(upload.if).toBe('failure()')
+    expect(upload.with.path.split('\n').filter(Boolean)).toEqual([
+      expr('runner.temp') + '/node-tests.tap',
+      expr('runner.temp') + '/compose.log',
+      '.tmp/e2e/',
     ])
   })
 

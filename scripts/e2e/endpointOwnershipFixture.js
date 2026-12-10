@@ -6,7 +6,7 @@ const { execFile } = require('child_process')
 const { promisify } = require('util')
 const defaultSocketFactory = require('../../src/network/socketFactory')
 const { FrameLog } = require('../../src/producer/__tests__/fixtures/liveWire')
-const { answers, composeArgs, execInKafka1 } = require('../../testHelpers/leaderElection')
+const { answers, composeArgs, execInKafka1Async } = require('../../testHelpers/leaderElection')
 
 const HOST = 'localhost'
 const MOVED_NODE = 2
@@ -206,6 +206,14 @@ class SocketCensus {
     return this.frames.since(apiKey, from).map(({ endpoint }) => endpoint)
   }
 
+  /**
+   * @param {number} from a position `FrameLog#mark` returned
+   * @returns {Array<{ endpoint: string, apiKey: number }>} every frame written since, oldest first
+   */
+  written(from) {
+    return this.frames.frames.slice(from)
+  }
+
   /** @returns {object} the census's facts, for the evidence file */
   summary() {
     const endpoints = {}
@@ -311,18 +319,19 @@ class ListenerMove {
 
 /**
  * Hands every partition back to its preferred replica, retrying while a returning replica is
- * still out of sync.
- * @param {(argv: string[]) => *} [exec] runs a command in the kafka1 container
+ * still out of sync. The tool runs without blocking the event loop, so the clients under test keep
+ * heartbeating while it starts.
+ * @param {(argv: string[]) => Promise<*>|*} [exec] runs a command in the kafka1 container
  * @param {Function} [wait] the poller
  * @returns {Promise<void>}
  * @throws {Error} when the election tool keeps failing for two minutes
  */
-const electPreferredLeaders = (exec = execInKafka1, wait = waitUntil) =>
+const electPreferredLeaders = (exec = execInKafka1Async, wait = waitUntil) =>
   wait(
     'preferred leader election',
     120000,
-    () => {
-      exec([
+    async () => {
+      await exec([
         '/opt/kafka/bin/kafka-leader-election.sh',
         '--bootstrap-server',
         'kafka1:29092',

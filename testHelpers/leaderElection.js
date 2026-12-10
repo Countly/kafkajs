@@ -149,6 +149,25 @@ const execInKafka1 = (args, input) => {
 }
 
 /**
+ * `execInKafka1` without blocking the event loop, for a command run while clients under test in
+ * the same process keep heartbeating. Bounded to 120 s, guarded like `execInKafka1`.
+ * @param {string[]} args argv of the command to run inside the container
+ * @returns {Promise<{ stdout: string, stderr: string }>}
+ * @throws {Error} if `docker` or the command inside it exits non-zero or runs out of time
+ */
+const execInKafka1Async = (args) =>
+  promisify(execFile)(
+    'timeout',
+    guardedCommand('exec', ['kafka1', ...args]) ?? [
+      '--kill-after=10s',
+      '120s',
+      'docker',
+      ...composeArgs(['exec', '-T', 'kafka1', ...args]),
+    ],
+    { maxBuffer: 256 * 1024 }
+  )
+
+/**
  * Stops one broker container without removing it, so it can be started again with its log intact.
  *
  * Keeping the log is what makes a truncation scenario possible: the restarted broker comes back
@@ -699,6 +718,7 @@ const triggerUncleanElection = (topic, partition = 0) =>
 module.exports = {
   composeArgs,
   execInKafka1,
+  execInKafka1Async,
   compose,
   stopBroker,
   startBroker,

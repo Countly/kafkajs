@@ -101,6 +101,10 @@ describe('endpoint ownership fixture', () => {
     expect(census.attempts('localhost:9095')).toEqual({ connected: 0, failed: 1 })
     expect(census.attempts('localhost:9095', 11)).toEqual({ connected: 0, failed: 0 })
     expect(census.endpointsOf(API.END_TXN, 0)).toEqual(['localhost:9195'])
+    expect(census.written(0).map(({ endpoint, apiKey }) => [endpoint, apiKey])).toEqual([
+      ['localhost:9195', API.END_TXN],
+    ])
+    expect(census.written(1)).toEqual([])
     expect([census.open(), census.peak]).toEqual([1, 2])
     sockets[0].socket.emit('close')
     expect(census.summary()).toEqual({
@@ -156,7 +160,7 @@ describe('endpoint ownership fixture', () => {
 
   test('the preferred election covers every partition and is retried until the tool succeeds', async () => {
     const calls = []
-    await electPreferredLeaders((argv) => {
+    await electPreferredLeaders(async (argv) => {
       calls.push(argv)
       if (calls.length < 3) throw new Error('PREFERRED_LEADER_NOT_AVAILABLE')
     }, syncWait)
