@@ -1332,6 +1332,24 @@ describe('Consumer > rebalance error contract', () => {
       expect(isObsoleteLoopError(sentEpoch1, { ...noEpoch, generationId: 2 })).toBe(true)
     })
 
+    it('stops at a current stale-epoch layer instead of walking on to an obsolete one beneath it', () => {
+      const ownership = new GroupOwnership()
+      const inner = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(113), ownership),
+        ownership.token()
+      )
+      ownership.renew()
+      const outer = stampOwnership(
+        stampOffsetCommit(createErrorFromCode(113), ownership),
+        ownership.token()
+      )
+      outer.cause = inner
+      const group = { ownership, kind: 'consumer', generationId: null }
+
+      expect(isObsoleteLoopError(inner, group)).toBe(true)
+      expect(isObsoleteLoopError(outer, group)).toBe(false)
+    })
+
     describe('learning an ownership loss from a bounded verdict', () => {
       const lostFrom = (token) => {
         const error = stampOwnership(createErrorFromCode(22), token)
