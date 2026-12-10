@@ -733,9 +733,9 @@ describe('Consumer > ConsumerGroup > guards and fallbacks', () => {
     group.cluster.onPartitionRouted = undefined
     const startRun = jest.spyOn(group.ownership, 'startRun')
 
-    expect(() => group.createRun()).toThrow(
-      new TypeError('The cluster must publish partition routing changes (onPartitionRouted)')
-    )
+    const message = 'The cluster must publish partition routing changes (onPartitionRouted)'
+    expect(() => group.createRun()).toThrow(TypeError)
+    expect(() => group.createRun()).toThrow(new TypeError(message))
     expect(startRun).not.toHaveBeenCalled()
   })
 

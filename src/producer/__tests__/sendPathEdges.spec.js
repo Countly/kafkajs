@@ -314,12 +314,14 @@ describe('Producer > send path edges', () => {
       async (status, refreshes) => {
         jest.useFakeTimers({ now: 0, ...FAKE_TIME })
         const held = deferred()
+        let lateAnswers = 0
         const { sender, cluster, connection, eosManager } = createSender({
           idempotent: true,
           produce: async (request) => {
             const refused = request.guard(100)
             if (refused) throw refused
             await held.promise
+            lateAnswers++
             return answer(request, NOT_LEADER_OR_FOLLOWER)
           },
         })
@@ -332,6 +334,8 @@ describe('Producer > send path edges', () => {
         held.resolve()
         await jest.advanceTimersByTimeAsync(0)
 
+        expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+        expect(lateAnswers).toBe(1)
         expect(cluster.refreshMetadata).toHaveBeenCalledTimes(refreshes)
       }
     )

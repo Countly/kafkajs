@@ -327,6 +327,7 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
       ['only fences when the topic was recreated while the commit was in flight', 'id-2', 0],
     ])('clears the cached offset and %s', async (_, idAfterCommit, applied) => {
       const apply = jest.spyOn(offsetManager.operations, 'apply')
+      const fence = jest.spyOn(offsetManager.operations, 'fence')
       mockCoordinator.offsetCommit.mockImplementation(async () => {
         topicId = idAfterCommit
       })
@@ -336,6 +337,9 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
       expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
       expect(offsetManager.committedOffsets()[topic1]).toEqual({})
       expect(apply).toHaveBeenCalledTimes(applied)
+      // apply fences internally, so the partition is fenced exactly once on both paths
+      expect(fence).toHaveBeenCalledTimes(1)
+      expect(fence).toHaveBeenCalledWith(expect.any(Object), topic1, 0)
     })
 
     it('leaves the cell and the settlement alone when a newer operation reached the partition while the commit was in flight', async () => {

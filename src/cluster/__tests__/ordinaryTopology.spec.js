@@ -911,7 +911,8 @@ describe('Cluster > ordinary topology', () => {
     followUp.deliver()
     const [failed, served] = await Promise.allSettled([failing, healthy])
 
-    expect(failed).toMatchObject({ status: 'rejected', reason: observerFailure })
+    expect(failed.status).toBe('rejected')
+    expect(failed.reason).toBe(observerFailure)
     expect(served.status).toBe('fulfilled')
     const topics = pool.metadata.topicMetadata.map(({ topic }) => topic).sort()
     expect(topics).toEqual(['b', 'c'])
@@ -1684,7 +1685,7 @@ describe('MetadataRequests', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  test('a publish hook that closes the line leaves the outcome the close gave, even when it then throws', async () => {
+  test('a publish hook that closes the line and then throws still rejects with the close’s connection error and leaves no timer', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
     const replies = []
     const broker = {

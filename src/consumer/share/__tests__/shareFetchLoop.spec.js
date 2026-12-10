@@ -1350,6 +1350,7 @@ describe('share node socket integration', () => {
       jest.spyOn(real.cluster, 'publishLeaderHints').mockImplementationOnce(() => {
         throw new Error('publication failed')
       })
+      real.table.get('topic-a').partitions[0] = { leader: 2, epoch: 9 }
 
       await n0.loop.poll()
 
@@ -1360,7 +1361,10 @@ describe('share node socket integration', () => {
       })
       expect(n0.handled.map(({ value }) => value)).toEqual(['b'])
       expect(real.refreshes()).toBe(1)
-      expect(n0.moves).toHaveLength(1)
+      expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
+      expect(n0.moves).toEqual([
+        { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+      ])
     })
 
     test('a session reset while the refresh after a refused hint awaits reports only the moves its publication made', async () => {
