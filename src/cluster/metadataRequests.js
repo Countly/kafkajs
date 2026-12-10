@@ -122,7 +122,8 @@ class Entry {
  * that discards an overtaken image joins the very next request. A request holds a waiting demand
  * at most `bound` milliseconds from its write (or from its start while it is not written): then it
  * fails as a failed send on its broker and a late answer is discarded. A request no demand waits
- * for keeps its place on the line with its bound paused, so it holds no timer. With a `publish`
+ * for keeps its place on the line and holds no timer; its bound still counts from the write, so a
+ * demand that arrives after it passed ends the request on the next timer turn. With a `publish`
  * hook, an answer is published once for all the demands waiting on it, before any of them resumes.
  */
 class MetadataRequests {
@@ -233,7 +234,7 @@ class MetadataRequests {
   /**
    * Ends one enrolment: a follow-up not started drops it, and a settled request whose demands have
    * all left lets the next one start. A started request that is not settled keeps its place on the
-   * line; its bound pauses while no demand waits on the line.
+   * line; while no demand waits on the line its bound keeps counting but holds no timer.
    * @private
    * @param {Entry} entry
    * @returns {void}
@@ -385,7 +386,7 @@ class MetadataRequests {
       },
     }
     this.armBound(round)
-    new Promise((resolve) => resolve(sharedSetup(() => sender.metadata(topics, options)))).then(
+    sharedSetup(() => sender.metadata(topics, options)).then(
       (response) => round.settled || this.answered(round, response),
       (error) => round.settled || this.fail(round, error)
     )
