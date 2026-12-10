@@ -3,6 +3,7 @@ const createAdmin = require('../../admin')
 const createConsumer = require('../../consumer')
 const createProducer = require('../../producer')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const { KafkaJSConnectionClosedError } = require('../../errors')
 const ClientTelemetry = require('../../telemetry/client')
 const TelemetryMetrics = require('../../telemetry/metrics')
@@ -365,15 +366,15 @@ describe('Endpoint ownership census', () => {
       await eventually(allClosed, () => traceOf(scripted))
       expect(cluster.brokerPool.seedBroker).toBeUndefined()
 
-      // Both slots are opened before the first negotiation, so each pool negotiates once.
+      // Each slot is set up on its own socket and negotiates ApiVersions on it, so a warm
+      // broker has negotiated once per slot and the role's Fetch adds no negotiation.
       const slots = fetchSlots ? 2 : 1
       for (const { id } of nodes) {
         const broker = cluster.brokerPool.brokers[id]
-        await broker.connectionPool.getConnection(0)
-        if (fetchSlots) await broker.connectionPool.getConnection(1)
         await broker.connect()
+        if (fetchSlots) await broker.connect({ apiKey: apiKeys.Fetch })
       }
-      const warm = { open: slots * n, opened: 1 + slots * n, negotiations: 1 + n }
+      const warm = { open: slots * n, opened: 1 + slots * n, negotiations: 1 + slots * n }
       expect(wire(scripted)).toEqual(warm)
 
       const work = await start(cluster, scripted)
