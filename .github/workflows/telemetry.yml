@@ -226,7 +226,7 @@ jobs:
           path: .tmp/telemetry-interop
           key: ${{ steps.interop-cache.outputs.cache-primary-key }}
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-${{ matrix.group }}-${{ matrix.kafka }}-node${{ matrix.node }}
           path: |
