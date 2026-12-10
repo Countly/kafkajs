@@ -925,8 +925,8 @@ module.exports = class BrokerPool {
 
   /**
    * Connects a broker discovery can use, retrying: an ordinary broker once Metadata named any (each
-   * attempt tries all of them, those in setup backoff last), else the bootstrap broker, built on the next
-   * configured seed when the slot is empty and rotated to the next seed on a connection failure.
+   * attempt tries all of them, those in setup backoff last), else the bootstrap broker, built on the
+   * next configured seed when the slot is empty and rotated to the next seed on a connection failure.
    * Nothing happens when a broker is connected already.
    *
    * The table and the slot are read anew in every attempt: a Metadata image, a rebootstrap or a
@@ -1145,10 +1145,11 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * The table's node ids in the order one discovery pass tries them: shuffled, then by remaining
-   * setup backoff, so a broker that can be dialled now comes before one that would first wait out
-   * its backoff. The Java client's `NetworkClient#leastLoadedNode` likewise never picks a node in
-   * reconnect backoff while another can connect.
+   * The table's node ids in the order a discovery pass and `withBroker` try them: shuffled, then by
+   * remaining setup backoff, so a broker that can be dialled now comes before one that would first
+   * wait out its backoff. The Java client's `NetworkClient#leastLoadedNode` likewise never picks a
+   * node in reconnect backoff while another can connect. A SASL authentication blackout does not
+   * move a broker: dialling it fails at once with the credentials error, which ends the pass.
    * @private
    * @returns {string[]}
    */
@@ -2040,7 +2041,7 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Tries brokers in shuffled order, skipping connection failures as well as callback failures.
+   * Tries brokers in `discoveryOrder`, skipping connection failures as well as callback failures.
    * Other lookup failures propagate immediately. If no callback succeeds, the last connection
    * failure is thrown if any broker failed to connect; otherwise returns null.
    * @public
@@ -2060,7 +2061,7 @@ module.exports = class BrokerPool {
    */
   async withBroker(callback, { fence, guard, preDialCancel } = {}) {
     throwIfRefused(guard)
-    const brokers = shuffle(keys(this.brokers))
+    const brokers = this.discoveryOrder()
     if (brokers.length === 0) {
       throw new KafkaJSBrokerNotFound('No brokers in the broker pool')
     }
