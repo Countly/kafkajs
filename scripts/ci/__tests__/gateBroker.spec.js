@@ -102,7 +102,9 @@ describe('exit gate broker', () => {
       .matrix.kafka
     const features = JSON.parse(read('scripts', 'protocol', 'brokerFeatures.json'))
     const runner = read(...RUNNER.split('/'))
-    const runs = gate.checks.filter(({ command }) => command?.includes(RUNNER))
+    const runs = gate.checks.filter(
+      ({ command, env }) => command?.includes(RUNNER) && Object.keys(env).length === 0
+    )
     const byLine = new Map(runs.map((entry) => [entry.kafkaVersion ?? defaultBroker(), entry]))
 
     expect(runs).toHaveLength(lines.length)
@@ -132,6 +134,44 @@ describe('exit gate broker', () => {
     expect(runner).toMatch(
       /instanceof KafkaJSShareGroupsNotSupportedError\)\) throw error[\s\S]*t\.skip\(/
     )
+  })
+
+  test('The gate runs the listener-move runner under transaction version 1 and with a GSSAPI lane on the default line, with the same live tests', () => {
+    const variants = gate.checks.filter(
+      ({ command, env }) => command?.includes(RUNNER) && Object.keys(env).length > 0
+    )
+    const defaultRun = check('e2e-endpoint-ownership')
+    const compose = read('docker-compose.endpoint-move.yml')
+
+    expect(variants.map(({ id }) => id).sort()).toEqual([
+      'e2e-endpoint-ownership-gssapi',
+      'e2e-endpoint-ownership-tv1',
+    ])
+    for (const entry of variants) {
+      expect(entry.kafkaVersion).toBeUndefined()
+      expect([entry.command, entry.compose, entry.nodeTest, entry.evidence]).toEqual([
+        defaultRun.command,
+        defaultRun.compose,
+        defaultRun.nodeTest,
+        defaultRun.evidence,
+      ])
+    }
+    expect(check('e2e-endpoint-ownership-tv1')).toMatchObject({
+      env: { ENDPOINT_OWNERSHIP_TRANSACTION_VERSION: '1' },
+      needs: {},
+    })
+    // needs.kerberos turns SCRAM setup off and waits for kafka1 only; the runner needs both back.
+    expect(check('e2e-endpoint-ownership-gssapi')).toMatchObject({
+      env: {
+        COMPOSE_PROFILES: 'gssapi',
+        ENDPOINT_OWNERSHIP_GSSAPI: '1',
+        SKIP_SCRAM: '0',
+        WAIT_FOR_KAFKA_NODES: 'kafka1,kafka2,kafka3',
+      },
+      needs: { kerberos: true },
+    })
+    expect(compose).toContain("profiles: ['gssapi']")
+    expect(compose).toContain(['OAUTHBEARER$', '{ENDPOINT_OWNERSHIP_GSSAPI:+,GSSAPI}'].join(''))
   })
 
   test('the tiered storage test-fixtures jar is the 4.4.0 jar in gate.yml and docker-compose.tiered.yml', () => {

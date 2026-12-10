@@ -5,21 +5,29 @@
  * (the gate's e2e-endpoint-ownership checks, one per supported Kafka line) and proves on a real
  * cluster that clients follow a port-only move of the broker that coordinates them:
  *
- * - every lane (plaintext, TLS, SASL_SSL with SCRAM-SHA-256) runs a classic consumer, a
- *   consumer-protocol consumer, a producer, a transactional producer with sendOffsets and an admin
- *   client whose group and transaction coordinators are node 2;
- * - node 2 is recreated with other client ports (same id, host and data), then a preferred
- *   election hands its coordinators back to it, so the coordinator moves independently of the
- *   port move;
+ * - every lane (plaintext, TLS, SASL_SSL with SCRAM-SHA-256 and with OAUTHBEARER, and with GSSAPI
+ *   where the run supplies a KDC) runs a classic consumer, a consumer-protocol consumer, a
+ *   producer, a transactional producer with sendOffsets and an admin client whose group and
+ *   transaction coordinators are node 2;
+ * - node 2 is recreated with other client ports (same id, host and data); then the node leading
+ *   the KRaft metadata quorum is stopped while every lane makes a controller-directed admin call,
+ *   and started again; then a preferred election hands the coordinators back to node 2, so the
+ *   coordinator and the controller move independently of the port move;
  * - the written frames, observed on the sockets themselves, show heartbeats, TxnOffsetCommit and
- *   EndTxn on the new port, Metadata before the first frame to it and no write to the old port;
+ *   EndTxn (and under transaction version 1 AddPartitionsToTxn and AddOffsetsToTxn) on the new
+ *   port, the transaction protocol of the cluster's finalized `transaction.version`, Metadata
+ *   before the first frame to the new port and no write to the old port;
  * - no consumer is fenced or rejoins: none gives up partitions, the classic member id and the
- *   consumer-protocol membership (one epoch-0 join, epochs never going back) stay the same.
+ *   consumer-protocol membership (one epoch-0 join, epochs never going back) stay the same;
+ * - each client role stays within its socket budget, the process within the broker connection
+ *   quota set from those budgets, and within a memory ceiling.
  *
- * The share segment skips, with the broker's refusal as its reason, on a line that cannot run
- * share groups; the gate's per-line contract says which lines must run it. Facts go to
- * `.tmp/e2e/endpoint-ownership.jsonl`. The process must exit on its own once every client has
- * disconnected, so a retained timer or socket fails the check by its deadline.
+ * `ENDPOINT_OWNERSHIP_TRANSACTION_VERSION=1` lowers the cluster's `transaction.version` to 1
+ * before the lanes start. The share segment skips, with the broker's refusal as its reason, on a
+ * line that cannot run share groups; the gate's per-line contract says which lines must run it.
+ * Facts go to `.tmp/e2e/endpoint-ownership.jsonl`, quota and capability facts in rows of their
+ * own. The process must exit on its own once every client has disconnected, so a retained timer
+ * or socket fails the check by its deadline.
  */
 const { describe, test, before, after } = require('node:test')
 const assert = require('node:assert/strict')
@@ -32,17 +40,22 @@ const {
   KafkaJSShareGroupsNotSupportedError,
 } = require('../../index')
 const { writeEvidence } = require('../../testHelpers/e2eEvidence')
+const KdcFixture = require('../../testHelpers/kerberos')
 const {
   API,
   HOST,
-  LANES,
   MOVED_NODE,
   PORTS,
+  SOCKET_BUDGET,
+  ControllerMove,
   ListenerMove,
   SocketCensus,
+  connectionQuota,
   coordinatorPartition,
   electPreferredLeaders,
+  peakByNode,
   pickCoordinatedKeys,
+  selectLanes,
   waitUntil,
 } = require('./endpointOwnershipFixture')
 
@@ -52,6 +65,13 @@ const TRANSACTION_TOPIC = '__transaction_state'
 const PARTITIONS = 3
 const RECORDS = 10
 const RETRY = { retries: 30, initialRetryTime: 300, maxRetryTime: 2000 }
+const LANES = selectLanes()
+const PINNED_TRANSACTION_VERSION =
+  process.env.ENDPOINT_OWNERSHIP_TRANSACTION_VERSION === '1' ? 1 : null
+const QUOTA = connectionQuota(LANES.length)
+// A gross-retention ceiling for a run of a few minutes; long-window growth is the memory gates' job.
+const RSS_CEILING = 512 * 1024 * 1024
+const LANE_ROLES = ['producer', 'transactional', 'admin', 'classic', 'consumer']
 const nonce = randomBytes(4).toString('hex')
 
 /**
@@ -136,6 +156,93 @@ const coordinatorsBack = (admin, { groups, transactions }) =>
   })
 
 /**
+ * Checks one role's sockets against its budget: its peak, and that it settles at or below its
+ * settled count within 15 s.
+ * @param {SocketCensus} census
+ * @param {string} role a key of `SOCKET_BUDGET`
+ * @param {string} label the lane or segment, for the message
+ * @returns {Promise<void>}
+ * @throws {AssertionError} when the role held or keeps more sockets than its budget
+ */
+const withinSocketBudget = async (census, role, label) => {
+  const { peak, settled } = SOCKET_BUDGET[role]
+  assert.ok(
+    (census.peaks[role] ?? 0) <= peak,
+    `${label}: ${role} held ${census.peaks[role]} sockets at once, budget ${peak}`
+  )
+  await waitUntil(`${label} ${role} settled`, 15000, () => census.open(role) <= settled).catch(() =>
+    assert.fail(
+      `${label}: ${role} keeps ${census.open(role)} sockets, budget ${settled}: ${census.openEndpoints(role)}`
+    )
+  )
+}
+
+/**
+ * @param {import('../../types').Admin} admin a connected admin client
+ * @param {number} brokerId
+ * @returns {Promise<number>} the finalized `transaction.version` level that broker reports, 0 when
+ *   the feature is not finalized
+ */
+const transactionVersionOf = async (admin, brokerId) => {
+  const { finalizedFeatures } = await admin.describeFeatures({ brokerId })
+  return finalizedFeatures['transaction.version']?.maxVersionLevel ?? 0
+}
+
+/**
+ * Lowers the cluster's `transaction.version` to 1 (the safe downgrade the transaction version 1
+ * cluster arm runs with `kafka-features.sh`) and waits until every broker reports it.
+ * @param {import('../../types').Admin} admin a connected admin client
+ * @returns {Promise<void>}
+ * @throws {Error} when the controller refuses or a broker still reports another level after 120 s
+ */
+const pinTransactionVersionOne = async (admin) => {
+  const [result] = await admin.updateFeatures({
+    features: [{ name: 'transaction.version', maxVersionLevel: 1, upgradeType: 'safe-downgrade' }],
+  })
+  assert.equal(result.errorCode, 0, `transaction.version downgrade refused: ${result.errorMessage}`)
+  await waitUntil('transaction.version 1 on every broker', 120000, async () => {
+    const levels = await Promise.all([1, 2, 3].map((id) => transactionVersionOf(admin, id)))
+    return levels.every((level) => level === 1)
+  })
+}
+
+/**
+ * Sets the cluster-wide `max.connections.per.ip` and waits until every broker reports it.
+ * @param {import('../../types').Admin} admin a connected admin client
+ * @param {number} quota
+ * @returns {Promise<void>}
+ * @throws {Error} when the change is refused or not visible on every broker within 60 s
+ */
+const setConnectionQuota = async (admin, quota) => {
+  const name = 'max.connections.per.ip'
+  const { resources } = await admin.incrementalAlterConfigs({
+    resources: [
+      {
+        type: ConfigResourceTypes.BROKER,
+        name: '',
+        configEntries: [{ name, operation: AlterConfigOpTypes.SET, value: String(quota) }],
+      },
+    ],
+  })
+  assert.equal(resources[0].errorCode, 0, `${name} refused: ${resources[0].errorMessage}`)
+  await waitUntil(`${name}=${quota} on every broker`, 60000, async () => {
+    const { resources: described } = await admin.describeConfigs({
+      includeSynonyms: false,
+      resources: ['1', '2', '3'].map((id) => ({
+        type: ConfigResourceTypes.BROKER,
+        name: id,
+        configNames: [name],
+      })),
+    })
+    return described.every(({ configEntries }) =>
+      configEntries.some(
+        (entry) => entry.configName === name && entry.configValue === String(quota)
+      )
+    )
+  })
+}
+
+/**
  * One security protocol's clients and what they observed: a census of their sockets, the records
  * each consumer received, the member ids each consumer joined with, every partition each consumer
  * gave up, the member epoch each answered consumer-protocol heartbeat was sent under, and any crash.
@@ -158,13 +265,20 @@ class Lane {
     this.epochs = []
     this.crashes = []
     this.clients = []
-    this.kafka = new Kafka({
-      clientId: `eo-${spec.name}-${nonce}`,
-      brokers: [`${HOST}:${spec.seed}`],
+  }
+
+  /**
+   * @param {string} role the client role, which the census tags its sockets with
+   * @returns {Kafka} a client factory of its own for that role
+   */
+  kafka(role) {
+    return new Kafka({
+      clientId: `eo-${this.spec.name}-${role}-${nonce}`,
+      brokers: [`${HOST}:${this.spec.seed}`],
       logLevel: logLevel.NOTHING,
       retry: RETRY,
-      socketFactory: this.census.factory(),
-      ...spec.config(),
+      socketFactory: this.census.factory(role),
+      ...this.spec.config(),
     })
   }
 
@@ -188,15 +302,18 @@ class Lane {
 
   /** @returns {Promise<void>} once every client is connected and both consumers run */
   async start() {
-    this.producer = this.own(this.kafka.producer())
+    this.producer = this.own(this.kafka('producer').producer())
     this.transactional = this.own(
-      this.kafka.producer({ transactionalId: this.keys.transactionalId, maxInFlightRequests: 1 })
+      this.kafka('transactional').producer({
+        transactionalId: this.keys.transactionalId,
+        maxInFlightRequests: 1,
+      })
     )
-    this.admin = this.own(this.kafka.admin())
+    this.admin = this.own(this.kafka('admin').admin())
     await Promise.all([this.producer.connect(), this.transactional.connect(), this.admin.connect()])
     for (const protocol of ['classic', 'consumer']) {
       const consumer = this.own(
-        this.kafka.consumer({ groupId: this.keys[protocol], groupProtocol: protocol })
+        this.kafka(protocol).consumer({ groupId: this.keys[protocol], groupProtocol: protocol })
       )
       consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
         this.memberIds[protocol].add(payload.memberId)
@@ -296,6 +413,7 @@ describe('endpoint ownership (live)', () => {
   const move = new ListenerMove()
   const censuses = []
   let setup
+  let transactionVersion
 
   before(async () => {
     const census = new SocketCensus()
@@ -330,7 +448,23 @@ describe('endpoint ownership (live)', () => {
     await transaction.send({ topic: warmTopic, messages: [{ value: 'warm' }] })
     await transaction.commit()
     await warm.disconnect()
-    evidence('start', { kafkaVersion: process.env.KAFKA_VERSION ?? null })
+    if (PINNED_TRANSACTION_VERSION === 1) await pinTransactionVersionOne(admin)
+    transactionVersion = await transactionVersionOf(admin, MOVED_NODE)
+    assert.ok([1, 2].includes(transactionVersion), `transaction.version ${transactionVersion}`)
+    if (PINNED_TRANSACTION_VERSION !== null) {
+      assert.equal(transactionVersion, PINNED_TRANSACTION_VERSION, 'pinned transaction.version')
+    }
+    await setConnectionQuota(admin, QUOTA)
+    if (LANES.some(({ name }) => name === 'sasl-gssapi')) {
+      const kdc = new KdcFixture()
+      kdc.select(kdc.ticket('fresh'))
+    }
+    evidence('start', {
+      kafkaVersion: process.env.KAFKA_VERSION ?? null,
+      lanes: LANES.map(({ name }) => name),
+      transactionVersion,
+    })
+    evidence('quota', { config: 'max.connections.per.ip', value: QUOTA })
   })
 
   after(async () => {
@@ -339,7 +473,7 @@ describe('endpoint ownership (live)', () => {
     if (move.current !== PORTS.initial) await move.moveTo(PORTS.initial)
   })
 
-  test('consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker on every lane', async () => {
+  test('consumers, a transactional producer and an admin client follow a port-only move of their coordinator broker and a move of the active controller on every lane, within their socket budgets', async (t) => {
     const [offsets, transactions] = await settledPartitions(setup.admin, [
       OFFSETS_TOPIC,
       TRANSACTION_TOPIC,
@@ -378,19 +512,65 @@ describe('endpoint ownership (live)', () => {
       const later = await Promise.all(lanes.map((lane) => lane.produce('after')))
       await Promise.all(lanes.map((lane, i) => lane.consumed([...before[i], ...later[i]])))
 
+      // Every lane makes a controller-directed call while the old active controller is down.
+      const controller = await new ControllerMove().move(() =>
+        Promise.all(
+          lanes.map((lane) =>
+            lane.admin.createTopics({
+              waitForLeaders: true,
+              topics: [
+                { topic: `${lane.topic}-controller`, numPartitions: 1, replicationFactor: 2 },
+              ],
+            })
+          )
+        )
+      )
+
       await electPreferredLeaders()
       await coordinatorsBack(setup.admin, keys)
       const electedMarks = lanes.map(({ census }) => census.frames.mark())
       const commitMarks = await Promise.all(lanes.map((lane) => lane.commit(2)))
 
+      // Under version 1 the transaction coordinator also takes AddPartitionsToTxn and
+      // AddOffsetsToTxn; under version 2 neither is sent and EndTxn is v5 or later (KIP-890).
+      const coordinatorApis =
+        transactionVersion === 1
+          ? [API.ADD_PARTITIONS_TO_TXN, API.ADD_OFFSETS_TO_TXN, API.TXN_OFFSET_COMMIT, API.END_TXN]
+          : [API.TXN_OFFSET_COMMIT, API.END_TXN]
       for (const [i, lane] of lanes.entries()) {
         const name = lane.spec.name
         const newAddress = lane.endpoint('moved')
-        for (const apiKey of [API.TXN_OFFSET_COMMIT, API.END_TXN]) {
+        for (const apiKey of coordinatorApis) {
           const written = lane.census.endpointsOf(apiKey, commitMarks[i])
           assert.ok(written.length > 0, `${name}: no API ${apiKey} frame after the election`)
           assert.deepEqual(new Set(written), new Set([newAddress]), `${name}: API ${apiKey}`)
         }
+        const endTxnVersions = lane.census.frames
+          .since(API.END_TXN)
+          .map(({ apiVersion }) => apiVersion)
+        assert.ok(
+          endTxnVersions.length > 0 &&
+            endTxnVersions.every((version) =>
+              transactionVersion === 1 ? version <= 4 : version >= 5
+            ),
+          `${name}: EndTxn versions ${endTxnVersions} under transaction.version ${transactionVersion}`
+        )
+        if (transactionVersion !== 1) {
+          assert.deepEqual(
+            lane.census
+              .written(0)
+              .filter(({ apiKey }) =>
+                [API.ADD_PARTITIONS_TO_TXN, API.ADD_OFFSETS_TO_TXN].includes(apiKey)
+              ),
+            [],
+            `${name}: AddPartitionsToTxn or AddOffsetsToTxn under transaction.version 2`
+          )
+        }
+        assert.equal(
+          controller.outcome[i],
+          true,
+          `${name}: controller-directed admin call while node ${controller.from} was down`
+        )
         await lane.writtenToMoved(API.HEARTBEAT, electedMarks[i])
         await lane.writtenToMoved(API.CONSUMER_GROUP_HEARTBEAT, electedMarks[i])
         // Only Metadata names the moved address, so one is written after the move and before the
@@ -451,15 +631,20 @@ describe('endpoint ownership (live)', () => {
           true,
           `${name}: controller-directed admin call after the move`
         )
+        for (const role of LANE_ROLES) await withinSocketBudget(lane.census, role, name)
+        const sockets = lane.census.summary()
+        t.diagnostic(`${name} sockets by role: ${JSON.stringify(sockets.roles)}`)
         evidence('lane', {
           segment: name,
+          transactionVersion,
           move: { from: moved.from, to: moved.to, ms: moved.readyAt - moved.startedAt },
+          controller: { from: controller.from, to: controller.to },
           oldAddress: { address: oldAddress, ...lane.census.attempts(oldAddress, moved.readyAt) },
           memberIds: Object.fromEntries(
             Object.entries(lane.memberIds).map(([protocol, ids]) => [protocol, [...ids]])
           ),
           memberEpochs: lane.epochs,
-          sockets: lane.census.summary(),
+          sockets,
         })
       }
     }, closeLanes)
@@ -468,13 +653,14 @@ describe('endpoint ownership (live)', () => {
   test('a share consumer follows a port-only move of its coordinator broker', async (t) => {
     const census = new SocketCensus()
     censuses.push(census)
-    const kafka = new Kafka({
-      clientId: `eo-share-${nonce}`,
-      brokers: [`${HOST}:9092`],
-      logLevel: logLevel.NOTHING,
-      retry: RETRY,
-      socketFactory: census.factory(),
-    })
+    const kafka = (role) =>
+      new Kafka({
+        clientId: `eo-share-${role}-${nonce}`,
+        brokers: [`${HOST}:9092`],
+        logLevel: logLevel.NOTHING,
+        retry: RETRY,
+        socketFactory: census.factory(role),
+      })
     const topic = `eo-share-${nonce}`
     const [offsets] = await settledPartitions(setup.admin, [OFFSETS_TOPIC])
     const [groupId] = pickCoordinatedKeys({
@@ -482,8 +668,8 @@ describe('endpoint ownership (live)', () => {
       count: 1,
       partitions: offsets,
     })
-    const consumer = kafka.shareConsumer({ groupId })
-    const producer = kafka.producer()
+    const consumer = kafka('share').shareConsumer({ groupId })
+    const producer = kafka('producer').producer()
     const clients = [consumer]
     const received = new Set()
 
@@ -553,6 +739,7 @@ describe('endpoint ownership (live)', () => {
         [],
         'share client wrote to the old port after the move'
       )
+      for (const role of ['share', 'producer']) await withinSocketBudget(census, role, 'share')
       evidence('share', {
         move: { from: moved.from, to: moved.to, ms: moved.readyAt - moved.startedAt },
         oldAddress: { address: oldAddress, ...census.attempts(oldAddress, moved.readyAt) },
@@ -571,5 +758,20 @@ describe('endpoint ownership (live)', () => {
       process.getActiveResourcesInfo().every((name) => !name.startsWith('TCP'))
     )
     evidence('closed', { sockets: censuses.map((census) => census.summary()) })
+  })
+
+  test('the run stays within the broker connection quota and the memory ceiling', (t) => {
+    const peaks = peakByNode(censuses, performance.now())
+    const maxRss = process.resourceUsage().maxRSS * 1024
+    t.diagnostic(`peak sockets by node ${JSON.stringify(peaks)}, quota ${QUOTA}, maxRSS ${maxRss}`)
+    evidence('limits', { quota: QUOTA, peaks, maxRss, rssCeiling: RSS_CEILING })
+    for (const node of [1, 2, 3]) {
+      assert.ok(peaks[node] > 0, `no socket to node ${node} was observed`)
+      assert.ok(
+        peaks[node] <= QUOTA,
+        `node ${node}: ${peaks[node]} sockets at once from this process, quota ${QUOTA}`
+      )
+    }
+    assert.ok(maxRss <= RSS_CEILING, `peak RSS ${maxRss} bytes, ceiling ${RSS_CEILING}`)
   })
 })
