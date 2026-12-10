@@ -1712,6 +1712,107 @@ describe('Consumer > Runner', () => {
       expect(handler).toHaveBeenCalledTimes(1)
       expect(resolvedOf(1)).toEqual(['5'])
     })
+
+    describe('a batch whose fetch admission lapsed', () => {
+      /** A batch fetched under `admission`, the position validation entry of its partition. */
+      const admittedBatchOf = (admission, partitionId, offsets) =>
+        new Batch(
+          topicName,
+          offsets[0],
+          {
+            partition: partitionId,
+            highWatermark: 100,
+            messages: offsets.map((offset) => ({ offset: String(offset), key: 'k', value: 'v' })),
+          },
+          admission
+        )
+
+      it.each([
+        ['eachMessage', (handler) => ({ eachBatch: undefined, eachMessage: handler })],
+        ['eachBatch', (handler) => ({ eachBatch: handler })],
+      ])(
+        "%s: p1's admission lapses while p0's handler runs, so p1's queued batch reaches no handler and resolves nothing",
+        async (_name, handlers) => {
+          await start(handlers(recordingHandler()))
+          const admission = { validatedAgainst: 5, admitted: true }
+          const done = queueWith(1).push(
+            admittedBatchOf({ validatedAgainst: 5, admitted: true }, 0, [4, 5]),
+            admittedBatchOf(admission, 1, [4, 5])
+          )
+          await until(() => handled.length === 1)
+
+          admission.admitted = false
+          gate.open()
+          await done
+
+          expect(handled.filter(({ partition: id }) => id === 1)).toEqual([])
+          expect(resolvedOf(1)).toEqual([])
+          expect(handled.some(({ partition: id }) => id === 0)).toBe(true)
+        }
+      )
+
+      it.each([
+        ['a batch with records', [4, 5]],
+        ['a batch whose records are all below the fetch offset', [3]],
+      ])(
+        '%s: a start_batch_process listener that ends the admission keeps it from the handler, nothing is resolved and end_batch_process still fires',
+        async (_name, offsets) => {
+          const eachMessage = jest.fn()
+          await start({ eachBatch: undefined, eachMessage })
+          const admission = { validatedAgainst: 5, admitted: true }
+          const events = []
+          instrumentationEmitter.addListener(START_BATCH_PROCESS, () => {
+            events.push('start')
+            admission.admitted = false
+          })
+          instrumentationEmitter.addListener(END_BATCH_PROCESS, () => events.push('end'))
+          const batch = new Batch(
+            topicName,
+            '4',
+            {
+              partition: 1,
+              highWatermark: 100,
+              messages: offsets.map((offset) => ({ offset: String(offset), key: 'k', value: 'v' })),
+            },
+            admission
+          )
+
+          await runner.handleBatch(batch)
+
+          expect(eachMessage).not.toHaveBeenCalled()
+          expect(resolvedOf(1)).toEqual([])
+          expect(events).toEqual(['start', 'end'])
+        }
+      )
+
+      it('eachMessage stops after the message during which the admission lapsed', async () => {
+        const admission = { validatedAgainst: 5, admitted: true }
+        const eachMessage = jest.fn(async ({ message }) => {
+          handled.push({ partition: 0, offset: message.offset })
+          if (message.offset === '4') admission.admitted = false
+        })
+        await start({ eachBatch: undefined, eachMessage })
+
+        await runner.handleBatch(admittedBatchOf(admission, 0, [4, 5, 6]))
+
+        expect(handled.map(({ offset }) => offset)).toEqual(['4'])
+        expect(resolvedOf(0)).toEqual(['4'])
+      })
+
+      it('a batch whose admission still holds is delivered in full', async () => {
+        const eachMessage = jest.fn(async ({ message }) => {
+          handled.push({ partition: 0, offset: message.offset })
+        })
+        await start({ eachBatch: undefined, eachMessage })
+
+        await runner.handleBatch(
+          admittedBatchOf({ validatedAgainst: 5, admitted: true }, 0, [4, 5])
+        )
+
+        expect(handled.map(({ offset }) => offset)).toEqual(['4', '5'])
+        expect(resolvedOf(0)).toEqual(['4', '5'])
+      })
+    })
   })
 
   describe('a compacted batch that decoding left without records to deliver', () => {

@@ -13,6 +13,7 @@ const {
   KafkaJSRebalanceListenerError,
   KafkaJSRebalanceNotConvergedError,
 } = require('../errors')
+const Batch = require('./batch')
 const handlerContext = require('./handlerContext')
 const RebalanceHooks = require('./rebalanceHooks')
 
@@ -53,6 +54,20 @@ const { COOPERATIVE, ConsumerOperation, isCallDeadline } = require('./groupProto
 const NOT_COORDINATOR = 16
 
 const isSameOffset = (offsetA, offsetB) => Long.fromValue(offsetA).equals(Long.fromValue(offsetB))
+
+/** The admission of a batch built outside a fetch, which never lapses. */
+const ALWAYS_ADMITTED = Object.freeze({ admitted: true })
+
+/**
+ * The admission of a batch, read live at each delivery check: the position validation entry its
+ * Fetch was built under (`Batch.admissionOf`). Its `admitted` field turns false for good when the
+ * partition's leader or leader epoch changes, a leader moves away and back, or the position is
+ * validated again (`ConsumerGroup#admissionEntry`).
+ * @param {import('./batch')} batch
+ * @returns {{admitted: boolean}}
+ */
+const admissionOf = (batch) => Batch.admissionOf(batch) ?? ALWAYS_ADMITTED
+
 const CONSUMING_START = 'consuming-start'
 const CONSUMING_STOP = 'consuming-stop'
 const HANDLERS_IDLE = 'handlers-idle'
@@ -1868,16 +1883,20 @@ module.exports = class Runner extends EventEmitter {
   async processEachMessage(batch, identity, captureDelivery) {
     const { topic, partition } = batch
     const authority = this.resolutionAuthority(batch)
+    const admission = admissionOf(batch)
 
     const pause = () => {
       this.consumerGroup.pause([{ topic, partitions: [partition] }])
       return () => this.consumerGroup.resume([{ topic, partitions: [partition] }])
     }
     for (const message of batch.messages) {
+      // A lapsed admission stops delivery only: the offsets already resolved stay resolved, and the
+      // rest is fetched again once the position is validated at the new leader epoch.
       if (
         !this.running ||
         this.consumerGroup.hasSeekOffset({ topic, partition }) ||
-        this.isBatchStale(batch)
+        this.isBatchStale(batch) ||
+        !admission.admitted
       ) {
         break
       }
@@ -2439,6 +2458,21 @@ module.exports = class Runner extends EventEmitter {
       return
     }
 
+    // Likewise a batch fetched under a position validation that ended while it waited: its
+    // partition's leader or leader epoch changed, or its position was validated again. The next
+    // round validates the position at the cached epoch and fetches it again from there.
+    const admission = admissionOf(batch)
+    if (!admission.admitted) {
+      this.logger.debug('Dropping a queued batch whose fetch admission lapsed', {
+        groupId: this.consumerGroup.groupId,
+        memberId: this.consumerGroup.memberId,
+        topic: batch.topic,
+        partition: batch.partition,
+      })
+
+      return
+    }
+
     /** @param {import('./batch')} batch */
     const onBatch = async (batch) => {
       const startBatchProcess = Date.now()
@@ -2492,9 +2526,10 @@ module.exports = class Runner extends EventEmitter {
       if (batch.isEmptyDueToFiltering()) {
         this.instrumentationEmitter.emit(START_BATCH_PROCESS, payload)
 
-        // A START_BATCH_PROCESS listener can pause the partition: nothing is resolved, and
-        // END_BATCH_PROCESS still pairs with START.
-        if (this.#paused(batch)) {
+        // A START_BATCH_PROCESS listener can pause the partition or cause a routing change that
+        // ends the batch's admission: nothing is resolved, and END_BATCH_PROCESS still pairs with
+        // START.
+        if (this.#paused(batch) || !admission.admitted) {
           this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
             ...payload,
             duration: Date.now() - startBatchProcess,
@@ -2533,12 +2568,18 @@ module.exports = class Runner extends EventEmitter {
         groupId: this.consumerGroup.groupId,
         runIdentity: this.consumerGroup.runIdentity,
       }
-      // A START_BATCH_PROCESS listener can seek or pause the partition: such a batch is not handed
-      // over, and END_BATCH_PROCESS still pairs with START.
+      // A START_BATCH_PROCESS listener can seek or pause the partition, or cause a routing change
+      // that ends the batch's admission: such a batch is not handed over, and END_BATCH_PROCESS
+      // still pairs with START.
       if (this.isSuperseded(batch)) {
         this.logger.debug('Not handing over a batch a seek superseded', { topic, partition })
       } else if (this.#paused(batch)) {
         this.logger.debug('Not handing over a batch of a partition a listener paused', {
+          topic,
+          partition,
+        })
+      } else if (!admission.admitted) {
+        this.logger.debug('Not handing over a batch whose fetch admission lapsed', {
           topic,
           partition,
         })

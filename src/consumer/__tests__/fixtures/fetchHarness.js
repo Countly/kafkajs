@@ -1720,6 +1720,7 @@ const createFetchGroup = async ({
   const cluster = withCoordinatorLeases({
     metadataCache,
     onRoutingChange: (handler) => metadataCache.onRoutingChange(handler),
+    onPartitionRouted: (handler) => metadataCache.onPartitionRouted(handler),
     refreshMetadataIfNecessary: async () => {},
     refreshMetadata: jest.fn(async () => {}),
     findBroker: async (args) => {
@@ -1780,10 +1781,10 @@ const createFetchGroup = async ({
         if (!reachable(leaderId)) continue
         const topicId = topicIds.get(topic) ?? null
         const cached = metadataCache.hintTarget(topic, partition, topicId, hintEpoch)
-        if (cached) moved.push({ cached, partition, leaderId, hintEpoch })
+        if (cached) moved.push({ topic, cached, partition, leaderId, hintEpoch })
       }
-      for (const { cached, partition, leaderId, hintEpoch } of moved) {
-        metadataCache.writeLeader(cached, leaderId, hintEpoch)
+      for (const { topic, cached, partition, leaderId, hintEpoch } of moved) {
+        metadataCache.writeLeader(topic, partition, cached, leaderId, hintEpoch)
         if (liveRouting) leaders.set(partition, leaderId)
         else if (leaderHintMovesTo != null) leaders.set(partition, leaderHintMovesTo)
       }

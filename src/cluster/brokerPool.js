@@ -785,7 +785,7 @@ module.exports = class BrokerPool {
         endpoint === undefined
           ? this.topology.brokers[leaderId] !== undefined
           : unchanged || this.topology.holds(endpoint)
-      if (routable) accepted.push({ cached, leaderId, leaderEpoch, endpoint })
+      if (routable) accepted.push({ topic, partition, cached, leaderId, leaderEpoch, endpoint })
     }
     if (accepted.length === 0) return 0
 
@@ -797,8 +797,8 @@ module.exports = class BrokerPool {
       advertised ||= hinted.changed
       if (hinted.replaced) retired.push(hinted.replaced)
     }
-    for (const { cached, leaderId, leaderEpoch } of accepted) {
-      this.metadataCache.writeLeader(cached, leaderId, leaderEpoch)
+    for (const { topic, partition, cached, leaderId, leaderEpoch } of accepted) {
+      this.metadataCache.writeLeader(topic, partition, cached, leaderId, leaderEpoch)
     }
     for (const id of this.topology.hintOnly) {
       if (this.metadataCache.leads(Number(id))) continue

@@ -504,4 +504,99 @@ describe('Consumer > PositionValidator', () => {
       expect(validator.validatedAgainst(TOPIC, 0)).toBe(5)
     })
   })
+
+  describe('admission', () => {
+    it('an entry admits from markValidated until it is replaced or dropped, and a pending one never does', () => {
+      const validator = create()
+      validator.markValidated(TOPIC, 0, 5)
+      const first = validator.entryOf(TOPIC, 0)
+      expect(first.admitted).toBe(true)
+
+      validator.markValidated(TOPIC, 0, 5)
+      const second = validator.entryOf(TOPIC, 0)
+      expect([first.admitted, second.admitted]).toEqual([false, true])
+
+      validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 6 })
+      const pending = validator.entryOf(TOPIC, 0)
+      expect([second.admitted, pending.admitted]).toEqual([false, false])
+
+      validator.release([{ topic: TOPIC, partition: 0, entry: pending }])
+      expect(validator.entryOf(TOPIC, 0)).toBeUndefined()
+    })
+
+    it.each([
+      ['forgetTopic', (validator) => validator.forgetTopic(TOPIC, [0])],
+      [
+        'forgetPartitions',
+        (validator) => validator.forgetPartitions([{ topic: TOPIC, partitions: [0] }]),
+      ],
+      ['clear', (validator) => validator.clear()],
+    ])('%s ends the admission of the entry it drops', (_, drop) => {
+      const validator = create()
+      validator.markValidated(TOPIC, 0, 5)
+      const entry = validator.entryOf(TOPIC, 0)
+
+      drop(validator)
+
+      expect(entry.admitted).toBe(false)
+      expect(validator.entryOf(TOPIC, 0)).toBeUndefined()
+    })
+
+    it('revoke drops one partition, every partition of a topic, or everything, and each dropped entry stops admitting', () => {
+      const validator = create()
+      for (const [topic, partition] of [
+        [TOPIC, 0],
+        [TOPIC, 1],
+        [`${TOPIC}-other`, 0],
+      ]) {
+        validator.markValidated(topic, partition, 5)
+      }
+      const [a, b, c] = [
+        validator.entryOf(TOPIC, 0),
+        validator.entryOf(TOPIC, 1),
+        validator.entryOf(`${TOPIC}-other`, 0),
+      ]
+
+      validator.revoke(TOPIC, 0)
+      expect([a.admitted, b.admitted, c.admitted]).toEqual([false, true, true])
+      expect(validator.entryOf(TOPIC, 0)).toBeUndefined()
+
+      validator.revoke(TOPIC)
+      expect([b.admitted, c.admitted]).toEqual([false, true])
+
+      validator.revoke()
+      expect(c.admitted).toBe(false)
+      expect(validator.entryOf(`${TOPIC}-other`, 0)).toBeUndefined()
+    })
+
+    it('is examined again at the same epoch once revoke() dropped the entry', () => {
+      const validator = create()
+      validator.markValidated(TOPIC, 0, 5)
+      expect(validator.needsValidation(TOPIC, 0, 5)).toBe(false)
+
+      validator.revoke(TOPIC, 0)
+
+      expect(validator.needsValidation(TOPIC, 0, 5)).toBe(true)
+      expect(
+        validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 5 }).action
+      ).toEqual('awaiting')
+    })
+
+    it('isAwaitingWith holds only for the pending entry it was given, while it is still the entry', () => {
+      const validator = create()
+      validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 5 })
+      const first = validator.entryOf(TOPIC, 0)
+      expect(validator.isAwaitingWith(TOPIC, 0, first)).toBe(true)
+
+      validator.revoke(TOPIC, 0)
+      validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 5 })
+      const second = validator.entryOf(TOPIC, 0)
+      expect(validator.isAwaitingWith(TOPIC, 0, first)).toBe(false)
+      expect(validator.isAwaitingWith(TOPIC, 0, second)).toBe(true)
+
+      validator.markValidated(TOPIC, 0, 5)
+      expect(validator.isAwaitingWith(TOPIC, 0, second)).toBe(false)
+      expect(validator.isAwaitingWith(TOPIC, 0, validator.entryOf(TOPIC, 0))).toBe(false)
+    })
+  })
 })

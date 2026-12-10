@@ -495,6 +495,8 @@ module.exports = class ConsumerGroup {
 
     /** @type {PositionValidator} */
     this.positionValidator = new PositionValidator({ logger: this.logger })
+    /** @type {(() => void)|null} ends the partition routing subscription `watchRouting` made */
+    this.unwatchRouting = null
 
     /**
      * Brokers already logged as unable to serve position validation, so the notice is one per
@@ -798,6 +800,55 @@ module.exports = class ConsumerGroup {
     if (unsubscribe) run.fence.register(unsubscribe)
     run.fence.register(this.operations.onRelease(() => run.wake()))
     return run
+  }
+
+  /**
+   * Subscribes the current run to the routing of single partitions (`Cluster#onPartitionRouted`)
+   * before its first position validation entry is recorded. From then on each change the metadata
+   * cache accepts for a partition (another leader or leader epoch, the partition learned or
+   * forgotten) revokes that partition's validation entry at once (`PositionValidator#revoke`), so
+   * data fetched under it stops being admitted before any routing listener runs. This is how an
+   * admission ends on a routing change.
+   *
+   * The subscription belongs to the run: it ends when the run's fence closes, and every entry is
+   * revoked with it, because a change made while nothing listened would go unseen. The next run
+   * subscribes again at its first validation.
+   * @private
+   * @returns {boolean} whether the run is watched; false once its fence closed
+   * @throws {TypeError} when the cluster has no `onPartitionRouted`
+   */
+  watchRouting() {
+    const run = this.idleWait
+    if (run.fence.closed) return false
+    if (this.unwatchRouting !== null) return true
+    const unsubscribe = this.cluster.onPartitionRouted((topic, partition) =>
+      this.positionValidator.revoke(topic, partition)
+    )
+    const unwatch = () => {
+      unsubscribe()
+      if (this.unwatchRouting === unwatch) this.unwatchRouting = null
+      this.positionValidator.revoke()
+    }
+    this.unwatchRouting = unwatch
+    run.fence.register(unwatch)
+    return true
+  }
+
+  /**
+   * The one rule for fetched data: a partition may be fetched, and its answer used, only under a
+   * position validation entry that still admits (`PositionValidator`), one recorded as validated
+   * against the cached leader epoch and not replaced or dropped since. A new leader or leader
+   * epoch, a leader that moved away and back, and a validation redone at the same epoch all end
+   * it (`watchRouting`). The entry is the admission identity: a request entry and its batch carry
+   * it, the request asks at its `validatedAgainst` epoch, and every later check reads only its
+   * `admitted` field.
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {{validatedAgainst: number, admitted: boolean}|undefined} the admitting entry
+   */
+  admissionEntry(topic, partition) {
+    const entry = this.positionValidator.entryOf(topic, partition)
+    return entry !== undefined && entry.admitted === true ? entry : undefined
   }
 
   /**
@@ -3448,10 +3499,13 @@ module.exports = class ConsumerGroup {
    * (`OffsetManager#clearOffsets`), and a concurrent round would otherwise fetch from an offset
    * that is being rebuilt - see https://github.com/tulios/kafkajs/pull/570 for the concurrency
    * that exposed it and https://github.com/tulios/kafkajs/pull/578 for the filter. A paused
-   * partition is left out, and so is one whose position another fetcher is validating: its
+   * partition is left out, and so is one that `admissionEntry` does not admit: one being
+   * validated, or one whose leader or leader epoch moved after this round validated it. Its
    * position is the thing being checked, so fetching from it would read from an offset this
-   * client is not yet sure still exists. A halted partition is left out until its halt is cleared;
-   * the check is skipped while nothing is halted, which is the steady state.
+   * client is not yet sure still exists; the next round validates it first. Each entry asks at the
+   * epoch its admission was validated against and carries that admission (`admittedUnder`). A
+   * halted partition is left out until its halt is cleared; the check is skipped while nothing is
+   * halted, which is the steady state.
    *
    * Pause and hold state is checked per requested partition, so the cost follows the node's
    * partitions, not the whole assignment.
@@ -3459,8 +3513,9 @@ module.exports = class ConsumerGroup {
    * @private
    * @param {import("../../types").TopicPartitions[]} topicPartitions the node-filtered assignment
    * @returns {{topic: string, partitions: {partition: number, fetchOffset: string,
-   *   currentLeaderEpoch: number, maxBytes: number}[]}[]} one entry per topic with something to
-   *   fetch; a topic whose partitions were all filtered out is absent
+   *   currentLeaderEpoch: number, maxBytes: number, admittedUnder: {admitted: boolean}}[]}[]} one
+   *   entry per topic with something to fetch; a topic whose partitions were all filtered out is
+   *   absent
    */
   buildFetchRequests(topicPartitions) {
     const manager = this.offsetManager
@@ -3473,11 +3528,16 @@ module.exports = class ConsumerGroup {
         partitions: partitions.reduce((requests, partition) => {
           const baseline = manager.heldOffsetAt(topic, partition)
           if (
-            baseline != null &&
-            state.isAssigned(topic, partition) &&
-            !state.isPaused(topic, partition) &&
-            !state.isHeld(topic, partition) &&
-            !this.positionValidator.isAwaiting(topic, partition) &&
+            baseline == null ||
+            !state.isAssigned(topic, partition) ||
+            state.isPaused(topic, partition) ||
+            state.isHeld(topic, partition)
+          ) {
+            return requests
+          }
+          const admittedUnder = this.admissionEntry(topic, partition)
+          if (
+            admittedUnder !== undefined &&
             (this.haltedPartitions.size === 0 ||
               !this.haltedPartitions.has(`${topic}|${partition}`)) &&
             !(this.hasSeekGates() && this.isSeekGated(topic, partition))
@@ -3485,8 +3545,9 @@ module.exports = class ConsumerGroup {
             requests.push({
               partition,
               fetchOffset: manager.nextOffset(topic, partition, baseline).toString(),
-              currentLeaderEpoch: this.cluster.leaderEpoch(topic, partition),
+              currentLeaderEpoch: admittedUnder.validatedAgainst,
               maxBytes: this.maxBytesPerPartition,
+              admittedUnder,
             })
           }
           return requests
@@ -3588,8 +3649,9 @@ module.exports = class ConsumerGroup {
    * @param {object} context this topic's state for the round
    * @param {string} context.topicName
    * @param {string} [context.topicId] the id the answer or the request keyed the topic with
-   * @param {Map<number, {fetchOffset: string}>} context.requestedPartitions this topic's request
-   *   entries by partition
+   * @param {Map<number, {fetchOffset: string, admittedUnder: {admitted: boolean}}>}
+   *   [context.requestedPartitions] this topic's request entries by partition, absent when the
+   *   request did not carry the topic
    * @param {object} context.preferredReadReplicas this topic's preferred-replica map, written here
    * @param {boolean} context.hintsMoved whether the answer's publication moved every partition it
    *   carried a leader hint for (KIP-951)
@@ -3621,18 +3683,29 @@ module.exports = class ConsumerGroup {
       context.fence?.check()
     }
 
-    // An answer for a position the partition has left (another node's answer came first, or a
-    // reset cleared the offset) is not used at all: not delivered, not recovered from.
+    // A row is used only under the request entry it answers, before any of its effects: a row the
+    // request did not carry, an answer for a position the partition has left (another node's
+    // answer came first, or a reset cleared the offset), and an answer whose admission ended (its
+    // leader or leader epoch moved, or the partition was validated again since the request was
+    // built) are not delivered and not recovered from. Their leader hints were already published
+    // with the whole answer.
     const requested = requestedPartitions?.get(partition)
-    if (
-      requested !== undefined &&
+    let dropped = null
+    if (requested === undefined) {
+      dropped = 'unrequested'
+    } else if (
       typeof this.offsetManager?.positionOf === 'function' &&
       this.offsetManager.positionOf(topicName, partition) !== String(requested.fetchOffset)
     ) {
+      dropped = 'moved'
+    } else if (!requested.admittedUnder.admitted) {
+      dropped = 'validation'
+    }
+    if (dropped !== null) {
       this.logger.debug('Dropping fetched partition', {
         topic: topicName,
         partition,
-        reason: 'moved',
+        reason: dropped,
       })
       return false
     }
@@ -3650,9 +3723,8 @@ module.exports = class ConsumerGroup {
       if (action === 'offset-out-of-range') {
         // The existing recovery, for this partition only: drop the preferred replica if one is
         // set, otherwise reset per the topic's own fromBeginning.
-        const requested = requestedPartitions.get(partition)
         await this.recoverFromOffsetOutOfRange(
-          { topic: topicName, partition, offset: requested && String(requested.fetchOffset) },
+          { topic: topicName, partition, offset: String(requested.fetchOffset) },
           context.fence,
           this.fetchedResetContext(context.prepared, context.requestClock, context.topicId)
         )
@@ -3741,9 +3813,9 @@ module.exports = class ConsumerGroup {
       this.deferredPartitions.delete(`${topicName}|${partition}`)
     }
 
-    const partitionRequestData = requestedPartitions.get(partition)
-
-    batches.push(new Batch(topicName, partitionRequestData.fetchOffset, partitionData))
+    batches.push(
+      new Batch(topicName, requested.fetchOffset, partitionData, requested.admittedUnder)
+    )
     if (halted) this.reportHalt(topicName, partition, corruption)
     return false
   }
@@ -4619,6 +4691,9 @@ module.exports = class ConsumerGroup {
             continue
           }
 
+          // Before the first entry is recorded, so every admission is revocable. A retired run
+          // records nothing: no change would reach what it recorded.
+          if (!this.watchRouting()) return
           const trackedEpoch = manager.lastConsumedEpoch(topic, partition)
           // No early return while validation is disabled: `request()` still answers 'validated'
           // rather than 'unchanged' for a partition whose leader epoch moved, and the
@@ -4678,11 +4753,7 @@ module.exports = class ConsumerGroup {
       if (preparation?.guard()) {
         this.positionValidator.release(awaiting || [])
       } else {
-        for (const { topic, partition, currentLeaderEpoch, generation } of awaiting || []) {
-          if (this.positionValidator.isAwaiting(topic, partition)) {
-            this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
-          }
-        }
+        for (const attempt of awaiting || []) this.settleUnanswered(attempt.topic, attempt)
       }
     }
   }
@@ -4821,19 +4892,13 @@ module.exports = class ConsumerGroup {
       })
 
       for (const { topic, entries } of pending) {
-        for (const { partition, currentLeaderEpoch, generation } of entries) {
-          if (!this.positionValidator.isAwaiting(topic, partition)) {
-            continue
-          }
-
+        for (const attempt of entries) {
           // The epoch is cleared and the offset left alone: the partition is fetched from where it
           // is, unvalidated, and validates again once it consumes a record. Both only happen when
-          // the mark applied - on a stale generation this round's exhaustion says nothing about
-          // the partition the current assignment holds.
-          if (
-            this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
-          ) {
-            this.offsetManager.forgetConsumedEpoch(topic, partition)
+          // the mark applied - on a stale generation, or for an attempt a routing change or
+          // another attempt replaced, this round's exhaustion says nothing about the partition.
+          if (this.settleUnanswered(topic, attempt)) {
+            this.offsetManager.forgetConsumedEpoch(topic, attempt.partition)
           }
         }
       }
@@ -4874,6 +4939,12 @@ module.exports = class ConsumerGroup {
         const reply = replies.get(`${topic}|${entry.partition}`)
 
         if (!reply) {
+          continue
+        }
+
+        // An answer belongs to the attempt that asked it: once a routing change dropped the
+        // attempt's entry or another attempt replaced it, it applies nothing here.
+        if (this.positionValidator.entryOf(topic, entry.partition) !== entry.entry) {
           continue
         }
 
@@ -4968,10 +5039,8 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Moves every partition of these entries on without a reply, leaving their tracked epochs alone.
-   *
-   * Each entry is marked under the generation it was requested with, so an entry belonging to a
-   * previous assignment is a no-op rather than a claim about the current one.
+   * Moves every partition of these entries on without a reply, leaving their tracked epochs alone
+   * (`settleUnanswered`).
    *
    * @private
    * @param {{topic: string, entries: object[]}[]} topics
@@ -4979,10 +5048,27 @@ module.exports = class ConsumerGroup {
    */
   markAllValidated(topics) {
     for (const { topic, entries } of topics) {
-      for (const { partition, currentLeaderEpoch, generation } of entries) {
-        this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
-      }
+      for (const attempt of entries) this.settleUnanswered(topic, attempt)
     }
+  }
+
+  /**
+   * Records a validation attempt that got no usable answer as validated against the epoch it
+   * asked under, while its own entry still awaits it (`PositionValidator#isAwaitingWith`) and its
+   * generation is current. An attempt whose entry a routing change dropped, or another attempt
+   * replaced, records nothing: the partition is checked again from where it stands. An attempt
+   * captured without an entry (a caller with no validator state) is marked as before.
+   * @private
+   * @param {string} topic
+   * @param {{partition: number, currentLeaderEpoch: number, generation: number, entry?: object}}
+   *   attempt one entry of the round's awaiting list (`validatePositions`)
+   * @returns {boolean} whether it was recorded as validated
+   */
+  settleUnanswered(topic, { partition, currentLeaderEpoch, generation, entry }) {
+    if (entry !== undefined && !this.positionValidator.isAwaitingWith(topic, partition, entry)) {
+      return false
+    }
+    return this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
   }
 
   /**

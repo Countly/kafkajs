@@ -1638,6 +1638,19 @@ module.exports = class Cluster {
   }
 
   /**
+   * Subscribes to the routing of single partitions (`MetadataCache#onPartitionRouted`): the handler
+   * runs synchronously at the write, before the routing listeners of the same change, each time the
+   * cache accepts another leader or leader epoch for a partition or learns it; with no partition
+   * for a whole topic and with no arguments for everything. Internal: the consumer ends a
+   * partition's fetch admission there.
+   * @param {(topic?: string, partition?: number) => void} handler must only record
+   * @returns {() => void} idempotent unsubscribe
+   */
+  onPartitionRouted(handler) {
+    return this.metadataCache.onPartitionRouted(handler)
+  }
+
+  /**
    * Whether the broker table currently holds a node with this id. Used before trusting a leader
    * hint that carries no endpoint for the node it names.
    * @param {number|string} nodeId
