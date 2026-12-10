@@ -1,9 +1,12 @@
 const Cluster = require('../index')
 const createProducer = require('../../producer')
+const createConsumer = require('../../consumer')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { KafkaJSDeliveryTimeout } = require('../../errors')
-const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
+const { ScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
+const shareHarness = require('../../../testHelpers/shareHarness')
+const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
 
 const HOST = '127.0.0.1'
@@ -903,4 +906,428 @@ describe('Cluster > endpoint sources', () => {
       }
     }
   )
+})
+
+/**
+ * Polls with real timers until `condition` holds, then asserts it does.
+ * @param {() => boolean} condition
+ * @returns {Promise<void>}
+ */
+const waitFor = async (condition) => {
+  for (let waited = 0; waited < 5000 && !condition(); waited += 5) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  expect(condition()).toBe(true)
+}
+
+/** The id a recreated topic comes back with, in every family. */
+const RECREATED_ID = '33333333-3333-4333-8333-333333333333'
+
+/**
+ * One partition row of an answer: `leader` is its hint, `[leaderId, leaderEpoch]`, on a
+ * NOT_LEADER_OR_FOLLOWER failure; a row without one succeeds.
+ * @typedef {{ partition: number, leader?: [number, number] }} AnswerRow
+ */
+
+/**
+ * One API family of leader hints, driven end to end: a real `Cluster` and a real client over
+ * scripted brokers. Topic partitions 0 and 1 start led by `from` at epoch 5; `to` is the other
+ * leader the hints name, and every answer carries `to`'s endpoint as the table already holds it.
+ * @typedef {object} Family
+ * @property {boolean} duplicates whether an answer can name a partition twice
+ * @property {boolean} recreationPublishes whether an answer for a recreated topic is still
+ *   published (and refused): a request that named the topic by name or kept its name does; a
+ *   ShareFetch answer names only the old id, which the client no longer maps to a name
+ * @property {() => Promise<FamilyEnv>} ready
+ */
+
+/**
+ * @typedef {object} FamilyEnv
+ * @property {Cluster} cluster
+ * @property {string} topic
+ * @property {number} from
+ * @property {number} to
+ * @property {(key: 'old'|'new') => string} keyOf how the family's next request names the topic
+ * @property {(image: { leaderId: number, leaderEpoch: number, recreated?: boolean }) => void}
+ *   serve what the next Metadata answer says of the topic
+ * @property {(rows: AnswerRow[], interpose: () => Promise<void>) => Promise<void>} exchange sends
+ *   one request for partitions 0 and 1 to `from`, runs `interpose` while its answer is held, then
+ *   delivers `rows` and waits until the client has handled them
+ * @property {() => Promise<[number, string]>} next the node partition 0 goes to after the
+ *   answer, and the topic key its request carries
+ * @property {() => Promise<void>} close
+ */
+
+/** @type {Record<string, Family>} */
+const FAMILIES = {
+  'Produce v11': { duplicates: false, recreationPublishes: true, ready: () => producing(11) },
+  'Produce v13': { duplicates: false, recreationPublishes: true, ready: () => producing(13) },
+  'Fetch v18': { duplicates: true, recreationPublishes: true, ready: () => fetching() },
+  'ShareFetch v2': { duplicates: true, recreationPublishes: false, ready: () => sharing() },
+}
+
+/**
+ * A real `Cluster` over the scripted listeners with the image `[1:9092, 2:9093]`, answering
+ * Metadata with `state.image` and the topic as `state.topic` says.
+ * @param {object} options
+ * @param {string} options.name the topic
+ * @param {string} options.topicId its first id
+ * @param {object} [options.scripted] ScriptedCluster options
+ * @param {(scripted: ScriptedCluster) => void} [options.setup] scripts answers Metadata then
+ *   replaces
+ * @returns {{ scripted: ScriptedCluster, cluster: Cluster, state: object,
+ *   serve: FamilyEnv['serve'] }}
+ */
+const scriptedTopic = ({ name, topicId, scripted: options = {}, setup = () => {} }) => {
+  const scripted = new ScriptedCluster({ schedule: new Schedule(), nodes: LISTENERS, ...options })
+  const state = {
+    image: [row(1, 9092), row(2, 9093)],
+    topic: { name, topicId, leaderId: 1, leaderEpoch: 5 },
+  }
+  setup(scripted)
+  scripted.answer('Metadata', () => ({
+    brokers: state.image,
+    controllerId: 1,
+    topics: [topicRow(state.topic)],
+    errorCode: 0,
+  }))
+  const cluster = new Cluster({
+    brokers: [`${HOST}:9092`],
+    clientId: 'leader-hint-family',
+    socketFactory: scripted.socketFactory,
+    logger: newLogger(),
+    connectionTimeout: 5000,
+    authenticationTimeout: 5000,
+    requestTimeout: 5000,
+    enforceRequestTimeout: false,
+    metadataMaxAge: 300000,
+    allowAutoTopicCreation: false,
+    maxInFlightRequests: 5,
+    retry: RETRY,
+  })
+  const serve = ({ leaderId, leaderEpoch, recreated = false }) => {
+    state.topic = {
+      ...state.topic,
+      leaderId,
+      leaderEpoch,
+      ...(recreated && { topicId: RECREATED_ID }),
+    }
+  }
+  return { scripted, cluster, state, serve }
+}
+
+/**
+ * An idempotent producer whose brokers offer only Produce `version`: v11 names topics, v13 ids.
+ * @param {11|13} version
+ * @returns {Promise<FamilyEnv>}
+ */
+const producing = async (version) => {
+  const { scripted, cluster, state, serve } = scriptedTopic({
+    name: 'a',
+    topicId: TOPIC_A,
+    scripted: { advertise: { Produce: [version, version] } },
+  })
+  state.produce = {}
+  scripted.answer('InitProducerId', () => ({ producerId: '1000', producerEpoch: 0 }))
+  scripted.answer('Produce', answerProduce(state))
+  await cluster.connect()
+  await cluster.addTargetTopic('a')
+  const producer = createProducer({ cluster, logger: newLogger(), retry: RETRY })
+  await producer.connect()
+  return {
+    cluster,
+    topic: 'a',
+    from: 1,
+    to: 2,
+    keyOf: (key) => (version === 11 ? 'a' : key === 'old' ? TOPIC_A : RECREATED_ID),
+    serve,
+    exchange: async (rows, interpose) => {
+      const leaders = {}
+      for (const { partition, leader } of rows) {
+        if (leader) leaders[partition] = { leaderId: leader[0], leaderEpoch: leader[1] }
+      }
+      state.produce[1] = [{ leaders, nodeEndpoints: [row(2, 9093)] }]
+      const hold = scripted.holdReply({ api: 'Produce', node: 1 })
+      const sent = producer
+        .send({
+          topic: 'a',
+          messages: [
+            { partition: 0, value: 'x' },
+            { partition: 1, value: 'y' },
+          ],
+        })
+        .catch((error) => error)
+      await hold.executed()
+      await interpose()
+      hold.deliver()
+      expect(await sent).toHaveLength(2)
+    },
+    next: async () => {
+      const [node, , topics] = produceWrites(scripted)
+        .filter(([, , topics]) => topics.some(([, partitions]) => partitions.includes(0)))
+        .at(-1)
+      return [node, topics.find(([, partitions]) => partitions.includes(0))[0]]
+    },
+    close: async () => {
+      scripted.cancelReplyHolds()
+      await producer.disconnect().catch(() => {})
+      await cluster.disconnect({ drainTimeout: 0 }).catch(() => {})
+    },
+  }
+}
+
+/**
+ * A classic consumer of the fetch harness's topic, fetching without sessions, whose positions
+ * carry no leader epoch so no validation runs. Fetch answers a node's next entry of
+ * `state.fetch[node]` with its rows, and any other Fetch, after its wait, with nothing.
+ * @returns {Promise<FamilyEnv>}
+ */
+const fetching = async () => {
+  const fetches = {}
+  const { scripted, cluster, serve } = scriptedTopic({
+    name: TOPIC,
+    topicId: TOPIC_ID,
+    setup: (cluster) => groupScript(cluster, { partitions: 2, coordinator: 1 }),
+  })
+  scripted.answer('ListOffsets', ({ topics }) => ({
+    topics: topics.map(({ name, partitions }) => ({
+      name,
+      partitions: partitions.map(({ partitionIndex }) => ({
+        partitionIndex,
+        errorCode: 0,
+        timestamp: '-1',
+        offset: '0',
+        leaderEpoch: -1,
+      })),
+    })),
+  }))
+  scripted.answer('Fetch', async ({ maxWaitMs, topics }, { node }) => {
+    const { topicId = TOPIC_ID, partitions = [] } = topics[0] ?? {}
+    const rows = fetches[node]?.shift()
+    if (rows) {
+      return {
+        topicId,
+        nodeEndpoints: [row(2, 9093)],
+        partitions: rows.map(({ partition, leader }) => ({
+          partition,
+          errorCode: leader ? NOT_LEADER_OR_FOLLOWER : 0,
+          records: false,
+          ...(leader && { currentLeader: { leaderId: leader[0], leaderEpoch: leader[1] } }),
+        })),
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, maxWaitMs))
+    return {
+      topicId,
+      partitions: partitions.map(({ partition }) => ({ partition, errorCode: 0, records: false })),
+    }
+  })
+  const consumer = createConsumer({
+    cluster,
+    groupId: 'leader-hint-family',
+    maxWaitTimeInMs: 10,
+    logger: newLogger(),
+    retry: RETRY,
+  })
+  let mark = 0
+  const fetchesOfZero = () =>
+    scripted
+      .requests()
+      .slice(mark)
+      .filter(({ api }) => api === 'Fetch')
+      .flatMap(({ node, fields }) =>
+        fields.topics
+          .filter(({ partitions }) => partitions.some(({ partition }) => partition === 0))
+          .map(({ topicId }) => [node, topicId])
+      )
+  return {
+    cluster,
+    topic: TOPIC,
+    from: 1,
+    to: 2,
+    keyOf: (key) => (key === 'old' ? TOPIC_ID : RECREATED_ID),
+    serve,
+    exchange: async (rows, interpose) => {
+      fetches[1] = [rows]
+      const hold = scripted.holdReply({ api: 'Fetch', node: 1 })
+      await consumer.connect()
+      await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+      await consumer.run({ eachMessage: async () => {} })
+      await hold.executed()
+      await interpose()
+      mark = scripted.requests().length
+      hold.deliver()
+      await waitFor(() => fetchesOfZero().length > 0)
+    },
+    next: async () => fetchesOfZero()[0],
+    close: async () => {
+      scripted.cancelReplyHolds()
+      await consumer.disconnect().catch(() => {})
+      await cluster.disconnect({ drainTimeout: 0 }).catch(() => {})
+    },
+  }
+}
+
+/**
+ * A share node on node 0 of the share harness, with a real `Cluster` serving `topic-a` (id `A`),
+ * whose two partitions it acquires. Its moves are what a share run reroutes by.
+ * @returns {Promise<FamilyEnv>}
+ */
+const sharing = async () => {
+  const { A, fetchAnswer, part } = shareHarness
+  const h = await shareHarness.harness({ nodes: 3 })
+  const [n0] = h.members
+  n0.want = [
+    { topicId: A, partition: 0 },
+    { topicId: A, partition: 1 },
+  ]
+  const served = (topicId, leader, epoch) => ({
+    topicId,
+    partitions: [
+      { leader, epoch },
+      { leader, epoch },
+    ],
+  })
+  const real = await h.realCluster({ 'topic-a': served(A, 0, 5) })
+  return {
+    cluster: real.cluster,
+    topic: 'topic-a',
+    from: 0,
+    to: 2,
+    keyOf: (key) => (key === 'old' ? A : RECREATED_ID),
+    serve: ({ leaderId, leaderEpoch, recreated = false }) =>
+      real.table.set('topic-a', served(recreated ? RECREATED_ID : A, leaderId, leaderEpoch)),
+    exchange: async (rows, interpose) => {
+      const gate = h.hold({ api: 'ShareFetch' })
+      const round = n0.loop.poll().catch((error) => error)
+      await gate.arrived()
+      await interpose()
+      gate.release(
+        fetchAnswer(
+          rows.map(({ partition, leader }) =>
+            part({
+              partition,
+              code: leader ? NOT_LEADER_OR_FOLLOWER : 0,
+              ...(leader && { leader: { leaderId: leader[0], leaderEpoch: leader[1] } }),
+            })
+          ),
+          { nodeEndpoints: [{ nodeId: 2, host: 'node2', port: 9092, rack: null }] }
+        )
+      )
+      await round
+    },
+    // A share run sends partition 0 where the cache now leads it, under the topic's current id.
+    next: async () => [real.cluster.cachedLeader('topic-a', 0), real.cluster.topicId('topic-a')],
+    close: () => h.close(),
+  }
+}
+
+/**
+ * The cases each family runs: the rows of its answer, what an image interposed between the write
+ * and the answer says, the one note the answer's own publication gives (none when it moves
+ * nothing), and where partition 0 goes next.
+ */
+const MIXED = [
+  {
+    name: 'a newer epoch moves its partition in one note and the retry goes to the new leader',
+    rows: ({ to }) => [{ partition: 0, leader: [to, 6] }, { partition: 1 }],
+    note: ({ from, to }) => ({ p0: [to, 6], p1: [from, 5] }),
+    next: ({ to }) => [to, 'old'],
+  },
+  {
+    name: 'an image at the same epoch interposed before the answer refuses its hint',
+    interpose: ({ from }) => ({ leaderId: from, leaderEpoch: 6 }),
+    rows: ({ to }) => [{ partition: 0, leader: [to, 6] }, { partition: 1 }],
+    next: ({ from }) => [from, 'old'],
+  },
+  {
+    name: 'an image at a newer epoch interposed before the answer refuses its hint',
+    interpose: ({ from }) => ({ leaderId: from, leaderEpoch: 7 }),
+    rows: ({ to }) => [{ partition: 0, leader: [to, 6] }, { partition: 1 }],
+    next: ({ from }) => [from, 'old'],
+  },
+  {
+    name: 'a partition with no leader refreshes while its sibling moves in one note',
+    rows: ({ to }) => [
+      { partition: 0, leader: [-1, -1] },
+      { partition: 1, leader: [to, 6] },
+    ],
+    note: ({ from, to }) => ({ p0: [from, 5], p1: [to, 6] }),
+    next: ({ from }) => [from, 'old'],
+  },
+  {
+    name: 'a topic recreated before the answer refuses its hint and the retry uses the current id',
+    interpose: ({ from }) => ({ leaderId: from, leaderEpoch: 5, recreated: true }),
+    rows: ({ to }) => [{ partition: 0, leader: [to, 6] }, { partition: 1 }],
+    next: ({ from }) => [from, 'new'],
+  },
+  {
+    name: 'a partition named twice differently moves nothing',
+    duplicates: true,
+    rows: ({ to }) => [
+      { partition: 0, leader: [to, 6] },
+      { partition: 0, leader: [to, 7] },
+      { partition: 1 },
+    ],
+    next: ({ from }) => [from, 'old'],
+  },
+]
+
+describe('Cluster > Produce v11/v13, Fetch and ShareFetch admit a mixed response atomically', () => {
+  const envs = []
+
+  afterEach(async () => {
+    await Promise.all(envs.splice(0).map((env) => env.close()))
+  })
+
+  const CASES = Object.entries(FAMILIES).flatMap(([family, { duplicates }]) =>
+    MIXED.filter((mixed) => duplicates || !mixed.duplicates).map((mixed) => [
+      family,
+      mixed.name,
+      mixed,
+    ])
+  )
+
+  test.each(CASES)('%s: %s', async (family, _name, mixed) => {
+    const { ready, recreationPublishes } = FAMILIES[family]
+    const env = await ready()
+    envs.push(env)
+    const { cluster, topic } = env
+    const routing = () =>
+      ['p0', 'p1'].reduce(
+        (view, key, partition) => ({
+          ...view,
+          [key]: [
+            cluster.metadataCache.leader(topic, partition),
+            cluster.metadataCache.leaderEpoch(topic, partition),
+          ],
+        }),
+        {}
+      )
+    const notes = []
+    cluster.onRoutingChange(() => notes.push(routing()))
+    // The notes each publication gives while it runs: one commit tells the listeners once.
+    const publications = []
+    const publish = cluster.publishLeaderHints.bind(cluster)
+    jest.spyOn(cluster, 'publishLeaderHints').mockImplementation((...args) => {
+      const before = notes.length
+      const moved = publish(...args)
+      publications.push(notes.slice(before))
+      return moved
+    })
+
+    await env.exchange(mixed.rows(env), async () => {
+      if (!mixed.interpose) return
+      env.serve(mixed.interpose(env))
+      await cluster.refreshMetadata()
+    })
+
+    // The answer is judged once, by the identity of the request that carried it.
+    expect(publications).toHaveLength(
+      mixed.interpose?.(env).recreated && !recreationPublishes ? 0 : 1
+    )
+    expect(publications.flat()).toEqual(mixed.note ? [mixed.note(env)] : [])
+    const [node, key] = mixed.next(env)
+    expect(await env.next()).toEqual([node, env.keyOf(key)])
+  })
 })

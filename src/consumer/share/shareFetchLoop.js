@@ -66,6 +66,8 @@ const emptyDelivery = () => ({ records: [], deliveryCounts: new Uint16Array(0) }
  * @property {object|null} descriptor Frozen `{token, apiKey, epoch, topics, forgottenTopicsData}`.
  * @property {object|null} fields The wire fields.
  * @property {number|undefined} sentAt Monotonic time of the last guard check that saw a frame length.
+ * @property {import('../../cluster/brokerPool').HintWrite|null} write What a ShareFetch answer's
+ *   leader hints are judged against, captured at the physical write; null until then.
  * @property {Error|null} refused The last refusal the guard returned.
  * @property {boolean} stale True once a reset or disposal took the request over.
  * @property {(frameLength?: number) => Error|null} guard Original-authority pre-write check.
@@ -716,6 +718,7 @@ class ShareFetchLoop {
       descriptor: null,
       fields: null,
       sentAt: undefined,
+      write: null,
       refused: null,
       stale: false,
       binding: null,
@@ -956,7 +959,8 @@ class ShareFetchLoop {
    * the network request queue registers its cancellation there: retiring the node removes a
    * request that is still queued (throttled or behind the in-flight limit) with its timer. The
    * guard returns the original refusal and, when it sees a frame length, records the transmission
-   * time; it never supplies current tokens or changes the epoch or the model.
+   * time; it never supplies current tokens or changes the epoch or the model. A ShareFetch also
+   * captures, at its physical write, what its answer's leader hints are judged against.
    * @private
    * @param {Exchange} exchange The request.
    * @returns {Promise<object>} The decoded answer.
@@ -973,7 +977,12 @@ class ShareFetchLoop {
           ...(checkCrcs !== undefined && { checkCrcs }),
           ...(maxDecompressedBatchBytes !== undefined && { maxDecompressedBatchBytes }),
         },
-        { guard }
+        {
+          guard,
+          onWrite: () => {
+            exchange.write = this.cluster.hintWrite()
+          },
+        }
       )
     })
   }
@@ -1238,7 +1247,7 @@ class ShareFetchLoop {
         result.backoff = true
         if (action === 'fatal') fatal = fatal || error
         else if (action === 'move')
-          this.planMove(result, open, topic.topicId, partition, response, error)
+          this.planMove(result, exchange, topic.topicId, partition, response, error)
         else if (action === 'refresh') this.planRefresh(result, open, topic.topicId, index, error)
         else
           this.logger.error('Share fetch partition failed', {
@@ -1357,22 +1366,28 @@ class ShareFetchLoop {
 
   /**
    * A leader move: the old node's acquisitions of the partition are retired now, and the routing
-   * work (hint, refresh, notification) is left for the round.
+   * work (hints, refresh, notifications) is left for the round. Every move of one answer goes to
+   * the one relocation effect that answer schedules.
    * @private
    * @param {object} result The result being built.
-   * @param {symbol} open The request's open identity.
+   * @param {Exchange} exchange The request, for its open identity and its write.
    * @param {string} topicId Topic UUID.
    * @param {object} partition The decoded partition with its `currentLeader`.
    * @param {object} response The answer, for its node endpoints.
    * @param {Error} [cause] Original fetch failure retained by retired acquisitions.
    * @returns {void}
    */
-  planMove(result, open, topicId, partition, response, cause) {
+  planMove(result, exchange, topicId, partition, response, cause) {
     const index = partition.partitionIndex
     this.retireKey(keyOf(topicId, index), 'session-lost', cause)
-    const leader = partition.currentLeader
-    const fence = this.fenceFor(result, open)
-    result.effects.push(() => this.relocate(fence, topicId, index, leader, response.nodeEndpoints))
+    const move = { topicId, index, leader: partition.currentLeader }
+    if (result.moves) {
+      result.moves.push(move)
+      return
+    }
+    const moves = (result.moves = [move])
+    const fence = this.fenceFor(result, exchange.open)
+    result.effects.push(() => this.relocate(fence, moves, response.nodeEndpoints, exchange.write))
   }
 
   /**
@@ -1401,48 +1416,60 @@ class ShareFetchLoop {
   }
 
   /**
-   * Applies a usable leader hint, else refreshes metadata, then reports the move. The fence of
-   * the original open goes into the provider, so a reset that happens while it awaits keeps it
-   * from installing anything, and every await is followed by a check of that same fence.
+   * Publishes the leader hints of one answer's moves as one commit (KIP-951), refreshes metadata
+   * once when a move carried no usable hint or a hint was refused, then reports every move. The
+   * hints are judged against the attempt that carried the request: each topic id the answer named,
+   * which a topic recreated since no longer has, and the lifecycle and broker table at the write
+   * (see `Cluster#publishLeaderHints`). The fence of the original open guards the publication and
+   * the refresh, so a reset meanwhile installs nothing, and every await is followed by its check.
    * @private
    * @param {OpenFence} fence The original open's fence.
-   * @param {string} topicId Topic UUID.
-   * @param {number} index Partition index.
-   * @param {{leaderId: number, leaderEpoch: number}|undefined} leader The answer's hint.
+   * @param {Array<{topicId: string, index: number,
+   *   leader: {leaderId: number, leaderEpoch: number}|undefined}>} moves The answer's moves.
    * @param {object[]|undefined} nodeEndpoints The answer's endpoints.
+   * @param {import('../../cluster/brokerPool').HintWrite|null} write The request's write.
    * @returns {Promise<void>}
    * @throws {Error} The refusal of the open or of the node operation.
    */
-  async relocate(fence, topicId, index, leader, nodeEndpoints) {
-    const { cluster, operation } = this
-    const topic = cluster.topicName(topicId)
-    const known =
-      leader &&
-      leader.leaderId >= 0 &&
-      ((nodeEndpoints || []).some(({ nodeId }) => nodeId === leader.leaderId) ||
-        cluster.hasNode(leader.leaderId))
-    let applied = false
-    if (known) {
-      applied = await operation.wait(() =>
-        cluster.applyLeaderHint(
-          {
-            topic,
-            partition: index,
-            leaderId: leader.leaderId,
-            leaderEpoch: leader.leaderEpoch,
-            nodeEndpoints: nodeEndpoints?.length ? nodeEndpoints : undefined,
-          },
-          { fence }
-        )
-      )
-      fence.check()
+  async relocate(fence, moves, nodeEndpoints, write) {
+    const { cluster } = this
+    const hints = []
+    const topicIds = new Map()
+    let refresh = false
+    for (const move of moves) {
+      move.topic = cluster.topicName(move.topicId)
+      const { topic, topicId, index, leader } = move
+      if (topic === undefined || !leader || leader.leaderId < 0) refresh = true
+      else {
+        const { leaderId, leaderEpoch } = leader
+        hints.push({ topic, partition: index, leaderId, leaderEpoch })
+        topicIds.set(topic, topicId)
+      }
     }
-    if (!applied) {
+    if (hints.length) {
+      fence.check()
+      let moved = 0
+      try {
+        moved = cluster.publishLeaderHints({ hints, nodeEndpoints }, { write, topicIds, fence })
+      } catch (error) {
+        this.logger.debug('Best-effort leader hint publication failed', { error: error.message })
+      }
+      refresh ||= moved !== hints.length
+    }
+    if (refresh) {
       await this.refreshMetadata(fence)
       fence.check()
     }
-    const leaderId = cluster.cachedLeader(topic, index)
-    this.notify(this.onMove, { topic, topicId, partition: index, leaderId, reason: 'leader-moved' })
+    for (const { topic, topicId, index } of moves) {
+      const leaderId = cluster.cachedLeader(topic, index)
+      this.notify(this.onMove, {
+        topic,
+        topicId,
+        partition: index,
+        leaderId,
+        reason: 'leader-moved',
+      })
+    }
   }
 
   /**

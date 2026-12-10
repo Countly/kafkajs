@@ -105,7 +105,8 @@ const createGroup = async ({
     topicId: (topic) => topicIds[topic],
     leaderEpoch: (topic, partition) =>
       leaderEpochs[partition] === undefined ? -1 : leaderEpochs[partition],
-    hasNode: () => true,
+    hintWrite: () => ({ disconnects: 0, recoveries: 0, revision: 0 }),
+    publishLeaderHints: () => 0,
   }
 
   const topicConfigurations = {}

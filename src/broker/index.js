@@ -1235,6 +1235,8 @@ module.exports = class Broker {
    *   partitions removed from the session; a `topicId` is the one recorded when they were added
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   consumer's fetch round; an error it returns rejects this one request before it is written
+   * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   synchronously, at the physical write, after the final guard
    * @returns {Promise<object>} `{ responses: [{ topicName, partitions }] }` at every version. An
    *   id this request did not ask for (a broker bug) comes back as `topicName: null` with its
    *   `topicId` intact; deciding what to do about that belongs to the caller, which is why nothing
@@ -1265,6 +1267,7 @@ module.exports = class Broker {
     sessionEpoch = -1,
     forgottenTopics = [],
     guard,
+    [ON_WRITE]: onWrite,
   }) {
     this.throwIfRefused(guard)
     // Ids are what v13+ is keyed by, so a request without them cannot be sent above v12. A caller
@@ -1321,6 +1324,7 @@ module.exports = class Broker {
       maxDecompressedBatchBytes,
       expansionTurn,
     })
+    if (onWrite) built.onWrite = onWrite
 
     const response = await this[PRIVATE.SEND_REQUEST](built, guard)
 
@@ -1434,10 +1438,12 @@ module.exports = class Broker {
    *   bytes, and for each decoded part of the answer across its compressed batches.
    * @param {object} [options] Private send context, never serialized.
    * @param {(frameLength?: number) => Error|null} [options.guard] The caller's pre-write refusal.
+   * @param {() => void} [options.onWrite] Called once, synchronously, at the physical write, after
+   *   the final guard.
    * @returns {Promise<object>} The decoded response, with acquired ranges, hints and endpoints intact.
    * @throws {Error} The guard's refusal, an unsupported version, or an encoding or transport failure.
    */
-  async shareFetch(request, { guard } = {}) {
+  async shareFetch(request, { guard, onWrite } = {}) {
     this.throwIfRefused(guard)
     const { checkCrcs = true, maxDecompressedBatchBytes, ...fields } = request
     const build = this.lookupRequest(apiKeys.ShareFetch, requests.ShareFetch)
@@ -1445,6 +1451,7 @@ module.exports = class Broker {
     const response = built.response
     const decodeOptions = { checkCrcs, maxDecompressedBatchBytes }
     built.response = { ...response, decode: (bytes) => response.decode(bytes, decodeOptions) }
+    if (onWrite) built.onWrite = onWrite
     return await this[PRIVATE.SEND_REQUEST](built, guard)
   }
 

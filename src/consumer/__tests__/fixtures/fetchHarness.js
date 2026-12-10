@@ -1408,16 +1408,18 @@ const buildConsumerGroup = ({
  *
  * @param {object} [options]
  * @param {number[]} [options.partitions] the assigned partitions, all led by `NODE_ID` initially
- * @param {number[]} [options.knownNodes] node ids `cluster.hasNode` answers `true` for
+ * @param {number[]} [options.knownNodes] the node ids the stand-in cluster holds brokers for
  * @param {boolean} [options.checkCrcs]
  * @param {number} [options.maxDecompressedBatchBytes] the group's decompression bound
  * @param {number} [options.fetchMaxVersion] the highest Fetch version the fake broker advertises,
  *   which is the version the client then negotiates
- * @param {boolean} [options.applyLeaderHintResolves] what `cluster.applyLeaderHint` resolves to;
- *   `false` is how the cache rejects a hint that does not advance the partition's leader epoch
- * @param {number} [options.applyLeaderHintMovesLeaderTo] when set, an applied leader hint also
- *   rewrites the hinted partition's leader in the metadata the cluster answers with, so the next
- *   round's routing follows the hint the way it would against a real cluster
+ * @param {boolean} [options.acceptLeaderHints] whether `cluster.publishLeaderHints` moves the
+ *   hinted partitions, as `Cluster#publishLeaderHints` does: one whose leader it can reach (an
+ *   endpoint in the answer names it, or it is in `knownNodes`) and whose topic id and newer epoch
+ *   the metadata cache accepts; `false` refuses every hint
+ * @param {number} [options.leaderHintMovesTo] when set, a moved partition's leader becomes this
+ *   node in the metadata the cluster answers with, so the next round's routing follows the hint
+ *   the way it would against a real cluster
  * @param {boolean} [options.autoCommit] the group's and the offset manager's auto-commit setting
  * @param {object} [options.retry] the group's own retry options
  * @param {string} [options.position] the committed offset every partition starts from
@@ -1428,9 +1430,9 @@ const buildConsumerGroup = ({
  *   metadata cache starts at
  * @param {boolean} [options.liveRouting] when true, the metadata cache is the one routing source:
  *   `cluster.leaderEpoch`, `findLeaderForPartitions` and `findTopicPartitionMetadata` read it, so
- *   `installRouting` and an accepted leader hint move the leader and epoch the group sees;
- *   `cluster.applyLeaderHint` resolves to the cache's verdict (the two hint options are unused)
- *   and `cluster.forgetLeaderEpoch` forgets the epoch there. By default the epoch stays
+ *   `installRouting` and an accepted leader hint move the leader and epoch the group sees
+ *   (`leaderHintMovesTo` is unused) and `cluster.forgetLeaderEpoch` forgets
+ *   the epoch there. By default the epoch stays
  *   `leaderEpoch`, routing follows `leaders`, and the forget only records the call
  * @param {boolean} [options.validationBrokers] when true, `cluster.findBroker` answers each node
  *   id with its own fake broker and connection (node `NODE_ID` keeps the shared one), so each
@@ -1476,8 +1478,8 @@ const createFetchGroup = async ({
   checkCrcs = true,
   maxDecompressedBatchBytes,
   fetchMaxVersion = 18,
-  applyLeaderHintResolves = true,
-  applyLeaderHintMovesLeaderTo,
+  acceptLeaderHints = true,
+  leaderHintMovesTo,
   autoCommit = false,
   retry = { retries: 0 },
   position = '0',
@@ -1662,7 +1664,7 @@ const createFetchGroup = async ({
   )
   const findBrokerCalls = []
   // The production cache publishes every routing change to the group, so a spec moves a leader by
-  // installing metadata or applying a hint through it, as `Cluster` does. `leaders` is what the
+  // installing metadata or publishing a hint through it, as `Cluster` does. `leaders` is what the
   // next `installRouting` publishes; by default it is also the routing the stand-in cluster
   // answers with, and with `liveRouting` the cache's rows are, as in `Cluster`.
   const metadataCache = new MetadataCache({ logger: newLogger() })
@@ -1767,22 +1769,27 @@ const createFetchGroup = async ({
         ? (topic, partition) => metadataCache.forgetLeaderEpoch(topic, partition)
         : () => true
     ),
-    applyLeaderHint: jest.fn(async ({ topic, partition, leaderId, leaderEpoch: hintEpoch }) => {
-      if (liveRouting) {
-        const applied = metadataCache.applyLeaderHint(topic, partition, {
-          leaderId,
-          leaderEpoch: hintEpoch,
-        })
-        if (applied) leaders.set(partition, leaderId)
-        return applied
+    hintWrite: jest.fn(() => ({ disconnects: 0, recoveries: 0, revision: 0 })),
+    publishLeaderHints: jest.fn(({ hints, nodeEndpoints }, { write, topicIds, fence }) => {
+      if (write === null || fence?.closed || !acceptLeaderHints) return 0
+      const reachable = (leaderId) =>
+        knownNodes.includes(leaderId) ||
+        (nodeEndpoints ?? []).some(({ nodeId }) => nodeId === leaderId)
+      const moved = []
+      for (const { topic, partition, leaderId, leaderEpoch: hintEpoch } of hints) {
+        if (!reachable(leaderId)) continue
+        const topicId = topicIds.get(topic) ?? null
+        const cached = metadataCache.hintTarget(topic, partition, topicId, hintEpoch)
+        if (cached) moved.push({ cached, partition, leaderId, hintEpoch })
       }
-      if (applyLeaderHintResolves && applyLeaderHintMovesLeaderTo != null) {
-        leaders.set(partition, applyLeaderHintMovesLeaderTo)
+      for (const { cached, partition, leaderId, hintEpoch } of moved) {
+        metadataCache.writeLeader(cached, leaderId, hintEpoch)
+        if (liveRouting) leaders.set(partition, leaderId)
+        else if (leaderHintMovesTo != null) leaders.set(partition, leaderHintMovesTo)
       }
-      metadataCache.applyLeaderHint(topic, partition, { leaderId, leaderEpoch: hintEpoch })
-      return applyLeaderHintResolves
+      if (moved.length > 0) metadataCache.publishRoutingChange()
+      return moved.length
     }),
-    hasNode: jest.fn((nodeId) => knownNodes.includes(Number(nodeId))),
     getNodeIds: () => knownNodes,
     removeBroker: jest.fn(),
   })

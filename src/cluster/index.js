@@ -1738,14 +1738,15 @@ module.exports = class Cluster {
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
    * @param {object} answer
    * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} answer.hints
-   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [answer.nodeEndpoints]
+   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>|null} [answer.nodeEndpoints]
    * @param {object} request what the hinted request was written under
    * @param {import('./brokerPool').HintWrite|null} request.write captured at its write; null when
    *   it was never written, which publishes nothing
    * @param {Map<string, string|null>} request.topicIds each topic's id when the request was handed
    *   to the broker, null when unknown
-   * @param {import('../producer/generation')} [request.fence] the producer lifecycle of the
-   *   request; a closed one publishes nothing
+   * @param {{ closed: boolean }} [request.fence] the lifecycle of the caller that sent the request
+   *   (a producer's, a consumer's fetch authority, a share session's open); a closed one publishes
+   *   nothing
    * @returns {number} how many partitions moved
    */
   publishLeaderHints({ hints, nodeEndpoints }, { write, topicIds, fence }) {

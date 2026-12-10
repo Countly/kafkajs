@@ -104,6 +104,7 @@ const { EAGER } = require('./groupProtocol/interface')
 const describeThrown = require('../network/describeThrown')
 const { isConnectionLoss } = require('../network/connectionFailure')
 const dictionary = require('../utils/dictionary')
+const { ON_WRITE } = require('../broker/privateOptions')
 
 /** @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/common/protocol/Errors.java */
 const STALE_MEMBER_EPOCH = 'STALE_MEMBER_EPOCH'
@@ -146,6 +147,30 @@ const FETCH_SESSION_MIN_VERSION = 7
 
 /** The first Fetch version keyed by topic ID rather than name (KIP-516). */
 const FETCH_TOPIC_IDS_MIN_VERSION = 13
+
+/** The topic ids of a request that carried none; only ever read. */
+const EMPTY_TOPIC_IDS = new Map()
+
+/**
+ * The KIP-951 leader hints of one Fetch answer: one for each partition whose code asks for fresh
+ * metadata and that names a leader. A row the request did not name (`topicName` null) carries none.
+ * @param {{ topicName: string|null, partitions: object[] }[]} responses the decoded answer's topics
+ * @returns {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>|null}
+ *   null when the answer carries none, which is the common case and allocates nothing
+ */
+const fetchAnswerHints = (responses) => {
+  let hints = null
+  for (const { topicName, partitions } of responses) {
+    if (topicName == null) continue
+    for (const { partition, errorCode, currentLeader } of partitions) {
+      if (errorCode === 0 || currentLeader == null || currentLeader.leaderId < 0) continue
+      if (partitionFetchAction(errorCode) !== 'stale-metadata') continue
+      const { leaderId, leaderEpoch } = currentLeader
+      ;(hints ??= []).push({ topic: topicName, partition, leaderId, leaderEpoch })
+    }
+  }
+  return hints
+}
 
 /**
  * How many times one `seekOffsets()` call resolves offsets again after a resolution dropped an
@@ -3004,6 +3029,9 @@ module.exports = class ConsumerGroup {
       const expansionTurn =
         this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(requests)
 
+      // What the answer's leader hints are judged against: the topic ids the request was built
+      // with, and the client's lifecycle and broker table at the physical write.
+      let hintWrite = null
       let response
       try {
         response = await broker.fetch({
@@ -3022,6 +3050,9 @@ module.exports = class ConsumerGroup {
           sessionId: tracked?.wire.sessionId,
           sessionEpoch: tracked?.wire.sessionEpoch,
           forgottenTopics: tracked?.wire.forgottenTopics,
+          [ON_WRITE]: () => {
+            hintWrite = this.cluster.hintWrite()
+          },
         })
       } catch (error) {
         // A closed authority's failure may only reset the session whose epoch it left unknown:
@@ -3062,6 +3093,13 @@ module.exports = class ConsumerGroup {
         return []
       }
 
+      const hintsMoved = this.publishFetchHints(responses, nodeEndpoints, {
+        write: hintWrite,
+        topicIds: topicIds ?? EMPTY_TOPIC_IDS,
+        fence: authority,
+      })
+      authority.check()
+
       let needsRefresh = false
       const batches = []
       // Hoisted out of the per-partition loop: the response row below is the hot path, and its
@@ -3099,7 +3137,7 @@ module.exports = class ConsumerGroup {
           requestedPartitions:
             topicRequestData && indexFirstBy(topicRequestData.partitions, 'partition'),
           preferredReadReplicas,
-          nodeEndpoints,
+          hintsMoved,
           batches,
           debug,
           assignmentEpoch,
@@ -3553,7 +3591,8 @@ module.exports = class ConsumerGroup {
    * @param {Map<number, {fetchOffset: string}>} context.requestedPartitions this topic's request
    *   entries by partition
    * @param {object} context.preferredReadReplicas this topic's preferred-replica map, written here
-   * @param {object[]} [context.nodeEndpoints] the response's KIP-951 endpoints, if any
+   * @param {boolean} context.hintsMoved whether the answer's publication moved every partition it
+   *   carried a leader hint for (KIP-951)
    * @param {import('./batch')[]} context.batches the round's batches, appended to
    * @param {boolean} context.debug whether debug logging is on for this round
    * @param {number} context.assignmentEpoch the assignment the round began under
@@ -3568,8 +3607,7 @@ module.exports = class ConsumerGroup {
    * @throws {Error} the error an unclassified partition code maps to, or the fence's close error
    */
   async handleFetchedPartition(partitionData, context) {
-    const { topicName, requestedPartitions, preferredReadReplicas, nodeEndpoints, batches, debug } =
-      context
+    const { topicName, requestedPartitions, preferredReadReplicas, batches, debug } = context
     const { partition, errorCode, preferredReadReplica } = partitionData
 
     if (debug) {
@@ -3632,17 +3670,11 @@ module.exports = class ConsumerGroup {
         context.fence?.check()
         this.cluster.forgetLeaderEpoch(topicName, partition)
       } else if (action === 'stale-metadata') {
-        const applied = await this.applyFetchLeaderHint(
-          topicName,
-          partition,
-          partitionData.currentLeader,
-          nodeEndpoints,
-          context.fence
-        )
-
-        // A partition whose hint was usable already knows where to go next round; one whose hint
-        // was dropped, or that never carried one, needs the refresh.
-        return !applied
+        // The answer's hints were published before its partitions were handled. A partition whose
+        // hint moved it knows where to go next round; one without a hint, or in an answer some of
+        // whose hints were refused, asks for the refresh (one per round, whoever asks).
+        const { currentLeader } = partitionData
+        return !(context.hintsMoved && currentLeader != null && currentLeader.leaderId >= 0)
       }
 
       return false
@@ -4093,63 +4125,40 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Applies a leader hint a fetch response attached to a failing partition (KIP-951), so the next
-   * round routes to the new leader instead of waiting for a metadata refresh.
-   *
-   * A hint is only safe once the client can reach the node it names. It can, in one of two ways:
-   * the response carried an endpoint **for that leader**, which is applied before the cache write
-   * publishes the id, or the client already knows the node. Otherwise the write-through would
-   * publish a node id that has no broker behind it, the partition would be bucketed under a
-   * fetcher that does not exist, and it would stop being fetched with no error, no event and no
-   * log until the next metadata refresh. In that case the hint is dropped and the caller refreshes
-   * instead.
-   *
-   * Endpoints that name *other* nodes do not vouch for this leader - a response can move several
-   * partitions and omit the listener for one of them - but they are still forwarded, because they
-   * are the freshest addresses the client has for the nodes they do name.
-   *
-   * The membership test goes through `cluster.hasNode`, which owns the one place a node id crosses
-   * the string/number boundary: the broker map is keyed by string and a decoded leader id is a
-   * number.
-   *
+   * Publishes the leader hints of one Fetch answer (KIP-951) as one commit, before any of its
+   * partitions is handled, so the next round routes to the new leaders without a metadata refresh.
+   * The cluster judges them against the attempt that carried the request: the topic ids it was
+   * built with, and the lifecycle and broker table at its physical write. It moves a partition only
+   * when its leader can be reached, by an endpoint the answer gives for it or by a broker the
+   * table holds (see `Cluster#publishLeaderHints`). Best effort: a failure is logged and counts as
+   * a refused hint.
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
    * @private
-   * @param {string} topic
-   * @param {number} partition
-   * @param {{ leaderId: number, leaderEpoch: number }|null} currentLeader
+   * @param {{ topicName: string|null, partitions: object[] }[]} responses the decoded answer's topics
    * @param {{ nodeId: number, host: string, port: number, rack: string|null }[]} [nodeEndpoints]
-   *   absent below Fetch v16, empty on a v16+ response that carried no hint
-   * @param {import('../producer/generation')} [fence] the run that received the response: its
-   *   close stops the endpoint work and a late answer is neither installed nor published
-   * @returns {Promise<boolean>} true when the hint was applied and no refresh is needed for it
-   * @throws {Error} the fence's close error
+   *   absent below Fetch v16, empty on a v16+ answer that carried no endpoint
+   * @param {object} request what the request was written under
+   * @param {import('../cluster/brokerPool').HintWrite|null} request.write captured at its write
+   * @param {Map<string, string>} request.topicIds the topic ids it was built with
+   * @param {import('../producer/generation')} request.fence the fetch authority of the round
+   * @returns {boolean} whether every hint the answer carried moved its partition; true for none
    */
-  async applyFetchLeaderHint(topic, partition, currentLeader, nodeEndpoints, fence) {
-    if (currentLeader == null || currentLeader.leaderId === -1) {
-      return false
-    }
-
-    const { leaderId, leaderEpoch } = currentLeader
-    const endpoints =
-      Array.isArray(nodeEndpoints) && nodeEndpoints.length > 0 ? nodeEndpoints : undefined
-    const canReachLeader =
-      (endpoints != null && endpoints.some(({ nodeId }) => nodeId === leaderId)) ||
-      this.cluster.hasNode(leaderId)
-
-    if (!canReachLeader) {
-      this.logger.debug('Dropping a leader hint for an unknown node, refreshing metadata instead', {
+  publishFetchHints(responses, nodeEndpoints, { write, topicIds, fence }) {
+    const hints = fetchAnswerHints(responses)
+    if (hints === null) return true
+    try {
+      const moved = this.cluster.publishLeaderHints(
+        { hints, nodeEndpoints },
+        { write, topicIds, fence }
+      )
+      return moved === hints.length
+    } catch (error) {
+      this.logger.debug('Best-effort leader hint publication failed', {
         groupId: this.groupId,
-        topic,
-        partition,
-        leaderId,
+        error: describeThrown(error),
       })
       return false
     }
-
-    return await this.cluster.applyLeaderHint(
-      { topic, partition, leaderId, leaderEpoch, nodeEndpoints: endpoints },
-      ...boundTo(fence)
-    )
   }
 
   /**

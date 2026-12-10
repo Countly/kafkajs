@@ -1228,7 +1228,7 @@ describe('share node socket integration', () => {
       ])
     })
 
-    test('a session reset while the leader lookup awaits keeps the provider from installing routing', async () => {
+    test('a session reset while the refresh after a refused hint awaits reports no move', async () => {
       h = await harness({ nodes: 3 })
       const [n0] = h.members
       n0.want = [A0, A1]
@@ -1248,13 +1248,13 @@ describe('share node socket integration', () => {
         ],
       })
       h.script('ShareAcknowledge', [topError(122)])
-      const original = real.cluster.applyLeaderHint.bind(real.cluster)
+      const published = jest.spyOn(real.cluster, 'publishLeaderHints')
       const entered = deferred()
       const release = deferred()
-      jest.spyOn(real.cluster, 'applyLeaderHint').mockImplementationOnce(async (...args) => {
+      // Partition 2 is unknown to the cache, so its hint is refused and the answer refreshes.
+      jest.spyOn(real.cluster, 'refreshMetadata').mockImplementationOnce(async () => {
         entered.resolve()
         await release.promise
-        return original(...args)
       })
       const captured = {}
       n0.dispatch = async (rows) => {
@@ -1273,11 +1273,13 @@ describe('share node socket integration', () => {
         expect(await round).toMatchObject({
           value: { reset: false, closed: false, backoff: true },
         })
-        expect(real.cluster.cachedLeader('topic-a', 0)).toBe(0)
-        expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(5)
+        // The answer's one publication ran under the live open, before the reset.
+        expect(published).toHaveBeenCalledTimes(1)
+        expect(published.mock.results[0].value).toBe(1)
+        expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
+        expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(8)
         expect(n0.moves).toEqual([])
-        expect(real.refreshes()).toBe(0)
-        expect(real.cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
+        expect(real.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
         expect(n0.sleeps[0]).toBeGreaterThanOrEqual(50)
         await n0.loop.poll()
         const reopened = fetchFrames(h)[1]

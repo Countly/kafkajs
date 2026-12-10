@@ -7,6 +7,7 @@ const {
   FixtureTracker,
   NODE_ID,
   TOPIC,
+  TOPIC_ID,
   apiVersionsBody,
   createFakeBroker,
   createFetchGroup,
@@ -954,6 +955,18 @@ describe('Test harness > fake broker close', () => {
 })
 
 describe('Test harness > fetch group routing', () => {
+  /**
+   * Publishes one leader hint for partition 0 through the stand-in cluster, as one Fetch answer.
+   * @param {object} cluster the fetch harness's stand-in cluster
+   * @param {{ leaderId: number, leaderEpoch: number }} leader
+   * @returns {number} how many partitions moved
+   */
+  const publishHint = (cluster, leader) =>
+    cluster.publishLeaderHints(
+      { hints: [{ topic: TOPIC, partition: 0, ...leader }], nodeEndpoints: [] },
+      { write: cluster.hintWrite(), topicIds: new Map([[TOPIC, TOPIC_ID]]), fence: null }
+    )
+
   test('by default the group sees a constant leader epoch and a forget only records the call', async () => {
     const { cluster, installRouting } = await createFetchGroup({ knownNodes: [0, 1] })
 
@@ -975,7 +988,7 @@ describe('Test harness > fetch group routing', () => {
     expect(cluster.leaderEpoch(TOPIC, 0)).toBe(6)
     expect(cluster.cachedLeader(TOPIC, 0)).toBe(1)
 
-    await cluster.applyLeaderHint({ topic: TOPIC, partition: 0, leaderId: 0, leaderEpoch: 9 })
+    expect(publishHint(cluster, { leaderId: 0, leaderEpoch: 9 })).toBe(1)
     expect(cluster.leaderEpoch(TOPIC, 0)).toBe(9)
     expect(cluster.cachedLeader(TOPIC, 0)).toBe(0)
 
@@ -1006,9 +1019,7 @@ describe('Test harness > fetch group routing', () => {
     )
     expect(h.cluster.findLeaderForPartitions(TOPIC, [0])).toEqual({ 1: [0] })
 
-    await expect(
-      h.cluster.applyLeaderHint({ topic: TOPIC, partition: 0, leaderId: 0, leaderEpoch: 9 })
-    ).resolves.toBe(true)
+    expect(publishHint(h.cluster, { leaderId: 0, leaderEpoch: 9 })).toBe(1)
     expect(h.cluster.findLeaderForPartitions(TOPIC, [0])).toEqual({ 0: [0] })
     expect(h.cluster.findTopicPartitionMetadata(TOPIC)).toEqual([{ partitionId: 0, leader: 0 }])
 

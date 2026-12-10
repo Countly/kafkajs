@@ -94,9 +94,9 @@ const usableEndpoint = ({ nodeId, host, port }) =>
  * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [nodeEndpoints]
  * @returns {Map<string, object|null>}
  */
-const hintEndpoints = (nodeEndpoints = []) => {
+const hintEndpoints = (nodeEndpoints) => {
   const byId = new Map()
-  for (const endpoint of nodeEndpoints) {
+  for (const endpoint of nodeEndpoints ?? []) {
     if (!usableEndpoint(endpoint)) continue
     const id = String(endpoint.nodeId)
     const seen = byId.get(id)

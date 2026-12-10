@@ -2,7 +2,6 @@ const ConsumerGroup = require('../consumerGroup')
 const IdleWait = require('../idleWait')
 const Generation = require('../../producer/generation')
 const Runner = require('../runner')
-const Cluster = require('../../cluster')
 const createFetcher = require('../fetcher')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
@@ -10,11 +9,30 @@ const {
   createFetchGroup,
   fetchResponse,
   trackFixtures,
+  withheldAnswer,
   NODE_ID,
   TOPIC,
+  TOPIC_ID,
 } = require('./fixtures/fetchHarness')
 
 trackFixtures()
+
+/**
+ * Publishes partition 0's leader hint as a Fetch answer of the current run does.
+ * @param {object} g the fetch harness
+ * @param {{ leaderId: number, leaderEpoch: number }} currentLeader
+ * @returns {boolean} whether the hint moved the partition
+ */
+const publishHint = (g, currentLeader) =>
+  g.group.publishFetchHints(
+    [{ topicName: TOPIC, partitions: [{ partition: 0, errorCode: 6, currentLeader }] }],
+    undefined,
+    {
+      write: g.cluster.hintWrite(),
+      topicIds: new Map([[TOPIC, TOPIC_ID]]),
+      fence: g.group.authority,
+    }
+  )
 
 /** @returns {object} an idle group with no transport or offset work */
 const idleGroup = () => {
@@ -302,10 +320,7 @@ describe('idle wait on a real fetch round', () => {
 
   describe('routing that changes while positions are prepared', () => {
     const moves = [
-      [
-        'a leader hint',
-        (g) => g.group.applyFetchLeaderHint(TOPIC, 0, { leaderId: 1, leaderEpoch: 6 }, undefined),
-      ],
+      ['a leader hint', (g) => publishHint(g, { leaderId: 1, leaderEpoch: 6 })],
       ['a metadata refresh', (g) => g.installRouting({ 0: 1 })],
       [
         'a by-ID write-through',
@@ -342,7 +357,7 @@ describe('idle wait on a real fetch round', () => {
       h = await createFetchGroup({
         knownNodes: [0, 1],
         partitionLeaders: { 0: 0 },
-        applyLeaderHintMovesLeaderTo: 1,
+        leaderHintMovesTo: 1,
       })
       fakeTimers()
       h.group.maxWaitTime = 5000
@@ -371,33 +386,6 @@ describe('idle wait on a real fetch round', () => {
       }
     )
 
-    it('a hint whose reply is still held invalidates the destination at the cache mutation', async () => {
-      await destination()
-      const reply = gate()
-      h.cluster.applyLeaderHint = jest.fn(({ partition, leaderId, leaderEpoch }) => {
-        h.leaders.set(partition, leaderId)
-        h.metadataCache.applyLeaderHint(TOPIC, partition, { leaderId, leaderEpoch })
-        return reply.promise
-      })
-      const held = gate()
-      const events = instrument(h, {
-        before: { seek: (n) => (n === 1 ? held.promise : undefined) },
-      })
-      const pending = h.group.fetch(1)
-      await drain()
-      const hint = h.group.applyFetchLeaderHint(
-        TOPIC,
-        0,
-        { leaderId: 1, leaderEpoch: 6 },
-        undefined
-      )
-      held.release()
-      await finish(pending)
-      expectPreparedBeforeSend(events)
-      reply.release(true)
-      await expect(hint).resolves.toBe(true)
-    })
-
     it('a hint the cache rejects neither invalidates nor wakes the round', async () => {
       await destination()
       const held = gate()
@@ -407,7 +395,7 @@ describe('idle wait on a real fetch round', () => {
       const version = h.group.routingVersion
       const pending = h.group.fetch(1)
       await drain()
-      await h.group.applyFetchLeaderHint(TOPIC, 0, { leaderId: 1, leaderEpoch: 4 }, undefined)
+      expect(publishHint(h, { leaderId: 1, leaderEpoch: 4 })).toBe(false)
       held.release()
       await drain()
       expect(h.group.routingVersion).toBe(version)
@@ -527,11 +515,7 @@ describe('idle wait on a real fetch round', () => {
         expect(h.group.haltedPartitions.has(`${TOPIC}|1`)).toBe(false)
       },
     ],
-    [
-      'accepted leader hint',
-      () =>
-        h.group.applyFetchLeaderHint(TOPIC, 0, { leaderId: NODE_ID, leaderEpoch: 6 }, undefined),
-    ],
+    ['accepted leader hint', () => publishHint(h, { leaderId: NODE_ID, leaderEpoch: 6 })],
     ['stop', () => h.group.onStopRequested()],
   ]
 
@@ -563,7 +547,7 @@ describe('idle wait on a real fetch round', () => {
       const fetches = [startFetch(0), startFetch(1)]
       await settle()
       expect(jest.getTimerCount()).toBe(2)
-      await h.group.applyFetchLeaderHint(TOPIC, 0, { leaderId: NODE_ID, leaderEpoch: 4 }, undefined)
+      expect(publishHint(h, { leaderId: NODE_ID, leaderEpoch: 4 })).toBe(false)
       await settle()
       expect(jest.getTimerCount()).toBe(2)
       h.installRouting()
@@ -1443,53 +1427,28 @@ describe('terminal run cancellation of work started by a run', () => {
     return retired
   }
 
-  /** Routes `cluster.applyLeaderHint` through the production method over a held endpoint step. */
-  const holdEndpoints = (endpoints) => {
-    h.cluster.applyLeaderHint = jest.fn((hint, options) =>
-      Cluster.prototype.applyLeaderHint.call(
-        { metadataCache: h.metadataCache, brokerPool: { applyNodeEndpoints: () => endpoints() } },
-        hint,
-        options
-      )
-    )
-  }
-
   const staleWithHint = (partition, leaderId = 1) => ({
     partition,
     errorCode: 6,
     currentLeader: { leaderId, leaderEpoch: 9 },
   })
 
-  it('a hint still applying its endpoints at stop publishes nothing into the replacement run', async () => {
-    h = await createFetchGroup({ knownNodes: [0, 1] })
+  it('a hint answered after stop publishes nothing into the replacement run', async () => {
+    h = await createFetchGroup({ partitions: [0, 1], knownNodes: [0, 1] })
     fakeTimers()
-    const endpoints = gate()
-    holdEndpoints(() => endpoints.promise)
-    h.setResponse(fetchResponse([staleWithHint(0)]))
+    const withheld = withheldAnswer()
+    h.setResponse(() => withheld.promise)
     const pending = h.group.fetch(0)
     await drain()
-    expect(h.cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
+    expect(h.cluster.hintWrite).toHaveBeenCalledTimes(1)
     restart()
     const version = h.group.routingVersion
-    endpoints.release()
+    withheld.resolve(fetchResponse([staleWithHint(0), staleWithHint(1)]))
     await expect(finish(pending)).resolves.toEqual([])
+    expect(h.cluster.publishLeaderHints).not.toHaveBeenCalled()
     expect(h.metadataCache.leaderEpoch(TOPIC, 0)).toBe(5)
     expect(h.group.routingVersion).toBe(version)
     expect(unhandled).toEqual([])
-  })
-
-  it('the partitions after a held hint are never handled after stop', async () => {
-    h = await createFetchGroup({ partitions: [0, 1], knownNodes: [0, 1] })
-    fakeTimers()
-    const reply = gate()
-    h.cluster.applyLeaderHint = jest.fn(() => reply.promise)
-    h.setResponse(fetchResponse([staleWithHint(0), staleWithHint(1)]))
-    const pending = h.group.fetch(0)
-    await drain()
-    restart()
-    reply.release(true)
-    await expect(finish(pending)).resolves.toEqual([])
-    expect(h.cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
   })
 
   it('a response walked past a held refresh returns no batch to the replacement run', async () => {
