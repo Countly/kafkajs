@@ -95,7 +95,7 @@ const refreshesMetadata = (e) =>
 const hintedRequestOf = (cluster, topicData) => {
   const topicIds = new Map()
   for (const { topic } of topicData) {
-    topicIds.set(topic, cluster.topicId(topic) ?? null)
+    if (!topicIds.has(topic)) topicIds.set(topic, cluster.topicId(topic) ?? null)
   }
   return { topicIds, write: null }
 }
@@ -2977,8 +2977,10 @@ const createSendMessages = ({
         delivery.carried = true
       })
       let results
-      const hinted = hintedRequestOf(cluster, sent)
+      /** @type {HintedRequest} */
+      let hinted
       try {
+        hinted = hintedRequestOf(cluster, sent)
         attempt.bindTransport(broker)
         const answer = broker.produce(requestOf(sent, attempt, owned, hinted))
         owned = null

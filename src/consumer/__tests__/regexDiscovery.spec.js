@@ -455,22 +455,29 @@ describe('discovery refreshes and their scope', () => {
         await new Promise(setImmediate)
         expect(episodes).toHaveBeenCalledTimes(4)
 
-        settled.push(call(method, { metadataScope: new Subscription() }))
+        const otherScope = jest.fn()
+        settled.push(call(method, { metadataScope: new Subscription(), onMetadata: otherScope }))
         await new Promise(setImmediate)
         expect(episodes).toHaveBeenCalledTimes(5)
         expect(broker.metadata).toHaveBeenCalledTimes(1)
 
-        // Only the episode begun after the last declaration and retirement installs: the others
-        // take the first answer or leave before the follow-up request carries the last one.
+        // Only the episodes begun after the last declaration and retirement install: the others
+        // take the first answer or leave before the follow-up request carries the last one. The
+        // other key's episode shares that request and installs once on its own.
         gates[0].release(metadata(['stale']))
         await Promise.all(settled.slice(0, 4))
         expect(cluster.brokerPool.metadata).toBeNull()
         expect(onMetadata).not.toHaveBeenCalled()
+        expect(otherScope).not.toHaveBeenCalled()
         expect(broker.metadata).toHaveBeenCalledTimes(2)
         gates[1].release(metadata(['current']))
-        await settled[4]
+        await Promise.all(settled.slice(4))
         expect(cluster.brokerPool.metadata.topicMetadata[0].topic).toBe('current')
         expect(onMetadata).toHaveBeenCalledTimes(1)
+        expect(onMetadata.mock.calls[0][0].topicMetadata[0].topic).toBe('current')
+        expect(otherScope).toHaveBeenCalledTimes(1)
+        expect(otherScope.mock.calls[0][0].topicMetadata[0].topic).toBe('current')
+        expect(broker.metadata).toHaveBeenCalledTimes(2)
       } finally {
         for (const { release } of gates) release(metadata(['stale']))
         await Promise.allSettled(settled)
