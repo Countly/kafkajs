@@ -312,7 +312,7 @@ describe('memory-gates bootstrap identity', () => {
   })
 })
 
-describe('memory-gates foreground fetch setup ownership', () => {
+describe('memory-gates setup-only socket ownership', () => {
   const wire = () => ({
     owner: 'share',
     sockets: [
@@ -344,45 +344,16 @@ describe('memory-gates foreground fetch setup ownership', () => {
       },
     ],
   })
-  test('replays setup ownership from an answered sibling fetch without relabelling the archive', () => {
-    const t = wire()
-    expect(ordinaryOwnership(t, SHARE_IDENTITY)).toEqual([
-      '1:bootstrap',
-      '2:bootstrap',
-      '2:ordinary',
-    ])
-    expect(t.sockets[1].kind).toBe('undecided')
+  test('rejects a socket that only negotiated, even beside an answered sibling fetch', () => {
+    expect(() => ordinaryOwnership(wire(), SHARE_IDENTITY)).toThrow(
+      'Unowned or additional quiet socket'
+    )
   })
-  test.each([
-    ['extra setup socket', (t) => t.sockets.push({ id: 4, node: '2', kind: 'undecided' })],
-    [
-      'telemetry advertisement',
-      (t) => {
-        t.records[0].response.ranges[71] = [0, 0]
-      },
-    ],
-    [
-      'unanswered fetch',
-      (t) => {
-        delete t.records[1].response
-      },
-    ],
-    [
-      'fetch before negotiation',
-      (t) => {
-        t.records[1].writeAt = 4
-      },
-    ],
-    [
-      'foreign client',
-      (t) => {
-        t.records[1].clientId = 'other'
-      },
-    ],
-  ])('rejects %s as setup ownership proof', (_name, mutate) => {
+  test('owns a node by its one data socket', () => {
     const t = wire()
-    mutate(t)
-    expect(() => ordinaryOwnership(t, SHARE_IDENTITY)).toThrow()
+    t.sockets.splice(1, 1)
+    t.records.splice(0, 1)
+    expect(ordinaryOwnership(t, SHARE_IDENTITY)).toEqual(['1:bootstrap', '2:ordinary'])
   })
 })
 

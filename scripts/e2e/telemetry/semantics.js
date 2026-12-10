@@ -905,38 +905,12 @@ const ordinaryOwnership = (
   }
   const roles = []
   for (const socket of sockets) {
-    let fetchSetup = false
-    if (socket.kind === 'undecided') {
-      const peers = sockets.filter((s) => s.node === socket.node)
-      const sibling = peers.find((s) => s.id !== socket.id)
-      const requests = records.filter((r) => r.type === 'request' && r.socketId === socket.id)
-      const negotiated = requests.findLast((r) => r.apiKey === 18 && r.response?.errorCode === 0)
-      const ranges = negotiated?.response.ranges
-      const fetch = records.find(
-        (r) => r.socketId === sibling?.id && [1, 78].includes(r.apiKey) && r.response
-      )
-      fetchSetup = !!(
-        peers.length === 2 &&
-        sibling?.kind === 'normal' &&
-        negotiated &&
-        requests.every((r) => r.apiKey === 18 && r.response) &&
-        !ranges[71] &&
-        !ranges[72] &&
-        fetch &&
-        ranges[fetch.apiKey] &&
-        negotiated.response.responseAt < fetch.writeAt &&
-        socket.id < sibling.id &&
-        requests.every((r) => r.clientId === fetch.clientId)
-      )
-    }
-    assert(socket.kind === 'normal' || fetchSetup, 'Unowned or additional quiet socket')
+    assert(socket.kind === 'normal', 'Unowned or additional quiet socket')
     const work = records.filter(
       (r) => r.type === 'request' && r.socketId === socket.id && ![17, 18, 36].includes(r.apiKey)
     )
-    assert(socket.foregroundBootstrap || fetchSetup || work.length > 0, 'Unowned setup-only socket')
-    roles.push(
-      `${socket.node}:${socket.foregroundBootstrap || fetchSetup ? 'bootstrap' : 'ordinary'}`
-    )
+    assert(socket.foregroundBootstrap || work.length > 0, 'Unowned setup-only socket')
+    roles.push(`${socket.node}:${socket.foregroundBootstrap ? 'bootstrap' : 'ordinary'}`)
   }
   return [...new Set(roles)].sort()
 }
