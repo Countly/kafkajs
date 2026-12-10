@@ -3,8 +3,10 @@ const Encoder = require('../../protocol/encoder')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const Generation = require('../../producer/generation')
 const RequestQueue = require('../../network/requestQueue')
+const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { currentDeadline } = require('../../admin/deadline')
 const apiKeys = require('../../protocol/requests/apiKeys')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { CLUSTER_REBOOTSTRAP } = require('../instrumentationEvents')
 const {
   KafkaJSBrokerNotFound,
@@ -1210,11 +1212,14 @@ describe('BrokerPool > rebootstrap', () => {
       const { cluster } = createCluster()
       const pool = cluster.brokerPool
       stubSeed(pool, async () => ok)
-      pool.authenticationBlackout.set('127.0.0.1:9092', { until: Date.now() + 60000 })
+      const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
+      states.recordAuthenticationFailure('127.0.0.1:9092', 'auth', 60000)
 
       await pool.rebootstrap('timeout')
 
-      expect(pool.authenticationBlackout.get('127.0.0.1:9092')).toBeTruthy()
+      expect(pool.setupStates).toBe(states)
+      expect(states.blackout('127.0.0.1:9092')).toMatchObject({ errorMessage: 'auth' })
+      states.clear()
     })
 
     test('the versions table survives a rebootstrap, the metadata cache does not', async () => {
@@ -1306,7 +1311,8 @@ describe('BrokerPool > rebootstrap', () => {
         brokersUsed.push(broker)
         return broker
       }
-      pool.seedBroker.metadata = async () => {
+      pool.seedBroker.metadata = async (topics, options) => {
+        options?.[ON_WRITE]?.()
         attempt += 1
         if (attempt === 1) {
           await pool.rebootstrap('timeout')

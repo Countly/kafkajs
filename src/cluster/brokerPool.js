@@ -5,6 +5,7 @@ const {
   shareMetadata,
   sharedSetup,
   retrierOf,
+  waitOf,
   withAdminGuard,
 } = require('../admin/deadline')
 const { isNativeError } = require('util').types
@@ -14,6 +15,7 @@ const { NodeSetupStates } = require('../network/connectionSetup')
 const MetadataCache = require('./metadataCache')
 const OrdinaryTopology = require('./ordinaryTopology')
 const BootstrapTransport = require('./bootstrapTransport')
+const MetadataRequests = require('./metadataRequests')
 const createRetry = require('../retry')
 const shuffle = require('../utils/shuffle')
 const { CLUSTER_REBOOTSTRAP } = require('./instrumentationEvents')
@@ -36,6 +38,12 @@ const { checkPartitions } = require('../protocol/requests/metadata')
 const UNKNOWN_TOPIC_OR_PARTITION = 3
 /** How long an isolated target counts as known before it is asked for again, at most. */
 const ISOLATED_RECHECK_MS = 1000
+/**
+ * How far the Metadata line's bound passes the request timeout. A connection that enforces the
+ * request timeout checks every `min(requestTimeout, 100)` ms, so its own, more detailed timeout
+ * error always comes first; the line's bound only ends a request the connection does not time out.
+ */
+const METADATA_BOUND_MARGIN_MS = 200
 
 /** Topic errors that drop an earlier producer target the broker no longer serves. */
 const DROPPED_TOPIC_ERRORS = new Set([
@@ -64,12 +72,59 @@ const { keys, assign, values } = Object
  */
 
 /**
- * The broker option of a producer lifecycle's private pre-write check, as an argument list: none
- * without a lifecycle, so an unfenced call keeps the shape it always had.
- * @param {import('../producer/generation')} [fence]
- * @returns {[{ guard: () => Error|null }]|[]}
+ * What an answer's leader hints are judged against, captured at its request's physical write.
+ * @typedef {object} HintWrite
+ * @property {number} disconnects the pool's disconnect count then
+ * @property {number} recoveries the pool's rebootstrap count then
+ * @property {number} revision the broker table's endpoint revision then
  */
-const guardArgs = (fence) => (fence ? [{ guard: fence.guard }] : [])
+
+/**
+ * Whether a hinted endpoint can be dialled: a node id of 0 or more (a broker that names no node
+ * says -1), a host, and a positive port. Without a host or port the builder would pick a seed.
+ * @param {{ nodeId: number, host: string, port: number }} endpoint
+ * @returns {boolean}
+ */
+const usableEndpoint = ({ nodeId, host, port }) =>
+  Number.isInteger(nodeId) && nodeId >= 0 && !!host && Number.isInteger(port) && port > 0
+
+/**
+ * An answer's usable endpoints by node id. An id named twice at different addresses maps to null:
+ * which one is current cannot be told.
+ * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [nodeEndpoints]
+ * @returns {Map<string, object|null>}
+ */
+const hintEndpoints = (nodeEndpoints) => {
+  const byId = new Map()
+  for (const endpoint of nodeEndpoints ?? []) {
+    if (!usableEndpoint(endpoint)) continue
+    const id = String(endpoint.nodeId)
+    const seen = byId.get(id)
+    if (seen === undefined) byId.set(id, endpoint)
+    else if (seen && (seen.host !== endpoint.host || seen.port !== endpoint.port))
+      byId.set(id, null)
+  }
+  return byId
+}
+
+/**
+ * An answer's hints, one per partition. A partition named twice with another leader or epoch is
+ * left out: which one is current cannot be told.
+ * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} hints
+ * @returns {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>}
+ */
+const distinctHints = (hints) => {
+  const byPartition = new Map()
+  for (const hint of hints) {
+    const key = `${hint.topic}\u0000${hint.partition}`
+    const seen = byPartition.get(key)
+    if (seen === undefined) byPartition.set(key, hint)
+    else if (seen && (seen.leaderId !== hint.leaderId || seen.leaderEpoch !== hint.leaderEpoch)) {
+      byPartition.set(key, null)
+    }
+  }
+  return [...byPartition.values()].filter(Boolean)
+}
 
 /**
  * The lifecycle a recovery checks, rebuilt from the private pre-write check a broker was called
@@ -194,6 +249,8 @@ module.exports = class BrokerPool {
    * @param {import("../instrumentation/emitter")|null} [options.instrumentationEmitter]
    * @param {import("../../types").RetryOptions} [options.retry]
    * @param {number} [options.drainTimeout] obsolete-resource drain bound in milliseconds
+   * @param {number} [options.requestTimeout=30000] how long a Metadata request may hold this
+   *   lifecycle's line of Metadata requests, in milliseconds, plus a short margin
    * @param {boolean} [options.allowAutoTopicCreation]
    * @param {number} [options.authenticationTimeout]
    * @param {number} [options.metadataMaxAge]
@@ -229,11 +286,11 @@ module.exports = class BrokerPool {
     metadataClusterCheck,
     metadataRecoveryRebootstrapTriggerMs,
     drainTimeout,
+    requestTimeout = 30000,
     onRebootstrap = null,
-    extraSetupEndpoints = null,
   }) {
     this.onRebootstrap = onRebootstrap
-    this.extraSetupEndpoints = extraSetupEndpoints
+    this.requestTimeout = requestTimeout
     this.captureTopics = captureTopics
     this.dropTopic = dropTopic
     this.isNewTarget = isNewTarget
@@ -271,12 +328,13 @@ module.exports = class BrokerPool {
     this.metadataCache = metadataCache ?? new MetadataCache({ logger })
     this.instrumentationEmitter = instrumentationEmitter ?? null
 
-    // Broker address -> blackout entry, shared by every ConnectionPool this BrokerPool builds
-    // (see buildConnectionPool), so a pool rebuilt after a connection error (seed rotation,
-    // illegal SASL state) keeps the blackout instead of starting over with an empty one.
-    this.authenticationBlackout = new Map()
+    /**
+     * Setup backoff and authentication blackout by address, shared by every pool this client builds
+     * whatever its role, so a rebuilt pool (seed rotation, illegal SASL state, a moved broker) or a
+     * coordinator transport at the same address keeps them; see `ensureSetupStates`.
+     * @type {NodeSetupStates|null}
+     */
     this.setupStates = null
-    this.setupMetadataEndpoints = new Map()
 
     this.telemetryAdvertisementListener = null
     /**
@@ -322,6 +380,8 @@ module.exports = class BrokerPool {
     this.recoveries = 0
     /** Counts the responses published to `this.metadata`, so a refresh can tell it was superseded. */
     this.metadataPublications = 0
+    /** @type {{ lifecycle: string, requests: MetadataRequests }|null} see `metadataRequests` */
+    this.metadataLine = null
     /** @type {import('../consumer/subscription')|null} default scope of a client-pattern consumer */
     this.consumerMetadataScope = null
     /** Advances when the default scope is registered or released, fencing earlier unscoped work. */
@@ -379,6 +439,7 @@ module.exports = class BrokerPool {
           throw new KafkaJSConnectionError('Recovery routing was superseded')
         }
         this.recoveries++
+        this.closeMetadataLine()
         this.metadata = null
         this.metadataExpireAt = null
         for (const broker of values(table)) brokers.add(broker)
@@ -386,8 +447,6 @@ module.exports = class BrokerPool {
           if (broker !== seed && broker !== installed) this.closeObsolete(broker)
         }
         this.topology.clear()
-        this.setupMetadataEndpoints.clear()
-        this.retainSetupEndpoints()
         this.lastRebootstrapAt = Date.now()
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
@@ -403,15 +462,15 @@ module.exports = class BrokerPool {
    * Drops every connection and every piece of cluster state derived from metadata, then rebuilds
    * the discovery-only bootstrap broker from the configured broker list.
    *
-   * Deliberately does **not** call `disconnect()`: that clears `authenticationBlackout`, and a
+   * Deliberately does **not** call `disconnect()`: that clears the shared setup state, and a
    * rebootstrap must never hand a broker that just rejected our credentials a fresh, immediate
-   * authentication attempt. The negotiated `versions` table is kept for the same reason it is
+   * authentication attempt, nor reset a failing address's backoff. The negotiated `versions` table is kept for the same reason it is
    * kept across a reconnect - it belongs to the broker software, not to the metadata.
    *
    * A new bootstrap broker is installed before the old identities are detached and retired: the
    * previous bootstrap broker, if one was still attached, and every broker of the ordinary table,
-   * including one added during the build, which leaves the table empty. Setup endpoints are
-   * cleared, and routing listeners are woken only after that. A metadata
+   * including one added during the build, which leaves the table empty. Routing listeners are
+   * woken only after that; setup state stays, bounded by its own retention. A metadata
    * refresh sent before the rebootstrap installs nothing after it and rejects as retriable.
    * Draining proceeds in the background under the configured obsolete-resource bound.
    *
@@ -498,7 +557,6 @@ module.exports = class BrokerPool {
       host,
       port,
       role: 'ordinary',
-      authenticationBlackout: this.authenticationBlackout,
       authenticationTimeout: this.authenticationTimeout,
     })
     connectionPool.setupStates = this.ensureSetupStates(connectionPool.setupPolicy)
@@ -514,23 +572,30 @@ module.exports = class BrokerPool {
    * Publishes a Metadata image's brokers into the ordinary table, synchronously, and retires what
    * it replaced or left out. The first image that names a broker detaches the bootstrap broker:
    * requests it already wrote finish within the drain bound, and discovery uses ordinary brokers
-   * from then on. An image naming no broker changes neither.
+   * from then on. An image naming no broker changes neither. The telemetry owner is told after
+   * each publication, so it chooses among the ordinary brokers now advertised.
    * @private
    * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} rows
    * @returns {void}
    */
   publishOrdinary(rows) {
     if (rows.length === 0) return
-    this.setupMetadataEndpoints = new Map(
-      OrdinaryTopology.distinct(rows).map(({ nodeId, host, port }) => [
-        String(nodeId),
-        `${host}:${port}`,
-      ])
-    )
     const detached = this.topology.publish(rows, (endpoint) => this.createOrdinaryBroker(endpoint))
-    this.retainSetupEndpoints()
     for (const broker of detached) this.closeObsolete(broker)
     this.bootstrap.detach()
+    this.notifyTelemetryAdvertisements()
+  }
+
+  /**
+   * Tells the telemetry owner that the ordinary advertisements may have changed. Its listener runs
+   * outside the calling scope and a failure never reaches publication.
+   * @private
+   * @returns {void}
+   */
+  notifyTelemetryAdvertisements() {
+    try {
+      this.telemetryAdvertisementListener?.()
+    } catch {}
   }
 
   /**
@@ -541,15 +606,6 @@ module.exports = class BrokerPool {
   ensureSetupStates(policy) {
     if (!this.setupStates) this.setupStates = new NodeSetupStates(policy)
     return this.setupStates
-  }
-
-  /** Reconciles eligible endpoints while retaining active attempts. @returns {void} */
-  retainSetupEndpoints() {
-    this.setupStates?.retain([
-      ...(this.connectionPoolBuilder.bootstrapEndpoints || []),
-      ...this.setupMetadataEndpoints.values(),
-      ...(this.extraSetupEndpoints ? this.extraSetupEndpoints() : []),
-    ])
   }
 
   /**
@@ -579,20 +635,17 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Reissues slots after transient collector reset for current normal pools, including ready
-   * sockets that need no new setup. Retired pools and the dedicated telemetry pool stay fenced.
+   * Reissues slots after transient collector reset for the current ordinary pools, including ready
+   * sockets that need no new setup. Only Metadata-named brokers carry a node slot: the bootstrap
+   * broker's slot is always null (see `bindTelemetryNode`) and a reset leaves its observer in
+   * place, so there is nothing of it to reissue. Retired pools and the dedicated telemetry pool
+   * stay fenced.
    * @returns {void} bounded to the current broker inventory; no network or request-path work
    */
   rebindTelemetryNodes() {
     if (!this.telemetryMetrics) return
-    const brokers = new Set([this.seedBroker, ...Object.values(this.brokers)])
-    for (const broker of brokers) {
-      if (
-        broker &&
-        !this.retiredBrokers.has(broker) &&
-        !broker.retired &&
-        !broker.connectionPool.retired
-      )
+    for (const broker of values(this.brokers)) {
+      if (!this.retiredBrokers.has(broker) && !broker.retired && !broker.connectionPool.retired)
         this.bindTelemetryNode(broker)
     }
   }
@@ -612,10 +665,9 @@ module.exports = class BrokerPool {
 
   /**
    * Builds a connection pool via the injected builder and stamps it with this client's
-   * authenticationTimeout and this BrokerPool's shared authenticationBlackout map. Every pool
-   * this BrokerPool creates goes through here so a pool rebuilt after a connection error keeps
-   * both, instead of a fresh pool silently losing the blackout (and falling back to the 1s
-   * floor for its window) the way a bare `connectionPoolBuilder.build()` call would.
+   * authenticationTimeout and shared setup state (backoff and authentication blackout), so a pool
+   * rebuilt after a connection error keeps both instead of starting over the way a bare
+   * `connectionPoolBuilder.build()` call would.
    *
    * @private
    * @param {{ host?: string, port?: number, rack?: string }} [destination]
@@ -651,76 +703,112 @@ module.exports = class BrokerPool {
       return null
     }
     connectionPool.authenticationTimeout = this.authenticationTimeout
-    connectionPool.authenticationBlackout = this.authenticationBlackout
-    if (!this.setupStates) this.setupStates = new NodeSetupStates(connectionPool.setupPolicy)
-    connectionPool.setupStates = this.setupStates
-    this.retainSetupEndpoints()
+    connectionPool.setupStates = this.ensureSetupStates(connectionPool.setupPolicy)
     return connectionPool
   }
 
   /**
-   * Applies the broker endpoints a leadership error carried (KIP-951), so the client can talk to
-   * a new leader without waiting for a metadata refresh.
-   *
-   * Each endpoint is written into the ordinary table synchronously, as a Metadata image's row is: a
-   * broker at the same address keeps its handle and takes the new rack; a new or moved one gets a
-   * fresh unconnected handle, built with the negotiated `versions` so the request the hint makes
-   * fast pays no extra ApiVersions round trip, and the moved one retires in the background. It
-   * refuses new work while requests already in flight finish within the drain bound, then its
-   * sockets close and queued work rejects; recovery never waits for that drain.
-   *
-   * The bootstrap broker is never adopted, whatever its address: it stays discovery-only.
-   * Coordinators are never added here: they live on their own coordinator transports. An endpoint
-   * with no usable address is skipped (a blank host or a port that is not positive would make the
-   * builder pick a configured seed), as is one whose node id is not an integer of 0 or more (a
-   * broker that names no node says -1).
-   *
-   * Adding an unknown node id is allowed; removing one is not - only a metadata response may
-   * shrink the broker table. A hint updates a cluster a Metadata image already named: while the
-   * table is empty (before the first image, or after a rebootstrap or disconnect) it changes
-   * nothing, so the table is nonempty only once this lifecycle has published an image and
-   * discovery keeps using the bootstrap broker until then.
-   *
-   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
-   * @public
-   * @param {{ nodeId: number, host: string, port: number, rack: string|null }[]} [nodeEndpoints]
-   * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] captured producer lifecycle; a closed
-   *   one changes no routing state
-   * @returns {Promise<void>}
-   * @throws {Error} the lifecycle's close error
+   * Captures what an answer's leader hints are judged against. Called at the request's physical
+   * write.
+   * @returns {HintWrite}
    */
-  async applyNodeEndpoints(nodeEndpoints, { fence } = {}) {
-    fence?.check()
-    checked(null)
-    if (!nodeEndpoints || nodeEndpoints.length === 0) {
-      return
+  hintWrite() {
+    return {
+      disconnects: this.disconnects,
+      recoveries: this.recoveries,
+      revision: this.topology.revision,
     }
-    // A hint updates a cluster an image already named; it never makes the first member, or a hint
-    // written before a rebootstrap would make the table nonempty and divert discovery from the
-    // bootstrap broker.
-    if (keys(this.topology.brokers).length === 0) return
+  }
 
-    for (const endpoint of nodeEndpoints) {
-      const { nodeId, host, port } = endpoint
-      if (
-        !Number.isInteger(nodeId) ||
-        nodeId < 0 ||
-        !host ||
-        !Number.isInteger(port) ||
-        port <= 0
-      ) {
-        continue
-      }
-      const before = this.topology.brokers[nodeId]
-      const replaced = this.topology.place(endpoint, (address) =>
-        this.createOrdinaryBroker(address)
-      )
-      if (this.topology.brokers[nodeId] === before) continue
-      this.setupMetadataEndpoints.set(String(nodeId), `${host}:${port}`)
-      this.retainSetupEndpoints()
-      if (replaced) this.closeObsolete(replaced)
+  /**
+   * Commits the leader hints of one answer (KIP-951) as one synchronous publication.
+   *
+   * Nothing moves unless the answer's request was written in this lifecycle and the table is not
+   * empty: a hint updates a cluster an image already named and never makes the first broker. A
+   * partition moves when its hint names a leader and an epoch, its topic is still the incarnation
+   * the request was written for, the epoch is newer than the cached one, and the leader is
+   * routable: by its endpoint in the answer, or, with none, by its current handle. An id the
+   * answer names at two addresses, or a partition it names twice differently, moves nothing. An
+   * endpoint that would add or move a broker is used only when the table's revision is still the
+   * one of the write; otherwise the partition stays as it is, and the Metadata refresh the
+   * leadership error asks for recovers it. Only the endpoints of the accepted leaders are
+   * published.
+   *
+   * The table and the cache are written first, then the replaced handles retire (they refuse
+   * queued work and reserve their drains), and only then are the telemetry owner and the routing
+   * listeners told, each once. A broker that only hints added retires once no cached partition is
+   * led by it.
+   *
+   * A hinted address is not bound to its epoch: a later image that names the broker elsewhere
+   * moves it, even when the image is behind on the hinted partition's epoch. The cache never
+   * installs that lower epoch; when such an image does not name the hinted leader at all, the
+   * partition's leader becomes unknown until an image at that epoch or later. A broker reads an
+   * answer's broker list after its topic rows, each from its then current metadata, so an older
+   * epoch in the rows does not make the broker list older than the hint. The Java client lets
+   * every image set node addresses too.
+   *
+   * Cost: per call one map of endpoints, one of hints per partition, the distinct-hint array, a
+   * key string per hint and the accepted and retired lists. The sweep for hint-only brokers runs
+   * only while some exist and scans every cached partition once for each of them.
+   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
+   * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} hints
+   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>} [nodeEndpoints]
+   * @param {object} request what the hinted request was written under
+   * @param {HintWrite} request.write
+   * @param {Map<string, string|null>} request.topicIds each topic's id when the request was
+   *   handed to the broker, null when unknown
+   * @returns {number} how many partitions moved
+   */
+  publishLeaderHints(hints, nodeEndpoints, { write, topicIds }) {
+    if (
+      write.disconnects !== this.disconnects ||
+      write.recoveries !== this.recoveries ||
+      keys(this.topology.brokers).length === 0
+    ) {
+      return 0
     }
+    const endpoints = hintEndpoints(nodeEndpoints)
+    const unchanged = write.revision === this.topology.revision
+    const accepted = []
+    for (const { topic, partition, leaderId, leaderEpoch } of distinctHints(hints)) {
+      if (!Number.isInteger(leaderId) || leaderId < 0 || !Number.isInteger(leaderEpoch)) continue
+      if (leaderEpoch < 0) continue
+      const cached = this.metadataCache.hintTarget(
+        topic,
+        partition,
+        topicIds.get(topic) ?? null,
+        leaderEpoch
+      )
+      const endpoint = endpoints.get(String(leaderId))
+      if (!cached || endpoint === null) continue
+      const routable =
+        endpoint === undefined
+          ? this.topology.brokers[leaderId] !== undefined
+          : unchanged || this.topology.holds(endpoint)
+      if (routable) accepted.push({ topic, partition, cached, leaderId, leaderEpoch, endpoint })
+    }
+    if (accepted.length === 0) return 0
+
+    const retired = []
+    let advertised = false
+    for (const { endpoint } of accepted) {
+      if (!endpoint) continue
+      const hinted = this.topology.hint(endpoint, (address) => this.createOrdinaryBroker(address))
+      advertised ||= hinted.changed
+      if (hinted.replaced) retired.push(hinted.replaced)
+    }
+    for (const { topic, partition, cached, leaderId, leaderEpoch } of accepted) {
+      this.metadataCache.writeLeader(topic, partition, cached, leaderId, leaderEpoch)
+    }
+    for (const id of this.topology.hintOnly) {
+      if (this.metadataCache.leads(Number(id))) continue
+      retired.push(this.topology.brokers[id])
+      advertised = true
+    }
+    for (const broker of retired) this.closeObsolete(broker)
+    if (advertised) this.notifyTelemetryAdvertisements()
+    this.metadataCache.publishRoutingChange()
+    return accepted.length
   }
 
   /**
@@ -937,8 +1025,8 @@ module.exports = class BrokerPool {
 
   /**
    * Connects a broker discovery can use, retrying: an ordinary broker once Metadata named any (each
-   * attempt tries all of them in shuffled order), else the bootstrap broker, built on the next
-   * configured seed when the slot is empty and rotated to the next seed on a connection failure.
+   * attempt tries all of them, those in setup backoff last), else the bootstrap broker, built on the
+   * next configured seed when the slot is empty and rotated to the next seed on a connection failure.
    * Nothing happens when a broker is connected already.
    *
    * The table and the slot are read anew in every attempt: a Metadata image, a rebootstrap or a
@@ -1157,7 +1245,30 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * One attempt of `discoverOnce` over the ordinary table: tries the brokers in shuffled order and
+   * The table's node ids in the order a discovery pass and `withBroker` try them: shuffled, then by
+   * remaining setup backoff, so a broker that can be dialled now comes before one that would first
+   * wait out its backoff. The Java client's `NetworkClient#leastLoadedNode` likewise never picks a
+   * node in reconnect backoff while another can connect. A SASL authentication blackout does not
+   * move a broker: dialling it fails at once with the credentials error, which ends the pass.
+   * @private
+   * @returns {string[]}
+   */
+  discoveryOrder() {
+    const nodeIds = shuffle(keys(this.brokers))
+    const states = this.setupStates
+    if (!states) return nodeIds
+    const now = states.now()
+    const wait = new Map(
+      nodeIds.map((nodeId) => {
+        const address = this.brokers[nodeId].connectionPool?.brokerAddress
+        return [nodeId, address ? states.state(address, now).waitMs : 0]
+      })
+    )
+    return nodeIds.sort((a, b) => wait.get(a) - wait.get(b))
+  }
+
+  /**
+   * One attempt of `discoverOnce` over the ordinary table: tries the brokers in `discoveryOrder` and
    * resolves with the first that connects. A broker that fails to connect is logged and skipped,
    * whatever the failure, except one that `stopsThePass`: a rejected credential or a failed token
    * provider is this client's, and `REBOOTSTRAP_REQUIRED` is the whole client's, not one broker's,
@@ -1199,7 +1310,7 @@ module.exports = class BrokerPool {
       ...(preDialCancel ? { preDialCancel } : null),
     }
     const pass = {
-      nodeIds: shuffle(keys(this.brokers)),
+      nodeIds: this.discoveryOrder(),
       recoveries: this.recoveries,
       publications: this.metadataPublications,
     }
@@ -1348,6 +1459,8 @@ module.exports = class BrokerPool {
    * failed, it then rejects with the first failure.
    * @public
    * @param {object} [options]
+   * @param {boolean} [options.preserveSetupState] keep setup backoff and authentication blackout
+   *   (a consumer crash restart); a final disconnect clears both
    * @param {number} [options.drainTimeout] ms each connection waits for its requests, 0 closing
    *   at once; each pool's own bound when omitted
    * @returns {Promise<void>} resolves when every broker has disconnected
@@ -1356,17 +1469,15 @@ module.exports = class BrokerPool {
   async disconnect(options) {
     if (!options?.preserveSetupState) {
       this.setupStates?.clear()
-      this.setupMetadataEndpoints.clear()
     }
-    this.retainSetupEndpoints()
     const brokers = new Set([...this.topology.clear(), ...this.draining.keys()])
     const pools = [...this.drainingPools.keys()]
     const bootstrap = this.bootstrap.take()
     if (bootstrap) brokers.add(bootstrap)
     this.disconnects++
+    this.closeMetadataLine()
     this.metadata = null
     this.versions = null
-    this.authenticationBlackout.clear()
 
     const args = options ? [options] : []
     // All recorded before any starts, so a disconnect one of them starts sees the whole batch.
@@ -1429,8 +1540,9 @@ module.exports = class BrokerPool {
    * listener runs, so every route sees one consistent view. A broker whose host and port the
    * response repeats keeps its object, and with it every reference a caller holds, and takes the
    * new rack. A new or moved broker gets a fresh unconnected object and the moved one retires. The
-   * first response naming a broker detaches the bootstrap broker. Overlapping refreshes publish in
-   * the order their replies are read.
+   * first response naming a broker detaches the bootstrap broker. Overlapping refreshes take turns:
+   * one Metadata request is on the wire at a time, and the refreshes that arrive meanwhile share one
+   * follow-up per request shape (see `requestMetadata`).
    *
    * `findConnectedBroker()` is called **inside** the retry callback: a rebootstrap partway
    * through this method (trigger (c), fired by the discovery pass `findConnectedBroker()` runs,
@@ -1531,15 +1643,13 @@ module.exports = class BrokerPool {
     if (clientPattern || this.consumerBrokerRegex) allowAutoTopicCreation = false
     const accept = this.captureTopics?.(topics || [])
     const establishment =
-      this.unavailableTopics !== null && topics?.length > 0 ? this.captureEstablishment() : null
-    const requestOptions = {
-      ...guardArgs(fence)[0],
-      ...(guard && { guard }),
-      ...(allowAutoTopicCreation !== undefined && { allowAutoTopicCreation }),
-      ...(allowLeaderless && { allowLeaderless }),
-      ...((accept || establishment) && { retainTopicErrors: true }),
-    }
-    const requestArgs = Object.keys(requestOptions).length ? [requestOptions] : []
+      this.unavailableTopics !== null && topics?.length > 0
+        ? this.ownEstablishment(this.captureEstablishment(), topics)
+        : null
+    const refusal = () =>
+      evaluateGuard(fence?.guard) ||
+      evaluateGuard(guard) ||
+      (applicable() ? null : new KafkaJSNonRetriableError('Metadata refresh is no longer current'))
     const metadataEpisode = currentDeadline()
     const episodePreDial =
       metadataEpisode instanceof MetadataDiscovery
@@ -1559,90 +1669,100 @@ module.exports = class BrokerPool {
     let requestFailure = null
     try {
       await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
-        if (!applicable()) return
-        let broker
-        try {
-          check()
-          broker = await this.findConnectedBroker(...(findBrokerOptions ? [findBrokerOptions] : []))
-          check()
-        } catch (err) {
-          return bail(err)
-        }
-        if (this.recoveries !== recoveries) {
-          // A rebootstrap during the first selection: nothing was sent yet, so a current broker
-          // asks anew. A refresh that already sent a request is overtaken.
-          const current =
-            broker &&
-            !broker.retired &&
-            (broker === this.seedBroker || values(this.brokers).includes(broker))
-          if (dispatched || !current) return bail(this.overtaken())
-          recoveries = this.recoveries
-        }
-        fence?.check()
-        checked(null)
-
-        if (!applicable()) return
-
-        try {
-          dispatched = true
-          const response = await broker.metadata(topics, ...requestArgs)
-          fence?.check()
-          check()
+        // One attempt selects again once, uncharged, when the line had no broker to send on for it;
+        // a second such failure is a charged retry, so the backoff and the budget end the loop.
+        let reselects = 0
+        for (;;) {
           if (!applicable()) return
-          if (accept) {
-            const settled = this.settleTopicErrors(response.topicMetadata, accept)
-            checkPartitions(settled, { allowLeaderless })
-            const incoming = settled.filter(({ topic }) => accept(topic))
-            const replaced = new Set(incoming.map(({ topic }) => topic))
-            const retained = (this.metadata?.topicMetadata || []).filter(
-              ({ topic }) => !replaced.has(topic)
+          let broker
+          try {
+            check()
+            broker = await this.findConnectedBroker(
+              ...(findBrokerOptions ? [findBrokerOptions] : [])
             )
-            this.metadata = { ...response, topicMetadata: [...retained, ...incoming] }
-          } else if (establishment) {
-            this.metadata = {
-              ...response,
-              topicMetadata: this.isolateUnknownTopics(response.topicMetadata, establishment, {
-                allowLeaderless,
-              }),
-            }
-          } else {
-            this.metadata = response
+            check()
+          } catch (err) {
+            return bail(err)
           }
-          // Read once: a listener below can start a rebootstrap that nulls `this.metadata`.
-          const metadata = this.metadata
-          const publication = ++this.metadataPublications
-          const isLatest = () =>
-            applicable() &&
-            this.metadataPublications === publication &&
-            !fence?.closed &&
-            !guard?.()
-          // The broker table first, so the routing listeners the cache wakes find every broker
-          // the image names; neither step awaits. An empty topic list is encoded as the null
-          // array, which asks for every topic in the cluster - the cache prunes what such a
-          // response does not carry.
-          this.publishOrdinary(metadata.brokers)
-          this.metadataCache.update(metadata, {
-            full: !accept && (!topics || topics.length === 0),
-            isCurrent: applicable,
-          })
-          if (!isLatest()) return
-          onMetadata?.(metadata)
-          if (!isLatest()) return
-          this.metadataExpireAt = Date.now() + this.metadataMaxAge
-        } catch (e) {
+          if (this.recoveries !== recoveries) {
+            // A rebootstrap during the first selection: nothing was sent yet, so a current broker
+            // asks anew. A refresh that already sent a request is overtaken.
+            if (dispatched || !this.isCurrentBroker(broker)) return bail(this.overtaken())
+            recoveries = this.recoveries
+          }
           fence?.check()
-          if (guard?.()) return bail(e)
-          if (!applicable() && !this.recoveredFailures.has(e)) return
-          if (
-            e.type === 'LEADER_NOT_AVAILABLE' ||
-            ((allowAutoTopicCreation ?? broker.allowAutoTopicCreation) &&
-              e.type === 'UNKNOWN_TOPIC_OR_PARTITION')
-          ) {
-            throw e
-          }
+          checked(null)
 
-          requestFailure = e
-          bail(e)
+          if (!applicable()) return
+
+          const demand = {
+            topics: topics?.length > 0 ? topics : null,
+            allowAutoTopicCreation: allowAutoTopicCreation ?? broker.allowAutoTopicCreation,
+            broker,
+            refusal,
+            judge: (response) => {
+              fence?.check()
+              const refused = guard?.()
+              if (refused) throw refused
+              if (!applicable()) return null
+              return this.judgeMetadata(response, {
+                topics,
+                accept,
+                establishment,
+                allowLeaderless,
+              })
+            },
+            published: (metadata, publication) => {
+              const isLatest = () =>
+                applicable() &&
+                this.metadataPublications === publication &&
+                !fence?.closed &&
+                !guard?.()
+              if (!isLatest()) return
+              onMetadata?.(metadata)
+              if (!isLatest()) return
+              this.metadataExpireAt = Date.now() + this.metadataMaxAge
+            },
+          }
+          try {
+            const failed = await this.requestMetadata(demand)
+            check()
+            if (failed) throw failed
+            return
+          } catch (e) {
+            fence?.check()
+            if (guard?.()) return bail(e)
+            if (
+              !dispatched &&
+              !demand.sent &&
+              this.disconnects === disconnects &&
+              this.recoveries !== recoveries &&
+              reselects++ === 0
+            ) {
+              // A rebootstrap closed the line while this refresh waited and nothing was sent: the
+              // new lifecycle's broker asks anew, as after a rebootstrap during the selection.
+              recoveries = this.recoveries
+              continue
+            }
+            if (!applicable() && !this.recoveredFailures.has(e)) return
+            if (MetadataRequests.isReselect(e)) {
+              if (reselects++ === 0) continue
+              throw MetadataRequests.retry('No current broker can send metadata')
+            }
+            if (
+              MetadataRequests.isRetry(e) ||
+              e.type === 'LEADER_NOT_AVAILABLE' ||
+              ((allowAutoTopicCreation ?? broker.allowAutoTopicCreation) &&
+                e.type === 'UNKNOWN_TOPIC_OR_PARTITION')
+            ) {
+              throw e
+            }
+
+            requestFailure = e
+            return bail(e)
+          } finally {
+            dispatched ||= Boolean(demand.sent)
+          }
         }
       })
 
@@ -1664,6 +1784,259 @@ module.exports = class BrokerPool {
       const recovered =
         e === requestFailure && e.type === 'REBOOTSTRAP_REQUIRED' && this.recoveries !== recoveries
       throw recovered ? this.overtaken() : e
+    }
+  }
+
+  /**
+   * This lifecycle's line of Metadata requests: one on the wire at a time. A disconnect or a
+   * rebootstrap starts a new line, so a refresh of the new lifecycle never waits behind a request
+   * of the old one.
+   * @private
+   * @returns {MetadataRequests}
+   */
+  metadataRequests() {
+    const lifecycle = `${this.disconnects}/${this.recoveries}`
+    if (this.metadataLine?.lifecycle !== lifecycle) {
+      this.metadataLine = {
+        lifecycle,
+        requests: new MetadataRequests({
+          revision: () => this.topology.revision,
+          select: (preferred, avoided) => this.metadataSender(preferred, avoided),
+          bound: this.requestTimeout + METADATA_BOUND_MARGIN_MS,
+          timeout: this.requestTimeout,
+          publish: (answer, demands) => this.publishAnswer(answer, demands),
+        }),
+      }
+    }
+    return this.metadataLine.requests
+  }
+
+  /**
+   * Closes this lifecycle's line, so its request on the wire and its timer end with the lifecycle;
+   * the next refresh starts a new line.
+   * @private
+   * @returns {void}
+   */
+  closeMetadataLine() {
+    this.metadataLine?.requests.close()
+    this.metadataLine = null
+  }
+
+  /**
+   * The broker a Metadata request goes out on when it starts. A broker is eligible while it is not
+   * retired and no send of these demands failed on it; the one rule serves both choices, so a
+   * broker `findConnectedBroker` hands a demand is never refused here unless it was retired or
+   * failed since. The first eligible broker one of the demands selected comes first: it connected
+   * and negotiated when selected, and reconnects on send if it must. Otherwise any eligible
+   * connected ordinary broker, as the Java client's least loaded node, or the connected bootstrap
+   * broker while the ordinary table is empty. A broker that never connected is not chosen on the
+   * line's own, since its request versions are unknown.
+   * @private
+   * @param {Broker[]} preferred the brokers the request's demands selected, in arrival order
+   * @param {Set<Broker>} avoided brokers a send of these demands already failed on
+   * @returns {Broker|null} null when no current broker qualifies
+   */
+  metadataSender(preferred, avoided) {
+    const ordinary = values(this.brokers)
+    const seed = this.seedBroker
+    const eligible = (broker) =>
+      !broker.retired && !this.retiredBrokers.has(broker) && !avoided.has(broker)
+    const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
+    return (
+      preferred.find(eligible) ??
+      candidates.find((broker) => eligible(broker) && broker.isConnected()) ??
+      null
+    )
+  }
+
+  /**
+   * @private
+   * @param {Broker|undefined} broker
+   * @returns {boolean} whether `broker` still serves the ordinary table or the bootstrap slot
+   */
+  isCurrentBroker(broker) {
+    return (
+      !!broker &&
+      !broker.retired &&
+      (broker === this.seedBroker || values(this.brokers).includes(broker))
+    )
+  }
+
+  /**
+   * Sends one refresh's Metadata request on this lifecycle's line and takes what the line's one
+   * publication of the answer (`publishAnswer`) gave it. An image that a leader hint overtook
+   * after the request was written is not published: the refresh joins the next request once, and
+   * fails as retriable, for its own retrier, when that image was overtaken too.
+   * @private
+   * @param {import('./metadataRequests').MetadataDemand} demand
+   * @returns {Promise<Error|null>} the refresh's own failure in that publication, else null
+   * @throws {Error} the request's failure, the demand's refusal, or the overtaken image's failure
+   */
+  async requestMetadata(demand) {
+    const requests = this.metadataRequests()
+    let ticket = requests.enroll(demand)
+    try {
+      let answer = await waitOf(() => ticket.answer)
+      if (answer.published.overtaken) {
+        const stale = ticket
+        ticket = requests.enroll(demand)
+        stale.release()
+        answer = await waitOf(() => ticket.answer)
+        if (answer.published.overtaken) {
+          throw MetadataRequests.retry('A leader hint overtook the metadata image')
+        }
+      }
+      return answer.published.failures.get(demand) ?? null
+    } finally {
+      ticket.release()
+    }
+  }
+
+  /**
+   * Publishes one Metadata answer once for every refresh still waiting on it, before any of them
+   * resumes. An image a leader hint overtook after the request was written publishes nothing.
+   * Each refresh judges its own topics by its own rules (`judgeMetadata`); one that refuses or is
+   * no longer current installs nothing and keeps its own failure. The rows the others accept form
+   * one image: `this.metadata`, the broker table and the cache are written once, in that order and
+   * synchronously, and the telemetry owner and the routing listeners are told once. Then each of
+   * those refreshes takes the image (`published`), in the order they joined. It serves several
+   * callers, so it runs outside the scope of each.
+   * @private
+   * @param {{ response: object, writtenAt: number|null }} answer the decoded answer, topic and
+   *   partition errors retained for a request that named topics, and the endpoint revision at its
+   *   write
+   * @param {import('./metadataRequests').MetadataDemand[]} demands the refreshes still waiting
+   * @returns {{ overtaken: boolean, failures?: Map<object, Error> }} whether a hint overtook the
+   *   image, and each refresh's own failure
+   */
+  publishAnswer({ response, writtenAt }, demands) {
+    if (writtenAt !== null && this.topology.conflicts(response.brokers ?? [], writtenAt)) {
+      return { overtaken: true }
+    }
+    return sharedSetup(() => {
+      const failures = new Map()
+      const accepted = []
+      const rows = new Set()
+      let merge = false
+      let full = false
+      for (const demand of demands) {
+        let judged
+        try {
+          judged = demand.judge(response)
+        } catch (error) {
+          failures.set(demand, error)
+          continue
+        }
+        if (!judged) continue
+        accepted.push(demand)
+        merge ||= judged.merge
+        full ||= judged.full
+        for (const row of judged.rows) rows.add(row)
+      }
+      if (accepted.length === 0) return { overtaken: false, failures }
+
+      const own = response.topicMetadata.filter((row) => rows.has(row))
+      if (merge) {
+        const replaced = new Set(own.map(({ topic }) => topic))
+        const retained = (this.metadata?.topicMetadata || []).filter(
+          ({ topic }) => !replaced.has(topic)
+        )
+        this.metadata = { ...response, topicMetadata: [...retained, ...own] }
+      } else {
+        this.metadata =
+          own.length === response.topicMetadata.length
+            ? response
+            : { ...response, topicMetadata: own }
+      }
+      // Read once: a listener below can start a rebootstrap that nulls `this.metadata`.
+      const metadata = this.metadata
+      const publication = ++this.metadataPublications
+      // The broker table first, so the routing listeners the cache wakes find every broker the
+      // image names; neither step awaits. Only an answer to a request for every topic, installed
+      // whole, is full: the cache prunes what it does not carry.
+      this.publishOrdinary(metadata.brokers)
+      this.metadataCache.update(metadata, { full: full && !merge })
+      for (const demand of accepted) {
+        try {
+          demand.published(metadata, publication)
+        } catch (error) {
+          failures.set(demand, error)
+        }
+      }
+      return { overtaken: false, failures }
+    })
+  }
+
+  /**
+   * What one refresh installs from an answer, by its own rules: a producer's targets with their
+   * topic errors settled (kept beside the earlier image's other rows), a consumer's established
+   * targets, a plain refresh's own named topics, or the whole answer of a request for every
+   * topic.
+   * @private
+   * @param {object} response decoded answer, topic and partition errors retained
+   * @param {object} refresh the refresh's captured rules, see `refreshMetadataUnshared`
+   * @returns {{ rows: object[], merge: boolean, full: boolean }} the answer's rows it installs,
+   *   whether the earlier image's other rows stay, and whether it is a whole answer for every topic
+   * @throws {import('../errors').KafkaJSProtocolError} the refresh's first topic or partition error
+   */
+  judgeMetadata(response, { topics, accept, establishment, allowLeaderless }) {
+    if (accept) {
+      const settled = this.settleTopicErrors(response.topicMetadata, accept)
+      checkPartitions(settled, { allowLeaderless })
+      const rows = settled.filter(({ topic }) => accept(topic))
+      return { rows, merge: true, full: false }
+    }
+    if (establishment) {
+      const rows = this.isolateUnknownTopics(response.topicMetadata, establishment, {
+        allowLeaderless,
+      })
+      return { rows, merge: false, full: false }
+    }
+    if (topics?.length > 0) {
+      const rows = this.ownTopics(response, topics, { allowLeaderless })
+      return { rows, merge: false, full: false }
+    }
+    return { rows: response.topicMetadata, merge: false, full: true }
+  }
+
+  /**
+   * Judges a plain refresh's own topics as a request naming only them would have been parsed: the
+   * first topic error in wire order, then the first partition error, a partition without a leader
+   * passing only with `allowLeaderless`. A shared request also carried other refreshes' topics;
+   * this refresh installs none of their rows, healthy or not: each of those refreshes installs
+   * its own from the same answer.
+   * @private
+   * @param {object} response decoded answer, topic and partition errors retained
+   * @param {string[]} topics this refresh's names
+   * @param {{ allowLeaderless?: boolean }} options
+   * @returns {object[]} this refresh's rows
+   * @throws {import('../errors').KafkaJSProtocolError} this refresh's first topic or partition error
+   */
+  ownTopics(response, topics, { allowLeaderless }) {
+    const own = new Set(topics)
+    const mine = response.topicMetadata.filter(({ topic }) => own.has(topic))
+    const refused = mine.find(
+      ({ topicErrorCode }) => topicErrorCode != null && failure(topicErrorCode)
+    )
+    if (refused) throw createErrorFromCode(refused.topicErrorCode)
+    checkPartitions(mine, { allowLeaderless })
+    return mine
+  }
+
+  /**
+   * Narrows a consumer refresh's establishment to the topics it asked for. A shared request also
+   * names the targets other refreshes added later; as in a request of its own, this refresh never
+   * judges, installs or establishes those.
+   * @private
+   * @param {TargetEstablishment} establishment
+   * @param {string[]} topics this refresh's names
+   * @returns {TargetEstablishment}
+   */
+  ownEstablishment(establishment, topics) {
+    const own = new Set(topics)
+    return {
+      ...establishment,
+      isTarget: (topic) => own.has(topic) && establishment.isTarget(topic),
     }
   }
 
@@ -1735,7 +2108,8 @@ module.exports = class BrokerPool {
    * checked only then, so a topic error takes precedence over a partition error as in the strict
    * parse, and nothing changes before the whole answer passed. Then the healthy topics are
    * established and installed. A topic that stopped being a target since the refresh began (a
-   * withdrawn first-add row, say) is left out first: it is neither judged, installed nor reported.
+   * withdrawn first-add row, say), or that the refresh did not ask for, is left out first: it is
+   * neither judged, installed nor reported.
    * The Java consumer and franz-go keep a missing topic per topic too.
    *
    * A status is reported only when it changes: once when a topic becomes unavailable, once when a
@@ -2031,7 +2405,7 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * Tries brokers in shuffled order, skipping connection failures as well as callback failures.
+   * Tries brokers in `discoveryOrder`, skipping connection failures as well as callback failures.
    * Other lookup failures propagate immediately. If no callback succeeds, the last connection
    * failure is thrown if any broker failed to connect; otherwise returns null.
    * @public
@@ -2051,7 +2425,7 @@ module.exports = class BrokerPool {
    */
   async withBroker(callback, { fence, guard, preDialCancel } = {}) {
     throwIfRefused(guard)
-    const brokers = shuffle(keys(this.brokers))
+    const brokers = this.discoveryOrder()
     if (brokers.length === 0) {
       throw new KafkaJSBrokerNotFound('No brokers in the broker pool')
     }

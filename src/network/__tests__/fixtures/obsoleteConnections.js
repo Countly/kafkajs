@@ -6,6 +6,7 @@ const { socketCounts, respondWithFrame } = require('../../../../testHelpers/fake
 const { responseHeaderVersion } = require('../../../protocol/headers')
 const metadataPair = require('../../../../testHelpers/wire/metadataV13')
 const { newLogger } = require('testHelpers')
+const { hintEndpoints } = require('../../../../testHelpers/leaderHint')
 
 const NODES = [
   { id: 0, host: 'seed', port: 9092 },
@@ -144,7 +145,10 @@ const createBoundHarness = async ({
         case 'rebootstrap':
           return cluster.brokerPool.rebootstrap('required')
         case 'hint':
-          return cluster.brokerPool.applyNodeEndpoints([{ nodeId: target, ...endpoint }])
+          if (hintEndpoints(cluster, [{ nodeId: target, ...endpoint }]) !== 1) {
+            throw new Error('the hint moved nothing')
+          }
+          return
         case 'refresh': {
           seam.answer('Metadata', () => ({
             brokers: NODES.filter((n) => n.id !== target && n.id < 2)

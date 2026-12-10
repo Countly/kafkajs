@@ -6,6 +6,7 @@ const { createRequire } = require('module')
 const Broker = require('../index')
 const Encoder = require('../../protocol/encoder')
 const ConnectionPool = require('../../network/connectionPool')
+const { ConnectionSetupPolicy, NodeSetupStates } = require('../../network/connectionSetup')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { NETWORK_AUTHENTICATION_FAILURE } = require('../../network/instrumentationEvents')
 const { createLogger, LEVELS } = require('../../loggers')
@@ -96,7 +97,8 @@ describe.each([
   const arrange = (sasl, mechanism, answer) => {
     entries = []
     events = []
-    blackout = new Map()
+    const setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+    blackout = setupStates.blackouts
     const emitter = new InstrumentationEventEmitter()
     emitter.addListener(NETWORK_AUTHENTICATION_FAILURE, (event) => events.push(event))
     const logger = createLogger({
@@ -119,7 +121,7 @@ describe.each([
       connectionTimeout: 3000,
       requestTimeout: 5000,
       authenticationTimeout: 5000,
-      authenticationBlackout: blackout,
+      setupStates,
       instrumentationEmitter: emitter,
     })
     broker = new Broker({ connectionPool: pool, logger, authenticationTimeout: 5000 })

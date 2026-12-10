@@ -13,6 +13,7 @@ const {
   topError,
   until,
 } = require('../../../../testHelpers/shareHarness')
+const { publishHint } = require('../../../../testHelpers/leaderHint')
 const Broker = require('../../../broker')
 const Cluster = require('../../../cluster')
 const RequestQueue = require('../../../network/requestQueue')
@@ -1042,9 +1043,9 @@ describe('public share token contract', () => {
       expect(batchesOf(old.call)).toEqual([
         { firstOffset: '0', lastOffset: '0', acknowledgeTypes: [4] },
       ])
-      await expect(
-        cluster.applyLeaderHint({ topic: 'topic-a', partition: 0, leaderId: 1, leaderEpoch: 2 })
-      ).resolves.toBe(true)
+      expect(
+        publishHint(cluster, { topic: 'topic-a', partition: 0, leaderId: 1, leaderEpoch: 2 })
+      ).toBe(1)
       expect(cluster.cachedLeader('topic-a', 0)).toBe(1)
       await until(
         () =>
@@ -1126,9 +1127,9 @@ describe('public share token contract', () => {
       expect(batchesOf(old.call)).toEqual([
         { firstOffset: '0', lastOffset: '0', acknowledgeTypes: [4] },
       ])
-      await expect(
-        cluster.applyLeaderHint({ topic: 'topic-a', partition: 0, leaderId: 1, leaderEpoch: 2 })
-      ).resolves.toBe(true)
+      expect(
+        publishHint(cluster, { topic: 'topic-a', partition: 0, leaderId: 1, leaderEpoch: 2 })
+      ).toBe(1)
       expect(cluster.cachedLeader('topic-a', 0)).toBe(1)
       await until(
         () => results.every((settled) => settled.length === 1) && h.seen.acks.length === 3,

@@ -90,7 +90,6 @@ describe('dedicated telemetry transport', () => {
     })
     expect(h.brokers).not.toHaveBeenCalled()
     expect(pool).not.toBe(normal)
-    expect(pool.authenticationBlackout).not.toBe(normal.authenticationBlackout)
     expect(pool.setupStates).not.toBe(normal.setupStates)
     expect(pool.pool[0].requestTimeout).toBe(5000)
     expect(pool.pool[0].requestQueue.enforceRequestTimeout).toBe(true)

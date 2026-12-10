@@ -61,7 +61,7 @@ module.exports = class ConnectionPool {
    * @param {ConstructorParameters<typeof Connection>[0] & {
    *   authenticationTimeout?: number,
    *   setupGuard?: () => Error|null,
-   *   authenticationBlackout?: Map<string, { until: number, errorMessage: string }>,
+   *   setupStates?: NodeSetupStates,
    *   drainTimeout?: number,
    *   generation?: number,
    *   poolSize?: number,
@@ -91,13 +91,7 @@ module.exports = class ConnectionPool {
     this.generationBase = options.generation ?? 0
     this.brokerAddress = `${this.host}:${this.port}`
     this.setupPolicy = options.setupPolicy || ConnectionSetupPolicy.resolve(options)
-    this.setupStates = options.setupStates || new NodeSetupStates(this.setupPolicy)
-    if (!options.setupStates) this.setupStates.retain([this.brokerAddress])
-
-    // Broker address -> blackout entry. Defaults to a pool-local map, but a BrokerPool
-    // rebuilding this pool after a connection error injects its own long-lived map instead
-    // (see BrokerPool#buildConnectionPool), so the blackout survives the rebuild.
-    this.authenticationBlackout = options.authenticationBlackout || new Map()
+    if (options.setupStates) this.setupStates = options.setupStates
 
     this.pool = new Array(this.poolSize).fill().map(
       () =>
@@ -110,12 +104,44 @@ module.exports = class ConnectionPool {
     )
   }
 
+  #setupStates = null
+  #releaseSetupStates = null
+  #ownsSetupStates = false
+
+  /**
+   * Setup backoff and authentication blackout for this pool's address. An owner assigns its
+   * shared state, so both carry across rebuilt pools and roles; assigning moves this pool's
+   * reference, and the address stays protected in the assigned state until this pool's final
+   * close (`destroy()` of a retired pool). A pool nobody assigned one to creates a private state
+   * on first use, so a pool that is given its shared state first allocates none. A private state
+   * is cleared when it is replaced or the pool closes finally: nothing else can read it.
+   * @public
+   * @type {NodeSetupStates}
+   */
+  get setupStates() {
+    if (!this.#setupStates) {
+      this.setupStates = new NodeSetupStates(this.setupPolicy)
+      this.#ownsSetupStates = true
+    }
+    return this.#setupStates
+  }
+
+  set setupStates(states) {
+    const previous = this.#setupStates
+    if (states === previous) return
+    const release = this.#releaseSetupStates
+    const owned = this.#ownsSetupStates
+    this.#setupStates = states
+    this.#ownsSetupStates = false
+    this.#releaseSetupStates = states.reference(this.brokerAddress)
+    release?.()
+    if (owned) previous.clear()
+  }
+
   /**
    * Called when a Connection reports SASL_AUTHENTICATION_FAILED (code 58). Blacks this
-   * broker out for `max(authenticationTimeout, 1000ms)`, so getConnection() refuses to
-   * (re)authenticate immediately and turn a bad credential into a reconnect storm. Entries of
-   * other addresses whose pause has ended are dropped first, so the shared map holds only live
-   * pauses.
+   * address out for `max(authenticationTimeout, 1000ms)` in the shared setup state, so no pool
+   * at it (re)authenticates immediately and turns a bad credential into a reconnect storm.
    * @public
    * @param {string} errorMessage A sanitized description of the failure (mechanism, broker,
    *                              stage), surfaced again if a later attempt is refused during
@@ -123,34 +149,16 @@ module.exports = class ConnectionPool {
    */
   recordAuthenticationFailure(errorMessage) {
     const blackoutMs = Math.max(this.authenticationTimeout || 0, MIN_AUTHENTICATION_BLACKOUT_MS)
-    const now = Date.now()
-    for (const [address, entry] of this.authenticationBlackout) {
-      if (entry.until <= now) this.authenticationBlackout.delete(address)
-    }
-    this.authenticationBlackout.set(this.brokerAddress, {
-      until: now + blackoutMs,
-      errorMessage,
-    })
+    this.setupStates.recordAuthenticationFailure(this.brokerAddress, errorMessage, blackoutMs)
   }
 
   /**
    * @private
    * @returns {{ remainingMs: number, errorMessage: string }|null} the active blackout entry
-   *          for this broker, or null if it isn't blacked out (expired entries are pruned)
+   *          for this address, or null if it isn't blacked out (an ended entry is dropped)
    */
   authenticationBlackoutEntry() {
-    const entry = this.authenticationBlackout.get(this.brokerAddress)
-    if (entry == null) {
-      return null
-    }
-
-    const remainingMs = entry.until - Date.now()
-    if (remainingMs <= 0) {
-      this.authenticationBlackout.delete(this.brokerAddress)
-      return null
-    }
-
-    return { remainingMs, errorMessage: entry.errorMessage }
+    return this.setupStates.blackout(this.brokerAddress)
   }
 
   /** Creates one attempt against the current shared owner. @returns {SetupAttempt} */
@@ -427,6 +435,11 @@ module.exports = class ConnectionPool {
    */
   async destroy({ drainTimeout = this.drainTimeout } = {}) {
     const results = await Promise.allSettled(this.map((c) => c.disconnect({ drainTimeout })))
+    // A retired pool's close is final: its address stops being protected in the shared state.
+    if (this.retired) {
+      this.#releaseSetupStates?.()
+      if (this.#ownsSetupStates) this.#setupStates.clear()
+    }
     const failure = results.find(({ status }) => status === 'rejected')
     if (failure) throw failure.reason
   }

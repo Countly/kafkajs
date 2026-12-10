@@ -15,6 +15,7 @@ const { responseHeaderVersion } = require('../../protocol/headers')
 const { CONNECTION_STATUS } = require('../../network/connectionStatus')
 const { partitionResults } = require('../../protocol/requests/produce/partitionResults')
 const { createErrorFromCode } = require('../../protocol/error')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const Decoder = require('../../protocol/decoder')
 const Encoder = require('../../protocol/encoder')
@@ -61,6 +62,8 @@ const {
 
 const TOPIC = 'topic-a'
 const OTHER_TOPIC = 'topic-b'
+/** What the harness cluster reports at every Produce write. */
+const WRITE = { disconnects: 0, recoveries: 0, revision: 0 }
 const RETRY = { retries: 3, initialRetryTime: 10, maxRetryTime: 40, factor: 0, multiplier: 2 }
 /**
  * Seeds of the randomized case. With several batches of a partition allowed in flight, each of
@@ -477,6 +480,7 @@ const createHarness = ({
         produce: jest.fn(async (request) => {
           const refusal = request.guard?.(100)
           if (refusal) throw refusal
+          request[ON_WRITE]?.()
           produced.push({ nodeId: id, request })
           return answer(request, id)
         }),
@@ -509,7 +513,8 @@ const createHarness = ({
     findGroupCoordinator: jest.fn(async () => coordinator),
     topicId: () => undefined,
     removeBroker: jest.fn(),
-    applyLeaderHint: jest.fn(async () => true),
+    hintWrite: jest.fn(() => WRITE),
+    publishLeaderHints: jest.fn(() => 1),
   })
   const eosManager = createEosManager({
     logger,
@@ -1793,20 +1798,21 @@ describe('Producer > the idempotent drain loop', () => {
         },
       })
       await harness.start()
-      harness.cluster.applyLeaderHint.mockImplementation(async () => {
+      harness.cluster.publishLeaderHints.mockImplementation(() => {
         harness.layout[TOPIC][0] = 2
-        return true
+        return 1
       })
 
       await harness.send([{ topic: TOPIC, messages: records(0) }])
 
-      expect(harness.cluster.applyLeaderHint).toHaveBeenCalledWith({
-        topic: TOPIC,
-        partition: 0,
-        leaderId: 2,
-        leaderEpoch: 6,
-        nodeEndpoints: [{ nodeId: 2, host: 'b', port: 9092 }],
-      })
+      expect(harness.cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
+      expect(harness.cluster.publishLeaderHints).toHaveBeenCalledWith(
+        {
+          hints: [{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 6 }],
+          nodeEndpoints: [{ nodeId: 2, host: 'b', port: 9092 }],
+        },
+        { write: WRITE, topicIds: new Map([[TOPIC, null]]), fence: undefined }
+      )
       expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
       expect(harness.sent().map(({ nodeId }) => nodeId)).toEqual([1, 2])
     })
@@ -1831,9 +1837,11 @@ describe('Producer > the idempotent drain loop', () => {
 
       await harness.send([{ topic: TOPIC, messages: records(0) }])
 
-      expect(harness.cluster.applyLeaderHint).toHaveBeenCalledWith(
-        expect.objectContaining({ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 6 }),
-        { fence: generation }
+      expect(harness.cluster.publishLeaderHints).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hints: [{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 6 }],
+        }),
+        expect.objectContaining({ fence: generation })
       )
     })
 
@@ -1852,10 +1860,13 @@ describe('Producer > the idempotent drain loop', () => {
         },
       })
       await harness.start()
-      harness.cluster.applyLeaderHint.mockRejectedValue(new Error('bad endpoint'))
+      harness.cluster.publishLeaderHints.mockImplementation(() => {
+        throw new Error('bad endpoint')
+      })
       harness.cluster.refreshMetadata.mockRejectedValue(new Error('no metadata'))
 
       await expect(harness.send([{ topic: TOPIC, messages: records(0) }])).resolves.toHaveLength(1)
+      expect(harness.cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
       expect(harness.produced).toHaveLength(2)
     })
 
@@ -2971,8 +2982,8 @@ describe('Producer > the idempotent drain loop', () => {
       expect(harness.manager.sequencer.entry(TOPIC, 1)).toMatchObject({ lastAckedSequence: 0 })
     })
 
-    test('a producer that starts disconnecting while a pass waits on a leader hint neither reconnects, refreshes nor sends again', async () => {
-      const hint = deferred()
+    test('a producer that starts disconnecting while a pass waits on a metadata refresh neither reconnects nor sends again', async () => {
+      const refresh = deferred()
       const firstAnswer = deferred()
       const harness = createHarness({
         layout: { [TOPIC]: { 0: 1, 1: 1 } },
@@ -2982,12 +2993,10 @@ describe('Producer > the idempotent drain loop', () => {
             await firstAnswer.promise
             return respond(request, nodeId)
           }
-          const results = respond(request, nodeId, { 'topic-a/0': NOT_LEADER_OR_FOLLOWER })
-          results[0].error.currentLeader = { leaderId: 1, leaderEpoch: 2 }
-          return results
+          return respond(request, nodeId, { 'topic-a/0': NOT_LEADER_OR_FOLLOWER })
         },
       })
-      harness.cluster.applyLeaderHint.mockImplementation(() => hint.promise)
+      harness.cluster.refreshMetadata.mockImplementation(() => refresh.promise)
       await harness.start()
       const first = harness.send([{ topic: TOPIC, messages: records(1) }]).catch((e) => e)
       await settle()
@@ -2996,16 +3005,17 @@ describe('Producer > the idempotent drain loop', () => {
       const hinted = harness.send([{ topic: TOPIC, messages: records(0) }]).catch((e) => e)
       await settle()
       const produced = harness.produced.length
+      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
 
       harness.setStatus(CONNECTION_STATUS.DISCONNECTING)
       harness.cluster.isConnected.mockReturnValue(false)
       firstAnswer.resolve()
       await settle()
-      hint.resolve(true)
+      refresh.resolve()
       const [firstOutcome, heldOutcome, hintedOutcome] = await Promise.all([first, held, hinted])
 
       expect(harness.cluster.connect).not.toHaveBeenCalled()
-      expect(harness.cluster.refreshMetadata).not.toHaveBeenCalled()
+      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
       expect(harness.produced).toHaveLength(produced)
       expect(firstOutcome).toEqual([expect.objectContaining({ partition: 1 })])
       expect(heldOutcome.message).toMatch(/disconnecting/)

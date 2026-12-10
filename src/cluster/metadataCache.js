@@ -72,6 +72,41 @@ module.exports = class MetadataCache {
     this.generation = 0
     /** @type {Set<() => void>} synchronous internal listeners, independent of instrumentation */
     this.routingListeners = new Set()
+    /** @type {Set<(topic?: string, partition?: number) => void>} see `onPartitionRouted` */
+    this.partitionListeners = new Set()
+  }
+
+  /**
+   * Subscribes to the routing of single partitions. The handler runs synchronously, at the write,
+   * each time the cache accepts another leader or leader epoch for a partition or first learns
+   * it; with no `partition` when a whole topic is forgotten, pruned or recreated, and with no
+   * arguments when everything is cleared. A write that repeats the cached pair calls nothing. It
+   * runs before the routing listeners of the same change are told, so it must only record: a
+   * handler that throws is logged and skipped.
+   * @param {(topic?: string, partition?: number) => void} handler
+   * @returns {() => void} idempotent unsubscribe
+   */
+  onPartitionRouted(handler) {
+    this.partitionListeners.add(handler)
+    return () => this.partitionListeners.delete(handler)
+  }
+
+  /**
+   * @private
+   * @param {string} [topic]
+   * @param {number} [partition]
+   * @returns {void}
+   */
+  publishPartitionRouted(topic, partition) {
+    for (const listener of this.partitionListeners) {
+      try {
+        listener(topic, partition)
+      } catch (e) {
+        this.logger.error('Partition routing listener threw, ignoring it', {
+          error: describeThrown(e),
+        })
+      }
+    }
   }
 
   /**
@@ -106,11 +141,9 @@ module.exports = class MetadataCache {
    * @param {object} [options]
    * @param {boolean} [options.full=false] true when the refresh was unscoped, i.e. the response
    *        describes every topic in the cluster
-   * @param {() => boolean} [options.isCurrent] refuses stale work before any cache/event effect
    * @returns {void}
    */
-  update(metadata, { full = false, isCurrent = () => true } = {}) {
-    if (!isCurrent()) return
+  update(metadata, { full = false } = {}) {
     const liveBrokerIds = this.liveBrokerIds(metadata)
 
     this.generation += 1
@@ -129,6 +162,7 @@ module.exports = class MetadataCache {
       // Step 1 - topic-id diff, before any epoch comparison. A recreation drops this topic's
       // partition entries entirely, so the new incarnation's epoch 0 is accepted.
       const recreation = this.diffTopicId(name, entry, topicMetadata.topicId)
+      const idAdopted = this.adoptsTopicId(entry, topicMetadata.topicId)
 
       if (!entry || recreation) {
         entry = { topicId: null, seenAt: 0, decodedReleased: false, partitions: new Map() }
@@ -138,6 +172,7 @@ module.exports = class MetadataCache {
       if (recreation) {
         recreations = recreations || []
         recreations.push(recreation)
+        this.publishPartitionRouted(name)
       }
 
       // The all-zero uuid is "no id", not an id: a broker answers with it while a topic is deleted
@@ -152,18 +187,17 @@ module.exports = class MetadataCache {
         const cached = entry.partitions.get(partition.partitionId)
 
         if (!cached) {
-          entry.partitions.set(partition.partitionId, {
-            leader: partition.leader,
-            leaderEpoch: partition.leaderEpoch,
-            decoded: partition,
-          })
+          this.learn(entry, name, partition, partition)
           continue
         }
 
-        // Step 2 - never defend a positive leader the cluster no longer advertises.
-        // Step 3 - compare only when both sides know their epoch.
-        if (this.isStale(cached, partition, liveBrokerIds)) {
-          this.logger.debug('Ignoring stale metadata for partition, keeping the cached leader', {
+        // Re-seated in both branches: the previous response's object is about to be discarded.
+        cached.decoded = partition
+
+        // Step 2 - compare only when both sides know their epoch; a lower epoch is never installed,
+        // unless the topic's id was unknown until now (its epochs are not comparable).
+        if (!idAdopted && this.isStale(cached, partition)) {
+          this.logger.debug('Ignoring stale metadata for partition, keeping the cached epoch', {
             topic: name,
             partition: partition.partitionId,
             cachedLeaderEpoch: cached.leaderEpoch,
@@ -171,13 +205,16 @@ module.exports = class MetadataCache {
           })
           partition.leader = cached.leader
           partition.leaderEpoch = cached.leaderEpoch
+          this.releaseUnnamedLeader(name, partition.partitionId, cached, liveBrokerIds)
         } else {
-          cached.leader = partition.leader
-          cached.leaderEpoch = partition.leaderEpoch
+          this.writeLeader(
+            name,
+            partition.partitionId,
+            cached,
+            partition.leader,
+            partition.leaderEpoch
+          )
         }
-
-        // Re-seated in both branches: the previous response's object is about to be discarded.
-        cached.decoded = partition
       }
 
       if (entry.topicId != null) {
@@ -208,9 +245,9 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Notifies the routing listeners. Conservative: it does not diff what changed.
+   * Notifies the routing listeners. Conservative: it does not diff what changed. The leader hint
+   * publisher calls it once per answer, after all of that answer's writes.
    * Listeners can start long-lived work, so they must not inherit the publishing discovery.
-   * @private
    * @returns {void}
    */
   publishRoutingChange() {
@@ -236,7 +273,10 @@ module.exports = class MetadataCache {
     if (entry?.topicId != null) this.topicIds.delete(entry.topicId)
     this.topics.delete(topic)
     this.pendingTopics.delete(topic)
-    if (entry) this.publishRoutingChange()
+    if (entry) {
+      this.publishPartitionRouted(topic)
+      this.publishRoutingChange()
+    }
   }
 
   /**
@@ -282,6 +322,7 @@ module.exports = class MetadataCache {
         this.topics.delete(name)
         this.pendingTopics.delete(name)
         entry.topicId != null && this.topicIds.delete(entry.topicId)
+        this.publishPartitionRouted(name)
         continue
       }
 
@@ -309,7 +350,7 @@ module.exports = class MetadataCache {
    * `update()` applies. It never seats a `decoded` reference - the response's partition objects
    * are not the ones the routing path reads - and never releases, prunes or re-stamps another
    * entry. A pair it accepts *is* written through to an existing `decoded`, exactly as
-   * `applyLeaderHint` does, so the cached view and the routing view cannot diverge. Every name it
+   * `writeLeader` does, so the cached view and the routing view cannot diverge. Every name it
    * resolves to a usable id that the client does not target is marked pending, whether this call
    * created its entry or an earlier refresh did, so a scoped refresh cannot drop it before its
    * owner registers it. Rows with a topic error or no name are skipped, as in `update()`.
@@ -329,6 +370,7 @@ module.exports = class MetadataCache {
       const name = topicMetadata.topic
       let entry = this.topics.get(name)
       const recreation = this.diffTopicId(name, entry, topicMetadata.topicId)
+      const idAdopted = this.adoptsTopicId(entry, topicMetadata.topicId)
 
       if (!entry || recreation) {
         entry = { topicId: null, seenAt: 0, decodedReleased: false, partitions: new Map() }
@@ -338,6 +380,7 @@ module.exports = class MetadataCache {
       if (recreation) {
         recreations = recreations || []
         recreations.push(recreation)
+        this.publishPartitionRouted(name)
       }
 
       const usableId = this.usableTopicId(topicMetadata.topicId)
@@ -349,30 +392,25 @@ module.exports = class MetadataCache {
         const cached = entry.partitions.get(partition.partitionId)
 
         if (!cached) {
-          entry.partitions.set(partition.partitionId, {
-            leader: partition.leader,
-            leaderEpoch: partition.leaderEpoch,
-            decoded: null,
-          })
+          this.learn(entry, name, partition, null)
           changed = true
           continue
         }
 
-        if (this.isStale(cached, partition, liveBrokerIds)) {
+        if (!idAdopted && this.isStale(cached, partition)) {
+          changed =
+            this.releaseUnnamedLeader(name, partition.partitionId, cached, liveBrokerIds) || changed
           continue
         }
 
         changed =
-          changed ||
-          cached.leader !== partition.leader ||
-          cached.leaderEpoch !== partition.leaderEpoch
-        cached.leader = partition.leader
-        cached.leaderEpoch = partition.leaderEpoch
-
-        if (cached.decoded) {
-          cached.decoded.leader = partition.leader
-          cached.decoded.leaderEpoch = partition.leaderEpoch
-        }
+          this.writeLeader(
+            name,
+            partition.partitionId,
+            cached,
+            partition.leader,
+            partition.leaderEpoch
+          ) || changed
       }
 
       if (entry.topicId != null) {
@@ -401,25 +439,43 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Whether a response's partition is provably behind what the cache already accepted: the cached
-   * leader is still advertised or is `-1` (an election the cache has seen, which a lagging
-   * response must not undo), both sides know their epoch, and the response's is older. A cached
-   * positive leader the response no longer advertises is not defended. Shared by `update()` and
-   * `updateTopicsById()` so the monotonic rule cannot drift between them.
+   * Whether a response's partition is provably behind what the cache already accepted: both sides
+   * know their epoch and the response's is older, whichever brokers either names. A lower epoch is
+   * never installed, as in the Java client's `Metadata#updateLatestMetadata`. Shared by `update()`
+   * and `updateTopicsById()` so the monotonic rule cannot drift between them.
    *
    * @private
    * @param {{ leader: number, leaderEpoch: number }} cached
    * @param {{ leader: number, leaderEpoch: number }} partition
-   * @param {Set<number>} liveBrokerIds
    * @returns {boolean}
    */
-  isStale(cached, partition, liveBrokerIds) {
+  isStale(cached, partition) {
     return (
-      (cached.leader === NO_LEADER_ID || liveBrokerIds.has(cached.leader)) &&
       cached.leaderEpoch > UNKNOWN_EPOCH &&
       partition.leaderEpoch > UNKNOWN_EPOCH &&
       partition.leaderEpoch < cached.leaderEpoch
     )
+  }
+
+  /**
+   * Makes a defended partition's leader unknown (`-1`, epoch kept) when the response that is
+   * behind it does not advertise that leader: the client cannot route to a broker the cluster
+   * does not name, and the next response at the cached epoch or later sets the leader. In the
+   * cache and in the routing copy. An image that names no broker at all changes nothing, as it
+   * changes no broker table. A later image that names the broker again does not give the leader
+   * back until its epoch reaches the cached one.
+   *
+   * @private
+   * @param {string} topic
+   * @param {number} partition
+   * @param {{ leader: number, leaderEpoch: number, decoded: object|null }} cached
+   * @param {Set<number>} liveBrokerIds
+   * @returns {boolean} true when the leader was cleared
+   */
+  releaseUnnamedLeader(topic, partition, cached, liveBrokerIds) {
+    if (liveBrokerIds.size === 0) return false
+    if (cached.leader === NO_LEADER_ID || liveBrokerIds.has(cached.leader)) return false
+    return this.writeLeader(topic, partition, cached, NO_LEADER_ID, cached.leaderEpoch)
   }
 
   /**
@@ -442,6 +498,21 @@ module.exports = class MetadataCache {
    */
   isHealthyRow({ topic, topicErrorCode }) {
     return topic != null && !topicErrorCode
+  }
+
+  /**
+   * Whether a row gives a usable id to a cached topic that had none (it was first seen while being
+   * created). Its epochs cannot be compared with the new incarnation's, so the row is accepted as
+   * it stands; this is not a recreation and emits nothing. As Java 4.0.0 `Metadata#updateLatestMetadata`
+   * (`topicId != null && !topicId.equals(oldTopicId)`, where `oldTopicId` may be null).
+   *
+   * @private
+   * @param {{ topicId: string|null }|undefined} entry
+   * @param {string|null|undefined} topicId the id the fresh response carries
+   * @returns {boolean}
+   */
+  adoptsTopicId(entry, topicId) {
+    return entry != null && entry.topicId == null && this.usableTopicId(topicId) != null
   }
 
   /**
@@ -475,46 +546,75 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Applies a leader hint the broker attached to a produce error (KIP-951). Synchronous, and the
-   * write-through onto the decoded partition object makes it visible to every cluster route
-   * immediately - `findLeaderForPartitions`, `fetchTopicsOffset` and the consumer's read-replica
-   * selection all read that object. A topic whose `decoded` reference was released (it was absent
-   * from the last response) still updates the cached pair; the next refresh that carries the
-   * topic re-seats `decoded` and the routing structure catches up there.
-   *
+   * The cached partition a leader hint may move, or null: the topic is still the incarnation the
+   * hinted request was written for, and the hint's epoch is newer than the cached one. Any epoch
+   * is newer than an unknown cached one.
    * @param {string} topic
    * @param {number} partition
-   * @param {{ leaderId: number, leaderEpoch: number }} hint
-   * @returns {boolean} true when the hint advanced the epoch and was applied
+   * @param {string|null} topicId the topic's id when the request was written; null when unknown
+   * @param {number} leaderEpoch
+   * @returns {{ leader: number, leaderEpoch: number, decoded: object|null }|null}
    */
-  applyLeaderHint(topic, partition, { leaderId, leaderEpoch }) {
-    // ProduceResponse's CurrentLeader defaults to { LeaderId: -1, LeaderEpoch: -1 } when the
-    // broker has no hint to offer - never a real leader, regardless of the cached epoch.
-    if (leaderId === NO_LEADER_ID) {
-      return false
-    }
-
+  hintTarget(topic, partition, topicId, leaderEpoch) {
     const entry = this.topics.get(topic)
-    const cached = entry && entry.partitions.get(partition)
+    const cached = entry?.partitions.get(partition)
+    if (!cached || entry.topicId !== topicId) return null
+    if (cached.leaderEpoch > UNKNOWN_EPOCH && leaderEpoch <= cached.leaderEpoch) return null
+    return cached
+  }
 
-    if (!cached) {
-      return false
-    }
-
-    if (cached.leaderEpoch > UNKNOWN_EPOCH && leaderEpoch <= cached.leaderEpoch) {
-      return false
-    }
-
+  /**
+   * Writes a leader and epoch into a cached partition and its routing copy. When the pair changed,
+   * the partition listeners are told at once (`onPartitionRouted`); the routing listeners are not:
+   * the caller tells them once its whole publication is written.
+   * @param {string} topic
+   * @param {number} partition
+   * @param {{ leader: number, leaderEpoch: number, decoded: object|null }} cached
+   * @param {number} leaderId
+   * @param {number} leaderEpoch
+   * @returns {boolean} whether the pair changed
+   */
+  writeLeader(topic, partition, cached, leaderId, leaderEpoch) {
+    const changed = cached.leader !== leaderId || cached.leaderEpoch !== leaderEpoch
     cached.leader = leaderId
     cached.leaderEpoch = leaderEpoch
-
     if (cached.decoded) {
       cached.decoded.leader = leaderId
       cached.decoded.leaderEpoch = leaderEpoch
     }
+    if (changed) this.publishPartitionRouted(topic, partition)
+    return changed
+  }
 
-    this.publishRoutingChange()
-    return true
+  /**
+   * Records a partition its topic's entry does not hold yet, and tells the partition listeners.
+   * @private
+   * @param {{ partitions: Map<number, object> }} entry the topic's entry
+   * @param {string} topic
+   * @param {{ partitionId: number, leader: number, leaderEpoch: number }} partition the decoded row
+   * @param {object|null} decoded the routing copy, `null` when nothing routes through it
+   * @returns {void}
+   */
+  learn(entry, topic, partition, decoded) {
+    entry.partitions.set(partition.partitionId, {
+      leader: partition.leader,
+      leaderEpoch: partition.leaderEpoch,
+      decoded,
+    })
+    this.publishPartitionRouted(topic, partition.partitionId)
+  }
+
+  /**
+   * @param {number} nodeId
+   * @returns {boolean} whether any cached partition is led by this broker
+   */
+  leads(nodeId) {
+    for (const entry of this.topics.values()) {
+      for (const cached of entry.partitions.values()) {
+        if (cached.leader === nodeId) return true
+      }
+    }
+    return false
   }
 
   /**
@@ -541,14 +641,7 @@ module.exports = class MetadataCache {
       return false
     }
 
-    cached.leaderEpoch = UNKNOWN_EPOCH
-
-    // `decoded` is null for a topic released by `releaseTopicsAbsentFrom`; guarded exactly as
-    // `applyLeaderHint` guards it.
-    if (cached.decoded) {
-      cached.decoded.leaderEpoch = UNKNOWN_EPOCH
-    }
-
+    this.writeLeader(topic, partition, cached, cached.leader, UNKNOWN_EPOCH)
     this.publishRoutingChange()
     return true
   }
@@ -598,6 +691,7 @@ module.exports = class MetadataCache {
     this.topics.clear()
     this.topicIds.clear()
     this.pendingTopics.clear()
+    this.publishPartitionRouted()
     this.publishRoutingChange()
   }
 

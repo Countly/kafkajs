@@ -52,6 +52,7 @@ describe('Consumer > fetch partition error contract', () => {
       [9, 'REPLICA_NOT_AVAILABLE'],
       [56, 'KAFKA_STORAGE_ERROR'],
       [74, 'FENCED_LEADER_EPOCH'],
+      [78, 'OFFSET_NOT_AVAILABLE'],
       [100, 'UNKNOWN_TOPIC_ID'],
       [103, 'INCONSISTENT_TOPIC_ID'],
       [106, 'FETCH_SESSION_TOPIC_ID_ERROR'],
@@ -101,29 +102,48 @@ describe('Consumer > fetch partition error contract', () => {
       expect(lastFetchRequest()[0].currentLeaderEpoch).toEqual(-1)
     })
 
-    test('OFFSET_NOT_AVAILABLE (78) skips the partition, keeps its preferred replica, does not refresh', async () => {
-      const { group, cluster, setResponse } = await createFetchGroup({ partitions: [0] })
-      group.preferredReadReplicasPerTopicPartition[TOPIC] = {
-        0: { nodeId: 2, expireAt: Date.now() + 60000 },
+    test.each([
+      [3, 'UNKNOWN_TOPIC_OR_PARTITION'],
+      [5, 'LEADER_NOT_AVAILABLE'],
+      [6, 'NOT_LEADER_FOR_PARTITION'],
+      [9, 'REPLICA_NOT_AVAILABLE'],
+      [56, 'KAFKA_STORAGE_ERROR'],
+      [74, 'FENCED_LEADER_EPOCH'],
+      [78, 'OFFSET_NOT_AVAILABLE'],
+      [100, 'UNKNOWN_TOPIC_ID'],
+      [103, 'INCONSISTENT_TOPIC_ID'],
+      [106, 'FETCH_SESSION_TOPIC_ID_ERROR'],
+    ])(
+      '%i (%s) from the preferred read replica drops that replica and refreshes metadata once',
+      async (errorCode) => {
+        const { group, cluster, setResponse } = await createFetchGroup({
+          partitions: [0, 1],
+          preferredReadReplica: 2,
+        })
+        // A steady-state round: both positions were already checked against the leader epoch the
+        // cluster reports, so entering position validation is not what drops a preference here.
+        group.positionValidator.markValidated(TOPIC, 0, cluster.leaderEpoch())
+        group.positionValidator.markValidated(TOPIC, 1, cluster.leaderEpoch())
+
+        setResponse(
+          fetchResponse([
+            { partition: 0, errorCode },
+            { partition: 1, errorCode: 0 },
+          ])
+        )
+        // The round is addressed to the preferred replica: a partition with a live preference is
+        // fetched from that node, not from its leader.
+        const batches = await group.fetch(2)
+
+        expect(batches.map(({ partition }) => partition)).toEqual([1])
+        expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
+        expect(group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
+        // The partition the replica served keeps its preference.
+        expect(group.preferredReadReplicasPerTopicPartition[TOPIC][1]).toEqual(
+          expect.objectContaining({ nodeId: 2 })
+        )
       }
-      // A steady-state round: the partition's position was already checked against the leader
-      // epoch the cluster reports, so entering position validation is not what drops the
-      // preference here - only the skip could.
-      group.positionValidator.markValidated(TOPIC, 0, cluster.leaderEpoch())
-
-      setResponse(fetchResponse([{ partition: 0, errorCode: 78 }]))
-      // The round is addressed to the preferred replica: a partition with a live preference is
-      // fetched from that node, not from its leader.
-      const batches = await group.fetch(2)
-
-      expect(batches).toEqual([])
-      expect(cluster.refreshMetadata).not.toHaveBeenCalled()
-      expect(group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toEqual(
-        expect.objectContaining({ nodeId: 2 })
-      )
-      // The skip really ran, rather than the round never reaching the response walk.
-      expect([...group.consecutiveFetchErrors.keys()]).toEqual([`${TOPIC}|0`])
-    })
+    )
 
     test('OFFSET_MOVED_TO_TIERED_STORAGE (109) is thrown, as any unhandled partition error is', async () => {
       const { group, setResponse } = await createFetchGroup({ partitions: [0] })

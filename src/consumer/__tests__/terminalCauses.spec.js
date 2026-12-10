@@ -2371,10 +2371,21 @@ describe('Consumer > partition handler retry state', () => {
       const { run, token } = await pausedFailure()
       if (change === 'seek') run.consumer.seek({ topic: 'topic-a', partition: 0, offset: '40' })
       if (change === 'truncate') {
-        await run.group.applyValidationOutcome('topic-a', 0, '40', {
-          action: 'truncated',
-          divergingOffset: '39',
+        const validator = run.group.positionValidator
+        const { generation } = validator.request('topic-a', 0, {
+          offset: '40',
+          trackedEpoch: 3,
+          currentLeaderEpoch: 4,
         })
+        const attempt = {
+          partition: 0,
+          entry: validator.entryOf('topic-a', 0),
+          currentLeaderEpoch: 4,
+          generation,
+          requestClock: run.group.acquireClock,
+        }
+        const outcome = { action: 'truncated', divergingOffset: '39', leaderEpoch: 3 }
+        expect(run.group.publishValidationOutcome('topic-a', attempt, '40', outcome)).toBe(true)
       }
       expect(run.runner.partitionRetries.size).toBe(0)
       expect(run.group.acquired.get('topic-a|0').assignmentToken).not.toBe(token)

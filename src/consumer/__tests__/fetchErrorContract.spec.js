@@ -16,7 +16,7 @@ describe('Consumer > fetch error contract', () => {
       [56, 'stale-metadata'], //    KAFKA_STORAGE_ERROR
       [74, 'stale-metadata'], //    FENCED_LEADER_EPOCH
       [75, 'skip-and-forget-epoch'], // UNKNOWN_LEADER_EPOCH
-      [78, 'skip'], //              OFFSET_NOT_AVAILABLE
+      [78, 'stale-metadata'], //    OFFSET_NOT_AVAILABLE
       [100, 'stale-metadata'], //   UNKNOWN_TOPIC_ID
       [103, 'stale-metadata'], //   INCONSISTENT_TOPIC_ID
       [106, 'stale-metadata'], //   FETCH_SESSION_TOPIC_ID_ERROR

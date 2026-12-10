@@ -46,7 +46,8 @@ it.each([
 it('keeps backoff counted from failure and one node independent of another', () => {
   const p = Policy.resolve({}, () => 0.5)
   const s = new States(p)
-  s.retain(['a', 'b'])
+  s.reference('a')
+  s.reference('b')
   const first = s.begin('a')
   expect(s.failed('a', 10, first)).toBe(true)
   expect(s.failed('a', 10, first)).toBe(false)
@@ -62,7 +63,7 @@ it('keeps backoff counted from failure and one node independent of another', () 
 
 it('rejects late old failures after sibling ready and delete/recreate', () => {
   const s = new States(Policy.resolve({}, () => 0.5))
-  s.retain(['a'])
+  s.reference('a')
   const old = s.begin('a')
   const sibling = s.begin('a')
   s.ready('a', sibling)
@@ -76,22 +77,30 @@ it('rejects late old failures after sibling ready and delete/recreate', () => {
   expect(s.live.size).toBe(0)
 })
 
-it('bounds state by current endpoints plus live attempts across address churn', () => {
-  const s = new States(Policy.resolve({}, () => 0.5))
+it('bounds unreferenced failures at 256 across address churn while a live attempt survives', () => {
+  let time = 0
+  const s = new States(
+    Policy.resolve({}, () => 0.5),
+    { now: () => time }
+  )
   const live = s.begin('old')
   for (let n = 0; n < 1000; n++) {
+    time = n
     const address = String(n)
-    s.retain([address])
-    const token = s.begin(address)
-    s.failed(address, n, token)
-    expect(s.entries.size).toBeLessThanOrEqual(2)
+    const release = s.reference(address)
+    s.failed(address, n, s.begin(address))
+    release()
+    expect(s.entries.size).toBeLessThanOrEqual(257)
   }
-  s.retain([])
-  expect(s.entries.size).toBe(1)
+  expect(s.entries.size).toBe(257)
+  expect(s.entries.has('743')).toBe(false)
+  expect(s.entries.has('744')).toBe(true)
   s.failed('old', 1001, live)
-  expect(s.entries.size).toBe(0)
+  expect(s.entries.size).toBe(256)
+  expect(s.entries.has('old')).toBe(true)
   const pending = s.begin('a')
   s.clear()
+  expect(s.timer).toBeNull()
   expect(s.failed('a', 1002, pending)).toBe(false)
   s.finish('a', pending)
   expect(s.entries.size).toBe(0)
@@ -103,7 +112,7 @@ describe('attempt settlement', () => {
     jest.useFakeTimers()
     policy = Policy.resolve({}, () => 0.5)
     states = new States(policy)
-    states.retain(['a'])
+    states.reference('a')
   })
   afterEach(() => {
     expect(jest.getTimerCount()).toBe(0)

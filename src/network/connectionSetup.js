@@ -102,30 +102,90 @@ class ConnectionSetupPolicy {
   }
 }
 
-/** Revisioned failure state shared by every pool for one client. */
+/** Unreferenced failure entries, and separately blackout entries, one cache keeps at most. */
+const UNREFERENCED_CAP = 256
+
+/** @returns {number} monotonic milliseconds */
+const monotonic = () => Number(process.hrtime.bigint()) / 1e6
+
+/**
+ * Setup failure and authentication blackout state, keyed by `host:port`, shared by every pool of
+ * one client and so of one security context, whatever its role (bootstrap, ordinary,
+ * coordinator). An address is protected while a pool at it lives (constructing, active or
+ * draining) or a setup token at it is live; protected state is never evicted or expired. Other
+ * failure entries are kept until the maximum reconnect backoff after their last failure (never
+ * before their retry time), and blackouts until they end, each with at most 256 entries, the
+ * oldest evicted first. One unref'd timer, armed for the nearest expiry, removes them unattended.
+ */
 class NodeSetupStates {
-  /** @param {ConnectionSetupPolicy} policy timing rules */
-  constructor(policy) {
+  /**
+   * @param {ConnectionSetupPolicy} policy timing rules
+   * @param {{ now?: () => number }} [options] monotonic clock
+   */
+  constructor(policy, { now = monotonic } = {}) {
     this.policy = policy
+    this.now = now
+    /** @type {Map<string, {revision: bigint, failures: number, retryAt: number, expiresAt: number}>} */
     this.entries = new Map()
+    /** @type {Map<string, {until: number, errorMessage: string}>} */
+    this.blackouts = new Map()
+    /** @type {Map<string, number>} live pools per address */
+    this.refs = new Map()
+    /** @type {Map<string, Set<object>>} live setup tokens per address */
     this.live = new Map()
-    this.endpoints = new Set()
     this.sequence = 0n
+    this.timer = null
+    this.timerAt = Infinity
   }
 
   /**
-   * Replaces the bootstrap/metadata endpoint union and prunes removed settled addresses.
-   * @param {Iterable<string>} addresses eligible endpoints
-   * @returns {void}
+   * Protects an address while the caller's pool lives.
+   * @param {string} address endpoint
+   * @returns {() => void} releases this reference once; later calls do nothing
    */
-  retain(addresses) {
-    this.endpoints = new Set(addresses)
-    for (const address of this.entries.keys()) this.prune(address)
+  reference(address) {
+    this.refs.set(address, (this.refs.get(address) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const count = this.refs.get(address) - 1
+      if (count > 0) this.refs.set(address, count)
+      else this.refs.delete(address)
+      this.settle()
+    }
   }
 
-  /** @param {string} address endpoint @returns {void} */
-  prune(address) {
-    if (!this.endpoints.has(address) && !this.live.has(address)) this.entries.delete(address)
+  /** @param {string} address endpoint @returns {boolean} whether a pool or token holds it */
+  isProtected(address) {
+    return this.refs.has(address) || this.live.has(address)
+  }
+
+  /**
+   * Starts a blackout after a SASL authentication failure, replacing an earlier one.
+   * @param {string} address endpoint
+   * @param {string} errorMessage sanitized description surfaced on refusal
+   * @param {number} blackoutMs pause length
+   * @returns {void}
+   */
+  recordAuthenticationFailure(address, errorMessage, blackoutMs) {
+    this.blackouts.delete(address)
+    this.blackouts.set(address, { until: this.now() + blackoutMs, errorMessage })
+    this.settle()
+  }
+
+  /**
+   * @param {string} address endpoint
+   * @returns {{ remainingMs: number, errorMessage: string }|null} the running blackout, else null
+   */
+  blackout(address) {
+    const entry = this.blackouts.get(address)
+    if (!entry) return null
+    const remainingMs = entry.until - this.now()
+    if (remainingMs > 0) return { remainingMs, errorMessage: entry.errorMessage }
+    this.blackouts.delete(address)
+    this.settle()
+    return null
   }
 
   /** @param {string} address endpoint @param {number} now monotonic ms @returns {object} snapshot */
@@ -146,7 +206,7 @@ class NodeSetupStates {
   begin(address) {
     let entry = this.entries.get(address)
     if (!entry) {
-      entry = { revision: ++this.sequence, failures: 0, retryAt: 0 }
+      entry = { revision: ++this.sequence, failures: 0, retryAt: 0, expiresAt: 0 }
       this.entries.set(address, entry)
     }
     const token = { id: ++this.sequence, entry, active: true }
@@ -167,6 +227,10 @@ class NodeSetupStates {
     const entry = token.entry
     entry.failures += 1
     entry.retryAt = now + this.policy.waitFor(entry.failures)
+    entry.expiresAt = Math.max(now + this.policy.waitCeiling, entry.retryAt)
+    // Map order is last-failure order, so eviction takes the oldest failure first.
+    this.entries.delete(address)
+    this.entries.set(address, entry)
     this.finish(address, token)
     return true
   }
@@ -184,6 +248,7 @@ class NodeSetupStates {
     }
     this.entries.delete(address)
     if (token) this.finish(address, token)
+    else this.settle()
     return true
   }
 
@@ -193,13 +258,83 @@ class NodeSetupStates {
     const live = this.live.get(address)
     live?.delete(token)
     if (live?.size === 0) this.live.delete(address)
-    this.prune(address)
+    this.settle()
   }
 
-  /** Invalidates all reports on final user disconnect. @returns {void} */
+  /**
+   * Invalidates all reports and blackouts on final user disconnect and stops the timer. Pool
+   * references and live tokens stay: their owners release them, and a token's late report
+   * applies to nothing.
+   * @returns {void}
+   */
   clear() {
     this.entries.clear()
-    this.endpoints.clear()
+    this.blackouts.clear()
+    this.arm(Infinity)
+  }
+
+  /**
+   * Drops expired unprotected failures and ended blackouts, evicts the oldest unprotected entries
+   * above the cap, and arms the timer for the nearest remaining expiry.
+   * @private
+   * @returns {void}
+   */
+  settle() {
+    const now = this.now()
+    let next = Infinity
+    let unprotected = 0
+    for (const [address, entry] of this.entries) {
+      if (this.isProtected(address)) continue
+      if (entry.expiresAt <= now) this.entries.delete(address)
+      else unprotected++
+    }
+    for (const [address, { until }] of this.blackouts) {
+      if (until <= now) this.blackouts.delete(address)
+    }
+    for (const address of this.entries.keys()) {
+      if (unprotected <= UNREFERENCED_CAP) break
+      if (this.isProtected(address)) continue
+      this.entries.delete(address)
+      unprotected--
+    }
+    let blackouts = 0
+    for (const address of this.blackouts.keys()) {
+      if (!this.isProtected(address)) blackouts++
+    }
+    for (const address of this.blackouts.keys()) {
+      if (blackouts <= UNREFERENCED_CAP) break
+      if (this.isProtected(address)) continue
+      this.blackouts.delete(address)
+      blackouts--
+    }
+    for (const [address, entry] of this.entries) {
+      if (!this.isProtected(address)) next = Math.min(next, entry.expiresAt)
+    }
+    for (const { until } of this.blackouts.values()) next = Math.min(next, until)
+    this.arm(next)
+  }
+
+  /**
+   * Keeps one unref'd timer for the nearest expiry; Infinity stops it.
+   * @private
+   * @param {number} at monotonic expiry time
+   * @returns {void}
+   */
+  arm(at) {
+    if (at === this.timerAt) return
+    clearTimeout(this.timer)
+    this.timer = null
+    this.timerAt = at
+    if (at === Infinity) return
+    this.timer = setTimeout(
+      () => {
+        this.timer = null
+        this.timerAt = Infinity
+        this.settle()
+      },
+      Math.min(2147483647, Math.max(0, Math.ceil(at - this.now())))
+    )
+    this.timer.unref?.()
   }
 }
 

@@ -751,7 +751,7 @@ describe('leader union over the real transport', () => {
       await env.finish()
     })
 
-    it('makes its own refresh call beside a held shared one', async () => {
+    it('makes its own refresh call after a held shared one', async () => {
       const env = await rig()
       const shared = env.schedule.hold({
         api: 'Metadata',
@@ -764,11 +764,13 @@ describe('leader union over the real transport', () => {
       const guarded = watch(env.cluster.refreshMetadata({ guard: () => null }))
       await drain()
 
-      expect(env.frames('Metadata', 'A')).toHaveLength(before + 2)
-      expect([unguarded.state, guarded.state]).toEqual(['pending', 'fulfilled'])
+      // It joins no shared episode, and its request waits on the line for the held one.
+      expect(env.frames('Metadata', 'A')).toHaveLength(before + 1)
+      expect([unguarded.state, guarded.state]).toEqual(['pending', 'pending'])
       shared.release()
       await drain()
-      expect(unguarded.state).toBe('fulfilled')
+      expect(env.frames('Metadata', 'A')).toHaveLength(before + 2)
+      expect([unguarded.state, guarded.state]).toEqual(['fulfilled', 'fulfilled'])
       await env.finish()
     })
   })

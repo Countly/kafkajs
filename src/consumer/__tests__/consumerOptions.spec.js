@@ -37,6 +37,7 @@ const fakeCluster = () => ({
   addMultipleTargetTopics: jest.fn(async () => {}),
   metadata: jest.fn(async () => ({ topicMetadata: [{ topic: 'events-a' }, { topic: 'other' }] })),
   onTopicRecreated: () => () => {},
+  onPartitionRouted: () => () => {},
   offsetOperations: () => new OffsetOperations(),
   retry: {},
 })

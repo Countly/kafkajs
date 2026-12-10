@@ -413,7 +413,8 @@ describe('Producer > sends on metadata that is only past metadataMaxAge', () => 
   })
 
   it('awaits a refresh after a not-leader answer and retries on the new leader', async () => {
-    const setup = await warmProducer()
+    // Metadata requests go out one at a time: the refresh waits for the silent one's timeout.
+    const setup = await warmProducer({ requestTimeout: 1000 })
     producer = setup.producer
     const { cluster, produced } = setup
     let metadataCalls = 0

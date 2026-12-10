@@ -186,8 +186,8 @@ module.exports = ({
    * @param {string} [destination.rack]
    * @param {string} [destination.role='ordinary']
    * @param {number} [destination.poolSize]
-   * @param {import('../network/connectionSetup').NodeSetupStates} [destination.setupStates]
-   * @param {Map<string, { until: number, errorMessage: string }>} [destination.authenticationBlackout]
+   * @param {import('../network/connectionSetup').NodeSetupStates} [destination.setupStates] shared
+   *   setup backoff and authentication blackout; a private one when omitted
    * @param {number} [destination.authenticationTimeout]
    * @param {() => Error|null} [destination.setupGuard]
    * @returns {ConnectionPool}
@@ -199,7 +199,6 @@ module.exports = ({
     role = 'ordinary',
     poolSize,
     setupStates,
-    authenticationBlackout,
     authenticationTimeout: overrideAuthTimeout,
     setupGuard,
   }) => {
@@ -221,7 +220,6 @@ module.exports = ({
       reconnectBackoffMax,
       setupPolicy,
       setupStates,
-      authenticationBlackout,
       authenticationTimeout: overrideAuthTimeout ?? authenticationTimeout,
       setupGuard,
       connectionsMaxIdle,

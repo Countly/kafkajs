@@ -70,7 +70,7 @@ describe('Cluster > BrokerPool > an ILLEGAL_SASL_STATE rebuild inside an authent
       'SASL authentication recently failed for node-0:9092 (SASL PLAIN authentication failed: broker=node-0:9092 stage=exchange)'
     )
     expect(node.connectionPool).not.toBe(firstPool)
-    expect(node.connectionPool.authenticationBlackout).toBe(brokerPool.authenticationBlackout)
+    expect(node.connectionPool.setupStates).toBe(brokerPool.setupStates)
     expect(handshakes()).toHaveLength(written)
   })
 
@@ -97,14 +97,19 @@ describe('Cluster > BrokerPool > an ILLEGAL_SASL_STATE rebuild inside an authent
     expect(node.connectionPool).toBe(firstPool)
   })
 
-  test('a disconnect drops every pause the pools of the cluster share', async () => {
+  test('a crash-restart disconnect keeps every pause the pools of the cluster share, and a final disconnect drops them', async () => {
+    const { blackouts } = brokerPool.setupStates
     brokerPool.brokers[0].connectionPool.recordAuthenticationFailure('first failed')
     brokerPool.brokers[1].connectionPool.recordAuthenticationFailure('second failed')
-    expect(brokerPool.authenticationBlackout.size).toBe(2)
+    expect([...blackouts.keys()]).toEqual(['node-0:9092', 'node-1:9093'])
+
+    await brokerPool.disconnect({ preserveSetupState: true })
+    expect([...blackouts.keys()]).toEqual(['node-0:9092', 'node-1:9093'])
 
     await brokerPool.disconnect()
 
-    expect(brokerPool.authenticationBlackout.size).toBe(0)
+    expect(blackouts.size).toBe(0)
+    expect(brokerPool.setupStates.timer).toBeNull()
   })
 
   test('without a blackout the rebuilt pool connects again', async () => {
