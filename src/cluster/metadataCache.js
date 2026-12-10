@@ -92,7 +92,7 @@ module.exports = class MetadataCache {
   }
 
   /**
-   * Tells the partition listeners (`onPartitionRouted`) about one change.
+   * @private
    * @param {string} [topic]
    * @param {number} [partition]
    * @returns {void}
@@ -575,20 +575,6 @@ module.exports = class MetadataCache {
    * @returns {boolean} whether the pair changed
    */
   writeLeader(topic, partition, cached, leaderId, leaderEpoch) {
-    const changed = this.storeLeader(cached, leaderId, leaderEpoch)
-    if (changed) this.publishPartitionRouted(topic, partition)
-    return changed
-  }
-
-  /**
-   * Writes a leader and epoch into a cached partition and its routing copy and tells nobody: the
-   * caller calls `publishPartitionRouted` for each changed partition once its publication is ready.
-   * @param {{ leader: number, leaderEpoch: number, decoded: object|null }} cached
-   * @param {number} leaderId
-   * @param {number} leaderEpoch
-   * @returns {boolean} whether the pair changed
-   */
-  storeLeader(cached, leaderId, leaderEpoch) {
     const changed = cached.leader !== leaderId || cached.leaderEpoch !== leaderEpoch
     cached.leader = leaderId
     cached.leaderEpoch = leaderEpoch
@@ -596,6 +582,7 @@ module.exports = class MetadataCache {
       cached.decoded.leader = leaderId
       cached.decoded.leaderEpoch = leaderEpoch
     }
+    if (changed) this.publishPartitionRouted(topic, partition)
     return changed
   }
 
