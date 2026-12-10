@@ -735,8 +735,9 @@ module.exports = class BrokerPool {
    * published.
    *
    * The table and the cache are written first, then the replaced handles retire (they refuse
-   * queued work and reserve their drains), and only then are the telemetry owner and the routing
-   * listeners told, each once. A broker that only hints added retires once no cached partition is
+   * queued work and reserve their drains), and only then are the partition listeners, the
+   * telemetry owner and the routing listeners told, so a disconnect a listener starts awaits the
+   * replaced handles' drains. A broker that only hints added retires once no cached partition is
    * led by it.
    *
    * A hinted address is not bound to its epoch: a later image that names the broker elsewhere
@@ -797,15 +798,18 @@ module.exports = class BrokerPool {
       advertised ||= hinted.changed
       if (hinted.replaced) retired.push(hinted.replaced)
     }
-    for (const { topic, partition, cached, leaderId, leaderEpoch } of accepted) {
-      this.metadataCache.writeLeader(topic, partition, cached, leaderId, leaderEpoch)
-    }
+    const moved = accepted.filter(({ cached, leaderId, leaderEpoch }) =>
+      this.metadataCache.storeLeader(cached, leaderId, leaderEpoch)
+    )
     for (const id of this.topology.hintOnly) {
       if (this.metadataCache.leads(Number(id))) continue
       retired.push(this.topology.brokers[id])
       advertised = true
     }
     for (const broker of retired) this.closeObsolete(broker)
+    for (const { topic, partition } of moved) {
+      this.metadataCache.publishPartitionRouted(topic, partition)
+    }
     if (advertised) this.notifyTelemetryAdvertisements()
     this.metadataCache.publishRoutingChange()
     return accepted.length
