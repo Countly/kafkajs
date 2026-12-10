@@ -42,6 +42,7 @@ const patternsOf = (check) => {
 const HEAVY = [
   'scripts/soak/__tests__/finalSoakRehearsal.spec.js',
   'scripts/soak/__tests__/originalSharePriming.spec.js',
+  'src/network/__tests__/stalledSocket.spec.js',
 ]
 
 describe('exit gate manifest', () => {
