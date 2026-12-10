@@ -5126,8 +5126,7 @@ describe('Share soak original queue and socket listener adapter', () => {
     'releases closed chaos sockets but rejects a product owner retaining one, retained=%s',
     async (retained) => {
       const exposed = globalThis.gc
-      require('v8').setFlagsFromString('--expose-gc')
-      globalThis.gc = require('vm').runInNewContext('gc')
+      globalThis.gc = require('../../../testHelpers/exposedGc').exposedGc()
       const createSocket = require('../../../src/network/socket')
       const { createChaosSocketFactory } = require('../../../testHelpers/chaosSocket')
       const chaos = createChaosSocketFactory(() => new (require('net').Socket)())

@@ -14,6 +14,7 @@ const {
   SendCopy,
   isGenuineBuffer,
   ownedBuffer,
+  keptBuffer,
   routingBuffer,
 } = require('../recordSize')
 const Accumulator = require('../accumulator')
@@ -476,7 +477,36 @@ describe('Producer > the buffer > small views of large stores', () => {
     expect(copied.value.buffer.byteLength).toBe(6)
   })
 
-  test('a view that becomes out of bounds over a still-large store skips copying instead of throwing in set', () => {
+  test('a small view of a resizable or growable store is copied out of it, and one of a fixed-length store keeps its store', () => {
+    const resizable = new ArrayBuffer(16, { maxByteLength: 32 })
+    const growable = new SharedArrayBuffer(16, { maxByteLength: 32 })
+    const fixed = new ArrayBuffer(16)
+    const shared = new SharedArrayBuffer(16)
+    const [resized, grown, kept, sharedKept] = [resizable, growable, fixed, shared].map((store) => {
+      Buffer.from(store).write('abcd', 4)
+      return Buffer.from(store, 4, 4)
+    })
+
+    const [record] = snapshotOf([
+      { key: resized, value: grown, headers: { fixed: kept, shared: sharedKept } },
+    ])
+    resizable.resize(2)
+    growable.grow(32)
+    Buffer.from(growable).write('zzzz', 4)
+
+    expect(record.key.buffer).not.toBe(resizable)
+    expect(record.value.buffer).not.toBe(growable)
+    expect(record.key.buffer).toBe(record.value.buffer)
+    expect(record.key.buffer.byteLength).toBe(8)
+    expect(record.key.buffer.resizable).toBe(false)
+    expect(String(record.key)).toBe('abcd')
+    expect(String(record.value)).toBe('abcd')
+    expect(record.headers.fixed).not.toBe(kept)
+    expect(record.headers.fixed.buffer).toBe(fixed)
+    expect(record.headers.shared.buffer).toBe(shared)
+  })
+
+  test('a view the producer made that becomes out of bounds over a still-large store gets no pass: noting and routing it refuse it instead of throwing in set', () => {
     const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
     const view = new Uint8Array(store, 20000, 1)
     Object.setPrototypeOf(view, Buffer.prototype)
@@ -484,24 +514,127 @@ describe('Producer > the buffer > small views of large stores', () => {
     store.resize(19000)
 
     const record = { value: owned }
-    const copies = new SendCopy()
-    copies.note(record, 'value')
-    expect(() => copies.copy()).not.toThrow()
-    expect(record.value.buffer).not.toBe(store)
-    expect(() => record.value.at(Infinity)).toThrow(/detached|out-of-bounds/)
+    expect(() => new SendCopy().note(record, 'value')).toThrow(
+      new KafkaJSInvalidConfigurationError('A Buffer changed size while its send was being read')
+    )
+    expect(record.value).toBe(owned)
+    expect(() => ownedBuffer(owned)).toThrow(KafkaJSInvalidConfigurationError)
 
-    const exposed = routingBuffer(owned)
-    expect(exposed).not.toBe(owned)
-    expect(Buffer.isBuffer(exposed)).toBe(true)
-    let thrown
-    try {
-      exposed.at(Infinity)
-    } catch (error) {
-      thrown = error
+    expect(() => routingBuffer(owned)).toThrow(
+      new KafkaJSInvalidConfigurationError('A Buffer changed size while its send was being read')
+    )
+    expect(() => routingBuffer(owned)).toThrow(KafkaJSInvalidConfigurationError)
+  })
+
+  test.each([
+    [
+      'detached',
+      () => {
+        const store = new ArrayBuffer(8)
+        const view = new Uint8Array(store, 2, 4)
+        structuredClone(store, { transfer: [store] })
+        return view
+      },
+    ],
+    [
+      'out of bounds, fixed length',
+      () => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const view = new Uint8Array(store, 4, 4)
+        store.resize(6)
+        return view
+      },
+    ],
+    [
+      'out of bounds, length tracking',
+      () => {
+        const store = new ArrayBuffer(16, { maxByteLength: 32 })
+        const view = new Uint8Array(store, 8)
+        store.resize(4)
+        return view
+      },
+    ],
+  ])(
+    'ownedBuffer, SendCopy and routingBuffer refuse a view that is %s and leave the record holding the caller view',
+    (_, make) => {
+      const view = make()
+      Object.setPrototypeOf(view, Buffer.prototype)
+      const refusal = new KafkaJSInvalidConfigurationError(
+        'A Buffer changed size while its send was being read'
+      )
+
+      expect(() => ownedBuffer(view)).toThrow(refusal)
+      expect(() => ownedBuffer(view)).toThrow(KafkaJSInvalidConfigurationError)
+      expect(() => routingBuffer(view)).toThrow(KafkaJSInvalidConfigurationError)
+      const record = { value: view }
+      expect(() => new SendCopy().note(record, 'value')).toThrow(KafkaJSInvalidConfigurationError)
+      expect(record.value).toBe(view)
     }
-    expect(thrown).toBeDefined()
-    expect(thrown.name).toBe('TypeError')
-    expect(thrown.message).toMatch(/detached|out-of-bounds/)
+  )
+
+  test.each([
+    [
+      'empty view whose store was detached',
+      () => {
+        const store = new ArrayBuffer(32768)
+        return [new Uint8Array(store, 100, 0), () => structuredClone(store, { transfer: [store] })]
+      },
+    ],
+    [
+      'view whose store was detached',
+      () => {
+        const store = new ArrayBuffer(32768)
+        return [new Uint8Array(store, 100, 4), () => structuredClone(store, { transfer: [store] })]
+      },
+    ],
+    [
+      'empty view left out of bounds',
+      () => {
+        const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
+        return [new Uint8Array(store, 20000, 0), () => store.resize(19000)]
+      },
+    ],
+    [
+      'view left out of bounds',
+      () => {
+        const store = new ArrayBuffer(32768, { maxByteLength: 65536 })
+        return [new Uint8Array(store, 20000, 4), () => store.resize(19000)]
+      },
+    ],
+  ])(
+    'SendCopy.copy refuses a noted %s with the invalid-configuration error, not a raw TypeError',
+    (_, make) => {
+      const [view, spoil] = make()
+      Object.setPrototypeOf(view, Buffer.prototype)
+      const copies = new SendCopy()
+      copies.note({ value: view }, 'value')
+      spoil()
+
+      expect(() => copies.copy()).toThrow(KafkaJSInvalidConfigurationError)
+      expect(() => copies.copy()).toThrow(
+        new KafkaJSInvalidConfigurationError('A Buffer changed size while its send was being read')
+      )
+    }
+  )
+
+  test('loading the package entry and creating its clients detaches no ArrayBuffer', () => {
+    const detaches = [
+      jest.spyOn(globalThis, 'structuredClone'),
+      jest.spyOn(ArrayBuffer.prototype, 'transfer'),
+      jest.spyOn(ArrayBuffer.prototype, 'transferToFixedLength'),
+    ]
+    try {
+      jest.isolateModules(() => {
+        const { Kafka: Fresh } = require('../../../../index')
+        const kafka = new Fresh({ brokers: ['localhost:9092'], logLevel: 0 })
+        kafka.producer()
+        kafka.consumer({ groupId: 'no-detach' })
+        kafka.admin()
+      })
+      for (const spy of detaches) expect(spy).not.toHaveBeenCalled()
+    } finally {
+      for (const spy of detaches) spy.mockRestore()
+    }
   })
 
   test('non-Uint8Array Buffer spoofs and Buffer proxies are rejected by sizing and skipped by ownedBuffer and SendCopy', () => {
@@ -700,6 +833,20 @@ describe('Producer > the buffer > captured views', () => {
     expect(twice.buffer).toBe(source.buffer)
     expect(twice.byteOffset).toBe(source.byteOffset)
     expect(String(twice)).toBe('abc')
+  })
+
+  test('a kept view whose store was transferred before join is refused, while a readable or empty one and a non-Buffer pass', () => {
+    const store = new ArrayBuffer(16)
+    const kept = ownedBuffer(Buffer.from(store, 4, 4))
+    structuredClone(store, { transfer: [store] })
+
+    expect(kept.length).toBe(0)
+    expect(() => keptBuffer(kept)).toThrow(KafkaJSInvalidConfigurationError)
+    expect(() => keptBuffer(kept)).toThrow('A Buffer changed size while its send was being read')
+    expect(() => keptBuffer(Buffer.from('abc'))).not.toThrow()
+    expect(() => keptBuffer(Buffer.alloc(0))).not.toThrow()
+    expect(() => keptBuffer('abc')).not.toThrow()
+    expect(() => keptBuffer(null)).not.toThrow()
   })
 
   test('capturing the Buffers of 100,000 records and dropping them leaves nothing behind that grows with the records', async () => {
