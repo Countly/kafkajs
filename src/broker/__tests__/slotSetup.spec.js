@@ -254,7 +254,7 @@ describe('Broker > a request built before its slot negotiated', () => {
             : entry
         ),
     }))
-    cluster.answer('Fetch', () => ({ responses: [] }))
+    cluster.answer('Fetch', () => ({ partitions: [] }))
     await broker.connect()
     const fetch = () =>
       broker.fetch({ maxWaitTime: 0, minBytes: 1, maxBytes: 1024, topics: [], topicIds: new Map() })
