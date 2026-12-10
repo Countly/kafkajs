@@ -357,6 +357,8 @@ When `createPartitioner` is omitted the producer uses the uniform sticky partiti
 
 The `DefaultPartitioner` should be compatible with the default partitioner that ships with the Java Kafka client. This can be important to meet the [co-partitioning requirement](https://docs.confluent.io/current/ksql/docs/developer-guide/partition-data.html#co-partitioning-requirements) when joining multiple topics.
 
+Each built-in partitioner keeps state only for the topics it has placed a record without a key for: the round-robin counter of `DefaultPartitioner` and `LegacyPartitioner`, the sticky partition of `UniformStickyPartitioner`. A topic's state is dropped once it has had no record without a key for more than 300000 ms. The check runs when another topic's state is made while 64 or more are held, either because the number held has doubled since the last check or because more than 300000 ms have passed since it; with fewer than 64 held, nothing is dropped. A topic whose state was dropped starts again as a new topic does: `DefaultPartitioner` and `LegacyPartitioner` restart its round robin at a new random partition, so a topic that gets a record without a key less often than every 300000 ms is spread at random rather than in strict rotation.
+
 > 🚨 **Important**  🚨
 > 
 > **The `LegacyPartitioner` was the default until v2.0.0. If you are upgrading from a version
@@ -400,7 +402,7 @@ unless you pass `ignoreKeys: true`.
 
 A sticky partition that lost its leader is left at the next record without a key while another
 partition has one, and a topic's state is dropped once it has had no record without a key for
-300000 ms (checked when another topic's state is made while 64 are held).
+more than 300000 ms, as described under [Default Partitioners](#default-partitioners).
 
 With `adaptive: true` each pick weighs the partitions that have a leader by the batches waiting for
 them: a partition is picked with probability proportional to the deepest queue plus one, less its
