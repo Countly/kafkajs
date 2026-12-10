@@ -2134,8 +2134,9 @@ const readMetadata = (records) =>
  * The telemetry socket a client keeps once it has read Metadata. Telemetry starts on the bootstrap
  * address and, when the client processes the first Metadata answer that lists brokers, closes a
  * socket it no longer uses at once and reopens on a listed broker. The stream is established when
- * the one open telemetry socket carried an accepted nonempty Push written after that answer: the
- * Push's own answer comes a round trip later, so a socket telemetry was leaving is closed by then.
+ * the one open telemetry socket carried a successful exchange written after that answer: an
+ * accepted nonempty Push, or a successful Get (an empty subscription sends no Push). Its own answer
+ * comes a round trip later, so a socket telemetry was leaving is closed by then.
  * @param {object[]} records the client's observer transcript
  * @param {{ordinal:number}[]} open the open sockets classified as telemetry by a 71/72 frame;
  *   `ordinal` is the observer socket id
@@ -2148,18 +2149,17 @@ const listedTelemetry = (records, open, uuid) => {
   const metadata = records.find((r) => r.type === 'request' && r.apiKey === 3 && r.response)
   if (!metadata) return undefined
   const wanted = canonicalUuid(uuid)
-  const pushed = records.some(
+  const carried = records.some(
     (r) =>
       r.type === 'request' &&
-      r.apiKey === 72 &&
       r.socketId === socket.ordinal &&
       r.writeAt > metadata.response.responseAt &&
-      !r.terminating &&
       r.uuid === wanted &&
-      r.metricsBytes > 0 &&
-      r.response?.errorCode === 0
+      r.response?.errorCode === 0 &&
+      ((r.apiKey === 71 && r.response.uuid === wanted) ||
+        (r.apiKey === 72 && !r.terminating && r.metricsBytes > 0))
   )
-  return pushed ? socket : undefined
+  return carried ? socket : undefined
 }
 
 module.exports = {

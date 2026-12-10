@@ -4862,12 +4862,27 @@ describe('listed telemetry stream', () => {
     response: { errorCode: 0, responseAt: index * 10 + 1 },
     ...over,
   })
+  const get = (index, socketId, over = {}) => ({
+    type: 'request',
+    apiKey: 71,
+    index,
+    socketId,
+    uuid: ID,
+    writeAt: index * 10,
+    response: { errorCode: 0, uuid: ID, responseAt: index * 10 + 1 },
+    ...over,
+  })
   const listed = { segment: 's', ordinal: 3 }
   const established = [metadata(1, 10), connect(2, 3, 11), push(3, 3)]
 
   test('returns the one open socket that carried an accepted Push written after the Metadata answer', () => {
     expect(listedTelemetry(established, [listed], ID)).toBe(listed)
     expect(readMetadata(established)).toBe(true)
+  })
+
+  test('accepts a successful Get after the Metadata answer when an empty subscription sends no Push', () => {
+    const polling = [metadata(1, 10), connect(2, 3, 11), get(3, 3)]
+    expect(listedTelemetry(polling, [listed], ID)).toBe(listed)
   })
 
   test('keeps a socket dialed before the Metadata answer that telemetry still pushes on after it', () => {
@@ -4915,6 +4930,16 @@ describe('listed telemetry stream', () => {
         connect(2, 3, 11),
         push(3, 3, { uuid: canonicalUuid('AAAAAAAAAAAAAAAAAAAAAA') }),
       ],
+      [listed],
+    ],
+    [
+      'a failed Get',
+      [metadata(1, 10), connect(2, 3, 11), get(3, 3, { response: { errorCode: 7 } })],
+      [listed],
+    ],
+    [
+      'a Get written before the Metadata answer',
+      [connect(1, 3, 1), get(2, 3), metadata(3, 25)],
       [listed],
     ],
     ['the bootstrap socket still open beside it', established, [{ ordinal: 2 }, listed]],
