@@ -161,10 +161,9 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       '0a636c75737465722d41' + '00000002' + '00'
     )
 
-    // The seed, which was built before any metadata was known, names its identity once it is.
-    const adopted = cluster.brokerPool.brokers[1]
-    expect(adopted).toBe(cluster.brokerPool.seedBroker)
-    await adopted.disconnect()
+    // The bootstrap broker, built before any metadata was known, is gone; node 1 at the same
+    // address is an ordinary broker that names its identity.
+    expect(cluster.brokerPool.seedBroker).toBeUndefined()
     await cluster.findBroker({ nodeId: 1 })
     expect(wire.apiVersionTrace().at(-1)).toMatchObject({
       node: 1,
@@ -331,7 +330,7 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       const { wire, cluster, events } = open()
       await cluster.connect()
       await cluster.refreshMetadata()
-      const seed = cluster.brokerPool.seedBroker
+      const known = cluster.brokerPool.brokers[1]
       wire.schedule.once({ api: 'ApiVersions', node: 2 }, REBOOTSTRAP_REQUIRED)
 
       const failure = await cluster.findBroker({ nodeId: 2 }).catch((error) => error)
@@ -342,8 +341,9 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
         nodeId: 2,
       })
       expect(events).toEqual([{ reason: 'required' }])
-      expect(cluster.brokerPool.seedBroker).not.toBe(seed)
-      expect(seed.retired).toBe(true)
+      expect(cluster.brokerPool.seedBroker).toBeDefined()
+      expect(cluster.brokerPool.brokers).toEqual({})
+      expect(known.retired).toBe(true)
       expect(cluster.brokerPool.metadata).toBeNull()
 
       // The next attempt resolves the seed again and publishes fresh metadata, naming nothing old.
@@ -361,10 +361,10 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       await cluster.connect()
       await cluster.refreshMetadata()
       const { brokerPool } = cluster
-      expect(brokerPool.seedBroker.nodeId).toBe(1)
-      // Only the seed is left to try, so the failure travels out of connect() and then through the
-      // refresh's own catch, which handles a metadata failure of that kind.
-      await brokerPool.seedBroker.disconnect()
+      expect(brokerPool.seedBroker).toBeUndefined()
+      // With the table emptied, only a new bootstrap broker is left to try, so the failure travels
+      // out of connect() and then through the refresh's own catch, which handles a metadata failure
+      // of that kind.
       brokerPool.brokers = {}
       wire.schedule.once({ api: 'ApiVersions' }, REBOOTSTRAP_REQUIRED)
 
@@ -380,7 +380,7 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       await cluster.connect()
       await cluster.refreshMetadata()
       const broker = await cluster.findBroker({ nodeId: 2 })
-      const seed = cluster.brokerPool.seedBroker
+      const known = cluster.brokerPool.brokers[1]
       expect(cluster.brokerPool.metadata.clusterId).toBe('cluster-A')
 
       wire.schedule.once({ api: 'ApiVersions' }, REBOOTSTRAP_REQUIRED)
@@ -401,8 +401,8 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
           .every(({ fields }) => fields.clusterId === null && fields.nodeId === -1)
       ).toBe(true)
       expect(events).toEqual([])
-      expect(cluster.brokerPool.seedBroker).toBe(seed)
-      expect(seed.retired).toBe(false)
+      expect(cluster.brokerPool.brokers[1]).toBe(known)
+      expect(known.retired).toBe(false)
       expect(broker.isConnected()).toBe(false)
       expect(cluster.brokerPool.metadata.clusterId).toBe('cluster-A')
     })
@@ -411,7 +411,7 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       const { wire, cluster, events } = open()
       await cluster.connect()
       await cluster.refreshMetadata()
-      const first = cluster.brokerPool.seedBroker
+      const first = await cluster.findBroker({ nodeId: 1 })
       const second = await cluster.findBroker({ nodeId: 2 })
       const gates = [
         wire.schedule.hold({ api: 'ApiVersions', node: 1 }),
@@ -452,7 +452,7 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       await cluster.connect()
       await cluster.refreshMetadata()
       const { brokerPool } = cluster
-      const seed = brokerPool.seedBroker
+      const known = brokerPool.brokers[1]
       const metadata = brokerPool.metadata
       // The broker's own connect, kept with its real implementation: it outlives the lifecycle.
       const node = brokerPool.brokers[2]
@@ -496,8 +496,9 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       // The broker's connect is over once the recovery is: it fails with the answer it was given.
       expect(await connects[0]).toMatchObject({ type: 'REBOOTSTRAP_REQUIRED' })
       expect(events).toEqual([])
-      expect(brokerPool.seedBroker).toBe(seed)
-      expect(seed.retired).toBe(false)
+      expect(brokerPool.seedBroker).toBeUndefined()
+      expect(brokerPool.brokers[1]).toBe(known)
+      expect(known.retired).toBe(false)
       expect(brokerPool.metadata).toBe(metadata)
       expect(brokerPool.lastRebootstrapAt).toBeNull()
     })
@@ -519,7 +520,8 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       const { wire, cluster, events } = open()
       const admin = await adminOf(cluster)
       await cluster.refreshMetadata()
-      const seed = cluster.brokerPool.seedBroker
+      // Node 1, the only connected broker, is the one the read goes to.
+      const known = await cluster.findBroker({ nodeId: 1 })
       wire.schedule.once({ api: 'ApiVersions' }, REBOOTSTRAP_REQUIRED)
 
       const failure = await admin.describeFeatures().catch((error) => error)
@@ -530,9 +532,10 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
         nodeId: 1,
       })
       expect(events).toEqual([{ reason: 'required' }])
-      expect(cluster.brokerPool.seedBroker).not.toBe(seed)
+      expect(known.retired).toBe(true)
+      expect(cluster.brokerPool.brokers).toEqual({})
 
-      // The next bounded attempt reads fresh features from the resolved seed.
+      // The next bounded attempt reads fresh features from the new bootstrap broker.
       const features = await admin.describeFeatures()
       expect(features.finalizedFeaturesEpoch).toBe('7')
       expect(features.supportedFeatures['metadata.version']).toEqual({
@@ -546,26 +549,28 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       const { wire, cluster, events } = open()
       await cluster.connect()
       await cluster.refreshMetadata()
-      const seed = cluster.brokerPool.seedBroker
+      const known = await cluster.findBroker({ nodeId: 1 })
       wire.schedule.once({ api: 'ApiVersions' }, REBOOTSTRAP_REQUIRED)
 
-      await expect(seed.apiVersions()).rejects.toMatchObject({ type: 'REBOOTSTRAP_REQUIRED' })
+      await expect(known.apiVersions()).rejects.toMatchObject({ type: 'REBOOTSTRAP_REQUIRED' })
 
       expect(events).toEqual([{ reason: 'required' }])
-      expect(cluster.brokerPool.seedBroker).not.toBe(seed)
+      expect(known.retired).toBe(true)
+      expect(cluster.brokerPool.brokers).toEqual({})
     })
 
     test('none: a fresh feature read rejects the typed error and starts no recovery', async () => {
       const { wire, cluster, events } = open({ strategy: 'none' })
       const admin = await adminOf(cluster)
       await cluster.refreshMetadata()
-      const seed = cluster.brokerPool.seedBroker
+      const known = await cluster.findBroker({ nodeId: 1 })
       wire.schedule.once({ api: 'ApiVersions' }, REBOOTSTRAP_REQUIRED)
 
       await expect(admin.describeFeatures()).rejects.toMatchObject({ type: 'REBOOTSTRAP_REQUIRED' })
 
       expect(events).toEqual([])
-      expect(cluster.brokerPool.seedBroker).toBe(seed)
+      expect(cluster.brokerPool.brokers[1]).toBe(known)
+      expect(known.retired).toBe(false)
       expect(cluster.brokerPool.metadata.clusterId).toBe('cluster-A')
     })
 
@@ -573,11 +578,12 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       const { wire, cluster, events } = open()
       const admin = await adminOf(cluster, { apiTimeout: 100 })
       await cluster.refreshMetadata()
-      const seed = cluster.brokerPool.seedBroker
-      // The seed's own read, kept with its real implementation: it outlives the admin's timeout.
+      // Node 1, the only connected broker, is the one the read goes to.
+      const known = await cluster.findBroker({ nodeId: 1 })
+      // The broker's own read, kept with its real implementation: it outlives the admin's timeout.
       const reads = []
-      const apiVersions = seed.apiVersions.bind(seed)
-      seed.apiVersions = (...args) => {
+      const apiVersions = known.apiVersions.bind(known)
+      known.apiVersions = (...args) => {
         const read = apiVersions(...args)
         reads.push(
           read.then(
@@ -611,8 +617,8 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
         )
       expect(late.answeredOrder).toEqual(expect.any(Number))
       expect(events).toEqual([])
-      expect(cluster.brokerPool.seedBroker).toBe(seed)
-      expect(seed.retired).toBe(false)
+      expect(cluster.brokerPool.brokers[1]).toBe(known)
+      expect(known.retired).toBe(false)
       expect(cluster.brokerPool.metadata.clusterId).toBe('cluster-A')
     })
 
@@ -640,7 +646,7 @@ describe('ApiVersions v5 identity (KIP-1242)', () => {
       expect(broker.retired).toBe(false)
       expect(broker.connectionPool).toBe(replacement)
       expect(replacement.retired).toBe(false)
-      expect(cluster.brokerPool.seedBroker.retired).toBe(false)
+      expect(cluster.brokerPool.brokers[2]).toBe(broker)
       expect(cluster.brokerPool.metadata.clusterId).toBe('cluster-A')
       await outlived.destroy({ drainTimeout: 0 })
     })

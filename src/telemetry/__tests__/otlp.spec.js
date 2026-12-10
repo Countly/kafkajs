@@ -211,6 +211,73 @@ describe('independent metric protobuf vectors', () => {
     allocate.mockRestore()
   })
 
+  describe('refuses a snapshot outside the supported shape', () => {
+    const snapshotOf = (name) => restore(fixture(name).fields)
+
+    test('with more than 257 points', () => {
+      const s = snapshotOf('nested')
+      s.points = new Array(258).fill(s.points[0])
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid telemetry size')
+    })
+
+    test('with a point of more than eight attributes', () => {
+      const s = snapshotOf('nested')
+      s.points[0].attributes = Array.from({ length: 9 }, (_, i) => ({ key: `k${i}`, value: 'v' }))
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid telemetry size')
+    })
+
+    test('with more than five resource attributes', () => {
+      const s = snapshotOf('nested')
+      s.resources = Array.from({ length: 6 }, (_, i) => ({ key: `r${i}`, value: 'v' }))
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid telemetry size')
+    })
+
+    test('with a point that is neither a sum nor a gauge', () => {
+      const s = snapshotOf('nested')
+      s.points[0].type = 'histogram'
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid telemetry aggregate')
+    })
+
+    test('with points of one metric that disagree on their temporality', () => {
+      const s = snapshotOf('nested')
+      const [first] = s.points
+      s.points = [
+        first,
+        {
+          ...first,
+          identity: { ...first.identity, key: `${first.identity.key}-other` },
+          aggregationTemporality: 9,
+        },
+      ]
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid telemetry aggregate')
+    })
+
+    test('with a sum whose temporality is neither delta nor cumulative', () => {
+      const s = snapshotOf('cumulative')
+      for (const point of s.points) point.aggregationTemporality = 3
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid telemetry temporality')
+    })
+
+    test.each([-1, 1.5, 4294967296])('with a dropped attribute count of %s', (count) => {
+      const s = snapshotOf('nested')
+      s.droppedResourceAttributesCount = count
+
+      expect(() => encodeMetricsData(s)).toThrow('Invalid resource count')
+    })
+
+    test.each([0, 1.5, Number.MAX_SAFE_INTEGER])('with a byte cap of %s', (maxBytes) => {
+      expect(() => encodeMetricsData(snapshotOf('nested'), { maxBytes })).toThrow(
+        'Invalid telemetry cap'
+      )
+    })
+  })
+
   test('uint32 resource count uses an unsigned varint', () => {
     const s = restore(fixture('nested').fields)
     s.droppedResourceAttributesCount = 4294967295

@@ -9,7 +9,9 @@ const {
   KafkaJSNonRetriableError,
 } = require('../../errors')
 const CommittedOffsetReader = require('../committedOffsets')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const Cluster = require('../../cluster')
+const Long = require('../../utils/long')
 
 const NODE = { id: 0, host: 'node-0', port: 9092 }
 const BUDGET_MS = 10000
@@ -296,6 +298,102 @@ describe('A manual consumer over a scripted broker', () => {
     expect(fetched.fields.requireStable).toBe(true)
   })
 
+  describe('committed when the OffsetFetch answer does not cover the request', () => {
+    const asked = [0, 1].map((partition) => ({ topic: TOPIC, partition }))
+
+    /**
+     * @param {number} partition
+     * @param {string} offset
+     * @returns {object} one partition row of a scripted OffsetFetch answer
+     */
+    const row = (partition, offset) => ({
+      partition,
+      offset,
+      leaderEpoch: -1,
+      metadata: '',
+      errorCode: 0,
+    })
+
+    /**
+     * Answers the n-th OffsetFetch with `answers[n]`, the last one repeating.
+     * @param {object} cluster the scripted cluster
+     * @param {object[][]} answers the topic entries of each answer
+     * @returns {void}
+     */
+    const answerWith = (cluster, answers) => {
+      let sent = 0
+      cluster.answer('OffsetFetch', ({ groupId }) => ({
+        groupId,
+        topics: answers[Math.min(sent++, answers.length - 1)],
+      }))
+    }
+
+    /** @returns {Promise<{ cluster: object, consumer: object }>} a connected consumer that retries twice */
+    const observer = async () => {
+      wire = await scripted()
+      const consumer = track(
+        wire.kafka.consumer({ groupId: 'observer-group', retry: { retries: 2 } })
+      )
+      await consumer.connect()
+      return { cluster: wire.cluster, consumer }
+    }
+
+    test('an answer that leaves out a requested partition on every attempt rejects with the retries exceeded and the coverage error as cause', async () => {
+      const { cluster, consumer } = await observer()
+      answerWith(cluster, [[{ topic: TOPIC, partitions: [row(0, '10')] }]])
+
+      await expect(consumer.committed(asked)).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        retriable: false,
+        retryCount: 2,
+        cause: expect.objectContaining({
+          name: 'KafkaJSError',
+          retriable: true,
+          message: expect.stringContaining(`does not name partition 1 of topic ${TOPIC}`),
+        }),
+      })
+      expect(frames(cluster, 'OffsetFetch')).toHaveLength(3)
+    })
+
+    test('an answer that splits the requested topic into two entries on every attempt rejects with the retries exceeded and the entry-count error as cause', async () => {
+      const { cluster, consumer } = await observer()
+      answerWith(cluster, [
+        [
+          { topic: TOPIC, partitions: [row(0, '10')] },
+          { topic: TOPIC, partitions: [row(1, '11')] },
+        ],
+      ])
+
+      await expect(consumer.committed(asked)).rejects.toMatchObject({
+        name: 'KafkaJSNumberOfRetriesExceeded',
+        retriable: false,
+        retryCount: 2,
+        cause: expect.objectContaining({
+          name: 'KafkaJSError',
+          retriable: true,
+          message: expect.stringContaining(
+            `names topic ${TOPIC} in more entries than the request did`
+          ),
+        }),
+      })
+      expect(frames(cluster, 'OffsetFetch')).toHaveLength(3)
+    })
+
+    test('an answer that covers the request on a later attempt resolves with its offsets in input order', async () => {
+      const { cluster, consumer } = await observer()
+      answerWith(cluster, [
+        [{ topic: TOPIC, partitions: [row(0, '10')] }],
+        [{ topic: TOPIC, partitions: [row(1, '11'), row(0, '10')] }],
+      ])
+
+      expect(await consumer.committed(asked)).toEqual([
+        { topic: TOPIC, partition: 0, offset: '10', metadata: '' },
+        { topic: TOPIC, partition: 1, offset: '11', metadata: '' },
+      ])
+      expect(frames(cluster, 'OffsetFetch')).toHaveLength(2)
+    })
+  })
+
   test('exposes sorted defensive getters and follows the mode transitions', async () => {
     wire = await scripted()
     const { kafka } = wire
@@ -411,6 +509,47 @@ describe('A manual consumer over a scripted broker', () => {
     await until(() => frames(cluster, 'Fetch').length > before, 'a fetch after the restart')
     const firstAfterRestart = frames(cluster, 'Fetch')[before].fields.topics[0].partitions[0]
     expect(String(firstAfterRestart.fetchOffset)).toBe('0')
+  })
+
+  test.each([
+    ['a safe integer number', 1],
+    ['a bigint', 1n],
+    ['a Long', Long.fromValue(1)],
+    ['a decimal string', '1'],
+  ])('a seek queued before run reads %s and starts delivery at that offset', async (_, offset) => {
+    wire = await scripted()
+    const { kafka } = wire
+    const consumer = track(kafka.consumer({ maxWaitTimeInMs: 20 }))
+    await consumer.connect()
+    await consumer.assign([{ topic: TOPIC, partitions: [0] }])
+    consumer.seek({ topic: TOPIC, partition: 0, offset })
+    const delivered = []
+    await consumer.run({
+      eachMessage: async ({ message }) => {
+        delivered.push(message.offset)
+      },
+    })
+    await until(() => delivered.length === 2, 'records after the seek')
+    expect(delivered).toEqual(['1', '2'])
+  })
+
+  test('a seek refused for its offset queues nothing', async () => {
+    wire = await scripted()
+    const { kafka } = wire
+    const consumer = track(kafka.consumer({ maxWaitTimeInMs: 20 }))
+    await consumer.connect()
+    await consumer.assign([{ topic: TOPIC, partitions: [0] }], { offsetReset: 'earliest' })
+    expect(() => consumer.seek({ topic: TOPIC, partition: 0, offset: ' 1' })).toThrow(
+      new KafkaJSNonRetriableError('Invalid offset, expected a long received  1')
+    )
+    const delivered = []
+    await consumer.run({
+      eachMessage: async ({ message }) => {
+        delivered.push(message.offset)
+      },
+    })
+    await until(() => delivered.length === 3, 'every record from the beginning')
+    expect(delivered).toEqual(['0', '1', '2'])
   })
 
   test('two consumers without a group on one client keep independent positions', async () => {
@@ -611,7 +750,9 @@ describe('CommittedOffsetReader over a stub coordinator', () => {
 
   /** @param {Function} offsetFetch the coordinator answer @returns {object} reader plus its cluster */
   const readerOver = (offsetFetch) => {
-    const cluster = { findGroupCoordinator: jest.fn(async () => ({ offsetFetch })) }
+    const cluster = withCoordinatorLeases({
+      findGroupCoordinator: jest.fn(async () => ({ offsetFetch })),
+    })
     return { cluster, reader: new CommittedOffsetReader({ cluster, groupId: 'g', retry }) }
   }
   const answerWith = (cell) => async () => ({
@@ -623,7 +764,9 @@ describe('CommittedOffsetReader over a stub coordinator', () => {
     expect(await reader.read(ENTRIES)).toEqual([
       { topic: TOPIC, partition: 0, offset: '5', metadata: 'm' },
     ])
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: 'g' })
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: 'g', coordinatorType: 0 })
+    )
   })
 
   test('refuses an answer that omits a requested cell', async () => {

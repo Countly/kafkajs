@@ -6,6 +6,7 @@ const ResetObligations = require('../../resetObligations')
 const InstrumentationEventEmitter = require('../../../../instrumentation/emitter')
 const { Schedule } = require('../../../../../testHelpers/schedule')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'test-topic'
 const OLD_ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
@@ -81,22 +82,6 @@ const createScheduledOffsetManager = ({
   const stored = Object.fromEntries(partitions.map((partition) => [partition, committed]))
   const cache = {}
 
-  const cluster = {
-    committedOffsets: () => cache,
-    topicId: () => state.topicId,
-    fetchTopicsOffset: jest.fn((topics) =>
-      schedule.run({ api: 'ListOffsets', topics }, () =>
-        listOffsetsAnswer(
-          Object.fromEntries(
-            topics.flatMap(({ partitions: asked }) =>
-              asked.map(({ partition }) => [partition, listOffset])
-            )
-          )
-        )
-      )
-    ),
-  }
-
   const coordinator = {
     isConnected: () => true,
     offsetFetch: jest.fn(({ topics }) =>
@@ -120,9 +105,28 @@ const createScheduledOffsetManager = ({
     }),
   }
 
+  const cluster = withGroupCoordinator(
+    {
+      committedOffsets: () => cache,
+      offsetOperations: () => operations,
+      topicId: () => state.topicId,
+      fetchTopicsOffset: jest.fn((topics) =>
+        schedule.run({ api: 'ListOffsets', topics }, () =>
+          listOffsetsAnswer(
+            Object.fromEntries(
+              topics.flatMap(({ partitions: asked }) =>
+                asked.map(({ partition }) => [partition, listOffset])
+              )
+            )
+          )
+        )
+      ),
+    },
+    coordinator
+  )
+
   const options = {
     cluster,
-    coordinator,
     memberAssignment: { [TOPIC]: partitions },
     autoCommit,
     autoCommitInterval: null,

@@ -3,6 +3,7 @@ const Batch = require('../batch')
 const OffsetManager = require('../offsetManager')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { createLogger } = require('../../loggers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /**
  * Real batch/Runner/OffsetManager path over a counted coordinator method, with no sockets.
@@ -18,8 +19,10 @@ const setup = ({ interval = null, threshold = null, autoCommit = true } = {}) =>
     logCreator: require('../../loggers/console'),
   })
   const manager = new OffsetManager({
-    cluster: { committedOffsets: () => cache, topicId: () => undefined },
-    coordinator,
+    cluster: withGroupCoordinator(
+      { committedOffsets: () => cache, topicId: () => undefined },
+      coordinator
+    ),
     memberAssignment: { t: [0] },
     autoCommit,
     autoCommitInterval: interval,

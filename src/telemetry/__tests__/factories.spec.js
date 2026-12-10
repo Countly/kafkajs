@@ -7,6 +7,7 @@ const {
 const Cluster = require('../../cluster')
 const ConnectionPool = require('../../network/connectionPool')
 const BrokerPool = require('../../cluster/brokerPool')
+const OrdinaryTopology = require('../../cluster/ordinaryTopology')
 const Generation = require('../../producer/generation')
 const createConsumer = require('../../consumer')
 const Runner = require('../../consumer/runner')
@@ -576,12 +577,17 @@ describe('returned telemetry surfaces', () => {
     expect(release).toHaveBeenCalledWith(slot)
     pool.telemetrySlot = slot
     const broker = { connectionPool: pool, retire: jest.fn(async () => {}) }
+    const topology = new OrdinaryTopology()
+    topology.adopt({ 1: broker })
     const owner = {
       seedBroker: null,
-      brokers: { 1: broker },
+      topology,
       retiredBrokers: new WeakSet(),
+      draining: new Map(),
       telemetryMetrics: collector,
       retireTelemetryNode: BrokerPool.prototype.retireTelemetryNode,
+      trackDrain: BrokerPool.prototype.trackDrain,
+      reserveDrain: BrokerPool.prototype.reserveDrain,
       closeInBackground: (promise) => {
         promise.catch(() => {})
       },
@@ -590,7 +596,8 @@ describe('returned telemetry surfaces', () => {
     BrokerPool.prototype.closeObsolete.call(owner, broker)
     expect(retire).toHaveBeenCalledWith(slot)
     expect(broker.retire).toHaveBeenCalledTimes(1)
-    expect(owner.brokers).toEqual({})
+    expect(topology.brokers).toEqual({})
+    expect(owner.draining.has(broker)).toBe(true)
   })
 
   test('a known node binds one slot per pool, an unknown node gets none and disabled binds nothing', () => {
@@ -1004,7 +1011,8 @@ describe('owner lifecycle joins', () => {
       const cluster = bind.mock.calls.at(-1)[0]
       const encode = held()
       let building = false
-      let clock = owner.machine.clock.now()
+      // Just below 2^14 ms, where (clock + 1000) - clock rounds above 1000.
+      let clock = 16383.101
       owner.machine.clock = { ...owner.machine.clock, now: () => clock }
       let build
       try {
@@ -1026,7 +1034,7 @@ describe('owner lifecycle joins', () => {
         if (timeout > 0) {
           await until(() => building)
           const episode = owner.machine.closing
-          expect(episode.deadline - clock).toBeLessThanOrEqual(Math.min(1000, timeout))
+          expect(episode.deadline).toBeLessThanOrEqual(clock + Math.min(1000, timeout))
           clock = episode.deadline
         }
         encode.release()

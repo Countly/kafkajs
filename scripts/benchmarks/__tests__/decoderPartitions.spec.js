@@ -45,6 +45,7 @@ const evidence = () =>
     const schedule = createSchedule(seed)
     return {
       partition,
+      role: 'pr',
       baselineSha: 'a'.repeat(40),
       candidateSha: 'b'.repeat(40),
       node: 'v26.0.0',
@@ -239,7 +240,34 @@ describe('Decoder measurement partitions', () => {
     }
   })
 
-  it('keeps valid strict FAIL REGRESSION and INCONCLUSIVE verdicts blocking under D171', () => {
+  it('accepts a valid noise-only INCONCLUSIVE row at its median bound in compare and combine', () => {
+    const inputs = evidence()
+    const input = inputs.find(({ partition }) => partition === 'batch-array')
+    const row = input.arms.find(({ name }) => name === 'record-batch:uncompressed')
+    setSamples(row, 'B', [...Array(23).fill(100), ...Array(7).fill(106)])
+    for (const result of [compare(input), combine(inputs)]) {
+      expect(result.problems).toEqual([])
+      expect(result.arms.find(({ name }) => name === row.name)).toMatchObject({
+        verdict: 'inconclusive',
+        problems: [],
+        oldMedian: 100,
+        newMedian: 100,
+      })
+      expect(result.pass).toBe(true)
+      expect(result.noiseAcceptedRows).toEqual([row.name])
+      expect(result.noiseAcceptedReasons).toEqual({
+        [row.name]: {
+          verdict: 'inconclusive',
+          reason: 'D194: noise-only inconclusive, median within 5 %',
+        },
+      })
+      expect(formatReport(result)).toContain(
+        `INCONCLUSIVE (noise; median within 5%, D194) ${row.name}`
+      )
+    }
+  })
+
+  it('keeps valid strict FAIL and REGRESSION verdicts blocking under D171', () => {
     for (const [verdict, A, B] of [
       [
         'fail',
@@ -247,7 +275,6 @@ describe('Decoder measurement partitions', () => {
         [114, ...Array(14).fill(105), ...Array(15).fill(119.7)],
       ],
       ['regression', Array(30).fill(100), Array(30).fill(106)],
-      ['inconclusive', Array(30).fill(100), [...Array(23).fill(100), ...Array(7).fill(106)]],
     ]) {
       const inputs = evidence()
       const input = inputs.find(({ partition }) => partition === 'batch-array')
@@ -582,10 +609,11 @@ describe('Decoder measurement partitions', () => {
   })
 
   it('requires a run partition and combines offline files without collecting again', async () => {
-    expect(() => parseArgs(['--run', '--baseline', 'a'.repeat(40)])).toThrow(/usage/)
-    expect(
-      parseArgs(['--run', '--baseline', 'a'.repeat(40), '--partition', 'frame-1m'])
-    ).toMatchObject({ partition: 'frame-1m' })
+    const run = ['--run', '--role', 'pr', '--baseline', 'a'.repeat(40)]
+    expect(() => parseArgs(run)).toThrow(/usage/)
+    expect(parseArgs([...run, '--partition', 'frame-1m'])).toMatchObject({
+      partition: 'frame-1m',
+    })
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-partitions-'))
     try {
       const files = evidence().map((input) => {
@@ -596,6 +624,41 @@ describe('Decoder measurement partitions', () => {
       const argv = files.flatMap((file) => ['--input', file])
       expect(await main(argv, () => {})).toBe(0)
       expect(await main(argv.slice(2), () => {})).toBe(1)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('combines partitions of one role only and states the role and baseline in its record, log and summary', async () => {
+    const mixed = evidence()
+    mixed[1].role = 'release-drift'
+    const refused = combine(mixed)
+    expect(refused.pass).toBe(false)
+    expect(refused.problems).toContain('role differs across partitions')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-role-'))
+    try {
+      const argv = evidence().flatMap((input) => {
+        input.role = 'release-drift'
+        const file = path.join(dir, `${input.partition}.json`)
+        fs.writeFileSync(file, JSON.stringify(input))
+        return ['--input', file]
+      })
+      const out = path.join(dir, 'combined.json')
+      const summary = path.join(dir, 'summary.md')
+      const lines = []
+      const env = { GITHUB_STEP_SUMMARY: summary }
+      expect(await main([...argv, '--out', out], (line) => lines.push(line), env)).toBe(0)
+      const identity = `decoder comparison: role release-drift, baseline ${'a'.repeat(40)}, candidate ${'b'.repeat(40)}`
+      expect(lines[0]).toBe(identity)
+      expect(fs.readFileSync(summary, 'utf8').split('\n')[0]).toBe(identity)
+      const record = JSON.parse(fs.readFileSync(out, 'utf8'))
+      expect(record).toMatchObject({
+        role: 'release-drift',
+        baselineSha: 'a'.repeat(40),
+        candidateSha: 'b'.repeat(40),
+        result: { pass: true },
+      })
+      expect(record.partitions.map(({ role }) => role)).toEqual(Array(3).fill('release-drift'))
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }

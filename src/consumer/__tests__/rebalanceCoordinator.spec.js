@@ -3,19 +3,31 @@ const Batch = require('../batch')
 const PollTimer = require('../pollTimer')
 const HeartbeatManager = require('../heartbeatManager')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const channels = require('../../instrumentation/channels')
 const { events } = require('../instrumentationEvents')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
+const { stampHeartbeatFatal } = require('../rebalanceErrorContract')
 const {
+  learnOwnershipLoss,
   pollIntervalExceededError,
   stampGeneration,
+  stampMembership,
+  stampOffsetCommit,
+  stampOwnership,
   REBALANCE_PATHS,
 } = require('../rebalanceErrorContract')
-const { KafkaJSNonRetriableError, KafkaJSProtocolError } = require('../../errors')
+const {
+  KafkaJSError,
+  KafkaJSNonRetriableError,
+  KafkaJSProtocolError,
+  KafkaJSRebalanceNotConvergedError,
+} = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
-const { MemberMetadata } = require('../assignerProtocol')
+const { MemberAssignment, MemberMetadata } = require('../assignerProtocol')
 const { newLogger, waitFor } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const ILLEGAL_GENERATION = 22
 const UNKNOWN_MEMBER_ID = 25
@@ -48,6 +60,7 @@ const build = ({
 } = {}) => {
   const calls = []
 
+  const ownership = new GroupOwnership()
   const consumerGroup = {
     groupId: 'coordinator-group',
     memberId: 'member-1',
@@ -56,6 +69,7 @@ const build = ({
     groupInstanceId: null,
     groupProtocol: 'RoundRobinAssigner',
     kind: 'classic',
+    ownership,
     groupMembership: {},
     isLeader: () => true,
     rebalanceProtocol: () => mode,
@@ -88,6 +102,7 @@ const build = ({
     retireCoordinatorLookup: jest.fn(),
     startIdleWait: jest.fn(() => ({})),
     beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),
@@ -209,9 +224,14 @@ const createRealRunner = ({ started = true, ...options } = {}) => {
 /**
  * A real `ConsumerGroup`, for the cases whose subject is `recoverFromFetch` or the apply itself.
  */
-const createRealGroup = ({ mode = COOPERATIVE, topics = ['test-topic'], partitions = 0 } = {}) => {
+const createRealGroup = ({
+  mode = COOPERATIVE,
+  groupProtocol = 'classic',
+  topics = ['test-topic'],
+  partitions = 0,
+} = {}) => {
   const committedOffsets = {}
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: async () => {},
     committedOffsets: () => committedOffsets,
@@ -219,7 +239,7 @@ const createRealGroup = ({ mode = COOPERATIVE, topics = ['test-topic'], partitio
       topics.includes(topic)
         ? Array.from({ length: partitions }, (_, partitionId) => ({ partitionId }))
         : [],
-  }
+  })
 
   const group = new ConsumerGroup({
     retry: { retries: 0 },
@@ -243,6 +263,7 @@ const createRealGroup = ({ mode = COOPERATIVE, topics = ['test-topic'], partitio
     rackId: '',
     checkCrcs: true,
     rebalanceProtocol: mode,
+    groupProtocol,
     metadataMaxAge: 300000,
   })
 
@@ -256,7 +277,7 @@ const createRealGroup = ({ mode = COOPERATIVE, topics = ['test-topic'], partitio
  * follow-up round converge.
  */
 const createRealRound = ({ mode = EAGER, partitions = 4 } = {}) => {
-  const { group } = createRealGroup({ mode, topics: ['t'], partitions })
+  const { group, cluster } = createRealGroup({ mode, topics: ['t'], partitions })
 
   group.memberId = 'member-1'
   group.generationId = 1
@@ -266,6 +287,7 @@ const createRealRound = ({ mode = EAGER, partitions = 4 } = {}) => {
     offsetFetch: jest.fn(async () => ({ responses: [] })),
     offsetCommit: jest.fn(async () => {}),
   }
+  cluster.findGroupCoordinator = async () => group.coordinator
   group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
 
   const emitted = []
@@ -369,10 +391,132 @@ describe('Consumer > RebalanceCoordinator > the inter-round yield', () => {
     expect(coordinator.stopWaiters.size).toEqual(0)
   })
 
+  it.each([0, 1])('still waits 100 ms when the membership interval is %i ms', async (interval) => {
+    const { coordinator } = build()
+    coordinator.consumerGroup.heartbeatInterval = () => interval
+
+    let resolved = false
+    const yielding = coordinator.yieldBetweenRounds().then(() => (resolved = true))
+
+    await jest.advanceTimersByTimeAsync(99)
+    expect(resolved).toBe(false)
+
+    await jest.advanceTimersByTimeAsync(1)
+    await yielding
+    expect(resolved).toBe(true)
+    expect(jest.getTimerCount()).toEqual(0)
+  })
+
   it('is a no-op to notify when nothing is waiting', () => {
     const { coordinator } = build()
 
     expect(() => coordinator.notifyStopRequested()).not.toThrow()
+  })
+})
+
+describe('Consumer > RebalanceCoordinator > the round after the inter-round yield', () => {
+  /** A consumer-protocol coordinator whose current membership is already lost. */
+  const lostMember = () => {
+    const built = build()
+    Object.assign(built.consumerGroup, {
+      kind: 'consumer',
+      joinCount: 1,
+      ownership: new GroupOwnership(),
+      needsReconciliation: () => true,
+    })
+    built.consumerGroup.ownership.lose(new Error('fenced'), 0)
+    return built
+  }
+
+  it('ends the chain when the membership is lost and no LOST round is owed', () => {
+    const { coordinator } = lostMember()
+
+    expect(
+      coordinator.nextRoundAfterWait({ kind: 'revoked', reason: 'assignment-changed', level: true })
+    ).toEqual({ kind: 'revoked', reason: null, level: false })
+  })
+
+  it('runs the LOST round chosen before the wait even though the membership is lost', () => {
+    const { coordinator } = lostMember()
+
+    expect(
+      coordinator.nextRoundAfterWait({ kind: 'lost', reason: 'fenced', level: false })
+    ).toEqual({ kind: 'lost', reason: 'fenced', level: false })
+  })
+
+  it('keeps the chosen round when the slot holds a LOST of a membership an apply has since renewed', () => {
+    const { coordinator, consumerGroup } = lostMember()
+    coordinator.verdict = {
+      kind: 'lost',
+      reason: 'fenced',
+      error: stampOwnership(new Error('fenced'), 0),
+    }
+    consumerGroup.ownership.renew()
+
+    expect(
+      coordinator.nextRoundAfterWait({ kind: 'revoked', reason: 'assignment-changed', level: true })
+    ).toEqual({ kind: 'revoked', reason: 'assignment-changed', level: true })
+  })
+
+  it.each([
+    ['waits in the slot', true],
+    ['was taken by the fetch loop', false],
+  ])(
+    'opens no reconciliation for a REVOKED while a LOST of the current membership %s',
+    async (_, slotted) => {
+      const { coordinator, consumerGroup } = lostMember()
+      consumerGroup.rebalanceProtocol = () => COOPERATIVE
+      const error = stampOwnership(new Error('fenced'), 0)
+      if (slotted) coordinator.verdict = { kind: 'lost', reason: 'fenced', error }
+
+      coordinator.requestRejoin({
+        kind: 'revoked',
+        reason: 'assignment-changed',
+        error: new Error('assignment changed'),
+      })
+      await Promise.resolve()
+
+      expect(coordinator.isRebalancing()).toBe(false)
+      expect(consumerGroup.joinAndSync).not.toHaveBeenCalled()
+      expect(coordinator.verdict).toEqual(
+        slotted ? { kind: 'lost', reason: 'fenced', error } : null
+      )
+    }
+  )
+
+  it('opens a reconciliation for a REVOKED once an apply has renewed the membership a slotted LOST belonged to', async () => {
+    const { coordinator, consumerGroup } = lostMember()
+    consumerGroup.rebalanceProtocol = () => COOPERATIVE
+    consumerGroup.needsReconciliation = () => false
+    coordinator.verdict = {
+      kind: 'lost',
+      reason: 'fenced',
+      error: stampOwnership(new Error('fenced'), 0),
+    }
+    consumerGroup.ownership.renew()
+
+    coordinator.requestRejoin({
+      kind: 'revoked',
+      reason: 'assignment-changed',
+      error: new Error('assignment changed'),
+    })
+    await coordinator.idle()
+
+    expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(coordinator.verdict).toBeNull()
+  })
+
+  it('runs a LOST round queued during the wait even though the membership is lost', () => {
+    const { coordinator } = lostMember()
+    Object.assign(coordinator, {
+      pendingKind: 'lost',
+      pendingJoinCount: 1,
+      rejoinRequested: 'fenced',
+    })
+
+    expect(
+      coordinator.nextRoundAfterWait({ kind: 'revoked', reason: 'assignment-changed', level: true })
+    ).toEqual({ kind: 'lost', reason: 'fenced', level: false })
   })
 })
 
@@ -437,6 +581,19 @@ describe('Consumer > RebalanceCoordinator', () => {
         revoked
       )
       expect(coordinator.mergeVerdict(lost, verdict('lost', 'poll-interval-exceeded'))).toBe(lost)
+    })
+
+    it('lets a heartbeat answer marked fatal replace a pending recoverable LOST, in either order', () => {
+      const { coordinator, consumerGroup } = build()
+      consumerGroup.kind = 'consumer'
+      const fenced = verdict('lost', 'fenced')
+      const fatal = { kind: 'lost', reason: 'lost', error: stampHeartbeatFatal(new Error('69')) }
+      const authorization = Object.assign(new Error('30'), { code: 30 })
+      const otherFatal = { kind: 'lost', reason: 'lost', error: authorization }
+
+      expect(coordinator.mergeVerdict(fenced, fatal)).toBe(fatal)
+      expect(coordinator.mergeVerdict(fatal, fenced)).toBe(fatal)
+      expect(coordinator.mergeVerdict(otherFatal, fatal)).toBe(otherFatal)
     })
 
     it('hands the merged verdict out once and leaves the slot null', () => {
@@ -544,7 +701,7 @@ describe('Consumer > RebalanceCoordinator', () => {
   })
 
   describe('case 4: the round guard', () => {
-    // The guard is `++rounds > 20`, so twenty rounds run and the twenty-first is refused.
+    // Twenty classic rounds run, and the twenty-first is refused.
     it('lets a chain of twenty rounds through', async () => {
       const revoked = [{ topic: 't', partitions: [0] }]
       const { coordinator, consumerGroup } = build({
@@ -558,19 +715,90 @@ describe('Consumer > RebalanceCoordinator', () => {
       expect(coordinator.rounds).toEqual(0)
     })
 
-    it('refuses a chain that does not converge', async () => {
+    it('refuses a chain that does not converge with a retriable error of its own type', async () => {
       const revoked = [{ topic: 't', partitions: [0] }]
       const { coordinator, consumerGroup } = build({
         mode: COOPERATIVE,
         deltas: Array.from({ length: 25 }, () => ({ revoked })),
       })
 
-      await expect(coordinator.runRound('rebalance-in-progress', 'revoked')).rejects.toThrow(
-        'did not converge in 20 rounds'
-      )
+      const error = await coordinator.runRound('rebalance-in-progress', 'revoked').catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSRebalanceNotConvergedError)
+      expect(error).toBeInstanceOf(KafkaJSError)
+      expect(error).toMatchObject({
+        name: 'KafkaJSRebalanceNotConvergedError',
+        message: 'cooperative rebalance did not converge in 20 rounds',
+        retriable: true,
+      })
       expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(20)
       expect(coordinator.rounds).toEqual(0)
       expect(coordinator.isRebalancing()).toBe(false)
+    })
+
+    it.each([
+      ['a subscription revision pending at every continuation', 'subscription-changed'],
+      ['a re-entry queued during every round', 'rebalance-in-progress'],
+    ])(
+      'keeps an eager chain kept going by %s past forty-five rounds, warning every twenty, and settles when the requests stop',
+      async (_title, reason) => {
+        const { coordinator, consumerGroup, runner } = build({ mode: EAGER })
+        const warn = jest.spyOn(coordinator.logger, 'warn')
+        let desired = 1
+        let applied = 0
+        let applies = 0
+        consumerGroup.subscriptionPending = () => applied !== desired
+        consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+          applies++
+          if (reason === 'subscription-changed') {
+            applied = desired
+            if (desired < 45) desired++
+          } else {
+            applied = desired
+            if (applies < 45) coordinator.runRound(reason, 'revoked')
+          }
+          return { assignment: [], added: [], revoked: [] }
+        })
+
+        await expect(coordinator.runRound(reason, 'revoked')).resolves.toBeUndefined()
+
+        expect(runner.onCrash).not.toHaveBeenCalled()
+        expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(45)
+        expect(consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(45)
+        expect(warn.mock.calls).toEqual(
+          [20, 40].map((rounds) => [
+            'Rebalance is still running',
+            { groupId: 'coordinator-group', rounds, reason },
+          ])
+        )
+        expect(coordinator.rounds).toEqual(0)
+        expect(coordinator.isRebalancing()).toBe(false)
+      }
+    )
+
+    it('ends a long eager chain promptly on stop(), leaving no timer behind', async () => {
+      jest.useFakeTimers()
+      try {
+        const { runner, consumerGroup, calls } = createRealRunner({ mode: EAGER })
+        consumerGroup.subscriptionPending = () => true
+        let stopping = null
+        consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+          calls.push('applyRebalanceResult')
+          if (consumerGroup.applyRebalanceResult.mock.calls.length === 30) stopping = runner.stop()
+          return { assignment: [], added: [], revoked: [] }
+        })
+
+        const chain = runner.rebalanceCoordinator.runRound('subscription-changed', 'revoked')
+        await chain
+        await stopping
+
+        expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(30)
+        expect(calls.filter((call) => call === 'leave')).toHaveLength(1)
+        expect(runner.rebalanceCoordinator.isRebalancing()).toBe(false)
+        expect(jest.getTimerCount()).toEqual(0)
+      } finally {
+        jest.useRealTimers()
+      }
     })
 
     it('counts rounds, not the attempts a join retries internally', async () => {
@@ -1968,9 +2196,9 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
 
   it('runs a follow-up round while the membership still needs reconciliation', async () => {
     const { coordinator, consumerGroup, emitted } = build()
-    let outstanding = 2
+    // A level, read as often as the coordinator likes: it holds until the third apply.
     asConsumerProtocol(consumerGroup, {
-      needsReconciliation: () => outstanding-- > 0,
+      needsReconciliation: () => consumerGroup.applyRebalanceResult.mock.calls.length < 3,
     })
 
     const chain = coordinator.runRound('assignment-changed', 'revoked')
@@ -1988,8 +2216,12 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
 
   it('yields one membership interval between rounds, capped, and not while stopping', async () => {
     const { coordinator, consumerGroup, runner } = build()
-    let outstanding = 1
-    asConsumerProtocol(consumerGroup, { needsReconciliation: () => outstanding-- > 0 })
+    let outstanding = 2
+    asConsumerProtocol(consumerGroup, { needsReconciliation: () => outstanding > 0 })
+    consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      outstanding--
+      return { assignment: [], added: [], revoked: [] }
+    })
     consumerGroup.heartbeatInterval = jest.fn(() => 30000)
 
     const chain = coordinator.runRound('assignment-changed', 'revoked')
@@ -2002,10 +2234,11 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
 
     // A stop landing MID-ROUND - the ordinary shape - skips the yield outright, so `stop()` is
     // never held open by it. The round still owes a follow-up: only the guard stops the sleep.
-    outstanding = 1
+    outstanding = 2
     consumerGroup.joinAndSync.mockClear()
     consumerGroup.heartbeatInterval.mockClear()
     consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      outstanding--
       runner.stopRequested = true
       return { assignment: [], added: [], revoked: [] }
     })
@@ -2023,6 +2256,197 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
     await coordinator.runRound('assignment-changed', 'revoked')
     expect(consumerGroup.joinAndSync).not.toHaveBeenCalled()
   })
+
+  /**
+   * Nineteen follow-ups that each find a real mismatch, then a twentieth apply that leaves one,
+   * corrected by the coordinator while the chain waits before round twenty-one. Applies after the
+   * twentieth leave nothing behind.
+   * @param {object} built what `build()` returned
+   * @param {() => void} [atCorrection] what else changes at the moment of the correction
+   * @returns {Promise<void>} the chain
+   */
+  const convergeDuringLastWait = (built, atCorrection = () => {}) => {
+    const { coordinator, consumerGroup } = built
+    let applies = 0
+    let mismatch = false
+    asConsumerProtocol(consumerGroup, { needsReconciliation: () => mismatch })
+    consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      mismatch = ++applies <= 20
+      if (applies === 20) {
+        setTimeout(() => {
+          mismatch = false
+          atCorrection()
+        }, 100)
+      }
+      return { assignment: [], added: [], revoked: [] }
+    })
+    const chain = coordinator.runRound('assignment-changed', 'revoked')
+    chain.catch(() => {})
+    return chain
+  }
+
+  it('ends the chain when the target converges during the wait before another round', async () => {
+    const built = build()
+    const chain = convergeDuringLastWait(built)
+    await jest.advanceTimersByTimeAsync(20 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(built.consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(20)
+    expect(built.consumerGroup.joinAndSync).toHaveBeenCalledTimes(20)
+    expect(built.coordinator.isRebalancing()).toBe(false)
+    expect(jest.getTimerCount()).toEqual(0)
+  })
+
+  it('runs a twenty-first round for a subscription revision pending at wake-up and reports it as a subscription change', async () => {
+    const built = build()
+    let pending = false
+    built.consumerGroup.subscriptionPending = () => pending
+    const chain = convergeDuringLastWait(built, () => (pending = true))
+    const apply = built.consumerGroup.applyRebalanceResult.getMockImplementation()
+    built.consumerGroup.applyRebalanceResult.mockImplementation(async (...args) => {
+      const result = await apply(...args)
+      if (pending) pending = false
+      return result
+    })
+    await jest.advanceTimersByTimeAsync(21 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(built.consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(21)
+    expect(payloadsOf(built.emitted, events.REBALANCING).at(-1).reason).toEqual(
+      'subscription-changed'
+    )
+    expect(built.consumerGroup.subscriptionPending()).toBe(false)
+    expect(built.coordinator.isRebalancing()).toBe(false)
+  })
+
+  it('runs a LOST queued during the wait as the very next round, with no ordinary round before it', async () => {
+    const built = build()
+    const chain = convergeDuringLastWait(built, () => built.coordinator.runRound('fenced', 'lost'))
+    await jest.advanceTimersByTimeAsync(22 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(built.consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(21)
+    expect(
+      payloadsOf(built.emitted, events.REBALANCING)
+        .slice(-2)
+        .map(({ reason }) => reason)
+    ).toEqual(['assignment-changed', 'fenced'])
+    expect(built.consumerGroup.applyRebalanceResult.mock.calls.at(-1)[1]).toMatchObject({
+      rebuildOffsets: true,
+    })
+    expect(built.consumerGroup.forgetOwnedPartitions).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs a LOST queued during the wait before a target mismatch that still holds at wake-up', async () => {
+    const { coordinator, consumerGroup, emitted } = build()
+    let applies = 0
+    asConsumerProtocol(consumerGroup, { needsReconciliation: () => applies < 2 })
+    consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      if (++applies === 1) setTimeout(() => coordinator.runRound('fenced', 'lost'), 100)
+      return { assignment: [], added: [], revoked: [] }
+    })
+
+    const chain = coordinator.runRound('assignment-changed', 'revoked')
+    await jest.advanceTimersByTimeAsync(5 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(payloadsOf(emitted, events.REBALANCING).map(({ reason }) => reason)).toEqual([
+      'assignment-changed',
+      'fenced',
+    ])
+    expect(
+      consumerGroup.applyRebalanceResult.mock.calls.map(([, options]) => options.rebuildOffsets)
+    ).toEqual([false, true])
+  })
+
+  it('reports a re-entry queued during the wait as the next round once the target converged', async () => {
+    const built = build()
+    const chain = convergeDuringLastWait(built, () =>
+      built.coordinator.runRound('rebalance-in-progress', 'revoked')
+    )
+    await jest.advanceTimersByTimeAsync(22 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(built.consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(21)
+    expect(payloadsOf(built.emitted, events.REBALANCING).at(-1).reason).toEqual(
+      'rebalance-in-progress'
+    )
+    expect(built.coordinator.rejoinRequested).toBeNull()
+  })
+
+  it('ends the chain at wake-up when the only LOST queued during the wait is for a membership a later join replaced', async () => {
+    const built = build()
+    built.consumerGroup.joinCount = 1
+    const chain = convergeDuringLastWait(built, () => {
+      built.coordinator.runRound('fenced', 'lost')
+      built.consumerGroup.joinCount = 2
+    })
+    await jest.advanceTimersByTimeAsync(22 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(built.consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(20)
+    expect(built.consumerGroup.forgetOwnedPartitions).not.toHaveBeenCalled()
+    expect(built.coordinator.rejoinRequested).toBeNull()
+  })
+
+  it('keeps every follow-up that a subscription revision during each round asks for past twenty rounds, warning once, and settles when the revisions stop', async () => {
+    const built = build()
+    const { coordinator, consumerGroup, runner } = built
+    const warn = jest.spyOn(coordinator.logger, 'warn')
+    let desired = 1
+    let applied = 0
+    asConsumerProtocol(consumerGroup)
+    consumerGroup.subscriptionPending = () => applied !== desired
+    consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      applied = desired
+      if (desired < 25) desired++
+      return { assignment: [], added: [], revoked: [] }
+    })
+    const chain = coordinator.runRound('subscription-changed', 'revoked')
+    await jest.advanceTimersByTimeAsync(30 * 500)
+
+    await expect(chain).resolves.toBeUndefined()
+    expect(consumerGroup.applyRebalanceResult).toHaveBeenCalledTimes(25)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+    expect(warn.mock.calls).toEqual([
+      [
+        'Reconciliation is still running',
+        { groupId: 'coordinator-group', rounds: 20, reason: 'subscription-changed' },
+      ],
+    ])
+    expect(coordinator.rounds).toEqual(0)
+  })
+
+  it.each([
+    [1, 100],
+    [250, 250],
+  ])(
+    'paces a long chain at a %i ms membership interval: each round starts exactly %i ms after the one before it',
+    async (interval, gap) => {
+      const { coordinator, consumerGroup } = build()
+      let outstanding = 30
+      asConsumerProtocol(consumerGroup, { needsReconciliation: () => outstanding > 0 })
+      consumerGroup.heartbeatInterval = jest.fn(() => interval)
+      const startedAt = []
+      consumerGroup.joinAndSync.mockImplementation(async () => {
+        startedAt.push(Date.now())
+        return { assignment: {} }
+      })
+      consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+        outstanding--
+        return { assignment: [], added: [], revoked: [] }
+      })
+
+      const chain = coordinator.runRound('assignment-changed', 'revoked')
+      await jest.advanceTimersByTimeAsync(30 * gap)
+      await chain
+
+      expect(startedAt).toHaveLength(30)
+      expect(startedAt.slice(1).map((at, i) => at - startedAt[i])).toEqual(Array(29).fill(gap))
+      expect(consumerGroup.heartbeatInterval).toHaveBeenCalledTimes(29)
+      expect(jest.getTimerCount()).toEqual(0)
+    }
+  )
 
   // The shipped classic follow-up must survive the round-kind/protocol split.
   it('keeps the classic cooperative follow-up round', async () => {
@@ -2193,6 +2617,30 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
     expect(consumerGroup.leaveForPollExpiry).toBeUndefined()
   })
 
+  it.each([
+    ['consumer', { kind: 'lost', reason: 'poll-interval-exceeded' }],
+    ['classic', null],
+  ])(
+    'a poll expiry while a %s round is still joining raises the lost verdict only when that round cannot renew the membership',
+    async (protocol, verdict) => {
+      const { coordinator, consumerGroup, fetchManager } = build()
+      if (protocol === 'consumer') asConsumerProtocol(consumerGroup)
+      consumerGroup.ownership = new GroupOwnership()
+      const join = deferred()
+      consumerGroup.joinAndSync.mockImplementation(() => join.promise)
+      const chain = coordinator.runRound('assignment-changed', 'revoked')
+      await jest.advanceTimersByTimeAsync(0)
+
+      await coordinator.onPollExpired({ elapsedMs: 400000, isStatic: false })
+
+      expect(consumerGroup.resetGenerationLocally).toHaveBeenCalledTimes(1)
+      expect(coordinator.takeVerdict()).toEqual(verdict && expect.objectContaining(verdict))
+      expect(fetchManager.stop).toHaveBeenCalledTimes(verdict ? 1 : 0)
+      join.resolve({ assignment: {} })
+      await chain.catch(() => {})
+    }
+  )
+
   // A fencing sent at epoch 7 must not be discarded as stale.
   it('never treats a consumer-protocol fencing as a stale generation', () => {
     const { coordinator, consumerGroup } = build()
@@ -2237,7 +2685,7 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
   })
 
   // No production line changes for this, so it is pinned rather than implemented.
-  it('rebuilds offsets on a LOST round under both protocols', async () => {
+  it('rebuilds offsets on a LOST round, marked as the LOST round, under both protocols', async () => {
     for (const kind of ['classic', 'consumer']) {
       const { coordinator, consumerGroup } = build()
       consumerGroup.kind = kind
@@ -2248,7 +2696,9 @@ describe('Consumer > RebalanceCoordinator > the consumer group protocol', () => 
 
       expect(consumerGroup.applyRebalanceResult).toHaveBeenCalledWith(expect.anything(), {
         rebuildOffsets: true,
+        lost: true,
         round: expect.any(Object),
+        recover: expect.any(Function),
       })
       expect(consumerGroup.forgetOwnedPartitions).toHaveBeenCalled()
     }
@@ -2263,6 +2713,7 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     const { consumerGroup, runner } = built
     let refusing = false
     consumerGroup.beginRebalanceRound.mockImplementation(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => (refusing ? refusal : null),
       wait: (work) => work(),
       retire: jest.fn(),
@@ -2270,7 +2721,6 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     }))
     Object.assign(consumerGroup, {
       rebalanceHooks: {},
-      ownership: { token: () => 'membership' },
       hookIdentity: jest.fn(() => ({})),
       takeListenerFailure: jest.fn(() => null),
       releaseHold: jest.fn(),
@@ -2290,6 +2740,7 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
     const { coordinator, consumerGroup, emitted } = build({ assignment: [{ topic: 't' }] })
     let refusing = false
     consumerGroup.beginRebalanceRound.mockImplementation(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => (refusing ? refusal : null),
       wait: (work) => work(),
       retire: jest.fn(),
@@ -2365,5 +2816,460 @@ describe('Consumer > RebalanceCoordinator > rounds that a retired or manual run 
       error: handlerFailure,
       cause: joinFailure,
     })
+  })
+})
+
+describe('Consumer > RebalanceCoordinator > bounded verdict attribution across recovery', () => {
+  const wrapTransparent = (inner, count) => {
+    let current = inner
+    for (let i = 0; i < count; i++) {
+      current = new Error(`transparent wrapper ${i + 1}`, { cause: current })
+    }
+    return current
+  }
+
+  const setupConsumerRunner = () => {
+    const built = createRealRunner({ mode: COOPERATIVE })
+    const ownership = new GroupOwnership()
+    built.consumerGroup.kind = 'consumer'
+    built.consumerGroup.ownership = ownership
+    built.consumerGroup.needsReconciliation = jest.fn(() => false)
+    built.consumerGroup.applyRebalanceResult.mockImplementation(async () => {
+      ownership.renew()
+      return { assignment: [], added: [], revoked: [] }
+    })
+    return { ...built, ownership }
+  }
+
+  it('preserves bounded ownership attribution when an actionable depth-7 ILLEGAL_GENERATION wraps an obsolete depth-8 stamp', async () => {
+    const { runner, consumerGroup, ownership } = setupConsumerRunner()
+    const oldToken = ownership.token()
+    const staleInner = stampGeneration(
+      stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), oldToken),
+      1
+    )
+    ownership.renew()
+    const currentToken = ownership.token()
+    const depth7Wrapper = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: staleInner,
+    })
+    const pastBoundary = wrapTransparent(depth7Wrapper, 7)
+
+    const verdict = runner.rebalanceCoordinator.classify(pastBoundary, REBALANCE_PATHS.FETCH)
+    expect(verdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth7Wrapper,
+      fatal: false,
+      heartbeatFatal: false,
+      sentOwnership: null,
+      sentGeneration: null,
+      sentMembership: null,
+    })
+    expect(ownership.refused()).toBe(true)
+
+    runner.rebalanceCoordinator.requestRejoin(verdict)
+    const queued = runner.rebalanceCoordinator.takeVerdict()
+    expect(queued).toBe(verdict)
+
+    await runner.handleRebalanceError(queued)
+    expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(consumerGroup.discardUncommittedOffsets).toHaveBeenCalledTimes(1)
+    expect(ownership.refused()).toBe(false)
+    expect(ownership.token()).toBeGreaterThan(currentToken)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+
+    // Depth-7 control: when the obsolete own stamp lies within the depth boundary, neither
+    // classification nor recovery refuses current ownership or triggers a rejoin.
+    const control = setupConsumerRunner()
+    const controlOldToken = control.ownership.token()
+    const controlStale = stampGeneration(
+      stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), controlOldToken),
+      1
+    )
+    control.ownership.renew()
+    const controlToken = control.ownership.token()
+    const depth6Wrapper = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: controlStale,
+    })
+    const withinBoundary = wrapTransparent(depth6Wrapper, 6)
+
+    expect(
+      control.runner.rebalanceCoordinator.classify(withinBoundary, REBALANCE_PATHS.FETCH)
+    ).toBeNull()
+    expect(control.ownership.refused()).toBe(false)
+
+    control.runner.rebalanceCoordinator.requestRejoin({
+      kind: 'lost',
+      reason: 'lost',
+      error: withinBoundary,
+    })
+    expect(control.runner.rebalanceCoordinator.takeVerdict()).toBeNull()
+    await control.runner.handleRebalanceError({
+      kind: 'lost',
+      reason: 'lost',
+      error: withinBoundary,
+    })
+    expect(control.ownership.refused()).toBe(false)
+    expect(control.ownership.token()).toBe(controlToken)
+    expect(control.consumerGroup.joinAndSync).not.toHaveBeenCalled()
+  })
+
+  it('preserves bounded fatal attribution when a depth-7 current OffsetCommit code 69 wraps a depth-8 heartbeat-fatal marker', async () => {
+    const { runner, consumerGroup, ownership } = setupConsumerRunner()
+    const currentToken = ownership.token()
+    const depth8Fatal = stampHeartbeatFatal(createErrorFromCode(69))
+    const depth7Commit69 = stampOwnership(
+      stampOffsetCommit(
+        new KafkaJSError(createErrorFromCode(69), { cause: depth8Fatal }),
+        ownership
+      ),
+      currentToken
+    )
+    const pastBoundary = wrapTransparent(depth7Commit69, 7)
+
+    const verdict = runner.rebalanceCoordinator.classify(pastBoundary, REBALANCE_PATHS.FETCH)
+    expect(verdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth7Commit69,
+      fatal: false,
+      heartbeatFatal: false,
+      sentOwnership: currentToken,
+      sentGeneration: null,
+      sentMembership: null,
+    })
+    expect(ownership.refused()).toBe(true)
+    expect(runner.rebalanceCoordinator.isFatalVerdict(verdict)).toBe(false)
+
+    runner.rebalanceCoordinator.requestRejoin(verdict)
+    expect(runner.rebalanceCoordinator.hasFatalVerdict()).toBe(false)
+    const queued = runner.rebalanceCoordinator.takeVerdict()
+    expect(queued).toBe(verdict)
+
+    await runner.handleRebalanceError(queued)
+    expect(consumerGroup.joinAndSync).toHaveBeenCalledTimes(1)
+    expect(ownership.permanent).toBeNull()
+    expect(ownership.refused()).toBe(false)
+    expect(ownership.token()).toBeGreaterThan(currentToken)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+
+    // Depth-7 control: when the heartbeat-fatal marker lies within the depth boundary, the
+    // classified verdict is fatal and recovery abandons instead of rejoining.
+    const control = setupConsumerRunner()
+    const controlToken = control.ownership.token()
+    const depth7Fatal = stampHeartbeatFatal(createErrorFromCode(69))
+    const depth6Commit69 = stampOwnership(
+      stampOffsetCommit(
+        new KafkaJSError(createErrorFromCode(69), { cause: depth7Fatal }),
+        control.ownership
+      ),
+      controlToken
+    )
+    const withinBoundary = wrapTransparent(depth6Commit69, 6)
+
+    const controlVerdict = control.runner.rebalanceCoordinator.classify(
+      withinBoundary,
+      REBALANCE_PATHS.FETCH
+    )
+    expect(controlVerdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth6Commit69,
+      fatal: true,
+      heartbeatFatal: true,
+      sentOwnership: controlToken,
+      sentGeneration: null,
+      sentMembership: null,
+    })
+    expect(control.runner.rebalanceCoordinator.isFatalVerdict(controlVerdict)).toBe(true)
+
+    control.runner.rebalanceCoordinator.requestRejoin(controlVerdict)
+    expect(control.runner.rebalanceCoordinator.hasFatalVerdict()).toBe(true)
+    const queuedControl = control.runner.rebalanceCoordinator.takeVerdict()
+
+    await expect(control.runner.handleRebalanceError(queuedControl)).rejects.toBe(depth6Commit69)
+    expect(control.ownership.permanent).toBe(depth6Commit69)
+    expect(control.ownership.refused()).toBe(true)
+    expect(control.consumerGroup.joinAndSync).not.toHaveBeenCalled()
+  })
+
+  it('carries bounded generation and membership attribution into real classic ownership loss and member-id recovery', async () => {
+    const setupRealClassic = (generationId = 2) => {
+      const { group, cluster } = createRealGroup({
+        mode: COOPERATIVE,
+        topics: ['test-topic'],
+        partitions: 1,
+      })
+      const joinCalls = []
+      const coordinator = {
+        isConnected: () => true,
+        nodeId: 0,
+        joinGroup: jest.fn(async (payload) => {
+          joinCalls.push(payload)
+          return {
+            memberId: payload.memberId || 'rejoined-member',
+            generationId: group.generationId + 1,
+            leaderId: 'other-leader',
+            protocolName: probeAssigner.name,
+            members: [],
+          }
+        }),
+        syncGroup: jest.fn(async () => ({
+          memberAssignment: MemberAssignment.encode({
+            version: 0,
+            assignment: { 'test-topic': [0] },
+          }),
+        })),
+        offsetFetch: jest.fn(async () => ({ responses: [] })),
+        offsetCommit: jest.fn(async () => {}),
+        heartbeat: jest.fn(async () => {}),
+      }
+      cluster.findGroupCoordinator = jest.fn(async () => coordinator)
+      cluster.addMultipleTargetTopics = jest.fn(async () => {})
+      group.assigners = [probeAssigner]
+      group.groupMembership.assigners = [probeAssigner]
+      // Advance membershipRevision from 0 to 1 through the real forgetMemberId path so revision 0
+      // is a genuine prior membership revision.
+      group.forgetMemberId()
+      group.memberId = 'member-1'
+      group.generationId = generationId
+      group.coordinator = coordinator
+      group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
+
+      const Runner = require('../runner')
+      const fetchManager = {
+        start: jest.fn(async () => {}),
+        stop: jest.fn(async () => {}),
+        getFetchers: jest.fn(() => []),
+      }
+      const heartbeatManager = {
+        ensureStarted: jest.fn(),
+        stop: jest.fn(),
+        shutdown: jest.fn(),
+        disable: jest.fn(),
+        enable: jest.fn(),
+      }
+      const runner = new Runner({
+        logger: newLogger(),
+        consumerGroup: group,
+        instrumentationEmitter: group.instrumentationEmitter,
+        concurrency: 1,
+        heartbeatInterval: 3000,
+        maxPollInterval: 300000,
+        eachBatch: async () => {},
+        onCrash: jest.fn(),
+      })
+      runner.running = true
+      runner.heartbeatManager.stop()
+      runner.fetchManager = fetchManager
+      runner.rebalanceCoordinator.fetchManager = fetchManager
+      runner.heartbeatManager = heartbeatManager
+      runner.rebalanceCoordinator.heartbeatManager = heartbeatManager
+      group.attach({
+        rebalanceCoordinator: runner.rebalanceCoordinator,
+        heartbeatManager,
+      })
+      group.startIdleWait()
+      realRunners.push(runner)
+      return {
+        group,
+        runner,
+        coordinator,
+        joinCalls,
+        ownership: group.ownership,
+      }
+    }
+
+    // Past boundary: depth-7 unstamped code 22 wrapping depth-8 old-generation stamp.
+    const past = setupRealClassic(2)
+    const pastToken = past.ownership.token()
+    const depth8OldGen = stampGeneration(createErrorFromCode(ILLEGAL_GENERATION), 1)
+    const depth7Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: depth8OldGen,
+    })
+    const pastBoundary = wrapTransparent(depth7Code22, 7)
+
+    const verdict = past.runner.rebalanceCoordinator.classify(pastBoundary, REBALANCE_PATHS.FETCH)
+    expect(verdict).toEqual({
+      kind: 'lost',
+      reason: 'lost',
+      error: depth7Code22,
+      fatal: false,
+      heartbeatFatal: false,
+      sentOwnership: null,
+      sentGeneration: null,
+      sentMembership: null,
+    })
+    // Commit authority must be closed synchronously by the real ConsumerGroup isStale callback
+    // before any await.
+    expect(past.ownership.refused()).toBe(true)
+    expect(past.ownership.refusal(pastToken)).not.toBeNull()
+
+    // Direct learnOwnershipLoss against a real ConsumerGroup ownership instance also closes
+    // synchronously.
+    const { group: directGroup } = createRealGroup({
+      mode: COOPERATIVE,
+      topics: ['test-topic'],
+      partitions: 1,
+    })
+    directGroup.generationId = 2
+    const directToken = directGroup.ownership.token()
+    expect(
+      learnOwnershipLoss(directGroup.ownership, pastBoundary, REBALANCE_PATHS.FETCH, 'classic')
+    ).toBe(true)
+    expect(directGroup.ownership.refused()).toBe(true)
+    expect(directGroup.ownership.refusal(directToken)).not.toBeNull()
+
+    past.runner.rebalanceCoordinator.requestRejoin(verdict)
+    await past.runner.handleRebalanceError(past.runner.rebalanceCoordinator.takeVerdict())
+    expect(past.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+    expect(past.joinCalls[0].memberId).toBe('member-1')
+    expect(past.ownership.token()).toBeGreaterThan(pastToken)
+    expect(past.ownership.refused()).toBe(false)
+
+    // Within boundary control: depth-6 unstamped code 22 wrapping depth-7 old-generation stamp.
+    const within = setupRealClassic(2)
+    const withinToken = within.ownership.token()
+    const depth7OldGen = stampGeneration(createErrorFromCode(ILLEGAL_GENERATION), 1)
+    const depth6Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: depth7OldGen,
+    })
+    const withinBoundary = wrapTransparent(depth6Code22, 6)
+
+    const withinVerdict = within.runner.rebalanceCoordinator.classify(
+      withinBoundary,
+      REBALANCE_PATHS.FETCH
+    )
+    expect(withinVerdict.sentGeneration).toBe(1)
+    expect(within.ownership.refused()).toBe(false)
+    expect(within.ownership.refusal(withinToken)).toBeNull()
+
+    within.runner.rebalanceCoordinator.requestRejoin(withinVerdict)
+    expect(within.runner.rebalanceCoordinator.takeVerdict()).toBeNull()
+    await within.runner.handleRebalanceError(withinVerdict)
+    expect(within.ownership.refused()).toBe(false)
+    expect(within.coordinator.joinGroup).not.toHaveBeenCalled()
+
+    // Classic UNKNOWN_MEMBER_ID member-id forget path through real ClassicGroupProtocol#forgetMemberId:
+    // past boundary (depth-8 old revision 0 while current revision is 1) clears memberId and sends
+    // empty memberId on the next JoinGroup.
+    const pastMember = setupRealClassic(2)
+    const pastMemberToken = pastMember.ownership.token()
+    const depth8OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 0)
+    const depth7Code25 = new KafkaJSError(createErrorFromCode(UNKNOWN_MEMBER_ID), {
+      cause: depth8OldRev,
+    })
+    const pastMemberVerdict = pastMember.runner.rebalanceCoordinator.classify(
+      wrapTransparent(depth7Code25, 7),
+      REBALANCE_PATHS.FETCH
+    )
+    expect(pastMemberVerdict.sentMembership).toBeNull()
+    expect(pastMember.ownership.refusal(pastMemberToken)).not.toBeNull()
+    await pastMember.runner.handleRebalanceError(pastMemberVerdict)
+    expect(pastMember.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+    expect(pastMember.joinCalls[0].memberId).toBe('')
+    expect(pastMember.group.groupMembership.membershipRevision).toBe(2)
+
+    // Within boundary (depth-7 old revision 0 while current revision is 1) preserves current
+    // memberId and keeps it on the next JoinGroup.
+    const withinMember = setupRealClassic(2)
+    const withinMemberToken = withinMember.ownership.token()
+    const depth7OldRev = stampMembership(createErrorFromCode(UNKNOWN_MEMBER_ID), 0)
+    const depth6Code25 = new KafkaJSError(createErrorFromCode(UNKNOWN_MEMBER_ID), {
+      cause: depth7OldRev,
+    })
+    const withinMemberVerdict = withinMember.runner.rebalanceCoordinator.classify(
+      wrapTransparent(depth6Code25, 6),
+      REBALANCE_PATHS.FETCH
+    )
+    expect(withinMemberVerdict.sentMembership).toBe(0)
+    expect(withinMember.ownership.refusal(withinMemberToken)).not.toBeNull()
+    await withinMember.runner.handleRebalanceError(withinMemberVerdict)
+    expect(withinMember.coordinator.joinGroup).toHaveBeenCalledTimes(1)
+    expect(withinMember.joinCalls[0].memberId).toBe('member-1')
+    expect(withinMember.group.groupMembership.membershipRevision).toBe(1)
+  })
+
+  it('retains the latched retirement verdict when a second lost verdict arrives while a consumer-protocol round unwinds', async () => {
+    const { group } = createRealGroup({
+      mode: COOPERATIVE,
+      groupProtocol: 'consumer',
+      topics: ['test-topic'],
+      partitions: 1,
+    })
+    expect(group.kind).toBe('consumer')
+    group.startIdleWait()
+    const ownership = group.ownership
+    const oldToken = ownership.token()
+    const staleInner = stampOwnership(createErrorFromCode(ILLEGAL_GENERATION), oldToken)
+    ownership.renew()
+    const currentToken = ownership.token()
+
+    group.needsReconciliation = jest.fn(() => false)
+
+    const releaseRound = deferred()
+    let activeRound = null
+    const beginRound = group.beginRebalanceRound.bind(group)
+    jest.spyOn(group, 'beginRebalanceRound').mockImplementation(() => {
+      activeRound = beginRound()
+      return activeRound
+    })
+    jest.spyOn(group, 'joinAndSync').mockImplementation(async () => {
+      await releaseRound.promise
+      const reason = activeRound.guard()
+      if (reason) throw reason
+      return { assignment: [], userData: null }
+    })
+    jest.spyOn(group, 'applyRebalanceResult').mockResolvedValue({
+      assignment: [],
+      added: [],
+      revoked: [],
+    })
+
+    const runner = { stopRequested: false, onCrash: jest.fn() }
+    const coordinator = new RebalanceCoordinator({
+      runner,
+      consumerGroup: group,
+      fetchManager: { start: jest.fn(async () => {}), stop: jest.fn(async () => {}) },
+      heartbeatManager: { ensureStarted: jest.fn(), stop: jest.fn(), shutdown: jest.fn() },
+      pollTimer: new PollTimer({ pollDeadline: 8000 }),
+      instrumentationEmitter: group.instrumentationEmitter,
+      logger: newLogger(),
+      groupId: group.groupId,
+    })
+    group.attach({ rebalanceCoordinator: coordinator, heartbeatManager: null })
+
+    // Start a background consumer-protocol round via cooperative revocation.
+    coordinator.requestRejoin({
+      kind: 'revoked',
+      reason: 'assignment-changed',
+      error: createErrorFromCode(REBALANCE_IN_PROGRESS),
+    })
+    await Promise.resolve()
+    expect(activeRound).toBe(group.roundContext)
+    expect(activeRound).not.toBeNull()
+
+    // LOST A: actionable depth-7 code 22 over an obsolete depth-8 ownership stamp.
+    const depth7Code22 = new KafkaJSError(createErrorFromCode(ILLEGAL_GENERATION), {
+      cause: staleInner,
+    })
+    const verdictA = coordinator.classify(wrapTransparent(depth7Code22, 7), REBALANCE_PATHS.FETCH)
+    expect(verdictA.sentOwnership).toBeNull()
+    coordinator.requestRejoin(verdictA)
+
+    // LOST B arrives before the suspended round unwinds.
+    const errorB = stampOwnership(createErrorFromCode(UNKNOWN_MEMBER_ID), currentToken)
+    const verdictB = coordinator.classify(errorB, REBALANCE_PATHS.FETCH)
+    coordinator.requestRejoin(verdictB)
+
+    // Unwind the round: runChain must see A's latched attribution and settle without crashing.
+    releaseRound.resolve()
+    await coordinator.idle()
+
+    expect(activeRound.guard()).toBe(verdictA.error)
+    expect(activeRound.retiredVerdict()).toBe(verdictA)
+    expect(runner.onCrash).not.toHaveBeenCalled()
+    expect(coordinator.takeVerdict()).toBe(verdictA)
   })
 })

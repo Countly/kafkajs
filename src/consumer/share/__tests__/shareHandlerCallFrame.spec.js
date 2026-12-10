@@ -1,7 +1,7 @@
 const { ShareHandlerCall } = jest.requireActual('../shareHandlerCall')
 
 describe('handler call construction', () => {
-  const FRAME_KEYS = ['authority', 'batch', 'ledger', 'mode', 'records']
+  const FRAME_KEYS = ['authority', 'batch', 'ledger', 'mode', 'offsets', 'records']
   /** The constructor arguments of every call the run built, in order. */
   const constructed = []
   const instances = []
@@ -113,6 +113,25 @@ describe('handler call construction', () => {
     expect(polled).toHaveLength(1)
     expect(polled[0][0]).toBe(instances[0])
     expect(polled[0][1]).toBe(instances[0])
+  })
+
+  test('lets go of the delivered records once a call returns and refuses a late decision', async () => {
+    const kept = []
+    await runThreeRecords(
+      {
+        eachMessage: async (payload) => {
+          kept.push(payload)
+        },
+      },
+      () => kept.length === 3
+    )
+    await harness.until(() => instances.every((call) => !call.open), 'every call returned')
+
+    for (const call of instances) {
+      expect(call.records).toBeNull()
+      expect(call.identities).toBeNull()
+    }
+    expect(() => kept[0].acknowledge('accept')).toThrow('Handler call is no longer current')
   })
 
   test('reads start and end from the frame unless they are passed, and never changes the frame', () => {

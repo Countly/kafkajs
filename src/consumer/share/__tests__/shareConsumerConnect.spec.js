@@ -1,6 +1,10 @@
 const Cluster = require('../../../cluster')
 const BrokerPool = require('../../../cluster/brokerPool')
+const apiKeys = require('../../../protocol/requests/apiKeys')
+const { requests } = require('../../../protocol/requests')
 const { ShareRun } = require('../shareRun')
+const { TelemetryFactory } = require('../../../telemetry/factory')
+const { LEVELS: logLevel } = require('../../../loggers')
 const {
   A,
   acquire,
@@ -12,6 +16,7 @@ const {
   until,
 } = require('../../../../testHelpers/shareHarness')
 const {
+  KafkaJSError,
   KafkaJSNonRetriableError,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSShareGroupsNotSupportedError,
@@ -162,6 +167,62 @@ describe('public share connection contract', () => {
     await expect(open().consumer.connect()).resolves.toBeUndefined()
   })
 
+  test('a connect refusal names the API, both version ranges and its feature level', async () => {
+    const implemented = (name) => {
+      const versions = requests[name].versions.map(Number)
+      return [Math.min(...versions), Math.max(...versions)]
+    }
+    const span = ([min, max]) => `v${min}-v${max}`
+
+    const missing = open({ profile: 'default' })
+    const absent = await missing.consumer.connect().catch((e) => e)
+    expect(absent).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
+    expect(absent).toMatchObject({
+      reason: 'api-not-advertised',
+      apiName: 'ShareGroupHeartbeat',
+      brokerRange: null,
+      clientRange: implemented('ShareGroupHeartbeat'),
+    })
+    expect(absent.message).toBe(
+      'Share groups refused: api-not-advertised; ShareGroupHeartbeat: client implements ' +
+        `${span(implemented('ShareGroupHeartbeat'))}, broker supports no version`
+    )
+
+    const preview = open({ advertise: { ShareFetch: [1, 1] } })
+    const outside = await preview.consumer.connect().catch((e) => e)
+    expect(outside).toMatchObject({
+      reason: 'api-version-range',
+      apiName: 'ShareFetch',
+      brokerRange: [1, 1],
+      clientRange: implemented('ShareFetch'),
+    })
+    expect(outside.message).toBe(
+      'Share groups refused: api-version-range; ShareFetch: client implements ' +
+        `${span(implemented('ShareFetch'))}, broker supports v1-v1`
+    )
+
+    const disabled = open()
+    advertise(disabled, {
+      finalizedFeatures: [{ name: 'share.version', minVersionLevel: 0, maxVersionLevel: 0 }],
+    })
+    const [heartbeat] = disabled.cluster
+      .apiVersionsTable()
+      .filter(({ apiKey }) => apiKey === apiKeys.ShareGroupHeartbeat)
+    const off = await disabled.consumer.connect().catch((e) => e)
+    expect(off).toMatchObject({
+      reason: 'feature-disabled',
+      apiName: 'ShareGroupHeartbeat',
+      shareVersion: 0,
+      brokerRange: [heartbeat.minVersion, heartbeat.maxVersion],
+      clientRange: implemented('ShareGroupHeartbeat'),
+    })
+    expect(off.message).toBe(
+      'Share groups refused: feature-disabled; ShareGroupHeartbeat: client implements ' +
+        `${span(implemented('ShareGroupHeartbeat'))}, broker supports ` +
+        `${span([heartbeat.minVersion, heartbeat.maxVersion])}; share.version level 0`
+    )
+  })
+
   test('defers unknown finalized features to the runtime answer', async () => {
     const restartOnFailure = jest.fn(async () => true)
     const h = open({ share: { retry: { restartOnFailure } } })
@@ -172,6 +233,21 @@ describe('public share connection contract', () => {
     const error = await run(h).catch((e) => e)
     expect(error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(error).toMatchObject({ reason: 'refused-by-broker', apiKey: 76 })
+    const advertisedOf = (client, apiKey) => {
+      const [row] = client.cluster.apiVersionsTable().filter((entry) => entry.apiKey === apiKey)
+      return [row.minVersion, row.maxVersion]
+    }
+    const implementedOf = (name) => {
+      const versions = requests[name].versions.map(Number)
+      return [Math.min(...versions), Math.max(...versions)]
+    }
+    expect(error.brokerRange).toEqual(advertisedOf(h, 76))
+    expect(error.clientRange).toEqual(implementedOf('ShareGroupHeartbeat'))
+    expect(error.message).toBe(
+      'Share groups refused: refused-by-broker; ShareGroupHeartbeat: client implements ' +
+        `v${implementedOf('ShareGroupHeartbeat').join('-v')}, broker supports ` +
+        `v${advertisedOf(h, 76).join('-v')}`
+    )
     await until(() => seen.crashes.length === 1, 'the crash event')
     expect(seen.crashes[0].error).toBe(error)
     expect(seen.crashes[0].restart).toBe(false)
@@ -187,6 +263,8 @@ describe('public share connection contract', () => {
     await until(() => second.crashes.length === 1, 'the fetch crash event')
     expect(second.crashes[0].error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
     expect(second.crashes[0].error).toMatchObject({ reason: 'refused-by-broker', apiKey: 78 })
+    expect(second.crashes[0].error.brokerRange).toEqual(advertisedOf(fetching, 78))
+    expect(second.crashes[0].error.clientRange).toEqual(implementedOf('ShareFetch'))
     expect(second.crashes[0].restart).toBe(false)
   })
 
@@ -235,7 +313,19 @@ describe('public share connection contract', () => {
     await until(() => seen.crashes.length === 1, 'the unsupported leader crash')
     expect(seen.crashes).toHaveLength(1)
     expect(seen.crashes[0].error).toBeInstanceOf(KafkaJSShareGroupsNotSupportedError)
-    expect(seen.crashes[0].error).toMatchObject({ reason: 'api-not-advertised', apiKey: 78 })
+    const fetchVersions = requests.ShareFetch.versions.map(Number)
+    const fetchRange = [Math.min(...fetchVersions), Math.max(...fetchVersions)]
+    expect(seen.crashes[0].error).toMatchObject({
+      reason: 'api-not-advertised',
+      apiKey: 78,
+      apiName: 'ShareFetch',
+      brokerRange: null,
+      clientRange: fetchRange,
+    })
+    expect(seen.crashes[0].error.message).toBe(
+      'Share groups refused: api-not-advertised; ShareFetch: client implements ' +
+        `v${fetchRange[0]}-v${fetchRange[1]}, broker supports no version`
+    )
     expect(seen.crashes[0].restart).toBe(false)
     expect(h.frames(78, 79).filter(({ node }) => node === 1)).toHaveLength(0)
     expect(h.consumer.assignment()).toEqual([])
@@ -256,8 +346,10 @@ describe('public share connection contract', () => {
     const ordinary = h.client.consumer({ groupId: 'ordinary' })
     const producer = h.client.producer()
     const admin = h.client.admin()
-    expect(Object.keys(ordinary.events)).toHaveLength(25)
+    expect(Object.keys(ordinary.events)).toHaveLength(27)
     expect(Object.keys(h.consumer.events)).toHaveLength(18)
+    expect(ordinary.events.TOPIC_METADATA_STATUS).toBe('consumer.topic_metadata_status')
+    expect(h.consumer.events).not.toHaveProperty('TOPIC_METADATA_STATUS')
     expect(ordinary.events).not.toBe(h.consumer.events)
     expect(typeof ordinary.commitOffsets).toBe('function')
     expect(typeof producer.send).toBe('function')
@@ -327,10 +419,30 @@ describe('public share connection contract', () => {
     expect(second.connects).toHaveLength(1)
   })
 
+  test('a disconnect whose transport teardown rejects leaves the client disconnected, so connect connects again', async () => {
+    const h = open()
+    const seen = observe(h)
+    const disconnects = []
+    h.consumer.on(h.consumer.events.DISCONNECT, () => disconnects.push(true))
+    await h.consumer.connect()
+    const failure = new Error('teardown failed')
+    const disconnect = Cluster.prototype.disconnect
+    jest.spyOn(Cluster.prototype, 'disconnect').mockImplementationOnce(async function (...args) {
+      await disconnect.apply(this, args)
+      throw failure
+    })
+
+    await expect(h.consumer.disconnect()).rejects.toBe(failure)
+
+    expect(disconnects).toEqual([])
+    await expect(h.consumer.connect()).resolves.toBeUndefined()
+    expect(seen.connects).toHaveLength(2)
+  })
+
   test('retires a coordinator lookup held across a disconnect and reconnects nothing', async () => {
     const lookups = []
-    const original = Cluster.prototype.findGroupCoordinator
-    jest.spyOn(Cluster.prototype, 'findGroupCoordinator').mockImplementation(function (...args) {
+    const original = Cluster.prototype.resolveCoordinator
+    jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(function (...args) {
       const promise = original.apply(this, args)
       lookups.push(promise)
       return promise
@@ -376,6 +488,59 @@ describe('public share connection contract', () => {
     await subscribe(empty)
     await run(empty)
     expect(second.joins).toHaveLength(1)
+  })
+
+  test('does not settle run or publish GROUP_JOIN on an epoch-zero reply', async () => {
+    const clock = new Clock()
+    clock.install()
+    const h = open()
+    const seen = observe(h)
+    await subscribe(h)
+    const unjoined = (fields) => ({
+      errorCode: 0,
+      errorMessage: null,
+      memberId: fields.memberId,
+      memberEpoch: 0,
+      heartbeatIntervalMs: 5,
+      assignment: null,
+    })
+    h.script('ShareGroupHeartbeat', [unjoined])
+    const first = h.hold({ api: 'ShareGroupHeartbeat' })
+    const second = h.hold({ api: 'ShareGroupHeartbeat' })
+    let settled = false
+    const running = run(h).then(() => {
+      settled = true
+    })
+    await first.arrived()
+    first.release()
+    await clock.advanceUntil(() => second.call !== null, 'the heartbeat after the epoch-zero reply')
+    await flush()
+    expect(settled).toBe(false)
+    expect(seen.joins).toEqual([])
+
+    second.release()
+    await running
+    expect(seen.joins).toEqual([{ groupId: 'group', memberId: expect.any(String), memberEpoch: 1 }])
+  })
+
+  test('run reconnects a retained subscription after disconnect, checking share support again', async () => {
+    const h = open()
+    const seen = observe(h)
+    await subscribe(h)
+    await run(h)
+    await h.consumer.disconnect({ timeout: 0 })
+    expect(h.consumer.subscription()).toEqual(['topic-a'])
+    const heartbeats = h.frames(76).length
+
+    advertise(h, { finalizedFeatures: [], finalizedFeaturesEpoch: 7 })
+    await expect(run(h)).rejects.toMatchObject({ reason: 'feature-disabled' })
+    expect(seen.connects).toHaveLength(1)
+    expect(h.frames(76)).toHaveLength(heartbeats)
+
+    h.cluster.answer('ApiVersions', () => h.cluster.apiVersionsAnswer())
+    await expect(run(h)).resolves.toBeUndefined()
+    expect(seen.connects).toHaveLength(2)
+    expect(seen.joins).toHaveLength(2)
   })
 
   test.each(RETRIABLE_JOIN_CODES)(
@@ -438,6 +603,51 @@ describe('public share connection contract', () => {
     expect(seen.crashes[0].restart).toBe(false)
     await flush()
     expect(seen.crashes).toHaveLength(1)
+  })
+
+  test.each([
+    ['restarts after a retriable cause', new KafkaJSError('transient', { retriable: true }), true],
+    ['does not restart after a non-retriable cause', new KafkaJSNonRetriableError('fatal'), false],
+  ])('without restartOnFailure a crash %s', async (_, error, restart) => {
+    const clock = new Clock()
+    clock.install()
+    const h = open()
+    const seen = observe(h)
+    jest.spyOn(ShareRun.prototype, 'pollNode').mockRejectedValueOnce(error)
+    await subscribe(h)
+    await run(h)
+    await until(() => seen.crashes.length === 1, 'the crash event')
+    expect(seen.crashes).toEqual([{ error, groupId: 'group', restart }])
+    expect(seen.crashes[0].error).toBe(error)
+    await clock.advance(1000)
+    expect(seen.joins).toHaveLength(restart ? 2 : 1)
+    expect(seen.crashes).toHaveLength(1)
+  })
+
+  test('a run after a crash without restart resumes the telemetry the crash suspended', async () => {
+    const clock = new Clock()
+    clock.install()
+    const calls = []
+    jest
+      .spyOn(TelemetryFactory.prototype, 'suspend')
+      .mockImplementation(() => calls.push('suspend'))
+    jest.spyOn(TelemetryFactory.prototype, 'resume').mockImplementation(() => calls.push('resume'))
+    const h = open()
+    const seen = observe(h)
+    jest
+      .spyOn(ShareRun.prototype, 'pollNode')
+      .mockRejectedValueOnce(new KafkaJSNonRetriableError('fatal'))
+    await subscribe(h)
+    await run(h)
+    await until(() => seen.crashes.length === 1, 'the crash event')
+    await clock.advance(1000)
+    expect(seen.crashes[0].restart).toBe(false)
+    expect(calls.at(-1)).toBe('suspend')
+
+    await run(h)
+    await clock.advanceUntil(() => seen.joins.length === 2, 'the second join')
+    expect(calls.at(-1)).toBe('resume')
+    expect(seen.connects).toHaveLength(1)
   })
 
   test('restarts with a fresh member only after bounded cleanup', async () => {
@@ -527,6 +737,76 @@ describe('public share connection contract', () => {
     await clock.advance(5000)
     expect(h.frames(76)).toHaveLength(joins)
     expect(seen.joins).toHaveLength(1)
+  })
+
+  test.each([
+    ['natural', undefined],
+    ['zero-timeout', { timeout: 0 }],
+  ])(
+    'a %s disconnect from the crash listener leaves no restart timer and starts no run',
+    async (_, options) => {
+      const clock = new Clock()
+      clock.install()
+      const h = open({
+        share: { retry: { retries: 1, initialRetryTime: 60000, maxRetryTime: 60000 } },
+      })
+      const seen = observe(h)
+      h.table.set('topic-a', { topicId: A, partitions: [{ leader: 5, epoch: 1 }] })
+      let closing
+      h.consumer.on(h.consumer.events.CRASH, () => {
+        closing = h.consumer.disconnect(options)
+      })
+      await subscribe(h)
+      await run(h)
+      await clock.advanceUntil(() => closing !== undefined, 'the crash listener disconnect', {
+        step: 1000,
+        limit: 400,
+      })
+      await closing
+      await flush()
+      expect(seen.crashes).toEqual([expect.objectContaining({ restart: true })])
+      expect(jest.getTimerCount()).toBe(0)
+      const joins = h.frames(76).length
+      await clock.advance(60001)
+      expect(h.frames(76)).toHaveLength(joins)
+      expect(seen.joins).toHaveLength(1)
+      expect(h.cluster.sockets().filter((socket) => !socket.destroyed)).toHaveLength(0)
+    }
+  )
+
+  test('logs the restart delay with the group while the delay is pending, before restarting', async () => {
+    const clock = new Clock()
+    clock.install()
+    const lines = []
+    const h = open({
+      kafka: { logLevel: logLevel.ERROR, logCreator: () => (entry) => lines.push(entry) },
+      share: {
+        retry: { retries: 1, initialRetryTime: 50, maxRetryTime: 1000, multiplier: 2, factor: 0 },
+      },
+    })
+    const seen = observe(h)
+    h.table.set('topic-a', { topicId: A, partitions: [{ leader: 5, epoch: 1 }] })
+    await subscribe(h)
+    h.consumer.on(h.consumer.events.CRASH, () => {
+      h.table.set('topic-a', { topicId: A, partitions: [{ leader: 0, epoch: 1 }] })
+    })
+    await run(h)
+    await clock.advanceUntil(() => seen.crashes.length === 1, 'the crash event', { step: 10 })
+    const { retryTime } = seen.crashes[0].error
+    expect(retryTime).toBe(100)
+    const restarts = () => lines.filter(({ log }) => log.message.startsWith('Restarting'))
+    const joins = () => h.frames(76).filter(({ fields }) => fields.memberEpoch === 0)
+    expect(restarts().map(({ level, log }) => [level, log.message, log.groupId])).toEqual([
+      [logLevel.ERROR, 'Restarting the share consumer in 100ms', 'group'],
+    ])
+    expect(joins()).toHaveLength(1)
+
+    await clock.advance(retryTime - 1)
+    expect(joins()).toHaveLength(1)
+    await clock.advance(1)
+    await until(() => seen.joins.length === 2, 'the restarted join')
+    expect(joins()).toHaveLength(2)
+    expect(restarts()).toHaveLength(1)
   })
 
   test('logs a rejected restart callback and restarts while active', async () => {

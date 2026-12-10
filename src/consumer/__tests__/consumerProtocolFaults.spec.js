@@ -1,7 +1,11 @@
 const Protocol = require('../groupProtocol/consumer')
 const GroupOwnership = require('../groupOwnership')
 const Emitter = require('../../instrumentation/emitter')
-const { KafkaJSProtocolError, KafkaJSServerDoesNotSupportApiKey } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSProtocolError,
+  KafkaJSServerDoesNotSupportApiKey,
+} = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const STEPS = Object.freeze([
@@ -42,8 +46,9 @@ const failure = (fault) => {
   })
 }
 /** @param {string} state phase held by the test @param {Error} error response error
+ * @param {object} [coordinatorLookup] the membership's lookup; its own over the cluster when absent
  * @returns {object} real membership, ownership guard and one scripted broker */
-const build = (state, error) => {
+const build = (state, error, coordinatorLookup) => {
   const ownership = new GroupOwnership()
   const log = {
     namespace() {
@@ -55,15 +60,18 @@ const build = (state, error) => {
     info: jest.fn(),
   }
   const broker = {
-    consumerGroupHeartbeat: jest.fn(async () => {
+    // The fault answers a frame that was written.
+    consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       throw error
     }),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => broker),
     topicName: () => 'named',
     refreshMetadataForTopicIds: jest.fn(async () => ({ resolved: [ID], unresolved: [] })),
-  }
+  })
   const p = new Protocol({
     cluster,
     ownership,
@@ -72,10 +80,10 @@ const build = (state, error) => {
     instrumentationEmitter: new Emitter(),
     logger: log,
     retry: { initialRetryTime: 300, factor: 0 },
+    coordinatorLookup,
   })
   p.state = state
   p.memberEpoch = state === 'JOINING' ? 0 : 7
-  p.coordinator = broker
   p.replaceTarget({ topicPartitions: [{ topicId: ID, partitions: [0] }] })
   p.ownedPartitions = state === 'ACKNOWLEDGING' ? [{ topic: 'named', partitions: [0] }] : []
   const manager = { requestTick: jest.fn() }
@@ -165,6 +173,8 @@ describe('Consumer > heartbeat answered after the member began joining anew', ()
         })
     )
     const heartbeat = h.p.sendHeartbeat({ sendAllFields: true })
+    await new Promise(setImmediate)
+    expect(answer).toEqual(expect.any(Function))
     h.p.onMembershipError(failure(25))
     const joining = h.p.rebalance({ beforeSync() {} })
     expect(h.p.state).toBe('JOINING')
@@ -204,9 +214,146 @@ describe('Consumer > heartbeat answered after the member began joining anew', ()
     expect(h.p.memberEpoch).toBe(8)
   })
 })
+
+describe('Consumer > a failed heartbeat and the current coordinator binding', () => {
+  beforeEach(() => jest.useFakeTimers())
+  afterEach(() => {
+    jest.restoreAllMocks()
+    jest.useRealTimers()
+  })
+
+  /**
+   * A reconciling member over a scripted coordinator lookup: `send` runs the work on `sendBroker`
+   * and `sendBinding`, `resolve` finds `resolved` and `invalidate` answers `invalidates`.
+   * @returns {object} the member harness, with `lookup`
+   */
+  const scripted = ({
+    sendBroker,
+    sendBinding = null,
+    resolved,
+    currentBinding,
+    invalidates = true,
+  }) => {
+    const lookup = {
+      currentBinding,
+      invalidate: jest.fn(() => invalidates),
+      resolve: jest.fn(async () => ({ transport: { broker: resolved } })),
+      send: jest.fn(async (work) => work(sendBroker, sendBinding)),
+    }
+    return { ...build('RECONCILING', failure(16), lookup), lookup }
+  }
+
+  /**
+   * Holds a heartbeat on an old binding, lets another call find `current`, then fails the
+   * heartbeat. A stale failure is one whose binding the lookup no longer holds.
+   * @returns {Promise<object>} the member harness, with the failed `outcome` and `current`
+   */
+  const failedOnOldBinding = async (error, { stale }) => {
+    let fail
+    let sent
+    const requested = new Promise((resolve) => (sent = resolve))
+    const old = {
+      consumerGroupHeartbeat: jest.fn(() => {
+        sent()
+        return new Promise((_resolve, reject) => (fail = reject))
+      }),
+    }
+    const current = { consumerGroupHeartbeat: jest.fn() }
+    const oldBinding = { transport: { broker: old } }
+    const h = scripted({
+      sendBroker: old,
+      sendBinding: oldBinding,
+      resolved: current,
+      currentBinding: stale ? { transport: { broker: current } } : oldBinding,
+      invalidates: !stale,
+    })
+
+    const outcome = h.p.sendHeartbeat({}).catch((failed) => failed)
+    await requested
+    await h.p.connect()
+    fail(error)
+    return { ...h, current, oldBinding, outcome: await outcome }
+  }
+
+  it('keeps the coordinator another call installed when a heartbeat on the old binding loses its coordinator', async () => {
+    const error = failure(16)
+
+    const h = await failedOnOldBinding(error, { stale: false })
+
+    expect(h.outcome).toBe(error)
+    expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
+    expect(h.p.coordinator).toBe(h.current)
+    expect(h.manager.requestTick).toHaveBeenCalledTimes(1)
+    expect(h.p.backoff.isDue(Date.now())).toBe(true)
+  })
+
+  it('asks for no new lookup and arms no backoff when a heartbeat on a replaced binding loses its coordinator', async () => {
+    const error = failure(16)
+
+    const h = await failedOnOldBinding(error, { stale: true })
+
+    expect(h.outcome).toBe(error)
+    expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
+    expect(h.p.coordinator).toBe(h.current)
+    expect(h.manager.requestTick).not.toHaveBeenCalled()
+    expect(h.p.backoff.isDue(Date.now())).toBe(false)
+    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+  })
+
+  it('arms no backoff when a heartbeat on a replaced binding fails with an error of no known kind', async () => {
+    const error = new Error('unclassified')
+
+    const h = await failedOnOldBinding(error, { stale: true })
+
+    expect(h.outcome).toBe(error)
+    expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
+    expect(h.p.coordinator).toBe(h.current)
+    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+  })
+
+  it('keeps the coordinator known when a heartbeat fails unwritten while a binding is current', async () => {
+    const current = { consumerGroupHeartbeat: jest.fn() }
+    const h = scripted({
+      resolved: current,
+      currentBinding: { transport: { broker: current } },
+    })
+    h.lookup.send.mockRejectedValue(new KafkaJSConnectionError('Connection error: no route'))
+    await h.p.connect()
+
+    await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    expect(h.lookup.invalidate).not.toHaveBeenCalled()
+    expect(h.p.coordinator).toBe(current)
+    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+    expect(current.consumerGroupHeartbeat).not.toHaveBeenCalled()
+  })
+
+  it('forgets the coordinator and backs off when a heartbeat fails unwritten and no binding is current', async () => {
+    const current = { consumerGroupHeartbeat: jest.fn() }
+    const h = scripted({
+      resolved: current,
+      currentBinding: { transport: { broker: current } },
+    })
+    h.lookup.send.mockImplementation(async () => {
+      h.lookup.currentBinding = null
+      throw new KafkaJSConnectionError('Connection error: no route')
+    })
+    await h.p.connect()
+
+    await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSConnectionError)
+
+    expect(h.lookup.invalidate).not.toHaveBeenCalled()
+    expect(h.p.coordinator).toBeNull()
+    expect(h.p.backoff.remaining(Date.now())).toBe(300)
+  })
+})
 const ConsumerGroup = require('../consumerGroup')
 const RebalanceCoordinator = require('../rebalanceCoordinator')
 const OffsetManager = require('../offsetManager')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
 const { stampGeneration, stampOwnership, stampOffsetCommit } = require('../rebalanceErrorContract')
 
 /** @param {'consumer'|'classic'} kind protocol
@@ -221,8 +368,9 @@ const commitEpisode = (kind) => {
     warn() {},
     error() {},
   }
+  const cluster = withCoordinatorLeases({})
   const group = new ConsumerGroup({
-    cluster: {},
+    cluster,
     groupId: 'epoch-loss',
     groupProtocol: kind,
     topics: [],
@@ -256,16 +404,17 @@ const commitEpisode = (kind) => {
     reject = no
   })
   const broker = { offsetCommit: jest.fn(() => held) }
-  const sender = {
+  const sender = Object.assign(Object.create(OffsetManager.prototype), {
+    cluster: withGroupCoordinator({}, broker),
+    groupId: 'epoch-loss',
     ownership: group.ownership,
     membershipProtocol: kind,
     membership: () => ({ revision: 0 }),
-    getCoordinator: async () => broker,
     withTopicIds: (topics) => topics,
     onCommitError: (error) =>
       coordinator.requestRejoin({ kind: 'lost', reason: 'membership-lost', error }),
-  }
-  return { group, coordinator, sender, broker, reject, fetchManager }
+  })
+  return { group, cluster, coordinator, sender, broker, reject, fetchManager }
 }
 
 describe('Consumer > membership loss across epoch changes', () => {
@@ -281,8 +430,7 @@ describe('Consumer > membership loss across epoch changes', () => {
         topics: [],
       })
       const refused = commit.catch((error) => error)
-      await Promise.resolve()
-      await Promise.resolve()
+      await new Promise(setImmediate)
       expect(h.broker.offsetCommit).toHaveBeenCalledTimes(1)
       h.group.groupMembership.memberEpoch = 8
       h.reject(new KafkaJSProtocolError(createErrorFromCode(code)))
@@ -651,8 +799,8 @@ class FaultEpisode {
     )
     const classify = protocol.classifyHeartbeatError.bind(protocol)
     this.spies.push(
-      jest.spyOn(protocol, 'classifyHeartbeatError').mockImplementation((error) => {
-        const result = classify(error)
+      jest.spyOn(protocol, 'classifyHeartbeatError').mockImplementation((...args) => {
+        const result = classify(...args)
         if (this.holdsApply() && ['FENCED', 'FATAL'].includes(protocol.state)) this.applyGate?.()
         this.classified += 1
         return result
@@ -1121,26 +1269,27 @@ describe('Consumer > seam fault episodes', () => {
         const lookupGate = new Promise((resolve) => {
           releaseLookup = resolve
         })
-        const find = episode.group.cluster.findGroupCoordinator.bind(episode.group.cluster)
+        const registry = episode.group.cluster.coordinatorRegistry
+        const resolve = registry.resolve.bind(registry)
         episode.spies.push(
-          jest
-            .spyOn(episode.group.cluster, 'findGroupCoordinator')
-            .mockImplementation(async (...args) => {
+          jest.spyOn(registry, 'resolve').mockImplementation(async (lease, options) => {
+            if (!lease?.binding?.active || options?.force) {
               await lookupGate
-              return find(...args)
-            })
+            }
+            return resolve(lease, options)
+          })
         )
         let readWithNoCoordinator = false
-        const get = OffsetManager.prototype.getCoordinator
+        const send = OffsetManager.prototype.sendWithCoordinatorLease
         episode.spies.push(
-          jest.spyOn(OffsetManager.prototype, 'getCoordinator').mockImplementation(function (
-            ...args
-          ) {
-            if (this.ownership === episode.group.ownership && this.coordinator == null) {
-              readWithNoCoordinator = true
-            }
-            return get.apply(this, args)
-          })
+          jest
+            .spyOn(OffsetManager.prototype, 'sendWithCoordinatorLease')
+            .mockImplementation(function (...args) {
+              if (this.ownership === episode.group.ownership && this.coordinator == null) {
+                readWithNoCoordinator = true
+              }
+              return send.apply(this, args)
+            })
         )
         try {
           await episode.answerFault()
@@ -1349,6 +1498,7 @@ describe('Consumer > seam fault episodes', () => {
 })
 
 const { KafkaJSCommitFailedError } = require('../../errors')
+const createRetry = require('../../retry')
 
 /**
  * @param {object} options
@@ -1362,14 +1512,15 @@ const staleEpochHarness = ({ epoch, offsetCommit }) => {
   const membership = { epoch }
   h.group.groupMembership.memberEpoch = epoch
   const coordinator = { isConnected: () => true, offsetCommit }
-  h.group.groupMembership.coordinator = coordinator
+  // The manager shares the membership's lookup, so a commit binds the coordinator a leave uses.
+  const cluster = Object.assign(h.cluster, {
+    findGroupCoordinator: async () => coordinator,
+    committedOffsets: () => ({}),
+    topicId: () => undefined,
+  })
   const manager = new OffsetManager({
-    cluster: {
-      committedOffsets: () => ({}),
-      topicId: () => undefined,
-      findGroupCoordinator: async () => coordinator,
-    },
-    coordinator,
+    cluster,
+    coordinatorLookup: h.group.groupMembership.coordinatorLookup,
     memberAssignment: { topic: [0] },
     autoCommit: true,
     autoCommitInterval: null,
@@ -1384,7 +1535,6 @@ const staleEpochHarness = ({ epoch, offsetCommit }) => {
     membership: () => ({
       generationId: h.group.groupMembership.memberEpoch,
       memberId: 'm',
-      coordinator,
       revision: 0,
     }),
     staleEpochTimeout: 5000,
@@ -1393,7 +1543,7 @@ const staleEpochHarness = ({ epoch, offsetCommit }) => {
   h.group.offsetManager = manager
   h.group.autoCommit = true
   manager.resolveOffset({ topic: 'topic', partition: 0, offset: '5' })
-  return { group: h.group, manager, membership }
+  return { group: h.group, manager, membership, coordinator }
 }
 
 const staleEpoch = () => new KafkaJSProtocolError(createErrorFromCode(113))
@@ -1404,11 +1554,11 @@ describe('Consumer > stale member epoch commits through the real sender', () => 
       throw staleEpoch()
     })
     const { manager } = staleEpochHarness({ epoch: 7, offsetCommit })
-    manager.lastCommit = 0
+    manager.lastCommit = -1
     await expect(manager.commitOffsets({}, { auto: true })).resolves.toBeUndefined()
     await new Promise((resolve) => setTimeout(resolve, 150))
     expect(offsetCommit).toHaveBeenCalledTimes(1)
-    expect(manager.lastCommit).toBeGreaterThan(0)
+    expect(manager.lastCommit).toBeGreaterThanOrEqual(0)
   })
 
   test('rejects a stale-epoch explicit commit', async () => {
@@ -1419,6 +1569,30 @@ describe('Consumer > stale member epoch commits through the real sender', () => 
     const caught = await manager.commitOffsets().catch((error) => error)
     expect(caught).toMatchObject({ type: 'STALE_MEMBER_EPOCH', retriable: false })
     expect(offsetCommit).toHaveBeenCalledTimes(1)
+  })
+
+  test('commits under an epoch a heartbeat advanced with the same assignment', async () => {
+    const offsetCommit = jest.fn(async ({ groupGenerationId }) => {
+      if (groupGenerationId !== 8) throw staleEpoch()
+    })
+    const { group, manager } = staleEpochHarness({ epoch: 7, offsetCommit })
+    group.groupMembership.onSuccess({ memberEpoch: 8, heartbeatIntervalMs: 0, assignment: null })
+    expect(group.groupMembership.memberEpoch).toBe(8)
+
+    manager.lastCommit = 0
+    await manager.commitOffsets({}, { auto: true })
+    manager.resolveOffset({ topic: 'topic', partition: 0, offset: '6' })
+    await manager.commitOffsets({}, { auto: true })
+    manager.resolveOffset({ topic: 'topic', partition: 0, offset: '7' })
+    await expect(manager.commitOffsets()).resolves.toBeUndefined()
+
+    expect(offsetCommit.mock.calls.map(([payload]) => payload.groupGenerationId)).toEqual([8, 8, 8])
+    expect(offsetCommit.mock.calls[2][0].topics).toEqual([
+      expect.objectContaining({
+        topic: 'topic',
+        partitions: [expect.objectContaining({ partition: '0', offset: '8' })],
+      }),
+    ])
   })
 
   test('waits for a newer epoch before pre-release commit', async () => {
@@ -1437,4 +1611,159 @@ describe('Consumer > stale member epoch commits through the real sender', () => 
     await expect(manager.commitOffsets()).rejects.toBeInstanceOf(KafkaJSCommitFailedError)
     expect(offsetCommit).toHaveBeenCalledTimes(2)
   })
+
+  // The leave epoch is installed before the leave heartbeat is answered, and a coordinator can
+  // accept a commit under it, so a retry still backing off would overwrite the final commit.
+  test.each([
+    ['dynamic', null, -1],
+    ['static', 'instance-a', -2],
+  ])(
+    'refuses a detached commit retry after a %s leave without a request, keeping the final commit',
+    async (_kind, groupInstanceId, leaveEpoch) => {
+      jest.useFakeTimers()
+      try {
+        const stored = {}
+        const offsetCommit = jest
+          .fn(async ({ topics }) => {
+            for (const { partitions } of topics) {
+              for (const { partition, offset } of partitions) stored[partition] = offset
+            }
+          })
+          .mockRejectedValueOnce(new KafkaJSProtocolError(createErrorFromCode(3)))
+        const { group, coordinator } = staleEpochHarness({ epoch: 7, offsetCommit })
+        const membership = group.groupMembership
+        membership.groupInstanceId = groupInstanceId
+        membership.ownedPartitions = [{ topic: 'topic', partitions: [0] }]
+        membership.commitBeforeRelease = (...args) => group.commitBeforeRelease(...args)
+        let answerLeave
+        coordinator.consumerGroupHeartbeat = jest.fn(
+          () =>
+            new Promise((resolve) => {
+              answerLeave = resolve
+            })
+        )
+        const retrier = createRetry({ retries: 1, initialRetryTime: 1000, factor: 0 })
+        const detached = retrier(async (bail) => {
+          try {
+            await group.commitOffsets({
+              topics: [{ topic: 'topic', partitions: [{ partition: '0', offset: '3' }] }],
+            })
+          } catch (error) {
+            if (error instanceof KafkaJSCommitFailedError) return bail(error)
+            throw error
+          }
+        }).catch((error) => error)
+        await jest.advanceTimersByTimeAsync(10)
+        expect(offsetCommit).toHaveBeenCalledTimes(1)
+
+        const leaving = membership.leave()
+        await jest.advanceTimersByTimeAsync(10)
+        expect(coordinator.consumerGroupHeartbeat).toHaveBeenCalledWith(
+          expect.objectContaining({ memberEpoch: leaveEpoch })
+        )
+        expect(group.generationId).toBe(leaveEpoch)
+        expect(stored).toEqual({ 0: '6' })
+
+        await jest.advanceTimersByTimeAsync(1000)
+        const caught = await detached
+        answerLeave({})
+        await leaving
+
+        expect(caught).toBeInstanceOf(KafkaJSCommitFailedError)
+        expect(caught.reason).toBe('stale-assignment')
+        const epochs = offsetCommit.mock.calls.map(([payload]) => payload.groupGenerationId)
+        expect(epochs).toEqual([7, 7])
+        expect(stored).toEqual({ 0: '6' })
+      } finally {
+        jest.useRealTimers()
+      }
+    }
+  )
+})
+
+const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
+const apiKeys = require('../../protocol/requests/apiKeys')
+const heartbeatWire = require('../../../testHelpers/wire/consumerGroupHeartbeatV1')
+const { KafkaJSPartialMessageError } = require('../../errors')
+
+describe('Consumer > malformed heartbeat answers through the real decoder', () => {
+  let harness
+
+  afterEach(async () => {
+    if (harness) await harness.pool.destroy()
+    harness = null
+  })
+
+  /**
+   * @param {Buffer[]} answers encoded ConsumerGroupHeartbeat answers, one per request, in order
+   * @param {string} [state] the member state `build` starts in
+   * @returns {object} `build`'s membership, sending through a real Broker and Connection
+   */
+  const member = (answers, state = 'RECONCILING') => {
+    harness = createGroupApiBroker({
+      versions: { [apiKeys.ConsumerGroupHeartbeat]: { minVersion: 0, maxVersion: 1 } },
+      respond: () => answers.shift(),
+    })
+    const h = build(state, new Error('not sent'))
+    h.cluster.findGroupCoordinator.mockResolvedValue(harness.broker)
+    return h
+  }
+
+  /** @param {object} assignment @returns {Buffer} a code-0 answer at epoch 7 */
+  const answerWith = (assignment) => heartbeatWire.buildResponse({ memberEpoch: 7, assignment })
+
+  test('an assignment with a partition twice is refused: the target is unchanged, the heartbeat backs off, and the next valid answer is adopted', async () => {
+    const h = member([
+      answerWith({ topicPartitions: [{ topicId: ID, partitions: [0, 0] }] }),
+      answerWith({ topicPartitions: [{ topicId: ID, partitions: [0, 1] }] }),
+    ])
+
+    await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSPartialMessageError)
+    expect(h.p.target.byTopicId.get(ID)).toEqual([0])
+    expect(h.p.memberEpoch).toBe(7)
+    expect(h.p.state).toBe('RECONCILING')
+    expect(h.p.coordinator).toBeNull()
+    expect(h.p.backoff.pending(Date.now())).toBe(true)
+
+    await h.p.sendHeartbeat({})
+    expect(harness.requests).toHaveLength(2)
+    expect(h.p.target.byTopicId.get(ID)).toEqual([0, 1])
+  })
+
+  test('a null Partitions array is refused as a malformed answer, not a TypeError, and leaves the target', async () => {
+    const h = member([answerWith({ topicPartitions: [{ topicId: ID, partitions: null }] })])
+
+    await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSPartialMessageError)
+    expect(h.p.target.byTopicId.get(ID)).toEqual([0])
+    expect(h.p.backoff.pending(Date.now())).toBe(true)
+  })
+
+  test.each([
+    ['dynamic', null, -1],
+    ['static', 'instance-a', -2],
+  ])(
+    'a %s leave answered code 0 with its own negative epoch and interval 0 ends as before, with no warning',
+    async (_kind, groupInstanceId, leaveEpoch) => {
+      const h = member(
+        [
+          heartbeatWire.buildResponse({
+            memberEpoch: leaveEpoch,
+            heartbeatIntervalMs: 0,
+            assignment: null,
+          }),
+        ],
+        'PREPARE_LEAVING'
+      )
+      h.p.groupInstanceId = groupInstanceId
+      // A leave is sent only to a coordinator the membership already holds.
+      await h.p.coordinatorLookup.resolve()
+
+      await h.p.sendLeaveHeartbeat()
+
+      expect(harness.requests).toHaveLength(1)
+      expect(h.p.state).toBe('UNSUBSCRIBED')
+      expect(h.p.memberEpoch).toBe(leaveEpoch)
+      expect(h.log.warn).not.toHaveBeenCalled()
+    }
+  )
 })

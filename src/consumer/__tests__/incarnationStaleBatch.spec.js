@@ -124,6 +124,7 @@ describe.each(['classic', 'consumer'])('an old-incarnation batch, %s protocol', 
       await rec.recreate()
 
       await scenario.release()
+      await until(() => list.hits >= 1, 'the held ListOffsets of the recreation reset')
       expect(list.hits).toBe(1)
       await consumer.disconnect({ timeout: BOUND_MS })
       list.release()
@@ -181,6 +182,7 @@ describe.each(['classic', 'consumer'])('an old-incarnation batch, %s protocol', 
       await rec.recreate()
 
       await scenario.release()
+      await until(() => list.hits >= 1, 'the held ListOffsets of the recreation reset')
       expect(list.hits).toBe(1)
       await consumer.disconnect({ timeout: BOUND_MS })
       list.release()

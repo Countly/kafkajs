@@ -1,4 +1,5 @@
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const OffsetManager = require('../offsetManager')
 const Cluster = require('../../cluster')
 const Runner = require('../runner')
@@ -8,6 +9,7 @@ const RebalanceCoordinator = require('../rebalanceCoordinator')
 const IdleWait = require('../idleWait')
 const PollTimer = require('../pollTimer')
 const { MemberMetadata, MemberAssignment } = require('../assignerProtocol')
+const Encoder = require('../../protocol/encoder')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { events } = require('../instrumentationEvents')
@@ -20,6 +22,10 @@ const {
   sentGeneration,
 } = require('../rebalanceErrorContract')
 const { newLogger } = require('testHelpers')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
 
 /** Rounds the cases below begin, retired after each case. */
 const rounds = []
@@ -28,6 +34,7 @@ const rounds = []
 const realRound = () => {
   const group = Object.create(ConsumerGroup.prototype)
   Object.assign(group, {
+    ownership: new GroupOwnership(),
     idleWait: new IdleWait(),
     rebalanceTimeout: 60000,
     cluster: { allowAutoTopicCreation: true },
@@ -58,14 +65,20 @@ const createGroup = ({
   topics = [TOPIC_A, TOPIC_B],
   committedOffsets = {},
 } = {}) => {
-  const cluster = {
+  const coordinator = {
+    isConnected: () => true,
+    nodeId: 0,
+    offsetFetch: jest.fn(async () => ({ responses: [] })),
+    offsetCommit: jest.fn(async () => {}),
+  }
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     committedOffsets: () => committedOffsets,
     topicId: () => undefined,
     findTopicPartitionMetadata: (topic) => (topics.includes(topic) ? partitionMetadata(4) : []),
-    findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true })),
-  }
+    findGroupCoordinator: jest.fn(async () => coordinator),
+  })
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
   const emitted = []
@@ -100,12 +113,7 @@ const createGroup = ({
 
   group.memberId = 'member-1'
   group.generationId = 1
-  group.coordinator = {
-    isConnected: () => true,
-    nodeId: 0,
-    offsetFetch: jest.fn(async () => ({ responses: [] })),
-    offsetCommit: jest.fn(async () => {}),
-  }
+  group.coordinator = coordinator
   group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
 
   return { group, cluster, committedOffsets, emitted, instrumentationEmitter }
@@ -126,6 +134,7 @@ const createCoordinator = () => {
   const applies = []
   const consumerGroup = {
     rebalanceProtocol: () => COOPERATIVE,
+    ownership: new GroupOwnership(),
     generationId: 1,
     groupId: 'cooperative-group',
     discardUncommittedOffsets: jest.fn(),
@@ -143,6 +152,7 @@ const createCoordinator = () => {
     clearStaleAssignmentPending: jest.fn(),
     forgetOwnedPartitions: jest.fn(),
     beginRebalanceRound: jest.fn(() => ({
+      withholdSeq: consumerGroup.ownership.withholdSeq,
       guard: () => null,
       wait: (work) => work(),
       retire: jest.fn(),
@@ -192,7 +202,7 @@ describe('Consumer > cooperative rebalance apply', () => {
       expect(offsetManager.committedOffsets()[TOPIC_A][1]).toBeUndefined()
     })
 
-    it('keeps an empty object for a fully revoked topic, so the still-assigned ones stay indexable', async () => {
+    it("prunes a fully revoked topic's local keys and keeps the still-assigned ones indexable", async () => {
       const { group } = createGroup()
       await applyCooperative(group, { [TOPIC_A]: [0, 1], [TOPIC_B]: [0] })
 
@@ -210,9 +220,11 @@ describe('Consumer > cooperative rebalance apply', () => {
         group.resolveOffset({ topic: TOPIC_A, partition: 0, offset: '12' })
       ).not.toThrow()
 
-      expect(offsetManager.committedOffsets()[TOPIC_B]).toEqual({})
-      expect(offsetManager.resolvedOffsets[TOPIC_B]).toEqual({})
-      expect(offsetManager.resolvedEpochs[TOPIC_B]).toEqual({})
+      for (const table of ['resetPositions', 'resolvedOffsets', 'resolvedEpochs']) {
+        expect(Object.keys(offsetManager[table])).toEqual([TOPIC_A])
+      }
+      expect(offsetManager.nextOffset(TOPIC_B, 0).toString()).toEqual('0')
+      expect(offsetManager.resolvedOffsets[TOPIC_B]).toBeUndefined()
     })
 
     it('creates the topic keys a newly added topic needs', async () => {
@@ -259,22 +271,30 @@ describe('Consumer > cooperative rebalance apply', () => {
       await applyCooperative(group, { [TOPIC_A]: [0] })
 
       expect(() => group.resolveOffset({ topic: TOPIC_B, partition: 0, offset: '5' })).not.toThrow()
-      expect(group.offsetManager.resolvedOffsets[TOPIC_B]).toEqual({})
+      expect(group.offsetManager.resolvedOffsets[TOPIC_B]).toBeUndefined()
     })
 
     it('re-resolves the coordinator, so one that moved between rounds is used next', async () => {
-      const { group } = createGroup()
+      const { group, cluster } = createGroup()
       await applyCooperative(group, { [TOPIC_A]: [0] })
-      const first = group.offsetManager.coordinator
+      const first = group.coordinator
 
-      const moved = { isConnected: () => true, nodeId: 7 }
-      group.coordinator = moved
+      const moved = { isConnected: () => true, nodeId: 7, offsetCommit: jest.fn(async () => {}) }
+      cluster.findGroupCoordinator.mockImplementation(async () => moved)
+      cluster.dropCoordinatorBindings()
       group.generationId = 2
       group.memberId = 'member-1-b'
       await applyCooperative(group, { [TOPIC_A]: [0] })
+      await group.offsetManager.commitOffsets({
+        topics: [{ topic: TOPIC_A, partitions: [{ partition: 0, offset: '5' }] }],
+      })
 
-      expect(first).not.toBe(moved)
-      expect(group.offsetManager.coordinator).toBe(moved)
+      expect(first.offsetCommit).not.toHaveBeenCalled()
+      expect(moved.offsetCommit).toHaveBeenCalledTimes(1)
+      expect(moved.offsetCommit).toHaveBeenCalledWith(
+        expect.objectContaining({ groupGenerationId: 2, memberId: 'member-1-b' }),
+        expect.anything()
+      )
       expect(group.offsetManager.generationId).toEqual(2)
       expect(group.offsetManager.memberId).toEqual('member-1-b')
     })
@@ -451,11 +471,23 @@ describe('Consumer > cooperative rebalance apply', () => {
       const { coordinator, consumerGroup, applies } = createCoordinator()
 
       await coordinator.runRound('initial', 'initial')
-      expect(applies).toEqual([{ rebuildOffsets: false, round: expect.any(Object) }])
+      expect(applies).toEqual([
+        {
+          rebuildOffsets: false,
+          lost: false,
+          round: expect.any(Object),
+          recover: expect.any(Function),
+        },
+      ])
 
       consumerGroup.rebalanceProtocol = () => EAGER
       await coordinator.runRound('rebalance-in-progress', 'revoked')
-      expect(applies[1]).toEqual({ rebuildOffsets: true, round: expect.any(Object) })
+      expect(applies[1]).toEqual({
+        rebuildOffsets: true,
+        lost: false,
+        round: expect.any(Object),
+        recover: expect.any(Function),
+      })
     })
 
     it('touches the fetch layer on neither side of a cooperative round', async () => {
@@ -476,8 +508,15 @@ describe('Consumer > cooperative rebalance apply', () => {
       stampGeneration(createErrorFromCode(code), generationId)
 
     it('records the generation a heartbeat was sent under on what it throws', async () => {
+      const coordinator = {
+        heartbeat: jest.fn(async () => {
+          // The round the answer is late for: the member is already in generation 8.
+          protocol.generationId = 8
+          throw createErrorFromCode(ILLEGAL_GENERATION)
+        }),
+      }
       const protocol = new ClassicGroupProtocol({
-        cluster: {},
+        cluster: withGroupCoordinator({}, coordinator),
         groupId: 'cooperative-group',
         sessionTimeout: 30000,
         rebalanceTimeout: 60000,
@@ -489,13 +528,6 @@ describe('Consumer > cooperative rebalance apply', () => {
       protocol.memberId = 'member-1'
       protocol.generationId = 7
       protocol.lastRequest = 0
-      protocol.coordinator = {
-        heartbeat: jest.fn(async () => {
-          // The round the answer is late for: the member is already in generation 8.
-          protocol.generationId = 8
-          throw createErrorFromCode(ILLEGAL_GENERATION)
-        }),
-      }
 
       const error = await protocol.heartbeat({ interval: 3000 }).catch((e) => e)
 
@@ -504,13 +536,15 @@ describe('Consumer > cooperative rebalance apply', () => {
 
     it('records the generation an offset commit was sent under on what it throws', async () => {
       const manager = new OffsetManager({
-        cluster: { committedOffsets: () => ({}) },
-        coordinator: {
-          isConnected: () => true,
-          offsetCommit: jest.fn(async () => {
-            throw createErrorFromCode(ILLEGAL_GENERATION)
-          }),
-        },
+        cluster: withGroupCoordinator(
+          { committedOffsets: () => ({}) },
+          {
+            isConnected: () => true,
+            offsetCommit: jest.fn(async () => {
+              throw createErrorFromCode(ILLEGAL_GENERATION)
+            }),
+          }
+        ),
         memberAssignment: { [TOPIC_A]: [0] },
         autoCommit: false,
         autoCommitInterval: null,
@@ -1106,7 +1140,6 @@ describe('Consumer > cooperative rebalance apply', () => {
     const buildManager = (cluster, memberAssignment) =>
       new OffsetManager({
         cluster,
-        coordinator: { isConnected: () => true },
         memberAssignment,
         autoCommit: false,
         autoCommitInterval: null,
@@ -1164,7 +1197,6 @@ describe('Consumer > cooperative rebalance apply', () => {
         memberAssignment: { [TOPIC_A]: [0] },
         generationId: 2,
         memberId: 'member-1',
-        coordinator: { isConnected: () => true },
       })
 
       expect(committedOffsets[TOPIC_A]).toEqual({ 0: '11', 2: '30' })
@@ -1185,7 +1217,6 @@ describe('Consumer > cooperative rebalance apply', () => {
           memberAssignment: { [TOPIC_A]: [0] },
           generationId: 2,
           memberId: 'member-1',
-          coordinator: { isConnected: () => true },
         })
       ).not.toThrow()
 
@@ -1215,13 +1246,15 @@ describe('Consumer > cooperative rebalance apply', () => {
 
     it('survives the pre-release commit writing a key the apply then deletes', async () => {
       const committedOffsets = {}
-      const cluster = { committedOffsets: () => committedOffsets, topicId: () => undefined }
       const offsetCommit = jest.fn(async () => {})
+      const cluster = withGroupCoordinator(
+        { committedOffsets: () => committedOffsets, topicId: () => undefined },
+        { isConnected: () => true, offsetCommit }
+      )
       // Both managers are built BEFORE the cache is seeded: a fresh manager resets its own
       // partitions, so seeding first would be undone here rather than in production.
       const releasing = buildManager(cluster, { [TOPIC_A]: [0, 1] })
       const sibling = buildManager(cluster, { [TOPIC_B]: [0] })
-      releasing.coordinator = { isConnected: () => true, offsetCommit }
       committedOffsets[TOPIC_A] = { 0: '10', 1: '20' }
       committedOffsets[TOPIC_B] = { 0: '30' }
 
@@ -1236,7 +1269,6 @@ describe('Consumer > cooperative rebalance apply', () => {
         memberAssignment: { [TOPIC_A]: [0] },
         generationId: 2,
         memberId: 'member-1',
-        coordinator: { isConnected: () => true },
       })
 
       // The window itself: the key the commit just wrote is gone, and nothing else is - not the
@@ -1253,13 +1285,21 @@ describe('Consumer > cooperative rebalance apply', () => {
 
     const encodeAssignment = (assignment) => MemberAssignment.encode({ version: 1, assignment })
 
+    /** The SyncGroup mock of the coordinator the protocol most recently built here discovers. */
+    let syncGroup
+
     const buildProtocol = ({ mode, groupProtocol, assignment }) => {
       const assigner = { name: groupProtocol, assign: jest.fn(async () => assignment) }
+      syncGroup = jest.fn(async () => ({ memberAssignment: encodeAssignment({}) }))
+      const coordinator = { syncGroup }
       const protocol = new ClassicGroupProtocol({
-        cluster: {
-          refreshMetadata: jest.fn(async () => {}),
-          findTopicPartitionMetadata: () => [],
-        },
+        cluster: withGroupCoordinator(
+          {
+            refreshMetadata: jest.fn(async () => {}),
+            findTopicPartitionMetadata: () => [],
+          },
+          coordinator
+        ),
         groupId: 'cooperative-group',
         sessionTimeout: 30000,
         rebalanceTimeout: 60000,
@@ -1273,6 +1313,7 @@ describe('Consumer > cooperative rebalance apply', () => {
       protocol.leaderId = 'member-1'
       protocol.generationId = 1
       protocol.groupProtocol = groupProtocol
+      protocol.selectedAssigner = assigner
       protocol.members = [
         {
           memberId: 'member-1',
@@ -1283,9 +1324,6 @@ describe('Consumer > cooperative rebalance apply', () => {
           memberMetadata: encodeOwned([{ topic: TOPIC_A, partitions: [1] }]),
         },
       ]
-      protocol.coordinator = {
-        syncGroup: jest.fn(async () => ({ memberAssignment: encodeAssignment({}) })),
-      }
 
       return protocol
     }
@@ -1311,7 +1349,7 @@ describe('Consumer > cooperative rebalance apply', () => {
         })
       ).rejects.toThrow(/topic-a-1.*member-1.*member-2|topic-a-1/)
 
-      expect(protocol.coordinator.syncGroup).not.toHaveBeenCalled()
+      expect(syncGroup).not.toHaveBeenCalled()
     })
 
     it('names the topic, the partition and both member ids', async () => {
@@ -1337,7 +1375,7 @@ describe('Consumer > cooperative rebalance apply', () => {
       expect(error.message).toContain('member-2')
     })
 
-    it('exempts cooperative-sticky, whose own withhold rule guarantees it', async () => {
+    it('checks a custom assigner that offers the name cooperative-sticky', async () => {
       const protocol = buildProtocol({
         mode: COOPERATIVE,
         groupProtocol: 'cooperative-sticky',
@@ -1351,7 +1389,28 @@ describe('Consumer > cooperative rebalance apply', () => {
           beforeSync: () => {},
           round: realRound(),
         })
-      ).resolves.toMatchObject({ assignment: {} })
+      ).rejects.toThrow(/topic-a-1.*member-1/)
+      expect(syncGroup).not.toHaveBeenCalled()
+    })
+
+    it('checks an assignment returned as a string by the bytes the encoder writes for it', async () => {
+      // Every byte of this assignment is ASCII, so the string's UTF-8 is the assignment itself.
+      const asString = encodeAssignment({ [TOPIC_A]: [0, 1] }).toString('latin1')
+      const protocol = buildProtocol({
+        mode: COOPERATIVE,
+        groupProtocol: 'range',
+        assignment: [{ memberId: 'member-1', memberAssignment: asString }],
+      })
+
+      await expect(
+        protocol.sync({
+          topics: [TOPIC_A],
+          topicsSubscribed: [TOPIC_A],
+          beforeSync: () => {},
+          round: realRound(),
+        })
+      ).rejects.toThrow(`${TOPIC_A}-1 to member-1 while member-2 still owns it`)
+      expect(syncGroup).not.toHaveBeenCalled()
     })
 
     it('does not check under eager, where every member revoked everything first', async () => {
@@ -1404,7 +1463,13 @@ describe('Consumer > cooperative rebalance apply', () => {
           memberId: 'member-1',
           memberMetadata: MemberMetadata.encode({ version: 0, topics: [TOPIC_A] }),
         },
-        { memberId: 'member-2', memberMetadata: Buffer.alloc(0) },
+        {
+          memberId: 'member-2',
+          memberMetadata: new Encoder()
+            .writeInt16(1)
+            .writeArray([TOPIC_A])
+            .writeBytes(Buffer.alloc(0)).buffer,
+        },
       ]
 
       await expect(
@@ -1476,7 +1541,7 @@ describe('Consumer > cooperative rebalance > commit before release', () => {
 
     expect(offsetCommit).toHaveBeenCalledWith(
       expect.objectContaining({ groupGenerationId: 7, memberId: 'member-7' }),
-      { guard: expect.any(Function) }
+      expect.objectContaining({ guard: expect.any(Function) })
     )
   })
 

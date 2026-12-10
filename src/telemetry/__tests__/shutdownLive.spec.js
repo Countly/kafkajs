@@ -2,10 +2,8 @@ const crypto = require('crypto')
 const fs = require('fs')
 const net = require('net')
 const path = require('path')
-const v8 = require('v8')
-const vm = require('vm')
 const { performance } = require('perf_hooks')
-// eslint-disable-next-line n/no-extraneous-require -- YAML parser is pinned by the ESLint/Jest toolchain
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const yaml = require('js-yaml')
 const { spawn } = require('child_process')
 const { Kafka, logLevel } = require('../../../index')
@@ -1119,8 +1117,7 @@ const CHURN_BUDGET = 538000
 const exposeCollection = () => {
   const had = Object.getOwnPropertyDescriptor(globalThis, 'gc')
   if (typeof globalThis.gc !== 'function') {
-    v8.setFlagsFromString('--expose-gc')
-    globalThis.gc = vm.runInNewContext('gc')
+    globalThis.gc = exposedGc()
   }
   return () => {
     if (!had) delete globalThis.gc

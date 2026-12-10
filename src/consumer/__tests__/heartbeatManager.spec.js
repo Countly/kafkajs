@@ -5,6 +5,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { createErrorFromCode } = require('../../protocol/error')
 const { events } = require('../instrumentationEvents')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 const ILLEGAL_GENERATION = 22
 
@@ -221,7 +222,7 @@ describe('Consumer > HeartbeatManager > the JoinGroup window', () => {
   const buildProtocol = ({ joinGroup }) => {
     const coordinator = { joinGroup, negotiatedVersion: () => 5 }
     return new ClassicGroupProtocol({
-      cluster: { findGroupCoordinator: async () => coordinator },
+      cluster: withGroupCoordinator({}, coordinator),
       groupId: 'window-group',
       groupInstanceId: null,
       sessionTimeout: 30000,
@@ -570,8 +571,9 @@ describe('Consumer > HeartbeatManager > the HEARTBEAT event', () => {
     instrumentationEmitter.addListener(events.HEARTBEAT, ({ payload }) => emitted.push(payload))
 
     const protocol = new ClassicGroupProtocol({
-      cluster: {
-        findGroupCoordinator: async () => ({
+      cluster: withGroupCoordinator(
+        {},
+        {
           joinGroup: async () => ({
             generationId: 7,
             leaderId: 'm',
@@ -582,8 +584,8 @@ describe('Consumer > HeartbeatManager > the HEARTBEAT event', () => {
           heartbeat,
           negotiatedVersion: () => 5,
           isConnected: () => true,
-        }),
-      },
+        }
+      ),
       groupId: 'heartbeat-group',
       groupInstanceId: null,
       sessionTimeout: 30000,

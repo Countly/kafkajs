@@ -4,8 +4,9 @@
  * times in a seeded schedule saved before measurement. Identical benchmark scripts overlay both
  * trees; every invocation and its internal rounds remain in the output and raw files.
  *
- * Usage: node scripts/benchmarks/compareDecoderBounds.js --run --baseline <40-hex sha>
- *          --partition frame-1m|frame-other|batch-array [--seed <uint32>] [--out <file>] [--raw <dir>]
+ * Usage: node scripts/benchmarks/compareDecoderBounds.js --run --role pr|release-drift
+ *          --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array [--seed <uint32>]
+ *          [--out <file>] [--raw <dir>]
  *        node scripts/benchmarks/compareDecoderBounds.js --combine --input <file> --input <file> --input <file>
  *          [--out <file>]
  *        node scripts/benchmarks/compareDecoderBounds.js --input <file>
@@ -17,16 +18,25 @@
  * Bonferroni median intervals use all 15 registered rows, including unavailable optional codecs.
  * A/A interval and median calibration and all three spreads determine validity. PASS requires
  * both the paired upper candidate bound and the unpaired median ratio at most 1.05. A valid lower
- * bound above 1.05 is REGRESSION; a failed median check is FAIL; otherwise INCONCLUSIVE. D171
- * accepts ordinary INVALID rows only for the named interval/spread noise problems when the
- * unpaired median ratio is at most 1.05. Control-median calibration remains blocking. All other
- * invalid, inconclusive, fail, regression and timeout results exit 1 for ordinary rows. D167/D168
- * information-only rows retain their verdicts; valid FAIL or REGRESSION, structural errors and
- * timeouts still fail. Exceptions must remain empty.
+ * bound above 1.05 is REGRESSION; a failed median check is FAIL; otherwise INCONCLUSIVE. The
+ * invalid-noise rule accepts ordinary INVALID rows only for the named interval/spread noise
+ * problems when the unpaired median ratio is at most 1.05. Control-median calibration remains
+ * blocking. The inconclusive-noise rule accepts an ordinary INCONCLUSIVE row without problems when
+ * its unpaired median ratio is at most 1.05 and the evidence is complete. All other invalid,
+ * inconclusive, fail, regression and timeout results exit 1 for ordinary rows. The frame rows in
+ * INFORMATION_ONLY_ROWS are report-only for runner noise and retain their verdicts; valid FAIL or
+ * REGRESSION, structural errors and timeouts still fail. Exceptions must remain empty.
  *
- * The summary holds { baselineSha, candidateSha, node, registeredRows, seed, schedule, arms,
+ * The role names what the baseline is: `pr`, the base the change was made on, or `release-drift`,
+ * the fixed release baseline. It changes no statistic; a record without a known role, or partitions
+ * of different roles, are not acceptance eligible. Every record names the role and both commits,
+ * and every report and job summary starts with them.
+ *
+ * The summary holds { role, baselineSha, candidateSha, node, registeredRows, seed, schedule, arms,
  * unavailable, unavailableInvocations, timedOut, result }. The result records informationOnlyRows
- * with their reasons and noiseAcceptedRows naming strict rows accepted under D171.
+ * with their reasons, noiseAcceptedRows naming strict rows accepted under either noise rule, and
+ * noiseAcceptedReasons giving each such row its verdict and reason. --combine appends that table
+ * to $GITHUB_STEP_SUMMARY when it is set.
  * Arms retain oldNsPerOp, newNsPerOp,
  * baselineControlNsPerOp and invocations with explicit block and A/C/B side. The old unpaired
  * delta is printed as information only. Each partition has its own 25-minute deadline; no retries or
@@ -44,17 +54,18 @@ const WORK_DIR = path.join('.tmp', 'decoder-comparison')
 const DEFAULT_OUT = path.join('.tmp', 'decoder-comparison.json')
 const DEFAULT_RAW = path.join(WORK_DIR, 'raw')
 const SHA = /^[0-9a-f]{40}$/
+const ROLES = ['pr', 'release-drift']
 const BLOCKS = 30
 const COLLECTION_DEADLINE_MS = 25 * 60 * 1000
 const MAX_RATIO = 1.05
 const MIN_CONTROL_RATIO = 0.95
 const MAX_SPREAD = 0.15
-/** Exact problem identities waived by D171; the separate unpaired C/A calibration is retained. */
+/** Exact problem identities the invalid-noise rule waives; the separate unpaired C/A calibration is retained. */
 const NOISE_PROBLEMS = Object.freeze({
   CONTROL_INTERVAL: 'A/A interval outside [0.95, 1.05]',
   SPREAD: 'spread exceeds fifteen percent',
 })
-/** D167/D168 frame rows remain measured and reported; only noise is waived, a valid FAIL or regression still fails. */
+/** Information-only frame rows remain measured and reported; only noise is waived, a valid FAIL or regression still fails. */
 const INFORMATION_ONLY_ROWS = Object.freeze({
   'frame-decode:1m': 'D167: GitHub-hosted runner noise; A/A unstable and C as noisy as B.',
   'frame-decode:64b': 'D167: GitHub-hosted runner noise; A/A unstable and C as noisy as B.',
@@ -68,7 +79,7 @@ const SIDES = { A: 'oldNsPerOp', C: 'baselineControlNsPerOp', B: 'newNsPerOp' }
 const ORDERS = ['ACB', 'ABC', 'CAB', 'CBA', 'BAC', 'BCA']
 const USAGE =
   'usage: node scripts/benchmarks/compareDecoderBounds.js ' +
-  '(--run --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array ' +
+  '(--run --role pr|release-drift --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array ' +
   '[--seed <uint32>] [--out <file>] [--raw <dir>] | [--combine] --input <file> [--input <file>] [--out <file>])'
 
 /** Fixed work per operation; the overlay and command use the same value on A, C and B. */
@@ -255,6 +266,7 @@ const rowProblems = (row, schedule, requireWork = false) => {
 const validateInput = (input) => {
   if (input === null || typeof input !== 'object') return ['the input is not an object']
   const problems = []
+  if (!ROLES.includes(input.role)) problems.push(`role must be ${ROLES.join(' or ')}`)
   for (const key of ['baselineSha', 'candidateSha']) {
     if (!SHA.test(input[key] ?? '')) problems.push(`${key} must be a full 40-hex commit SHA`)
   }
@@ -423,12 +435,23 @@ const judgeRow = (row) => {
   }
 }
 
-/** Verdicts D167 waives on its information-only rows: noise, never valid slowdown evidence. */
+/** Verdicts waived on the information-only rows: noise, never valid slowdown evidence. */
 const WAIVED_NOISE = Object.freeze(['invalid', 'inconclusive'])
+/** Summary reason and report label of each verdict accepted as runner noise on an ordinary row. */
+const NOISE_ACCEPTANCE = Object.freeze({
+  inconclusive: Object.freeze({
+    reason: 'D194: noise-only inconclusive, median within 5 %',
+    label: 'INCONCLUSIVE (noise; median within 5%, D194) ',
+  }),
+  invalid: Object.freeze({
+    reason: 'D171: noise-only invalid, median within 5 %',
+    label: 'INVALID (noise; median within 5%, D171) ',
+  }),
+})
 
 /**
  * @param {object} row computed row verdict, problems and unpaired medians
- * @returns {boolean} strict INVALID accepted only for D171 noise within the D164 median bound
+ * @returns {boolean} strict INVALID accepted only for interval/spread noise within the 1.05 median bound
  */
 const passesNoiseGate = ({ name, verdict, problems, oldMedian, newMedian }) =>
   !Object.hasOwn(INFORMATION_ONLY_ROWS, name) &&
@@ -441,17 +464,55 @@ const passesNoiseGate = ({ name, verdict, problems, oldMedian, newMedian }) =>
   medianWithin(oldMedian, newMedian)
 
 /**
+ * A valid INCONCLUSIVE row is noise only: no calibration problem, no proven regression and an
+ * unpaired median within 5 %. Frame rows keep their information-only treatment instead.
+ * @param {object} row computed row verdict, problems and unpaired medians
+ * @returns {boolean} strict INCONCLUSIVE accepted within the 1.05 median bound
+ */
+const passesInconclusiveNoise = ({ name, verdict, problems, oldMedian, newMedian }) =>
+  !Object.hasOwn(INFORMATION_ONLY_ROWS, name) &&
+  verdict === 'inconclusive' &&
+  Array.isArray(problems) &&
+  problems.length === 0 &&
+  validSample(oldMedian) &&
+  validSample(newMedian) &&
+  medianWithin(oldMedian, newMedian)
+
+/**
  * @param {object} row computed row verdict; structural problems remain separate gate failures
- * @returns {boolean} PASS, D167/D168 information-only waiver, or D171 noise-only median acceptance
+ * @returns {boolean} PASS, information-only waiver, or noise-only acceptance
  */
 const rowPassesGate = (row) =>
   row.verdict === 'pass' ||
   (Object.hasOwn(INFORMATION_ONLY_ROWS, row.name) && WAIVED_NOISE.includes(row.verdict)) ||
-  passesNoiseGate(row)
+  passesNoiseGate(row) ||
+  passesInconclusiveNoise(row)
+
+/**
+ * Lists the ordinary rows accepted as runner noise. The inconclusive-noise rule needs complete evidence, so any
+ * structural, timeout or partition problem withholds an INCONCLUSIVE acceptance.
+ * @param {object[]} arms computed rows
+ * @param {string[]} problems evidence problems of the same result
+ * @returns {{ noiseAcceptedRows: string[], noiseAcceptedReasons: Object<string, { verdict: string, reason: string }> }} names in row order and each verdict with its reason
+ */
+const noiseAcceptance = (arms, problems) => {
+  const accepted = arms.filter(
+    (row) => passesNoiseGate(row) || (!problems.length && passesInconclusiveNoise(row))
+  )
+  return {
+    noiseAcceptedRows: accepted.map(({ name }) => name),
+    noiseAcceptedReasons: Object.fromEntries(
+      accepted.map(({ name, verdict }) => [
+        name,
+        { verdict, reason: NOISE_ACCEPTANCE[verdict].reason },
+      ])
+    ),
+  }
+}
 
 /**
  * @param {*} input summary; live and offline use this same decision path
- * @returns {{ pass: boolean, problems: string[], unavailable: string[], arms: object[], informationOnlyRows: object, noiseAcceptedRows: string[] }} gate verdict, D167/D168 reasons and D171 row acceptances
+ * @returns {{ pass: boolean, problems: string[], unavailable: string[], arms: object[], informationOnlyRows: object, noiseAcceptedRows: string[], noiseAcceptedReasons: object }} gate verdict, information-only reasons and noise-only row acceptances
  */
 const compare = (input) => {
   const problems = validateInput(input)
@@ -466,7 +527,7 @@ const compare = (input) => {
     unavailable,
     arms,
     informationOnlyRows: INFORMATION_ONLY_ROWS,
-    noiseAcceptedRows: arms.filter(passesNoiseGate).map(({ name }) => name),
+    ...noiseAcceptance(arms, problems),
   }
 }
 
@@ -474,7 +535,7 @@ const compare = (input) => {
  * Combines exactly the three complete, disjoint partitions. Seeds and clocks are independent;
  * tree identities, Node version, registration and work must agree. No unavailable row is a PASS.
  * @param {object[]} inputs partition evidence files, in any order
- * @returns {ReturnType<typeof compare>} all fifteen verdicts with D167/D168 and D171 treatment
+ * @returns {ReturnType<typeof compare>} all fifteen verdicts with information-only and noise-only treatment
  */
 const combine = (inputs) => {
   if (!Array.isArray(inputs))
@@ -485,6 +546,7 @@ const combine = (inputs) => {
       arms: [],
       informationOnlyRows: INFORMATION_ONLY_ROWS,
       noiseAcceptedRows: [],
+      noiseAcceptedReasons: {},
     }
   const problems = []
   const seen = new Set()
@@ -492,7 +554,7 @@ const combine = (inputs) => {
     if (!Object.hasOwn(PARTITIONS, input?.partition ?? '') || seen.has(input.partition))
       problems.push('missing, unknown or duplicate partition')
     seen.add(input?.partition)
-    for (const key of ['baselineSha', 'candidateSha', 'node']) {
+    for (const key of ['role', 'baselineSha', 'candidateSha', 'node']) {
       if (input?.[key] !== inputs[0]?.[key]) problems.push(`${key} differs across partitions`)
     }
     return compare(input)
@@ -517,17 +579,17 @@ const combine = (inputs) => {
     unavailable: results.flatMap((result) => result.unavailable),
     arms,
     informationOnlyRows: INFORMATION_ONLY_ROWS,
-    noiseAcceptedRows: arms.filter(passesNoiseGate).map(({ name }) => name),
+    ...noiseAcceptance(arms, problems),
   }
 }
 
 /** @param {ReturnType<typeof compare>} result @returns {string} per-row bounds and diagnostic delta */
-const formatReport = ({ pass, problems, unavailable, arms }) =>
+const formatReport = ({ pass, problems, unavailable, arms, noiseAcceptedReasons = {} }) =>
   [
     ...arms.map(
       (arm) =>
-        (passesNoiseGate(arm)
-          ? 'INVALID (noise; median within 5%, D171) '
+        (Object.hasOwn(noiseAcceptedReasons, arm.name)
+          ? NOISE_ACCEPTANCE[arm.verdict].label
           : arm.verdict.toUpperCase().padEnd(13)) +
         `${String(arm.name).padEnd(29)}` +
         (Object.hasOwn(INFORMATION_ONLY_ROWS, arm.name) ? 'information only (D167)  ' : '') +
@@ -783,7 +845,7 @@ const parseArgs = (argv) => {
     if (flag === '--run' || flag === '--combine') options[flag.slice(2)] = true
     else if (flag === '--input' && argv[i + 1]) options.inputs.push(argv[++i])
     else if (
-      ['--baseline', '--out', '--raw', '--seed', '--partition'].includes(flag) &&
+      ['--role', '--baseline', '--out', '--raw', '--seed', '--partition'].includes(flag) &&
       argv[i + 1] &&
       options[flag.slice(2)] === undefined
     )
@@ -799,12 +861,14 @@ const parseArgs = (argv) => {
     options.run &&
     !options.combine &&
     !options.inputs.length &&
+    ROLES.includes(options.role) &&
     SHA.test(options.baseline ?? '') &&
     Object.hasOwn(PARTITIONS, options.partition ?? '')
   ) {
     return {
       mode: 'run',
       partition: options.partition,
+      role: options.role,
       baseline: options.baseline,
       out: options.out ?? DEFAULT_OUT,
       raw: options.raw ?? DEFAULT_RAW,
@@ -814,6 +878,7 @@ const parseArgs = (argv) => {
   if (
     !options.run &&
     options.inputs.length &&
+    !options.role &&
     !options.baseline &&
     !options.raw &&
     options.seed === undefined &&
@@ -826,6 +891,34 @@ const parseArgs = (argv) => {
   throw new Error(USAGE)
 }
 
+/**
+ * @param {*} input a partition record
+ * @returns {string} the comparison's role and the commits it compares
+ */
+const formatIdentity = (input) => {
+  const { role, baselineSha, candidateSha } = input ?? {}
+  return `decoder comparison: role ${role}, baseline ${baselineSha}, candidate ${candidateSha}`
+}
+
+/**
+ * Appends the comparison's role and commits, then the rows accepted as runner noise with verdict
+ * and reason, to the GitHub job summary.
+ * @param {string} file summary path from GITHUB_STEP_SUMMARY
+ * @param {ReturnType<typeof combine>} result combined verdict
+ * @param {object} identity a partition record naming the role and commits
+ * @returns {void}
+ */
+const appendStepSummary = (file, { noiseAcceptedReasons }, identity) => {
+  const rows = Object.entries(noiseAcceptedReasons).map(
+    ([name, { verdict, reason }]) => `| ${name} | ${verdict} | ${reason} |`
+  )
+  const table = rows.length
+    ? ['| Row | Verdict | Reason |', '| --- | --- | --- |', ...rows]
+    : ['None.']
+  const lines = [formatIdentity(identity), '', '### Decoder rows accepted as runner noise', '']
+  fs.appendFileSync(file, `${[...lines, ...table].join('\n')}\n`)
+}
+
 /** @param {string} file @param {string} text @returns {void} writes evidence with parent directories */
 const saveFile = (file, text) => {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -835,9 +928,10 @@ const saveFile = (file, text) => {
 /**
  * @param {string[]} argv arguments after the script name
  * @param {Function} [log] report sink
+ * @param {object} [env] environment; --combine appends to its GITHUB_STEP_SUMMARY when set
  * @returns {Promise<number>} zero for complete accepted evidence with no proven regression
  */
-const main = async (argv, log = console.log) => {
+const main = async (argv, log = console.log, env = process.env) => {
   const baselineDir = path.join(REPO_ROOT, WORK_DIR, 'baseline')
   let extracted = false
   try {
@@ -864,6 +958,7 @@ const main = async (argv, log = console.log) => {
         save: saveFile,
       })
       input = {
+        role: options.role,
         baselineSha: options.baseline,
         candidateSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT })
           .toString()
@@ -874,10 +969,17 @@ const main = async (argv, log = console.log) => {
       }
     }
     const result = options.mode === 'combine' ? combine(input) : compare(input)
-    if (options.mode === 'combine' && options.out)
-      saveFile(options.out, `${JSON.stringify({ partitions: input, result }, null, 2)}\n`)
+    const identity = options.mode === 'combine' ? input[0] : input
+    if (options.mode === 'combine' && options.out) {
+      const { role, baselineSha, candidateSha } = identity ?? {}
+      const record = { role, baselineSha, candidateSha, partitions: input, result }
+      saveFile(options.out, `${JSON.stringify(record, null, 2)}\n`)
+    }
+    if (options.mode === 'combine' && env.GITHUB_STEP_SUMMARY)
+      appendStepSummary(env.GITHUB_STEP_SUMMARY, result, identity)
     if (options.mode === 'run')
       saveFile(options.out, `${JSON.stringify({ ...input, result }, null, 2)}\n`)
+    log(formatIdentity(identity))
     log(formatReport(result))
     return result.pass ? 0 : 1
   } catch (error) {

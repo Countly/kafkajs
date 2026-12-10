@@ -31,8 +31,10 @@ class ShareSession {
    * @param {(oldToken: symbol, reason: string, cause?: Error) => void} [options.onReset]
    *   Synchronous: called once per reset, after the old open is invalid and before any
    *   replacement work can use the new one.
+   * @param {Map<object, object>} [options.openBindings] The run's map from each data connection to
+   *   the binding of the last opening fetch written on it, shared by all its node records.
    */
-  constructor({ operation, onReset = () => {} }) {
+  constructor({ operation, onReset = () => {}, openBindings = new Map() }) {
     this.operation = operation
     this.onReset = onReset
     this.epoch = 0
@@ -43,11 +45,23 @@ class ShareSession {
     this.closed = false
     this.resetStreak = 0
     this.binding = null
+    this.openBindings = openBindings
+    this.idlers = []
   }
 
   /** @returns {boolean} Whether a request runs or waits; a captured close skips a busy node. */
   get busy() {
     return this.active || this.queue.length > 0
+  }
+
+  /**
+   * @returns {Promise<void>} Resolves once no request runs or waits; at once when none does. A
+   *   request still running when the session retires settles through its operation, so this
+   *   resolves then as well.
+   */
+  whenIdle() {
+    if (!this.busy) return Promise.resolve()
+    return new Promise((resolve) => this.idlers.push(resolve))
   }
 
   /**
@@ -76,7 +90,10 @@ class ShareSession {
   drain() {
     if (this.active) return
     const entry = this.queue.shift()
-    if (!entry) return
+    if (!entry) {
+      for (const resolve of this.idlers.splice(0)) resolve()
+      return
+    }
     if (this.closed || entry.token !== this.token) {
       entry.reject(new KafkaJSNonRetriableError('Share session is no longer current'))
       this.drain()
@@ -155,22 +172,37 @@ class ShareSession {
   }
 
   /**
+   * Records a written opening fetch, before its reply, as the owner of its data connection,
+   * replacing any earlier open there: the broker keeps at most the last session opened on a
+   * connection. Entries whose socket is gone are dropped here.
+   * @param {object} binding The opening fetch's exact data binding.
+   * @returns {void}
+   */
+  trackOpen(binding) {
+    for (const [connection, open] of this.openBindings)
+      if (ShareSession.bindingLost(open)) this.openBindings.delete(connection)
+    this.openBindings.set(binding.connection, binding)
+  }
+
+  /**
    * Applies a current top-level answer exactly once: advances or wraps the epoch, updates the
    * model, or resets on a session error. Acknowledgements and records are the caller's job.
    * A final (epoch -1) answer is terminal and checked before any reset policy, so it never reopens.
    * @param {{token: symbol, apiKey: 78|79, epoch: number, topics: object[], forgottenTopicsData?: object[]}} request
    *   The descriptor captured when the request was built.
    * @param {{errorCode: number}} response Decoded top-level answer.
+   * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [versions] The answering
+   *   broker's cached ApiVersions ranges (`Broker#versions`), reported by a code 35 refusal.
    * @returns {{action: string, backoff: boolean, error: Error|null}} The classified policy. A
    *   reset runs `onReset` synchronously, and the first consecutive 122/123 is immediate while
    *   every later reset and every 133 asks for backoff.
    * @throws {Error} The refusal of a stale answer; callers discard it before any other effect.
    */
-  apply(request, response) {
+  apply(request, response, versions) {
     const refused = this.refusal(request.token)
     if (refused) throw refused
-    if (request.epoch === -1) return this.applyFinal(request, response)
-    const policy = sessionAction(request.apiKey, response.errorCode)
+    if (request.epoch === -1) return this.applyFinal(request, response, versions)
+    const policy = sessionAction(request.apiKey, response.errorCode, versions)
     if (policy.action === 'reset') {
       const backoff = response.errorCode === 133 || this.resetStreak > 0
       this.resetStreak += 1
@@ -197,11 +229,16 @@ class ShareSession {
    * ends the session the same way.
    * @param {{apiKey: 78|79}} request The final's descriptor.
    * @param {{errorCode: number}} response Decoded top-level answer.
+   * @param {Object<number, {minVersion?: number, maxVersion: number}>|null} [versions] The answering
+   *   broker's cached ApiVersions ranges (`Broker#versions`), reported by a code 35 refusal.
    * @returns {{action: 'closed', backoff: false, error: Error|null}} The original failure, if any.
    *   No reset, replacement open or backoff follows, and the model is cleared for good.
    */
-  applyFinal(request, response) {
-    const policy = sessionAction(request.apiKey, response.errorCode)
+  applyFinal(request, response, versions) {
+    const policy = sessionAction(request.apiKey, response.errorCode, versions)
+    const { binding } = this
+    if (policy.error === null && binding && this.openBindings.get(binding.connection) === binding)
+      this.openBindings.delete(binding.connection)
     this.model.clear()
     this.binding = null
     this.closed = true

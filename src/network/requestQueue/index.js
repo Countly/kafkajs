@@ -13,6 +13,12 @@ const PRIVATE = {
 const REQUEST_QUEUE_EMPTY = 'requestQueueEmpty'
 const CHECK_PENDING_REQUESTS_INTERVAL = 10
 
+/**
+ * Manages in-flight and queued requests for a single broker connection, enforcing
+ * `maxInFlightRequests`, client-side throttling, per-request timeouts, owner-scoped revocation of
+ * unwritten pending entries, and drain notification once all queued, in-flight, and detached
+ * settling work finishes.
+ */
 module.exports = class RequestQueue extends EventEmitter {
   /**
    * @param {Object} options
@@ -28,6 +34,10 @@ module.exports = class RequestQueue extends EventEmitter {
    *   exceeds its timeout, after that request was rejected with its own timeout error and before
    *   the `NETWORK_REQUEST_TIMEOUT` event. The queue does nothing else about the timeout: the owner
    *   decides what happens to the requests that remain (the connection fails its generation).
+   * @param {(error: Error) => void} [options.onDispatchFailure] Called when sending a queued request
+   *   from the queue's own dispatch timer threw (the write, or an observer of it); the owner ends
+   *   the transport (the connection fails its generation). Whatever the owner leaves unsettled is
+   *   then rejected with the same error.
    */
   constructor({
     instrumentationEmitter = null,
@@ -39,6 +49,7 @@ module.exports = class RequestQueue extends EventEmitter {
     logger,
     isConnected = () => true,
     onRequestTimeout = () => {},
+    onDispatchFailure = () => {},
   }) {
     super()
     this.instrumentationEmitter = instrumentationEmitter
@@ -50,6 +61,7 @@ module.exports = class RequestQueue extends EventEmitter {
     this.logger = logger
     this.isConnected = isConnected
     this.onRequestTimeout = onRequestTimeout
+    this.onDispatchFailure = onDispatchFailure
     this.afterTimeout = (socketRequest) => {
       this.onRequestTimeout(socketRequest)
       this.emitQueueState()
@@ -79,8 +91,36 @@ module.exports = class RequestQueue extends EventEmitter {
      */
     this.throttleCheckTimeoutId = null
 
+    /**
+     * Number of detached requests currently settling (via `settleDetachedRequests`, reply
+     * fulfillment, dispatch settlement, or timeout handling). While nonzero, the queue is not idle
+     * and will not publish or resolve drain observers until the outermost settlement finishes and
+     * the live queue is empty.
+     *
+     * @type {number}
+     */
+    this.settlingCount = 0
+
+    /**
+     * Tracks whether an idle `requestQueueEmpty` publication was suppressed while `settlingCount`
+     * was nonzero, together with a monotonic publication epoch and target handoff epoch so
+     * exceptional outermost releases can coalesce microtask handoffs without duplicating a
+     * synchronous publication or discarding a newer exceptional transition.
+     */
+    this.pendingEmptyPublish = false
+    this.emptyPublishEpoch = 0
+    this.emptyPublishScheduled = false
+    this.emptyHandoffEpoch = null
+
     this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY] = () => {
       if (this.pending.length === 0 && this.inflight.size === 0) {
+        if (this.settlingCount > 0) {
+          this.pendingEmptyPublish = true
+          return
+        }
+        this.pendingEmptyPublish = false
+        this.emptyPublishEpoch += 1
+        this.emptyHandoffEpoch = null
         if (this.listenerCount(REQUEST_QUEUE_EMPTY) === 0) {
           return
         }
@@ -108,8 +148,6 @@ module.exports = class RequestQueue extends EventEmitter {
           })
         )
       }
-
-      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
     }
   }
 
@@ -124,7 +162,21 @@ module.exports = class RequestQueue extends EventEmitter {
         () => {
           this.inflight.forEach((request) => {
             if (Date.now() - request.sentAt > request.requestTimeout) {
-              request.timeoutRequest()
+              const startEpoch = this.emptyPublishEpoch
+              let threw = false
+              this.settlingCount += 1
+              try {
+                request.timeoutRequest()
+              } catch (error) {
+                threw = true
+                throw error
+              } finally {
+                this.settlingCount -= 1
+                if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+                  this.scheduleEmptyHandoff()
+                }
+              }
+              this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
             }
           })
 
@@ -137,16 +189,47 @@ module.exports = class RequestQueue extends EventEmitter {
     }
   }
 
+  /**
+   * Records a broker-requested client-side throttle. The diagnostic runs after the throttle is
+   * recorded and is contained, so a throwing logger cannot keep a parsed reply from its caller.
+   * @param {number|null} clientSideThrottleTime ms to hold new requests back
+   * @returns {void}
+   */
   maybeThrottle(clientSideThrottleTime) {
     if (clientSideThrottleTime !== null && clientSideThrottleTime > 0) {
-      this.logger.debug(`Client side throttling in effect for ${clientSideThrottleTime}ms`)
       const minimumThrottledUntil = Date.now() + clientSideThrottleTime
       this.throttledUntil = Math.max(minimumThrottledUntil, this.throttledUntil)
+      this.debugContained(`Client side throttling in effect for ${clientSideThrottleTime}ms`)
     }
   }
 
+  /**
+   * Logs a diagnostic of a request the queue already owns. A throw is reported, never propagated:
+   * once a request is enrolled, only its own settlement may reject its promise.
+   * @private
+   * @param {string} message
+   * @param {object} [extra]
+   * @returns {void}
+   */
+  debugContained(message, extra) {
+    try {
+      this.logger.debug(message, extra)
+    } catch (error) {
+      this.reportObserverFailure(error)
+    }
+  }
+
+  /**
+   * Builds a `SocketRequest` for a pushed request, forwarding its optional `owner` identity (which
+   * `SocketRequest` snapshots when batched and clears on settlement) and capturing `sendRequest`
+   * directly so the send closure does not retain `pushedRequest` or its owner after settlement.
+   *
+   * @param {PushedRequest} pushedRequest
+   * @returns {SocketRequest}
+   */
   createSocketRequest(pushedRequest) {
     const { correlationId } = pushedRequest.entry
+    const { sendRequest } = pushedRequest
     const defaultRequestTimeout = this.requestTimeout
     const customRequestTimeout = pushedRequest.requestTimeout
 
@@ -162,6 +245,7 @@ module.exports = class RequestQueue extends EventEmitter {
       instrumentationEmitter: this.instrumentationEmitter,
       logger: this.logger,
       guard: pushedRequest.guard,
+      owner: pushedRequest.owner,
       frameLength: pushedRequest.frameLength,
       telemetrySink: pushedRequest.telemetrySink,
       telemetrySlot: pushedRequest.telemetrySlot,
@@ -172,7 +256,7 @@ module.exports = class RequestQueue extends EventEmitter {
           throw new KafkaJSInvariantViolation('Correlation id already exists')
         }
         this.inflight.set(correlationId, socketRequest)
-        pushedRequest.sendRequest()
+        sendRequest()
       },
       timeout: () => {
         this.inflight.delete(correlationId)
@@ -190,11 +274,14 @@ module.exports = class RequestQueue extends EventEmitter {
    * @property {number} [frameLength] complete encoded frame bytes, including the length prefix
    * @property {object|null} [telemetrySink] private numeric observer captured at send entry
    * @property {object|null} [telemetrySlot] original node slot, never looked up at completion
-   * @property {Function|null} [onWrite] private commit; a thrown refusal rejects before in-flight ownership
+   * @property {(() => (() => void)|void)|null} [onWrite] private pre-write hook; a thrown refusal
+   *   rejects before in-flight ownership, and an optional returned commit callback runs after a
+   *   successful synchronous write and in-flight registration
    * @property {Function} sendRequest
    * @property {number} [requestTimeout]
    * @property {(frameLength?: number) => Error|null} [guard] checked just before the request is written; an error it
    *   returns rejects the request, which is then written nowhere and takes no in-flight slot
+   * @property {*|null} [owner] internal attempt or binding identity (or array of identities) for pending eviction
    *
    * @public
    * @param {PushedRequest} pushedRequest
@@ -231,11 +318,7 @@ module.exports = class RequestQueue extends EventEmitter {
         if (index < 0 && !enrolling) return
         refused = true
         if (index >= 0) this.pending.splice(index, 1)
-        socketRequest.rejected(error)
-        if (this.pending.length === 0) {
-          clearTimeout(this.throttleCheckTimeoutId)
-          this.throttleCheckTimeoutId = null
-        }
+        this.settleDetachedRequests([socketRequest], error)
         this.emitQueueState()
       })
     if (refused) {
@@ -256,50 +339,133 @@ module.exports = class RequestQueue extends EventEmitter {
     enrolling = false
     this.scheduleCheckPendingRequests()
 
-    this.logger.debug(`Request enqueued`, {
+    this.debugContained(`Request enqueued`, {
       clientId: this.clientId,
       broker: this.broker,
       correlationId,
     })
 
-    this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+    try {
+      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+    } catch (error) {
+      this.reportObserverFailure(error)
+    }
   }
 
   /**
    * Commits private transmission after authority checks and before synchronous send. A failed
    * commit settles only this request, including when dispatch runs inside a timer or response.
+   * A send that throws (the socket write, or a correlation collision) withdraws this request's
+   * own in-flight entry and rejects it before the throw propagates, so no entry is left that
+   * neither a reply nor the timeout sweep can settle; bytes already handed to the socket are
+   * indeterminate.
+   *
+   * When `queued` is true (dispatched from `checkPendingRequests`), normal queue-size and empty
+   * publication are left to the caller's post-diagnostic boundary so `NETWORK_REQUEST_QUEUE_SIZE`
+   * precedes `requestQueueEmpty` and a throwing dispatch diagnostic lets `dispatchFailed` close
+   * the transport before drain observers run. If a queued `onWrite` refusal or write throws, the
+   * updated queue size is still published (contained) while `settlingCount` keeps
+   * `requestQueueEmpty` gated until the enclosing dispatch finishes or closes the generation. On
+   * normal outermost release, any suppressed `requestQueueEmpty` notification (such as a
+   * synchronous `rejectAll` inside `sendRequest`) is discharged once the queue is idle.
+   *
    * @param {SocketRequest} socketRequest captured pending request
-   * @returns {void} foreground send failures keep their existing propagation
+   * @param {{ queued?: boolean }} [options]
+   * @returns {void}
+   * @throws {Error} what the send threw, after this request was rejected with it
    */
-  sendSocketRequest(socketRequest) {
-    const refusal = socketRequest.refusal()
-    if (refusal) {
-      socketRequest.rejected(refusal)
-      return
-    }
-
-    if (socketRequest.onWrite) {
-      try {
-        socketRequest.onWrite()
-      } catch (error) {
-        socketRequest.rejected(error)
-        this.emitQueueState()
-        return
+  sendSocketRequest(socketRequest, { queued = false } = {}) {
+    const startEpoch = this.emptyPublishEpoch
+    let settling = true
+    let threw = false
+    this.settlingCount += 1
+    const releaseSettling = () => {
+      if (settling) {
+        settling = false
+        this.settlingCount -= 1
       }
     }
 
-    socketRequest.send()
+    try {
+      const refusal = socketRequest.refusal()
+      if (refusal) {
+        socketRequest.rejected(refusal)
+        releaseSettling()
+        if (!queued) {
+          this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+        }
+        return
+      }
 
-    if (!socketRequest.expectResponse) {
-      this.lastActivityAt = socketRequest.sentAt
-      this.logger.debug(`Request does not expect a response, resolving immediately`, {
-        clientId: this.clientId,
-        broker: this.broker,
-        correlationId: socketRequest.correlationId,
-      })
+      let afterWrite = null
+      if (socketRequest.onWrite) {
+        try {
+          afterWrite = socketRequest.onWrite()
+        } catch (error) {
+          socketRequest.rejected(error)
+          releaseSettling()
+          this.emitQueueState()
+          return
+        }
+      }
 
-      this.inflight.delete(socketRequest.correlationId)
-      socketRequest.completed({ size: 0, payload: null })
+      try {
+        socketRequest.send()
+      } catch (error) {
+        if (this.inflight.get(socketRequest.correlationId) === socketRequest) {
+          this.inflight.delete(socketRequest.correlationId)
+        }
+        socketRequest.rejected(error)
+        releaseSettling()
+        if (!queued) {
+          this.emitQueueState()
+        } else {
+          try {
+            this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+          } catch (observerError) {
+            this.reportObserverFailure(observerError)
+          }
+        }
+        throw error
+      }
+
+      if (typeof afterWrite === 'function') {
+        try {
+          afterWrite()
+        } catch (observerError) {
+          this.reportObserverFailure(observerError)
+        }
+      }
+
+      if (
+        !socketRequest.expectResponse &&
+        this.inflight.get(socketRequest.correlationId) === socketRequest
+      ) {
+        this.lastActivityAt = socketRequest.sentAt
+        this.debugContained(`Request does not expect a response, resolving immediately`, {
+          clientId: this.clientId,
+          broker: this.broker,
+          correlationId: socketRequest.correlationId,
+        })
+
+        this.inflight.delete(socketRequest.correlationId)
+        socketRequest.completed({ size: 0, payload: null })
+      }
+      releaseSettling()
+      if (
+        !queued &&
+        (!socketRequest.expectResponse || (this.pendingEmptyPublish && this.isIdle()))
+      ) {
+        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+      }
+    } catch (error) {
+      threw = true
+      throw error
+    } finally {
+      releaseSettling()
+      if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+        this.scheduleEmptyHandoff()
+      }
     }
   }
 
@@ -307,7 +473,11 @@ module.exports = class RequestQueue extends EventEmitter {
    * Completes the request the response belongs to, after sending the pending requests the freed
    * slot admits. The request has left the in-flight set by then and no teardown can reach it, so
    * it is completed even when sending a pending request, or an observer of that, throws: the
-   * valid response is delivered and the exception then propagates to the caller.
+   * valid response is delivered and the exception then propagates to the caller. While detached
+   * and unsettled, the request is accounted for in `settlingCount` so nested callbacks or
+   * revocations cannot publish drain before completion finishes. If an exception unwinds the
+   * outermost settlement while the queue is idle, drain handoff is scheduled on a microtask so an
+   * enclosing transport error handler can close the connection first without stranding waiters.
    * @public
    * @param {object} response
    * @param {number} response.correlationId
@@ -319,18 +489,36 @@ module.exports = class RequestQueue extends EventEmitter {
     this.lastActivityAt = Date.now()
     const socketRequest = this.inflight.get(correlationId)
     this.inflight.delete(correlationId)
+    const startEpoch = this.emptyPublishEpoch
 
+    if (socketRequest) {
+      this.settlingCount += 1
+    }
+
+    let threw = false
     try {
-      this.checkPendingRequests()
+      try {
+        this.checkPendingRequests()
+      } finally {
+        if (socketRequest) {
+          socketRequest.completed({ size, payload })
+        } else {
+          this.logger.warn(`Response without match`, {
+            clientId: this.clientId,
+            broker: this.broker,
+            correlationId,
+          })
+        }
+      }
+    } catch (error) {
+      threw = true
+      throw error
     } finally {
       if (socketRequest) {
-        socketRequest.completed({ size, payload })
-      } else {
-        this.logger.warn(`Response without match`, {
-          clientId: this.clientId,
-          broker: this.broker,
-          correlationId,
-        })
+        this.settlingCount -= 1
+      }
+      if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+        this.scheduleEmptyHandoff()
       }
     }
 
@@ -347,8 +535,45 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
+   * Settles a detached batch of requests with `error`, containing per-entry callback failures so
+   * every remaining entry still settles once and throttle timer cleanup always runs in `finally`.
+   * While any detached entry is still settling, `isIdle()` remains false so nested callbacks
+   * cannot publish or resolve drain observers ahead of remaining entries.
+   *
+   * @private
+   * @param {SocketRequest[]} requests detached entries to reject in order
+   * @param {Error} error rejection reason
+   * @returns {void}
+   */
+  settleDetachedRequests(requests, error) {
+    if (requests.length === 0) {
+      return
+    }
+
+    this.settlingCount += requests.length
+    try {
+      for (const socketRequest of requests) {
+        try {
+          socketRequest.rejected(error)
+        } catch (callbackError) {
+          this.reportObserverFailure(callbackError)
+        } finally {
+          this.settlingCount -= 1
+        }
+      }
+    } finally {
+      if (this.pending.length === 0) {
+        clearTimeout(this.throttleCheckTimeoutId)
+        this.throttleCheckTimeoutId = null
+      }
+    }
+  }
+
+  /**
    * Rejects every in-flight and pending request, in send order, with `error`, after the queue was
-   * emptied. A rejection runs no observer, so the queue is settled before anything else can run.
+   * emptied. Rejections do not emit queue instrumentation or drain events directly, though a
+   * throwing rejection callback is caught and reported to the logger via `reportObserverFailure`
+   * before remaining entries finish settling. Throttle timer cleanup runs in `finally`.
    * @public
    * @param {Error} error
    */
@@ -357,27 +582,81 @@ module.exports = class RequestQueue extends EventEmitter {
     this.pending = []
     this.inflight.clear()
 
-    for (const socketRequest of requests) {
-      socketRequest.rejected(error)
+    this.settleDetachedRequests(requests, error)
+  }
+
+  /**
+   * Detaches and rejects every pending (not yet written) request belonging to `owner` with the
+   * authoritative unwritten rejection `error`, leaving already-written in-flight requests and
+   * other owners' queued requests untouched in their original order.
+   *
+   * Revocation never invokes an entry's frame-aware pre-write guard or `onWrite` hook: those
+   * remain strictly on the dispatch path so an unwritten request can never record write
+   * accounting. Matching entries are detached before any rejection callback or observer runs;
+   * per-entry rejection callback failures are contained and reported to the logger via
+   * `reportObserverFailure` so every remaining entry still settles once with full cleanup; and
+   * the throttle timer is cleared in `finally` if no pending entries remain. After each nonempty
+   * revocation batch settles, `NETWORK_REQUEST_QUEUE_SIZE` is published immediately (even while
+   * an outer settlement is still active or unrelated work remains), whereas drain publication
+   * (`requestQueueEmpty`) is gated by `isIdle()` and runs only once the outermost settlement
+   * finishes and no queued, in-flight, or settling requests remain.
+   *
+   * @public
+   * @param {*} owner internal attempt or binding identity attached to queued requests
+   * @param {Error} error authoritative unwritten rejection reason (required)
+   * @returns {number} number of pending requests detached and rejected
+   * @throws {KafkaJSInvariantViolation} when `error` is missing
+   */
+  revokePending(owner, error) {
+    if (error == null) {
+      throw new KafkaJSInvariantViolation('revokePending requires an error reason')
     }
+    if (owner == null || this.pending.length === 0) {
+      return 0
+    }
+
+    const matched = []
+    const remaining = []
+    for (const socketRequest of this.pending) {
+      if (socketRequest.matchesOwner(owner)) {
+        matched.push(socketRequest)
+      } else {
+        remaining.push(socketRequest)
+      }
+    }
+
+    if (matched.length === 0) {
+      return 0
+    }
+
+    this.pending = remaining
+    this.settleDetachedRequests(matched, error)
+    this.emitQueueState()
+    return matched.length
   }
 
   /**
    * Tells the observers the queue changed: the queue-size event, then the queue-empty event that
-   * releases `waitForPendingRequests`. Each runs in its own `try`, so a listener that throws
-   * stops neither the other nor its caller; the failure is logged.
+   * releases `waitForPendingRequests`. Holds `settlingCount` across size publication so reentrant
+   * immediate work inside a size listener cannot emit `requestQueueEmpty` ahead of size
+   * instrumentation or trigger a duplicate empty notification. Each runs in its own `try`, so a
+   * listener that throws stops neither the other nor its caller; the failure is logged.
    * @public
    */
   emitQueueState() {
-    for (const emit of [
-      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT],
-      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY],
-    ]) {
-      try {
-        emit()
-      } catch (error) {
-        this.reportObserverFailure(error)
-      }
+    this.settlingCount += 1
+    try {
+      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+    } catch (error) {
+      this.reportObserverFailure(error)
+    } finally {
+      this.settlingCount -= 1
+    }
+
+    try {
+      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+    } catch (error) {
+      this.reportObserverFailure(error)
     }
   }
 
@@ -398,32 +677,104 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
-   * Reports whether neither a queued nor an in-flight request exists. Encoding
-   * belongs to Connection and is checked there before this result permits reaping.
-   * @public
-   * @returns {boolean} true only when both populations are empty
+   * Hands off a suppressed or interrupted idle transition on the next microtask so an enclosing
+   * caller's `catch` handler (such as `Connection#onData` -> `failGeneration`) can close the
+   * transport and publish queue state first without stranding drain waiters when no later
+   * publication runs. Tracks the latest eligible epoch in `emptyHandoffEpoch` while coalescing
+   * microtask scheduling via `emptyPublishScheduled`, so an intervening synchronous empty
+   * publication invalidates an older handoff without letting that obsolete callback discard a
+   * newer exceptional transition.
+   * @private
+   * @returns {void}
    */
-  isIdle() {
-    return this.pending.length === 0 && this.inflight.size === 0
+  scheduleEmptyHandoff() {
+    if (!this.isIdle()) {
+      return
+    }
+    this.emptyHandoffEpoch = this.emptyPublishEpoch
+    if (this.emptyPublishScheduled) {
+      return
+    }
+    this.emptyPublishScheduled = true
+    queueMicrotask(() => {
+      this.emptyPublishScheduled = false
+      const targetEpoch = this.emptyHandoffEpoch
+      this.emptyHandoffEpoch = null
+      if (targetEpoch === this.emptyPublishEpoch && this.isIdle()) {
+        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+      }
+    })
   }
 
   /**
+   * Reports whether no queued, in-flight, or detached-settling request exists. Encoding belongs
+   * to Connection and is checked there before this result permits reaping.
    * @public
+   * @returns {boolean} true only when pending, in-flight, and active settlement counts are all zero
+   */
+  isIdle() {
+    return this.pending.length === 0 && this.inflight.size === 0 && this.settlingCount === 0
+  }
+
+  /**
+   * Resolves once the queue has no pending, in-flight, or detached-settling requests.
+   * Registers the drain listener before running the debug diagnostic while deferring fulfillment
+   * until the diagnostic returns: if a synchronous logger callback empties the queue and returns
+   * normally, the latched notification immediately resolves the promise without stranding the
+   * waiter; if a throwing logger object throws (whether before or after emptying the queue), the
+   * listener is removed and the promise rejects with the exact thrown value so callers (such as
+   * `Connection#disconnect`) receive the original failure without leaking a waiter.
+   * @public
+   * @returns {Promise<void>}
    */
   waitForPendingRequests() {
     return new Promise((resolve) => {
-      if (this.pending.length === 0 && this.inflight.size === 0) {
+      if (this.isIdle()) {
         return resolve()
       }
 
-      this.logger.debug('Waiting for pending requests', {
-        clientId: this.clientId,
-        broker: this.broker,
-        currentInflightRequests: this.inflight.size,
-        currentPendingQueueSize: this.pending.length,
-      })
+      let inDiagnostic = true
+      let emptied = false
+      let fired = false
+      const onEmpty = () => {
+        if (fired) {
+          return
+        }
+        fired = true
+        try {
+          this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
+        } catch (cleanupError) {
+          this.reportObserverFailure(cleanupError)
+        }
+        if (inDiagnostic) {
+          emptied = true
+          return
+        }
+        resolve()
+      }
+      this.on(REQUEST_QUEUE_EMPTY, onEmpty)
 
-      this.once(REQUEST_QUEUE_EMPTY, () => resolve())
+      try {
+        this.logger.debug('Waiting for pending requests', {
+          clientId: this.clientId,
+          broker: this.broker,
+          currentInflightRequests: this.inflight.size,
+          currentPendingQueueSize: this.pending.length,
+        })
+      } catch (error) {
+        try {
+          this.removeListener(REQUEST_QUEUE_EMPTY, onEmpty)
+        } catch (cleanupError) {
+          this.reportObserverFailure(cleanupError)
+        }
+        throw error
+      } finally {
+        inDiagnostic = false
+      }
+
+      if (emptied) {
+        resolve()
+      }
     })
   }
 
@@ -448,28 +799,71 @@ module.exports = class RequestQueue extends EventEmitter {
   }
 
   /**
-   * Check and process pending requests either now or in the future
-   *
-   * This function will send out as many pending requests as possible taking throttling and
-   * in-flight limits into account.
+   * Sends as many pending requests as throttling and the in-flight limit allow, first in first
+   * out, then schedules the next check. Holds `settlingCount` through each queued dispatch's
+   * `'Consumed pending request'` diagnostic and `NETWORK_REQUEST_QUEUE_SIZE` publication so
+   * reentrant immediate completions cannot publish `requestQueueEmpty` ahead of size
+   * instrumentation or before `dispatchFailed` closes a live generation on diagnostic throws.
+   * @returns {void}
+   * @throws {Error} what sending a pending request, or an observer of that, threw; a failed send
+   *   has already rejected its own request
    */
   checkPendingRequests() {
     while (this.pending.length > 0 && this.canSendSocketRequestImmediately()) {
       const pendingRequest = this.pending.shift() // first in first out
-      this.sendSocketRequest(pendingRequest)
+      const startEpoch = this.emptyPublishEpoch
+      let threw = false
+      this.settlingCount += 1
+      try {
+        this.sendSocketRequest(pendingRequest, { queued: true })
 
-      this.logger.debug(`Consumed pending request`, {
-        clientId: this.clientId,
-        broker: this.broker,
-        correlationId: pendingRequest.correlationId,
-        pendingDuration: pendingRequest.pendingDuration,
-        currentPendingQueueSize: this.pending.length,
-      })
+        this.logger.debug(`Consumed pending request`, {
+          clientId: this.clientId,
+          broker: this.broker,
+          correlationId: pendingRequest.correlationId,
+          pendingDuration: pendingRequest.pendingDuration,
+          currentPendingQueueSize: this.pending.length,
+        })
 
-      this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+        this[PRIVATE.EMIT_QUEUE_SIZE_EVENT]()
+      } catch (error) {
+        threw = true
+        throw error
+      } finally {
+        this.settlingCount -= 1
+        if (threw && (this.pendingEmptyPublish || this.emptyPublishEpoch === startEpoch)) {
+          this.scheduleEmptyHandoff()
+        }
+      }
+
+      this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
     }
 
     this.scheduleCheckPendingRequests()
+  }
+
+  /**
+   * Ends the queue's work after its own dispatch timer threw (a send or an observer of it), where
+   * no caller can receive the error, as a response's dispatch failure ends the generation: the
+   * owner ends the transport, and anything still queued or in flight is then rejected with the
+   * same error.
+   * @private
+   * @param {Error} error what the send threw
+   * @returns {void}
+   */
+  dispatchFailed(error) {
+    const emptyPublishEpoch = this.emptyPublishEpoch
+    try {
+      this.onDispatchFailure(error)
+    } catch (failure) {
+      this.reportObserverFailure(failure)
+    } finally {
+      if (!this.isIdle()) {
+        this.rejectAll(error)
+      } else if (this.emptyPublishEpoch === emptyPublishEpoch) {
+        this[PRIVATE.EMIT_REQUEST_QUEUE_EMPTY]()
+      }
+    }
   }
 
   /**
@@ -504,7 +898,11 @@ module.exports = class RequestQueue extends EventEmitter {
     sharedSetup(() => {
       this.throttleCheckTimeoutId = setTimeout(() => {
         this.throttleCheckTimeoutId = null
-        this.checkPendingRequests()
+        try {
+          this.checkPendingRequests()
+        } catch (error) {
+          this.dispatchFailed(error)
+        }
       }, scheduleAt)
     })
   }

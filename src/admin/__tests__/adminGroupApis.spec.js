@@ -3,6 +3,7 @@ const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests } = require('../../protocol/requests')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const CGD = '../../protocol/requests/consumerGroupDescribe/fixtures/java/'
 const DG = '../../protocol/requests/describeGroups/fixtures/java/'
@@ -31,17 +32,18 @@ const brokerWith = (versions, bodies) =>
   })
 
 /**
- * A cluster reduced to the three seams the two admin methods use. The harness broker is the only
+ * A cluster reduced to the seams the two admin methods use. The harness broker is the only
  * node, so every group id batches onto one coordinator.
  * @param {object} broker
  * @returns {object}
  */
-const clusterOver = (broker) => ({
-  refreshMetadata: async () => {},
-  brokerPool: { brokers: { 0: broker } },
-  findBroker: async () => broker,
-  findGroupCoordinator: async () => broker,
-})
+const clusterOver = (broker) =>
+  withCoordinatorLeases({
+    refreshMetadata: async () => {},
+    brokerPool: { brokers: { 0: broker } },
+    findBroker: async () => broker,
+    findGroupCoordinator: async () => broker,
+  })
 
 describe('Admin > group APIs > bytes on the wire', () => {
   const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 2 }

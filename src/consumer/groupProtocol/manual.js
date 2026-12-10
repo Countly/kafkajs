@@ -1,6 +1,7 @@
 const { EAGER } = require('./interface')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { consumerStoppingError } = require('../rebalanceErrorContract')
+const CoordinatorLookup = require('../coordinatorLookup')
 
 /** Local assignment lifecycle; never joins, heartbeats, or starts a membership timer. */
 class ManualGroupProtocol {
@@ -11,11 +12,15 @@ class ManualGroupProtocol {
    * @param {{topic: string, partitions: number[]}[]} options.topicPartitions desired assignment
    * @param {{isCurrent: () => boolean}} options.runIdentity checks only the original run
    * @param {string} [options.groupId] omitted disables every group request
+   * @param {CoordinatorLookup} [options.coordinatorLookup] shared group coordinator lease owner
    * @throws {KafkaJSNonRetriableError} for invalid or duplicate entries
    */
-  constructor({ cluster, topicPartitions, runIdentity, groupId }) {
+  constructor({ cluster, topicPartitions, runIdentity, groupId, coordinatorLookup = null }) {
     ManualGroupProtocol.validateAssignment(topicPartitions)
     Object.assign(this, { cluster, runIdentity, groupId })
+    this.coordinatorLookup =
+      coordinatorLookup ??
+      (groupId !== undefined ? new CoordinatorLookup({ cluster, groupId }) : null)
     this.desired = ManualGroupProtocol.snapshot(topicPartitions)
     this.generationId = -1
     this.memberId = ''
@@ -128,24 +133,6 @@ class ManualGroupProtocol {
   }
 
   /**
-   * Resolves an offset coordinator, checking the captured run before publication.
-   * @returns {Promise<object>} connected coordinator
-   * @throws {KafkaJSNonRetriableError} without group ID
-   * @throws {Error} on discovery failure or retirement
-   */
-  async liveCoordinator() {
-    this.assertCurrent()
-    if (this.groupId === undefined) {
-      throw new KafkaJSNonRetriableError('Consumer groupId must be a non-empty string.')
-    }
-    if (this.coordinator?.isConnected()) return this.coordinator
-    const coordinator = await this.cluster.findGroupCoordinator({ groupId: this.groupId })
-    this.assertCurrent()
-    this.coordinator = coordinator
-    return coordinator
-  }
-
-  /**
    * Returns a local application result; the caller bypasses membership rounds and events.
    * @returns {Promise<{assignment: object, userData: null}>} copied assignment dictionary
    * @throws {Error} on retirement
@@ -174,6 +161,11 @@ class ManualGroupProtocol {
     return false
   }
 
+  /** @returns {boolean} false: manual assignments have no target revision */
+  isResultSuperseded() {
+    return false
+  }
+
   /** @param {Error} error offset refusal, never membership loss @returns {void} */
   onMembershipError(error) {}
   /** @returns {void} retires ownership before teardown awaits */
@@ -185,11 +177,15 @@ class ManualGroupProtocol {
   /** @param {object} [options] unused leave preference @returns {Promise<void>} local retirement */
   async leave(options) {
     this.onStopRequested()
+    this.coordinatorLookup?.release()
+    this.coordinator = null
   }
 
   /** @returns {Promise<void>} local retirement; poll expiry is unreachable for manual runners */
   async leaveForPollExpiry() {
     this.onStopRequested()
+    this.coordinatorLookup?.release()
+    this.coordinator = null
   }
 
   /** @returns {'eager'} whole local replacement, without membership work */
@@ -200,6 +196,8 @@ class ManualGroupProtocol {
   /** @param {object} [options] unused preference @returns {void} permanently retires this instance */
   resetGeneration(options) {
     this.onStopRequested()
+    this.coordinatorLookup?.release()
+    this.coordinator = null
   }
 
   /** @returns {boolean} false: manual consumers never lead groups */
@@ -222,6 +220,16 @@ class ManualGroupProtocol {
   setOwned(entries) {
     this.assertCurrent()
     this.ownedPartitions = ManualGroupProtocol.snapshot(entries)
+  }
+
+  /** @returns {void} gives up the whole owned set; no membership is told */
+  withdrawOwned() {
+    this.ownedPartitions = []
+  }
+
+  /** @returns {void} gives up the whole owned set before a rejoin; no membership is told */
+  clearOwnedForRejoin() {
+    this.ownedPartitions = []
   }
 
   /** @param {object[]} entries retained assignment @returns {void} drops only revoked partitions */

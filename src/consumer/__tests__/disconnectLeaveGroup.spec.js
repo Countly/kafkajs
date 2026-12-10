@@ -12,6 +12,10 @@ const { events } = require('../instrumentationEvents')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger, waitFor } = require('testHelpers')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../testHelpers/coordinatorLeases')
 
 const GROUP_ID = 'disconnect-leave-group'
 const TOPIC = 'topic-a'
@@ -77,6 +81,8 @@ const build = (protocol, groupInstanceId, { restartOnFailure } = {}) => {
     heartbeat: jest.fn(async () => {}),
     leaveGroup: jest.fn(async (request) => leaves.push(request)),
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       if (request.memberEpoch < 0) leaves.push(request)
       return heartbeatAnswer
     }),
@@ -101,6 +107,7 @@ const build = (protocol, groupInstanceId, { restartOnFailure } = {}) => {
     findGroupCoordinator: jest.fn(async () => coordinator),
     retry: {},
   }
+  withCoordinatorLeases(cluster)
   const stop = jest.spyOn(Runner.prototype, 'stop')
   const runnerStart = jest.spyOn(Runner.prototype, 'start')
 
@@ -228,7 +235,7 @@ describe('Consumer > disconnect({ leaveGroup })', () => {
         respond: () => Buffer.from(LEAVE_GROUP_OK.hex, 'hex'),
       })
       const protocol = new ClassicGroupProtocol({
-        cluster: { findGroupCoordinator: async () => harness.broker },
+        cluster: withGroupCoordinator({}, harness.broker),
         groupId: GROUP_ID,
         groupInstanceId: INSTANCE_ID,
         sessionTimeout: 30000,
@@ -237,7 +244,7 @@ describe('Consumer > disconnect({ leaveGroup })', () => {
         instrumentationEmitter: new InstrumentationEventEmitter(),
         logger: newLogger(),
       })
-      protocol.coordinator = harness.broker
+      await protocol.connect()
       protocol.memberId = MEMBER_ID
 
       try {

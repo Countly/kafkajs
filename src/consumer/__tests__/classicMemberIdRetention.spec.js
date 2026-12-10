@@ -4,6 +4,7 @@ const { MemberMetadata } = require('../assignerProtocol')
 const { KafkaJSConnectionError, KafkaJSProtocolError } = require('../../errors')
 const { sentMembership } = require('../rebalanceErrorContract')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 const TOPICS = ['topic-a']
 const METADATA = MemberMetadata.encode({ version: 0, topics: TOPICS })
@@ -47,7 +48,7 @@ const build = ({ groupInstanceId = null, retainedMemberId = null } = {}) => {
     }),
   }
   const protocol = new ClassicGroupProtocol({
-    cluster: { findGroupCoordinator: async () => coordinator },
+    cluster: withGroupCoordinator({}, coordinator),
     groupId: 'retention-group',
     groupInstanceId,
     retainedMemberId,
@@ -134,6 +135,7 @@ describe('Consumer > classic member id retention', () => {
     const { protocol, coordinator, join, joinIds, assign } = build()
     assign('A')
     await expect(join()).rejects.toThrow()
+    await protocol.connect()
     coordinator.leaveGroup.mockRejectedValueOnce(new Error('LeaveGroup was lost'))
 
     await expect(protocol.leave()).rejects.toThrow('LeaveGroup was lost')
@@ -166,6 +168,7 @@ describe('Consumer > classic member id retention', () => {
     )
     assign('A', 'B')
     await expect(join()).rejects.toThrow()
+    await protocol.connect()
     const leaving = protocol.leave()
     const sent = await settles(() => coordinator.leaveGroup.mock.calls.length === 1)
     protocol.memberId = null
@@ -185,7 +188,7 @@ describe('Consumer > classic member id retention', () => {
     const IdleWait = require('../idleWait')
     expect(typeof ConsumerGroup.prototype.beginRebalanceRound).toBe('function')
     const { protocol, coordinator } = build()
-    protocol.coordinator = coordinator
+    await protocol.connect()
     protocol.memberId = 'A'
     protocol.generationId = 1
     let release
@@ -203,8 +206,8 @@ describe('Consumer > classic member id retention', () => {
             })
         })
     )
-    const group = Object.create(ConsumerGroup.prototype)
-    Object.assign(group, {
+    const { createRoundOwner } = require('./fixtures/roundOwner')
+    const group = createRoundOwner({
       groupMembership: protocol,
       idleWait: new IdleWait(),
       rebalanceTimeout: 60000,
@@ -249,7 +252,7 @@ describe('Consumer > classic member id retention', () => {
     const { protocol, coordinator, join, joinIds, assign } = build()
     assign('A')
     await expect(join()).rejects.toThrow()
-    protocol.coordinatorUnknown = true
+    protocol.cluster.dropCoordinatorBindings()
 
     await protocol.leave()
     await join()
@@ -317,7 +320,8 @@ describe('Consumer > classic member id retention', () => {
   describe('over the production Broker and Connection', () => {
     /**
      * A real round and handshake whose only substitute is the socket: the first JoinGroup is
-     * answered MEMBER_ID_REQUIRED, the second succeeds.
+     * answered MEMBER_ID_REQUIRED with the new id alone, as a coordinator does; the second makes
+     * the only member `A` the leader, listing itself.
      * @param {boolean} retire whether the membership is retired just before the first answer
      * @returns {Promise<{ result: Error|null, frames: number }>} the join's outcome and the number
      *   of JoinGroup frames written
@@ -329,8 +333,8 @@ describe('Consumer > classic member id retention', () => {
       const IdleWait = require('../idleWait')
       expect(typeof ConsumerGroup.prototype.beginRebalanceRound).toBe('function')
       const { protocol } = build()
-      const group = Object.create(ConsumerGroup.prototype)
-      Object.assign(group, {
+      const { createRoundOwner } = require('./fixtures/roundOwner')
+      const group = createRoundOwner({
         idleWait: new IdleWait(),
         rebalanceTimeout: 60000,
         cluster: {},
@@ -346,15 +350,32 @@ describe('Consumer > classic member id retention', () => {
             protocol.leave({ leaveGroup: false })
             expect(round.guard()).toBeNull()
           }
+          if (frames === 1) {
+            return new Encoder()
+              .writeInt32(0)
+              .writeInt16(79)
+              .writeInt32(-1)
+              .writeUVarIntString(null)
+              .writeUVarIntString(null)
+              .writeUVarIntString('')
+              .writeUVarIntString('A')
+              .writeUVarIntArray([])
+              .writeTaggedFields().buffer
+          }
+          const leader = new Encoder()
+            .writeUVarIntString('A')
+            .writeUVarIntString(null)
+            .writeUVarIntBytes(METADATA)
+            .writeTaggedFields()
           return new Encoder()
             .writeInt32(0)
-            .writeInt16(frames === 1 ? 79 : 0)
+            .writeInt16(0)
             .writeInt32(5)
             .writeUVarIntString('consumer')
             .writeUVarIntString('RoundRobinAssigner')
             .writeUVarIntString('A')
             .writeUVarIntString('A')
-            .writeUVarIntArray([])
+            .writeUVarIntArray([leader])
             .writeTaggedFields().buffer
         },
       })
@@ -457,8 +478,8 @@ describe('Consumer > classic member id retention', () => {
       const IdleWait = require('../idleWait')
       expect(typeof ConsumerGroup.prototype.beginRebalanceRound).toBe('function')
       const { protocol, coordinator } = build()
-      const group = Object.create(ConsumerGroup.prototype)
-      Object.assign(group, {
+      const { createRoundOwner } = require('./fixtures/roundOwner')
+      const group = createRoundOwner({
         groupMembership: protocol,
         idleWait: new IdleWait(),
         rebalanceTimeout: 60000,
@@ -538,7 +559,6 @@ describe('Consumer > classic member id retention', () => {
 
       it('leaves the replacement alone when the heartbeat it answered is obsolete', async () => {
         const { protocol, coordinator, retire } = withReplacement(replacement)
-        protocol.coordinator = coordinator
         protocol.generationId = 1
         protocol.lastRequest = 0
         coordinator.heartbeat.mockImplementation(async () => {
@@ -594,15 +614,19 @@ describe('Consumer > classic member id retention', () => {
       const OffsetManager = require('../offsetManager')
       const manager = Object.create(OffsetManager.prototype)
       Object.assign(manager, {
+        cluster: withGroupCoordinator(
+          {},
+          {
+            offsetCommit: async () => {
+              throw unknownMember()
+            },
+          }
+        ),
+        groupId: 'g',
         ownership: null,
         membershipProtocol: 'classic',
         membership: () => ({ revision: 4 }),
         withTopicIds: (topics) => topics,
-        getCoordinator: async () => ({
-          offsetCommit: async () => {
-            throw unknownMember()
-          },
-        }),
       })
 
       const answered = await manager

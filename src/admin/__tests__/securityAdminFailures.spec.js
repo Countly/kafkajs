@@ -14,13 +14,13 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSInvalidConfigurationError,
   KafkaJSServerDoesNotSupportApiKey,
+  KafkaJSSASLAuthenticationError,
 } = require('../../errors')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 const methods = [
   ['alterClientQuotas', apiKeys.AlterClientQuotas],
   ['describeUserScramCredentials', apiKeys.DescribeUserScramCredentials],
-  ['alterUserScramCredentials', apiKeys.AlterUserScramCredentials],
 ]
 const sources = [
   ['ApiVersions code 31', 31, apiKeys.ApiVersions],
@@ -31,6 +31,7 @@ const entity = (entityName) => [{ entityType: 'user', entityName }]
 const input = (method) => {
   if (method === 'alterClientQuotas')
     return {
+      validateOnly: true,
       entries: ['a', 'b'].map((user) => ({
         entity: entity(user),
         ops: [{ key: 'producer_byte_rate', value: 1 }],
@@ -184,6 +185,18 @@ const expectScope = (scopes) => {
   expect(scopes[0]).toBeDefined()
   for (const scope of scopes) expect(scope).toBe(scopes[0])
 }
+/**
+ * A setup failure reaches the item as the broker's error, except a SaslHandshake 33, which the
+ * authenticator reports as an authentication failure caused by it.
+ * @param {Error} error the item's error
+ * @param {Error} thrown the error the broker's answer decoded to
+ */
+const expectSetupError = (error, thrown) => {
+  if (thrown.type !== 'UNSUPPORTED_SASL_MECHANISM') return expect(error).toBe(thrown)
+  expect(error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+  expect(error.cause).toBe(thrown)
+  expect(error.code).toBe(33)
+}
 const expectResults = (method, rows, codes) => {
   expect(
     rows.map((row) => (method === 'alterClientQuotas' ? row.entity[0].entityName : row.user))
@@ -213,7 +226,7 @@ describe.each(methods)('%s retained outcomes', (method, key) => {
       expect(responseSourceOf(setup.thrown[0])).toBe(source)
       expect(outcome.error).toBeUndefined()
       expectResults(method, outcome.value, [0, -1])
-      expect(outcome.value[1].error).toBe(setup.thrown[0])
+      expectSetupError(outcome.value[1].error, setup.thrown[0])
       expectScope(f.scopes)
     }
   )
@@ -268,7 +281,7 @@ describe.each(methods)('%s retained outcomes', (method, key) => {
       )
       expect(outcome.error).toBeUndefined()
       expectResults(method, outcome.value, [0, -1])
-      expect(outcome.value[1].error).toBe(setup.thrown[0])
+      expectSetupError(outcome.value[1].error, setup.thrown[0])
       expect(setup.thrown[0].retriable).toBe(false)
       expect(f.route).toHaveBeenCalledTimes(2)
       expect(setup.send).not.toHaveBeenCalled()
@@ -370,4 +383,22 @@ test('a genuine SCRAM describe top-level response still rejects after peer compl
   expect(responseSourceOf(original)).toBe(apiKeys.DescribeUserScramCredentials)
   expect(identities(method, broker[method].mock.calls[0][0])).toEqual(['b'])
   expect(f.requests).toEqual([['a', 'b']])
+})
+
+test('SCRAM alteration retries a pre-write route failure and keeps decoded rows', async () => {
+  jest.useFakeTimers()
+  try {
+    const method = 'alterUserScramCredentials'
+    const f = fixture(method)
+    f.route.mockRejectedValueOnce(createErrorFromCode(15))
+    const result = f.admin[method](input(method))
+    await jest.advanceTimersByTimeAsync(10)
+    const rows = await result
+    expectResults(method, rows, [0, 7])
+    expect(f.requests).toEqual([['a', 'b']])
+    expect(f.route).toHaveBeenCalledTimes(2)
+    expectScope(f.scopes)
+  } finally {
+    jest.useRealTimers()
+  }
 })

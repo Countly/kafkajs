@@ -3,9 +3,14 @@ const OffsetOperations = require('../offsetOperations')
 const ResetObligations = require('../resetObligations')
 const createConsumer = require('../../index')
 const Runner = require('../../runner')
-const { createFetchGroup, fetchResponse } = require('../../__tests__/fixtures/fetchHarness')
+const {
+  createFetchGroup,
+  fetchResponse,
+  trackFixtures,
+} = require('../../__tests__/fixtures/fetchHarness')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 const {
   TOPIC,
   GROUP_ID,
@@ -16,6 +21,8 @@ const {
   createScheduledOffsetManager,
   groupOver,
 } = require('./fixtures/scheduledOffsetManager')
+
+trackFixtures()
 
 const commitOf = (partition, offset) => ({
   topics: [{ topic: TOPIC, partitions: [{ partition, offset }] }],
@@ -207,7 +214,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       await expect(finish()).resolves.toBe(false)
 
       expect(ctx.next()).toEqual('500')
-      expect(ctx.heldAt()).toEqual('0')
+      expect(ctx.heldAt()).toEqual('500')
       expect(ctx.committedAt()).toBeUndefined()
       expect(ctx.owed()).toBe(true)
     })
@@ -717,7 +724,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       const seeking = ctx.manager.seek({ topic: TOPIC, partition: 0, offset: '500' })
       await commitAnswer.arrived()
 
-      const membership = { generationId: 2, memberId: 'member-a', coordinator: ctx.coordinator }
+      const membership = { generationId: 2, memberId: 'member-a' }
       ctx.manager.updateAssignment({
         revoked: [{ topic: TOPIC, partitions: [0] }],
         memberAssignment: { [TOPIC]: [] },
@@ -938,7 +945,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       read.release(offsetFetchAnswer({ 0: '99' }))
 
       await expect(resolving).resolves.toBe(false)
-      expect(ctx.cache[TOPIC]).toEqual({})
+      expect(ctx.cache[TOPIC]).toEqual({ 0: '500' })
 
       await ctx.manager.resolveOffsets()
 
@@ -1026,6 +1033,10 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       expect(ctx.operations.isSuperseded(publication, TOPIC, 0)).toBe(false)
 
       await ctx.manager.seek({ topic: TOPIC, partition: 0, offset: '5' })
+      expect(ctx.operations.isSuperseded(publication, TOPIC, 0)).toBe(false)
+      const later = ctx.operations.begin([{ topic: TOPIC, partition: 0 }], { mutation: true })
+      ctx.operations.fence(later, TOPIC, 0)
+      ctx.operations.end(later)
       expect(ctx.operations.isSuperseded(publication, TOPIC, 0)).toBe(true)
       ctx.operations.end(publication)
       expect(ctx.operations.size()).toBe(0)
@@ -1171,15 +1182,17 @@ describe('Consumer > OffsetManager > reset schedules', () => {
             })),
           }))
         const manager = new OffsetManager({
-          cluster: {
-            committedOffsets: () => cache,
-            topicId: () => NEW_ID,
-            fetchTopicsOffset: async (topics) => answerFor(topics, '0'),
-          },
-          coordinator: {
-            isConnected: () => true,
-            offsetFetch: async ({ topics }) => ({ responses: answerFor(topics, '99') }),
-          },
+          cluster: withGroupCoordinator(
+            {
+              committedOffsets: () => cache,
+              topicId: () => NEW_ID,
+              fetchTopicsOffset: async (topics) => answerFor(topics, '0'),
+            },
+            {
+              isConnected: () => true,
+              offsetFetch: async ({ topics }) => ({ responses: answerFor(topics, '99') }),
+            }
+          ),
           memberAssignment: Object.fromEntries(names.map((name) => [name, [0]])),
           autoCommit: false,
           topicConfigurations: Object.fromEntries(
@@ -1216,7 +1229,6 @@ describe('Consumer > OffsetManager > reset schedules', () => {
           memberAssignment: {},
           generationId: 2,
           memberId: 'member-a',
-          coordinator: manager.coordinator,
         })
         expect(operations.size()).toBe(0)
 
@@ -1233,7 +1245,6 @@ describe('Consumer > OffsetManager > reset schedules', () => {
           memberAssignment: Object.fromEntries(names.map((name) => [name, [0]])),
           generationId: 3,
           memberId: 'member-a',
-          coordinator: manager.coordinator,
         })
         await recreateAndResolveEverything()
       } finally {
@@ -1254,11 +1265,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       const resolving = ctx.manager.resolveOffsets()
       await held.arrived()
 
-      const membership = {
-        generationId: 2,
-        memberId: 'member-a',
-        coordinator: ctx.coordinator,
-      }
+      const membership = { generationId: 2, memberId: 'member-a' }
       ctx.manager.updateAssignment({
         revoked: [{ topic: TOPIC, partitions: [0] }],
         memberAssignment: {},

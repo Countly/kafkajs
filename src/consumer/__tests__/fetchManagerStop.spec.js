@@ -142,6 +142,85 @@ describe('Consumer > FetchManager stop', () => {
   })
 })
 
+describe('Consumer > FetchManager stop on a controlled clock', () => {
+  beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] }))
+  afterEach(() => jest.useRealTimers())
+
+  it('logs a fetcher that fails to stop after another fetcher failed, and still rethrows the first failure', async () => {
+    const boom = new Error('boom')
+    const debug = jest.fn()
+    const logger = { namespace: () => logger, debug, info: jest.fn(), warn: jest.fn() }
+    let failFirst
+    const gate = new Promise((resolve) => (failFirst = resolve))
+    const manager = createFetchManager({
+      logger,
+      getNodeIds: () => [1, 2],
+      fetch: async (nodeId) => {
+        if (nodeId === 1) {
+          await gate
+          throw boom
+        }
+        await sleep(1)
+        return []
+      },
+      handler: async () => {},
+    })
+
+    const outcome = manager.start().then(
+      () => 'resolved',
+      (error) => error
+    )
+    const survivor = manager.getFetchers()[1]
+    const realStop = survivor.stop.bind(survivor)
+    survivor.stop = async () => {
+      await realStop()
+      throw new Error('stop failed')
+    }
+    failFirst()
+    await jest.advanceTimersByTimeAsync(5)
+
+    expect(await outcome).toBe(boom)
+    expect(debug).toHaveBeenCalledWith('Error while stopping fetchers', { error: 'stop failed' })
+  })
+
+  it('replaces a fetcher whose node left for a different node of the same count', async () => {
+    let nodeIds = [1, 2]
+    const calls = new Map()
+    const retired = []
+    const manager = createFetchManager({
+      logger: newLogger(),
+      getNodeIds: () => nodeIds,
+      fetch: async (nodeId) => {
+        calls.set(nodeId, (calls.get(nodeId) || 0) + 1)
+        if (nodeId === 1) nodeIds = [1, 3]
+        await sleep(1)
+        return []
+      },
+      onRetire: (nodeId) => retired.push(nodeId),
+      handler: async () => {},
+    })
+
+    const started = manager.start()
+    const [fetcherOfNode1, fetcherOfNode2] = manager.getFetchers()
+    await jest.advanceTimersByTimeAsync(5)
+
+    const after = manager.getFetchers()
+    expect(after).toHaveLength(2)
+    expect(after[0]).toBe(fetcherOfNode1)
+    expect(after).not.toContain(fetcherOfNode2)
+    expect(retired).toEqual([2])
+    expect(calls.get(2)).toBe(1)
+    expect(calls.get(1)).toBeGreaterThan(1)
+    expect(calls.get(3)).toBeGreaterThan(1)
+
+    const stopping = manager.stop()
+    await jest.advanceTimersByTimeAsync(5)
+    await stopping
+    await started
+    expect(retired).toEqual([2, 1, 3])
+  })
+})
+
 describe('Consumer > the fetch layer follows a changed assignment without a restart', () => {
   // A hand-rolled ConsumerGroup stub cannot serve `group.fetch()`: the first round runs
   // `seekOffsets` -> `OffsetManager#resolveOffsets`, which calls `coordinator.offsetFetch(...)`,
@@ -151,8 +230,11 @@ describe('Consumer > the fetch layer follows a changed assignment without a rest
     prepareRecordBatches,
     createFetchGroup,
     fetchResponse,
+    trackFixtures,
     TOPIC,
   } = require('./fixtures/fetchHarness')
+
+  trackFixtures()
 
   beforeAll(async () => {
     await prepareRecordBatches()

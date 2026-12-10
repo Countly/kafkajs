@@ -7,6 +7,7 @@ const waitFor = require('../../utils/waitFor')
 const { KafkaJSProtocolError, KafkaJSNonRetriableError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'created-later'
 const HEARTBEAT_MS = 5000
@@ -33,6 +34,7 @@ const fakeCluster = (code) => ({
   refreshMetadataIfNecessary: jest.fn(async () => {}),
   useConsumerMetadataScope: jest.fn(),
   releaseConsumerMetadataScope: jest.fn(),
+  useBrokerRegex: jest.fn(),
   resetTargetTopics: jest.fn(async (_names, { publish } = {}) => publish?.()),
   removeBroker: jest.fn(),
   isConnected: () => true,
@@ -186,13 +188,15 @@ const build = ({ unregisteredTopics, clock }) => {
     isConnected: () => true,
     nodeId: 0,
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       log.push({ kind: 'heartbeat', request })
       return { throttleTime: 0, errorCode: 0, memberId: 'member-1', ...script[index++ % 3] }
     }),
     offsetCommit: jest.fn(async () => {}),
     offsetFetch: jest.fn(async () => ({ responses: [] })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     refreshMetadataForTopicIds: jest.fn(async (ids) => {
@@ -209,11 +213,12 @@ const build = ({ unregisteredTopics, clock }) => {
         : [],
     findBroker: jest.fn(async () => ({ fetch: async () => ({ responses: [] }) })),
     findGroupCoordinator: jest.fn(async () => coordinator),
-    addMultipleTargetTopics: jest.fn(async (names) => {
+    registerAssignedTopics: jest.fn(async (names) => {
       log.push({ kind: 'target', names })
       for (const name of names) targets.add(name)
+      return names
     }),
-  }
+  })
   const instrumentationEmitter = new InstrumentationEventEmitter()
   const group = new ConsumerGroup({
     retry: { retries: 1, initialRetryTime: 1, maxRetryTime: 2 },
@@ -294,7 +299,7 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
 
     await h.trip()
     expect(h.group.assigned()).toEqual([])
-    expect(h.cluster.addMultipleTargetTopics).not.toHaveBeenCalled()
+    expect(h.cluster.registerAssignedTopics).not.toHaveBeenCalled()
 
     h.create()
     await h.trip()
@@ -322,7 +327,7 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
     await h.trip()
     await h.trip()
 
-    expect(h.cluster.addMultipleTargetTopics).toHaveBeenCalledTimes(1)
+    expect(h.cluster.registerAssignedTopics).toHaveBeenCalledTimes(1)
     expect(unregistered.size).toBe(0)
   })
 
@@ -333,6 +338,6 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
     await h.trip()
     await h.trip()
 
-    expect(h.cluster.addMultipleTargetTopics).not.toHaveBeenCalled()
+    expect(h.cluster.registerAssignedTopics).not.toHaveBeenCalled()
   })
 })

@@ -1,13 +1,16 @@
 const OffsetOperations = require('../../../consumer/offsetManager/offsetOperations')
 const { partitionResults } = require('../../../protocol/requests/produce/partitionResults')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 /**
  * The cluster surface a producer reads - its send path, its eosManager and its transactions -
  * over one broker that leads every partition, answers InitProducerId with producer id 1000 at
  * epoch 0, and answers every Produce with success unless told otherwise - per partition, as
  * `Broker#produce` resolves it, when the request asks for `perPartitionResults`. Every broker
- * method is a `jest.fn`, so a spec can read what was sent. For unit specs that drive a real
- * producer without a cluster.
+ * method is a `jest.fn`, so a spec can read what was sent. Coordinators are reached through the
+ * cluster's lease API (`withCoordinatorLeases`): `findGroupCoordinator` is the scripted discovery
+ * a lease runs only when it holds no binding. For unit specs that drive a real producer without a
+ * cluster.
  * @param {object} [options]
  * @param {number} [options.partitions=1] partitions per topic
  * @param {(request: object) => Promise<object>} [options.produce] replaces the Produce answer
@@ -41,7 +44,7 @@ const createFakeCluster = ({ partitions = 1, produce, options = {} } = {}) => {
   const targetTopics = new Set()
   const operations = new Map()
 
-  return {
+  return withCoordinatorLeases({
     options,
     broker,
     retry: options.retry,
@@ -66,7 +69,7 @@ const createFakeCluster = ({ partitions = 1, produce, options = {} } = {}) => {
       return operations.get(groupId)
     },
     markOffsetAsCommitted: jest.fn(),
-  }
+  })
 }
 
 module.exports = { createFakeCluster }

@@ -1,10 +1,15 @@
-const { performance } = require('node:perf_hooks')
 const { KafkaJSNonRetriableError, KafkaJSInvalidConfigurationError } = require('../errors')
 const TelemetryPayload = require('./payload')
 const MAX_TIMER = 2147483647
 const UUID =
   /^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-const CLOCK = { now: () => performance.now(), random: Math.random, setTimeout, clearTimeout }
+// Globals are read per call so fake timers installed after load drive the default clock.
+const CLOCK = {
+  now: () => performance.now(),
+  random: Math.random,
+  setTimeout: (...args) => setTimeout(...args),
+  clearTimeout: (timer) => clearTimeout(timer),
+}
 
 /**
  * Validates the public getter options once, reading the timeout property a single time.
@@ -218,6 +223,9 @@ module.exports = class ClientTelemetry {
         )
         if (!candidate) {
           this.state = 'DORMANT'
+          // No connected broker is not an answer: wait for one, and call it unsupported only when a
+          // connected broker lacks the APIs.
+          if (!candidates.length) return null
           this.unsupported = true
           this.metrics.pauseObservation()
           this.settleWaiters('unsupported')
@@ -366,6 +374,7 @@ module.exports = class ClientTelemetry {
     return (
       this.owns(op) &&
       this.transportRevision === op.transport &&
+      !op.expired &&
       this.clock.now() < op.deadline &&
       (!op.subscription || this.subscription === op.subscription)
     )

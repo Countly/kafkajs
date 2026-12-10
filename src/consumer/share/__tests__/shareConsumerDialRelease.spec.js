@@ -284,7 +284,9 @@ class InitialDialRig extends DialRig {
           ],
         },
       },
-      kafka: { connectionTimeout: 10000 },
+      // One seed: the bootstrap rotates over the seeds across lifecycles, and a replacement run's
+      // bootstrap dial to the held node would wait on a timer that fake time never reaches.
+      kafka: { connectionTimeout: 10000, brokers: ['node0:9092'] },
       share: { maxPollInterval: 1000 },
     })
     this.runs = []
@@ -294,18 +296,18 @@ class InitialDialRig extends DialRig {
       runs.push(this)
       return start.call(this)
     })
-    const find = Cluster.prototype.findGroupCoordinator
+    const resolve = Cluster.prototype.resolveCoordinator
     let held = false
-    jest.spyOn(Cluster.prototype, 'findGroupCoordinator').mockImplementation(async function (
+    jest.spyOn(Cluster.prototype, 'resolveCoordinator').mockImplementation(async function (
       ...args
     ) {
-      const coordinator = await find.apply(this, args)
+      const binding = await resolve.apply(this, args)
       if (!held) {
         await this.findBroker({ nodeId: 1 })
         h.cluster.blackhole(1)
         held = true
       }
-      return coordinator
+      return binding
     })
   }
 

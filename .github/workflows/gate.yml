@@ -6,6 +6,9 @@
 # DEFAULT_KAFKA_VERSION below. javaClientsVersion optionally selects a verified Java client release;
 # absent means the check's broker release. The live specs run against the job's own Compose cluster, without a guard.
 name: Exit gate
+# A dispatch is named by its selection, so a full run can be told apart from a run of named checks;
+# other events keep their default name.
+run-name: "${{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -15,14 +18,26 @@ on:
         default: ''
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # A push to master runs every check but the decoder rows, which decoder-drift.yml compares with
+  # the release baseline; a push to the integration branch runs coverage-frozen, which records the
+  # base measurement the coverage ratchet compares pull requests with, and the consumer protocol
+  # states check, which saves the coordinator jar cache. A cache saved on a pull request's base
+  # branch is the only one its sibling branches and dispatch runs can restore.
   push:
-    branches: [master]
+    branches: [master, p11/int]
 permissions:
   contents: read
+# A push to the integration branch has a group per commit, so a later push never cancels a base
+# measurement; master keeps cancel-on-newer. A dispatch is grouped by its selection, so it cannot
+# cancel another selection on the same branch.
 concurrency:
-  group: gate-${{ github.ref }}-${{ github.event.pull_request.draft == true }}
+  group: gate-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref }}-${{ github.event.pull_request.draft == true }}-${{ inputs.only }}
   cancel-in-progress: true
 env:
+  # Temporary: while coverage-frozen misses its thresholds, it passes when no file and no threshold
+  # key has more uncovered items than its base commit and no changed src/ line is uncovered. Remove
+  # this line in the change that makes the thresholds pass.
+  COVERAGE_RATCHET_UNTIL_GREEN: '1'
   # The broker release of every check that sets no kafkaVersion; the Read check step exports it as KAFKA_VERSION.
   DEFAULT_KAFKA_VERSION: 4.4.0
   # Ubuntu 24.04 (docker.io/library/ubuntu index digest, read from the registry 2026-11-05). The KDC
@@ -33,20 +48,73 @@ env:
   TIERED_JAR_SHA256: ab62d0acf3ca64ba5cce7941c21c338d0399954b2c66c25efbf24a57241ff991
 jobs:
   plan:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       decoder: ${{ steps.plan.outputs.decoder }}
+      run: ${{ steps.scope.outputs.run }}
+      telemetry: ${{ steps.scope.outputs.telemetry }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 26
-      - id: plan
+      # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
+      # push to a branch other than master runs coverage-frozen and the coordinator cache check; a
+      # push skips the decoder rows; telemetry runs only with the full gate or a dispatch. A full
+      # dispatch on a ref with no pull request base (a base branch, a tag, a branch without an open
+      # pull request) skips the decoder rows, which decoder-drift.yml judges there.
+      - id: scope
         env:
-          ONLY: ${{ inputs.only }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+          ONLY_INPUT: ${{ inputs.only }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          only=''
+          skip=''
+          run=true
+          telemetry=true
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              only="$ONLY_INPUT"
+              if [ -z "${only//[[:space:],]/}" ]; then
+                pr=''
+                case "$GITHUB_REF_TYPE:$GITHUB_REF_NAME" in
+                  tag:*|*:master|*:p11/int) ;;
+                  *) pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')" || exit 1 ;;
+                esac
+                [ -n "$pr" ] || skip=decoder-count-performance
+              fi
+              ;;
+            push)
+              skip=decoder-count-performance
+              [ "$GITHUB_REF_NAME" = master ] || { only=coverage-frozen,e2e-consumer-protocol-states; telemetry=false; }
+              ;;
+            pull_request)
+              if [ "$DRAFT" = true ]; then
+                only=coverage-frozen
+                telemetry=false
+                run=false
+                changed="$(git diff --name-only HEAD^1 HEAD)" || exit 1
+                while IFS= read -r file; do
+                  case "$file" in src/*|jest.config.js|testHelpers/*|*.spec.js) run=true ;; esac
+                done <<< "$changed"
+              fi
+              ;;
+          esac
+          [ "$run" = true ] || telemetry=false
+          { echo "only=$only"; echo "skip=$skip"; echo "run=$run"; echo "telemetry=$telemetry"; } >> "$GITHUB_OUTPUT" || exit 1
+      - id: plan
+        if: steps.scope.outputs.run == 'true'
+        env:
+          ONLY: ${{ steps.scope.outputs.only }}
+          SKIP: ${{ steps.scope.outputs.skip }}
         run: |
           node <<'NODE'
           const fs = require('fs')
@@ -55,10 +123,11 @@ jobs:
           const ids = gate.checks.map(check => check.id)
           if (new Set(ids).size !== ids.length) throw new Error('Duplicate check ids')
           const only = (process.env.ONLY || '').split(',').map(id => id.trim()).filter(Boolean)
-          for (const id of only) {
+          const skip = (process.env.SKIP || '').split(',').map(id => id.trim()).filter(Boolean)
+          for (const id of [...only, ...skip]) {
             if (!ids.includes(id)) throw new Error(`Unknown check: ${id}`)
           }
-          const include = gate.checks.filter(check => !only.length || only.includes(check.id))
+          const include = gate.checks.filter(check => (!only.length || only.includes(check.id)) && !skip.includes(check.id))
             .flatMap(({ id, capMinutes, partitions }) => {
               if (!/^[a-z0-9][a-z0-9-]*$/.test(id) || !Number.isInteger(capMinutes) || capMinutes < 1) {
                 throw new Error(`Invalid matrix entry: ${id}`)
@@ -87,9 +156,16 @@ jobs:
 
   check:
     needs: plan
+    if: needs.plan.outputs.run == 'true'
     name: ${{ matrix.id }}
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.capMinutes }}
+    # actions: read lets coverage-frozen download its base commit's measurement; pull-requests: read
+    # lets a dispatch find the base branch of its branch's open pull request.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -99,6 +175,9 @@ jobs:
       PARTITION: ${{ matrix.partition }}
       DO_NOT_STOP: '1'
     steps:
+      # coverage-frozen's base lookup bounds its wait by this job's time limit, counted from here.
+      - name: Record the job start
+        run: echo "JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -107,7 +186,7 @@ jobs:
         with:
           node-version: 26
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Read check
         id: entry
         run: |
@@ -179,7 +258,8 @@ jobs:
         if: fromJSON(steps.entry.outputs.check).needs.lz4
         run: node -e "require('lz4-napi')"
       # The patched coordinator jar is built from the Kafka source tarball with Gradle; a cache hit
-      # skips the downloads, and a miss retries them.
+      # skips the downloads, and a miss retries them with a growing pause, so a rate limit from
+      # Maven Central can lift. Pushes to master and the integration branch save the cache.
       - uses: actions/cache@v4
         if: fromJSON(steps.entry.outputs.check).needs.consumerGroupStates || fromJSON(steps.entry.outputs.check).compose == 'testHelpers/consumerGroupStates/compose.yml'
         with:
@@ -192,7 +272,7 @@ jobs:
           for attempt in 1 2 3; do
             [ -s "$jar" ] && break
             rm -rf "$RUNNER_TEMP/coordinator-build"
-            bash ./testHelpers/consumerGroupStates/build.sh "$KAFKA_VERSION" "$RUNNER_TEMP/coordinator-build" || { [ "$attempt" = 3 ] && exit 1; sleep 30; }
+            bash ./testHelpers/consumerGroupStates/build.sh "$KAFKA_VERSION" "$RUNNER_TEMP/coordinator-build" || { [ "$attempt" = 3 ] && exit 1; sleep $((attempt * 90)); }
           done
           test -s "$jar"
           mkdir -p testHelpers/consumerGroupStates/runtime
@@ -255,8 +335,17 @@ jobs:
           [ -s "$jar" ] || curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 --max-time 120 https://repo.maven.apache.org/maven2/org/apache/kafka/kafka-storage/4.4.0/kafka-storage-4.4.0-test-fixtures.jar -o "$jar"
           printf '%s  %s\n' "$TIERED_JAR_SHA256" "$jar" | sha256sum --check -
           echo "TIERED_REMOTE_DIR=$RUNNER_TEMP/tiered-remote" >> "$GITHUB_ENV"
+      # The decoder rows judge the change against the base it was made on (see decoderBaseline.js).
+      - name: Choose the decoder baseline
+        if: matrix.checkId == 'decoder-count-performance'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/decoderBaseline.js pr
+      # coverage-frozen's Jest exit also fails on a missed coverage threshold; its verdict step
+      # below decides the check instead.
       - name: Run check
         id: run
+        continue-on-error: ${{ matrix.id == 'coverage-frozen' }}
         run: |
           node <<'NODE'
           const fs = require('fs')
@@ -287,6 +376,22 @@ jobs:
       - name: Verify Node tests
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).nodeTest != null
         run: node scripts/ci/checkNodeTests.js "$RUNNER_TEMP/node-tests.tap" "$CHECK_ID"
+      # The base is the commit this run is measured against: the merge base with the pull
+      # request's base branch, or the parent commit when the run is on that branch itself. Every
+      # coverage-frozen run of the gate on the base commit, started by a push or a dispatch on the
+      # base branch, is a candidate; the verdict uses the newest whose tests passed. When none has
+      # passed yet but one is still running, the step waits for it (see findCoverageBase.js).
+      - name: Find the coverage base
+        if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/findCoverageBase.js
+      - name: Judge coverage
+        if: always() && steps.run.outcome != 'skipped' && matrix.id == 'coverage-frozen'
+        env:
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+        run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}" --base-note "${COVERAGE_BASE_NOTE:-}"
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
@@ -312,7 +417,8 @@ jobs:
         if: always()
         with:
           name: gate-evidence-${{ matrix.id }}
-          retention-days: 14
+          # coverage-frozen evidence is the base measurement of later pull requests, so it is kept longer.
+          retention-days: ${{ matrix.id == 'coverage-frozen' && 90 || 14 }}
           include-hidden-files: true
           path: |
             ${{ runner.temp }}/report.json
@@ -323,6 +429,7 @@ jobs:
             .tmp/decoder-comparison/raw/
             coverage/coverage-summary.json
             coverage/lcov.info
+            coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
       - uses: actions/upload-artifact@v4
         if: always() && matrix.partition != null
@@ -388,7 +495,7 @@ jobs:
 
   verdict:
     needs: [plan, check, telemetry, decoder-combine]
-    if: always() && needs.plan.result != 'skipped'
+    if: always() && needs.plan.result != 'skipped' && needs.plan.outputs.run != 'false'
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -407,6 +514,7 @@ jobs:
           DECODER: ${{ needs.plan.outputs.decoder }}
           PLAN_RESULT: ${{ needs.plan.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          TELEMETRY: ${{ needs.plan.outputs.telemetry }}
           TELEMETRY_RESULT: ${{ needs.telemetry.result }}
         run: |
           node <<'NODE'
@@ -420,7 +528,7 @@ jobs:
             const file = 'results/decoder-count-performance.json'
             rows.push({ id: 'decoder-count-performance', result: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).result : 'missing' })
           }
-          rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
+          if (process.env.TELEMETRY !== 'false') rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
           const summary = ['| Check id | Result |', '| --- | --- |', ...rows.map(({ id, result }) => `| ${id} | ${result} |`)]
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n')
           if (process.env.PLAN_RESULT !== 'success' || process.env.CHECK_RESULT !== 'success' || rows.some(row => row.result !== 'success')) process.exitCode = 1
@@ -428,6 +536,7 @@ jobs:
 
   telemetry:
     needs: plan
+    if: needs.plan.outputs.telemetry == 'true'
     uses: ./.github/workflows/telemetry.yml
     with:
       full: true

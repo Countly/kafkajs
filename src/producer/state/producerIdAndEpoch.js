@@ -23,6 +23,14 @@ const CLUSTER_AUTHORIZATION_MESSAGE =
 const IDEMPOTENT_REMEDY = ', or create the producer with idempotent: false'
 
 /**
+ * What an InitProducerId goes to: a broker, or a transaction coordinator that writes the request
+ * only while its binding is current.
+ * @typedef {object} InitProducerIdTarget
+ * @property {(apiKey: number, versions: object) => number} negotiatedVersion
+ * @property {(request: object) => Promise<{ producerId: string, producerEpoch: number }>} initProducerId
+ */
+
+/**
  * The producer's identity - its producer id and epoch - and the four ways it changes:
  *
  * - `initialize()` acquires a fresh pair: InitProducerId with -1/-1.
@@ -63,8 +71,8 @@ class ProducerIdAndEpoch {
    *   belongs to has a transactional id, though this identity may send none: such a producer is
    *   idempotent by necessity, so a refusal is not answered with `idempotent: false`
    * @param {number} options.transactionTimeout sent as InitProducerId's TransactionTimeoutMs
-   * @param {(generation?: import('../generation')) => Promise<import('../../../types').Broker>} options.findBroker
-   *   the broker every InitProducerId goes to - the transaction coordinator, or any broker for an
+   * @param {(generation?: import('../generation')) => Promise<InitProducerIdTarget>} options.findBroker
+   *   what every InitProducerId goes to - the transaction coordinator, or any broker for an
    *   idempotent-only producer - asked again for every request, with the producer lifecycle the
    *   call captured
    * @param {() => void} options.onReset restarts every partition's sequences
@@ -263,7 +271,7 @@ class ProducerIdAndEpoch {
    * Sends one InitProducerId. CLUSTER_AUTHORIZATION_FAILED (31) becomes a configuration error
    * naming the ACL to grant - and, for a producer without a transactional id, the option that turns
    * idempotence off - its `cause` the broker's error; every other error is rethrown as is.
-   * @param {import('../../../types').Broker} broker
+   * @param {InitProducerIdTarget} broker
    * @param {{ producerId: string|number, producerEpoch: number }} pair
    * @param {import('../generation')} [generation] its `guard` refuses the write once it closed
    * @returns {Promise<{ producerId: string, producerEpoch: number }>}

@@ -7,7 +7,14 @@ const Encoder = require('../../../protocol/encoder')
 const shareFetch = require('../../../../testHelpers/wire/shareFetchV2')
 const shareHeartbeat = require('../../../../testHelpers/wire/shareGroupHeartbeatV1')
 const expected = require('../../../../testHelpers/wire/expected')
-const { A, B, acquired, fetchAnswer, part } = require('../../../../testHelpers/shareHarness')
+const {
+  A,
+  B,
+  acquired,
+  ackAnswer,
+  fetchAnswer,
+  part,
+} = require('../../../../testHelpers/shareHarness')
 const {
   acknowledgeTypesByOffset,
   assignedPartitions,
@@ -647,5 +654,142 @@ describe('Share Kafka 4.4 forget evidence', () => {
         )
       ).toThrow()
     }
+  })
+})
+
+describe('Share Kafka 4.4 decompression budget evidence', () => {
+  const {
+    assertScenario,
+    verifyShareKafka44,
+  } = require('../../../../scripts/evidence/shareKafka44')
+  const acknowledge = require('../../../../testHelpers/wire/shareAcknowledgeV2')
+  const shareFetchRequest = require('../../../protocol/requests/shareFetch/v2/request')
+  const shareAcknowledgeRequest = require('../../../protocol/requests/shareAcknowledge/v2/request')
+  const accept = (first, last) => ({
+    firstOffset: String(first),
+    lastOffset: String(last),
+    acknowledgeTypes: [1],
+  })
+  const release = (first, last) => ({ ...accept(first, last), acknowledgeTypes: [2] })
+
+  /**
+   * @param {number} apiKey 78 for ShareFetch, 79 for ShareAcknowledge.
+   * @param {string} label The member that sent it.
+   * @param {number} epoch Its share session epoch; -1 closes the session.
+   * @param {object[]} batches The acknowledgements it carries.
+   * @param {object[]} [rows] Partition answers of a ShareFetch answer.
+   * @returns {Promise<object>} One archived exchange.
+   */
+  const exchange = async (apiKey, label, epoch, batches, rows = [part({ partition: 0 })]) => {
+    const fields = {
+      groupId: 'group',
+      memberId: A,
+      shareSessionEpoch: epoch,
+      topics: [
+        { topicId: A, partitions: [{ partitionIndex: 0, acknowledgementBatches: batches }] },
+      ],
+    }
+    const encoded =
+      apiKey === 78
+        ? shareFetchRequest({ ...fields, forgottenTopicsData: [] })
+        : shareAcknowledgeRequest(fields)
+    return {
+      apiKey,
+      label,
+      requestHex: (await encoded.encode()).buffer.toString('hex'),
+      responseHex: (apiKey === 78
+        ? shareFetch.buildResponse(fetchAnswer(rows))
+        : acknowledge.buildResponse(ackAnswer([{ partition: 0 }]))
+      ).toString('hex'),
+    }
+  }
+
+  const proof = {
+    topicId: A,
+    budget: 100,
+    records: 6,
+    collected: 2,
+    uncollected: 0,
+    maxRetained: 60,
+    first: [0, 1, 2, 3, 4].map((offset) => ({ offset: String(offset), deliveryCount: 1 })),
+    second: [{ offset: '5', deliveryCount: 2 }],
+    released: ['5'],
+    crashes: [],
+  }
+
+  /** @returns {Promise<object[]>} A stopped member that accepted 0 to 4 and released 5, then a second member that gets 5 again. */
+  const wire = async () => [
+    await exchange(78, 'member', 0, [], [part({ partition: 0, acquire: [acquired(0, 5)] })]),
+    await exchange(78, 'member', 1, [accept(0, 3)]),
+    await exchange(79, 'member', -1, [accept(4, 4), release(5, 5)]),
+    await exchange(78, 'second', 0, [], [part({ partition: 0, acquire: [acquired(5, 5, 2)] })]),
+  ]
+
+  test('accepts a release only in the final acknowledgement, matching the second member count-2 set', async () => {
+    const frames = await wire()
+    expect(() => assertScenario('share-budget', proof, frames)).not.toThrow()
+  })
+
+  test('rejects a release outside the final acknowledgement', async () => {
+    const frames = await wire()
+    frames[1] = await exchange(78, 'member', 1, [accept(0, 2), release(3, 3)])
+    expect(() => assertScenario('share-budget', proof, frames)).toThrow(
+      'a release or reject left outside the final acknowledgement'
+    )
+  })
+
+  test('rejects a released set that is not the second member count-2 set', async () => {
+    const frames = await wire()
+    frames[3] = await exchange(
+      78,
+      'second',
+      0,
+      [],
+      [part({ partition: 0, acquire: [acquired(5, 5)] })]
+    )
+    expect(() => assertScenario('share-budget', proof, frames)).toThrow()
+  })
+
+  test('rejects a final acknowledgement the broker did not confirm', async () => {
+    const frames = await wire()
+    frames[2] = {
+      ...frames[2],
+      responseHex: acknowledge.buildResponse({ errorCode: 30 }).toString('hex'),
+    }
+    expect(() => assertScenario('share-budget', proof, frames)).toThrow(
+      'the stopped member released nothing'
+    )
+  })
+
+  test('rejects a decoded part that was still held', async () => {
+    const frames = await wire()
+    expect(() => assertScenario('share-budget', { ...proof, uncollected: 1 }, frames)).toThrow(
+      'a decoded part was still held'
+    )
+  })
+
+  test('requires the archived case and its cleanup like every share scenario', async () => {
+    const rows = [
+      {
+        case: 'share-budget',
+        scenario: 'share-budget',
+        event: 'observations',
+        proof,
+        wire: await wire(),
+        wireVersions: { 78: 2 },
+        features: { finalizedFeatures: { 'share.version': { maxVersionLevel: 2 } } },
+      },
+      {
+        case: 'share-budget',
+        scenario: 'share-budget',
+        event: 'case-complete',
+        status: 'passed',
+        groups: ['group'],
+        topics: ['source'],
+        cleanup: { groupsAbsent: true, topicsAbsent: true, adminDisconnected: true },
+      },
+    ]
+    expect(verifyShareKafka44('share-budget', rows)).toEqual([])
+    expect(verifyShareKafka44('share-budget', rows.slice(0, 1))).not.toEqual([])
   })
 })

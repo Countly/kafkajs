@@ -1,3 +1,23 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Ported from Apache Kafka's AbstractStickyAssignor (see NOTICE and LICENSE-APACHE-2.0).
+ * Modified: rewritten in JavaScript, with a reproducible member order where the Java
+ * original depends on hash order.
+ */
 const { compareMembers } = require('../memberInfo')
 const dictionary = require('../../../utils/dictionary')
 
@@ -118,14 +138,28 @@ class MembersByLoad {
  * and at the same generation neither does - a stale zombie would otherwise win a claim purely by
  * iteration order.
  *
+ * A claim on a partition the group has no metadata for is ignored: a topic recreated with fewer
+ * partitions leaves members claiming partitions that no longer exist.
+ *
+ * Java keeps a partition marked as doubly claimed even after a newer generation claims it, so a
+ * stale tie still stops the newest claimant keeping it, and it marks a partition one member lists
+ * twice as doubly claimed too. With `tiesYieldToNewerClaims` a newer claim clears the mark and a
+ * member repeating its own claim changes nothing, so only a tie between two members at the
+ * highest generation remains, in any member order.
+ *
  * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java
  * @param {object} input
  * @param {StickyMember[]} input.members already in member-info order
- * @param {Set<string>} input.allTopics topics the group has metadata for
+ * @param {{[topic: string]: number[]}} input.partitionsPerTopic every partition the group has
+ *   metadata for
+ * @param {boolean} [input.tiesYieldToNewerClaims=false]
  * @returns {{ subscriptionsEqual: boolean, owned: Map<string, Set<string>>,
  *   doublyClaimed: Set<string>, maxGeneration: number }}
  */
-const resolveOwnership = ({ members, allTopics }) => {
+const resolveOwnership = ({ members, partitionsPerTopic, tiesYieldToNewerClaims = false }) => {
+  const existing = new Map(
+    Object.keys(partitionsPerTopic).map((topic) => [topic, new Set(partitionsPerTopic[topic])])
+  )
   const owned = new Map()
   const doublyClaimed = new Set()
   const owner = new Map()
@@ -155,17 +189,26 @@ const resolveOwnership = ({ members, allTopics }) => {
     owned.set(memberId, mine)
 
     for (const { topic, partitions } of member.ownedPartitions) {
-      if (!allTopics.has(topic)) {
+      const current = existing.get(topic)
+      if (current === undefined) {
         continue
       }
 
       for (const partition of partitions) {
+        if (!current.has(partition)) {
+          continue
+        }
+
         const key = keyOf(topic, partition)
         const other = owner.get(key)
 
         if (other === undefined) {
           mine.add(key)
           owner.set(key, memberId)
+          continue
+        }
+
+        if (tiesYieldToNewerClaims && other === memberId) {
           continue
         }
 
@@ -179,6 +222,7 @@ const resolveOwnership = ({ members, allTopics }) => {
           mine.add(key)
           owned.get(other).delete(key)
           owner.set(key, memberId)
+          if (tiesYieldToNewerClaims) doublyClaimed.delete(key)
         }
       }
     }
@@ -947,14 +991,14 @@ class PartitionMovements {
  * @param {{[topic: string]: number[]}} input.partitionsPerTopic every partition of every topic
  *   any member subscribes to
  * @param {StickyMember[]} input.members
- * @param {Set<string>} [input.contested] filled with the flat keys of the partitions two members
- *   of the same generation both claimed. They belong to nobody: the cooperative caller withholds
- *   them for a round, the eager one has no use for them and passes nothing.
+ * @param {boolean} [input.tiesYieldToNewerClaims=false] a newer claim ends an older tie and a
+ *   member's repeated claim is one claim, so the newest claimant can keep the partition; the eager
+ *   assigner keeps Java's behaviour
  * @returns {Map<string, {[topic: string]: number[]}>} one entry per member, including members
  *   that end up with nothing
  * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java
  */
-const assignSticky = ({ partitionsPerTopic, members, contested }) => {
+const assignSticky = ({ partitionsPerTopic, members, tiesYieldToNewerClaims = false }) => {
   const ordered = [...members].sort(compareMembers)
   const subscribed = new Set(ordered.flatMap(({ topics }) => topics))
   const partitions = dictionary()
@@ -970,14 +1014,9 @@ const assignSticky = ({ partitionsPerTopic, members, contested }) => {
 
   const { subscriptionsEqual, owned, doublyClaimed, maxGeneration } = resolveOwnership({
     members: ordered,
-    allTopics: new Set(Object.keys(partitions)),
+    partitionsPerTopic: partitions,
+    tiesYieldToNewerClaims,
   })
-
-  if (contested) {
-    for (const key of doublyClaimed) {
-      contested.add(key)
-    }
-  }
 
   const assigned = subscriptionsEqual
     ? new ConstrainedAssignmentBuilder({

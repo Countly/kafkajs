@@ -1,6 +1,5 @@
-const v8 = require('v8')
-const vm = require('vm')
 const createProducer = require('../index')
+const { exposedGc } = require('../../../testHelpers/exposedGc')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const { newLogger } = require('testHelpers')
 
@@ -21,8 +20,7 @@ const sendRecord = async (producer, index) => {
 
 describe('Producer > the idempotent send path does not keep settled batches', () => {
   it('lets the records of acknowledged sends be collected while the producer lives on', async () => {
-    v8.setFlagsFromString('--expose-gc')
-    const gc = vm.runInNewContext('gc')
+    const gc = exposedGc()
     const cluster = createFakeCluster()
     const producer = createProducer({ cluster, logger: newLogger() })
     await producer.connect()

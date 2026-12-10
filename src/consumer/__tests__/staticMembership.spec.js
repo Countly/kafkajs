@@ -4,6 +4,7 @@ const Runner = require('../runner')
 const Broker = require('../../broker')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 
 const GROUP_INSTANCE_ID = 'static-1'
@@ -34,7 +35,7 @@ describe('Consumer > static membership (KIP-345)', () => {
       topics: ['t'],
       topicConfigurations: {},
       retry: { retries: 0 },
-      cluster: {
+      cluster: withCoordinatorLeases({
         findGroupCoordinator: jest.fn(async () => coordinator),
         refreshMetadata: jest.fn(async () => {}),
         refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -43,14 +44,14 @@ describe('Consumer > static membership (KIP-345)', () => {
         getNodeIds: () => [],
         findTopicPartitionMetadata: () => [],
         committedOffsets: () => ({}),
-      },
+      }),
       groupId: 'g',
       groupInstanceId: GROUP_INSTANCE_ID,
       assigners: [
         {
           name: 'a',
           protocol: () => ({ name: 'a', metadata: Buffer.alloc(0) }),
-          assign: async () => ({}),
+          assign: async () => [],
         },
       ],
       instrumentationEmitter: new InstrumentationEventEmitter(),
@@ -140,7 +141,7 @@ describe('Consumer > static membership (KIP-345)', () => {
         topics: ['t'],
         topicConfigurations: {},
         retry: { retries: 0 },
-        cluster: {
+        cluster: withCoordinatorLeases({
           findGroupCoordinator: jest.fn(async () => {}),
           refreshMetadata: jest.fn(async () => {}),
           refreshMetadataIfNecessary: jest.fn(async () => {}),
@@ -149,7 +150,7 @@ describe('Consumer > static membership (KIP-345)', () => {
           getNodeIds: () => [],
           findTopicPartitionMetadata: () => [],
           committedOffsets: () => ({}),
-        },
+        }),
         groupId: 'g',
         groupInstanceId,
         assigners: [],

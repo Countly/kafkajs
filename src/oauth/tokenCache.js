@@ -1,4 +1,5 @@
 const { KafkaJSInvalidConfigurationError, KafkaJSSASLAuthenticationError } = require('../errors')
+const { readExtensions, validateExtensions } = require('../protocol/sasl/oauthBearer/extensions')
 
 /** The longest delay a Node timer accepts, and the upper bound of every integral option. */
 const MAX_INTEGER = 2147483647
@@ -25,8 +26,13 @@ const STAGES = {
   key: 'the signing key file could not be loaded',
 }
 
-/** Errors this module built, so a supplier's error of the same class is never trusted. */
-const trusted = new WeakSet()
+/**
+ * Errors this module built, each with the diagnostic text it minted, so a supplier's error of the
+ * same class is never trusted and an error's own `message`, which a wrapper can rewrite, is never
+ * read back.
+ * @type {WeakMap<object, string>}
+ */
+const minted = new WeakMap()
 /** Built errors that end an acquisition at once instead of being retried. */
 const terminal = new WeakSet()
 
@@ -86,15 +92,18 @@ const integer = (value, name, min) => {
 /**
  * @param {*} input the `extensions` option
  * @returns {Record<string, string>|undefined} a plain copy of its own string entries
- * @throws {KafkaJSInvalidConfigurationError} unless a record of nonempty keys and string values,
- *   neither holding NUL
+ * @throws {KafkaJSInvalidConfigurationError} unless a record the login would accept: the reserved
+ *   key `auth` is refused, keys match `[A-Za-z]+` and values `[\x21-\x7E \t\r\n]+`. Neither the key
+ *   nor the value is named.
  */
 const extensionsOf = (input) => {
   if (input === undefined) return undefined
   if (!isRecord(input)) invalid('extensions')
-  return Object.fromEntries(
-    Object.keys(input).map((key) => [text(key, 'extensions'), text(input[key], 'extensions', true)])
-  )
+  try {
+    return validateExtensions(readExtensions(input))
+  } catch {
+    return invalid('extensions')
+  }
 }
 
 /**
@@ -158,8 +167,9 @@ const optionsOf = (input) => {
 }
 
 /**
- * Builds a helper error from local text only: an endpoint's origin and path, a numeric status and
- * an allowlisted OAuth error code at most. No caller data, body, credential or cause enters it.
+ * Builds a helper error from local text only: an endpoint's origin, a numeric status and an
+ * allowlisted OAuth error code at most. No caller data, path, query, body, credential or cause
+ * enters it. The diagnostic is recorded privately at mint time; see {@link helperOutcome}.
  * @param {keyof typeof STAGES} stage where the retrieval failed
  * @param {{ endpoint?: string, status?: number, error?: string }} [context] safe details
  * @param {boolean} [final=false] whether the acquisition ends at once rather than retrying
@@ -170,12 +180,24 @@ const failure = (stage, context = {}, final = false) => {
     .filter((name) => context[name] !== undefined)
     .map((name) => `${name}=${context[name]}`)
   const suffix = details.length ? ` (${details.join(' ')})` : ''
-  const error = new KafkaJSSASLAuthenticationError(
-    `SASL OAUTHBEARER helper: ${stage}: ${STAGES[stage]}${suffix}`
-  )
-  trusted.add(error)
+  const diagnostic = `${stage}: ${STAGES[stage]}${suffix}`
+  const error = new KafkaJSSASLAuthenticationError(`SASL OAUTHBEARER helper: ${diagnostic}`)
+  minted.set(error, diagnostic)
   if (final) terminal.add(error)
   return error
+}
+
+/**
+ * Reads what this module recorded about an error by identity alone, running no property accessor
+ * or Proxy trap, and never the error's own `message`.
+ * @param {*} error anything a provider rejected with
+ * @returns {{ final: boolean, text: string }|undefined} for an error this module built: whether it
+ *   is a failure retrying cannot cure, and the diagnostic text recorded when it was minted;
+ *   `undefined` when this module did not build it
+ */
+const helperOutcome = (error) => {
+  const text = minted.get(error)
+  return text === undefined ? undefined : { final: terminal.has(error), text }
 }
 
 /**
@@ -184,7 +206,7 @@ const failure = (stage, context = {}, final = false) => {
  * @param {object} [context] safe details for that report
  * @returns {KafkaJSSASLAuthenticationError} the error itself when built here, else a new one
  */
-const safe = (error, stage, context) => (trusted.has(error) ? error : failure(stage, context))
+const safe = (error, stage, context) => (minted.has(error) ? error : failure(stage, context))
 
 /**
  * @param {import('fs').BigIntStats} stat
@@ -356,7 +378,7 @@ class TokenCache {
    * @throws {KafkaJSSASLAuthenticationError} (as a rejection) when closed or the retrieval fails
    */
   get() {
-    if (this.closed) return Promise.reject(failure('closed'))
+    if (this.closed) return Promise.reject(failure('closed', {}, true))
     if (!this.revalidate && this.usable()) return Promise.resolve(this.response(this.token))
     const flight = this.flight || this.start(false)
     return flight.promise.then((record) => this.response(record))
@@ -372,7 +394,7 @@ class TokenCache {
     this.closed = true
     this.token = null
     clearTimeout(this.timer)
-    this.flight?.stop(failure('closed'))
+    this.flight?.stop(failure('closed', {}, true))
   }
 
   /** @returns {boolean} whether a token is kept and not yet `clockSkew` from its expiry */
@@ -448,7 +470,9 @@ class TokenCache {
 
   /**
    * Records a source's result. A JWT that has already expired is refused; a token whose lifetime
-   * is missing, zero or inside `clockSkew` is returned without being kept.
+   * is missing, zero or inside `clockSkew` is returned without being kept. The cache's own record,
+   * handed back by a source, is kept as it is only while it is still usable; otherwise it is
+   * checked again like a new result.
    * @param {TokenResult} result
    * @returns {TokenRecord}
    * @throws {KafkaJSSASLAuthenticationError} when the result has no token or has expired
@@ -457,7 +481,7 @@ class TokenCache {
     if (!isRecord(result) || typeof result.value !== 'string' || result.value === '') {
       throw failure('token', {}, true)
     }
-    if (result === this.token) return result
+    if (result === this.token && this.usable()) return result
     const now = Date.now()
     const claimed = expiryOf(result.value)
     if (claimed <= now) throw failure('expired', {}, true)
@@ -548,6 +572,7 @@ module.exports = {
   integer,
   optionsOf,
   failure,
+  helperOutcome,
   safe,
   fileVersion,
   providerOf,

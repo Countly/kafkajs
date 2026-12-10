@@ -72,22 +72,9 @@ describe('Manual consumer construction and local protocol', () => {
       jest.useRealTimers()
     }
   })
-  test('keeps no-group offset discovery entirely local', async () => {
-    const { protocol, cluster } = create()
-    await expect(protocol.liveCoordinator()).rejects.toThrow(
-      'Consumer groupId must be a non-empty string.'
-    )
-    expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
-  })
-  test('installs the discovered coordinator and reuses it while connected', async () => {
-    const { protocol, cluster } = create('offset-group')
-    const coordinator = { isConnected: () => true }
-    cluster.findGroupCoordinator.mockResolvedValue(coordinator)
-    expect(await protocol.liveCoordinator()).toBe(coordinator)
-    expect(await protocol.liveCoordinator()).toBe(coordinator)
-    expect(protocol.coordinator).toBe(coordinator)
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledWith({ groupId: 'offset-group' })
+  test('keeps a no-group consumer without a coordinator lookup', () => {
+    const { protocol } = create()
+    expect(protocol.coordinatorLookup).toBeNull()
   })
   test('answers the membership queries as a local, leaderless eager protocol', () => {
     const { protocol } = create('offset-group')
@@ -110,19 +97,15 @@ describe('Manual consumer construction and local protocol', () => {
     await expect(protocol.connect()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
     await expect(protocol.heartbeat()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
   })
-  test('never installs a held coordinator after run retirement', async () => {
-    const { protocol, cluster, retire } = create('offset-group')
-    let answer
-    cluster.findGroupCoordinator.mockReturnValue(
-      new Promise((resolve) => {
-        answer = resolve
-      })
-    )
-    const pending = protocol.liveCoordinator()
-    retire()
-    answer({ isConnected: () => true })
-    await expect(pending).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
-    expect(protocol.coordinator).toBeNull()
+  test('reports no superseded result and drops ownership for a withdraw or a rejoin', () => {
+    const { protocol } = create('offset-group')
+    expect(protocol.isResultSuperseded()).toBe(false)
+    protocol.setOwned([{ topic: 'records', partitions: [0, 1] }])
+    protocol.withdrawOwned()
+    expect(protocol.owned()).toEqual([])
+    protocol.setOwned([{ topic: 'records', partitions: [0, 1] }])
+    protocol.clearOwnedForRejoin()
+    expect(protocol.owned()).toEqual([])
   })
   test('sorts and copies prototype-looking topics and partition arrays', async () => {
     const input = [

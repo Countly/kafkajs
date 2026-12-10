@@ -2,6 +2,8 @@ const { createGroupDescriptions } = require('../groupDescriptions')
 const createAdmin = require('..')
 const Metadata = require('../../protocol/requests/metadata')
 const { createErrorFromCode } = require('../../protocol/error')
+const { UNCHECKED_ROWS } = require('../../broker/privateOptions')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 
 describe('authorized operations', () => {
@@ -23,9 +25,10 @@ describe('authorized operations', () => {
           })),
         })),
       }))
-      const cluster = {
+      const cluster = withCoordinatorLeases({
+        refreshMetadata: jest.fn(async () => {}),
         findGroupCoordinator: jest.fn(async ({ groupId }) => targets[Number(groupId.slice(1)) % 2]),
-      }
+      })
       const ids = ['g0', 'g1', 'g2', 'g3', 'g4']
       const { groups } = await createGroupDescriptions({
         cluster,
@@ -42,7 +45,8 @@ describe('authorized operations', () => {
           expect.objectContaining({ includeAuthorizedOperations: requested })
         )
         expect(target.describeGroups).toHaveBeenCalledWith(
-          expect.objectContaining({ includeAuthorizedOperations: requested })
+          expect.objectContaining({ includeAuthorizedOperations: requested }),
+          { [UNCHECKED_ROWS]: true }
         )
       }
     }
@@ -71,7 +75,10 @@ describe('authorized operations', () => {
           })),
         })),
       }
-      const cluster = { findGroupCoordinator: jest.fn(async () => coordinator) }
+      const cluster = withCoordinatorLeases({
+        refreshMetadata: jest.fn(async () => {}),
+        findGroupCoordinator: jest.fn(async () => coordinator),
+      })
       const descriptions = createGroupDescriptions({ cluster, logger })
       const ids = masks.map((_, index) => `g${index}`)
       const { groups } = await descriptions.describe(ids, {
@@ -89,7 +96,7 @@ describe('authorized operations', () => {
   })
 
   it.each([null, 1, 'true', {}])('rejects invalid flags %p before discovery', async (flag) => {
-    const cluster = { findGroupCoordinator: jest.fn(), metadata: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(), metadata: jest.fn() })
     await expect(
       createGroupDescriptions({ cluster, logger }).describe(['g'], {
         includeAuthorizedOperations: flag,
@@ -118,12 +125,13 @@ describe('authorized operations', () => {
         throw createErrorFromCode(16)
       }),
     }
-    const cluster = {
+    const cluster = withCoordinatorLeases({
+      refreshMetadata: jest.fn(async () => {}),
       findGroupCoordinator: jest
         .fn()
         .mockResolvedValueOnce(original)
         .mockResolvedValueOnce(replacement),
-    }
+    })
     const { groups } = await createGroupDescriptions({
       cluster,
       logger,
@@ -131,6 +139,7 @@ describe('authorized operations', () => {
     }).describe(['g'])
     expect(groups[0].groupId).toBe('g')
     expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
     expect(original.describeGroups).toHaveBeenCalledTimes(1)
     expect(replacement.describeGroups).toHaveBeenCalledTimes(1)
   })
@@ -190,7 +199,7 @@ describe('authorized operations', () => {
       retry: jest.fn(),
       register: jest.fn(() => () => {}),
     }
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     await expect(
       createGroupDescriptions({ cluster, logger }).describe(['g'], { operation })
     ).rejects.toBe(error)

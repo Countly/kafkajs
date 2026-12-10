@@ -3,24 +3,27 @@ const { createLogger, LEVELS } = require('../../loggers')
 const { createErrorFromCode } = require('../../protocol/error')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { attachResponseSource } = require('../../broker/failureSource')
+const { ADMIN_MUTATION } = require('../../broker/privateOptions')
 const {
   KafkaJSInvalidConfigurationError,
   KafkaJSInvariantViolation,
   KafkaJSNumberOfRetriesExceeded,
+  KafkaJSSASLAuthenticationError,
 } = require('../../errors')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
 /** Makes one isolated public admin. @returns {object} fixture @throws {Error} invalid dependencies. */
 const fixture = () => {
   const broker = {
     initProducerId: jest.fn(async () => ({ producerId: '9007199254740993', producerEpoch: 8 })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     addTargetTopic: jest.fn(async () => {}),
     refreshMetadata: jest.fn(async () => {}),
     findLeaderForPartitions: jest.fn((_topic, parts) => ({ 1: parts })),
     findBroker: jest.fn(async () => broker),
     findGroupCoordinator: jest.fn(async () => broker),
-  }
+  })
   const logger = createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} })
   return { broker, cluster, admin: createAdmin({ logger, cluster, retry }) }
 }
@@ -74,16 +77,19 @@ test.each([47, 52, 31])('abort code %i is typed and terminal', async (code) => {
   expect(f.broker.writeTxnMarkers).toHaveBeenCalledTimes(1)
 })
 
-test.each([6, 7])('abort code %i retries and refreshes only for a moved leader', async (code) => {
-  const f = fixture()
-  f.broker.writeTxnMarkers = jest
-    .fn()
-    .mockResolvedValueOnce(response(code))
-    .mockResolvedValueOnce(response())
-  await expect(f.admin.abortTransaction(options)).resolves.toBeUndefined()
-  expect(f.broker.writeTxnMarkers).toHaveBeenCalledTimes(2)
-  expect(f.cluster.refreshMetadata).toHaveBeenCalledTimes(code === 6 ? 2 : 1)
-})
+test.each([6, 7])(
+  'abort code %i returns the broker error without another send or refresh',
+  async (code) => {
+    const f = fixture()
+    f.broker.writeTxnMarkers = jest
+      .fn()
+      .mockResolvedValueOnce(response(code))
+      .mockResolvedValueOnce(response())
+    await expect(f.admin.abortTransaction(options)).rejects.toMatchObject({ code })
+    expect(f.broker.writeTxnMarkers).toHaveBeenCalledTimes(1)
+    expect(f.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
+  }
+)
 
 test.each([
   'producer',
@@ -110,34 +116,22 @@ test.each([
   await expect(f.admin.abortTransaction(options)).rejects.toBeInstanceOf(KafkaJSInvariantViolation)
 })
 
-test.each([14, 15, 16, 51])(
-  'fence retries code %i without resending a successful id',
-  async (code) => {
-    const f = fixture()
-    let pending = true
-    f.broker.initProducerId.mockImplementation(
-      async ({ transactionalId, transactionTimeout, ...rest }) => {
-        expect(transactionTimeout).toBe(60000)
-        expect(rest).toEqual({})
-        if (transactionalId === 'b' && pending) {
-          pending = false
-          throw reply(code)
-        }
-        return { producerId: '9007199254740993', producerEpoch: 8 }
-      }
-    )
-    const result = await f.admin.fenceProducers({ transactionalIds: ['a', 'b'] })
-    expect(result.map((x) => x.errorCode)).toEqual([0, 0])
-    expect(f.broker.initProducerId.mock.calls.map(([x]) => x.transactionalId)).toEqual([
-      'a',
-      'b',
-      'b',
-    ])
-    expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes([15, 16].includes(code) ? 3 : 2)
-  }
-)
+test.each([14, 15, 16, 51])('fence keeps code %i without resending either id', async (code) => {
+  const f = fixture()
+  f.broker.initProducerId.mockImplementation(async ({ transactionalId, transactionTimeout }) => {
+    expect(transactionTimeout).toBe(60000)
+    if (transactionalId === 'b') {
+      throw reply(code)
+    }
+    return { producerId: '9007199254740993', producerEpoch: 8 }
+  })
+  const result = await f.admin.fenceProducers({ transactionalIds: ['a', 'b'] })
+  expect(result.map((x) => x.errorCode)).toEqual([0, code])
+  expect(f.broker.initProducerId.mock.calls.map(([x]) => x.transactionalId)).toEqual(['a', 'b'])
+  expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+})
 
-test('exhausted fencing retains completed ids and the last broker error', async () => {
+test('fencing retains completed ids and the broker error', async () => {
   const f = fixture()
   f.broker.initProducerId.mockImplementation(async ({ transactionalId }) => {
     if (transactionalId === 'b') throw reply(51)
@@ -147,11 +141,7 @@ test('exhausted fencing retains completed ids and the last broker error', async 
   expect(result.map((x) => x.errorCode)).toEqual([0, 51])
   expect(result[1].error.code).toBe(51)
   expect(result[1].producerId).toBeNull()
-  expect(f.broker.initProducerId.mock.calls.map(([x]) => x.transactionalId)).toEqual([
-    'a',
-    'b',
-    'b',
-  ])
+  expect(f.broker.initProducerId.mock.calls.map(([x]) => x.transactionalId)).toEqual(['a', 'b'])
 })
 
 test.each(['coordinator lookup', 'InitProducerId call'])(
@@ -281,39 +271,56 @@ const apiVersionsRows = [
   { apiKey: apiKeys.SaslAuthenticate, minVersion: 0, maxVersion: 2 },
 ]
 
+/**
+ * Fences ids `a` and `b`, where `b`'s coordinator fails its connection setup as `answers` say.
+ * @param {object} answers see `renegotiatingCoordinator`
+ * @returns {Promise<{ result: object[], coordinator: object, f: object }>}
+ */
+const fenceWithFailedSetup = async (answers) => {
+  const coordinator = renegotiatingCoordinator(answers)
+  const f = fixture()
+  f.admin = createAdmin({
+    logger: createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} }),
+    cluster: f.cluster,
+    retry: { ...retry, retries: 0 },
+  })
+  f.cluster.findGroupCoordinator.mockImplementation(async ({ groupId }) =>
+    groupId === 'b' ? coordinator.broker : f.broker
+  )
+  const result = await f.admin.fenceProducers({ transactionalIds: ['a', 'b'] })
+  return { result, coordinator, f }
+}
+
 test.each([
-  ['ApiVersions code 31', { apiVersions: { errorCode: 31, apiVersions: [] } }, [18]],
-  ['ApiVersions code 15', { apiVersions: { errorCode: 15, apiVersions: [] } }, [18]],
-  [
-    'SaslHandshake code 33',
-    {
-      apiVersions: { errorCode: 0, apiVersions: apiVersionsRows },
-      handshake: { errorCode: 33, enabledMechanisms: ['SCRAM-SHA-512'] },
-    },
-    [18, 17],
-  ],
+  ['ApiVersions code 31', { apiVersions: { errorCode: 31, apiVersions: [] } }],
+  ['ApiVersions code 15', { apiVersions: { errorCode: 15, apiVersions: [] } }],
 ])(
   'a fence call whose connection setup fails with %s keeps code -1 and the original error',
-  async (_name, answers, keys) => {
-    const coordinator = renegotiatingCoordinator(answers)
-    const f = fixture()
-    f.admin = createAdmin({
-      logger: createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} }),
-      cluster: f.cluster,
-      retry: { ...retry, retries: 0 },
-    })
-    f.cluster.findGroupCoordinator.mockImplementation(async ({ groupId }) =>
-      groupId === 'b' ? coordinator.broker : f.broker
-    )
-    const result = await f.admin.fenceProducers({ transactionalIds: ['a', 'b'] })
+  async (_name, answers) => {
+    const { result, coordinator, f } = await fenceWithFailedSetup(answers)
     expect(result.map((x) => x.errorCode)).toEqual([0, -1])
     expect(coordinator.thrown).toHaveLength(1)
     expect(result[1].error).toBe(coordinator.thrown[0])
-    expect(coordinator.sent).toEqual(keys)
+    expect(coordinator.sent).toEqual([18])
     expect(coordinator.send).not.toHaveBeenCalled()
     expect(f.broker.initProducerId).toHaveBeenCalledTimes(1)
   }
 )
+
+test('a fence call whose SaslHandshake answers code 33 keeps code -1 and the authentication error caused by the answer', async () => {
+  const { result, coordinator, f } = await fenceWithFailedSetup({
+    apiVersions: { errorCode: 0, apiVersions: apiVersionsRows },
+    handshake: { errorCode: 33, enabledMechanisms: ['SCRAM-SHA-512'] },
+  })
+  expect(result.map((x) => x.errorCode)).toEqual([0, -1])
+  expect(coordinator.thrown).toHaveLength(1)
+  expect(result[1].error).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+  expect(result[1].error).toMatchObject({ type: 'UNSUPPORTED_SASL_MECHANISM', code: 33 })
+  expect(result[1].error.cause).toBe(coordinator.thrown[0])
+  expect(coordinator.sent).toEqual([18, 17])
+  expect(coordinator.send).not.toHaveBeenCalled()
+  expect(f.broker.initProducerId).toHaveBeenCalledTimes(1)
+})
 
 test.each([31, 47, 52, 53, 90])('fence code %i is terminal item data', async (code) => {
   const f = fixture()
@@ -430,6 +437,7 @@ test.each([1, 2147483647])(
     expect(f.broker.initProducerId).toHaveBeenCalledWith({
       transactionalId: 'a',
       transactionTimeout,
+      [ADMIN_MUTATION]: ADMIN_MUTATION,
     })
   }
 )

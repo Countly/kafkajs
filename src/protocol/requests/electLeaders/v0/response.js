@@ -1,6 +1,5 @@
 const { KafkaJSPartialMessageError } = require('../../../../errors')
 const Decoder = require('../../../decoder')
-const { createErrorFromCode } = require('../../../error')
 /** Reads a nonnullable classic array without accepting the null sentinel, bounded by the decoder's count limit. @param {Decoder} d cursor @param {Function} read entry reader @returns {Array} entries @throws {Error} invalid, over-limit or truncated length */
 const readClassicArray = (d, read) => {
   const length = d.readInt32()
@@ -52,15 +51,8 @@ const decode = async (raw) => {
     throw new KafkaJSPartialMessageError('ElectLeaders response has trailing bytes')
   return { ...response, throttleTime: 0, clientSideThrottleTime: response.throttleTimeMs }
 }
-/** Preserves item outcomes and throws a typed call-level error. @param {object} response decoded body @returns {Promise<object>} fields @throws {Error} broker-level error */
-const parse = async (response) => {
-  if (response.errorCode) {
-    const error = createErrorFromCode(response.errorCode)
-    error.brokerErrorMessage = response.errorMessage ?? null
-    throw error
-  }
-  return response
-}
+/** Keeps the per-partition outcomes; the v0 body carries no call-level error. @param {object} response decoded body @returns {Promise<object>} fields */
+const parse = async (response) => response
 module.exports = { decode, parse }
 
 module.exports.schema = {

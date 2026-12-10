@@ -7,6 +7,7 @@ const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { prepareRecordBatches, TOPIC } = require('./fixtures/fetchHarness')
 const createRetry = require('../../retry')
@@ -140,7 +141,7 @@ describe('consumer configuration defaults', () => {
       pollDeadline: 300000,
       sessionTimeout: 45000,
       heartbeatInterval: 3000,
-      syncGroupTimeout: 65000,
+      syncGroupTimeout: 305000,
     })
   })
 
@@ -344,7 +345,7 @@ describe('consumer configuration defaults', () => {
     }
     const heartbeatManager = { disable: jest.fn(), enable: jest.fn() }
     const protocol = new ClassicGroupProtocol({
-      cluster: { findGroupCoordinator: async () => coordinator },
+      cluster: withGroupCoordinator({}, coordinator),
       logger: newLogger(),
       groupId: 'unchanged-failure',
       sessionTimeout: 45000,

@@ -1,3 +1,4 @@
+const Broker = require('../../broker')
 const createConsumer = require('../index')
 const createProducer = require('../../producer')
 const { KafkaJSProtocolError } = require('../../errors')
@@ -93,68 +94,65 @@ describe('Consumer > a commit answered GROUP_ID_NOT_FOUND', () => {
   it('makes a running classic consumer rejoin rather than crash', async () => {
     let injected = false
 
-    // Patched on the cluster rather than on one broker: the offset manager takes its coordinator
-    // from here, and a coordinator re-resolved mid-test must carry the same answer.
-    const findGroupCoordinator = cluster.findGroupCoordinator.bind(cluster)
-    cluster.findGroupCoordinator = async (options) => {
-      const coordinator = await findGroupCoordinator(options)
-
-      if (!coordinator.offsetCommitPatched) {
-        coordinator.offsetCommitPatched = true
-        const offsetCommit = coordinator.offsetCommit.bind(coordinator)
-        coordinator.offsetCommit = async (payload, options) => {
-          if (!injected && payload.groupId === groupId) {
-            injected = true
-            throw new KafkaJSProtocolError(createErrorFromCode(GROUP_ID_NOT_FOUND))
-          }
-
-          return offsetCommit(payload, options)
+    // Patched on Broker.prototype rather than on cluster.findGroupCoordinator: the offset manager
+    // sends OffsetCommit over its dedicated coordinator lease transport, and any coordinator
+    // re-resolved mid-test must carry the same answer.
+    const originalOffsetCommit = Broker.prototype.offsetCommit
+    const offsetCommitSpy = jest
+      .spyOn(Broker.prototype, 'offsetCommit')
+      .mockImplementation(async function (payload, options) {
+        if (!injected && payload.groupId === groupId) {
+          injected = true
+          throw new KafkaJSProtocolError(createErrorFromCode(GROUP_ID_NOT_FOUND))
         }
-      }
 
-      return coordinator
-    }
-
-    consumer = createConsumer({
-      cluster,
-      groupId,
-      maxWaitTimeInMs: 100,
-      logger: newLogger(),
-    })
-
-    const groupJoins = []
-    const crashes = []
-    consumer.on(consumer.events.GROUP_JOIN, (event) => groupJoins.push(event))
-    consumer.on(consumer.events.CRASH, (event) => crashes.push(event.payload))
-
-    await Promise.all([consumer.connect(), producer.connect()])
-    await consumer.subscribe({ topic: topicName, fromBeginning: true })
-
-    const consumed = []
-    consumer.run({ eachMessage: async (event) => consumed.push(event) })
-    await waitForConsumerToJoinGroup(consumer)
-
-    const messages = Array(3)
-      .fill()
-      .map(() => {
-        const value = secureRandom()
-        return { key: `key-${value}`, value: `value-${value}` }
+        return originalOffsetCommit.call(this, payload, options)
       })
 
-    await producer.send({ acks: 1, topic: topicName, messages })
-    await waitForMessages(consumed, { number: messages.length })
+    try {
+      consumer = createConsumer({
+        cluster,
+        groupId,
+        maxWaitTimeInMs: 100,
+        logger: newLogger(),
+      })
 
-    // The commit answered 69 takes the ILLEGAL_GENERATION verdict: discard, rejoin, keep running.
-    await waitFor(() => injected && groupJoins.length > 1, { delay: 100, maxWait: 30000 })
+      const groupJoins = []
+      const crashes = []
+      consumer.on(consumer.events.GROUP_JOIN, (event) => groupJoins.push(event))
+      consumer.on(consumer.events.CRASH, (event) => crashes.push(event.payload))
 
-    expect(crashes).toEqual([])
-    expect(groupJoins.length).toBeGreaterThan(1)
+      await Promise.all([consumer.connect(), producer.connect()])
+      await consumer.subscribe({ topic: topicName, fromBeginning: true })
 
-    // And the consumer is still consuming afterwards.
-    const more = [{ key: `key-${secureRandom()}`, value: `value-${secureRandom()}` }]
-    await producer.send({ acks: 1, topic: topicName, messages: more })
-    await waitForMessages(consumed, { number: messages.length + 1 })
+      const consumed = []
+      consumer.run({ eachMessage: async (event) => consumed.push(event) })
+      await waitForConsumerToJoinGroup(consumer)
 
-    expect(crashes).toEqual([])
+      const messages = Array(3)
+        .fill()
+        .map(() => {
+          const value = secureRandom()
+          return { key: `key-${value}`, value: `value-${value}` }
+        })
+
+      await producer.send({ acks: 1, topic: topicName, messages })
+      await waitForMessages(consumed, { number: messages.length })
+
+      // The commit answered 69 takes the ILLEGAL_GENERATION verdict: discard, rejoin, keep running.
+      await waitFor(() => injected && groupJoins.length > 1, { delay: 100, maxWait: 30000 })
+
+      expect(crashes).toEqual([])
+      expect(groupJoins.length).toBeGreaterThan(1)
+
+      // And the consumer is still consuming afterwards.
+      const more = [{ key: `key-${secureRandom()}`, value: `value-${secureRandom()}` }]
+      await producer.send({ acks: 1, topic: topicName, messages: more })
+      await waitForMessages(consumed, { number: messages.length + 1 })
+
+      expect(crashes).toEqual([])
+    } finally {
+      offsetCommitSpy.mockRestore()
+    }
   }, 60000)
 })

@@ -13,6 +13,7 @@ const {
   topError,
 } = require('../../../../testHelpers/shareHarness')
 const { ConsumerOperation } = require('../../groupProtocol/interface')
+const { requests } = require('../../../protocol/requests')
 const { KafkaJSShareAcknowledgementError } = require('../../../errors')
 const { ShareSession } = require('../shareSession')
 
@@ -62,6 +63,50 @@ describe('serialized share session object', () => {
       expect(final.session.refusal(final.session.token)).toBeInstanceOf(Error)
       expect(final.onReset).not.toHaveBeenCalled()
     }
+  })
+
+  test('a request queued behind the running one is refused unrun once a final answer closed the session', async () => {
+    const { session } = unit()
+    let release
+    const held = new Promise((resolve) => {
+      release = resolve
+    })
+    const behind = jest.fn()
+    const running = session.enqueue(async () => {
+      await held
+      return 'ran'
+    })
+    const queued = session.enqueue(behind)
+
+    session.apply(request(session, 79, { epoch: -1 }), { errorCode: 0 })
+    release()
+
+    await expect(running).resolves.toBe('ran')
+    await expect(queued).rejects.toMatchObject({
+      name: 'KafkaJSNonRetriableError',
+      message: 'Share session is no longer current',
+    })
+    expect(behind).not.toHaveBeenCalled()
+    expect(session.busy).toBe(false)
+  })
+
+  test.each([
+    ['an ordinary ShareFetch answer', 78, 'ShareFetch', {}],
+    ['a final ShareAcknowledge answer', 79, 'ShareAcknowledge', { epoch: -1 }],
+  ])('a code 35 on %s carries the ranges of the answering broker', (_, apiKey, name, extra) => {
+    const { session } = unit()
+    const client = requests[name].versions.map(Number)
+    const policy = session.apply(
+      request(session, apiKey, extra),
+      { errorCode: 35 },
+      { [apiKey]: { minVersion: 2, maxVersion: 3 } }
+    )
+    expect(policy.error).toMatchObject({
+      reason: 'refused-by-broker',
+      apiKey,
+      brokerRange: [2, 3],
+      clientRange: [Math.min(...client), Math.max(...client)],
+    })
   })
 
   test('a held answer prevents a second request and builders are lazy', async () => {

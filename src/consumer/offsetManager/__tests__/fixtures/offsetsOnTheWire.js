@@ -86,8 +86,8 @@ const offsetCommitFields = ({ topics }) => ({
  *   refresh), `next`, `committedAt`, `owed`, `requests()` (the decoded request log of the three
  *   offset APIs: `{ api, version, node, correlationId, fields }`), `answers` (field builders for a
  *   held answer) and `disconnect()`
- * @throws {Error} whatever connecting, the first metadata refresh or the coordinator lookup
- *   rejects with; the fixture does not catch them
+ * @throws {Error} whatever connecting or the first metadata refresh rejects with; the fixture
+ *   does not catch them
  */
 const createOffsetsOnTheWire = async ({
   partitions = [0],
@@ -153,7 +153,6 @@ const createOffsetsOnTheWire = async ({
   )
   await cluster.connect()
   await cluster.addTargetTopic(TOPIC)
-  const coordinator = await cluster.findGroupCoordinator({ groupId: GROUP_ID })
 
   const operations = cluster.offsetOperations({ groupId: GROUP_ID })
   const obligations = new ResetObligations()
@@ -161,7 +160,6 @@ const createOffsetsOnTheWire = async ({
 
   const options = {
     cluster,
-    coordinator,
     memberAssignment: { [TOPIC]: partitions },
     autoCommit,
     autoCommitInterval: null,

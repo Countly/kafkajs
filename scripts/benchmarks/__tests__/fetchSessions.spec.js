@@ -12,6 +12,7 @@ const {
   FrameJournal,
   windowTotals,
   main,
+  mutantControl,
 } = require('../fetchSessions')
 const { EventEmitter } = require('events')
 const fs = require('fs')
@@ -145,18 +146,31 @@ test('only the control and the explicit arm arguments are accepted', async () =>
     await expect(main(args)).rejects.toThrow('Invalid session driver arguments')
   const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true)
   const gc = global.gc
-  require('v8').setFlagsFromString('--expose-gc')
-  global.gc = require('vm').runInNewContext('gc')
+  global.gc = require('../../../testHelpers/exposedGc').exposedGc()
   try {
     await main(['--control'])
     const record = JSON.parse(write.mock.calls[0][0])
     expect(record.frames.bytes).toBe(33231)
     expect(record.delivery.map((sample) => sample.handlerEntries)).toEqual([2, 4, 12])
     expect(record.retainedControlBytes).toBeGreaterThan(3 * 1024 * 1024)
+    expect(record.mutant).toEqual({
+      rejected: true,
+      reason: 'Fetch bytes: expected 33231, received 0',
+    })
   } finally {
     write.mockRestore()
     global.gc = gc
   }
+})
+
+test('the remove-byte-counter mutant fails the transcript comparison over the known control frames', () => {
+  expect(mutantControl()).toEqual({
+    rejected: true,
+    reason: 'Fetch bytes: expected 33231, received 0',
+  })
+  expect(() => mutantControl({ remove: () => {} })).toThrow(
+    'The remove-byte-counter mutant passed the transcript comparison'
+  )
 })
 
 test('the same twelve messages in different batches keep messages separate from entries and gaps', () => {

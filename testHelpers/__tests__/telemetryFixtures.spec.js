@@ -999,6 +999,17 @@ describe('telemetry wire observer', () => {
     observer.assertClean()
   })
 
+  test('reports when a socket closed and nothing for one still open', async () => {
+    const { observer } = observe({ clock: { now: () => 42 } })
+    const socket = open(observer)
+    expect(observer.closedAt(1)).toBeUndefined()
+    socket.emit('close')
+    expect(observer.closedAt(1)).toBe(42)
+    expect(observer.closedAt(9)).toBeUndefined()
+    await observer.dispose()
+    expect(observer.closedAt(1)).toBe(42)
+  })
+
   test('proves the foreground negotiation socket paired with a share fetch connection', async () => {
     const { ordinaryOwnership } = require('../../scripts/e2e/telemetry/semantics')
     const { observer } = observe()
@@ -1250,7 +1261,7 @@ describe('telemetry wire observer', () => {
   describe('decoder supervision and cleanup', () => {
     const linuxTest = process.platform === 'linux' ? test : test.skip
     let stub
-    const supervised = (java) => {
+    const supervised = (java, memory) => {
       const bin = path.join(stub, 'bin')
       const script = path.join(stub, 'scripts/e2e/telemetry/run.sh')
       fs.mkdirSync(bin)
@@ -1266,6 +1277,7 @@ describe('telemetry wire observer', () => {
         decoder: undefined,
         decoderScript: script,
         env: { ...process.env, PATH: bin + ':' + process.env.PATH, TELEMETRY_JAVA_CACHE: stub },
+        memory,
       }).observer
     }
     beforeEach(() => {
@@ -1274,8 +1286,17 @@ describe('telemetry wire observer', () => {
     afterEach(() => fs.rmSync(stub, { recursive: true, force: true }))
 
     linuxTest('returns the decoded body only after the identity line', async () => {
+      const { readPidStatus } = require('../telemetryFixtures')
+      const sampled = path.join(stub, 'sampled')
       const observer = supervised(
-        'for last; do :; done\nprintf \'{"dataBytes":3,"dataSha256":"%s","parse":"ok"}\\n\' "$(sha256sum "$last" | cut -d" " -f1)"\n'
+        `until [ -e '${sampled}' ]; do :; done\nfor last; do :; done\nprintf '{"dataBytes":3,"dataSha256":"%s","parse":"ok"}\\n' "$(sha256sum "$last" | cut -d" " -f1)"\n`,
+        {
+          read: (pid) => {
+            const status = readPidStatus(pid)
+            if (status) fs.writeFileSync(sampled, '')
+            return status
+          },
+        }
       )
       const raw = Buffer.from('abc')
       await expect(observer.decodeRaw(raw, { budgetMs: 5000 })).resolves.toEqual({
@@ -3616,6 +3637,30 @@ describe('required live archive dimensions and semantics', () => {
       )
     }
   )
+  test('telemetry-outcomes accepts a recorded refusal message that names the API and both ranges', () => {
+    const message =
+      'Share groups refused: api-version-range; ShareFetch: client implements v2-v2, broker supports v1-v1'
+    baseOutcomesArchive('4.1.2', { ...refusal('api-version-range', 78), message }).verify()
+    baseOutcomesArchive('4.0.2', {
+      ...refusal('api-not-advertised', 76),
+      message:
+        'Share groups refused: api-not-advertised; ShareGroupHeartbeat: client implements v1-v1, broker supports no version',
+    }).verify()
+    for (const wrong of [
+      'Share groups refused: api-not-advertised; ShareFetch: client implements v2-v2',
+      'Share groups refused: api-version-range; ShareFetch: client implements v2-v2, broker supports v1-v1; garbage',
+      'Share groups refused: api-version-range; ShareGroupHeartbeat: client implements v1-v1, broker supports v1-v1',
+      'Share groups refused: api-version-range; ShareFetch: garbage',
+      'Share groups refused: api-version-range; ShareFetch: client implements v2-v2, broker range unknown',
+    ]) {
+      expect(() =>
+        baseOutcomesArchive('4.1.2', {
+          ...refusal('api-version-range', 78),
+          message: wrong,
+        }).verify()
+      ).toThrow('Share capability refusal differs')
+    }
+  })
   test.each([
     ['carries a share refusal', refusal('api-version-range', 78)],
     ['has a rejected share result without the refusal fields', { status: 'rejected' }],

@@ -1,5 +1,6 @@
 const createAdmin = require('../../../admin')
 const { createScriptedCluster } = require('../../../../testHelpers/scriptedCluster')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 const deleteOffsetsResponse = require('../../../protocol/requests/deleteShareGroupOffsets/v0/response')
 const { ShareDecoder } = require('../../../protocol/requests/shareFetch/codec')
 const {
@@ -1811,13 +1812,13 @@ describe('scripted administration refusal layers', () => {
     const admin = createAdmin({
       retry: { retries: 0 },
       logger: newLogger(),
-      cluster: {
-        refreshMetadata: async () => {},
-        findGroupCoordinator: async () => ({
+      cluster: withGroupCoordinator(
+        { refreshMetadata: async () => {} },
+        {
           nodeId: 0,
           deleteGroups: async () => ({ results: [{ groupId, errorCode: 68 }] }),
-        }),
-      },
+        }
+      ),
     })
     const pending = outcomeOf(() => admin.deleteGroups([groupId]))
     expect(await pending).toMatchObject({

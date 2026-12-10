@@ -10,7 +10,7 @@ const {
   KafkaJSConnectionClosedError,
   KafkaJSSASLAuthenticationError,
 } = require('../../errors')
-const { ConnectionSetupPolicy } = require('../connectionSetup')
+const { ConnectionSetupPolicy, SetupAttempt } = require('../connectionSetup')
 
 const logger = createLogger({ level: 0, logCreator: () => () => {} })
 let cluster, broker, schedule, gate
@@ -537,6 +537,35 @@ it('a held dial cannot install its socket after reconnect', async () => {
   expect(connection.socket).toBe(socket)
   expect(socket.destroyed).toBe(false)
   expect(connection.generation).toBe(generation)
+})
+
+it('re-arms a setup timer that fires before the monotonic deadline and expires once at it', () => {
+  let now = 0
+  const onExpire = jest.fn()
+  const attempt = new SetupAttempt({
+    address: 'a',
+    policy: ConnectionSetupPolicy.resolve({ connectionTimeout: 50 }),
+    timeoutMs: 50,
+    now: () => now,
+  })
+  attempt.arm(onExpire)
+
+  jest.advanceTimersByTime(50)
+  expect(onExpire).not.toHaveBeenCalled()
+  expect(attempt.status).toBe('active')
+
+  now = 49
+  jest.advanceTimersByTime(50)
+  expect(onExpire).not.toHaveBeenCalled()
+  expect(attempt.status).toBe('active')
+
+  now = 50
+  jest.advanceTimersByTime(1)
+  expect(onExpire).toHaveBeenCalledTimes(1)
+  expect(attempt.status).toBe('failed')
+
+  jest.advanceTimersByTime(1000)
+  expect(onExpire).toHaveBeenCalledTimes(1)
 })
 
 it('observes a synchronous socket factory failure without an unhandled rejection', async () => {

@@ -17,6 +17,20 @@ const epochOf = (message) => {
  * A batch could contain _multiple_ Kafka RecordBatches.
  */
 module.exports = class Batch {
+  #nextBatchOffset
+  #nextBatchLeaderEpoch
+  #advances
+  #deferred
+
+  /**
+   * @param {string} topic
+   * @param {string|number} fetchedOffset the offset the Fetch asked for
+   * @param {object} partitionData a decoded Fetch partition. Its `nextBatchOffset` and
+   *   `nextBatchLeaderEpoch` (the offset after the last complete record batch and that batch's
+   *   leader epoch) let a batch with no record at or after `fetchedOffset` move the position to the
+   *   end of that record batch. Its `deferred` (the response's decompression budget ended the block)
+   *   keeps a batch with no such record from resolving any offset
+   */
   constructor(topic, fetchedOffset, partitionData) {
     this.fetchedOffset = fetchedOffset
     const longFetchedOffset = Long.fromValue(this.fetchedOffset)
@@ -50,6 +64,14 @@ module.exports = class Batch {
     }).filter((message) => !message.isControlRecord)
 
     this.leaderEpochIndex = null
+
+    this.#nextBatchOffset = partitionData.nextBatchOffset
+    this.#nextBatchLeaderEpoch = partitionData.nextBatchLeaderEpoch
+    this.#advances =
+      this.#nextBatchOffset !== undefined &&
+      this.messagesWithinOffset.length === 0 &&
+      Long.fromValue(this.#nextBatchOffset).compare(longFetchedOffset) > 0
+    this.#deferred = partitionData.deferred === true
   }
 
   /**
@@ -73,7 +95,9 @@ module.exports = class Batch {
     const messages = this.messagesWithinOffset
 
     if (messages.length === 0) {
-      return -1
+      return this.#advances && offset === this.lastOffset()
+        ? (this.#nextBatchLeaderEpoch ?? -1)
+        : -1
     }
 
     const last = messages[messages.length - 1]
@@ -102,10 +126,15 @@ module.exports = class Batch {
 
   /**
    * If the batch contained raw messages (i.e was not truly empty) but all messages were filtered out due to
-   * log compaction, control records or other reasons
+   * log compaction, control records or other reasons. Also true for a batch with no record at all
+   * that still moves the position to the end of an emptied record batch.
    */
   isEmptyDueToFiltering() {
-    return this.isEmpty() && this.rawMessages.length > 0
+    if (!this.isEmpty()) return false
+    if (this.#advances) return true
+    // A budget-deferred block with nothing at or after the fetch offset resolves nothing:
+    // `lastOffset()` would be the fetch offset, which may be the first record left for later.
+    return this.rawMessages.length > 0 && !(this.#deferred && this.isEmptyIncludingFiltered())
   }
 
   isEmptyControlRecord() {
@@ -133,7 +162,18 @@ module.exports = class Batch {
     return this.isEmptyIncludingFiltered() ? null : this.messagesWithinOffset[0].offset
   }
 
+  /**
+   * The offset to resolve after this batch. A batch with no record at or after the fetch offset
+   * whose last complete record batch ends beyond it gives the last offset of that record batch;
+   * otherwise it is the last record, the fetch offset when every record is below it, or the high
+   * watermark - 1 for a batch with no record at all.
+   * @returns {string}
+   */
   lastOffset() {
+    if (this.#advances) {
+      return Long.fromValue(this.#nextBatchOffset).add(-1).toString()
+    }
+
     if (this.isEmptyDueToLogCompactedMessages()) {
       return this.fetchedOffset
     }

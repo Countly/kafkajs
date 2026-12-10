@@ -736,6 +736,46 @@ test.each(TELEMETRY_KINDS)(
   60000
 )
 
+/** The broker of the transaction coordinator connection the producer writes its EndTxn on: the
+ * binding of the producer's own transaction coordinator lease, read through a second lease on the
+ * same slot that is released at once.
+ * @param {PublicTelemetryRound} round started producer client with a begun transaction
+ * @returns {Promise<object>} the coordinator connection's broker
+ */
+async function transactionCoordinatorBroker(round) {
+  const lease = round.cluster.acquireCoordinatorLease({
+    coordinatorType: require('../../protocol/coordinatorTypes').TRANSACTION,
+    key: 'foreground-tx',
+  })
+  try {
+    return (await round.cluster.resolveCoordinator(lease)).transport.broker
+  } finally {
+    lease.release()
+  }
+}
+
+/** Opens the producer's own transaction coordinator connection and its partition leader connection,
+ * each authenticating through the supplier once and then kept. A request that opened one after the
+ * supplier fault is armed would fail on that authentication instead of on the refusal under test.
+ * @param {PublicTelemetryRound} round started producer client
+ * @returns {Promise<void>} an empty transaction began and aborted, and the leader connected
+ */
+async function connectProducerBrokers(round) {
+  await (await round.client.transaction()).abort()
+  await leaderBroker(round)
+}
+
+/** The broker a Produce for the topic's one partition goes to: its leader, once Metadata routed
+ * it. A producer that has sent nothing holds only its bootstrap connection, which no Produce uses.
+ * @param {PublicTelemetryRound} round started producer client
+ * @returns {Promise<object>} the connected leader broker
+ */
+async function leaderBroker(round) {
+  await round.cluster.addTargetTopic(TOPIC)
+  const [{ leader }] = round.cluster.findTopicPartitionMetadata(TOPIC)
+  return round.cluster.findBroker({ nodeId: leader })
+}
+
 /** Exercises a real public refusal at its broker origin; public async methods normalize throws.
  * @param {PublicTelemetryRound} round started client @param {string} operation public operation
  * @param {'throw'|'reject'} outcome original broker outcome @returns {Promise<void>} exact identity asserted
@@ -746,13 +786,18 @@ async function exerciseRefusal(round, operation, outcome) {
     ? require('../../errors').KafkaJSTransactionAbortableError
     : require('../../errors').KafkaJSNonRetriableError
   const reason = new ErrorClass('unique original refusal')
-  const broker = await round.cluster.findConnectedBroker()
   const transaction = operation.startsWith('transaction.') ? await round.client.transaction() : null
   const key = operation.split('.').at(-1)
   if (transaction && ['commit', 'abort'].includes(key))
     await transaction.send({ topic: TOPIC, messages: [{ value: 'before end' }] })
   const method =
     operation === 'admin' ? 'metadata' : key === 'commit' || key === 'abort' ? 'endTxn' : 'produce'
+  const broker =
+    method === 'endTxn'
+      ? await transactionCoordinatorBroker(round)
+      : method === 'produce'
+        ? await leaderBroker(round)
+        : await round.cluster.findConnectedBroker()
   const target = transaction ?? round.client
   let args = []
   if (key === 'send') args = [{ topic: TOPIC, messages: [{ value: 'original' }] }]
@@ -821,6 +866,7 @@ describe('original public rejection crossed with each private failure', () => {
             if (spec.early) fault = spec.inject(r, privateReason)
           },
         })
+        if (spec.sasl && kind === 'producer') await connectProducerBrokers(round)
         await round.ready()
         if (!spec.early) fault = spec.inject(round, privateReason)
         await exerciseRefusal(round, operation, outcome)

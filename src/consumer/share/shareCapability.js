@@ -1,6 +1,7 @@
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { selectVersion } = require('../../protocol/requests')
 const { KafkaJSServerDoesNotSupportApiKey } = require('../../errors')
+const { brokerRangeOf, clientRangeOf } = require('./shareRefusal')
 
 const names = new Map(Object.entries(apiKeys).map(([name, key]) => [key, name]))
 
@@ -22,9 +23,10 @@ const names = new Map(Object.entries(apiKeys).map(([name, key]) => [key, name]))
  * @param {string|number|bigint} input.finalizedFeaturesEpoch Exact feature epoch from ApiVersions.
  * @param {Object<number, {versions: string[]}>} input.implemented Request definitions by API key.
  * @param {number[]} input.required Nonempty ordered keys: `[76, 78, 79]` for a consumer, one key for an admin call.
- * @returns {object} `{ ok: true }`, or `{ ok: false, reason, apiKey, apiName, shareVersion }` where
- *   `reason` is `api-not-advertised`, `api-version-range` or `feature-disabled`; a range refusal adds
- *   `brokerRange` and `clientRange`, each `[min, max]`.
+ * @returns {object} `{ ok: true }`, or `{ ok: false, reason, apiKey, apiName, shareVersion,
+ *   brokerRange, clientRange }` where `reason` is `api-not-advertised`, `api-version-range` or
+ *   `feature-disabled`. Both ranges describe the refused API as `[min, max]`; `brokerRange` is
+ *   `null` when the broker did not advertise it.
  * @throws {Error} For invalid internal input or an unexpected selector failure; a broker refusal is a result, not a throw.
  */
 module.exports = function shareCapability({
@@ -38,13 +40,14 @@ module.exports = function shareCapability({
     BigInt(finalizedFeaturesEpoch) >= 0n
       ? (finalizedFeatures['share.version']?.maxVersionLevel ?? 0)
       : null
-  const refusal = (reason, apiKey, detail) => ({
+  const refusal = (reason, apiKey) => ({
     ok: false,
     reason,
     apiKey,
     apiName: names.get(apiKey),
     shareVersion,
-    ...detail,
+    brokerRange: brokerRangeOf(versions, apiKey),
+    clientRange: clientRangeOf(implemented[apiKey]),
   })
 
   for (const apiKey of required) {
@@ -57,11 +60,7 @@ module.exports = function shareCapability({
       selectVersion(versions, apiKey, implemented[apiKey])
     } catch (error) {
       if (!(error instanceof KafkaJSServerDoesNotSupportApiKey)) throw error
-      const clientVersions = implemented[apiKey].versions.map(Number)
-      return refusal('api-version-range', apiKey, {
-        brokerRange: [versions[apiKey].minVersion ?? 0, versions[apiKey].maxVersion],
-        clientRange: [Math.min(...clientVersions), Math.max(...clientVersions)],
-      })
+      return refusal('api-version-range', apiKey)
     }
   }
   if (shareVersion !== null && shareVersion < 1) return refusal('feature-disabled', required[0])

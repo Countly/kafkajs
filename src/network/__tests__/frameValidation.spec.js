@@ -23,6 +23,13 @@ const frameOf = (correlationId, payload = Buffer.alloc(0)) => {
   return frame
 }
 
+/** `length` bytes that differ from their neighbours, so a misplaced piece shows. */
+const pattern = (length) => {
+  const bytes = Buffer.allocUnsafe(length)
+  for (let at = 0; at < length; at++) bytes[at] = at % 251
+  return bytes
+}
+
 /** The four size bytes alone. */
 const prefixOf = (size) => {
   const prefix = Buffer.alloc(4)
@@ -278,6 +285,21 @@ describe('FrameBuffer > splitting and delivery', () => {
 
 describe('FrameBuffer > retained memory and copying', () => {
   const INITIAL = 64 * KIB
+  const STAGING = 16 * KIB
+  const KEEP = 4 * KIB
+  /** What a frame in progress may hold beyond twice the bytes received. */
+  const BOUND = 80 * KIB
+
+  /** Runs `action` while recording the Buffers `Buffer.allocUnsafe` and `allocUnsafeSlow` return. */
+  const allocations = (action) => {
+    const spies = [jest.spyOn(Buffer, 'allocUnsafe'), jest.spyOn(Buffer, 'allocUnsafeSlow')]
+    try {
+      action()
+      return spies.flatMap((spy) => spy.mock.results.map(({ value }) => value))
+    } finally {
+      spies.forEach((spy) => spy.mockRestore())
+    }
+  }
 
   it('reuses a dedicated four-byte prefix without retaining a pooled backing store', () => {
     const { buffer, frames } = recording()
@@ -303,8 +325,8 @@ describe('FrameBuffer > retained memory and copying', () => {
     for (let offset = 0; offset < frame.length; offset += chunkSize) {
       buffer.push(frame.subarray(offset, offset + chunkSize))
       const { received, capacity } = buffer.usage
-      expect(capacity).toBeLessThanOrEqual(size)
-      expect(capacity).toBeLessThanOrEqual(Math.max(INITIAL, 2 * received))
+      expect(capacity).toBeLessThanOrEqual(BOUND + 2 * received)
+      if (size <= INITIAL) expect(capacity).toBeLessThanOrEqual(size)
     }
   }
 
@@ -323,13 +345,19 @@ describe('FrameBuffer > retained memory and copying', () => {
     expect(buffer.usage.copied).toBe(0)
   })
 
-  it('holds the first allocation for a peer that announces 100 MiB and sends one byte', () => {
+  it('holds one 16 KiB staging block for a peer that announces 100 MiB and sends one byte at a time', () => {
     const { buffer } = recording()
 
     buffer.push(prefixOf(100 * MIB))
-    buffer.push(Buffer.from([0]))
+    for (let sent = 0; sent < STAGING; sent++) {
+      buffer.push(Buffer.from([sent & 0xff]))
+    }
 
-    expect(buffer.usage).toEqual({ received: 1, capacity: INITIAL, copied: 1 })
+    expect(buffer.usage).toEqual({ received: STAGING, capacity: STAGING, copied: STAGING })
+    expect(buffer.gathering.parts).toHaveLength(0)
+    buffer.push(Buffer.from([0]))
+    expect(buffer.usage.capacity).toBe(2 * STAGING)
+    expect(buffer.gathering.parts).toHaveLength(1)
   })
 
   it('holds no more than 64 KiB for a small frame with a few bytes received', () => {
@@ -350,41 +378,279 @@ describe('FrameBuffer > retained memory and copying', () => {
 
     expect(frames).toHaveLength(1)
     expect(frames[0].subarray(4).equals(payload)).toBe(true)
-    expect(buffer.usage.copied).toBeLessThan(3 * size)
+    expect(buffer.usage.copied).toBeLessThan(1.5 * size)
   })
 
-  it('copies fewer than three times the frame size, one byte at a time, at the limit', () => {
-    const size = MIB
-    const { buffer, frames } = recording({ maxBodySize: size })
-    let copied = 0
+  it.each([
+    ['64 KiB + 4 bytes', INITIAL + 4],
+    ['1 MiB', MIB],
+  ])(
+    'copies at most one and a half times a frame of %s that arrives one byte at a time, at the limit',
+    (_name, size) => {
+      const delivered = []
+      const buffer = new FrameBuffer({ maxBodySize: size, onFrame: (body) => delivered.push(body) })
+      const frame = frameOf(1, pattern(size - 4))
+      let beyond = 0
 
-    buffer.onFrame = jest.fn(() => {
-      ;({ copied } = buffer.usage)
-    })
-    // The counter resets with the frame, so read it just before the last byte completes it.
-    const frame = frameOf(1, Buffer.alloc(size - 4))
-    for (let offset = 0; offset < frame.length - 1; offset++) {
-      buffer.push(frame.subarray(offset, offset + 1))
+      for (let offset = 0; offset < frame.length - 1; offset++) {
+        buffer.push(frame.subarray(offset, offset + 1))
+        if (offset % KIB === 0) {
+          const { received, capacity } = buffer.usage
+          beyond = Math.max(beyond, capacity - 2 * received)
+        }
+      }
+      // The counter outlives the frame, so it is read with the last byte still to come.
+      const { copied } = buffer.usage
+      buffer.push(frame.subarray(frame.length - 1))
+
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0].equals(frame.subarray(4))).toBe(true)
+      expect(copied + 1).toBeLessThanOrEqual(1.5 * size)
+      expect(beyond).toBeLessThanOrEqual(BOUND)
     }
-    copied = buffer.usage.copied
-    buffer.push(frame.subarray(frame.length - 1))
+  )
 
-    expect(buffer.onFrame).toHaveBeenCalledTimes(1)
-    expect(copied).toBeLessThan(3 * size)
-    expect(frames).toEqual([])
+  it('copies three 64 KiB chunks of a 192 KiB frame once each, into one body allocated at its size', () => {
+    const size = 3 * INITIAL
+    const chunks = [1, 2, 3].map((fill) => Buffer.alloc(INITIAL, fill))
+    const delivered = []
+    const buffer = new FrameBuffer({ maxBodySize: MIB, onFrame: (body) => delivered.push(body) })
+
+    const allocated = allocations(() => {
+      buffer.push(prefixOf(size))
+      chunks.forEach((chunk) => buffer.push(chunk))
+    })
+
+    expect(allocated.map((store) => store.length)).toEqual([size])
+    expect(buffer.usage.copied).toBe(size)
+    expect(delivered).toEqual([Buffer.concat(chunks)])
   })
 
-  it('counts what a growth copies as well as what arrives: 3 chunks of 64 KiB cost twice the frame', () => {
-    const { buffer, frames } = recording()
-    const size = 3 * INITIAL
+  it('never detaches a store it allocates, and delivers the whole body intact', () => {
+    const delivered = []
+    const buffer = new FrameBuffer({ maxBodySize: MIB, onFrame: (body) => delivered.push(body) })
+    const frame = frameOf(1, pattern(3 * INITIAL - 4))
+    const kept = Buffer.from(frame.subarray(INITIAL, 2 * INITIAL))
+    const next = frameOf(2, pattern(2 * INITIAL))
 
-    buffer.push(prefixOf(size))
-    for (let chunk = 0; chunk < 3; chunk++) {
-      buffer.push(Buffer.alloc(INITIAL))
+    const allocated = allocations(() => {
+      for (let offset = 0; offset < INITIAL; offset += 1000) {
+        buffer.push(frame.subarray(offset, Math.min(offset + 1000, INITIAL)))
+      }
+      buffer.push(kept)
+      buffer.push(frame.subarray(2 * INITIAL))
+      buffer.push(next.subarray(0, 9000))
+      buffer.reset()
+    })
+
+    expect(allocated.length).toBeGreaterThan(2)
+    expect(allocated.filter((store) => store.buffer.detached)).toEqual([])
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0].equals(frame.subarray(4))).toBe(true)
+  })
+
+  it('keeps TLS-sized views of one read slab by reference, and copies them once, into the body', () => {
+    const { buffer, frames } = recording()
+    const frame = frameOf(1, pattern(MIB - 4))
+    const slab = Buffer.allocUnsafeSlow(INITIAL)
+    frame.copy(slab, 0, 4, 4 + INITIAL)
+
+    buffer.push(frame.subarray(0, 4))
+    for (let at = 0; at < INITIAL; at += STAGING) {
+      buffer.push(slab.subarray(at, at + STAGING))
+    }
+    expect(buffer.usage).toEqual({ received: INITIAL, capacity: INITIAL, copied: 0 })
+    buffer.push(frame.subarray(4 + INITIAL))
+
+    expect(frames).toHaveLength(1)
+    expect(frames[0].equals(frame.subarray(4))).toBe(true)
+    expect(buffer.usage.copied).toBe(MIB)
+  })
+
+  it('copies a small piece of a large store instead of keeping the store alive', () => {
+    const { buffer } = recording()
+    const read = Buffer.alloc(MIB)
+
+    buffer.push(prefixOf(MIB))
+    buffer.push(read.subarray(MIB - 8 * KIB))
+
+    expect(buffer.usage).toEqual({ received: 8 * KIB, capacity: STAGING, copied: 8 * KIB })
+  })
+
+  /**
+   * Pushes `frame` as its size prefix, then one 16 KiB view per entry of `storeOrder`, each a view
+   * of the 64 KiB store that entry names, then the rest of the frame in one chunk.
+   * @returns {number[]} the bytes each view added to the copy count
+   */
+  const pushViews = (frame, storeOrder) => {
+    const { buffer, frames } = recording()
+    const stores = new Map()
+    const added = []
+    let copiedBefore = 0
+
+    buffer.push(frame.subarray(0, 4))
+    storeOrder.forEach((name, index) => {
+      if (!stores.has(name)) stores.set(name, Buffer.alloc(INITIAL))
+      const turn = storeOrder.slice(0, index).filter((other) => other === name).length
+      const view = stores.get(name).subarray(turn * STAGING, (turn + 1) * STAGING)
+      frame.copy(view, 0, 4 + index * STAGING, 4 + (index + 1) * STAGING)
+
+      buffer.push(view)
+      const { received, capacity, copied } = buffer.usage
+      expect(capacity).toBeLessThanOrEqual(BOUND + 2 * received)
+      added.push(copied - copiedBefore)
+      copiedBefore = copied
+    })
+    buffer.push(frame.subarray(4 + storeOrder.length * STAGING))
+
+    expect(frames).toHaveLength(1)
+    expect(frames[0].equals(frame.subarray(4))).toBe(true)
+    return added
+  }
+
+  it('stages the third view of different 64 KiB stores, which would pin more than the budget allows', () => {
+    const frame = frameOf(1, pattern(MIB - 4))
+
+    expect(pushViews(frame, ['a', 'b', 'c', 'd', 'e'])).toEqual([0, 0, STAGING, STAGING, STAGING])
+  })
+
+  it('keeps a view of the store last kept and stages one of the other store, when two stores alternate', () => {
+    const frame = frameOf(1, pattern(MIB - 4))
+
+    expect(pushViews(frame, ['a', 'b', 'a', 'b', 'a', 'b'])).toEqual([0, 0, STAGING, 0, 0, STAGING])
+  })
+
+  it('delivers a large frame and the next frame behind it in the same read, header and part of the body included', () => {
+    const { buffer, frames } = recording()
+    const first = frameOf(1, pattern(160 * KIB - 4))
+    const second = frameOf(2, pattern(100 * KIB - 4))
+
+    buffer.push(Buffer.from(first.subarray(0, 4 + 20 * KIB)))
+    buffer.push(Buffer.concat([first.subarray(4 + 20 * KIB), second.subarray(0, 14 * KIB)]))
+    buffer.push(second.subarray(14 * KIB))
+
+    expect(frames).toHaveLength(2)
+    expect(frames[0].equals(first.subarray(4))).toBe(true)
+    expect(frames[1].equals(second.subarray(4))).toBe(true)
+  })
+
+  it('keeps kept pieces and staged runs in their order', () => {
+    const { buffer, frames } = recording()
+    const frame = frameOf(7, pattern(4 * INITIAL - 4))
+    const cuts = [0, 4, 5, 5 + 2 * KEEP, 8 + 2 * KEEP, 8 + 7 * KEEP, 9 + 7 * KEEP, frame.length]
+
+    for (let index = 1; index < cuts.length; index++) {
+      const piece = frame.subarray(cuts[index - 1], cuts[index])
+      buffer.push(piece.length >= KEEP ? Buffer.from(piece) : piece)
     }
 
     expect(frames).toHaveLength(1)
-    expect(buffer.usage.copied).toBe(2 * size)
+    expect(frames[0].equals(frame.subarray(4))).toBe(true)
+    expect(buffer.usage.copied).toBe(4 * INITIAL + 5)
+  })
+
+  it.each([
+    ['views of one store', (piece) => piece],
+    ['stores of their own', (piece) => Buffer.from(piece)],
+  ])(
+    'delivers a 160 KiB frame intact when split in two at each body byte near its thresholds, as %s',
+    (_name, asChunk) => {
+      const size = 160 * KIB
+      const frame = frameOf(0x0a0b0c0d, pattern(size - 4))
+      const splits = [1, 2, 3, 4, 5, KEEP - 1, KEEP, size / 2 - 1, size / 2, size / 2 + 1, size - 1]
+
+      for (const at of splits) {
+        const minBodyOf = jest.fn(() => 4)
+        const { buffer, frames } = recording({ minBodyOf })
+
+        buffer.push(asChunk(frame.subarray(0, 4 + at)))
+        buffer.push(asChunk(frame.subarray(4 + at)))
+
+        expect({ at, calls: minBodyOf.mock.calls }).toEqual({ at, calls: [[0x0a0b0c0d]] })
+        expect({ at, frames: frames.length }).toEqual({ at, frames: 1 })
+        expect({ at, intact: frames[0].equals(frame.subarray(4)) }).toEqual({ at, intact: true })
+      }
+    }
+  )
+
+  it('drops every kept piece and staging block on a reset in the middle of a frame', () => {
+    const { buffer } = recording()
+
+    buffer.push(prefixOf(MIB))
+    buffer.push(Buffer.alloc(3))
+    buffer.push(Buffer.alloc(2 * KEEP))
+    expect(buffer.usage).toEqual({
+      received: 2 * KEEP + 3,
+      capacity: STAGING + 2 * KEEP,
+      copied: 3,
+    })
+    buffer.reset()
+
+    expect(buffer.usage).toEqual({ received: 0, capacity: 0, copied: 0 })
+    expect(buffer.gathering.parts).toEqual([])
+    expect(buffer.gathering.staging).toBeNull()
+  })
+
+  it('keeps a delivered body intact through a later frame in progress and a reset', () => {
+    const delivered = []
+    const buffer = new FrameBuffer({ maxBodySize: MIB, onFrame: (body) => delivered.push(body) })
+    const grown = frameOf(1, Buffer.alloc(2 * INITIAL, 5))
+    const whole = frameOf(2, Buffer.alloc(100, 6))
+
+    buffer.push(grown.subarray(0, INITIAL))
+    buffer.push(grown.subarray(INITIAL))
+    buffer.push(whole.subarray(0, 50))
+    buffer.push(whole.subarray(50))
+    const later = frameOf(3, Buffer.alloc(3 * INITIAL))
+    buffer.push(later.subarray(0, INITIAL))
+    buffer.push(later.subarray(INITIAL, 2 * INITIAL + 1))
+    buffer.reset()
+
+    expect(delivered.map((body) => body.buffer.detached)).toEqual([false, false])
+    expect(delivered).toEqual([grown.subarray(4), whole.subarray(4)])
+  })
+
+  it('never passes its store to a method of the chunk it copies from', () => {
+    const { buffer, frames } = recording()
+    const frame = frameOf(1, Buffer.alloc(3 * INITIAL - 4, 4))
+    const wrapped = frame.subarray(INITIAL, 2 * INITIAL)
+    wrapped.copy = jest.fn((...args) => Buffer.prototype.copy.apply(wrapped, args))
+
+    buffer.push(frame.subarray(0, INITIAL))
+    buffer.push(wrapped)
+    buffer.push(frame.subarray(2 * INITIAL))
+
+    expect(wrapped.copy).not.toHaveBeenCalled()
+    expect(frames).toEqual([frame.subarray(4)])
+  })
+
+  it('assembles a small split frame in a pooled store, as any Buffer', () => {
+    const delivered = []
+    const buffer = new FrameBuffer({ maxBodySize: MIB, onFrame: (body) => delivered.push(body) })
+    const frame = frameOf(1, Buffer.from('12 bytes'))
+
+    buffer.push(frame.subarray(0, 6))
+    buffer.push(frame.subarray(6))
+
+    expect(delivered).toEqual([frame.subarray(4)])
+    expect(delivered[0].buffer.byteLength).toBeGreaterThan(delivered[0].length)
+  })
+
+  it('stages small pieces in blocks of its own, never slices of the shared pool, however large the pool', () => {
+    const poolSize = Buffer.poolSize
+    let staging
+    try {
+      Buffer.poolSize = 4 * MIB
+      const { buffer } = recording()
+
+      buffer.push(prefixOf(MIB))
+      buffer.push(Buffer.alloc(KIB))
+      staging = buffer.gathering.staging
+    } finally {
+      Buffer.poolSize = poolSize
+    }
+
+    expect([staging.byteOffset, staging.buffer.byteLength]).toEqual([0, STAGING])
   })
 
   it('allocates a frame of at most 64 KiB once and copies each byte once', () => {

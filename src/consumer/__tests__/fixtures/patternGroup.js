@@ -2,6 +2,7 @@ const ConsumerGroup = require('../../consumerGroup')
 const Subscription = require('../../subscription')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 
 const NO_ID = '00000000-0000-0000-0000-000000000000'
 const PARTITIONS = [0, 1]
@@ -51,7 +52,32 @@ const createPatternGroup = ({
     if (options.isCurrent?.() !== false) options.onMetadata?.(metadata())
   }
   const committed = {}
-  const cluster = {
+  // A coordinator that behaves like a broker: it holds the last commit of each partition.
+  const stored = new Map()
+  const heldAt = (topic, partition) => stored.get(`${topic}|${partition}`) ?? initialCommit
+  const coordinator = {
+    isConnected: () => true,
+    nodeId: 0,
+    offsetFetch: jest.fn(async ({ topics }) => ({
+      responses: topics.map(({ topic, partitions }) => ({
+        topic,
+        partitions: partitions.map(({ partition }) => ({
+          partition,
+          offset: heldAt(topic, partition),
+          committedLeaderEpoch: -1,
+          metadata: null,
+          errorCode: 0,
+        })),
+      })),
+    })),
+    offsetCommit: jest.fn(async ({ topics }) => {
+      for (const { topic, partitions } of topics) {
+        for (const { partition, offset } of partitions) stored.set(`${topic}|${partition}`, offset)
+      }
+      return {}
+    }),
+  }
+  const cluster = withCoordinatorLeases({
     connect: jest.fn(async () => {}),
     refreshMetadata: jest.fn(refresh),
     refreshMetadataIfNecessary: jest.fn(refresh),
@@ -59,7 +85,7 @@ const createPatternGroup = ({
     findTopicPartitionMetadata: (topic) =>
       catalog.has(topic) ? PARTITIONS.map((partitionId) => ({ partitionId, leader: 0 })) : [],
     topicId: (topic) => (catalog.get(topic) === NO_ID ? undefined : catalog.get(topic)),
-    findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true })),
+    findGroupCoordinator: jest.fn(async () => coordinator),
     addMultipleTargetTopics: jest.fn(async () => {}),
     leaderEpoch: () => -1,
     defaultOffset: ({ fromBeginning }) => (fromBeginning ? '-2' : '-1'),
@@ -69,7 +95,7 @@ const createPatternGroup = ({
         partitions: partitions.map(({ partition }) => ({ partition, offset: '0' })),
       }))
     ),
-  }
+  })
 
   const names = Subscription.configurationsOf(subscription.desired)
   const group = new ConsumerGroup({
@@ -99,32 +125,11 @@ const createPatternGroup = ({
     ...groupOptions,
   })
   group.memberId = 'member-1'
-  group.generationId = 1
-  // A coordinator that behaves like a broker: it holds the last commit of each partition.
-  const stored = new Map()
-  const heldAt = (topic, partition) => stored.get(`${topic}|${partition}`) ?? initialCommit
-  group.coordinator = {
-    isConnected: () => true,
-    nodeId: 0,
-    offsetFetch: jest.fn(async ({ topics }) => ({
-      responses: topics.map(({ topic, partitions }) => ({
-        topic,
-        partitions: partitions.map(({ partition }) => ({
-          partition,
-          offset: heldAt(topic, partition),
-          committedLeaderEpoch: -1,
-          metadata: null,
-          errorCode: 0,
-        })),
-      })),
-    })),
-    offsetCommit: jest.fn(async ({ topics }) => {
-      for (const { topic, partitions } of topics) {
-        for (const { partition, offset } of partitions) stored.set(`${topic}|${partition}`, offset)
-      }
-      return {}
-    }),
-  }
+  // The consumer protocol ignores a generation assignment; a member holding an assignment there
+  // always has the positive epoch the coordinator gave it.
+  if (group.kind === 'consumer') group.groupMembership.memberEpoch = 1
+  else group.generationId = 1
+  group.coordinator = coordinator
 
   const rebalances = []
   let held = null

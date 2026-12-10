@@ -163,8 +163,8 @@ class ShareAckLedger {
    * @param {object|symbol} options.token Original opaque acquisition identity, compared by reference.
    * @param {number} options.sentAt Pre-write fetch time.
    * @param {number} options.lockDuration Response AcquisitionLockTimeoutMs.
-   * @param {object} options.walk ShareRecordWalk output; `deliver.records[i]` pairs with `deliver.deliveryCounts[i]`,
-   * and original record references are retained only while held.
+   * @param {object} options.walk ShareRecordWalk output; `deliver.records[i]` pairs with
+   *   `deliver.deliveryCounts[i]`. Only their offsets and counts are copied; no record is retained.
    * @returns {ShareAckLedger} Ledger with held deliveries and already-decided automatic ranges.
    * @throws {KafkaJSNonRetriableError} For invalid locks, overlapping decisions or absent token.
    */
@@ -178,13 +178,19 @@ class ShareAckLedger {
     const deadline = lockDeadline(sentAt, lockDuration)
     const entries = []
     const { records, deliveryCounts } = walk.deliver
+    /**
+     * The delivered offsets as acquired, parallel to `walk.deliver.records`. Read here, before any
+     * handler sees a record, so a handler that writes a message's `offset` cannot change them.
+     * @type {string[]}
+     */
+    this.offsets = new Array(records.length)
     for (let i = 0; i < records.length; i++) {
       const record = records[i]
+      this.offsets[i] = record.offset
       const first = parseOffset(record.offset)
       entries.push({
         first,
         last: first,
-        record,
         deliveryCount: deliveryCounts[i],
         automatic: false,
         state: 'held',
@@ -274,23 +280,23 @@ class ShareAckLedger {
   }
 
   /**
-   * Same promotion as {@link ShareAckLedger#complete} for the delivered records
-   * `records[start, end)`, read in place, so a caller on a hot path builds neither an offset array
-   * nor a `Set`. It is not allocation-free: every record lookup still parses its offset and
-   * stringifies the entry key.
-   * @param {Array<{offset: string}>} records The acquisition's delivered records, ascending.
-   * @param {number} start First record of the selection.
-   * @param {number} end One past the last record of the selection.
+   * Same promotion as {@link ShareAckLedger#complete} for `offsets[start, end)`, read in place, so
+   * a caller on a hot path builds neither an offset array nor a `Set`. It is not allocation-free:
+   * every lookup still parses its offset and stringifies the entry key.
+   * @param {string[]} offsets Acquired offsets, ascending, normally {@link ShareAckLedger#offsets}
+   *   or a subset of it.
+   * @param {number} start First offset of the selection.
+   * @param {number} end One past the last offset of the selection.
    * @param {'accept'|'release'} defaultType Runner-selected outcome for undecided records.
    * @returns {void} Validates the whole selection before any entry changes.
    * @throws {KafkaJSNonRetriableError} For an invalid default or a foreign, retired or
-   *   already-completed record.
+   *   already-completed offset.
    */
-  completeRange(records, start, end, defaultType) {
+  completeRange(offsets, start, end, defaultType) {
     if (defaultType !== 'accept' && defaultType !== 'release')
       throw new KafkaJSNonRetriableError('Invalid default acknowledgement')
-    for (let i = start; i < end; i++) this.#held(records[i].offset)
-    for (let i = start; i < end; i++) this.#promote(this.#held(records[i].offset), defaultType)
+    for (let i = start; i < end; i++) this.#held(offsets[i])
+    for (let i = start; i < end; i++) this.#promote(this.#held(offsets[i]), defaultType)
   }
 
   /**
@@ -514,29 +520,41 @@ class ShareAckLedger {
   }
 
   /**
-   * Groups prepared tickets for a single session request, refusing multiple acquisitions per partition.
+   * Groups prepared tickets for a single session request, refusing multiple acquisitions per
+   * partition. Ledgers of one acquisition (the same token, as the decoded parts of one answer are)
+   * may share a partition when each ticket starts after the previous one ends: their batches are
+   * joined in that order.
    * @param {{ledger:ShareAckLedger,ticket:object}[]} prepared Current prepared terminal or renew tickets.
    * @returns {object[]} Wire Topics; session caller separately guards node, membership and generation.
-   * @throws {KafkaJSNonRetriableError} For foreign tickets, mixed request kinds or duplicate partitions.
+   * @throws {KafkaJSNonRetriableError} For foreign tickets, mixed request kinds, or a partition
+   *   repeated by another acquisition or by overlapping or descending tickets.
    */
   static requestTopics(prepared) {
     const topics = new Map()
-    const seen = new Set()
+    const seen = new Map()
     let kind
     for (const { ledger, ticket } of prepared) {
       if (!ledger.#pending.has(ticket) || (kind !== undefined && kind !== ticket.isRenewAck))
         throw new KafkaJSNonRetriableError('Invalid acknowledgement ticket group')
       kind = ticket.isRenewAck
       const key = `${ledger.topicId}:${ledger.partition}`
-      if (seen.has(key))
-        throw new KafkaJSNonRetriableError('One acquisition per partition per request is required')
-      seen.add(key)
+      const batches = ticket.acknowledgementBatches
+      const earlier = seen.get(key)
+      if (earlier) {
+        const joined = earlier.entry.acknowledgementBatches
+        const last = BigInt(joined[joined.length - 1].lastOffset)
+        if (earlier.token !== ledger.#token || BigInt(batches[0].firstOffset) <= last)
+          throw new KafkaJSNonRetriableError(
+            'One acquisition per partition per request is required'
+          )
+        earlier.entry.acknowledgementBatches = [...joined, ...batches]
+        continue
+      }
       if (!topics.has(ledger.topicId))
         topics.set(ledger.topicId, { topicId: ledger.topicId, partitions: [] })
-      topics.get(ledger.topicId).partitions.push({
-        partitionIndex: ledger.partition,
-        acknowledgementBatches: ticket.acknowledgementBatches,
-      })
+      const entry = { partitionIndex: ledger.partition, acknowledgementBatches: batches }
+      topics.get(ledger.topicId).partitions.push(entry)
+      seen.set(key, { token: ledger.#token, entry })
     }
     return [...topics.values()]
   }

@@ -2,6 +2,7 @@ const createProducer = require('../../producer')
 const createAdmin = require('../../admin')
 const createConsumer = require('../../consumer')
 const Runner = require('../../consumer/runner')
+const GroupOwnership = require('../../consumer/groupOwnership')
 const ClassicGroupProtocol = require('../../consumer/groupProtocol/classic')
 const Batch = require('../../consumer/batch')
 const OffsetManager = require('../../consumer/offsetManager')
@@ -11,10 +12,12 @@ const Lock = require('../../utils/lock')
 const { createFakeCluster } = require('../../producer/__tests__/fixtures/fakeCluster')
 const { KafkaJSLockTimeout } = require('../../errors')
 const { newLogger, waitFor } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 /**
  * An emitter that records what the code under test emits, under the internal name it emits it
- * with, and delivers it to nobody.
+ * with, and delivers it to nobody. It reports a listener for every event, so code that skips an
+ * unobserved event still emits to it.
  */
 const createRecorder = () => {
   const events = []
@@ -22,6 +25,7 @@ const createRecorder = () => {
     events,
     emit: (name, payload) => events.push({ name, payload }),
     addListener: () => () => {},
+    hasListeners: () => true,
   }
 }
 
@@ -186,12 +190,14 @@ describe('Instrumentation > where the events are emitted', () => {
       const recorder = createRecorder()
       const memberAssignment = { 'committed-topic': [0] }
       const offsetManager = new OffsetManager({
-        cluster: {
-          committedOffsets: jest.fn(() => ({})),
-          topicId: jest.fn(),
-          refreshMetadata: jest.fn(() => ({})),
-          findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true, nodeId: 2 })),
-        },
+        cluster: withGroupCoordinator(
+          {
+            committedOffsets: jest.fn(() => ({})),
+            topicId: jest.fn(),
+            refreshMetadata: jest.fn(() => ({})),
+          },
+          { isConnected: () => true, nodeId: 2, offsetCommit: jest.fn() }
+        ),
         memberAssignment,
         groupId: 'commit-group',
         generationId: 3,
@@ -199,7 +205,6 @@ describe('Instrumentation > where the events are emitted', () => {
         groupInstanceId: 'instance-1',
         instrumentationEmitter: recorder,
       })
-      offsetManager.getCoordinator = jest.fn(() => ({ offsetCommit: jest.fn() }))
       offsetManager.resolveOffset({ topic: 'committed-topic', partition: 0, offset: '4' })
 
       await offsetManager.commitOffsets()
@@ -230,12 +235,14 @@ describe('Instrumentation > where the events are emitted', () => {
     it('emits the offsets a caller commits as given, with no leaderEpoch added', async () => {
       const recorder = createRecorder()
       const offsetManager = new OffsetManager({
-        cluster: {
-          committedOffsets: jest.fn(() => ({})),
-          topicId: jest.fn(),
-          refreshMetadata: jest.fn(() => ({})),
-          findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true, nodeId: 2 })),
-        },
+        cluster: withGroupCoordinator(
+          {
+            committedOffsets: jest.fn(() => ({})),
+            topicId: jest.fn(),
+            refreshMetadata: jest.fn(() => ({})),
+          },
+          { isConnected: () => true, nodeId: 2, offsetCommit: jest.fn() }
+        ),
         memberAssignment: { 'committed-topic': [0] },
         groupId: 'commit-group',
         generationId: 3,
@@ -243,7 +250,6 @@ describe('Instrumentation > where the events are emitted', () => {
         groupInstanceId: null,
         instrumentationEmitter: recorder,
       })
-      offsetManager.getCoordinator = jest.fn(() => ({ offsetCommit: jest.fn() }))
       const topics = [{ topic: 'committed-topic', partitions: [{ partition: 0, offset: '5' }] }]
 
       await offsetManager.commitOffsets({ topics })
@@ -295,10 +301,12 @@ describe('Instrumentation > where the events are emitted', () => {
         isLeader: jest.fn(() => true),
         isPaused: jest.fn().mockReturnValue(false),
         kind: 'classic',
+        ownership: new GroupOwnership(),
         heartbeatInterval: jest.fn(() => 3000),
         onStopRequested: jest.fn(),
         startIdleWait: jest.fn(() => ({})),
         beginRebalanceRound: jest.fn(() => ({
+          withholdSeq: consumerGroup.ownership.withholdSeq,
           guard: () => null,
           wait: (work) => work(),
           retire: jest.fn(),
@@ -398,8 +406,9 @@ describe('Instrumentation > where the events are emitted', () => {
   describe('the classic group protocol', () => {
     it('emits heartbeat with the group, member, generation and instance id the heartbeat was sent with', async () => {
       const recorder = createRecorder()
+      const coordinator = { heartbeat: jest.fn(async () => ({})), isConnected: () => true }
       const protocol = new ClassicGroupProtocol({
-        cluster: {},
+        cluster: withGroupCoordinator({}, coordinator),
         groupId: 'heartbeat-group',
         groupInstanceId: 'instance-1',
         sessionTimeout: 30000,
@@ -410,7 +419,6 @@ describe('Instrumentation > where the events are emitted', () => {
       })
       protocol.memberId = 'member-1'
       protocol.generationId = 3
-      protocol.coordinator = { heartbeat: jest.fn(async () => ({})), isConnected: () => true }
       const payload = {
         groupId: 'heartbeat-group',
         memberId: 'member-1',
@@ -420,7 +428,7 @@ describe('Instrumentation > where the events are emitted', () => {
 
       await protocol.heartbeat({ interval: 0 })
 
-      expect(protocol.coordinator.heartbeat).toHaveBeenCalledWith(payload)
+      expect(coordinator.heartbeat).toHaveBeenCalledWith(payload)
       expect(recorder.events).toEqual([{ name: 'consumer.heartbeat', payload }])
     })
   })

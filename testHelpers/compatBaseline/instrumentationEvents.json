@@ -83,6 +83,10 @@
       "internalName": "consumer.group_join"
     },
     {
+      "publicName": "consumer.handler_wait_exceeded",
+      "internalName": "consumer.handler_wait_exceeded"
+    },
+    {
       "publicName": "consumer.heartbeat",
       "internalName": "consumer.heartbeat"
     },
@@ -141,6 +145,10 @@
     {
       "publicName": "consumer.stop",
       "internalName": "consumer.stop"
+    },
+    {
+      "publicName": "consumer.topic_metadata_status",
+      "internalName": "consumer.topic_metadata_status"
     }
   ],
   "admin": [
@@ -358,6 +366,15 @@
         "type"
       ]
     },
+    "consumer.handler_wait_exceeded": {
+      "type": "consumer.handler_wait_exceeded",
+      "keys": [
+        "id",
+        "payload",
+        "timestamp",
+        "type"
+      ]
+    },
     "consumer.heartbeat": {
       "type": "consumer.heartbeat",
       "keys": [
@@ -486,6 +503,15 @@
     },
     "consumer.stop": {
       "type": "consumer.stop",
+      "keys": [
+        "id",
+        "payload",
+        "timestamp",
+        "type"
+      ]
+    },
+    "consumer.topic_metadata_status": {
+      "type": "consumer.topic_metadata_status",
       "keys": [
         "id",
         "payload",

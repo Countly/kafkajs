@@ -1,9 +1,13 @@
 const OffsetManager = require('../index')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
-const { KafkaJSProtocolError } = require('../../../errors')
+const { KafkaJSProtocolError, KafkaJSCommitFailedError } = require('../../../errors')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { sentGeneration, isDeletedGroupCommit } = require('../../rebalanceErrorContract')
 const { newLogger } = require('testHelpers')
+const {
+  withCoordinatorLeases,
+  withGroupCoordinator,
+} = require('../../../../testHelpers/coordinatorLeases')
 
 const STALE_MEMBER_EPOCH = 113
 const TOPIC = 'topic-a'
@@ -24,17 +28,16 @@ const build = ({
     offsetCommit: offsetCommit || jest.fn(async () => {}),
     offsetFetch: offsetFetch || jest.fn(async () => ({ responses: [] })),
   }
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     committedOffsets: () => committedOffsets,
     findGroupCoordinator: jest.fn(async () => coordinator),
     refreshMetadata: jest.fn(async () => {}),
     fetchTopicsOffset: jest.fn(async () => []),
     topicId: () => undefined,
-  }
+  })
 
   const manager = new OffsetManager({
     cluster,
-    coordinator,
     memberAssignment: { [TOPIC]: [0, 1] },
     autoCommit: true,
     autoCommitInterval: null,
@@ -58,13 +61,11 @@ describe('Consumer > OffsetManager > useMembership', () => {
   it('replaces the membership without touching the assignment or the offsets', () => {
     const { manager } = build()
     manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
-    const coordinator = { isConnected: () => true }
 
-    manager.useMembership({ generationId: 9, memberId: 'member-b', coordinator })
+    manager.useMembership({ generationId: 9, memberId: 'member-b' })
 
     expect(manager.generationId).toEqual(9)
     expect(manager.memberId).toEqual('member-b')
-    expect(manager.coordinator).toBe(coordinator)
     expect(manager.memberAssignment).toEqual({ [TOPIC]: [0, 1] })
     expect(manager.resolvedOffsetAt(TOPIC, 0)).toEqual('6')
   })
@@ -74,16 +75,294 @@ describe('Consumer > OffsetManager > useMembership', () => {
     const { manager } = build({ offsetCommit })
     manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
 
-    manager.useMembership({
-      generationId: 9,
-      memberId: 'member-b',
-      coordinator: manager.coordinator,
-    })
+    manager.useMembership({ generationId: 9, memberId: 'member-b' })
     await manager.commitOffsets()
 
     expect(offsetCommit).toHaveBeenCalledWith(
       expect.objectContaining({ groupGenerationId: 9, memberId: 'member-b' })
     )
+  })
+})
+
+// The broker moves a stable member to a new group epoch without sending an assignment when its
+// partitions stay the same (another member joined or left), so no apply reaches the manager.
+describe('Consumer > OffsetManager > the member epoch a commit carries', () => {
+  const epochs = (offsetCommit) =>
+    offsetCommit.mock.calls.map(([{ groupGenerationId }]) => groupGenerationId)
+
+  it('sends an epoch a heartbeat advanced without an assignment change, and records progress', async () => {
+    let epoch = 3
+    const offsetCommit = jest.fn(async ({ groupGenerationId }) => {
+      if (groupGenerationId !== epoch) throw staleEpoch()
+    })
+    const { manager } = build({ membershipProtocol: 'consumer', offsetCommit })
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+    await manager.commitOffsets({}, { auto: true })
+    epoch = 4
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '6' })
+    await manager.commitOffsets({}, { auto: true })
+    expect(manager.committedOffsets()[TOPIC]).toEqual({ 0: '7' })
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '7' })
+    await manager.commitOffsets({}, { auto: true })
+    expect(manager.committedOffsets()[TOPIC]).toEqual({ 0: '8' })
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '8' })
+    await manager.commitOffsets()
+
+    expect(epochs(offsetCommit)).toEqual([3, 4, 4, 4])
+    expect(manager.committedOffsets()[TOPIC]).toEqual({ 0: '9' })
+  })
+
+  it('builds a seek commit with the current epoch', async () => {
+    let epoch = 3
+    const offsetCommit = jest.fn(async () => {})
+    const { manager } = build({ membershipProtocol: 'consumer', offsetCommit })
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+    epoch = 4
+
+    await expect(manager.seek({ topic: TOPIC, partition: 0, offset: '20' })).resolves.toBe(true)
+
+    expect(epochs(offsetCommit)).toEqual([4])
+  })
+
+  it('keeps the epoch an in-flight commit was built with', async () => {
+    let epoch = 3
+    let reached
+    const sent = new Promise((resolve) => {
+      reached = resolve
+    })
+    let rejectFirst
+    const offsetCommit = jest
+      .fn(async () => {})
+      .mockImplementationOnce(() => {
+        reached()
+        return new Promise((_resolve, reject) => {
+          rejectFirst = reject
+        })
+      })
+    const { manager } = build({ membershipProtocol: 'consumer', offsetCommit })
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+
+    const inFlight = manager.commitOffsets().catch((e) => e)
+    await sent
+    epoch = 4
+    rejectFirst(staleEpoch())
+    const caught = await inFlight
+
+    expect(caught.type).toEqual('STALE_MEMBER_EPOCH')
+    expect(sentGeneration(caught)).toEqual(3)
+
+    await manager.commitOffsets()
+
+    expect(epochs(offsetCommit)).toEqual([3, 4])
+    expect(manager.committedOffsets()[TOPIC]).toEqual({ 0: '6' })
+  })
+
+  it('keeps the generation it was given under the classic protocol', async () => {
+    const offsetCommit = jest.fn(async () => {})
+    const { manager } = build({ offsetCommit })
+    manager.membership = () => ({ generationId: 9, memberId: 'member-a' })
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+
+    await manager.commitOffsets({}, { auto: true })
+    await manager.seek({ topic: TOPIC, partition: 1, offset: '20' })
+
+    expect(epochs(offsetCommit)).toEqual([3, 3])
+    expect(manager.generationId).toEqual(3)
+  })
+
+  // 0 is a member that is joining or rejoining; -1 and -2 are a dynamic and a static member that
+  // left, which the coordinator can accept and so overwrite the final commit.
+  it.each([0, -1, -2])(
+    'refuses a commit built under member epoch %i without a request',
+    async (epoch) => {
+      const offsetCommit = jest.fn(async () => {})
+      const { manager, coordinator, cluster } = build({
+        membershipProtocol: 'consumer',
+        offsetCommit,
+      })
+      // A disconnected coordinator makes any lookup reach discovery.
+      coordinator.isConnected = () => false
+      manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+      const leases = jest.spyOn(cluster, 'acquireCoordinatorLease')
+      manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+
+      await expect(manager.commitOffsets({}, { auto: true })).resolves.toBeUndefined()
+      const caught = await manager.commitOffsets().catch((e) => e)
+
+      expect(caught).toBeInstanceOf(KafkaJSCommitFailedError)
+      expect(caught.message).toBe('The commit outlived its assignment')
+      expect(caught.reason).toBe('stale-assignment')
+      expect(leases).not.toHaveBeenCalled()
+      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
+      expect(offsetCommit).not.toHaveBeenCalled()
+      expect(manager.resolvedOffsetAt(TOPIC, 0)).toEqual('6')
+    }
+  )
+
+  it.each(['classic', 'manual'])(
+    'sends a nonpositive generation as given under the %s protocol',
+    async (membershipProtocol) => {
+      const offsetCommit = jest.fn(async () => {})
+      const { manager } = build({ membershipProtocol, offsetCommit })
+      manager.useMembership({ generationId: -1, memberId: 'member-a' })
+      manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+
+      await manager.commitOffsets()
+
+      expect(epochs(offsetCommit)).toEqual([-1])
+    }
+  )
+})
+
+// A default selection refused before its write because a seek reached one of its cells is sent
+// again with the remaining cells (`sendAndRecordCommit`).
+describe('Consumer > OffsetManager > the member epoch of a rebuilt selection', () => {
+  const epochs = (offsetCommit) =>
+    offsetCommit.mock.calls.map(([{ groupGenerationId }]) => groupGenerationId)
+
+  /**
+   * A manager over partitions 0 and 1, both resolved, whose first OffsetCommit waits before its
+   * write and then runs the pre-write check as the broker does. `seek()` makes partition 0 sought.
+   * @param {object} [options]
+   * @param {'classic'|'consumer'} [options.membershipProtocol='consumer']
+   * @param {(request: object) => Promise<void>} [options.answer] the answer to a written request
+   * @returns {object} the manager, its coordinator and commit mock, and the controls
+   */
+  const heldAtWrite = ({ membershipProtocol = 'consumer', answer = async () => {} } = {}) => {
+    let release
+    let reached
+    const opened = new Promise((resolve) => {
+      release = resolve
+    })
+    const arrived = new Promise((resolve) => {
+      reached = resolve
+    })
+    const offsetCommit = jest.fn(async (request, options) => {
+      if (offsetCommit.mock.calls.length === 1) {
+        reached()
+        await opened
+      }
+      const refusal = options.guard()
+      if (refusal) throw refusal
+      return answer(request)
+    })
+    const { manager, coordinator } = build({ membershipProtocol, offsetCommit })
+    let sought = false
+    manager.seeks = {
+      clock: () => 0,
+      changedSince: () => sought,
+      isStaleSince: (_topic, partition) => sought && Number(partition) === 0,
+      isGated: () => false,
+    }
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+    manager.resolveOffset({ topic: TOPIC, partition: 1, offset: '7' })
+    const seek = () => {
+      sought = true
+    }
+    return { manager, coordinator, offsetCommit, arrived, release, seek }
+  }
+
+  it('sends the remainder under the current epoch and the same caller guard', async () => {
+    let epoch = 7
+    let callerRefusal = null
+    const { manager, offsetCommit, arrived, release, seek } = heldAtWrite()
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+
+    const committing = manager.commitOffsets({}, { guard: () => callerRefusal })
+    await arrived
+    epoch = 8
+    seek()
+    release()
+    await committing
+
+    expect(epochs(offsetCommit)).toEqual([7, 8])
+    expect(offsetCommit.mock.calls[1][0].topics).toEqual([
+      { topic: TOPIC, partitions: [{ partition: '1', offset: '8', leaderEpoch: -1 }] },
+    ])
+    expect(manager.committedOffsets()[TOPIC]).toEqual({ 1: '8' })
+    callerRefusal = new Error('the caller was replaced')
+    expect(offsetCommit.mock.calls[1][1].guard()).toBe(callerRefusal)
+  })
+
+  it('reports a failed remainder with the epoch it was sent under', async () => {
+    let epoch = 7
+    const { manager, offsetCommit, arrived, release, seek } = heldAtWrite({
+      answer: async () => {
+        throw staleEpoch()
+      },
+    })
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+
+    const committing = manager.commitOffsets().catch((e) => e)
+    await arrived
+    epoch = 8
+    seek()
+    release()
+    const caught = await committing
+
+    expect(epochs(offsetCommit)).toEqual([7, 8])
+    expect(caught.type).toEqual('STALE_MEMBER_EPOCH')
+    expect(caught.retriable).toBe(false)
+    expect(sentGeneration(caught)).toEqual(8)
+  })
+
+  it('keeps the selected generation for the remainder under the classic protocol', async () => {
+    const { manager, offsetCommit, arrived, release, seek } = heldAtWrite({
+      membershipProtocol: 'classic',
+    })
+
+    const committing = manager.commitOffsets()
+    await arrived
+    manager.useMembership({ generationId: 4, memberId: 'member-a' })
+    seek()
+    release()
+    await committing
+
+    expect(epochs(offsetCommit)).toEqual([3, 3])
+  })
+
+  it('never sends a written attempt again, and reports the epoch it was sent under', async () => {
+    let epoch = 7
+    let release
+    let reached
+    const opened = new Promise((resolve) => {
+      release = resolve
+    })
+    const arrived = new Promise((resolve) => {
+      reached = resolve
+    })
+    const offsetCommit = jest.fn(async (_request, options) => {
+      const refusal = options.guard()
+      if (refusal) throw refusal
+      reached()
+      await opened
+      throw staleEpoch()
+    })
+    const { manager } = build({ membershipProtocol: 'consumer', offsetCommit })
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
+    let sought = false
+    manager.seeks = {
+      clock: () => 0,
+      changedSince: () => sought,
+      isStaleSince: (_topic, partition) => sought && Number(partition) === 0,
+      isGated: () => false,
+    }
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+    manager.resolveOffset({ topic: TOPIC, partition: 1, offset: '7' })
+
+    const committing = manager.commitOffsets().catch((e) => e)
+    await arrived
+    epoch = 8
+    sought = true
+    release()
+    const caught = await committing
+
+    expect(offsetCommit).toHaveBeenCalledTimes(1)
+    expect(caught.type).toEqual('STALE_MEMBER_EPOCH')
+    expect(sentGeneration(caught)).toEqual(7)
   })
 })
 
@@ -152,19 +431,38 @@ describe('Consumer > OffsetManager > STALE_MEMBER_EPOCH per call site', () => {
       throw staleEpoch()
     })
     const logger = { debug: jest.fn(), error: jest.fn(), warn: jest.fn(), info: jest.fn() }
-    const { manager } = build({ membershipProtocol: 'consumer', offsetCommit, logger })
-    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
-    manager.lastCommit = 0
+    jest.useFakeTimers({ now: 1700000000000 })
 
-    await expect(manager.commitOffsets({}, { auto: true })).resolves.toBeUndefined()
+    try {
+      const { manager } = build({ membershipProtocol: 'consumer', offsetCommit, logger })
+      manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '5' })
+      manager.autoCommitInterval = 100
 
-    expect(offsetCommit).toHaveBeenCalledTimes(1)
-    expect(manager.lastCommit).toBeGreaterThan(0)
-    expect(logger.error).toHaveBeenCalledTimes(1)
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ memberEpoch: manager.generationId })
-    )
+      await manager.commitOffsetsIfNecessary()
+      expect(offsetCommit).not.toHaveBeenCalled()
+
+      jest.advanceTimersByTime(100)
+      await expect(manager.commitOffsetsIfNecessary()).resolves.toBeUndefined()
+
+      expect(offsetCommit).toHaveBeenCalledTimes(1)
+      expect(manager.lastCommit).toBe(100)
+      expect(logger.error).toHaveBeenCalledTimes(1)
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ memberEpoch: manager.generationId })
+      )
+
+      jest.advanceTimersByTime(99)
+      await manager.commitOffsetsIfNecessary()
+      expect(offsetCommit).toHaveBeenCalledTimes(1)
+
+      jest.advanceTimersByTime(1)
+      await manager.commitOffsetsIfNecessary()
+      expect(offsetCommit).toHaveBeenCalledTimes(2)
+      expect(manager.lastCommit).toBe(200)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('runs without a logger, because 23 shipped construction sites do not pass one', async () => {
@@ -172,8 +470,10 @@ describe('Consumer > OffsetManager > STALE_MEMBER_EPOCH per call site', () => {
       throw staleEpoch()
     })
     const manager = new OffsetManager({
-      cluster: { committedOffsets: () => ({}), topicId: () => undefined },
-      coordinator: { isConnected: () => true, offsetCommit },
+      cluster: withGroupCoordinator(
+        { committedOffsets: () => ({}), topicId: () => undefined },
+        { isConnected: () => true, offsetCommit }
+      ),
       memberAssignment: { [TOPIC]: [0] },
       autoCommit: true,
       autoCommitInterval: null,
@@ -237,10 +537,10 @@ describe('Consumer > OffsetManager > STALE_MEMBER_EPOCH per call site', () => {
 
       return { responses: [] }
     })
-    const { manager, coordinator } = build({ membershipProtocol: 'consumer', offsetFetch })
+    const { manager } = build({ membershipProtocol: 'consumer', offsetFetch })
     // What `ConsumerGroup` injects: a live read of the membership, not the snapshot the manager
     // was built with.
-    manager.membership = () => ({ generationId: epoch, memberId: 'member-a', coordinator })
+    manager.membership = () => ({ generationId: epoch, memberId: 'member-a' })
 
     const resolving = manager.resolveOffsets()
     await jest.advanceTimersByTimeAsync(150)
@@ -278,19 +578,6 @@ describe('Consumer > OffsetManager > STALE_MEMBER_EPOCH per call site', () => {
     jest.useRealTimers()
   })
 
-  it('keeps its coordinator when the membership is between coordinators', async () => {
-    // The consumer-protocol membership nulls its own `coordinator` while it re-finds one after a
-    // NOT_COORDINATOR; `getCoordinator()` dereferences the field, so the null must not be adopted.
-    const { manager, coordinator } = build({ membershipProtocol: 'consumer' })
-    manager.membership = () => ({ generationId: 5, memberId: 'member-b', coordinator: null })
-
-    await expect(manager.resolveOffsets()).resolves.toBe(true)
-
-    expect(manager.coordinator).toBe(coordinator)
-    expect(manager.generationId).toEqual(5)
-    expect(manager.memberId).toEqual('member-b')
-  })
-
   it('consults no accessor on the classic path', async () => {
     const membership = jest.fn()
     const isStopping = jest.fn(() => false)
@@ -309,11 +596,7 @@ describe('Consumer > OffsetManager > STALE_MEMBER_EPOCH per call site', () => {
       throw staleEpoch()
     })
     const { manager } = build({ membershipProtocol: 'consumer', offsetFetch })
-    manager.useMembership({
-      generationId: 0,
-      memberId: 'member-a',
-      coordinator: manager.coordinator,
-    })
+    manager.useMembership({ generationId: 0, memberId: 'member-a' })
 
     await expect(manager.resolveOffsets()).rejects.toMatchObject({ type: 'STALE_MEMBER_EPOCH' })
     expect(offsetFetch).toHaveBeenCalledTimes(1)

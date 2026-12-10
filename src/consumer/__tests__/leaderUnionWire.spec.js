@@ -181,11 +181,12 @@ const rig = async ({
   await cluster.connect()
   await cluster.addTargetTopic('A')
   if (redial) {
-    const everyBroker = [
-      ...Object.values(cluster.brokerPool.brokers),
-      cluster.brokerPool.seedBroker,
-    ]
+    // The image detached the bootstrap broker, so the table holds every broker left.
+    const everyBroker = Object.values(cluster.brokerPool.brokers)
     await Promise.all(everyBroker.map((broker) => broker.disconnect()))
+  } else {
+    // Node 0, the first configured seed, is the one connected broker, as a warmed client has it.
+    await cluster.findBroker({ nodeId: 0 })
   }
 
   const connected = () => Object.values(cluster.brokerPool.brokers).find((b) => b.isConnected())
@@ -251,6 +252,20 @@ const drain = async () => {
 }
 
 /**
+ * @param {object} env the rig
+ * @param {number} from how many requests the wire had recorded before the step under test
+ * @returns {number[]} the distinct nodes asked since then
+ */
+const askedNodes = (env, from) => [
+  ...new Set(
+    env.wire
+      .requests()
+      .slice(from)
+      .map(({ node }) => node)
+  ),
+]
+
+/**
  * @param {{ state: string }} watched a watched promise
  * @returns {Promise<void>} resolves once it settled, after at most 50 turns of the event loop
  */
@@ -278,15 +293,16 @@ const elapse = async (ms, { timers = true } = {}) => {
   await flushAll()
 }
 
+const { createRoundOwner } = require('./fixtures/roundOwner')
+
 /**
  * A round owner with the lifecycle boundaries the stop path needs.
  * @param {object} cluster
  * @param {object} [extra] fields laid over it
  * @returns {object} real `ConsumerGroup` round methods
  */
-const roundGroup = (cluster, extra = {}) => {
-  const group = Object.create(ConsumerGroup.prototype)
-  return Object.assign(group, {
+const roundGroup = (cluster, extra = {}) =>
+  createRoundOwner({
     idleWait: new IdleWait(),
     rebalanceTimeout: 1000,
     cluster,
@@ -297,7 +313,6 @@ const roundGroup = (cluster, extra = {}) => {
     coordinatorLookup: { releaseUnfenced() {} },
     ...extra,
   })
-}
 
 /** @param {object} group @returns {void} a terminal stop through the real lifecycle method */
 const stop = (group) => {
@@ -330,14 +345,15 @@ const leader = async (env, assigner, members) => {
     instrumentationEmitter: { emit() {} },
     logger: newLogger(),
   })
+  await protocol.connect()
   return Object.assign(protocol, {
     memberId: 'a',
     leaderId: 'a',
     generationId: 1,
     groupProtocol: assigner.name,
+    selectedAssigner: protocol.assigners[0],
     protocolType: 'consumer',
     members: members.map(([memberId, memberMetadata]) => ({ memberId, memberMetadata })),
-    coordinator: await env.cluster.findGroupCoordinator({ groupId: 'group' }),
   })
 }
 
@@ -393,6 +409,7 @@ const assigned = async (env, members) => {
     leaderId: 'a',
     generationId: 1,
     groupProtocol: protocol.assigners[0].name,
+    selectedAssigner: protocol.assigners[0],
     protocolType: 'consumer',
     members: members.map(([memberId, memberMetadata]) => ({ memberId, memberMetadata })),
     coordinator: await env.cluster.findGroupCoordinator({ groupId: 'group' }),
@@ -412,7 +429,7 @@ const assigned = async (env, members) => {
 }
 
 /** @param {ConsumerGroup} group @returns {Promise<void>} one fetch preparation on the current run */
-const prepare = (group) => group.prepareFetch(0, group.idleWait, group.ownership.token())
+const prepare = (group) => group.prepareFetch(0, group.authority, group.ownership.token())
 
 describe('leader union over the real transport', () => {
   beforeEach(() => {
@@ -610,6 +627,7 @@ describe('leader union over the real transport', () => {
         { api: 'SaslAuthenticate' },
         { errorCode: 58, errorMessage: 'bad credentials', authBytes: null }
       )
+      const from = env.wire.requests().length
 
       const result = env.snapshot()
       await drain()
@@ -617,7 +635,7 @@ describe('leader union over the real transport', () => {
       expect(result.state).toBe('rejected')
       expect(result.value).toMatchObject({ name: 'KafkaJSSASLAuthenticationError' })
       expect(env.snapshots()).toEqual([])
-      expect(env.wire.requests().filter((r) => r.node === 1)).toEqual([])
+      expect(askedNodes(env, from)).toHaveLength(1)
       await env.finish()
     })
   })
@@ -763,6 +781,7 @@ describe('leader union over the real transport', () => {
         sasl: stage === 'auth',
         redial: REDIAL.includes(stage),
       })
+      const from = env.wire.requests().length
       const held = env.hold(stage)
       const result = env.snapshot()
       await held.arrived()
@@ -777,7 +796,8 @@ describe('leader union over the real transport', () => {
       await drain()
 
       expect(env.snapshots()).toHaveLength(stage === 'response' ? 1 : 0)
-      expect(env.wire.requests().filter((r) => r.node === 1)).toEqual([])
+      // A request held before encoding expires unwritten, so no broker sees it.
+      expect(askedNodes(env, from)).toHaveLength(stage === 'encoding' ? 0 : 1)
       await env.finish()
     })
 

@@ -5,6 +5,7 @@ const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { KafkaJSConnectionError, KafkaJSProtocolError } = require('../../../errors')
 const { createErrorFromCode } = require('../../../protocol/error')
 const { newLogger } = require('testHelpers')
+const { withGroupCoordinator } = require('../../../../testHelpers/coordinatorLeases')
 
 const TOPIC = 'topic-a'
 const STALE_MEMBER_EPOCH = 113
@@ -39,14 +40,15 @@ const build = ({ offsetFetch, fetchTopicsOffset = jest.fn(), membershipProtocol 
   const coordinator = { isConnected: () => true, offsetFetch, offsetCommit: jest.fn() }
   const operations = new OffsetOperations()
   const manager = new OffsetManager({
-    cluster: {
-      committedOffsets: () => cache,
-      topicId: () => undefined,
-      fetchTopicsOffset,
-      findGroupCoordinator: jest.fn(async () => coordinator),
-      refreshMetadata: jest.fn(async () => {}),
-    },
-    coordinator,
+    cluster: withGroupCoordinator(
+      {
+        committedOffsets: () => cache,
+        topicId: () => undefined,
+        fetchTopicsOffset,
+        refreshMetadata: jest.fn(async () => {}),
+      },
+      coordinator
+    ),
     operations,
     memberAssignment: { [TOPIC]: [0] },
     autoCommit: false,

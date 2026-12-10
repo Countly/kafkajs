@@ -21,9 +21,9 @@ const randomFromRetryTime = (factor, retryTime) => {
 }
 
 const UNRECOVERABLE_ERRORS = ['RangeError', 'ReferenceError', 'SyntaxError', 'TypeError']
-const isErrorUnrecoverable = (e) => UNRECOVERABLE_ERRORS.includes(e.name)
+const isErrorUnrecoverable = (e) => e != null && UNRECOVERABLE_ERRORS.includes(e.name)
 const isErrorRetriable = (error) =>
-  (error.retriable || error.retriable !== false) && !isErrorUnrecoverable(error)
+  error == null || ((error.retriable || error.retriable !== false) && !isErrorUnrecoverable(error))
 
 /**
  * The delay schedule over already-merged options: a first delay jittered by `factor` around
@@ -81,7 +81,10 @@ const assertMaxTotalTime = (maxTotalTime) => {
  * A retriable one with no retries left rejects with `KafkaJSNumberOfRetriesExceeded`. With retries
  * left, if the wait about to be slept (`retryTime`) would end past the `maxTotalTime` deadline it
  * rejects with `KafkaJSDeliveryTimeout`, whose `cause` is the thrown error as is. Otherwise the
- * next attempt is scheduled after `retryTime`. The deadline is taken once, when this is built.
+ * next attempt is scheduled after `retryTime`. The deadline is taken once, when this is built, and
+ * measured on `performance.now()`, and never read for a call without `maxTotalTime`. An attempt
+ * whose wait ended past the deadline (a late timer) is not started; the call rejects the same way,
+ * its `cause` the error of the attempt before.
  * @param {{ retries: number, maxTotalTime?: number | null }} configs the merged retrier options
  * @param {{ next: (previous: number) => number }} backoff computes the delay after `retryTime`
  * @param {(value: any) => void} resolve
@@ -93,7 +96,14 @@ const assertMaxTotalTime = (maxTotalTime) => {
 const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
   let aborted = false
   const { retries, maxTotalTime } = configs
-  const deadline = maxTotalTime == null ? Infinity : Date.now() + maxTotalTime
+  const deadline = maxTotalTime == null ? Infinity : performance.now() + maxTotalTime
+  let lastError = null
+
+  const timedOut = (attempts, cause) =>
+    new KafkaJSDeliveryTimeout(
+      `Gave up after ${attempts} attempts: the next one would start after the ${maxTotalTime} ms deadline`,
+      { cause }
+    )
 
   const bail = (error) => {
     aborted = true
@@ -104,6 +114,8 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
     if (aborted) return
     const refusal = scope?.guard()
     if (refusal) return bail(refusal)
+    if (retryCount > 0 && deadline !== Infinity && performance.now() > deadline)
+      return bail(timedOut(retryCount, lastError))
 
     const nextRetryTime = backoff.next(retryTime)
     const shouldRetry = retryCount < retries
@@ -122,20 +134,20 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
         if (isErrorRetriable(e)) {
           if (!shouldRetry) {
             reject(
-              new KafkaJSNumberOfRetriesExceeded(e, { retryCount, retryTime, cause: e.cause || e })
+              new KafkaJSNumberOfRetriesExceeded(e, {
+                retryCount,
+                retryTime,
+                cause: e?.cause || e,
+              })
             )
-          } else if (Date.now() + retryTime > deadline) {
-            reject(
-              new KafkaJSDeliveryTimeout(
-                `Gave up after ${retryCount + 1} attempts: the next one would start after the ${maxTotalTime} ms deadline`,
-                { cause: e }
-              )
-            )
+          } else if (deadline !== Infinity && performance.now() + retryTime > deadline) {
+            reject(timedOut(retryCount + 1, e))
           } else {
+            if (deadline !== Infinity) lastError = e
             scheduleRetry()
           }
         } else {
-          reject(new KafkaJSNonRetriableError(e, { cause: e.cause || e }))
+          reject(new KafkaJSNonRetriableError(e, { cause: e?.cause || e }))
         }
       })
   }
@@ -144,13 +156,14 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
 }
 
 /**
- * @typedef {(fn: (bail: (err: Error) => void, retryCount: number, retryTime: number) => any, scope?: object) => Promise<ReturnType<fn>>} Retrier
+ * @typedef {(fn: (bail: (err: Error) => void, retryCount: number, retryTime: number) => any, scope?: object, step?: { retryCount: number, retryTime: number }) => Promise<ReturnType<fn>>} Retrier
  */
 
 /**
  * Builds a retrier: it runs `fn`, and on a retriable failure runs it again after the backoff
  * schedule above, up to `retries` more times. An optional private call scope owns the whole
  * promise and each backoff timer; callers without a scope retain the existing retry semantics.
+ * Foreground consumer recovery can carry the current retry step into its bounded join scope.
  *
  * `maxTotalTime` (ms) adds a deadline measured from the first attempt: when the wait before the
  * next attempt would end past it, the retrier rejects with `KafkaJSDeliveryTimeout` - its `cause`
@@ -165,7 +178,7 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
 const createRetry = (opts = {}) => {
   assertMaxTotalTime(opts?.maxTotalTime)
 
-  return (fn, scope) => {
+  return (fn, scope, step) => {
     if (opts?.fence) {
       const configs = Object.assign({}, RETRY_DEFAULT, opts)
       return new FencedRetry({
@@ -180,13 +193,22 @@ const createRetry = (opts = {}) => {
         const configs = Object.assign({}, RETRY_DEFAULT, opts)
         const backoff = backoffOf(configs)
         const start = createRetriable(configs, backoff, resolve, reject, fn, scope)
-        start(backoff.initial())
+        start(step?.retryTime ?? backoff.initial(), step?.retryCount)
       })
     return scope ? scope.wait(run) : run()
   }
 }
 
 createRetry.backoff = createBackoff
+
+/**
+ * Whether the retrier retries `error`: anything but `retriable: false` or a programming error
+ * (`RangeError`, `ReferenceError`, `SyntaxError`, `TypeError`). For a caller that settles several
+ * failures of one attempt and must throw the one the retrier would stop on first.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+createRetry.isRetriable = isErrorRetriable
 
 /**
  * The values the retrier gives an option the caller leaves unset - the test defaults under

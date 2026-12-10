@@ -4,6 +4,7 @@ const { isDeepStrictEqual } = require('util')
 const createAdmin = require('../index')
 const errors = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 /** Where the authentic live capture is committed; it is never written by hand. */
 const FIXTURE_FILE = path.join(__dirname, 'fixtures', 'describeGroupsShareGroup.json')
@@ -126,12 +127,12 @@ const play = async (capture) => {
   }
   const coordinator = { nodeId: 0 }
   for (const method of COORDINATOR_METHODS) coordinator[method] = answer(method)
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     refreshMetadata: async () => {},
     brokerPool: { brokers: { 0: coordinator } },
     findBroker: async () => coordinator,
     findGroupCoordinator: async () => coordinator,
-  }
+  })
   const admin = createAdmin({ logger: newLogger(), retry, cluster })
   let outcome
   let raw

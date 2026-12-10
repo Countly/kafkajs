@@ -50,6 +50,9 @@ const RANDOM_KINDS = [
 const RANDOM_SHAPES = 500
 const RANDOM_RUNS = 151968
 const RANDOM_SEED = 20261016
+const YIELD_EVERY = 1000
+const RANDOM_TEST_TIMEOUT = 540000
+const DEADLINE_MARGIN = 20000
 
 /** The explored set is part of the contract: a change to it must be reviewed. */
 const DECLARED_RUNS = 153744
@@ -143,7 +146,7 @@ const start = async (ctx, kind, { index, partition, partitions }) => {
       return async () => ctx.recreate(`${NEW_ID}-${index}`)
     case 'revoke':
       return async () => {
-        const membership = { generationId: 2, memberId: 'member-a', coordinator: ctx.coordinator }
+        const membership = { generationId: 2, memberId: 'member-a' }
         const others = partitions.filter((p) => p !== partition)
         ctx.manager.updateAssignment({
           revoked: [{ topic: TOPIC, partitions: [partition] }],
@@ -163,10 +166,11 @@ const start = async (ctx, kind, { index, partition, partitions }) => {
 
 /**
  * What the ordering must leave, from the precedence rules alone: operations are fenced by what
- * was applied to their cell, or by a barrier, before they completed. A mutation applies unless a
- * newer-begun mutation applied first or a barrier came first; a read writes an unresolved cell
+ * was applied to their cell, or by a barrier, before they completed. A mutation (an accepted seek
+ * included) publishes its value unless a newer-begun mutation applied first or a barrier came first; a read writes an unresolved cell
  * only if neither happened; an owed cell stays owed through any write of a read and is settled
- * only by a confirmed seek, commit or publication.
+ * only by a confirmed seek, commit or publication. An applied seek is also the cell's position until
+ * a barrier, whatever is committed after it.
  * @returns {{ before: object[], after: string[], obligations: number }} each cell's state before
  *   and after quiescence, and how many topics still owe a reset
  */
@@ -178,6 +182,7 @@ const expectedState = (shape, partitionCount, order) => {
     fenced: false,
     barrier: false,
     newest: 0,
+    position: undefined,
   }))
   const stored = Array(partitionCount).fill('99')
   let intent = 0
@@ -206,8 +211,9 @@ const expectedState = (shape, partitionCount, order) => {
         cell.newest = own
         cell.fenced = true
         cell.owed = false
-        cell.cache = kind.startsWith('seek') ? undefined : value
-        cell.shared = cell.cache
+        cell.cache = value
+        cell.shared = value
+        if (kind.startsWith('seek')) cell.position = value
       }
     } else if (kind === 'recreate') {
       for (const cell of cells) {
@@ -217,6 +223,7 @@ const expectedState = (shape, partitionCount, order) => {
           owed: true,
           fenced: true,
           barrier: true,
+          position: undefined,
         })
       }
     } else if (kind === 'revoke') {
@@ -225,13 +232,15 @@ const expectedState = (shape, partitionCount, order) => {
         shared: undefined,
         fenced: true,
         barrier: true,
+        position: undefined,
       })
     }
   }
 
   const before = cells.map(({ cache, shared, owed }) => ({ cache, shared, owed }))
-  const after = cells.map(({ cache, owed }, partition) =>
-    cache === undefined ? (owed ? '0' : stored[partition]) : cache
+  const after = cells.map(
+    ({ cache, owed, position }, partition) =>
+      position ?? (cache === undefined ? (owed ? '0' : stored[partition]) : cache)
   )
 
   const committed = cells.map(({ cache, shared, owed }, partition) =>
@@ -303,26 +312,41 @@ describe('Consumer > OffsetManager > exploring operation orderings', () => {
     )
   })
 
-  test('a seeded sample of random shapes of four to six operations holds the invariants', async () => {
-    const random = mulberry32(RANDOM_SEED)
-    const pick = (list) => list[Math.floor(random() * list.length)]
-    let explored = 0
+  test(
+    'a seeded sample of random shapes of four to six operations holds the invariants',
+    async () => {
+      const random = mulberry32(RANDOM_SEED)
+      const pick = (list) => list[Math.floor(random() * list.length)]
+      let explored = 0
+      const deadline = Date.now() + RANDOM_TEST_TIMEOUT - DEADLINE_MARGIN
 
-    for (let at = 0; at < RANDOM_SHAPES; at++) {
-      const size = 4 + Math.floor(random() * 3)
-      const shape = Array.from({ length: size }, () => pick(RANDOM_KINDS))
-      const partitionCount = (at % 2) + 1
-      const orderings = interleavings(shape)
+      for (let at = 0; at < RANDOM_SHAPES; at++) {
+        const size = 4 + Math.floor(random() * 3)
+        const shape = Array.from({ length: size }, () => pick(RANDOM_KINDS))
+        const partitionCount = (at % 2) + 1
+        const orderings = interleavings(shape)
 
-      expect(orderings).toHaveLength(factorial(shape.length))
-      for (const order of orderings) {
-        await check(`random shape ${at}`, shape, partitionCount, order, RANDOM_SEED)
-        explored += 1
+        expect(orderings).toHaveLength(factorial(shape.length))
+        for (const order of orderings) {
+          await check(`random shape ${at}`, shape, partitionCount, order, RANDOM_SEED)
+          explored += 1
+          // The orderings settle on microtasks only, so yield for the test timeout to be able to fire.
+          if (explored % YIELD_EVERY === 0) {
+            await new Promise(setImmediate)
+            // Jest fails a timed-out test but lets its function run on, so stop it here.
+            if (Date.now() > deadline) {
+              throw new Error(
+                `Explored ${explored} of ${RANDOM_RUNS} random orderings before the deadline`
+              )
+            }
+          }
+        }
       }
-    }
 
-    expect(explored).toBe(RANDOM_RUNS)
-  }, 540000)
+      expect(explored).toBe(RANDOM_RUNS)
+    },
+    RANDOM_TEST_TIMEOUT
+  )
 
   test('the explored set is the declared one', () => {
     expect(PLANNED_RUNS).toBe(DECLARED_RUNS)

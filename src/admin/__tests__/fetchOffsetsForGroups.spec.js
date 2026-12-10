@@ -1,7 +1,20 @@
 const createAdmin = require('..')
 const { KafkaJSInvariantViolation, KafkaJSInvalidConfigurationError } = require('../../errors')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
+
+/**
+ * Under fake timers, drains pending continuations one full turn at a time until `ready()` holds,
+ * then asserts it. The bound only guards against a hang.
+ * @param {() => boolean} ready the boundary the test needs
+ * @returns {Promise<void>}
+ */
+const until = async (ready) => {
+  for (let turn = 0; turn < 200 && !ready(); turn++) await jest.advanceTimersByTimeAsync(0)
+  expect(ready()).toBe(true)
+}
+
 const groups = ['g0', 'g1', 'g2'].map((groupId) => ({
   groupId,
   topics: [{ topic: 't', partitions: [0] }],
@@ -37,9 +50,9 @@ const broker = (nodeId, version) => ({
 describe('fetch offsets for groups', () => {
   it.each([8, 9, 7])('batches three groups on two coordinators at version %i', async (version) => {
     const brokers = [broker(0, version), broker(1, version)]
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async ({ groupId }) => brokers[Number(groupId.slice(1)) % 2]),
-    }
+    })
     const result = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
       groups,
       requireStable: true,
@@ -55,7 +68,7 @@ describe('fetch offsets for groups', () => {
     const b = broker(0, 9)
     b.offsetFetch.mockResolvedValue({ groups: [row('g0'), row('g1', 30)] })
     const result = await createAdmin({
-      cluster: { findGroupCoordinator: async () => b },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => b }),
       logger,
       retry,
     }).fetchOffsetsForGroups({ groups: groups.slice(0, 2) })
@@ -94,7 +107,7 @@ describe('fetch offsets for groups', () => {
         ],
       })
     const result = await createAdmin({
-      cluster: { findGroupCoordinator: async () => b },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => b }),
       logger,
       retry,
     }).fetchOffsetsForGroups({
@@ -108,7 +121,7 @@ describe('fetch offsets for groups', () => {
     expect(result[0].errorCode).toBe(0)
   })
   it('returns explicit empty selections without a lookup', async () => {
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     const result = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
       groups: [{ groupId: 'g0', topics: [] }],
     })
@@ -124,15 +137,115 @@ describe('fetch offsets for groups', () => {
       b.offsetFetch.mockResolvedValue({ groups: ids.map((id) => row(id)) })
       await expect(
         createAdmin({
-          cluster: { findGroupCoordinator: async () => b },
+          cluster: withCoordinatorLeases({ findGroupCoordinator: async () => b }),
           logger,
           retry,
         }).fetchOffsetsForGroups({ groups: groups.slice(0, 2) })
       ).rejects.toBeInstanceOf(KafkaJSInvariantViolation)
     }
   )
+  // A lone surrogate is written as U+FFFD, so a broker echoes that and not the string that was asked.
+  describe('a group id with a lone surrogate', () => {
+    const echoOf = (id) => Buffer.from(id, 'utf8').toString('utf8')
+    const ask = (...ids) =>
+      ids.map((groupId) => ({ groupId, topics: [{ topic: 't', partitions: [0] }] }))
+    /** A coordinator that names each group as the bytes it read, with `errorCode` on each row. */
+    const echoing = (version, errorCode = 0) => {
+      const asked = []
+      const b = broker(0, version)
+      b.offsetFetch.mockImplementation(async (request) => {
+        const ids = request.groups ? request.groups.map((g) => g.groupId) : [request.groupId]
+        asked.push(...ids)
+        if (request.groups) return { groups: ids.map((id) => row(echoOf(id), errorCode)) }
+        const single = row(echoOf(ids[0]), errorCode)
+        return { ...single, responses: single.topics }
+      })
+      return { b, asked }
+    }
+    const fetchFrom = (b, ids) =>
+      createAdmin({
+        cluster: withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => b) }),
+        logger,
+        retry,
+      }).fetchOffsetsForGroups({ groups: ask(...ids) })
+
+    it.each([8, 9])(
+      'is answered under the id given when the broker echoes the bytes sent at version %i',
+      async (version) => {
+        const { b, asked } = echoing(version)
+        const result = await fetchFrom(b, ['team-\uD800', 'g1', 'other-\uDC00'])
+        expect(result.map((r) => [r.groupId, r.errorCode])).toEqual([
+          ['team-\uD800', 0],
+          ['g1', 0],
+          ['other-\uDC00', 0],
+        ])
+        expect(result[0].topics[0].partitions.map((p) => p.offset)).toEqual(['10'])
+        expect(asked.map(echoOf)).toEqual(['team-�', 'g1', 'other-�'])
+        expect(b.offsetFetch).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it.each([8, 9])(
+      'keeps the group error the broker answered under the id given at version %i',
+      async (version) => {
+        const { b } = echoing(version, 30)
+        const result = await fetchFrom(b, ['team-\uD800'])
+        expect(result.map((r) => [r.groupId, r.errorCode, r.error.code])).toEqual([
+          ['team-\uD800', 30, 30],
+        ])
+        expect(b.offsetFetch).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('is answered under the id given at version 7, where each group is read on its own', async () => {
+      const { b } = echoing(7)
+      const result = await fetchFrom(b, ['team-\uD800', 'g1'])
+      expect(result.map((r) => [r.groupId, r.errorCode])).toEqual([
+        ['team-\uD800', 0],
+        ['g1', 0],
+      ])
+    })
+
+    it('is refused when another id in the call has the same bytes, before any lookup', async () => {
+      const { b } = echoing(9)
+      const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => b) })
+      await expect(
+        createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
+          groups: ask('a\uD800', 'a\uD801'),
+        })
+      ).rejects.toBeInstanceOf(KafkaJSInvalidConfigurationError)
+      expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
+    })
+
+    it.each([['team-other'], ['team-��']])(
+      'is still refused an answer for %s',
+      async (answered) => {
+        const b = broker(0, 9)
+        b.offsetFetch.mockResolvedValue({ groups: [row(answered)] })
+        await expect(fetchFrom(b, ['team-\uD800'])).rejects.toBeInstanceOf(
+          KafkaJSInvariantViolation
+        )
+      }
+    )
+  })
+  it('answers an ordinary Unicode group id under that id', async () => {
+    const id = 'über-\u{1F600}'
+    const b = broker(0, 9)
+    b.offsetFetch.mockImplementation(async (request) => ({
+      groups: request.groups.map((g) => row(g.groupId)),
+    }))
+    const result = await createAdmin({
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => b }),
+      logger,
+      retry,
+    }).fetchOffsetsForGroups({
+      groups: [{ groupId: id, topics: [{ topic: 't', partitions: [0] }] }],
+    })
+    expect(result.map((r) => [r.groupId, r.errorCode])).toEqual([[id, 0]])
+    expect(b.offsetFetch.mock.calls[0][0].groups.map((g) => g.groupId)).toEqual([id])
+  })
   it('refuses a nonboolean stable flag before coordinator work', async () => {
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     await expect(
       createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
         groups,
@@ -210,7 +323,9 @@ describe('offset result boundaries', () => {
       const b = broker(1, old ? 7 : 9)
       b.offsetFetch.mockRejectedValue(new Error('transport unavailable'))
       const result = await createAdmin({
-        cluster: { findGroupCoordinator: async ({ groupId }) => (groupId === 'g0' ? a : b) },
+        cluster: withCoordinatorLeases({
+          findGroupCoordinator: async ({ groupId }) => (groupId === 'g0' ? a : b),
+        }),
         logger,
         retry: { retries: 0 },
       }).fetchOffsetsForGroups({ groups: groups.slice(0, 2) })
@@ -250,12 +365,45 @@ describe('offset result boundaries', () => {
     }
   })
   it('inherits a short API deadline and prevents the next coordinator lookup', async () => {
-    const cluster = { findGroupCoordinator: jest.fn(() => new Promise(() => {})) }
-    const admin = createAdmin({ cluster, logger, retry })
-    await expect(admin.fetchOffsetsForGroups({ groups, apiTimeout: 10 })).rejects.toMatchObject({
-      name: 'KafkaJSTimeout',
-    })
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+    jest.useFakeTimers()
+    try {
+      const b = broker(0, 9)
+      let entered
+      const lookupEntered = new Promise((resolve) => {
+        entered = resolve
+      })
+      let release
+      const held = new Promise((resolve) => {
+        release = resolve
+      })
+      const cluster = withCoordinatorLeases({
+        findGroupCoordinator: jest.fn(() => {
+          entered()
+          return held
+        }),
+      })
+      let outcome
+      createAdmin({ cluster, logger, retry })
+        .fetchOffsetsForGroups({ groups, apiTimeout: 10 })
+        .then(
+          (value) => (outcome = { value }),
+          (error) => (outcome = { error })
+        )
+      await lookupEntered
+      await jest.advanceTimersByTimeAsync(9)
+      expect(outcome).toBeUndefined()
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(outcome.error).toMatchObject({ name: 'KafkaJSTimeout' })
+      release(b)
+      await jest.advanceTimersByTimeAsync(100)
+      expect(outcome.value).toBeUndefined()
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(b.offsetFetch).not.toHaveBeenCalled()
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })
 
@@ -312,7 +460,7 @@ describe('before-work offset failures', () => {
       const b = broker(0, 9)
       b.offsetFetch.mockRejectedValue(wrapped)
       const admin = createAdmin({
-        cluster: { findGroupCoordinator: async () => b },
+        cluster: withCoordinatorLeases({ findGroupCoordinator: async () => b }),
         logger,
         retry: { retries: 0 },
       })
@@ -344,7 +492,7 @@ describe('offset routing isolation', () => {
         .mockRejectedValueOnce(refusal)
       await expect(
         createAdmin({
-          cluster: { findGroupCoordinator: route },
+          cluster: withCoordinatorLeases({ findGroupCoordinator: route }),
           logger,
           retry,
         }).fetchOffsetsForGroups({ groups: groups.slice(0, 1) })
@@ -355,12 +503,12 @@ describe('offset routing isolation', () => {
   it('sends healthy groups on both sides of an initial route failure', async () => {
     const healthy = broker(0, 9)
     const routeError = new Error('g1 route unavailable')
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         if (groupId === 'g1') throw routeError
         return healthy
       }),
-    }
+    })
     const result = await createAdmin({
       cluster,
       logger,
@@ -411,12 +559,12 @@ describe('offset routing isolation', () => {
         ],
       })
     let g0Routes = 0
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async ({ groupId }) => {
         if (groupId === 'g0' && ++g0Routes === 2) throw routeError
         return first
       }),
-    }
+    })
     const selected = [
       groups[0],
       { groupId: 'g1', topics: [{ topic: 't', partitions: [0, 1] }] },
@@ -489,7 +637,7 @@ const encodedBroker = (version) => {
   return {
     coordinator,
     bodies,
-    cluster: { findGroupCoordinator: jest.fn(async () => coordinator) },
+    cluster: withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => coordinator) }),
   }
 }
 
@@ -659,7 +807,7 @@ describe('multi-group validation and exhaustion', () => {
     { groups, requireStable: 1 },
     { groups: [groups[0], { groupId: 'bad', topics: [{ topic: 't', partitions: [-1] }] }] },
   ])('validates every item before discovery for %p', async (options) => {
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     await expect(
       createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups(options)
     ).rejects.toMatchObject({ name: 'KafkaJSInvalidConfigurationError' })
@@ -670,7 +818,7 @@ describe('multi-group validation and exhaustion', () => {
     target.offsetFetch
       .mockResolvedValueOnce({ groups: [row('g0'), row('g1', code)] })
       .mockResolvedValueOnce({ groups: [row('g1')] })
-    const cluster = { findGroupCoordinator: jest.fn(async () => target) }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn(async () => target) })
     const result = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
       groups: groups.slice(0, 2),
     })
@@ -689,7 +837,7 @@ describe('multi-group validation and exhaustion', () => {
       })
       const admin = createAdmin({
         logger,
-        cluster: { findGroupCoordinator: async () => target },
+        cluster: withCoordinatorLeases({ findGroupCoordinator: async () => target }),
         retry,
       })
       const result = await admin.fetchOffsetsForGroups({ groups: [{ groupId: 'g' }] })
@@ -711,7 +859,7 @@ describe('multi-group validation and exhaustion', () => {
       const result = await createAdmin({
         logger,
         retry: { retries: 0 },
-        cluster: { findGroupCoordinator: async () => target },
+        cluster: withCoordinatorLeases({ findGroupCoordinator: async () => target }),
       }).fetchOffsetsForGroups({
         groups: [{ groupId: 'g0', topics: [{ topic: 't', partitions: [0, 1] }] }],
         requireStable,
@@ -734,7 +882,7 @@ describe('multi-group validation and exhaustion', () => {
     const result = await createAdmin({
       logger,
       retry: { retries: 0 },
-      cluster: { findGroupCoordinator: async () => target },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => target }),
     }).fetchOffsetsForGroups({ groups: groups.slice(0, 2) })
     expect(result[0].topics[0].partitions[0].offset).toBe('10')
     expect(result[1]).toMatchObject({ errorCode: -1, error })
@@ -743,13 +891,13 @@ describe('multi-group validation and exhaustion', () => {
     const target = broker(0, 9)
     target.offsetFetch.mockResolvedValue({ groups: [row('g0'), row('g1', 16)] })
     const error = new (require('../../errors').KafkaJSServerDoesNotSupportApiKey)('missing')
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest
         .fn()
         .mockResolvedValueOnce(target)
         .mockResolvedValueOnce(target)
         .mockRejectedValue(error),
-    }
+    })
     const result = await createAdmin({ logger, retry, cluster }).fetchOffsetsForGroups({
       groups: groups.slice(0, 2),
     })
@@ -759,12 +907,12 @@ describe('multi-group validation and exhaustion', () => {
   })
   it('resolves omitted partitions from metadata while explicit empty partitions do no work', async () => {
     const target = broker(0, 9)
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn(async () => target),
       addTargetTopic: jest.fn(),
       refreshMetadataIfNecessary: jest.fn(),
       findTopicPartitionMetadata: () => [{ partitionId: 0 }],
-    }
+    })
     const admin = createAdmin({ logger, retry, cluster })
     const result = await admin.fetchOffsetsForGroups({
       groups: [{ groupId: 'g0', topics: [{ topic: 't' }] }],
@@ -799,9 +947,9 @@ describe('second coordinator deadline', () => {
       const admin = createAdmin({
         logger,
         retry,
-        cluster: {
+        cluster: withCoordinatorLeases({
           findGroupCoordinator: async ({ groupId }) => (groupId === 'g0' ? first : second),
-        },
+        }),
       })
       const result = admin
         .fetchOffsetsForGroups({ groups: groups.slice(0, 2), apiTimeout: 5 })
@@ -810,19 +958,22 @@ describe('second coordinator deadline', () => {
           (error) => ({ error })
         )
       try {
-        for (let i = 0; i < 60; i++) await Promise.resolve()
+        await until(
+          () => first.offsetFetch.mock.calls.length > 0 && second.offsetFetch.mock.calls.length > 0
+        )
         expect(first.offsetFetch).toHaveBeenCalledTimes(1)
         expect(second.offsetFetch).toHaveBeenCalledTimes(1)
+        let outcome
         if (withheld) {
           const now = jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 6)
           rejectHeld(new Error('late refusal'))
-          for (let i = 0; i < 60; i++) await Promise.resolve()
+          outcome = await result
           now.mockRestore()
         } else {
           await jest.advanceTimersByTimeAsync(5)
           rejectHeld(new Error('late refusal'))
+          outcome = await result
         }
-        const outcome = await result
         expect(outcome.error).toBe(scope.timeout())
         expect(outcome.value).toBeUndefined()
         expect(scope.cleanups.size).toBe(0)
@@ -841,7 +992,7 @@ describe('legacy admin stable option', () => {
     const admin = createAdmin({
       logger,
       retry,
-      cluster: { findGroupCoordinator: async () => target },
+      cluster: withCoordinatorLeases({ findGroupCoordinator: async () => target }),
     })
     await admin.fetchOffsets({ groupId: 'g', topics: [], requireStable })
     expect(target.offsetFetch.mock.calls[0][0].requireStable ?? false).toBe(requireStable)
@@ -849,7 +1000,7 @@ describe('legacy admin stable option', () => {
   it.each([null, 'true', 1])(
     'refuses invalid legacy stable option %p before lookup',
     async (requireStable) => {
-      const cluster = { findGroupCoordinator: jest.fn() }
+      const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
       const admin = createAdmin({ logger, retry, cluster })
       await expect(admin.fetchOffsets({ groupId: 'g', requireStable })).rejects.toMatchObject({
         name: 'KafkaJSInvalidConfigurationError',

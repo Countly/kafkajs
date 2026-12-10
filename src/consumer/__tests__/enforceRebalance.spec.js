@@ -1,11 +1,13 @@
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const IdleWait = require('../idleWait')
 const RebalanceHooks = require('../rebalanceHooks')
 const handlerContext = require('../handlerContext')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const { createPublicRig, gate, settle } = require('./fixtures/hookRound')
 
 const TOPIC = 't'
@@ -151,11 +153,11 @@ describe('consumer.enforceRebalance', () => {
       protocol: () => ({ name: 'custom', metadata: Buffer.from(`user-data-${++version}`) }),
     }
     const protocol = new ClassicGroupProtocol({
-      cluster: {
+      cluster: withCoordinatorLeases({
         findGroupCoordinator: async () => ({ isConnected: () => true, joinGroup, nodeId: 0 }),
         refreshMetadata: async () => {},
         findTopicPartitionMetadata: () => [],
-      },
+      }),
       groupId: 'group',
       groupInstanceId: null,
       sessionTimeout: 30000,
@@ -166,6 +168,7 @@ describe('consumer.enforceRebalance', () => {
     })
     const group = Object.create(ConsumerGroup.prototype)
     Object.assign(group, {
+      ownership: new GroupOwnership(),
       idleWait: new IdleWait(),
       rebalanceTimeout: 60000,
       cluster: { allowAutoTopicCreation: true },

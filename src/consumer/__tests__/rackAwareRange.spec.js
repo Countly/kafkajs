@@ -24,7 +24,11 @@ const vector = (name) =>
  * @returns {Promise<object[]>} encoded member assignments */
 const assign = (v, rackAware, map) => {
   const cluster = {
-    brokerPool: { metadata: { brokers: v.nodes.map(({ id, rack }) => ({ nodeId: id, rack })) } },
+    // The raw image carries a rack no vector uses, so only a read through `rackOf` can match.
+    brokerPool: {
+      metadata: { brokers: v.nodes.map(({ id }) => ({ nodeId: id, rack: 'raw-image-rack' })) },
+    },
+    rackOf: (nodeId) => v.nodes.find(({ id }) => id === nodeId)?.rack ?? undefined,
     findTopicPartitionMetadata: (topic) =>
       v.topics[topic].map(({ partition, ...p }) => ({ ...p, partitionId: partition })),
   }
@@ -65,6 +69,11 @@ describe('Consumer > rack-aware range', () => {
       'm-1': { 't-a': [2, 3] },
       'm-2': { 't-a': [0, 1] },
     })
+  })
+  it('reads broker racks through cluster.rackOf, not the raw Metadata image', async () => {
+    const v = vector('discriminating')
+    expect(decode(await assign(v, true))).toEqual(v.expected)
+    expect(decode(await assign(v, true))).not.toEqual(decode(await assign(v, false)))
   })
   test.each(['missing', 'nonintersecting', 'all_replicas'])(
     'keeps the %s entry-rule branch a no-op',
@@ -143,6 +152,42 @@ describe('Consumer > rack-aware range', () => {
       'm-1': { a: [2, 3], b: [2, 3], c: [0] },
       'm-2': { a: [0, 1], b: [0, 1], c: [1] },
     })
+  })
+  it('keeps a lone topic that needs no rack matching in ordinary ranges beside a rack-matched topic', async () => {
+    const topics = ['c', 'd']
+    const v = {
+      nodes: [
+        { id: 0, rack: 'r' },
+        { id: 1, rack: 's' },
+      ],
+      topics: {
+        c: [
+          { partition: 0, replicas: [1] },
+          { partition: 1, replicas: [0] },
+        ],
+        d: [0, 1, 2].map((partition) => ({ partition, replicas: [0] })),
+      },
+      members: [
+        ['m-1', 'outside'],
+        ['m-2', 'r'],
+      ].map(([memberId, rackId]) => ({
+        memberId,
+        subscriptionBytesHex: MemberMetadata.encode({
+          version: 3,
+          topics,
+          ownedPartitions: [],
+          generationId: -1,
+          rackId,
+          userData: null,
+        }).toString('hex'),
+      })),
+    }
+    const expected = {
+      'm-1': { c: [0], d: [0, 1] },
+      'm-2': { c: [1], d: [2] },
+    }
+    expect(decode(await assign(v, false))).toEqual(expected)
+    expect(decode(await assign(v, true))).toEqual(expected)
   })
   it('uses the authoritative snapshot for nonleader topics and never fills its holes from stale cache', async () => {
     const v = vector('discriminating')
@@ -257,7 +302,6 @@ describe('Consumer > rack-aware range', () => {
     }))
     const group = {
       logger: { warn: jest.fn() },
-      decodeSubscription: Classic.prototype.decodeSubscription,
       cluster: {
         brokerPool: {
           metadata: { brokers: freshBrokers.map((b) => ({ ...b, rack: 'stale-rack' })) },

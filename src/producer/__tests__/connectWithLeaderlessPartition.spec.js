@@ -1,12 +1,15 @@
 const createProducer = require('../index')
 const Cluster = require('../../cluster')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const {
   requests: { Metadata },
 } = require('../../protocol/requests')
 const { KafkaJSConnectionError, KafkaJSRequestTimeoutError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger, connectionOpts } = require('testHelpers')
+const { Kafka } = require('../../../index')
+const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 
 const LEADER_NOT_AVAILABLE = 5
 const TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53
@@ -21,6 +24,15 @@ const NODES = [1, 2, 3].map((nodeId) => ({
 }))
 const [SEED, , COORDINATOR] = NODES
 const addressOf = ({ host, port }) => `${host}:${port}`
+
+/**
+ * The coordinator transport dials the answered address itself, which this harness's hand-built
+ * brokers cannot serve; these tests cover discovery and the broker table, so its setup succeeds.
+ * @param {import('../../cluster')} cluster
+ * @returns {void}
+ */
+const skipCoordinatorSetup = (cluster) =>
+  jest.spyOn(cluster.coordinatorRegistry, 'ensureTransportConnected').mockResolvedValue(undefined)
 
 const topicMetadata = (topic, partitionErrorCode = 0) => ({
   topicErrorCode: 0,
@@ -108,13 +120,15 @@ const createCluster = () => {
         return this.disconnect()
       },
       metadata: (topics = []) => answer('Metadata', { topics }, () => answerMetadata(topics)),
-      findGroupCoordinator: ({ groupId, coordinatorType }) =>
+      findGroupCoordinator: ({ groupId, coordinatorType, [ON_WRITE]: onWrite }) =>
         answer('FindCoordinator', { groupId, coordinatorType }, () => {
           if (failure() && failure().times > 0) {
             failure().times -= 1
             throw failure().error
           }
 
+          // Like Broker: the write hook runs before the frame is written, its commit after.
+          onWrite?.()?.()
           const { nodeId, host, port } = control.coordinator
           return { coordinator: { nodeId, host, port } }
         }),
@@ -171,28 +185,49 @@ describe('Producer > connect while an unrelated partition has no leader', () => 
   )
 
   test('a transactional producer connects, and its transaction initializes at the coordinator', async () => {
-    producer = createProducer({
-      cluster,
-      logger: newLogger(),
-      retry: RETRY,
-      transactionalId: 'txn-a',
-    })
+    const wire = producerScript(
+      createScriptedCluster({
+        nodes: NODES.map(({ nodeId: id, host, port }) => ({ id, host, port })),
+        profile: 'tv1',
+      })
+    )
+      .answer('InitProducerId', () => ({ producerId: '1000', producerEpoch: 0 }))
+      .answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: COORDINATOR.nodeId,
+          host: COORDINATOR.host,
+          port: COORDINATOR.port,
+          errorCode: 0,
+          errorMessage: null,
+        })),
+      }))
+    const transactional = new Kafka(
+      wire.kafkaOptions({ brokers: [addressOf(SEED)], retry: RETRY })
+    ).producer({ transactionalId: 'txn-a' })
+    try {
+      await expect(transactional.connect()).resolves.toBeUndefined()
+      const transaction = await transactional.transaction()
+      await transaction.abort()
 
-    await expect(producer.connect()).resolves.toBeUndefined()
-    const transaction = await producer.transaction()
-    await transaction.abort()
-
-    const coordinatorLookup = {
-      api: 'FindCoordinator',
-      groupId: 'txn-a',
-      coordinatorType: COORDINATOR_TYPES.TRANSACTION,
+      expect(
+        wire
+          .requests()
+          .filter(({ api }) => api !== 'ApiVersions')
+          .map(({ api, node, fields }) => [
+            api,
+            node,
+            api === 'FindCoordinator' ? fields.keyType : fields.transactionalId,
+          ])
+      ).toEqual([
+        ['InitProducerId', SEED.nodeId, null],
+        ['FindCoordinator', SEED.nodeId, COORDINATOR_TYPES.TRANSACTION],
+        ['InitProducerId', COORDINATOR.nodeId, 'txn-a'],
+      ])
+    } finally {
+      await transactional.disconnect()
     }
-    expect(requests).toEqual([
-      { api: 'InitProducerId', address: addressOf(SEED), transactionalId: null },
-      { ...coordinatorLookup, address: addressOf(SEED) },
-      { api: 'InitProducerId', address: addressOf(COORDINATOR), transactionalId: 'txn-a' },
-      { ...coordinatorLookup, address: addressOf(COORDINATOR) },
-    ])
+    wire.assertClean()
   })
 
   test('InitProducerId goes to a connected broker, not to the controller the metadata names', async () => {
@@ -211,15 +246,19 @@ describe('Producer > connect while an unrelated partition has no leader', () => 
     ])
   })
 
-  test('a coordinator already in the broker table is reached through its cached broker', async () => {
+  test('a coordinator already in the broker table is reached at its answered address and the table keeps its broker', async () => {
     await cluster.connect()
     await cluster.addTargetTopic('healthy')
     const cached = cluster.brokerPool.brokers[COORDINATOR.nodeId]
+    skipCoordinatorSetup(cluster)
 
     const coordinator = await cluster.findGroupCoordinator({ groupId: 'group-a' })
 
-    expect(coordinator).toBe(cached)
-    expect(coordinator.connectionPool.rack).toEqual(COORDINATOR.rack)
+    expect(coordinator).toMatchObject({ nodeId: COORDINATOR.nodeId })
+    expect(addressOf(coordinator)).toEqual(addressOf(COORDINATOR))
+    expect(coordinator).not.toBe(cached)
+    expect(cluster.brokerPool.brokers[COORDINATOR.nodeId]).toBe(cached)
+    expect(cluster.rackOf(COORDINATOR.nodeId)).toEqual(COORDINATOR.rack)
   })
 
   test.each([
@@ -268,70 +307,67 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
       .filter((broker) => broker.isConnected())
       .map((broker) => addressOf(broker.connectionPool))
 
-  test('a coordinator added by address keeps its object when a refresh names its rack', async () => {
+  test('a coordinator lookup before the first Metadata response adds nothing to the broker table', async () => {
     await cluster.connect()
+    skipCoordinatorSetup(cluster)
+
     const coordinator = await findTransactionCoordinator()
-    expect(coordinator.connectionPool.rack).toBeNull()
+
+    expect(addressOf(coordinator)).toEqual(addressOf(COORDINATOR))
+    expect(cluster.brokerPool.hasNode(COORDINATOR.nodeId)).toBe(false)
 
     await cluster.addTargetTopic('healthy')
-
-    expect(cluster.brokerPool.brokers[COORDINATOR.nodeId]).toBe(coordinator)
-    expect(coordinator.connectionPool.rack).toEqual(COORDINATOR.rack)
-    expect(coordinator.disconnect).not.toHaveBeenCalled()
-
-    await cluster.disconnect()
-    expect(coordinator.disconnect).toHaveBeenCalledTimes(1)
+    const listed = cluster.brokerPool.brokers[COORDINATOR.nodeId]
+    expect(listed).not.toBe(coordinator)
+    expect(cluster.rackOf(COORDINATOR.nodeId)).toEqual(COORDINATOR.rack)
   })
 
-  test('a coordinator added by address keeps its object when a leader hint names its rack', async () => {
-    await cluster.connect()
-    const coordinator = await findTransactionCoordinator()
-
-    await cluster.brokerPool.applyNodeEndpoints([COORDINATOR])
-
-    expect(cluster.brokerPool.brokers[COORDINATOR.nodeId]).toBe(coordinator)
-    expect(coordinator.connectionPool.rack).toEqual(COORDINATOR.rack)
-    expect(coordinator.disconnect).not.toHaveBeenCalled()
-  })
-
-  test("a coordinator at the seed broker's address is the seed broker: one connection per address", async () => {
+  test("a coordinator at the seed broker's address does not adopt the seed broker", async () => {
     control.coordinator = SEED
     await cluster.connect()
+    skipCoordinatorSetup(cluster)
 
     const coordinator = await findTransactionCoordinator()
 
-    expect(coordinator).toBe(cluster.brokerPool.seedBroker)
     expect(coordinator.nodeId).toEqual(SEED.nodeId)
-    expect(cluster.brokerPool.brokers[SEED.nodeId]).toBe(coordinator)
+    expect(coordinator).not.toBe(cluster.brokerPool.seedBroker)
+    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
     expect(connectedAddresses()).toEqual([addressOf(SEED)])
-
-    await cluster.addTargetTopic('healthy')
-    await Promise.all(Object.values(cluster.brokerPool.brokers).map((broker) => broker.connect()))
-
-    const addresses = connectedAddresses()
-    expect(addresses).toHaveLength(NODES.length)
-    expect(new Set(addresses).size).toEqual(NODES.length)
   })
 
-  test("a hint for an unknown node at the adopted seed's address does not adopt the seed again", async () => {
+  test('a hint before the first image makes no broker and keeps the bootstrap broker', async () => {
     await cluster.connect()
+    const { seedBroker } = cluster.brokerPool
+    const brokersCreated = created.length
+
+    await cluster.brokerPool.applyNodeEndpoints([SEED])
+
+    expect(cluster.brokerPool.brokers).toEqual({})
+    expect(cluster.brokerPool.hasNode(SEED.nodeId)).toBe(false)
+    expect(cluster.brokerPool.seedBroker).toBe(seedBroker)
+    expect(seedBroker.nodeId).toBeUndefined()
+    expect(cluster.rackOf(SEED.nodeId)).toBeUndefined()
+    expect(created).toHaveLength(brokersCreated)
+    expect(connectedAddresses()).toEqual([addressOf(SEED)])
+  })
+
+  test('the first Metadata response retires the seed broker, and a later one drops a hinted node it does not name', async () => {
+    await cluster.connect()
+    const { seedBroker } = cluster.brokerPool
     await cluster.addTargetTopic('healthy')
-    const { brokers, seedBroker } = cluster.brokerPool
-    expect(brokers[SEED.nodeId]).toBe(seedBroker)
+    expect(cluster.brokerPool.seedBroker).toBeUndefined()
+    expect(cluster.brokerPool.brokers[SEED.nodeId]).not.toBe(seedBroker)
+    expect(seedBroker.disconnect).toHaveBeenCalledTimes(1)
 
     await cluster.brokerPool.applyNodeEndpoints([{ ...SEED, nodeId: 4 }])
-
     const stray = cluster.brokerPool.brokers[4]
-    expect(stray).not.toBe(seedBroker)
-    expect(seedBroker.nodeId).toEqual(SEED.nodeId)
+    expect(stray).not.toBe(cluster.brokerPool.brokers[SEED.nodeId])
 
     await cluster.refreshMetadata()
 
     expect(cluster.brokerPool.brokers[4]).toBeUndefined()
     expect(stray.disconnect).toHaveBeenCalledTimes(1)
-    expect(seedBroker.disconnect).not.toHaveBeenCalled()
-    expect(seedBroker.isConnected()).toBe(true)
-    expect(seedBroker.nodeId).toEqual(SEED.nodeId)
+    expect(cluster.brokerPool.brokers[SEED.nodeId].disconnect).not.toHaveBeenCalled()
   })
 
   test.each([
@@ -340,10 +376,11 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
   ])('%s on the seed broker before the first Metadata response is retried', async (_, error) => {
     await cluster.connect()
     control.findCoordinatorFailure = { error: error(), times: 1 }
+    skipCoordinatorSetup(cluster)
 
     const coordinator = await findTransactionCoordinator()
 
-    expect(addressOf(coordinator.connectionPool)).toEqual(addressOf(COORDINATOR))
+    expect(addressOf(coordinator)).toEqual(addressOf(COORDINATOR))
     expect(control.findCoordinatorFailure.times).toEqual(0)
   })
 
@@ -359,11 +396,12 @@ describe('Cluster > findGroupCoordinator while the broker table is incomplete', 
   ])('the seed broker is connected before FindCoordinator, %s', async (_, prepare) => {
     await prepare()
     requests.length = 0
+    skipCoordinatorSetup(cluster)
 
     const coordinator = await findTransactionCoordinator()
 
     expect(cluster.brokerPool.seedBroker.isConnected()).toBe(true)
-    expect(addressOf(coordinator.connectionPool)).toEqual(addressOf(COORDINATOR))
+    expect(addressOf(coordinator)).toEqual(addressOf(COORDINATOR))
     expect(requests).toEqual([
       {
         api: 'FindCoordinator',

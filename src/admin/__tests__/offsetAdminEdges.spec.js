@@ -1,6 +1,7 @@
 const createAdmin = require('..')
 const { KafkaJSInvalidConfigurationError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 1, factor: 0 }
@@ -39,7 +40,7 @@ describe('delete group offsets edges', () => {
     ['a null topic row', [null]],
     ['an empty topic name', [{ topic: '', partitions: [0] }]],
   ])('rejects %s before any coordinator lookup', async (_label, topics) => {
-    const cluster = { findGroupCoordinator: jest.fn() }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: jest.fn() })
     const admin = createAdmin({ cluster, logger, retry })
 
     const error = await rejection(admin.deleteOffsets({ groupId: 'g', topics }))
@@ -49,7 +50,7 @@ describe('delete group offsets edges', () => {
     expect(cluster.findGroupCoordinator).not.toHaveBeenCalled()
   })
 
-  test('a whole-response NOT_COORDINATOR answer looks the coordinator up again', async () => {
+  test('a whole-response NOT_COORDINATOR answer is final for every partition, with no second lookup', async () => {
     const moved = {
       offsetDelete: jest.fn(async () => ({ errorCode: 16, topics: [] })),
     }
@@ -67,21 +68,21 @@ describe('delete group offsets edges', () => {
         ],
       })),
     }
-    const cluster = {
+    const cluster = withCoordinatorLeases({
       findGroupCoordinator: jest.fn().mockResolvedValueOnce(moved).mockResolvedValueOnce(current),
-    }
+    })
 
     const result = await createAdmin({ cluster, logger, retry }).deleteOffsets({
       groupId: 'g',
       topics: [{ topic: 't', partitions: [0, 1] }],
     })
 
-    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
+    expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
     expect(moved.offsetDelete).toHaveBeenCalledTimes(1)
-    expect(current.offsetDelete).toHaveBeenCalledTimes(1)
+    expect(current.offsetDelete).not.toHaveBeenCalled()
     expect(result.topics[0].partitions.map((p) => [p.partition, p.errorCode])).toEqual([
-      [0, 0],
-      [1, 0],
+      [0, 16],
+      [1, 16],
     ])
   })
 })
@@ -99,7 +100,7 @@ describe('fetch offsets for groups edges', () => {
         ]),
       ],
     }))
-    const cluster = { findGroupCoordinator: async () => broker }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: async () => broker })
 
     const [result] = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
       groups,
@@ -116,7 +117,7 @@ describe('fetch offsets for groups edges', () => {
     const broker = coordinator(0, 7, async () => ({
       responses: [{ topic: 't', partitions: [partitionRow(0), partitionRow(1), partitionRow(2)] }],
     }))
-    const cluster = { findGroupCoordinator: async () => broker }
+    const cluster = withCoordinatorLeases({ findGroupCoordinator: async () => broker })
 
     const [result] = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
       groups,
@@ -144,9 +145,9 @@ describe('fetch offsets for groups edges', () => {
       const moved = coordinator(0, version, answer)
       moved.offsetFetch.mockRejectedValueOnce(createErrorFromCode(16))
       const current = coordinator(1, version, answer)
-      const cluster = {
+      const cluster = withCoordinatorLeases({
         findGroupCoordinator: jest.fn().mockResolvedValueOnce(moved).mockResolvedValueOnce(current),
-      }
+      })
 
       const [result] = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
         groups,

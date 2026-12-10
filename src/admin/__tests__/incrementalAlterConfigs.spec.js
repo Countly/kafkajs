@@ -12,6 +12,9 @@ const { SET, DELETE, APPEND, SUBTRACT } = AlterConfigOpTypes
 const INVALID_CONFIG = 40
 const NOT_CONTROLLER = 41
 
+/** The string a broker reads back from the bytes a request carried for `id`. */
+const echoOf = (id) => Buffer.from(id, 'utf8').toString('utf8')
+
 /** @returns {{ type: number, name: string, configEntries: object[] }} a valid TOPIC resource */
 const topicResource = (overrides = {}) => ({
   type: TOPIC,
@@ -95,6 +98,14 @@ describe('Admin > incrementalAlterConfigs > validation', () => {
     [
       'the same resource appears twice',
       [topicResource(), topicResource()],
+      /^Invalid resources array, it cannot have multiple entries for the same resource/,
+    ],
+    [
+      'two resource names are written as the same bytes',
+      [
+        topicResource({ type: GROUP, name: 'team-\uD800' }),
+        topicResource({ type: GROUP, name: 'team-\uD801' }),
+      ],
       /^Invalid resources array, it cannot have multiple entries for the same resource/,
     ],
     [
@@ -277,22 +288,53 @@ describe('Admin > incrementalAlterConfigs > results', () => {
     }
   )
 
-  test('answers UNKNOWN for a resource the broker left out, never a success', async () => {
-    const answer = async ({ resources }) => ({ resources: [resultFor(resources[0])] })
-    const { admin } = adminOverStubs(answer)
-    const resources = [topicResource({ name: 'answered' }), topicResource({ name: 'forgotten' })]
+  // A lone surrogate is written as U+FFFD, so a broker echoes that and not the string that was asked.
+  describe('a resource name with a lone surrogate', () => {
+    const echoing = (overrides = {}) =>
+      adminOverStubs(async ({ resources }) => ({
+        resources: resources.map(({ type, name }) =>
+          resultFor({ type, name: echoOf(name) }, overrides)
+        ),
+      }))
+
+    test('is answered under the name the caller gave when the broker echoes the bytes sent', async () => {
+      const { admin, controller } = echoing()
+      const resources = [
+        topicResource({ type: GROUP, name: 'team-\uD800' }),
+        topicResource({ name: 'plain' }),
+      ]
+
+      const response = await admin.incrementalAlterConfigs({ resources })
+
+      expect(response).toEqual({
+        resources: resources.map(({ type, name }) => resultFor({ type, name })),
+      })
+      expect(
+        controller.incrementalAlterConfigs.mock.calls[0][0].resources.map((r) => echoOf(r.name))
+      ).toEqual(['team-�', 'plain'])
+      expect(controller.incrementalAlterConfigs).toHaveBeenCalledTimes(1)
+    })
+
+    test('keeps the code and message the broker answered, under the name the caller gave', async () => {
+      const { admin } = echoing({ errorCode: INVALID_CONFIG, errorMessage: 'not a list' })
+      const resources = [topicResource({ type: GROUP, name: 'team-\uD800' })]
+
+      const response = await admin.incrementalAlterConfigs({ resources })
+
+      expect(response.resources).toEqual([
+        resultFor(resources[0], { errorCode: INVALID_CONFIG, errorMessage: 'not a list' }),
+      ])
+    })
+  })
+
+  test('answers an ordinary Unicode resource name under that name', async () => {
+    const name = 'über-\u{1F600}'
+    const { admin } = adminOverStubs()
+    const resources = [topicResource({ type: GROUP, name })]
 
     const response = await admin.incrementalAlterConfigs({ resources })
 
-    expect(response.resources).toEqual([
-      resultFor(resources[0]),
-      {
-        errorCode: -1,
-        errorMessage: 'The broker did not answer for this resource',
-        resourceType: TOPIC,
-        resourceName: 'forgotten',
-      },
-    ])
+    expect(response.resources).toEqual([resultFor(resources[0])])
   })
 
   test.each([[29], [INVALID_CONFIG], [42], [44]])(
@@ -324,7 +366,7 @@ describe('Admin > incrementalAlterConfigs > failures', () => {
     expect(controller.incrementalAlterConfigs).toHaveBeenCalledTimes(1)
   })
 
-  test('sends the whole call again when a resource answers NOT_CONTROLLER, as Java does', async () => {
+  test('reports a mutation resource that answers NOT_CONTROLLER without resending', async () => {
     let attempt = 0
     const answer = async ({ resources }) => {
       attempt += 1
@@ -338,12 +380,12 @@ describe('Admin > incrementalAlterConfigs > failures', () => {
 
     const response = await admin.incrementalAlterConfigs({ resources: [topicResource()] })
 
-    expect(response.resources[0].errorCode).toBe(0)
-    expect(controller.incrementalAlterConfigs).toHaveBeenCalledTimes(2)
-    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(2)
+    expect(response.resources[0].errorCode).toBe(NOT_CONTROLLER)
+    expect(controller.incrementalAlterConfigs).toHaveBeenCalledTimes(1)
+    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
   })
 
-  test('gives up with KafkaJSNumberOfRetriesExceeded when NOT_CONTROLLER persists', async () => {
+  test('retries validation and gives up when NOT_CONTROLLER persists', async () => {
     const answer = async ({ resources }) => ({
       resources: resources.map((resource) => resultFor(resource, { errorCode: NOT_CONTROLLER })),
     })
@@ -354,7 +396,7 @@ describe('Admin > incrementalAlterConfigs > failures', () => {
     })
 
     await expect(
-      admin.incrementalAlterConfigs({ resources: [topicResource()] })
+      admin.incrementalAlterConfigs({ resources: [topicResource()], validateOnly: true })
     ).rejects.toMatchObject({ name: 'KafkaJSNumberOfRetriesExceeded', retriable: false })
     expect(controller.incrementalAlterConfigs).toHaveBeenCalledTimes(2)
   })
@@ -427,6 +469,21 @@ describe('Admin > incrementalAlterConfigs > on the wire', () => {
     expect(harness.requests[0].body.toString('hex')).toEqual(
       vector('Request', 'set').hex.replace('063630303030', '01')
     )
+  })
+
+  test('refuses an answer whose Responses list is null', async () => {
+    // ThrottleTimeMs 0, Responses 00 (the compact null), body tags 00
+    const admin = adminOverBroker('000000000000')
+
+    await expect(
+      admin.incrementalAlterConfigs({ resources: [topicResource()] })
+    ).rejects.toMatchObject({
+      name: 'KafkaJSUnknownOutcomeError',
+      cause: expect.objectContaining({
+        name: 'KafkaJSPartialMessageError',
+        message: expect.stringContaining('IncrementalAlterConfigsResponse.Responses'),
+      }),
+    })
   })
 
   test('resolves the per-resource results the broker answered', async () => {

@@ -53,12 +53,12 @@ const stubBrokers = (cluster, responses) => {
     isConnected: () => true,
     connect: async () => {},
     disconnect: async () => {},
-    metadata: async () => responses.shift(),
+    metadata: async (topics) =>
+      typeof responses === 'function' ? responses(topics) : responses.shift(),
     connectionPool: { host: '127.0.0.1', port: 9092, rack: null },
   }
-  cluster.brokerPool.seedBroker = broker
   cluster.brokerPool.findConnectedBroker = async () => broker
-  cluster.brokerPool.buildConnectionPool = async ({ host, port, rack }) => ({ host, port, rack })
+  cluster.brokerPool.connectionPoolBuilder.buildAddressed = ({ host, port }) => ({ host, port })
   cluster.brokerPool.createBroker = ({ nodeId, connectionPool }) => ({
     ...broker,
     nodeId,
@@ -126,6 +126,61 @@ describe('Cluster > metadata cache wiring', () => {
     expect(events).toEqual([{ topic: 'test-topic', previousTopicId: ID_A, topicId: ID_B }])
   })
 
+  describe('topics the client no longer wants', () => {
+    const ID_C = '21222324-2526-2728-292a-2b2c2d2e2f30'
+    const shortId = (i) => `00000000-0000-0000-0000-0000000000${String(i + 1).padStart(2, '0')}`
+
+    /** Answers like a broker holding `live` (name -> id): a deleted name fails with code 3. */
+    const brokerOf = (live) => (topics) => {
+      const names = topics && topics.length > 0 ? topics : [...live.keys()]
+      const missing = names.find((name) => !live.has(name))
+      if (missing) throw createErrorFromCode(3)
+      const answer = metadata({ topicId: null, leader: 1, leaderEpoch: 0 })
+      const [row] = answer.topicMetadata
+      answer.topicMetadata = names.map((name) => ({ ...row, topic: name, topicId: live.get(name) }))
+      return answer
+    }
+
+    test('an admin that described short-lived topics holds no entry for them once they are gone', async () => {
+      const live = new Map()
+      stubBrokers(cluster, brokerOf(live))
+      for (let i = 0; i < 5; i++) {
+        live.set(`short-${i}`, shortId(i))
+        await cluster.metadata({ topics: [`short-${i}`] })
+      }
+      for (let i = 0; i < 5; i++) live.delete(`short-${i}`)
+      live.set('other-topic', ID_B)
+
+      await cluster.metadata({ topics: ['other-topic'] })
+      await expect(cluster.metadata({ topics: ['short-0'] })).rejects.toHaveProperty(
+        'type',
+        'UNKNOWN_TOPIC_OR_PARTITION'
+      )
+
+      expect([...cluster.metadataCache.topics.keys()]).toEqual(['other-topic'])
+      for (let i = 0; i < 5; i++) expect(cluster.topicName(shortId(i))).toBeUndefined()
+    })
+
+    test('a targeted topic deleted and recreated meanwhile is still reported as recreated', async () => {
+      const live = new Map([
+        ['test-topic', ID_A],
+        ['other-topic', ID_B],
+      ])
+      stubBrokers(cluster, brokerOf(live))
+      await cluster.addTargetTopic('test-topic')
+
+      await cluster.metadata({ topics: ['other-topic'] })
+      live.delete('test-topic')
+      await cluster.metadata({ topics: ['other-topic'] })
+      expect(cluster.topicId('test-topic')).toEqual(ID_A)
+
+      live.set('test-topic', ID_C)
+      await cluster.refreshMetadata()
+
+      expect(events).toEqual([{ topic: 'test-topic', previousTopicId: ID_A, topicId: ID_C }])
+    })
+  })
+
   test('onTopicRecreated subscribes and its return value unsubscribes', async () => {
     const seen = []
     const unsubscribe = cluster.onTopicRecreated((event) => seen.push(event.payload.topic))
@@ -148,33 +203,33 @@ describe('Cluster > metadata cache wiring', () => {
     expect(events).toHaveLength(2)
   })
 
-  test('cache.update runs before the awaited broker rebuild that follows the assignment', async () => {
-    // The guard must be applied while nothing else has had a chance to read brokerPool.metadata.
+  test('the broker table is built before cache.update wakes routing listeners', async () => {
+    // Listeners the cache wakes must find every broker the image names.
     const responses = [metadata({ topicId: ID_A, leader: 1, leaderEpoch: 5 })]
     stubBrokers(cluster, responses)
 
     const order = []
     const update = cluster.metadataCache.update.bind(cluster.metadataCache)
-    cluster.metadataCache.update = (m) => {
+    cluster.metadataCache.update = (...args) => {
       order.push('update')
-      return update(m)
+      return update(...args)
     }
-    const build = cluster.brokerPool.buildConnectionPool.bind(cluster.brokerPool)
-    cluster.brokerPool.buildConnectionPool = async (d) => {
-      order.push('buildConnectionPool')
+    const { connectionPoolBuilder } = cluster.brokerPool
+    const build = connectionPoolBuilder.buildAddressed
+    connectionPoolBuilder.buildAddressed = (d) => {
+      order.push('buildAddressed')
       return build(d)
     }
 
     await cluster.brokerPool.refreshMetadata(['test-topic'])
-    expect(order).toEqual(['update', 'buildConnectionPool'])
+    // One build per broker the image names (nodes 1 and 2), both before the cache wakes anyone.
+    expect(order).toEqual(['buildAddressed', 'buildAddressed', 'update'])
   })
 
   test('update() runs with no await between it and the metadata assignment', () => {
-    // Source-level proof, not a timing race: `order[0] === 'update'` above only shows update()
-    // runs before buildConnectionPool, which is reached through a *later* await in the same
-    // function - any await inserted directly after the assignment would still pass that test.
-    // This asserts the no-intervening-await guarantee directly, by inspecting the method body
-    // between the two statements for a bare `await`.
+    // Source-level proof, not a timing race: the order test above cannot see an await inserted
+    // between the assignment and update(). This asserts the no-intervening-await guarantee
+    // directly, by inspecting the method body between the two statements for a bare `await`.
     const source = BrokerPool.prototype.refreshMetadataUnshared.toString()
     const assignmentText = 'this.metadata = response'
     const assignmentIndex = source.lastIndexOf(assignmentText)
@@ -283,9 +338,10 @@ describe('Cluster > metadata cache wiring', () => {
     expect(refresh).not.toHaveBeenCalled()
   })
 
-  test('an unscoped refresh prunes vanished topics, a scoped one leaves them alone', async () => {
+  test('an unscoped refresh prunes vanished topics, a scoped one leaves targeted ones alone', async () => {
     // An empty topic list is encoded as the null array, so the response describes the whole
     // cluster - which is what makes a topic missing from it evidence that it is gone.
+    cluster.targetTopics.add('test-topic')
     const empty = { ...metadata({ topicId: ID_A, leader: 1, leaderEpoch: 5 }), topicMetadata: [] }
     stubBrokers(cluster, [
       metadata({ topicId: ID_A, leader: 1, leaderEpoch: 5 }),

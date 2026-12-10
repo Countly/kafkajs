@@ -2607,9 +2607,10 @@ describe('membership acquisition observation', () => {
     ])
     expect(observer.find('["records",0,"0",null,null]', 1, 'A')).toBe(acquisition.id)
     expect(observer.find('["records",0,"1",null,null]', 32767, 'A')).toBe(acquisition.id)
+    const counts = cohort.walk.deliver.deliveryCounts
     await node.loop.dispatchCohorts([cohort])
     expect(handled).toEqual([1, 32767])
-    cohort.walk.deliver.deliveryCounts.fill(2)
+    counts.fill(2)
     partition.messages.forEach((message) => (message.deliveryCount = 3))
     expect(JSON.parse(JSON.stringify(acquisition)).records).toEqual([
       { identity: '["records",0,"0",null,null]', deliveryCount: 1 },

@@ -1,6 +1,9 @@
 const ClassicGroupProtocol = require('../groupProtocol/classic')
 const ConsumerGroup = require('../consumerGroup')
+const GroupOwnership = require('../groupOwnership')
 const { MemberMetadata } = require('../assignerProtocol')
+const CoordinatorLookup = require('../coordinatorLookup')
+const { withGroupCoordinator } = require('../../../testHelpers/coordinatorLeases')
 
 beforeEach(() => {
   expect(typeof ClassicGroupProtocol.prototype.leaderMetadata).toBe('function')
@@ -84,6 +87,7 @@ const { connectionOpts, newLogger } = require('testHelpers')
 /** @returns {object} actual round methods with private, non-network dependencies */
 const roundGroup = () => {
   const group = Object.create(ConsumerGroup.prototype)
+  group.ownership = new GroupOwnership()
   group.idleWait = new IdleWait()
   group.rebalanceTimeout = 1000
   group.cluster = { allowAutoTopicCreation: true }
@@ -165,35 +169,43 @@ describe('round deadline ownership', () => {
 /** @param {Function} assign @returns {object} real classic sync with counted, non-network boundaries */
 const leader = (assign) => {
   const protocol = Object.create(ClassicGroupProtocol.prototype)
-  Object.assign(protocol, {
-    groupId: 'group',
-    memberId: 'a',
-    leaderId: 'a',
-    generationId: 1,
-    groupProtocol: 'custom',
-    protocolType: 'consumer',
-    mode: 'eager',
-    members: [
-      { memberId: 'a', ...member(['A']) },
-      { memberId: 'b', ...member(['B']) },
-    ],
-    assigners: [{ name: 'custom', assign }],
-    logger: { debug() {}, warn() {} },
-    cluster: {
+  const assigners = [{ name: 'custom', assign }]
+  const coordinator = {
+    syncGroup: jest.fn(async () => ({
+      memberAssignment: require('../assignerProtocol').MemberAssignment.encode({
+        version: 0,
+        assignment: { A: [0] },
+      }),
+    })),
+  }
+  const cluster = withGroupCoordinator(
+    {
       refreshMetadata: jest.fn(async () => {}),
       findTopicPartitionMetadata: () => [{ partitionId: 0 }],
       groupMetadata: jest.fn(async () => ({
         topicMetadata: [{ topic: 'B', topicErrorCode: 0, partitionMetadata: [{ partitionId: 1 }] }],
       })),
     },
-    coordinator: {
-      syncGroup: jest.fn(async () => ({
-        memberAssignment: require('../assignerProtocol').MemberAssignment.encode({
-          version: 0,
-          assignment: { A: [0] },
-        }),
-      })),
-    },
+    coordinator
+  )
+  Object.assign(protocol, {
+    groupId: 'group',
+    memberId: 'a',
+    leaderId: 'a',
+    generationId: 1,
+    groupProtocol: 'custom',
+    selectedAssigner: assigners[0],
+    protocolType: 'consumer',
+    mode: 'eager',
+    members: [
+      { memberId: 'a', ...member(['A']) },
+      { memberId: 'b', ...member(['B']) },
+    ],
+    assigners,
+    logger: { debug() {}, warn() {} },
+    cluster,
+    coordinator,
+    coordinatorLookup: new CoordinatorLookup({ cluster, groupId: 'group' }),
   })
   return protocol
 }

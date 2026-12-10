@@ -61,6 +61,22 @@ describe('Producer > the buffer > admission', () => {
     })
   })
 
+  test('refuses at once, taking nothing, when the transaction has already failed', () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    const error = new Error('transaction aborted')
+    const signal = { error, add: jest.fn(), delete: jest.fn() }
+
+    expect(() => admission.acquire(10, noDeadline(), signal)).toThrow(error)
+
+    expect(signal.add).not.toHaveBeenCalled()
+    expect(countersOf(admission)).toEqual({
+      available: 1000,
+      reserved: 0,
+      waitingBytes: 0,
+      debts: 0,
+    })
+  })
+
   test('grants in arrival order: a small send behind a large waiter waits too', async () => {
     const admission = new Admission({ capacity: 1000, maxBlockMs: 10000 })
     const first = admission.acquire(900, noDeadline())
@@ -564,6 +580,8 @@ describe('Producer > the buffer > through the producer', () => {
     }
   )
 
+  const valueGetterError = new Error('the value cannot be read')
+
   test.each([
     [
       'an unencodable record',
@@ -577,17 +595,23 @@ describe('Producer > the buffer > through the producer', () => {
         const timestamp = Long.fromValue(5n)
         Object.defineProperty(timestamp, 'value', {
           get: () => {
-            throw new Error('the value cannot be read')
+            throw valueGetterError
           },
         })
         return { messages: [{ value: 'v', timestamp }] }
       },
-      KafkaJSInvalidConfigurationError,
+      valueGetterError,
       null,
     ],
     [
       'a timestamp that only claims to be a Date',
       () => ({ messages: [{ value: 'v', timestamp: Object.create(Date.prototype) }] }),
+      KafkaJSInvalidConfigurationError,
+      null,
+    ],
+    [
+      'a timestamp that converts to no primitive',
+      () => ({ messages: [{ value: 'v', timestamp: Object.create(null) }] }),
       KafkaJSInvalidConfigurationError,
       null,
     ],
@@ -601,7 +625,7 @@ describe('Producer > the buffer > through the producer', () => {
     ],
   ])(
     'inside a transaction, %s leaves the transaction unarmed',
-    async (_, send, ErrorClass, createPartitioner) => {
+    async (_, send, expected, createPartitioner) => {
       const { producer, transaction, admission, release } = await transactional({
         capacity: 1048576,
         ...(createPartitioner ? { createPartitioner: createPartitioner() } : {}),
@@ -609,7 +633,8 @@ describe('Producer > the buffer > through the producer', () => {
 
       const error = await transaction.send({ topic: TOPIC, ...send() }).catch((e) => e)
 
-      expect(error).toBeInstanceOf(ErrorClass)
+      if (expected instanceof Error) expect(error).toBe(expected)
+      else expect(error).toBeInstanceOf(expected)
       expect(error).not.toBeInstanceOf(KafkaJSTransactionAbortableError)
       expect(countersOf(admission)).toEqual(quiescent(admission))
       await release()
@@ -686,5 +711,39 @@ describe('Producer > the buffer > cancelling the waiters', () => {
     expect(waiting.state).toBe('rejected')
     expect(later).toBeInstanceOf(Reservation)
     expect(admission.reserved).toBe(900)
+  })
+
+  test('a cancel an async hook makes as the wait of a send begins rejects that send with the cancel error, and it never waits', async () => {
+    const asyncHooks = require('async_hooks')
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    const held = admission.acquire(1000, noDeadline())
+    const timers = jest.getTimerCount()
+    const closed = new Error('closed')
+    let fired = false
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const hook = asyncHooks.createHook({
+      init(_asyncId, type) {
+        if (fired || type !== 'PROMISE') return
+        if (!new Error().stack.includes('Admission.acquire')) return
+        fired = true
+        hook.disable()
+        admission.cancel(closed)
+      },
+    })
+    hook.enable()
+    let waiting
+    try {
+      waiting = admission.acquire(10, noDeadline())
+    } finally {
+      hook.disable()
+    }
+
+    await expect(waiting).rejects.toBe(closed)
+
+    expect(fired).toBe(true)
+    expect(admission.waitingBytes).toBe(0)
+    expect(jest.getTimerCount()).toBe(timers)
+    held.releaseAll()
+    expect(countersOf(admission)).toEqual(quiescent(admission))
   })
 })

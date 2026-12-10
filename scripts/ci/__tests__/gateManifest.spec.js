@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const { laneSelector } = require('../testLanes')
 
 const root = path.join(__dirname, '..', '..', '..')
 const gate = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'gate.json'), 'utf8'))
@@ -17,6 +18,7 @@ const LIVE_ARMS = {
   ADMIN_TOKENS_E2E: 'docker-compose.tokens.yml',
   ADMIN_LOGDIRS_E2E: 'docker-compose.logdirs.yml',
   ADMIN_TIERED_E2E: 'docker-compose.tiered.yml',
+  SHARE_BUDGET_E2E: 'docker-compose.share.yml',
 }
 
 /** @returns {string[]} the `needs` flags the workflow's "Read check" step accepts */
@@ -36,6 +38,12 @@ const patternsOf = (check) => {
   return patterns
 }
 
+/** The two slow tooling specs that run one at a time in their own job, never in the whole-suite unit run. */
+const HEAVY = [
+  'scripts/soak/__tests__/finalSoakRehearsal.spec.js',
+  'scripts/soak/__tests__/originalSharePriming.spec.js',
+]
+
 describe('exit gate manifest', () => {
   test('decoder performance uses three parallel capped partitions and a combined check with the original id', () => {
     const yaml = require('js-yaml')
@@ -46,7 +54,8 @@ describe('exit gate manifest', () => {
     expect(check.command).toContain('--partition "$PARTITION"')
     expect(check.command).toMatch(/\|\| exit 1$/)
     const planStep = jobs.plan.steps.find(({ id }) => id === 'plan')
-    expect(planStep.env.ONLY).toBe('$' + '{{ inputs.only }}')
+    expect(planStep.env.ONLY).toBe('$' + '{{ steps.scope.outputs.only }}')
+    expect(planStep.env.SKIP).toBe('$' + '{{ steps.scope.outputs.skip }}')
     const plan = planStep.run
     expect(plan).toContain('process.env.ONLY')
     expect(jobs.check.env).toMatchObject({
@@ -64,6 +73,7 @@ describe('exit gate manifest', () => {
       DECODER: '$' + '{{ needs.plan.outputs.decoder }}',
       PLAN_RESULT: '$' + '{{ needs.plan.result }}',
       CHECK_RESULT: '$' + '{{ needs.check.result }}',
+      TELEMETRY: '$' + '{{ needs.plan.outputs.telemetry }}',
       TELEMETRY_RESULT: '$' + '{{ needs.telemetry.result }}',
     })
     const vm = require('vm')
@@ -153,14 +163,343 @@ describe('exit gate manifest', () => {
     expect(build).toMatch(/docker build --network=host /)
   })
 
+  test('the heavy tooling specs run in their own check, and the whole-suite runs leave them out', () => {
+    const { scripts } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+    const byId = (wanted) => gate.checks.find(({ id }) => id === wanted)
+    const filesOf = (check) => [...new Set(check.titles.map((title) => title.split(' › ')[0]))]
+    const heavy = byId('unit-heavy')
+    expect(heavy.jestScript).toBe('test:unit:heavy')
+    expect(scripts['test:unit:heavy']).toBe(
+      'KAFKAJS_TEST_LANE=heavy jest --runInBand --filter ./scripts/ci/laneFilter.js'
+    )
+    expect(filesOf(heavy).sort()).toEqual(HEAVY)
+    const unit = byId('unit')
+    expect(scripts[unit.jestScript]).toMatch(/^KAFKAJS_TEST_LANE=unit /)
+    const [inHeavy, inUnit] = ['heavy', 'unit'].map(laneSelector)
+    for (const file of [
+      ...HEAVY,
+      'scripts/soak/__tests__/soak.spec.js',
+      'scripts/soak/__tests__/sharePriming.spec.js',
+    ])
+      expect([file, inHeavy(file), inUnit(file)]).toEqual([
+        file,
+        HEAVY.includes(file),
+        !HEAVY.includes(file),
+      ])
+    expect(filesOf(unit).filter((file) => HEAVY.includes(file))).toEqual([])
+
+    const frozen = byId('coverage-frozen')
+    const skipped = frozen.jest
+      .slice(frozen.jest.indexOf('--testPathIgnorePatterns') + 1)
+      .map((pattern) => new RegExp(pattern))
+    expect(skipped.some((pattern) => pattern.test(HEAVY[0]))).toBe(true)
+    expect(skipped.some((pattern) => pattern.test(HEAVY[1]))).toBe(false)
+    expect(filesOf(frozen)).not.toContain(HEAVY[0])
+  })
+
+  describe('coverage-frozen scheduling', () => {
+    const yaml = require('js-yaml')
+    const os = require('os')
+    const { execFileSync } = require('child_process')
+    const jobs = yaml.load(workflow).jobs
+    let repo
+
+    afterEach(() => {
+      if (repo) fs.rmSync(repo, { recursive: true, force: true })
+      repo = null
+    })
+
+    /** A `gh` stand-in that logs its arguments and answers `pr list` with `$STUB_PR`. */
+    const FAKE_GH = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$GH_LOG"
+printf '%s' "$STUB_PR"
+`
+    /** The `gh` calls of the last `scope` run, one argument string each. */
+    let ghCalls
+
+    /**
+     * Runs the plan job's scope step in a repository whose last commit changes `files`.
+     * @param {object} env event variables
+     * @param {string[]} files paths the last commit adds
+     * @param {string} [pr] the number of the open pull request `gh pr list` finds, if any
+     * @returns {object} the step outputs
+     */
+    const scope = (env, files, pr = '') => {
+      if (repo) fs.rmSync(repo, { recursive: true, force: true })
+      repo = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-scope-'))
+      const git = (...args) =>
+        execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+          cwd: repo,
+        })
+      const add = (file) => {
+        fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true })
+        fs.writeFileSync(path.join(repo, file), file)
+      }
+      git('init', '--quiet')
+      add('README.md')
+      git('add', '.')
+      git('commit', '--quiet', '-m', 'base')
+      files.forEach(add)
+      git('add', '.')
+      git('commit', '--quiet', '-m', 'change')
+      const output = path.join(repo, 'output')
+      const bin = path.join(repo, '.bin')
+      const log = path.join(repo, 'gh.log')
+      fs.mkdirSync(bin)
+      fs.writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 })
+      fs.writeFileSync(log, '')
+      const step = jobs.plan.steps.find(({ id }) => id === 'scope')
+      execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
+        cwd: repo,
+        env: {
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: process.env.HOME,
+          GITHUB_OUTPUT: output,
+          GITHUB_REPOSITORY: 'owner/repo',
+          GITHUB_REF_TYPE: 'branch',
+          GH_LOG: log,
+          STUB_PR: pr,
+          DRAFT: 'false',
+          ONLY_INPUT: '',
+          ...env,
+        },
+      })
+      ghCalls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean)
+      return Object.fromEntries(
+        fs
+          .readFileSync(output, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => line.split('='))
+      )
+    }
+
+    test.each([
+      ['src/a.js'],
+      ['jest.config.js'],
+      ['testHelpers/x.js'],
+      ['scripts/ci/__tests__/x.spec.js'],
+    ])('a draft pull request that changes %s runs coverage-frozen alone', (file) => {
+      expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, [file])).toEqual({
+        only: 'coverage-frozen',
+        skip: '',
+        run: 'true',
+        telemetry: 'false',
+      })
+    })
+
+    test('a draft pull request that changes neither code nor tests runs nothing', () => {
+      const files = ['docs/Testing.md', 'scripts/ci/x.js']
+      expect(scope({ GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true' }, files)).toEqual({
+        only: 'coverage-frozen',
+        skip: '',
+        run: 'false',
+        telemetry: 'false',
+      })
+    })
+
+    test('a ready pull request runs every check, a push to master every check but the decoder rows, a push elsewhere coverage-frozen and the coordinator cache check', () => {
+      const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
+      expect(scope({ GITHUB_EVENT_NAME: 'pull_request' }, ['docs/x.md'])).toEqual(full)
+      expect(
+        scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'master' }, ['docs/x.md'])
+      ).toEqual({ ...full, skip: 'decoder-count-performance' })
+      const pushed = scope({ GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'p11/int' }, ['docs/x.md'])
+      expect(pushed).toEqual({
+        only: 'coverage-frozen,e2e-consumer-protocol-states',
+        skip: 'decoder-count-performance',
+        run: 'true',
+        telemetry: 'false',
+      })
+      const coordinator = gate.checks.find(({ id }) => id === 'e2e-consumer-protocol-states')
+      expect(coordinator.compose).toBe('testHelpers/consumerGroupStates/compose.yml')
+      expect(
+        scope({ GITHUB_EVENT_NAME: 'workflow_dispatch', ONLY_INPUT: 'unit' }, ['docs/x.md'])
+      ).toEqual({ only: 'unit', skip: '', run: 'true', telemetry: 'true' })
+    })
+
+    test('a full dispatch on a base branch or a tag leaves the decoder rows to the drift workflow', () => {
+      const full = { only: '', skip: 'decoder-count-performance', run: 'true', telemetry: 'true' }
+      const refs = [
+        ['branch', 'master'],
+        ['branch', 'p11/int'],
+        ['tag', 'v3.0.0-rc.1'],
+      ]
+      for (const [type, name] of refs) {
+        const dispatch = {
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          GITHUB_REF_TYPE: type,
+          GITHUB_REF_NAME: name,
+        }
+        expect(scope(dispatch, ['docs/x.md'], '12')).toEqual(full)
+        expect(ghCalls).toEqual([])
+        expect(scope({ ...dispatch, ONLY_INPUT: ' , ' }, ['docs/x.md'])).toEqual({
+          ...full,
+          only: ' , ',
+        })
+        expect(scope({ ...dispatch, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
+          ...full,
+          only: 'unit',
+          skip: '',
+        })
+      }
+    })
+
+    test('a full dispatch on a branch plans the decoder rows only when it has an open pull request', () => {
+      const full = { only: '', skip: '', run: 'true', telemetry: 'true' }
+      const feature = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_NAME: 'feature' }
+      expect(scope(feature, ['docs/x.md'], '12')).toEqual(full)
+      expect(ghCalls).toEqual([
+        expect.stringMatching(/^pr list --repo owner\/repo --head feature --state open /),
+      ])
+      expect(scope(feature, ['docs/x.md'])).toEqual({
+        ...full,
+        skip: 'decoder-count-performance',
+      })
+      expect(scope({ ...feature, ONLY_INPUT: 'unit' }, ['docs/x.md'])).toEqual({
+        ...full,
+        only: 'unit',
+      })
+      expect(ghCalls).toEqual([])
+    })
+
+    test('the scope step reads pull requests with a token that may', () => {
+      const step = jobs.plan.steps.find(({ id }) => id === 'scope')
+      expect(step.env.GH_TOKEN).toBe('$' + '{{ github.token }}')
+      expect(jobs.plan.permissions).toEqual({ contents: 'read', 'pull-requests': 'read' })
+    })
+
+    test('a dispatch is named by its selection, so a full run reads as "Exit gate: full"', () => {
+      const { FULL_GATE_TITLE } = require('../../release/verify')
+      expect(FULL_GATE_TITLE).toBe('Exit gate: full')
+      expect(yaml.load(workflow)['run-name']).toBe(
+        '$' +
+          "{{ github.event_name == 'workflow_dispatch' && (inputs.only == '' && 'Exit gate: full' || format('Exit gate: only {0}', inputs.only)) || '' }}"
+      )
+    })
+
+    test('a push plans no decoder rows, and a pull request or dispatch compares them with its own base', () => {
+      const vm = require('vm')
+      const plan = jobs.plan.steps.find(({ id }) => id === 'plan').run
+      const planned = (env) => {
+        let output = ''
+        vm.runInNewContext(plan.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1], {
+          process: { env: { ...env, GITHUB_OUTPUT: 'output' } },
+          require: () => ({
+            readFileSync: () => JSON.stringify(gate),
+            appendFileSync: (_file, text) => {
+              output += text
+            },
+          }),
+        })
+        const line = (key) => output.split('\n').find((text) => text.startsWith(`${key}=`))
+        const ids = JSON.parse(line('matrix').slice('matrix='.length)).include.map(({ id }) => id)
+        return { decoder: line('decoder'), ids }
+      }
+      const pushed = planned({ ONLY: '', SKIP: 'decoder-count-performance' })
+      expect(pushed.decoder).toBe('decoder=false')
+      expect(pushed.ids.filter((id) => id.startsWith('decoder-'))).toEqual([])
+      expect(pushed.ids).toContain('coverage-frozen')
+      const ready = planned({ ONLY: '', SKIP: '' })
+      expect(ready.decoder).toBe('decoder=true')
+      expect(ready.ids.length).toBe(pushed.ids.length + 3)
+      expect(() => planned({ ONLY: '', SKIP: 'no-such-check' })).toThrow('Unknown check')
+
+      const steps = jobs.check.steps
+      const choose = steps.find(({ name }) => name === 'Choose the decoder baseline')
+      expect(choose).toMatchObject({
+        if: "matrix.checkId == 'decoder-count-performance'",
+        env: { GH_TOKEN: '$' + '{{ github.token }}' },
+        run: 'node scripts/ci/decoderBaseline.js pr',
+      })
+      expect(steps.indexOf(choose)).toBeLessThan(steps.findIndex(({ id }) => id === 'run'))
+      const checkout = steps.find(({ uses }) => uses?.startsWith('actions/checkout'))
+      expect(checkout.with['fetch-depth']).toBe(0)
+    })
+
+    test('the jobs follow the scope, and a run without telemetry does not wait for it', () => {
+      expect(jobs.plan.if).toBeUndefined()
+      expect(jobs.plan.steps.find(({ id }) => id === 'plan').if).toBe(
+        "steps.scope.outputs.run == 'true'"
+      )
+      expect(jobs.check.if).toBe("needs.plan.outputs.run == 'true'")
+      expect(jobs.telemetry.if).toBe("needs.plan.outputs.telemetry == 'true'")
+      expect(jobs.verdict.if).toContain("needs.plan.outputs.run != 'false'")
+      const vm = require('vm')
+      const summary = jobs.verdict.steps.find(({ name }) => name === 'Summarize results')
+      const source = summary.run.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1]
+      const verdict = (telemetry) => {
+        const process = {
+          env: {
+            MATRIX: '{"include":[]}',
+            PLAN_RESULT: 'success',
+            CHECK_RESULT: 'success',
+            TELEMETRY: telemetry,
+            TELEMETRY_RESULT: 'skipped',
+          },
+        }
+        vm.runInNewContext(source, { process, require: () => ({ appendFileSync: () => {} }) })
+        return process.exitCode
+      }
+      expect(verdict('false')).toBeUndefined()
+      expect(verdict('true')).toBe(1)
+    })
+
+    test('only a push to the integration branch is grouped by its commit, so master keeps cancel-on-newer', () => {
+      const { group, 'cancel-in-progress': cancel } = yaml.load(workflow).concurrency
+      expect(cancel).toBe(true)
+      expect(group).toContain(
+        "github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref"
+      )
+      expect(group).toContain('github.event_name')
+      expect(group).toContain('inputs.only')
+    })
+
+    test('coverage-frozen is decided by its verdict, which can read the base run and is kept for later runs', () => {
+      const steps = jobs.check.steps
+      const run = steps.find(({ id }) => id === 'run')
+      expect(run['continue-on-error']).toBe('$' + "{{ matrix.id == 'coverage-frozen' }}")
+      expect(jobs.check.permissions).toEqual({
+        contents: 'read',
+        actions: 'read',
+        'pull-requests': 'read',
+      })
+      const base = steps.find(({ name }) => name === 'Find the coverage base')
+      const judge = steps.find(({ name }) => name === 'Judge coverage')
+      expect(steps.indexOf(base)).toBeLessThan(steps.indexOf(judge))
+      expect(base['continue-on-error']).toBe(true)
+      expect(base.run).toBe('node scripts/ci/findCoverageBase.js')
+      expect(steps.indexOf(steps.find(({ name }) => name === 'Record the job start'))).toBe(0)
+      expect(judge.run).toMatch(/^node scripts\/ci\/coverageRatchet\.js /)
+      expect(judge.run).toContain('--base-note "$' + '{COVERAGE_BASE_NOTE:-}"')
+      expect(judge.env.RUN_OUTCOME).toBe('$' + '{{ steps.run.outcome }}')
+      const upload = steps.find(
+        ({ uses, with: options }) =>
+          uses?.startsWith('actions/upload-artifact') && options.name.startsWith('gate-evidence-')
+      )
+      expect(steps.indexOf(judge)).toBeLessThan(steps.indexOf(upload))
+      expect(upload.with.path).toContain('coverage/coverage-ratchet.json')
+      expect(upload.with['retention-days']).toBe(
+        '$' + "{{ matrix.id == 'coverage-frozen' && 90 || 14 }}"
+      )
+    })
+  })
+
   test('every expected title names an existing spec that its check selects', () => {
+    const { scripts } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
     for (const check of gate.checks) {
-      if (!check.jest || !check.titles) continue
-      const patterns = patternsOf(check)
-      for (const title of check.titles) {
-        const file = title.split(' › ')[0]
-        expect(fs.existsSync(path.join(root, file))).toBe(true)
+      const lane = /^KAFKAJS_TEST_LANE=(\S+) /.exec(scripts[check.jestScript] ?? '')?.[1]
+      if (!check.titles || !(check.jest || lane)) continue
+      const patterns = check.jest ? patternsOf(check) : []
+      const selects = lane ? laneSelector(lane) : () => true
+      for (const file of new Set(check.titles.map((title) => title.split(' › ')[0]))) {
+        expect([check.id, file, fs.existsSync(path.join(root, file))]).toEqual([
+          check.id,
+          file,
+          true,
+        ])
         if (patterns.length) expect(patterns.some((pattern) => pattern.test(file))).toBe(true)
+        expect([check.id, file, selects(file)]).toEqual([check.id, file, true])
       }
     }
   })

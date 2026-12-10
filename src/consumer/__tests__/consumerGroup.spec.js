@@ -7,6 +7,7 @@ const { KafkaJSProtocolError, KafkaJSConnectionError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { joinDeadlineError, stampGeneration } = require('../rebalanceErrorContract')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const TOPIC_A = 'events-a'
 const TOPIC_B = 'events-b'
@@ -21,17 +22,24 @@ const partitionMetadata = (count) =>
  */
 const createGroup = ({ topics = [TOPIC_A], ...options } = {}) => {
   const committedOffsets = {}
-  const cluster = {
+  const coordinator = {
+    isConnected: () => true,
+    nodeId: 0,
+    offsetFetch: jest.fn(async () => ({ responses: [] })),
+    offsetCommit: jest.fn(async () => {}),
+  }
+  const cluster = withCoordinatorLeases({
     refreshMetadata: jest.fn(async () => {}),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     committedOffsets: () => committedOffsets,
     // Every `events-*` topic exists with two partitions, whether it was subscribed at construction
     // or grown into the subscription later - `growSubscription`'s cases depend on the latter.
     findTopicPartitionMetadata: (topic) => (/^events-/.test(topic) ? partitionMetadata(2) : []),
-    findGroupCoordinator: jest.fn(async () => ({ isConnected: () => true })),
+    findGroupCoordinator: jest.fn(async () => coordinator),
     addMultipleTargetTopics: jest.fn(async () => {}),
+    registerAssignedTopics: jest.fn(async (names) => names),
     leaderEpoch: () => -1,
-  }
+  })
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
 
@@ -63,12 +71,7 @@ const createGroup = ({ topics = [TOPIC_A], ...options } = {}) => {
 
   group.memberId = 'member-1'
   group.generationId = 1
-  group.coordinator = {
-    isConnected: () => true,
-    nodeId: 0,
-    offsetFetch: jest.fn(async () => ({ responses: [] })),
-    offsetCommit: jest.fn(async () => {}),
-  }
+  group.coordinator = coordinator
   group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
 
   return group
@@ -259,7 +262,7 @@ describe('Consumer > ConsumerGroup > growSubscription', () => {
     expect(group.topics).toEqual([])
     expect(group.topicConfigurations['events-a']).toEqual({ fromBeginning: true })
     expect(group.topicConfigurations['events-b']).toEqual({ fromBeginning: true })
-    expect(group.cluster.addMultipleTargetTopics).toHaveBeenCalledWith(['events-a', 'events-b'])
+    expect(group.cluster.registerAssignedTopics).toHaveBeenCalledWith(['events-a', 'events-b'])
   })
 
   it('is a no-op for an empty list and for a name it already holds', async () => {
@@ -278,8 +281,8 @@ describe('Consumer > ConsumerGroup > growSubscription', () => {
 
     await group.joinAndSync()
 
-    expect(group.cluster.addMultipleTargetTopics).toHaveBeenCalledTimes(1)
-    expect(group.cluster.addMultipleTargetTopics).toHaveBeenCalledWith(['events-b'])
+    expect(group.cluster.registerAssignedTopics).toHaveBeenCalledTimes(1)
+    expect(group.cluster.registerAssignedTopics).toHaveBeenCalledWith(['events-b'])
     expect(group.topicConfigurations['events-a']).toEqual({ fromBeginning: false })
     expect(group.topicConfigurations['events-b']).toEqual({ fromBeginning: true })
   })
@@ -494,7 +497,6 @@ describe('Consumer > ConsumerGroup > the pre-release commit retry', () => {
     expect(group.offsetManager.useMembership).toHaveBeenLastCalledWith({
       generationId: 8,
       memberId: group.memberId,
-      coordinator: group.coordinator,
     })
   })
 
@@ -673,6 +675,30 @@ describe('Consumer > ConsumerGroup > guards and fallbacks', () => {
       error: 'stale',
     })
     expect(() => group.checkForStaleAssignment()).not.toThrow()
+  })
+
+  test('a consumer-protocol member asks for no rejoin when a topic missing at the last round is back, since its coordinator assigns it', () => {
+    const group = createGroup({ groupProtocol: 'consumer', topics: [TOPIC_A] })
+    let known = 0
+    group.cluster.findTopicPartitionMetadata = () => partitionMetadata(known)
+    group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
+    known = 2
+
+    expect(() => group.checkForStaleAssignment()).not.toThrow()
+    expect(group.staleAssignmentPending).toBeFalsy()
+  })
+
+  test('a classic member still asks for a rejoin when a topic missing at the last round is back', () => {
+    const group = createGroup({ topics: [TOPIC_A] })
+    let known = 0
+    group.cluster.findTopicPartitionMetadata = () => partitionMetadata(known)
+    group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
+    known = 2
+
+    expect(() => group.checkForStaleAssignment()).toThrow(
+      expect.objectContaining({ name: 'KafkaJSStaleTopicMetadataAssignment' })
+    )
+    expect(group.staleAssignmentPending).toBe(true)
   })
 
   test('a topic the previous round never saw is not a stale assignment', () => {
@@ -874,7 +900,7 @@ describe('Consumer > ConsumerGroup > more guards', () => {
     const before = group.topicsSubscribed
     await group.growSubscription(['events-z'])
     expect(group.topicsSubscribed).toBe(before)
-    expect(group.cluster.addMultipleTargetTopics).not.toHaveBeenCalled()
+    expect(group.cluster.registerAssignedTopics).not.toHaveBeenCalled()
   })
 
   it('a reset refusal without a current identity halts nothing', () => {

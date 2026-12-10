@@ -4,6 +4,7 @@ const { events } = require('../instrumentationEvents')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
 const { COOPERATIVE } = require('../groupProtocol/interface')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const { JOINING } = MEMBER_STATES
 
@@ -106,7 +107,10 @@ const build = ({
 
   const coordinator = {
     // The LAST scripted answer repeats, so a case that scripts one response gets a steady state.
+    // Every scripted answer, an error included, answers a frame that was written.
     consumerGroupHeartbeat: jest.fn(async (request) => {
+      request.prepareAtWrite?.()
+      request.onSent?.()
       sent.push(request)
       const scripted = queue.length > 1 ? queue.shift() : queue[0]
       const answer = typeof scripted === 'function' ? scripted(request) : scripted
@@ -115,7 +119,7 @@ const build = ({
     }),
   }
 
-  const cluster = {
+  const cluster = withCoordinatorLeases({
     findGroupCoordinator: jest.fn(async () => coordinator),
     topicName: (topicId) => names[topicId],
     refreshMetadataForTopicIds: jest.fn(async (ids) => {
@@ -125,7 +129,7 @@ const build = ({
         unresolved: ids.filter((topicId) => names[topicId] == null),
       }
     }),
-  }
+  })
 
   const instrumentationEmitter = new InstrumentationEventEmitter()
   instrumentationEmitter.addListener(events.HEARTBEAT, ({ payload }) => heartbeats.push(payload))
