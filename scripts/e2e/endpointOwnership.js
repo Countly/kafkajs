@@ -72,6 +72,8 @@ const QUOTA = connectionQuota(LANES.length)
 // A gross-retention ceiling for a run of a few minutes; long-window growth is the memory gates' job.
 const RSS_CEILING = 512 * 1024 * 1024
 const LANE_ROLES = ['producer', 'transactional', 'admin', 'classic', 'consumer']
+/** kafka1's and kafka3's plaintext ports; kafka2's is the listener move's current one. */
+const NODE_PLAINTEXT = { 1: 9092, 3: 9098 }
 const nonce = randomBytes(4).toString('hex')
 
 /**
@@ -91,6 +93,22 @@ const evidence = (event, fields) =>
 const settleAll = async (work) => {
   const failure = (await Promise.allSettled(work)).find(({ status }) => status === 'rejected')
   if (failure) throw failure.reason
+}
+
+/**
+ * Runs one step of a segment and names it in its failure, so a failed run says which step failed.
+ * @template T
+ * @param {string} label
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T>}
+ * @throws {Error} the step's failure, its message prefixed with `label`, the original as cause
+ */
+const step = async (label, work) => {
+  try {
+    return await work()
+  } catch (error) {
+    throw new Error(`${label}: ${error?.message}`, { cause: error })
+  }
 }
 
 /**
@@ -464,7 +482,7 @@ describe('endpoint ownership (live)', () => {
       lanes: LANES.map(({ name }) => name),
       transactionVersion,
     })
-    evidence('quota', { config: 'max.connections.per.ip', value: QUOTA })
+    evidence('quota', { setting: 'max.connections.per.ip', value: QUOTA })
   })
 
   after(async () => {
@@ -499,23 +517,36 @@ describe('endpoint ownership (live)', () => {
     }
 
     const closeLanes = () => settleAll(lanes.map((lane) => lane.close()))
+    /**
+     * @param {string} label
+     * @param {(lane: Lane, i: number) => Promise<*>} work
+     * @returns {Promise<*[]>} each lane's result, a failure naming the step and the lane
+     */
+    const eachLane = (label, work) =>
+      Promise.all(lanes.map((lane, i) => step(`${label} (${lane.spec.name})`, () => work(lane, i))))
     await withCleanup(async () => {
-      await Promise.all(lanes.map((lane) => lane.start()))
-      const before = await Promise.all(lanes.map((lane) => lane.produce('before')))
-      await Promise.all(lanes.map((lane, i) => lane.consumed(before[i])))
-      await Promise.all(lanes.map((lane) => lane.commit(1)))
+      await eachLane('start', (lane) => lane.start())
+      const before = await eachLane('first batch', (lane) => lane.produce('before'))
+      await eachLane('first batch consumed', (lane, i) => lane.consumed(before[i]))
+      await eachLane('first transaction', (lane) => lane.commit(1))
 
       const moveMarks = lanes.map(({ census }) => census.frames.mark())
-      const moved = await move.moveTo(PORTS.moved)
+      const moved = await step('port move', () => move.moveTo(PORTS.moved))
       const readyMarks = lanes.map(({ census }) => census.frames.mark())
 
-      const later = await Promise.all(lanes.map((lane) => lane.produce('after')))
-      await Promise.all(lanes.map((lane, i) => lane.consumed([...before[i], ...later[i]])))
+      const later = await eachLane('second batch', (lane) => lane.produce('after'))
+      await eachLane('second batch consumed', (lane, i) =>
+        lane.consumed([...before[i], ...later[i]])
+      )
 
       // Every lane makes a controller-directed call while the old active controller is down.
-      const controller = await new ControllerMove().move(() =>
-        Promise.all(
-          lanes.map((lane) =>
+      const controllerMove = new ControllerMove({
+        plaintextPort: (nodeId) =>
+          nodeId === MOVED_NODE ? move.current.plaintext : NODE_PLAINTEXT[nodeId],
+      })
+      const controller = await step('controller move', () =>
+        controllerMove.move(() =>
+          eachLane('controller-directed call with the old controller down', (lane) =>
             lane.admin.createTopics({
               waitForLeaders: true,
               topics: [
@@ -526,10 +557,10 @@ describe('endpoint ownership (live)', () => {
         )
       )
 
-      await electPreferredLeaders()
-      await coordinatorsBack(setup.admin, keys)
+      await step('preferred election', () => electPreferredLeaders())
+      await step('coordinators back', () => coordinatorsBack(setup.admin, keys))
       const electedMarks = lanes.map(({ census }) => census.frames.mark())
-      const commitMarks = await Promise.all(lanes.map((lane) => lane.commit(2)))
+      const commitMarks = await eachLane('second transaction', (lane) => lane.commit(2))
 
       // Under version 1 the transaction coordinator also takes AddPartitionsToTxn and
       // AddOffsetsToTxn; under version 2 neither is sent and EndTxn is v5 or later (KIP-890).

@@ -481,9 +481,16 @@ class ControllerMove {
    * @param {object} [boundary] the outside world; a unit spec replaces it
    * @param {(args: string[]) => Promise<{ stdout: string }>} [boundary.run] runs Docker
    * @param {(label: string, budgetMs: number, probe: Function) => Promise<*>} [boundary.wait]
+   * @param {(node: { host: string, port: number }) => Promise<boolean>} [boundary.probe]
+   * @param {(nodeId: number) => number} [boundary.plaintextPort] a node's current plaintext port
    */
-  constructor({ run = dockerRun, wait = waitUntil } = {}) {
-    Object.assign(this, { run, wait })
+  constructor({
+    run = dockerRun,
+    wait = waitUntil,
+    probe = answers,
+    plaintextPort = (nodeId) => NODES[nodeId].ports[0],
+  } = {}) {
+    Object.assign(this, { run, wait, probe, plaintextPort })
   }
 
   /**
@@ -532,23 +539,30 @@ class ControllerMove {
    * @template T
    * @param {(from: number, to: number) => Promise<T>} during work done while the old leader is down
    * @returns {Promise<{ from: number, to: number, outcome: T }>}
-   * @throws {Error} when Docker fails, no other voter takes the lead within two minutes, or
-   *   `during` fails; the stopped node is started again in every case
+   * @throws {Error} when Docker fails, no other voter takes the lead within two minutes,
+   *   `during` fails, or the restarted node does not answer within two minutes; the stopped node
+   *   is started again in every case
    */
   async move(during) {
     const from = await this.leader()
     const { service } = NODES[from]
     await this.run(composeArgs(['stop', service]))
+    let result
     try {
       let to = from
       await this.wait('another active controller', 120000, async () => {
         to = await this.leader(from)
         return to !== from
       })
-      return { from, to, outcome: await during(from, to) }
+      result = { from, to, outcome: await during(from, to) }
     } finally {
       await this.run(composeArgs(['start', service]))
     }
+    const port = this.plaintextPort(from)
+    await this.wait(`${service} answering on ${port} again`, 120000, () =>
+      this.probe({ host: HOST, port })
+    )
+    return result
   }
 }
 

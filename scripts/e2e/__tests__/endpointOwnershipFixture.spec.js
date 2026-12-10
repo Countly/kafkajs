@@ -266,12 +266,18 @@ describe('endpoint ownership fixture', () => {
         return { stdout: '' }
       },
       wait: syncWait,
+      probe: async ({ port }) => {
+        calls.push(['probe', port])
+        return calls.some((args) => args.includes('start'))
+      },
     })
 
     const result = await move.move(async (from, to) => [from, to, calls.length])
 
     expect(result).toEqual({ from: 1, to: 3, outcome: [1, 3, 3] })
-    expect(calls.map((args) => args.slice(composeArgs([]).length))).toEqual([
+    expect(calls.filter(([first]) => first === 'probe')).toEqual([['probe', 9092]])
+    const docker = calls.filter(([first]) => first !== 'probe')
+    expect(docker.map((args) => args.slice(composeArgs([]).length))).toEqual([
       [
         'exec',
         '-T',
