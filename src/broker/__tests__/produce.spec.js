@@ -373,16 +373,21 @@ describe('Broker > Produce', () => {
         logger: newLogger(),
       })
 
-      await producerBroker.connect()
-      // The transaction coordinator can still be loading __transaction_state on a cold 4.x cluster
-      // (codes 14/16, which kafkajs still names GROUP_LOAD_IN_PROGRESS / NOT_COORDINATOR_FOR_GROUP).
-      const result = await retryProtocol('GROUP_LOAD_IN_PROGRESS', () =>
-        retryProtocol('NOT_COORDINATOR_FOR_GROUP', () =>
-          producerBroker.initProducerId({
-            transactionTimeout: 30000,
-          })
+      let result
+      try {
+        await producerBroker.connect()
+        // The transaction coordinator can still be loading __transaction_state on a cold 4.x cluster
+        // (codes 14/16, which kafkajs still names GROUP_LOAD_IN_PROGRESS / NOT_COORDINATOR_FOR_GROUP).
+        result = await retryProtocol('GROUP_LOAD_IN_PROGRESS', () =>
+          retryProtocol('NOT_COORDINATOR_FOR_GROUP', () =>
+            producerBroker.initProducerId({
+              transactionTimeout: 30000,
+            })
+          )
         )
-      )
+      } finally {
+        await producerBroker.disconnect()
+      }
 
       const producerId = result.producerId
       const producerEpoch = result.producerEpoch
