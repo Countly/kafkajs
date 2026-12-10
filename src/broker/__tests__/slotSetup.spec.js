@@ -246,13 +246,16 @@ describe('Broker > one setup per slot', () => {
 
 describe('Broker > a request scoped to a coordinator transport', () => {
   /**
-   * A coordinator broker (one slot) whose transport `ensureReady` sets the slot up and then closes
-   * it, while `closes(setup)` says so, before the request acquires it.
+   * A coordinator broker (one slot) readied once, as the registry does before its work, whose
+   * slot then closed. Its transport `ensureReady` sets the slot up again and then closes it,
+   * while `closes(setup)` says so, before the request acquires it.
    * @param {(setup: number) => boolean} closes whether the n-th setup (from 1) is undone
-   * @returns {{ cluster: object, send: () => Promise, setups: () => number }}
+   * @returns {Promise<{ cluster: object, send: () => Promise, setups: () => number }>}
    */
-  const scoped = (closes) => {
+  const scoped = async (closes) => {
     const { broker, pool, cluster } = open({ profile: 'default', poolSize: 1 })
+    await broker.connect()
+    await pool.pool[0].disconnect({ drainTimeout: 0 })
     let setups = 0
     const ensureReady = async () => {
       await broker.connect()
@@ -264,25 +267,25 @@ describe('Broker > a request scoped to a coordinator transport', () => {
   }
 
   test('a slot that closes after both readiness passes refuses the request unwritten and never dials it raw', async () => {
-    const { cluster, send, setups } = scoped(() => true)
+    const { cluster, send, setups } = await scoped(() => true)
 
     const error = await send().catch((e) => e)
 
     expect(error).toBeInstanceOf(KafkaJSConnectionClosedError)
     expect(error.retriable).toBe(true)
     expect(setups()).toBe(2)
-    expect(cluster.sockets()).toHaveLength(2)
-    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions'])
+    expect(cluster.sockets()).toHaveLength(3)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '3:ApiVersions'])
   })
 
   test('a slot that closes after its first readiness pass is readied again and the request written on it', async () => {
-    const { cluster, send, setups } = scoped((setup) => setup === 1)
+    const { cluster, send, setups } = await scoped((setup) => setup === 1)
 
     await expect(send()).resolves.toMatchObject({ brokers: expect.any(Array) })
 
     expect(setups()).toBe(2)
-    expect(cluster.sockets()).toHaveLength(2)
-    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '2:Metadata'])
+    expect(cluster.sockets()).toHaveLength(3)
+    expect(wire(cluster)).toEqual(['1:ApiVersions', '2:ApiVersions', '3:ApiVersions', '3:Metadata'])
   })
 })
 
