@@ -378,10 +378,12 @@ describe('Cluster > leader hints of Produce answers, by producer kind', () => {
    * which has no id, with its one partition led by node 2 at epoch 5. A plain or idempotent
    * producer's brokers offer Produce v11 to v13, so a request whose topics all have ids goes at v13
    * and any other at v11; a transactional producer runs on transaction version 2 (Produce v12).
-   * Metadata answers `state.image` and `state.topic`; Produce answers as `answerProduce` says. Each
-   * send's delivery deadline is 1 s.
+   * Metadata answers `state.image` and `state.topic`; Produce answers as `answerProduce` says.
+   * `producerOf` connects another producer of `kind` on the cluster, with its own delivery deadline
+   * and transactional id; `producer` is one whose deadline no test reaches.
    * @param {'plain'|'idempotent'|'transactional'} kind
-   * @returns {Promise<{ scripted: ScriptedCluster, cluster: Cluster, state: object, producer: object }>}
+   * @returns {Promise<{ scripted: ScriptedCluster, cluster: Cluster, state: object,
+   *   producer: object, producerOf: Function }>}
    */
   const ready = async (kind) => {
     const scripted = new ScriptedCluster({
@@ -423,22 +425,49 @@ describe('Cluster > leader hints of Produce answers, by producer kind', () => {
     scripted.answer('Produce', answerProduce(state))
     await cluster.connect()
     await cluster.addMultipleTargetTopics(['a', 'b'])
-    const producer = createProducer({
-      cluster,
-      logger: newLogger(),
-      retry: RETRY,
-      deliveryTimeout: 1000,
-      ...KINDS[kind],
-    })
-    producers.push(producer)
-    await producer.connect()
-    return { scripted, cluster, state, producer }
+    /**
+     * @param {{ deliveryTimeout: number, transactionalId?: string }} options
+     * @returns {Promise<object>} a connected producer of `kind` on the cluster
+     */
+    const producerOf = async ({ deliveryTimeout, transactionalId = 'txn' }) => {
+      const producer = createProducer({
+        cluster,
+        logger: newLogger(),
+        retry: RETRY,
+        deliveryTimeout,
+        ...KINDS[kind],
+        ...(kind === 'transactional' ? { transactionalId } : {}),
+      })
+      producers.push(producer)
+      await producer.connect()
+      return producer
+    }
+    const producer = await producerOf({ deliveryTimeout: 60000 })
+    return { scripted, cluster, state, producer, producerOf }
   }
 
-  test.each(['plain', 'idempotent'])(
+  /**
+   * Sends `messages` from `producer`, in a transaction of its own when `kind` is transactional.
+   * @param {'plain'|'idempotent'|'transactional'} kind
+   * @param {object} producer
+   * @param {object} messages the send's topic and messages
+   * @returns {{ sent: Promise<object[]>, commit: () => Promise<void> }} `commit` ends that
+   *   transaction once the send resolved
+   */
+  const sendFrom = (kind, producer, messages) => {
+    const transaction = kind === 'transactional' ? producer.transaction() : null
+    const sent = transaction
+      ? transaction.then((open) => open.send(messages))
+      : producer.send(messages)
+    return { sent, commit: async () => (await transaction)?.commit() }
+  }
+
+  test.each(['plain', 'idempotent', 'transactional'])(
     'Mixed v11/v13 partition results bind name/ID to the wire attempt before ordinary and expired-delivery settlement (%s send)',
     async (kind) => {
-      const { scripted, cluster, state, producer } = await ready(kind)
+      const { scripted, cluster, state, producer, producerOf } = await ready(kind)
+      // b's producer has a deadline its held answer outlives; a's has one no retry reaches.
+      const expiring = await producerOf({ deliveryTimeout: 1000, transactionalId: 'txn-b' })
       const published = jest.spyOn(cluster, 'publishLeaderHints')
       state.produce[1] = [
         { leaders: { 0: { leaderId: 2, leaderEpoch: 6 } }, nodeEndpoints: [row(2, 9093)] },
@@ -449,12 +478,17 @@ describe('Cluster > leader hints of Produce answers, by producer kind', () => {
       const late = scripted.holdReply({ api: 'Produce', node: 2 })
       const recreated = scripted.holdReply({ api: 'Produce', node: 1 })
 
-      // b has no id, so its request goes by name at v11; a's goes by id at v13.
-      const expired = producer
-        .send({ topic: 'b', messages: [{ partition: 0, value: 'y' }] })
-        .catch((error) => error)
+      // b has no id, so its request goes by name at v11; a's goes by id at v13. A transactional
+      // producer sends both by name at v12, still holding a's id.
+      const expired = sendFrom(kind, expiring, {
+        topic: 'b',
+        messages: [{ partition: 0, value: 'y' }],
+      }).sent.catch((error) => error)
       await late.executed()
-      const sent = producer.send({ topic: 'a', messages: [{ partition: 0, value: 'x' }] })
+      const { sent, commit } = sendFrom(kind, producer, {
+        topic: 'a',
+        messages: [{ partition: 0, value: 'x' }],
+      })
       await recreated.executed()
 
       // a is recreated while its request is on the wire: its answer's hint describes the old one.
@@ -462,6 +496,7 @@ describe('Cluster > leader hints of Produce answers, by producer kind', () => {
       await cluster.refreshMetadata()
       recreated.deliver()
       const acknowledged = await sent
+      await commit()
 
       // b's delivery ends while its answer is held; the late answer is judged by its own write.
       const timedOut = await expired
@@ -484,11 +519,19 @@ describe('Cluster > leader hints of Produce answers, by producer kind', () => {
         expect.objectContaining({ topicName: 'a', partition: 0, errorCode: 0 }),
       ])
       // a goes again to node 1, under its new id; b, settled, is never written again.
-      expect(produceWrites(scripted)).toEqual([
-        [2, 11, [['b', [0]]]],
-        [1, 13, [[TOPIC_A, [0]]]],
-        [1, 13, [[TOPIC_A2, [0]]]],
-      ])
+      expect(produceWrites(scripted)).toEqual(
+        kind === 'transactional'
+          ? [
+              [2, 12, [['b', [0]]]],
+              [1, 12, [['a', [0]]]],
+              [1, 12, [['a', [0]]]],
+            ]
+          : [
+              [2, 11, [['b', [0]]]],
+              [1, 13, [[TOPIC_A, [0]]]],
+              [1, 13, [[TOPIC_A2, [0]]]],
+            ]
+      )
     }
   )
 
