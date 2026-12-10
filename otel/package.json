@@ -52,6 +52,6 @@
     "@opentelemetry/contrib-test-utils": "^0.70.0",
     "@opentelemetry/core": "^2.9.0",
     "@opentelemetry/sdk-metrics": "^2.9.0",
-    "@opentelemetry/sdk-trace": "^2.9.0"
+    "@opentelemetry/sdk-trace": "^3.1.2"
   }
 }
