@@ -540,9 +540,10 @@ class ControllerMove {
     const { service } = NODES[from]
     await this.run(composeArgs(['stop', service]))
     try {
-      const to = await this.wait('another active controller', 120000, async () => {
-        const id = await this.leader(from)
-        return id !== from && id
+      let to = from
+      await this.wait('another active controller', 120000, async () => {
+        to = await this.leader(from)
+        return to !== from
       })
       return { from, to, outcome: await during(from, to) }
     } finally {

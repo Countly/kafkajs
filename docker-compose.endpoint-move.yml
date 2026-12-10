@@ -45,9 +45,10 @@ x-kafka-common: &kafka-common
     KAFKA_SSL_TRUSTSTORE_LOCATION: '/etc/kafka/secrets/kafka.server.truststore.jks'
     KAFKA_SSL_TRUSTSTORE_PASSWORD: 'testtest'
     KAFKA_SASL_ENABLED_MECHANISMS: 'PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER${ENDPOINT_OWNERSHIP_GSSAPI:+,GSSAPI}'
-    KAFKA_LISTENER_NAME_SASL_SSL_HOST_OAUTHBEARER_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required unsecuredLoginStringClaim_sub="admin";'
+    # The image maps `_` to `.` and `__` to `_`: listener.name.sasl_ssl_host.<mechanism>.sasl.jaas.config.
+    KAFKA_LISTENER_NAME_SASL__SSL__HOST_OAUTHBEARER_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required unsecuredLoginStringClaim_sub="admin";'
     KAFKA_SASL_KERBEROS_SERVICE_NAME: 'kafka'
-    KAFKA_LISTENER_NAME_SASL_SSL_HOST_GSSAPI_SASL_JAAS_CONFIG: 'com.sun.security.auth.module.Krb5LoginModule required useKeyTab=true storeKey=true doNotPrompt=true keyTab="/state/kafka.keytab" principal="kafka/localhost@KAFKAJS.TEST";'
+    KAFKA_LISTENER_NAME_SASL__SSL__HOST_GSSAPI_SASL_JAAS_CONFIG: 'com.sun.security.auth.module.Krb5LoginModule required useKeyTab=true storeKey=true doNotPrompt=true keyTab="/state/kafka.keytab" principal="kafka/localhost@KAFKAJS.TEST";'
     KAFKA_OPTS: '-Djava.security.auth.login.config=/etc/kafka/secrets/server-jaas.conf -Djava.security.properties=/etc/kafka/dns.security -Djava.security.krb5.conf=/etc/krb5.conf'
   volumes:
     - ./testHelpers/certs/kafka.server.keystore.jks:/etc/kafka/secrets/kafka.server.keystore.jks:ro,z
