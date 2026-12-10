@@ -4,14 +4,16 @@ const createConsumer = require('../../consumer')
 const createProducer = require('../../producer')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { KafkaJSConnectionClosedError } = require('../../errors')
+const ClientTelemetry = require('../../telemetry/client')
+const TelemetryMetrics = require('../../telemetry/metrics')
 const {
   ScriptedCluster,
   groupScript,
   producerScript,
 } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
-const { TOPIC } = require('../../consumer/__tests__/fixtures/fetchHarness')
-const { instrument } = require('../../../scripts/soak/soak')
+const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
+const { instrument, privateOf } = require('../../../scripts/soak/soak')
 const { newLogger, waitForConsumerToJoinGroup } = require('testHelpers')
 
 const HOST = '127.0.0.1'
@@ -84,6 +86,40 @@ const flush = async (turns = 6) => {
  * @returns {Promise<unknown>} the value, or the error it rejected with
  */
 const outcome = (promise) => promise.catch((error) => error)
+
+/**
+ * A telemetry collector whose current node slots are tracked, and a manual clock that only
+ * records the telemetry machine's timers, so none of them runs.
+ * @returns {{ metrics: TelemetryMetrics, live: Set<object>, clock: object, armed: () => number }}
+ */
+const trackedTelemetry = () => {
+  const metrics = new TelemetryMetrics({ kind: 'consumer' })
+  const live = new Set()
+  const { bindNode, retireNode } = metrics
+  metrics.bindNode = (binding) => {
+    const ref = bindNode.call(metrics, binding)
+    if (ref) live.add(ref)
+    return ref
+  }
+  metrics.retireNode = (ref) => {
+    live.delete(ref)
+    retireNode.call(metrics, ref)
+  }
+  const timers = []
+  const clock = {
+    now: () => 0,
+    random: () => 0.5,
+    setTimeout: (fn, delay) => {
+      const timer = { fn, delay, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimeout: (timer) => {
+      if (timer) timer.cleared = true
+    },
+  }
+  return { metrics, live, clock, armed: () => timers.filter(({ cleared }) => !cleared).length }
+}
 
 /**
  * Records how a promise settles without awaiting it.
@@ -422,9 +458,23 @@ describe('Endpoint ownership census', () => {
         })),
       }))
       scripted.answer('Heartbeat', () => ({ throttleTime: 0, errorCode: 0 }))
-      const cluster = clusterOn(scripted)
+      const telemetry = trackedTelemetry()
+      const cluster = clusterOn(scripted, { telemetryMetrics: telemetry.metrics })
       clusters.push(cluster)
       const { brokerPool, coordinatorRegistry: registry } = cluster
+      const machine = new ClientTelemetry({
+        kind: 'consumer',
+        metrics: telemetry.metrics,
+        transport: cluster.createTelemetryTransport(telemetry.clock),
+        clock: telemetry.clock,
+        config: { enableMetricsPush: true },
+      })
+      const slots = () =>
+        new Set(
+          Object.values(brokerPool.brokers).map(
+            ({ connectionPool }) => connectionPool.telemetrySlot
+          )
+        )
 
       await cluster.connect()
       await cluster.addTargetTopic('a')
@@ -443,22 +493,31 @@ describe('Endpoint ownership census', () => {
       expect(scripted.sockets()[0].destroyed).toBe(true)
       expect(brokerPool.seedBroker).toBeUndefined()
       const opened = scripted.sockets().length
+      machine.resume()
+      expect(telemetry.live).toEqual(slots())
+      expect([telemetry.live.size, telemetry.armed()]).toEqual([3, 1])
 
       const replaced = brokerPool.brokers[2]
+      const replacedSlot = replaced.connectionPool.telemetrySlot
       const hold = scripted.holdReply({ api: 'Metadata', node: 2 })
       const held = outcome(replaced.metadata([]))
       const written = await hold.executed()
 
       let atListener = null
       let closing = null
+      let current = null
       cluster.onPartitionRouted(() => {
         if (closing) return
+        const hinted = brokerPool.brokers[2].connectionPool
         atListener = {
           draining: [...brokerPool.draining.keys()],
           drainingPools: brokerPool.drainingPools.size,
           retired: replaced.retired,
-          hinted: brokerPool.brokers[2].connectionPool.port,
+          hinted: hinted.port,
+          replacedSlot: telemetry.live.has(replacedSlot),
+          hintedSlot: telemetry.live.has(hinted.telemetrySlot),
         }
+        current = slots()
         closing = cluster.disconnect()
       })
       const write = cluster.hintWrite()
@@ -478,6 +537,8 @@ describe('Endpoint ownership census', () => {
         drainingPools: 0,
         retired: true,
         hinted: 9096,
+        replacedSlot: false,
+        hintedSlot: true,
       })
       const disconnected = settled(closing)
       await until(() => openSockets(scripted) === 1)
@@ -507,6 +568,14 @@ describe('Endpoint ownership census', () => {
       ])
       expect([brokerPool.setupStates.refs.size, brokerPool.setupStates.live.size]).toEqual([0, 0])
       expect(jest.getTimerCount()).toBe(0)
+
+      // Telemetry keeps one slot per node of the last table, never the replaced pool's, and one
+      // armed timer for its owner, which suspending clears; it never dialed.
+      expect(telemetry.live).toEqual(current)
+      expect([telemetry.live.size, telemetry.armed()]).toEqual([3, 1])
+      machine.suspend()
+      expect(telemetry.armed()).toBe(0)
+      expect([machine.handle, machine.running, machine.candidate]).toEqual([null, null, null])
 
       // The hint's write belongs to the closed lifecycle: publishing it again moves nothing.
       expect(publish()).toBe(0)
@@ -693,6 +762,83 @@ describe('Endpoint ownership census', () => {
     })
     expect(after.queueDepth).toBe(0)
     expect(after.sockets.open).toBe(0)
+    scripted.assertClean()
+  }, 30000)
+
+  test('the soak probe counts a broker moved while its written request is held as one draining pool with one retired socket, apart from the live pool, and both return to zero once the reply drains it', async () => {
+    const scripted = groupScript(new ScriptedCluster({ nodes: SOLE }), { batches: 0 })
+    scripts.push(scripted)
+    const { kafka, probe } = instrument(scripted.kafkaOptions({ retry: RETRY }), {
+      activeResources: false,
+      socketIdentities: true,
+    })
+    const { symbol, value: createCluster } = privateOf(kafka, 'createCluster')
+    let cluster = null
+    kafka[symbol] = (...args) => (cluster = createCluster(...args))
+    const admin = kafka.admin()
+    await admin.connect()
+    await cluster.addTargetTopic(TOPIC)
+    const { brokerPool } = cluster
+    const replaced = brokerPool.brokers[1]
+    await replaced.connect()
+    const hold = scripted.holdReply({ api: 'Metadata', node: 1 })
+    const held = outcome(replaced.metadata([]))
+    await hold.executed()
+    await eventually(
+      () => scripted.sockets()[0].destroyed && openSockets(scripted) === 1,
+      () => traceOf(scripted)
+    )
+
+    // A hint moves node 1 to a port nothing listens on; its old pool keeps the written request.
+    const write = cluster.hintWrite()
+    const moved = cluster.publishLeaderHints(
+      {
+        hints: [{ topic: TOPIC, partition: 0, leaderId: 1, leaderEpoch: 6 }],
+        nodeEndpoints: [row(1, 9096)],
+      },
+      { write, topicIds: new Map([[TOPIC, TOPIC_ID]]) }
+    )
+    expect([moved, replaced.retired, brokerPool.draining.has(replaced)]).toEqual([1, true, true])
+    await flush()
+
+    const draining = await probe.snapshot()
+    expect(draining.pools).toEqual({
+      ordinary: 1,
+      bootstrap: 0,
+      coordinator: 0,
+      draining: 1,
+      retiredSockets: 1,
+    })
+    expect(draining.queueDepth).toBe(1)
+    expect(draining.sockets.open).toBe(1)
+
+    hold.deliver()
+    expect(await held).not.toBeInstanceOf(Error)
+    await eventually(
+      () => brokerPool.draining.size === 0 && openSockets(scripted) === 0,
+      () => traceOf(scripted)
+    )
+    const drained = await probe.snapshot()
+    expect(drained.pools).toEqual({
+      ordinary: 1,
+      bootstrap: 0,
+      coordinator: 0,
+      draining: 0,
+      retiredSockets: 0,
+    })
+    expect(drained.queueDepth).toBe(0)
+    expect(drained.sockets.open).toBe(0)
+
+    await admin.disconnect()
+    const after = await probe.snapshot()
+    expect(after.pools).toEqual({
+      ordinary: 0,
+      bootstrap: 0,
+      coordinator: 0,
+      draining: 0,
+      retiredSockets: 0,
+    })
+    expect(scripted.socketsOpenedTo({ host: HOST, port: 9096 })).toBe(0)
     scripted.assertClean()
   }, 30000)
 })
