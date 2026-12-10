@@ -1,5 +1,6 @@
 const { createLogger } = require('../../loggers')
 const BrokerPool = require('../../cluster/brokerPool')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { KafkaJSConnectionError } = require('../../errors')
 const { newLogger } = require('testHelpers')
 const {
@@ -485,9 +486,13 @@ describe('Consumer > crash supervision', () => {
         metadata,
       })
       let stale
+      // Written at once, so the rebootstrap overtakes a request that went out.
       const oldSeed = seed(
         'old',
-        jest.fn(() => new Promise((resolve, reject) => (stale = { resolve, reject })))
+        jest.fn((topics, options) => {
+          options?.[ON_WRITE]?.()
+          return new Promise((resolve, reject) => (stale = { resolve, reject }))
+        })
       )
       const newSeed = seed(
         'new',

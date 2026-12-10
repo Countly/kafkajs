@@ -74,7 +74,11 @@ const clusterWith = (answers) => {
     nodeId: 1,
     allowAutoTopicCreation: true,
     connectionPool: { host: 'localhost', port: 9092, rack: null },
-    metadata: jest.fn(async () => answers.shift()),
+    // Written at once, as a real broker's request is once its connection takes it.
+    metadata: jest.fn(async (topics, options) => {
+      options?.[ON_WRITE]?.()
+      return answers.shift()
+    }),
   }
   cluster.brokerPool.brokers = { 1: broker }
   cluster.brokerPool.findConnectedBroker = async () => broker
@@ -425,6 +429,8 @@ describe('discovery refreshes and their scope', () => {
     test.each(closures)('through %s', async (method, other) => {
       const gates = [gate(), gate(), gate(), gate(), gate(), gate()]
       const { cluster, broker } = clusterWith(gates.map(({ promise }) => promise))
+      // One refresh episode per call that joined none; the line sends their requests one at a time.
+      const episodes = jest.spyOn(cluster.brokerPool, 'refreshMetadataUnshared')
       const scope = new Subscription()
       const onMetadata = jest.fn()
       const call = (name, options) =>
@@ -433,32 +439,35 @@ describe('discovery refreshes and their scope', () => {
       try {
         settled.push(call(method), call(method))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(1)
+        expect(episodes).toHaveBeenCalledTimes(1)
 
         settled.push(call(other))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(2)
+        expect(episodes).toHaveBeenCalledTimes(2)
 
         scope.add({ topics: ['literal'], policy: { kind: 'earliest' } })
         settled.push(call(method))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(3)
+        expect(episodes).toHaveBeenCalledTimes(3)
 
         scope.retireMetadata()
         settled.push(call(method))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(4)
+        expect(episodes).toHaveBeenCalledTimes(4)
 
         settled.push(call(method, { metadataScope: new Subscription() }))
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(5)
+        expect(episodes).toHaveBeenCalledTimes(5)
+        expect(broker.metadata).toHaveBeenCalledTimes(1)
 
-        // Only the reply of the request issued after the last declaration and retirement installs.
-        for (const { release } of gates.slice(0, 3)) release(metadata(['stale']))
+        // Only the episode begun after the last declaration and retirement installs: the others
+        // take the first answer or leave before the follow-up request carries the last one.
+        gates[0].release(metadata(['stale']))
         await Promise.all(settled.slice(0, 4))
         expect(cluster.brokerPool.metadata).toBeNull()
         expect(onMetadata).not.toHaveBeenCalled()
-        gates[3].release(metadata(['current']))
+        expect(broker.metadata).toHaveBeenCalledTimes(2)
+        gates[1].release(metadata(['current']))
         await settled[4]
         expect(cluster.brokerPool.metadata.topicMetadata[0].topic).toBe('current')
         expect(onMetadata).toHaveBeenCalledTimes(1)
@@ -477,23 +486,24 @@ describe('discovery refreshes and their scope', () => {
 
     test('unscoped calls do not join across a registration or a release', async () => {
       const gates = [gate(), gate(), gate()]
-      const { cluster, broker } = clusterWith(gates.map(({ promise }) => promise))
+      const { cluster } = clusterWith(gates.map(({ promise }) => promise))
+      const episodes = jest.spyOn(cluster.brokerPool, 'refreshMetadataUnshared')
       const scope = new Subscription()
       const settled = []
       try {
         settled.push(cluster.refreshMetadata(), cluster.refreshMetadata())
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(1)
+        expect(episodes).toHaveBeenCalledTimes(1)
 
         cluster.useConsumerMetadataScope(scope)
         settled.push(cluster.refreshMetadata())
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(2)
+        expect(episodes).toHaveBeenCalledTimes(2)
 
         cluster.releaseConsumerMetadataScope(scope)
         settled.push(cluster.refreshMetadata())
         await new Promise(setImmediate)
-        expect(broker.metadata).toHaveBeenCalledTimes(3)
+        expect(episodes).toHaveBeenCalledTimes(3)
       } finally {
         for (const { release } of gates) release(metadata(['stale']))
         await Promise.allSettled(settled)

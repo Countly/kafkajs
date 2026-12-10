@@ -1018,14 +1018,16 @@ describe('polling enrollment and recovery publication', () => {
       const pool = new BrokerPool({ logger, retry: { retries: 0 } })
       let discovery
       const broker = {
-        metadata: jest.fn(() => {
-          discovery = currentDeadline()
-          return gate.promise
-        }),
+        metadata: jest.fn(() => gate.promise),
         connectionPool: { host: 'seed', port: 9092 },
       }
       pool.seedBroker = broker
-      pool.findConnectedBroker = jest.fn(async () => broker)
+      // The shared episode selects inside its own scope; the request itself runs outside every
+      // caller's scope, since one request answers every refresh waiting on the line.
+      pool.findConnectedBroker = jest.fn(async () => {
+        discovery = currentDeadline()
+        return broker
+      })
       const consumer = () =>
         observe(withConsumerOperation(operation, () => pool.refreshMetadata(['t'])))
       const admin = () => observe(runWithDeadline('peer', 25, () => pool.refreshMetadata(['t'])))

@@ -1026,7 +1026,7 @@ describe('scripts/mutants/generate.js', () => {
         'aged metadata: a refresh begun before a disconnect installs nothing',
         'src/cluster/brokerPool.js',
         'async refreshMetadataUnshared(',
-        '        if (!applicable()) return',
+        '          if (!applicable()) return',
         'negated-condition',
         [
           `${PRODUCER}/__tests__/agedMetadata.spec.js`,

@@ -870,7 +870,11 @@ describe('Cluster > ordinary topology', () => {
 
   test('with the request timeout not enforced, a silent broker holds the line only until its bound; the refresh that selected another broker goes out there and the late answer installs nothing', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
-    const { scripted, schedule, cluster, state } = open()
+    // No in-flight cap: the silent request stays in flight on its connection after the line's
+    // bound, and the next request to the same broker must still be written beside it.
+    const { scripted, schedule, cluster, state } = open({
+      options: { maxInFlightRequests: null },
+    })
     state.image = [row(1, 9092), row(2, 9093)]
     state.topics = {
       a: { topicId: TOPIC_A, leaderId: 1, leaderEpoch: 0 },

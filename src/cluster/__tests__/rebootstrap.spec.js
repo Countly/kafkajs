@@ -6,6 +6,7 @@ const RequestQueue = require('../../network/requestQueue')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { currentDeadline } = require('../../admin/deadline')
 const apiKeys = require('../../protocol/requests/apiKeys')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { CLUSTER_REBOOTSTRAP } = require('../instrumentationEvents')
 const {
   KafkaJSBrokerNotFound,
@@ -1310,7 +1311,8 @@ describe('BrokerPool > rebootstrap', () => {
         brokersUsed.push(broker)
         return broker
       }
-      pool.seedBroker.metadata = async () => {
+      pool.seedBroker.metadata = async (topics, options) => {
+        options?.[ON_WRITE]?.()
         attempt += 1
         if (attempt === 1) {
           await pool.rebootstrap('timeout')

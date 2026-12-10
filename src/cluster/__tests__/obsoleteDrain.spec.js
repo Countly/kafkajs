@@ -4,12 +4,9 @@ const Cluster = require('../index')
 const Generation = require('../../producer/generation')
 const ConnectionPool = require('../../network/connectionPool')
 const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
+const { ON_WRITE } = require('../../broker/privateOptions')
 const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../errors')
-const { responseHeaderVersion } = require('../../protocol/headers')
-const apiKeys = require('../../protocol/requests/apiKeys')
-const { respondWithFrame } = require('../../../testHelpers/fakeSocket')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
-const metadataPair = require('../../../testHelpers/wire/metadataV13')
 const { newLogger } = require('testHelpers')
 
 /**
@@ -103,15 +100,23 @@ const outcome = (promise) =>
   )
 
 /**
- * Runs two refreshes against the bootstrap broker whose replies are both ready at once; each
- * publishes in full, the older first.
+ * Runs two refreshes begun together; the line sends them one after the other, each on the broker
+ * current when it starts, and each publishes in full, the older first.
  * @param {ReturnType<typeof build>} fixture
  * @param {object} older the first reply
  * @param {object} newer the second reply
  * @returns {Promise<Map<string, Broker>>} the brokers the two replies built, by host
  */
 const overlap = async ({ pool, seed }, older, newer) => {
-  seed.metadata.mockResolvedValueOnce(older).mockResolvedValueOnce(newer)
+  const replies = [older, newer]
+  const answer = async () => replies.shift()
+  seed.metadata.mockImplementation(answer)
+  const create = pool.createBroker.getMockImplementation()
+  pool.createBroker.mockImplementation((options) => {
+    const created = create(options)
+    created.metadata.mockImplementation(answer)
+    return created
+  })
   await Promise.all([
     pool.refreshMetadata([], { isCurrent: () => true }),
     pool.refreshMetadata([], { isCurrent: () => true }),
@@ -436,7 +441,7 @@ describe('Overlapping metadata refreshes', () => {
     expect(peer.retire).toHaveBeenCalledTimes(1)
   })
 
-  it('leave the broker table on the endpoint the metadata names when both replies share a data event', async () => {
+  it('leave the broker table on the endpoint the later reply names when two refreshes begin together on the wire', async () => {
     const seam = createScriptedCluster({
       nodes: [
         { id: 0, host: 'seed', port: 9092 },
@@ -460,22 +465,21 @@ describe('Overlapping metadata refreshes', () => {
         cluster.brokerPool.refreshMetadata([], { isCurrent: () => true }),
         cluster.brokerPool.refreshMetadata([], { isCurrent: () => true }),
       ])
-      const records = await Promise.all(gates.map((gate) => gate.arrived()))
-      const frames = []
-      records.forEach(({ correlationId }, index) => {
-        const reply = {
-          brokers: [
-            { nodeId: 0, host: 'seed', port: 9092 },
-            { nodeId: 1, host: index === 0 ? 'first' : 'second', port: 9092 },
-          ],
-          controllerId: 0,
-          topics: [],
-        }
-        const header = responseHeaderVersion(apiKeys.Metadata, 13)
-        const socket = { emit: (_, frame) => frames.push(frame) }
-        respondWithFrame({ socket }, correlationId, header, metadataPair.buildResponse(reply))
+      const reply = (host) => ({
+        brokers: [
+          { nodeId: 0, host: 'seed', port: 9092 },
+          { nodeId: 1, host, port: 9092 },
+        ],
+        controllerId: 0,
+        topics: [],
       })
-      seam.sockets()[0].emit('data', Buffer.concat(frames))
+      await gates[0].arrived()
+      await settled()
+      // One Metadata request at a time: the second refresh waits for the first one's answer.
+      expect(gates[1].call).toBeNull()
+      gates[0].release(reply('first'))
+      await gates[1].arrived()
+      gates[1].release(reply('second'))
       await refreshing
 
       const { brokerPool } = cluster
@@ -493,7 +497,7 @@ describe('Overlapping metadata refreshes', () => {
       seam.assertClean()
     } finally {
       await cluster.disconnect()
-      for (const gate of gates) gate.release()
+      for (const gate of gates) if (gate.settle) gate.release()
       for (const socket of seam.sockets()) socket.destroy()
     }
   })
@@ -818,10 +822,13 @@ describe('Metadata answers across a rebootstrap', () => {
    */
   const holdMetadata = (pool) => {
     const replies = []
-    const held = () =>
-      new Promise((resolve, reject) => {
+    // Written at once, as a real broker's request is once its connection takes it.
+    const held = (topics, options) => {
+      options?.[ON_WRITE]?.()
+      return new Promise((resolve, reject) => {
         replies.push({ resolve, reject })
       })
+    }
     pool.seedBroker.metadata.mockImplementation(held)
     const create = pool.createBroker
     pool.createBroker = jest.fn((options) => {

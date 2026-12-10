@@ -3621,9 +3621,11 @@ describe('Producer > send options', () => {
         return refreshHeld.then(() => metadataAnswer())
       })
       const clusterConnect = jest.spyOn(Cluster.prototype, 'connect')
+      // The held refresh must outlive the delivery timeout: the Metadata line bounds a request at
+      // the request timeout even when the connection does not enforce it.
       const producer = new Kafka({
         ...cluster.kafkaOptions(),
-        requestTimeout: 1000,
+        requestTimeout: 10000,
         enforceRequestTimeout: false,
       }).producer({
         idempotent: false,
