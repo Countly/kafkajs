@@ -430,7 +430,7 @@ describe('foreground fetch setup ownership beside other pools on one broker', ()
     expect(ordinaryOwnership(wire(options), SHARE_IDENTITY)).toEqual(['1:bootstrap', '1:ordinary'])
   })
   test.each([
-    ['two setup sockets sharing one fetch socket', { setups: [2, 3], fetch: 4 }],
+    ['two setup sockets sharing one fetch socket', { setups: [2, 3], fetch: 4 }, null],
     [
       'an unowned extra quiet socket',
       { withBootstrap: true },
