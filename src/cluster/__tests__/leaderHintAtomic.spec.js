@@ -2,11 +2,15 @@ const Cluster = require('../index')
 const createProducer = require('../../producer')
 const createConsumer = require('../../consumer')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
-const { KafkaJSDeliveryTimeout } = require('../../errors')
+const { KafkaJSDeliveryTimeout, KafkaJSProducerClosedError } = require('../../errors')
 const { ScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const shareHarness = require('../../../testHelpers/shareHarness')
-const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
+const {
+  TOPIC,
+  TOPIC_ID,
+  prepareRecordBatches,
+} = require('../../consumer/__tests__/fixtures/fetchHarness')
 const { newLogger } = require('testHelpers')
 
 const HOST = '127.0.0.1'
@@ -284,6 +288,41 @@ describe('Cluster > leader hints of one Produce answer', () => {
     expect(topology.brokers[2].connectionPool.port).toBe(9096)
     expect(view(cluster)).toMatchObject({ a0: [2, 6], a1: [2, 6] })
     expect(produceTo(scripted)).toEqual([1, 2, 12])
+  })
+
+  test('the telemetry owner and then the routing listeners are told of an answer that moves a broker, each seeing the new route and endpoint and no longer offered the replaced handle', async () => {
+    const { cluster, state } = await ready()
+    const producer = await producerOn(cluster)
+    const { brokerPool } = cluster
+    const replaced = await brokerPool.findBroker({ nodeId: 2 })
+    await replaced.metadata(['a'])
+    const transport = cluster.createTelemetryTransport({ now: () => Date.now() })
+    const offered = () => transport.candidates().map(({ nodeId, port }) => [nodeId, port])
+    expect(offered()).toContainEqual([2, 9093])
+    const told = []
+    transport.onCandidatesChanged(() =>
+      told.push(['telemetry', view(cluster), offered(), brokerPool.retiredBrokers.has(replaced)])
+    )
+    cluster.onRoutingChange(() => told.push(['routing', view(cluster)]))
+    state.produce[1] = [
+      {
+        leaders: { 0: { leaderId: 2, leaderEpoch: 6 } },
+        nodeEndpoints: [row(2, 9096)],
+        arrive: () => {
+          state.image = [row(1, 9092), row(2, 9096)]
+          state.topic = { topicId: TOPIC_A, leaderId: 2, leaderEpoch: 6 }
+        },
+      },
+    ]
+
+    await producer.send({ topic: 'a', messages: [{ partition: 0, value: 'x' }] })
+
+    // The answer's own publication: both are told once, after the handle it replaced retired.
+    const moved = { brokers: { 1: 9092, 2: 9096 }, a0: [2, 6], a1: [1, 5] }
+    expect(told.slice(0, 2)).toEqual([
+      ['telemetry', moved, expect.not.arrayContaining([[2, 9093]]), true],
+      ['routing', moved],
+    ])
   })
 
   test('a hint answered after an image moved its broker cannot move the broker back', async () => {
@@ -1018,6 +1057,7 @@ const scriptedTopic = ({ name, topicId, scripted: options = {}, setup = () => {}
 
 /**
  * An idempotent producer whose brokers offer only Produce `version`: v11 names topics, v13 ids.
+ * Besides the family's members it gives `scripted`, `state` (see `answerProduce`) and `producer`.
  * @param {11|13} version
  * @returns {Promise<FamilyEnv>}
  */
@@ -1036,6 +1076,9 @@ const producing = async (version) => {
   await producer.connect()
   return {
     cluster,
+    scripted,
+    state,
+    producer,
     topic: 'a',
     from: 1,
     to: 2,
@@ -1079,7 +1122,10 @@ const producing = async (version) => {
 /**
  * A classic consumer of the fetch harness's topic, fetching without sessions, whose positions
  * carry no leader epoch so no validation runs. Fetch answers a node's next entry of
- * `state.fetch[node]` with its rows, and any other Fetch, after its wait, with nothing.
+ * `fetches[node]` with its rows, and any other Fetch, after its wait, with nothing. A row may also
+ * carry the harness's record batch at offset 0 (`records: true`) or name a preferred read replica.
+ * Besides the family's members it gives `fetches`, `start` (connects, subscribes and runs, keeping
+ * every delivered record in `delivered` as `[partition, offset]`), `consumer` and `fetchesOf`.
  * @returns {Promise<FamilyEnv>}
  */
 const fetching = async () => {
@@ -1108,10 +1154,11 @@ const fetching = async () => {
       return {
         topicId,
         nodeEndpoints: [row(2, 9093)],
-        partitions: rows.map(({ partition, leader }) => ({
+        partitions: rows.map(({ partition, leader, records = false, preferredReadReplica }) => ({
           partition,
           errorCode: leader ? NOT_LEADER_OR_FOLLOWER : 0,
-          records: false,
+          records,
+          ...(preferredReadReplica !== undefined && { preferredReadReplica }),
           ...(leader && { currentLeader: { leaderId: leader[0], leaderEpoch: leader[1] } }),
         })),
       }
@@ -1129,19 +1176,39 @@ const fetching = async () => {
     logger: newLogger(),
     retry: RETRY,
   })
-  let mark = 0
-  const fetchesOfZero = () =>
+  const delivered = []
+  const start = async () => {
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+    await consumer.run({
+      eachMessage: async ({ partition, message }) => {
+        delivered.push([partition, message.offset])
+      },
+    })
+  }
+  /**
+   * @returns {Array<[number, string]>} each Fetch written from request `from` on that carries
+   *   `partition`: its listener and topic id
+   */
+  const fetchesOf = (partition, from = 0) =>
     scripted
       .requests()
-      .slice(mark)
+      .slice(from)
       .filter(({ api }) => api === 'Fetch')
       .flatMap(({ node, fields }) =>
         fields.topics
-          .filter(({ partitions }) => partitions.some(({ partition }) => partition === 0))
+          .filter(({ partitions }) => partitions.some((entry) => entry.partition === partition))
           .map(({ topicId }) => [node, topicId])
       )
+  let mark = 0
+  const fetchesOfZero = () => fetchesOf(0, mark)
   return {
     cluster,
+    fetches,
+    start,
+    delivered,
+    consumer,
+    fetchesOf,
     topic: TOPIC,
     from: 1,
     to: 2,
@@ -1150,9 +1217,7 @@ const fetching = async () => {
     exchange: async (rows, interpose) => {
       fetches[1] = [rows]
       const hold = scripted.holdReply({ api: 'Fetch', node: 1 })
-      await consumer.connect()
-      await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
-      await consumer.run({ eachMessage: async () => {} })
+      await start()
       await hold.executed()
       await interpose()
       mark = scripted.requests().length
@@ -1170,7 +1235,8 @@ const fetching = async () => {
 
 /**
  * A share node on node 0 of the share harness, with a real `Cluster` serving `topic-a` (id `A`),
- * whose two partitions it acquires. Its moves are what a share run reroutes by.
+ * whose two partitions it acquires. Its moves are what a share run reroutes by. Besides the
+ * family's members it gives the harness `h` and node 0's run `member`.
  * @returns {Promise<FamilyEnv>}
  */
 const sharing = async () => {
@@ -1191,6 +1257,8 @@ const sharing = async () => {
   const real = await h.realCluster({ 'topic-a': served(A, 0, 5) })
   return {
     cluster: real.cluster,
+    h,
+    member: n0,
     topic: 'topic-a',
     from: 0,
     to: 2,
@@ -1329,5 +1397,210 @@ describe('Cluster > Produce v11/v13, Fetch and ShareFetch admit a mixed response
     expect(publications.flat()).toEqual(mixed.note ? [mixed.note(env)] : [])
     const [node, key] = mixed.next(env)
     expect(await env.next()).toEqual([node, env.keyOf(key)])
+  })
+})
+
+/**
+ * Records every leader hint publication of `cluster`: how many partitions it moved and the
+ * routing notes it gave while it ran, each as `[leader, epoch]` of partitions 0 and 1 of `topic`.
+ * @param {Cluster} cluster
+ * @param {string} topic
+ * @returns {{ publications: Array<{ moved: number, notes: object[] }>, routing: () => object }}
+ */
+const watchPublications = (cluster, topic) => {
+  const routing = () => ({
+    p0: [cluster.metadataCache.leader(topic, 0), cluster.metadataCache.leaderEpoch(topic, 0)],
+    p1: [cluster.metadataCache.leader(topic, 1), cluster.metadataCache.leaderEpoch(topic, 1)],
+  })
+  const notes = []
+  cluster.onRoutingChange(() => notes.push(routing()))
+  const publications = []
+  const publish = cluster.publishLeaderHints.bind(cluster)
+  jest.spyOn(cluster, 'publishLeaderHints').mockImplementation((...args) => {
+    const before = notes.length
+    const moved = publish(...args)
+    publications.push({ moved, notes: notes.slice(before) })
+    return moved
+  })
+  return { publications, routing }
+}
+
+/**
+ * Ends the client lifecycle a request was written in while its answer is held, then brings the
+ * client back to the image the request was written under. A disconnect is left draining, the held
+ * request with it, and its promise is put in `pending`.
+ * @type {Record<string, (cluster: Cluster, pending: Promise<void>[]) => Promise<void>>}
+ */
+const LIFECYCLES = {
+  disconnect: async (cluster, pending) => {
+    pending.push(cluster.disconnect().catch(() => {}))
+    await cluster.connect()
+    await cluster.refreshMetadata()
+  },
+  rebootstrap: async (cluster) => {
+    await cluster.brokerPool.rebootstrap('required')
+    await cluster.refreshMetadata()
+  },
+}
+
+describe('Cluster > Produce v11/v13, Fetch and ShareFetch answers that outlive the lifecycle of their write', () => {
+  const envs = []
+
+  afterEach(async () => {
+    await Promise.all(envs.splice(0).map((env) => env.close()))
+  })
+
+  const CASES = Object.keys(FAMILIES).flatMap((family) =>
+    Object.keys(LIFECYCLES).map((lifecycle) => [family, lifecycle])
+  )
+
+  test.each(CASES)(
+    '%s: an answer to a request written before a %s publishes nothing, though its hint is newer than the image served again',
+    async (family, lifecycle) => {
+      const env = await FAMILIES[family].ready()
+      envs.push(env)
+      const { cluster, topic, from, to } = env
+      const { publications, routing } = watchPublications(cluster, topic)
+      const pending = []
+
+      await env.exchange([{ partition: 0, leader: [to, 6] }, { partition: 1 }], async () => {
+        await LIFECYCLES[lifecycle](cluster, pending)
+        // The image is the one the request was written under; only the lifecycle differs.
+        expect(routing()).toEqual({ p0: [from, 5], p1: [from, 5] })
+      })
+      await Promise.all(pending)
+
+      // The answer is judged once, against its own write, and moves nothing.
+      expect(publications).toEqual([{ moved: 0, notes: [] }])
+      expect(routing()).toEqual({ p0: [from, 5], p1: [from, 5] })
+    }
+  )
+})
+
+describe('Cluster > answers of a cancelled request publish nothing and deliver no stale records', () => {
+  const envs = []
+
+  beforeAll(prepareRecordBatches)
+
+  afterEach(async () => {
+    await Promise.all(envs.splice(0).map((env) => env.close()))
+  })
+
+  test.each([11, 13])(
+    'Produce v%s: a producer closed at once while its answer is held rejects the send as closed and publishes nothing',
+    async (version) => {
+      const env = await producing(version)
+      envs.push(env)
+      const { cluster, scripted, state, producer } = env
+      const { publications, routing } = watchPublications(cluster, 'a')
+      state.produce[1] = [
+        { leaders: { 0: { leaderId: 2, leaderEpoch: 6 } }, nodeEndpoints: [row(2, 9093)] },
+      ]
+      const hold = scripted.holdReply({ api: 'Produce', node: 1 })
+      const sent = producer
+        .send({
+          topic: 'a',
+          messages: [
+            { partition: 0, value: 'x' },
+            { partition: 1, value: 'y' },
+          ],
+        })
+        .catch((error) => error)
+      await hold.executed()
+
+      await producer.disconnect({ timeout: 0 })
+
+      const closed = await sent
+      expect(closed).toBeInstanceOf(KafkaJSProducerClosedError)
+      expect(closed.outcome).toBe('unknown')
+      expect(publications).toEqual([])
+      expect(routing()).toEqual({ p0: [1, 5], p1: [1, 5] })
+    }
+  )
+
+  test('ShareFetch v2: a session reset while its answer is held publishes nothing and hands no record to the handlers', async () => {
+    const env = await sharing()
+    envs.push(env)
+    const { cluster, h, member } = env
+    const { fetchAnswer, part, acquire } = shareHarness
+    const { publications, routing } = watchPublications(cluster, 'topic-a')
+    const gate = h.hold({ api: 'ShareFetch' })
+    const round = member.loop.poll().catch((error) => error)
+    await gate.arrived()
+
+    member.session.reset('session-not-found')
+    gate.release(
+      fetchAnswer(
+        [
+          part({
+            partition: 0,
+            code: NOT_LEADER_OR_FOLLOWER,
+            leader: { leaderId: 2, leaderEpoch: 6 },
+          }),
+          acquire(1, 10, ['stale']),
+        ],
+        { nodeEndpoints: [{ nodeId: 2, host: 'node2', port: 9092, rack: null }] }
+      )
+    )
+    await round
+
+    expect(member.handled).toEqual([])
+    expect(member.moves).toEqual([])
+    expect(publications).toEqual([])
+    expect(routing()).toEqual({ p0: [0, 5], p1: [0, 5] })
+  })
+
+  test("Fetch v18: a routing listener that pauses a partition during the answer's publication keeps that answer's records of it from delivery, and the hint still moves its sibling", async () => {
+    const env = await fetching()
+    envs.push(env)
+    const { cluster, consumer, delivered } = env
+    const { publications, routing } = watchPublications(cluster, TOPIC)
+    let armed = false
+    cluster.onRoutingChange(() => {
+      if (!armed) return
+      armed = false
+      consumer.pause([{ topic: TOPIC, partitions: [1] }])
+    })
+
+    await env.exchange(
+      [
+        { partition: 0, leader: [2, 6] },
+        { partition: 1, records: true },
+      ],
+      () => {
+        armed = true
+      }
+    )
+
+    expect(publications).toEqual([{ moved: 1, notes: [{ p0: [2, 6], p1: [1, 5] }] }])
+    expect(consumer.paused()).toEqual([{ topic: TOPIC, partitions: [1] }])
+    expect(routing()).toEqual({ p0: [2, 6], p1: [1, 5] })
+    expect(delivered).toEqual([])
+  })
+})
+
+describe('Cluster > a stale preferred read replica', () => {
+  const envs = []
+
+  afterEach(async () => {
+    await Promise.all(envs.splice(0).map((env) => env.close()))
+  })
+
+  test('Fetch v18: a preferred read replica that answers it no longer serves its partition is dropped, so the next Fetch of the partition goes to the leader', async () => {
+    const env = await fetching()
+    envs.push(env)
+    const { fetches, fetchesOf } = env
+    // The leader names node 2; node 2 then answers that it is not a replica of the partition.
+    fetches[1] = [[{ partition: 0, preferredReadReplica: 2 }, { partition: 1 }]]
+    fetches[2] = [[{ partition: 0, leader: [-1, -1] }]]
+
+    await env.start()
+    await waitFor(() => fetchesOf(0).length >= 3)
+
+    expect(fetchesOf(0).slice(0, 3)).toEqual([
+      [1, TOPIC_ID],
+      [2, TOPIC_ID],
+      [1, TOPIC_ID],
+    ])
   })
 })

@@ -3652,7 +3652,8 @@ module.exports = class ConsumerGroup {
    * @param {Map<number, {fetchOffset: string, admittedUnder: {admitted: boolean}}>}
    *   [context.requestedPartitions] this topic's request entries by partition, absent when the
    *   request did not carry the topic
-   * @param {object} context.preferredReadReplicas this topic's preferred-replica map, written here
+   * @param {object} context.preferredReadReplicas this topic's preferred-replica map, written here,
+   *   and cleared for the partition on an answer that asks for fresh metadata
    * @param {boolean} context.hintsMoved whether the answer's publication moved every partition it
    *   carried a leader hint for (KIP-951)
    * @param {import('./batch')[]} context.batches the round's batches, appended to
@@ -3742,6 +3743,12 @@ module.exports = class ConsumerGroup {
         context.fence?.check()
         this.cluster.forgetLeaderEpoch(topicName, partition)
       } else if (action === 'stale-metadata') {
+        // The node asked cannot serve the partition, so a preferred read replica is no longer
+        // trusted and the next round asks the leader, as Java's `requestMetadataUpdate` does.
+        if (preferredReadReplicas[partition] !== undefined) {
+          delete preferredReadReplicas[partition]
+          this.routingChanged()
+        }
         // The answer's hints were published before its partitions were handled. A partition whose
         // hint moved it knows where to go next round; one without a hint, or in an answer some of
         // whose hints were refused, asks for the refresh (one per round, whoever asks).
