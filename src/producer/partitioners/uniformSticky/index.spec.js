@@ -387,6 +387,25 @@ describe('Producer > Partitioner > UniformSticky', () => {
     expect([kept[0], kept[998], kept[999]]).toEqual([false, true, true])
   })
 
+  test('after a sweep, the next one waits until the topics with state double', () => {
+    let now = 0
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0)
+    const partitioner = UniformStickyPartitioner()()
+    const partitionMetadata = metadata(0, 1, 2)
+    const send = (topic) => partitioner({ topic, partitionMetadata, message: { value: 'x' } })
+
+    // topic-64 sweeps 64 fresh topics and keeps them all; the next sweep waits for 128
+    for (let i = 0; i < 65; i += 1) send(`topic-${i}`)
+    now = 300001
+    random.mockReturnValue(0.99)
+    send('topic-65')
+    expect(send('topic-0')).toBe(0)
+
+    for (let i = 66; i < 129; i += 1) send(`topic-${i}`)
+    expect(send('topic-1')).toBe(2)
+  })
+
   test.each([['yes'], [1], [null]])(
     'refuses adaptive %p as KafkaJSInvalidConfigurationError',
     (adaptive) => {
