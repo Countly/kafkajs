@@ -94,7 +94,7 @@ describe('ConsumerGroup', () => {
     consumerGroup = new ConsumerGroup({
       logger: newLogger(),
       topics: ['topic1'],
-      cluster: {},
+      cluster: withCoordinatorLeases({}),
     })
   })
 

@@ -91,6 +91,10 @@ const start = async () => {
     topics: [],
     errorCode: 0,
   }))
+  // The wire vectors answer with a 25 ms throttle, which the dedicated socket would wait out in
+  // real time before its next request.
+  scripted.answer('GetTelemetrySubscriptions', () => ({ throttleTime: 0 }))
+  scripted.answer('PushTelemetry', () => ({ throttleTime: 0 }))
   const cluster = new Cluster({
     logger: newLogger(),
     brokers: ['node0:9092'],
@@ -416,9 +420,15 @@ describe('Telemetry leaves an endpoint Metadata withdrew', () => {
     env = await start()
     const { scripted, cluster, client, manual } = env
     let gets = 0
-    scripted.answer('GetTelemetrySubscriptions', () => ({ subscriptionId: 100 + ++gets }))
+    scripted.answer('GetTelemetrySubscriptions', () => ({
+      throttleTime: 0,
+      subscriptionId: 100 + ++gets,
+    }))
     let pushes = 0
-    scripted.answer('PushTelemetry', () => (++pushes === 1 ? { errorCode: 117 } : {}))
+    scripted.answer('PushTelemetry', () => ({
+      throttleTime: 0,
+      errorCode: ++pushes === 1 ? 117 : 0,
+    }))
     await cluster.connect()
 
     client.resume()
@@ -461,7 +471,7 @@ describe('Telemetry leaves an endpoint Metadata withdrew', () => {
   test('an unknown subscription on the new endpoint of a moved broker asks for a new subscription at once even when one was already asked for on the old endpoint', async () => {
     env = await start()
     const { scripted, cluster, client, manual, node1 } = env
-    scripted.answer('PushTelemetry', () => ({ errorCode: 117 }))
+    scripted.answer('PushTelemetry', () => ({ throttleTime: 0, errorCode: 117 }))
     await onNode1(env)
 
     client.resume()
