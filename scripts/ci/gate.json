@@ -26555,6 +26555,8 @@
         "src/cluster/__tests__/discoverOnce.spec.js › BrokerPool > discoverOnce over two ordinary brokers, one of which fails reports the lowest node id of two different non-retriable failures, trying 2 then 1",
         "src/cluster/__tests__/discoverOnce.spec.js › BrokerPool > discoverOnce over two ordinary brokers, one of which fails reports the lowest node id of two different retriable failures, trying 1 then 2",
         "src/cluster/__tests__/discoverOnce.spec.js › BrokerPool > discoverOnce over two ordinary brokers, one of which fails reports the lowest node id of two different retriable failures, trying 2 then 1",
+        "src/cluster/__tests__/discoverOnce.spec.js › BrokerPool > discoverOnce when the pool is disconnected during the pass ends before it dials a bootstrap broker, so no socket opens on the closed pool",
+        "src/cluster/__tests__/discoverOnce.spec.js › BrokerPool > discoverOnce when the pool is disconnected during the pass still dials the bootstrap broker for a pass that began after the disconnect (control)",
         "src/consumer/share/__tests__/shareHeartbeatRearm.spec.js \u203a share poll recovery and the shared heartbeat scheduler a tick the share recovery requests while the old heartbeat is held still sends one join when that heartbeat settles, then one cadence",
         "src/consumer/share/__tests__/shareHeartbeatRearm.spec.js \u203a share poll recovery and the shared heartbeat scheduler a terminal shutdown after the request and before the old heartbeat settles still sends nothing more",
         "scripts/soak/__tests__/finalSoakRun.spec.js \u203a final soak producer shutdown the c08 (idempotent) producer loop ends when the producer closes, and the close never waits on the loop",
