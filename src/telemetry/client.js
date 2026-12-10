@@ -155,7 +155,8 @@ module.exports = class ClientTelemetry {
    * request is abandoned and the dedicated socket closes at once, so nothing still unwritten on it
    * is written, then the same action runs again on a current candidate: at once, except a push
    * already written, which stays counted and runs again at the push interval. The client instance
-   * id and subscription are kept.
+   * id and subscription are kept; the immediate unknown-subscription recovery is available again,
+   * since an earlier one was spent on the endpoint left.
    * @returns {void}
    */
   leaveWithdrawnCandidate() {
@@ -168,6 +169,7 @@ module.exports = class ClientTelemetry {
     )
       return
     this.candidate = null
+    this.recoveryUsed = false
     const op = this.running
     if (op) {
       this.running = null

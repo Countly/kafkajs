@@ -412,6 +412,91 @@ describe('Telemetry leaves an endpoint Metadata withdrew', () => {
     expect(built.mock.calls.map(([candidate]) => candidate.nodeId)).toEqual([null, 1])
   })
 
+  test('after the bootstrap move, a resumed push that a listed broker answers with an unknown subscription asks for a new subscription at once and pushes it at the push interval', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual } = env
+    let gets = 0
+    scripted.answer('GetTelemetrySubscriptions', () => ({ subscriptionId: 100 + ++gets }))
+    let pushes = 0
+    scripted.answer('PushTelemetry', () => (++pushes === 1 ? { errorCode: 117 } : {}))
+    await cluster.connect()
+
+    client.resume()
+    fire(manual)
+    await until(() => client.state === 'READY')
+    const { uuid } = client
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+    fire(manual)
+    await settle()
+    expect(client.state).toBe('DORMANT')
+    expect(manual.clock.time).toBe(client.interval())
+
+    await cluster.brokerPool.brokers[1].connect()
+    await until(() => armed(manual) === 1)
+    fire(manual)
+    await until(() => client.state === 'BACKOFF')
+    expect(next(manual).delay).toBe(0)
+    fire(manual)
+    await until(() => client.state === 'READY')
+    expect(scripted.tally('PushTelemetry')).toBe(1)
+    expect(next(manual).delay).toBe(client.interval())
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 2)
+
+    expect(env.telemetry()).toEqual([
+      ['GetTelemetrySubscriptions', 0],
+      ['PushTelemetry', 1],
+      ['GetTelemetrySubscriptions', 1],
+      ['PushTelemetry', 1],
+    ])
+    const sent = scripted.requests().filter(({ api }) => TELEMETRY_APIS.includes(api))
+    expect(sent.map(({ fields }) => fields.clientInstanceId)).toEqual([null, uuid, uuid, uuid])
+    expect(
+      sent.filter(({ api }) => api === 'PushTelemetry').map(({ fields }) => fields.subscriptionId)
+    ).toEqual([101, 102])
+    expect(client.subscription.subscriptionId).toBe(102)
+  })
+
+  test('an unknown subscription on the new endpoint of a moved broker asks for a new subscription at once even when one was already asked for on the old endpoint', async () => {
+    env = await start()
+    const { scripted, cluster, client, manual, node1 } = env
+    scripted.answer('PushTelemetry', () => ({ errorCode: 117 }))
+    await onNode1(env)
+
+    client.resume()
+    fire(manual)
+    await until(() => client.state === 'READY')
+    fire(manual)
+    await until(() => client.state === 'BACKOFF')
+    expect(next(manual).delay).toBe(0)
+    fire(manual)
+    await until(() => client.state === 'READY')
+    expect(client.recoveryUsed).toBe(true)
+
+    node1.port = 9192
+    await cluster.brokerPool.refreshMetadata([])
+    await settle()
+    expect(client.candidate).toBeNull()
+
+    await cluster.brokerPool.brokers[1].connect()
+    fire(manual)
+    await until(() => scripted.tally('PushTelemetry', 'answered') === 2)
+    await until(() => client.state === 'BACKOFF')
+
+    expect(next(manual).delay).toBe(0)
+    expect(client.failures).toBe(0)
+    fire(manual)
+    await until(() => scripted.tally('GetTelemetrySubscriptions') === 3)
+    expect(env.telemetry()).toEqual([
+      ['GetTelemetrySubscriptions', 1],
+      ['PushTelemetry', 1],
+      ['GetTelemetrySubscriptions', 1],
+      ['PushTelemetry', 11],
+      ['GetTelemetrySubscriptions', 11],
+    ])
+  })
+
   test('telemetry stays on a listed broker while the broker table is empty', async () => {
     env = await start()
     const { scripted, cluster, client, manual, checks, built } = env

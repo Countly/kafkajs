@@ -28975,6 +28975,9 @@
         "src/telemetry/__tests__/telemetryQueueRevocation.spec.js › Telemetry leaves an endpoint Metadata withdrew telemetry leaves the bootstrap address on the first Metadata answer that lists brokers, keeps its client instance id and subscription, and stays idle until the application connects a listed broker",
         "src/cluster/__tests__/telemetryTransport.spec.js › telemetry targets telemetry leaves its own connection to the bootstrap address on the first Metadata answer that lists brokers and sends its Get to a connected listed broker",
         "src/telemetry/__tests__/telemetryQueueRevocation.spec.js › Telemetry leaves an endpoint Metadata withdrew telemetry stays on a listed broker while the broker table is empty",
+        "src/telemetry/__tests__/telemetryQueueRevocation.spec.js › Telemetry leaves an endpoint Metadata withdrew after the bootstrap move, a resumed push that a listed broker answers with an unknown subscription asks for a new subscription at once and pushes it at the push interval",
+        "src/telemetry/__tests__/telemetryQueueRevocation.spec.js › Telemetry leaves an endpoint Metadata withdrew an unknown subscription on the new endpoint of a moved broker asks for a new subscription at once even when one was already asked for on the old endpoint",
+        "src/cluster/__tests__/telemetryTransport.spec.js › telemetry targets after its own connection to a listed broker is lost, telemetry backs off and sends its next Get on a new connection to a listed broker",
         "src/network/connectionPool.spec.js › ConnectionPool structural invariant retiring refuses what is queued unwritten on both slots and what reaches a connection later, each with its own error before any reply, and still answers the written requests"
       ],
       "capMinutes": 85,
