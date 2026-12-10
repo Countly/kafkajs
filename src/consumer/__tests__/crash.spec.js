@@ -18,6 +18,7 @@ const createFakeCluster = ({ connect = async () => {} } = {}) => ({
   isConnected: () => true,
   addMultipleTargetTopics: jest.fn(async () => {}),
   onTopicRecreated: () => () => {},
+  onPartitionRouted: () => () => {},
   offsetOperations: () => new OffsetOperations(),
   retry: {},
 })

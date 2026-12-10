@@ -230,6 +230,7 @@ const buildAccessorGroup = (retries) =>
       refreshMetadataIfNecessary: async () => {},
       committedOffsets: () => ({}),
       findTopicPartitionMetadata: () => [],
+      onPartitionRouted: () => () => {},
     },
     groupId: 'accessor-group',
     topics: ['accessor-topic'],

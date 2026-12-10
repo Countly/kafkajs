@@ -45,7 +45,7 @@ const idleGroup = () => {
     warn() {},
   }
   const group = new ConsumerGroup({
-    cluster: { refreshMetadataIfNecessary: async () => {} },
+    cluster: { refreshMetadataIfNecessary: async () => {}, onPartitionRouted: () => () => {} },
     groupId: 'idle-group',
     topics: ['orders'],
     topicConfigurations: { orders: {} },
@@ -782,13 +782,43 @@ describe('bounded fetch preparation', () => {
   }
 
   /**
+   * Elects `leader` for `partition`, as a leader election does: that partition's leader epoch
+   * moves on and every other partition keeps its leader and epoch.
+   * @param {number[]} knownNodes the harness's brokers
+   * @param {number} partition
+   * @param {number} leader
+   * @returns {void}
+   */
+  const elect = (knownNodes, partition, leader) => {
+    h.leaders.set(partition, leader)
+    h.metadataCache.update({
+      brokers: knownNodes.map((nodeId) => ({ nodeId, host: `kafka${nodeId}`, port: 9092 })),
+      topicMetadata: [
+        {
+          topic: TOPIC,
+          topicId: TOPIC_ID,
+          partitionMetadata: [...h.leaders].map(([partitionId, owner]) => ({
+            partitionId,
+            leader: owner,
+            leaderEpoch:
+              h.metadataCache.leaderEpoch(TOPIC, partitionId) + (partitionId === partition ? 1 : 0),
+            offlineReplicas: [],
+          })),
+        },
+      ],
+    })
+  }
+
+  /**
    * A fixed schedule of fetch calls against a route that changes in every validation completion.
-   * @param {object} options harness options
-   * @param {(owner: number) => number} next the leader of partition 0 after each completion
+   * @param {object} options harness options, with `knownNodes`
+   * @param {(owner: number) => number} next the leader of the moving partition after each
+   *   completion
    * @param {number} [rounds] how many calls to make
+   * @param {number} [moving] the partition whose leader is elected after each completion
    * @returns {Promise<{calls: object[], frames: number[][]}>} what each call did
    */
-  const churn = async (options, next, rounds = 20) => {
+  const churn = async (options, next, rounds = 20, moving = 0) => {
     h = await createFetchGroup(options)
     fakeTimers()
     h.group.maxWaitTime = 5000
@@ -800,7 +830,7 @@ describe('bounded fetch preparation', () => {
     )
     const counts = { filters: 0, seeks: 0, validations: 0, builds: 0 }
     const order = []
-    let owner = h.leaders.get(0)
+    let owner = h.leaders.get(moving)
     const filter = h.group.filterPartitionsByNode.bind(h.group)
     h.group.filterPartitionsByNode = (...args) => {
       counts.filters += 1
@@ -819,7 +849,7 @@ describe('bounded fetch preparation', () => {
           counts.validations += 1
           if (n % 2 === 1) setImmediate(() => order.push('immediate'))
           owner = next(owner)
-          h.installRouting({ 0: owner })
+          elect(options.knownNodes, moving, owner)
           contain(counts)
         },
       },
@@ -869,9 +899,13 @@ describe('bounded fetch preparation', () => {
   })
 
   it('an all-eligible snapshot is still built and sent while routing changes continuously', async () => {
+    // Partition 1 moves between nodes 1 and 2 after every validation; node 0 leads partition 0
+    // throughout, so each of its snapshots is all-eligible and each is invalidated.
     const { calls, frames } = await churn(
-      { partitions: [0], knownNodes: [0], partitionLeaders: { 0: 0 } },
-      (owner) => owner
+      { partitions: [0, 1], knownNodes: [0, 1, 2], partitionLeaders: { 0: 0, 1: 1 } },
+      (owner) => (owner === 1 ? 2 : 1),
+      20,
+      1
     )
     for (const call of calls) {
       expect(call.seeks).toBe(2)
@@ -1022,7 +1056,6 @@ describe('stop during an unresolved preparation', () => {
         const gates = [gate(), gate()]
         const queue = [...gates]
         h.broker.offsetForLeaderEpoch = jest.fn(() => queue.shift().promise)
-        jest.spyOn(h.offsetManager, 'reposition')
         return {
           late: {
             topics: [
@@ -1033,8 +1066,8 @@ describe('stop during an unresolved preparation', () => {
             ],
           },
           gates,
-          effect: () => h.offsetManager.reposition.mock.calls.length,
-          untouched: 0,
+          effect: () => h.offsetManager.positionOf(TOPIC, 0),
+          untouched: '10',
         }
       },
     },
@@ -1616,13 +1649,29 @@ describe('validation response continuation', () => {
       group.offsetManager.committedOffsets()[topic][partition]
     group.offsetManager.peekNextOffset = () => ({ toString: () => '0' })
     group.offsetManager.lastConsumedEpoch = () => 1
-    group.offsetManager.reposition = async () => true
-    group.markChanged = () => {}
+    group.offsetManager.owns = () => true
+    group.offsetManager.seekLocally = () => true
+    group.acquired.set('orders|1', { acquiredAt: 0, changedAt: 0, soughtAt: 0, recreatedAt: 0 })
+    const validator = group.positionValidator
+    const awaiting = (partition) => {
+      const { generation } = validator.request('orders', partition, {
+        offset: '0',
+        trackedEpoch: 1,
+        currentLeaderEpoch: 2,
+      })
+      return {
+        partition,
+        generation,
+        currentLeaderEpoch: 2,
+        requestClock: group.acquireClock,
+        entry: validator.entryOf('orders', partition),
+      }
+    }
     group.logger.warn = jest.fn()
     jest
       .spyOn(group.positionValidator, 'complete')
       .mockReturnValueOnce({ action: 'fatal' })
-      .mockReturnValueOnce({ action: 'truncated', divergingOffset: '0' })
+      .mockReturnValueOnce({ action: 'truncated', divergingOffset: '0', leaderEpoch: 1 })
     group.instrumentationEmitter = new InstrumentationEventEmitter()
     group.instrumentationEmitter.addListener(
       require('../instrumentationEvents').events.LOG_TRUNCATION,
@@ -1638,10 +1687,7 @@ describe('validation response continuation', () => {
         [
           {
             topic: 'orders',
-            entries: [
-              { partition: 0, generation: 0 },
-              { partition: 1, generation: 0 },
-            ],
+            entries: [awaiting(0), awaiting(1)],
           },
         ],
         {

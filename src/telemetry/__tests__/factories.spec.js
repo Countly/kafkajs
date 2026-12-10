@@ -1302,6 +1302,7 @@ describe('owner lifecycle joins', () => {
         instrumentationEmitter,
         committedOffsetsByGroup: new Map(),
         operationsByGroup: new Map(),
+        onPartitionRouted: () => () => {},
         connect: jest.fn(async () => {}),
         disconnect: jest.fn(async () => {}),
         metadata: async () => ({ topicMetadata: [] }),

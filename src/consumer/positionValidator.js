@@ -22,8 +22,8 @@ const UNKNOWN_EPOCH = -1
  * - **awaiting** — a request is in flight; the position it was built from is captured so a reply
  *   that arrives after the position moved can be recognised and dropped. An awaiting partition is
  *   kept out of the fetch request by the caller, so it must never stay here without a request in
- *   flight: every exit is either performed by `complete()` (validated, truncated, reset,
- *   discarded) or by the caller through `markValidated()`, `clear()` or `forgetTopic()`.
+ *   flight: every exit is either performed by `complete()` (validated, discarded) or by the caller
+ *   through `markValidated()`, `release()`, `revoke()`, `clear()` or `forgetTopic()`.
  * - **validated** — `validatedAgainst` holds the leader epoch the position was checked against.
  *   The partition is re-examined when the cached leader epoch differs from it, or once `revoke()`
  *   dropped the entry.
@@ -33,7 +33,9 @@ const UNKNOWN_EPOCH = -1
  * does synchronously. The consumer group calls `revoke()` from the metadata cache's notification of
  * each change of the partition's leader or leader epoch, so a leader that moved away and back to
  * the same epoch ends the entry too. A holder of the entry answers "may this data still be used"
- * with one field read.
+ * with one field read. `revision` advances each time an admitting entry stops admitting, so a
+ * holder of many entries that saw them all admit at one revision knows they still do while the
+ * revision is unchanged, without reading any of them.
  *
  * Every mutation is idempotent per key and last-writer-wins: fetchers run one per node and a
  * partition normally belongs to one of them per round, but that is best-effort rather than an
@@ -52,6 +54,20 @@ module.exports = class PositionValidator {
     this.entries = new Map()
     this.assignmentGeneration = 0
     this.disabled = false
+    /** @type {number} advances each time an admitting entry stops admitting */
+    this.revision = 0
+  }
+
+  /**
+   * Ends the admission of an entry that is being replaced or dropped, advancing `revision` when it
+   * admitted.
+   * @param {{admitted: boolean}} entry
+   * @returns {void}
+   */
+  #end(entry) {
+    if (!entry.admitted) return
+    entry.admitted = false
+    this.revision++
   }
 
   /**
@@ -62,7 +78,7 @@ module.exports = class PositionValidator {
    */
   #put(key, next) {
     const previous = this.entries.get(key)
-    if (previous !== undefined) previous.admitted = false
+    if (previous !== undefined) this.#end(previous)
     this.entries.set(key, next)
   }
 
@@ -74,7 +90,7 @@ module.exports = class PositionValidator {
   #drop(key) {
     const previous = this.entries.get(key)
     if (previous === undefined) return
-    previous.admitted = false
+    this.#end(previous)
     this.entries.delete(key)
   }
 
@@ -200,6 +216,9 @@ module.exports = class PositionValidator {
    * `'retry'` is not an exit from `awaiting`: it says the request should be reissued, and the
    * partition is left in flight. `'fatal'` likewise leaves the state alone — the caller disables
    * validation for the rest of the assignment and moves the partition on with `markValidated()`.
+   * `'truncated'` and `'reset'` leave the partition awaiting too: the caller marks it validated in
+   * the same step that installs the rewind, reset or halt, or releases it when that is refused, so
+   * a verdict is never admissible before its effect.
    *
    * @param {string} topic
    * @param {number} partition
@@ -258,15 +277,16 @@ module.exports = class PositionValidator {
 
     const end = Long.fromValue(endOffset)
 
-    this.markValidated(topic, partition, pending.currentLeaderEpoch)
-
     if (end.equals(UNKNOWN_EPOCH) || Long.fromValue(leaderEpoch).equals(UNKNOWN_EPOCH)) {
       return { action: 'reset', divergingOffset: null, leaderEpoch: UNKNOWN_EPOCH }
     }
 
-    return end.lessThan(Long.fromValue(currentPosition.offset))
-      ? { action: 'truncated', divergingOffset: end.toString(), leaderEpoch }
-      : { action: 'validated', divergingOffset: null, leaderEpoch }
+    if (end.lessThan(Long.fromValue(currentPosition.offset))) {
+      return { action: 'truncated', divergingOffset: end.toString(), leaderEpoch }
+    }
+
+    this.markValidated(topic, partition, pending.currentLeaderEpoch)
+    return { action: 'validated', divergingOffset: null, leaderEpoch }
   }
 
   /**
@@ -409,7 +429,7 @@ module.exports = class PositionValidator {
    * @returns {void}
    */
   clear() {
-    for (const entry of this.entries.values()) entry.admitted = false
+    for (const entry of this.entries.values()) this.#end(entry)
     this.entries.clear()
     this.disabled = false
     this.assignmentGeneration++

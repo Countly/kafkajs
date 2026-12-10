@@ -355,6 +355,9 @@ describe('Fetch sessions through the consumer group', () => {
       const newRun = harness.group.startIdleWait()
       expect(await first).toEqual([])
 
+      // A restart clears the old run's pauses and ends its validation entries, so the new run
+      // fetches those partitions again; the other removals outlive the run.
+      const restored = cause === 'pause' || cause === 'validation'
       let done = false
       const second = harness.group.fetch(NODE_ID).then((batches) => {
         done = true
@@ -364,12 +367,12 @@ describe('Fetch sessions through the consumer group', () => {
       oldRun.wake()
       await turn()
       await turn()
-      expect(done).toBe(cause === 'pause')
+      expect(done).toBe(restored)
 
       newRun.wake()
       await second
       expect(jest.getTimerCount()).toBe(0)
-      expect(harness.writes()).toHaveLength(written + (cause === 'pause' ? 1 : 0))
+      expect(harness.writes()).toHaveLength(written + (restored ? 1 : 0))
       jest.useRealTimers()
       await harness.broker.disconnect()
       harness = null

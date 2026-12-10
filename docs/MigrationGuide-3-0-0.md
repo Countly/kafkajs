@@ -689,14 +689,24 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Log truncation is detected and acted on.** After a leader change the consumer now checks that
   its position still exists on the new leader, using the leader epoch of the last record it
-  consumed. If the log diverged, the partition moves to the first offset known to diverge; if the
-  divergence point cannot be determined, the partition resets per its `fromBeginning` setting —
-  which, like the existing out-of-range reset, commits that offset to the coordinator even when
-  `autoCommit: false`. Both cases log a warning and emit a new instrumentation event,
+  consumed. If the log diverged, the partition moves to the first offset known to diverge, with the
+  leader epoch the new leader answered; if the divergence point cannot be determined, the
+  partition follows its reset policy (`none` halts it; earliest, latest and `by_duration` resolve
+  a new position at the next fetch round, ignoring the committed offset). The check writes no
+  offset commit: the new position reaches the coordinator with the next automatic commit or your
+  own commit, and with `autoCommit: false` nothing is saved until you commit. A default commit
+  compares offsets only, so a rewind to the offset already committed sends nothing, and a position
+  from a reset is sent only once a record after it has been consumed. If the consumer stops or
+  crashes before that commit, the next assignment starts from the last committed offset, checks it
+  again and repeats the rewind or reset, so some records can be delivered twice. A batch fetched
+  before the new position is fenced as after a seek: it is not handed to a handler, `eachMessage`
+  stops before its next message, `isStale()` is true and its offsets are not resolved or committed.
+  Both cases log a warning, once the new position, reset or halt is in place, and emit a new
+  instrumentation event,
   `consumer.events.LOG_TRUNCATION`, whose payload is
   `{ topic, partition, offset, divergingOffset, leaderEpoch }`: `offset` is where the consumer was
   when the divergence was found, and `divergingOffset` is where it resumes — `null` in the reset
-  case, where the resume point comes from `fromBeginning` rather than from the broker. It is new in
+  case, where the resume point comes from the reset policy rather than from the broker. It is new in
   3.0.0 and exists on the consumer only. Previously the records past the divergence point were
   silently skipped or silently redelivered, with nothing in the log to say so. A paused partition
   can be repositioned this way and stays paused. The check is served by a protocol call the client
@@ -704,6 +714,17 @@ says so, `groupProtocol: 'consumer'`.
   `broker.offsetForLeaderEpoch()`; against a broker that advertises no usable version of it the
   consumer asks nothing, logs one notice per broker per assignment, and fetches unvalidated exactly
   as it did before.
+
+- **Fetched records are used only at the leader epoch they were fetched at.** A partition is
+  fetched only after its position was checked against the current leader epoch, and its records
+  count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
+  the consumer drops that partition's records still in flight or queued for a handler, checks the
+  position again against the new leader, and fetches the same records again from there: none are
+  skipped, and none are committed twice because of this. A running `eachMessage` handler finishes
+  the message it is on; the rest of that batch is not delivered and is fetched again. A batch
+  already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek, as in
+  2.2.4. Previously records fetched from a leader that had since lost the partition were delivered
+  as if nothing had changed.
 
 - **Committed offsets now carry the leader epoch.** `consumer.commitOffsets` and auto-commit send
   the epoch of the record whose offset is being committed (the `CommittedLeaderEpoch` field

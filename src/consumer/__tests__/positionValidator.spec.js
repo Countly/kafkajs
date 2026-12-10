@@ -109,7 +109,9 @@ describe('Consumer > PositionValidator', () => {
           generation,
         })
       ).toEqual({ action: 'truncated', divergingOffset: '100', leaderEpoch: 4 })
-      expect(validator.isAwaiting(TOPIC, 0)).toBe(false)
+      // Left awaiting: the consumer group validates it only once the rewind is in place.
+      expect(validator.isAwaiting(TOPIC, 0)).toBe(true)
+      expect(validator.validatedAgainst(TOPIC, 0)).toBeUndefined()
     })
 
     it.each([
@@ -134,6 +136,8 @@ describe('Consumer > PositionValidator', () => {
             generation,
           })
         ).toEqual({ action: 'reset', divergingOffset: null, leaderEpoch: -1 })
+        expect(validator.isAwaiting(TOPIC, 0)).toBe(true)
+        expect(validator.validatedAgainst(TOPIC, 0)).toBeUndefined()
       }
     )
 
@@ -302,9 +306,6 @@ describe('Consumer > PositionValidator', () => {
 
       it.each([
         ['validated', {}, position('10', 4)],
-        ['truncated', { endOffset: '5' }, position('10', 4)],
-        // A broker's undefined answer is -1 with -1; an error row is -1 with -1 as well.
-        ['reset', { endOffset: '-1', leaderEpoch: -1 }, position('10', 4)],
         ['discarded', {}, position('55', 4)],
       ])('%s is an exit complete performs itself', (action, overrides, currentPosition) => {
         const { validator, generation } = awaiting(create())
@@ -318,6 +319,9 @@ describe('Consumer > PositionValidator', () => {
       it.each([
         ['retry', { errorCode: 6, endOffset: '-1', leaderEpoch: -1 }],
         ['fatal', { errorCode: 29, endOffset: '-1', leaderEpoch: -1 }],
+        ['truncated', { endOffset: '5' }],
+        // A broker's undefined answer is -1 with -1; an error row is -1 with -1 as well.
+        ['reset', { endOffset: '-1', leaderEpoch: -1 }],
       ])(
         '%s keeps the request in flight, and every caller-side exit ends it',
         (action, overrides) => {
@@ -597,6 +601,35 @@ describe('Consumer > PositionValidator', () => {
       validator.markValidated(TOPIC, 0, 5)
       expect(validator.isAwaitingWith(TOPIC, 0, second)).toBe(false)
       expect(validator.isAwaitingWith(TOPIC, 0, validator.entryOf(TOPIC, 0))).toBe(false)
+    })
+
+    it('revision advances once each time an admitting entry stops admitting, and for nothing else', () => {
+      const validator = create()
+      const revisionAfter = (change) => {
+        const before = validator.revision
+        change()
+        return validator.revision - before
+      }
+
+      expect(revisionAfter(() => validator.markValidated(TOPIC, 0, 5))).toBe(0)
+      expect(revisionAfter(() => validator.markValidated(TOPIC, 0, 5))).toBe(1)
+      expect(
+        revisionAfter(() =>
+          validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 6 })
+        )
+      ).toBe(1)
+      // Replacing or dropping an entry that does not admit (a pending one) changes nothing.
+      expect(revisionAfter(() => validator.revoke(TOPIC, 0))).toBe(0)
+      expect(revisionAfter(() => validator.revoke(TOPIC, 0))).toBe(0)
+
+      validator.markValidated(TOPIC, 0, 5)
+      validator.markValidated(TOPIC, 1, 5)
+      expect(revisionAfter(() => validator.revoke(TOPIC, 1))).toBe(1)
+      expect(revisionAfter(() => validator.forgetTopic(TOPIC, [0]))).toBe(1)
+
+      validator.markValidated(TOPIC, 0, 5)
+      validator.markValidated(TOPIC, 1, 5)
+      expect(revisionAfter(() => validator.clear())).toBe(2)
     })
   })
 })

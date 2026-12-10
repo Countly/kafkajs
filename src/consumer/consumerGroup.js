@@ -495,8 +495,6 @@ module.exports = class ConsumerGroup {
 
     /** @type {PositionValidator} */
     this.positionValidator = new PositionValidator({ logger: this.logger })
-    /** @type {(() => void)|null} ends the partition routing subscription `watchRouting` made */
-    this.unwatchRouting = null
 
     /**
      * Brokers already logged as unable to serve position validation, so the notice is one per
@@ -784,15 +782,19 @@ module.exports = class ConsumerGroup {
 
   /**
    * Creates one run's idle state and subscribes it to routing changes. The run owns the
-   * unsubscribe: disposing it removes the listener synchronously, so a stopped, restarted or
+   * unsubscribes: disposing it removes the listeners synchronously, so a stopped, restarted or
    * disposed consumer leaves none behind.
    * A cluster without `onRoutingChange` publishes nothing: such a run is woken only by its own
-   * lifecycle events. The run also gets its fetch authority (`GroupOwnership#startRun`).
+   * lifecycle events. The partition routing subscription (`watchPartitions`) is required. The run
+   * also gets its fetch authority (`GroupOwnership#startRun`).
    * @private
-   * @returns {IdleWait} an open run with its routing subscription registered on its fence
+   * @returns {IdleWait} an open run with its routing subscriptions registered on its fence
+   * @throws {TypeError} when the cluster has no `onPartitionRouted`
    */
   createRun() {
+    const unwatchPartitions = this.watchPartitions()
     const run = new IdleWait()
+    run.fence.register(unwatchPartitions)
     this.ownership.startRun(run.fence)
     const unsubscribe = this.cluster.onRoutingChange?.(() => {
       if (!run.fence.closed) this.routingChanged()
@@ -803,35 +805,30 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Subscribes the current run to the routing of single partitions (`Cluster#onPartitionRouted`)
-   * before its first position validation entry is recorded. From then on each change the metadata
-   * cache accepts for a partition (another leader or leader epoch, the partition learned or
-   * forgotten) revokes that partition's validation entry at once (`PositionValidator#revoke`), so
-   * data fetched under it stops being admitted before any routing listener runs. This is how an
-   * admission ends on a routing change.
+   * Subscribes a new run to the routing of single partitions (`Cluster#onPartitionRouted`). Each
+   * change the metadata cache accepts for a partition (another leader or leader epoch, the
+   * partition learned or forgotten) revokes that partition's validation entry at once
+   * (`PositionValidator#revoke`), so data fetched under it stops being admitted before any routing
+   * listener runs. This is how an admission ends on a routing change.
    *
-   * The subscription belongs to the run: it ends when the run's fence closes, and every entry is
-   * revoked with it, because a change made while nothing listened would go unseen. The next run
-   * subscribes again at its first validation.
+   * The subscription belongs to the run: ending it revokes every entry, because a change made
+   * while nothing listened would go unseen. A cluster that cannot publish these changes is refused
+   * here, when the run is created: no admission it granted could ever end.
    * @private
-   * @returns {boolean} whether the run is watched; false once its fence closed
+   * @returns {() => void} ends the subscription and revokes every entry
    * @throws {TypeError} when the cluster has no `onPartitionRouted`
    */
-  watchRouting() {
-    const run = this.idleWait
-    if (run.fence.closed) return false
-    if (this.unwatchRouting !== null) return true
+  watchPartitions() {
+    if (typeof this.cluster.onPartitionRouted !== 'function') {
+      throw new TypeError('The cluster must publish partition routing changes (onPartitionRouted)')
+    }
     const unsubscribe = this.cluster.onPartitionRouted((topic, partition) =>
       this.positionValidator.revoke(topic, partition)
     )
-    const unwatch = () => {
+    return () => {
       unsubscribe()
-      if (this.unwatchRouting === unwatch) this.unwatchRouting = null
       this.positionValidator.revoke()
     }
-    this.unwatchRouting = unwatch
-    run.fence.register(unwatch)
-    return true
   }
 
   /**
@@ -839,7 +836,7 @@ module.exports = class ConsumerGroup {
    * position validation entry that still admits (`PositionValidator`), one recorded as validated
    * against the cached leader epoch and not replaced or dropped since. A new leader or leader
    * epoch, a leader that moved away and back, and a validation redone at the same epoch all end
-   * it (`watchRouting`). The entry is the admission identity: a request entry and its batch carry
+   * it (`watchPartitions`). The entry is the admission identity: a request entry and its batch carry
    * it, the request asks at its `validatedAgainst` epoch, and every later check reads only its
    * `admitted` field.
    * @param {string} topic
@@ -849,6 +846,47 @@ module.exports = class ConsumerGroup {
   admissionEntry(topic, partition) {
     const entry = this.positionValidator.entryOf(topic, partition)
     return entry !== undefined && entry.admitted === true ? entry : undefined
+  }
+
+  /**
+   * Checks a request against the admission rule at the moment its frame is about to be written,
+   * including the partitions a Fetch session carries without sending them: one field read per
+   * entry.
+   * @private
+   * @param {{topic: string, partitions: {partition: number, admittedUnder: {admitted: boolean}}[]}[]}
+   *   requests the request's full desired entries
+   * @returns {KafkaJSError|null} a retriable refusal naming the first partition no longer admitted
+   *   under the entry it was built with, so the frame is not written; null otherwise
+   */
+  lapsedAdmission(requests) {
+    for (const { topic, partitions } of requests) {
+      for (const { partition, admittedUnder } of partitions) {
+        if (!admittedUnder.admitted) {
+          return new KafkaJSError(
+            `Fetch not sent: ${topic} partition ${partition} changed leader or validation after the request was built`,
+            { retriable: true }
+          )
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * The request entries still admitted, after a frame was refused at its write: the others are
+   * left out of this round and validated again in the next.
+   * @private
+   * @param {{topic: string, partitions: {admittedUnder: {admitted: boolean}}[]}[]} requests
+   * @returns {{topic: string, partitions: object[]}[]} a new list; a topic left with nothing is
+   *   absent
+   */
+  stillAdmitted(requests) {
+    const kept = []
+    for (const { topic, partitions } of requests) {
+      const admitted = partitions.filter(({ admittedUnder }) => admittedUnder.admitted)
+      if (admitted.length !== 0) kept.push({ topic, partitions: admitted })
+    }
+    return kept
   }
 
   /**
@@ -3019,6 +3057,8 @@ module.exports = class ConsumerGroup {
       prepared.check()
       const { assignmentEpoch } = prepared
       requestClock = this.acquireClock
+      // Every request entry is built under an entry that admits at this revision.
+      let verifiedAt = this.positionValidator.revision
       const resolved = this.resolveTopicIds(this.buildFetchRequests(prepared.parts))
       const { requests, missing } = resolved
       if (missing) {
@@ -3060,61 +3100,92 @@ module.exports = class ConsumerGroup {
       const broker = await authority.wait(this.cluster.findBroker({ nodeId, fence: authority }))
       prepared.check()
 
-      let tracked = null
+      let usesTopicIds = null
       if (registry) {
         const version = this.negotiatedFetchVersion(broker, maxVersion)
         if (version == null || version < FETCH_SESSION_MIN_VERSION) {
           registry.release(nodeId)
           if (!requests.length) return await this.idleFetchRound(prepared, run, missing !== null)
         } else {
-          tracked = this.trackFetch(
-            registry,
-            nodeId,
-            requests,
-            topicIds,
-            version >= FETCH_TOPIC_IDS_MIN_VERSION
-          )
+          usesTopicIds = version >= FETCH_TOPIC_IDS_MIN_VERSION
         }
       }
 
-      const expansionTurn =
-        this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(requests)
+      // The frame is checked once more where it is written (the guard is given the frame length
+      // only there). A partition whose admission lapsed while the request waited for its broker,
+      // its authentication or a full queue keeps that frame off the wire: the session takes back
+      // the unwritten diff, and the partitions still admitted are sent at once without it. Each
+      // refusal leaves out at least one partition for good (a lapsed entry never admits again), so
+      // a round prepares at most one frame per partition plus one. While no admitting entry
+      // stopped admitting since `verifiedAt`, the check is one comparison.
+      let sent = requests
+      let lapsed = null
+      const guard = (frameLength) => {
+        const refusal = prepared.guard()
+        if (refusal || frameLength === undefined) return refusal
+        if (lapsed !== null) return lapsed
+        const revision = this.positionValidator.revision
+        if (revision === verifiedAt) return null
+        lapsed = this.lapsedAdmission(sent)
+        if (lapsed === null) verifiedAt = revision
+        return lapsed
+      }
 
       // What the answer's leader hints are judged against: the topic ids the request was built
       // with, and the client's lifecycle and broker table at the physical write.
       let hintWrite = null
+      let tracked = null
+      let expansionTurn = null
       let response
-      try {
-        response = await broker.fetch({
-          guard: prepared.guard,
-          maxWaitTime: this.maxWaitTime,
-          minBytes: this.minBytes,
-          maxBytes: this.maxBytes,
-          isolationLevel: this.isolationLevel,
-          topics: tracked ? tracked.wire.topics : requests,
-          topicIds: tracked ? tracked.wire.topicIds : topicIds,
-          maxVersion,
-          rackId: this.rackId,
-          checkCrcs: this.checkCrcs,
-          maxDecompressedBatchBytes: this.maxDecompressedBatchBytes,
-          expansionTurn,
-          sessionId: tracked?.wire.sessionId,
-          sessionEpoch: tracked?.wire.sessionEpoch,
-          forgottenTopics: tracked?.wire.forgottenTopics,
-          [ON_WRITE]: () => {
-            hintWrite = this.cluster.hintWrite()
-          },
-        })
-      } catch (error) {
-        // A closed authority's failure may only reset the session whose epoch it left unknown:
-        // replica hints and routing belong to whoever holds the next one.
-        if (tracked && authority.closed) {
-          tracked.session.handleError(tracked.token)
-          return []
+      for (;;) {
+        tracked =
+          usesTopicIds === null
+            ? null
+            : this.trackFetch(registry, nodeId, sent, topicIds, usesTopicIds)
+        expansionTurn = this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(sent)
+        try {
+          response = await broker.fetch({
+            guard,
+            maxWaitTime: this.maxWaitTime,
+            minBytes: this.minBytes,
+            maxBytes: this.maxBytes,
+            isolationLevel: this.isolationLevel,
+            topics: tracked ? tracked.wire.topics : sent,
+            topicIds: tracked ? tracked.wire.topicIds : topicIds,
+            maxVersion,
+            rackId: this.rackId,
+            checkCrcs: this.checkCrcs,
+            maxDecompressedBatchBytes: this.maxDecompressedBatchBytes,
+            expansionTurn,
+            sessionId: tracked?.wire.sessionId,
+            sessionEpoch: tracked?.wire.sessionEpoch,
+            forgottenTopics: tracked?.wire.forgottenTopics,
+            [ON_WRITE]: () => {
+              hintWrite = this.cluster.hintWrite()
+            },
+          })
+          break
+        } catch (error) {
+          // A closed authority's failure may only reset the session whose epoch it left unknown:
+          // replica hints and routing belong to whoever holds the next one.
+          if (tracked && authority.closed) {
+            tracked.session.handleError(tracked.token)
+            return []
+          }
+          if (lapsed !== null && error === lapsed) {
+            // Written nowhere: the broker's session is still where the previous frame left it.
+            tracked?.session.withdraw(tracked.token, tracked.previous)
+            lapsed = null
+            verifiedAt = this.positionValidator.revision
+            sent = this.stillAdmitted(sent)
+            if (sent.length === 0) return []
+            prepared.check()
+            continue
+          }
+          // A stale session's failure belongs to a node or run that moved on: it recovers nothing.
+          if (tracked && !this.failTrackedFetch(tracked, sent)) return []
+          throw error
         }
-        // A stale session's failure belongs to a node or run that moved on: it recovers nothing.
-        if (tracked && !this.failTrackedFetch(tracked, requests)) return []
-        throw error
       }
 
       // A response that outlived its authority (a stop, a withheld assignment) is dropped whole: it
@@ -3156,7 +3227,7 @@ module.exports = class ConsumerGroup {
       // Hoisted out of the per-partition loop: the response row below is the hot path, and its
       // payload must not be built once per partition per round only to be discarded.
       const debug = this.logger.debugEnabled()
-      const requestsByTopic = indexFirstBy(requests, 'topic')
+      const requestsByTopic = indexFirstBy(sent, 'topic')
 
       for (const { topicName, topicId, partitions } of responses) {
         if (topicName == null) {
@@ -4698,9 +4769,8 @@ module.exports = class ConsumerGroup {
             continue
           }
 
-          // Before the first entry is recorded, so every admission is revocable. A retired run
-          // records nothing: no change would reach what it recorded.
-          if (!this.watchRouting()) return
+          // A retired run's routing subscription has ended: no change would reach what it recorded.
+          if (this.idleWait.fence.closed) return
           const trackedEpoch = manager.lastConsumedEpoch(topic, partition)
           // No early return while validation is disabled: `request()` still answers 'validated'
           // rather than 'unchanged' for a partition whose leader epoch moved, and the
@@ -4984,31 +5054,15 @@ module.exports = class ConsumerGroup {
           retriable.push(entry)
         } else if (outcome.action === 'fatal') {
           fatal = true
-        } else {
-          const decided = preparation && this.positionValidator.entryOf(topic, entry.partition)
+        } else if (outcome.action === 'truncated' || outcome.action === 'reset') {
           try {
-            await this.applyValidationOutcome(
-              topic,
-              entry.partition,
-              offset,
-              outcome,
-              preparation,
-              entry.requestClock
-            )
-            preparation?.check()
+            this.publishValidationOutcome(topic, entry, offset, outcome, preparation)
           } catch (e) {
-            // `complete()` already recorded the partition as validated, so leaving it there would
-            // hide a divergence for good: the next round would answer 'unchanged' and the position
-            // it was told to leave would stand, with no event and no second attempt. Returning the
-            // key to unvalidated is what makes the next round decide it again. A refused
-            // preparation releases only the entry it decided, never a replacement's.
-            if (preparation) {
-              const released = [{ topic, partition: entry.partition, entry: decided }]
-              this.positionValidator.release(released)
-              preparation.check()
-            } else {
-              this.positionValidator.forgetTopic(topic, [entry.partition])
-            }
+            // The entry is still the request's own, awaiting: returning it to unvalidated is what
+            // makes the next round decide the partition again. A replacement is left alone.
+            this.positionValidator.release([
+              { topic, partition: entry.partition, entry: entry.entry },
+            ])
             this.logger.warn('Could not apply a position validation outcome, retrying next round', {
               groupId: this.groupId,
               memberId: this.memberId,
@@ -5017,6 +5071,7 @@ module.exports = class ConsumerGroup {
               error: e.message,
             })
           }
+          preparation?.check()
         }
       }
 
@@ -5063,53 +5118,94 @@ module.exports = class ConsumerGroup {
    * Records a validation attempt that got no usable answer as validated against the epoch it
    * asked under, while its own entry still awaits it (`PositionValidator#isAwaitingWith`) and its
    * generation is current. An attempt whose entry a routing change dropped, or another attempt
-   * replaced, records nothing: the partition is checked again from where it stands. An attempt
-   * captured without an entry (a caller with no validator state) is marked as before.
+   * replaced, records nothing: the partition is checked again from where it stands.
    * @private
    * @param {string} topic
-   * @param {{partition: number, currentLeaderEpoch: number, generation: number, entry?: object}}
+   * @param {{partition: number, currentLeaderEpoch: number, generation: number, entry: object}}
    *   attempt one entry of the round's awaiting list (`validatePositions`)
    * @returns {boolean} whether it was recorded as validated
    */
   settleUnanswered(topic, { partition, currentLeaderEpoch, generation, entry }) {
-    if (entry !== undefined && !this.positionValidator.isAwaitingWith(topic, partition, entry)) {
-      return false
-    }
+    if (!this.positionValidator.isAwaitingWith(topic, partition, entry)) return false
     return this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
   }
 
   /**
-   * Applies one validation outcome that concluded the log diverged, and announces it.
+   * Publishes one validation outcome that found the log diverged, in one synchronous step, and
+   * writes no offset commit: the normal commit path (auto-commit, or the application's own commit)
+   * persists the new position later, as after a seek. The Java consumer and franz-go likewise
+   * commit nothing during validation.
    *
-   * A truncation is marked changed and announced with `LOG_TRUNCATION` unless its reposition
-   * applied nothing and the partition has since left the validated position: it is no longer
-   * owned, or a seek, reset or other position change took the rewind's place. A reposition that
-   * applied nothing while the position is still the validated one is announced as before. An
-   * unknown divergence under the `none` policy is announced whether or not its halt was installed.
-   * Nothing is announced when the assignment was withheld since this call began, also by user code
-   * it ran (the log sink, a halt listener); the call then returns.
+   * The answer takes effect only while it still speaks for the partition, which is checked before
+   * anything is written: the round's identity holds; the validator entry is still the one this
+   * request created and still awaiting it (a change of the partition's leader or leader epoch
+   * revokes it); the partition is still owned; no seek of it is queued or being applied; and it
+   * was not sought, reset, acquired again or recreated since the request. Otherwise the entry
+   * returns to unvalidated, so the next round asks again, and nothing else changes.
+   *
+   * When it applies, the effect is installed first: a known divergence moves the position to it
+   * with the epoch the leader answered (`OffsetManager#seekLocally`); an unknown one drops the
+   * position for a local reset that the next resolution resolves by the topic's policy, ignoring
+   * the committed offset (`OffsetManager#resetLocally`); under `none` the partition halts, or stays
+   * halted when it already was. Then the partition is validated against the requested leader epoch
+   * and, when something changed, stamped as sought (`markSought`), which fences every batch
+   * fetched, offset resolved and commit selected before it. Only then do the halt event (for a new
+   * halt), the warning and `LOG_TRUNCATION` run, so a listener sees the
+   * new position with its fence, and a seek it makes replaces the effect. Nothing is announced
+   * when the assignment was withheld since this call began, also by user code it ran (the log
+   * sink, a halt listener).
    *
    * @private
    * @param {string} topic
-   * @param {number} partition
-   * @param {string} offset the position that was validated
-   * @param {{action: string, divergingOffset: string|null, leaderEpoch: number}} outcome
-   * @param {FetchPreparation} [preparation] the fetch round's identity: forwarded to the offset
-   *   work and checked before the repositioning is marked and announced
-   * @param {number} [requestClock] the acquisition clock when the validation request was built;
-   *   with a preparation, it is the identity a none refusal of an unknown divergence carries
-   * @returns {Promise<void>}
-   * @throws {Error} the preparation's refusal
+   * @param {{partition: number, entry: object, currentLeaderEpoch: number, generation: number,
+   *   requestClock: number}} attempt the request record `validatePositions` built
+   * @param {string} offset the position the outcome was decided for
+   * @param {{action: 'truncated'|'reset', divergingOffset: string|null, leaderEpoch: number}} outcome
+   * @param {FetchPreparation} [preparation] the fetch round's identity
+   * @returns {boolean} whether the effect was installed
    */
-  async applyValidationOutcome(topic, partition, offset, outcome, preparation, requestClock) {
+  publishValidationOutcome(topic, attempt, offset, outcome, preparation) {
+    const { partition, entry, currentLeaderEpoch, generation, requestClock } = attempt
     const { withholdSeq } = this.ownership
     const manager = preparation?.manager ?? this.offsetManager
-    const bound =
-      requestClock === undefined
-        ? preparation
-        : this.boundToRequest(topic, partition, requestClock, preparation)
-    const stale = () =>
-      requestClock !== undefined && this.isRequestStale(topic, partition, requestClock)
+    const halt =
+      outcome.action === 'reset' && this.topicConfigurations[topic]?.resetPolicy?.kind === 'none'
+        ? {
+            offset,
+            reason: 'offset-out-of-range',
+            error: new KafkaJSNoOffsetError('Log truncated at an unknown point; seek to resume', {
+              topic,
+              partition,
+              reason: 'offset-out-of-range',
+            }),
+          }
+        : null
+    const context = halt && preparation ? this.fetchedResetContext(preparation, requestClock) : null
+
+    if (
+      preparation?.guard() ||
+      !this.positionValidator.isAwaitingWith(topic, partition, entry) ||
+      !manager.owns(topic, partition) ||
+      this.isRequestStale(topic, partition, requestClock) ||
+      (this.hasSeekGates() && this.isSeekGated(topic, partition)) ||
+      (halt && !this.isResetContextCurrent(topic, partition, context))
+    ) {
+      this.positionValidator.release([{ topic, partition, entry }])
+      return false
+    }
+
+    // With a current context, a halt is refused only when the partition is already halted: that
+    // halt is the effect, so nothing is installed or reported again.
+    const changed = halt ? this.acceptHalt(topic, partition, halt, context) : true
+    if (outcome.action === 'truncated') {
+      manager.seekLocally(topic, partition, outcome.divergingOffset, outcome.leaderEpoch)
+    } else if (!halt) {
+      manager.resetLocally(topic, partition)
+    }
+    this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
+    if (changed) this.markSought(topic, partition)
+
+    if (halt && changed) this.reportHalt(topic, partition, halt)
     if (outcome.action === 'truncated') {
       this.logger.warn('Log truncation detected, rewinding the partition to the divergence point', {
         groupId: this.groupId,
@@ -5118,57 +5214,16 @@ module.exports = class ConsumerGroup {
         offset,
         divergingOffset: outcome.divergingOffset,
       })
-      // Applied inline, not through the seek queue: the queue is drained at the top of a round, so
-      // a queued seek would land one round late - and would overwrite a user seek queued in the
-      // same window, since the queue is last-writer-wins per key.
-      const applied = await manager.reposition(
-        { topic, partition, offset: outcome.divergingOffset },
-        bound
-      )
-      preparation?.check()
-      // Compared by value: a participant may have published the same offset in another spelling.
-      const moved = () => {
-        const position = manager.positionOf(topic, partition)
-        return position == null || BigInt(position) !== BigInt(offset)
-      }
-      const overtaken = !applied && (!manager.owns(topic, partition) || moved())
-      if (overtaken || stale()) return
-      this.markChanged(topic, partition)
-    } else if (outcome.action === 'reset') {
+    } else {
       this.logger.warn('Log truncation detected but the divergence point is unknown, resetting', {
         groupId: this.groupId,
         topic,
         partition,
         offset,
       })
-      if (this.topicConfigurations[topic]?.resetPolicy?.kind === 'none') {
-        this.installReset(
-          topic,
-          partition,
-          {
-            offset,
-            reason: 'offset-out-of-range',
-            error: new KafkaJSNoOffsetError('Log truncated at an unknown point; seek to resume', {
-              topic,
-              partition,
-              reason: 'offset-out-of-range',
-            }),
-          },
-          preparation && this.fetchedResetContext(preparation, requestClock)
-        )
-      } else {
-        await manager.setDefaultOffset({ topic, partition }, bound)
-        preparation?.check()
-        if (stale()) return
-        this.markChanged(topic, partition)
-      }
-    } else {
-      return
     }
 
-    // The log sink and a PARTITION_HALTED listener above run user code, which may withhold the
-    // assignment: a withdrawal since this call began announces nothing.
-    if (this.ownership.withholdSeq !== withholdSeq) return
+    if (this.ownership.withholdSeq !== withholdSeq) return true
     this.instrumentationEmitter.emit(LOG_TRUNCATION, {
       topic,
       partition,
@@ -5176,6 +5231,7 @@ module.exports = class ConsumerGroup {
       divergingOffset: outcome.divergingOffset,
       leaderEpoch: outcome.leaderEpoch,
     })
+    return true
   }
 
   /**
