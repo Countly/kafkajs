@@ -45,6 +45,18 @@ describe('decoder release-drift workflow', () => {
     expect(upload.with.name).toBe(`decoder-partition-${expr('matrix.partition')}`)
   })
 
+  test('every partition runs on the one exact Node version resolved before the matrix', () => {
+    const { node, measure } = workflow.jobs
+    expect(measure.needs).toBe('node')
+    expect(node.outputs).toEqual({ version: expr('steps.node.outputs.version') })
+    const resolve = node.steps.find(({ id }) => id === 'node')
+    expect(resolve.run).toBe(
+      'echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT" || exit 1'
+    )
+    const setup = measure.steps.find(({ uses }) => uses?.startsWith('actions/setup-node'))
+    expect(setup.with['node-version']).toBe(expr('needs.node.outputs.version'))
+  })
+
   test('decoder-release-drift combines all three partitions after every measurement', () => {
     const { verdict } = workflow.jobs
     expect(verdict.name).toBe('decoder-release-drift')

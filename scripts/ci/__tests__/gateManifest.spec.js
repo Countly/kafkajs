@@ -415,6 +415,15 @@ printf '%s' "$STUB_PR"
       expect(steps.indexOf(choose)).toBeLessThan(steps.findIndex(({ id }) => id === 'run'))
       const checkout = steps.find(({ uses }) => uses?.startsWith('actions/checkout'))
       expect(checkout.with['fetch-depth']).toBe(0)
+      // Partitions are combined only on one Node build, so the plan resolves it once for them all.
+      expect(jobs.plan.outputs.node).toBe('$' + '{{ steps.node.outputs.version }}')
+      const resolve = jobs.plan.steps.find(({ id }) => id === 'node')
+      expect(resolve.if).toBeUndefined()
+      expect(resolve.run).toBe(
+        'echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT" || exit 1'
+      )
+      const setup = steps.find(({ uses }) => uses?.startsWith('actions/setup-node'))
+      expect(setup.with['node-version']).toBe('$' + '{{ needs.plan.outputs.node }}')
     })
 
     test('the jobs follow the scope, and a run without telemetry does not wait for it', () => {
