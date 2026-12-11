@@ -40,6 +40,7 @@ const MEMORY_FLAGS = Object.freeze([
   '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
+  ...(Number(process.versions.v8.split('.')[0]) >= 14 ? ['--no-memory-pool'] : []),
 ])
 
 /**
