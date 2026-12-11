@@ -257,13 +257,13 @@ describe('Runner > an automatic commit refused by a rebalance', () => {
   }
 
   it.each([
-    ['the consumer protocol (KIP-848)', { kind: 'consumer' }, 22],
-    ['the consumer protocol (KIP-848)', { kind: 'consumer' }, 27],
-    ['eager rebalancing', { protocol: EAGER }, 22],
-    ['eager rebalancing', { protocol: EAGER }, 27],
+    ['the consumer protocol (KIP-848)', 22, { kind: 'consumer' }],
+    ['the consumer protocol (KIP-848)', 27, { kind: 'consumer' }],
+    ['eager rebalancing', 22, { protocol: EAGER }],
+    ['eager rebalancing', 27, { protocol: EAGER }],
   ])(
     'keeps the old path under %s for code %d: the commit fails as before',
-    async (_, options, code) => {
+    async (_, code, options) => {
       const failure = stampOffsetCommit(createErrorFromCode(code))
       const runner = runnerOf(options, failure)
 

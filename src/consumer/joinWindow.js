@@ -1,8 +1,21 @@
+const { KafkaJSError } = require('../errors')
+
 /**
  * How a join window ended for the commits it held: `applied` when the round reached its SyncGroup
  * assignment, otherwise the round's failure when it had one.
  * @typedef {{ applied: boolean, error?: Error|null }} JoinWindowEnd
  */
+
+/**
+ * Refuses, unwritten, the commit of a seek or offset reset that would be written while a join
+ * window is open; the caller puts the seek or reset back until the window has closed.
+ */
+class JoinWindowDeferral extends KafkaJSError {
+  constructor() {
+    super('Deferred until the rebalance round has applied its assignment', { retriable: false })
+    this.name = 'JoinWindowDeferral'
+  }
+}
 
 /**
  * A refusal check a held commit registers: called once the round knows what it revokes, with the
@@ -32,7 +45,8 @@
  * renews its ownership is moved to the renewed one (`adopt`, `renewed`).
  *
  * Automatic commits are skipped (their offsets stay resolved) until the round has applied its
- * assignment (`end`), which then runs the one flush they owe.
+ * assignment (`end`), which then runs the one flush they owe. A seek or an out-of-range reset waits
+ * for `end` too, its partition gated (`JoinWindowDeferral`).
  *
  * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
  * @see https://github.com/twmb/franz-go/blob/master/pkg/kgo/consumer_group.go
@@ -53,6 +67,22 @@ class JoinWindow {
     this.revoked = new Set()
     /** @type {(() => Promise<void>)|null} the flush owed by a skipped automatic commit */
     this.flush = null
+    /**
+     * The `topic|partition` keys whose out-of-range reset waits for `end`; their partitions are
+     * gated meanwhile, and the next Fetch after `end` sees the out-of-range answer again.
+     * @type {Set<string>}
+     */
+    this.resets = new Set()
+  }
+
+  /**
+   * Defers one partition's out-of-range reset to after the window, while it is open.
+   * @param {string} key `topic|partition`
+   * @returns {boolean} whether it was deferred: false once the window has closed
+   */
+  deferReset(key) {
+    if (this.active) this.resets.add(key)
+    return this.active
   }
 
   /**
@@ -147,8 +177,8 @@ class JoinWindow {
   }
 
   /**
-   * Closes the window: lets anything still held go and, when the round applied, runs the owed
-   * flush. A no-op once closed.
+   * Closes the window: lets anything still held go, drops the deferred resets and, when the round
+   * applied, runs the owed flush. A no-op once closed.
    * @param {JoinWindowEnd} end
    * @returns {Promise<void>|null} the owed flush; null when nothing is owed
    */
@@ -157,6 +187,7 @@ class JoinWindow {
     this.release(end)
     this.active = false
     this.adoptions = []
+    this.resets.clear()
     const { flush } = this
     this.flush = null
     return end.applied && flush ? flush() : null
@@ -164,3 +195,4 @@ class JoinWindow {
 }
 
 module.exports = JoinWindow
+module.exports.JoinWindowDeferral = JoinWindowDeferral

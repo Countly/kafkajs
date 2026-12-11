@@ -9,6 +9,7 @@ const { isStaleBatch } = require('../handlerContext')
 const GroupOwnership = require('../groupOwnership')
 const ResetObligations = require('./resetObligations')
 const { ResetResolver } = require('../offsetReset')
+const { JoinWindowDeferral } = require('../joinWindow')
 const {
   KafkaJSError,
   KafkaJSCommitFailedError,
@@ -235,15 +236,18 @@ module.exports = class OffsetManager {
    *                                of their own for each request.
    * @param {{clock: () => number, changedSince: (since: number) => boolean,
    *   isStaleSince: (topic: string, partition: number|string, since: number) => boolean,
-   *   isGated: (topic: string, partition: number|string) => boolean}}
+   *   isGated: (topic: string, partition: number|string) => boolean,
+   *   inJoinWindow?: () => boolean}}
    *   [options.seeks] the consumer group's seek state: the clock a default selection is stamped
    *                                with, whether anything was sought or acquired since a clock
    *                                (constant time), and the one per-cell authority check
    *                                (`isStaleSince`): a cell sought or acquired again after it is
    *                                left out of the selection and of the request at its write;
-   *                                and whether a seek gates a cell (`isGated`), which ordinary
-   *                                resolution then leaves alone. Absent in isolated managers,
-   *                                which never check.
+   *                                whether a seek gates a cell (`isGated`), which ordinary
+   *                                resolution then leaves alone; and whether a join window is
+   *                                open (`inJoinWindow`), which defers a seek's or reset's commit
+   *                                (`joinWindowRefusal`). Absent in isolated managers, which never
+   *                                check.
    * @param {import('../../../types').Logger} [options.logger] where this manager reports a stale
    *                                member epoch and why an offset fetch is re-sent. Optional and
    *                                silent by default: the consumer group is the only production
@@ -958,7 +962,8 @@ module.exports = class OffsetManager {
    * @returns {Promise<boolean>} false when superseded, including a commit refused at its write
    *   because the reset stopped being current (a seek overtook it); otherwise the actual position
    *   installed
-   * @throws {Error} lookup or identity-valid commit failure, or the preparation's refusal
+   * @throws {Error} lookup or identity-valid commit failure, the preparation's refusal, or
+   *   `JoinWindowDeferral` with the commit unwritten while a join window is open
    */
   async resetByDuration({ topic, partition }, preparation) {
     this.refuse(preparation)
@@ -1004,6 +1009,7 @@ module.exports = class OffsetManager {
         try {
           await this.sendOffsetCommit(payload, {
             guard,
+            attempt: { refusal: () => this.joinWindowRefusal() },
             ...(preparation && { fence: preparation.fence }),
           })
         } catch (error) {
@@ -1047,6 +1053,17 @@ module.exports = class OffsetManager {
   refuse(preparation) {
     const refusal = preparation?.guard()
     if (refusal) throw refusal
+  }
+
+  /**
+   * The pre-write refusal of a seek's or reset's commit while a join window is open, so a seek or
+   * reset that began before the window opened is not written behind the round's JoinGroup or
+   * SyncGroup under the generation the round replaces; its caller defers it.
+   * @private
+   * @returns {JoinWindowDeferral|null}
+   */
+  joinWindowRefusal() {
+    return this.seeks?.inJoinWindow?.() ? new JoinWindowDeferral() : null
   }
 
   /**
@@ -1168,8 +1185,8 @@ module.exports = class OffsetManager {
    *   conjoined with this manager's own ownership guard; its refusal is thrown
    * @param {CommitAttempt} attempt filled with what the commit did on the wire
    * @returns {Promise<boolean>} whether the broker accepted the seek and it was published here
-   * @throws {Error} whatever the commit raised, or `KafkaJSNonRetriableError` for a reply that did
-   *   not accept the cell
+   * @throws {Error} whatever the commit raised, `KafkaJSNonRetriableError` for a reply that did
+   *   not accept the cell, or `JoinWindowDeferral` unwritten while a join window is open
    */
   async commitSeek({ topic, partition, offset }, preparation, attempt) {
     const { groupId, generationId, memberId, groupInstanceId } = this
@@ -1195,7 +1212,10 @@ module.exports = class OffsetManager {
         },
         {
           guard,
-          attempt,
+          attempt: {
+            refusal: () => this.joinWindowRefusal() || attempt.refusal?.() || null,
+            release: () => attempt.release?.(),
+          },
           ...(preparation && { fence: preparation.fence }),
           onAccepted: (cells) => {
             if (!cells.some((cell) => cell.topic === topic)) return
@@ -1311,7 +1331,8 @@ module.exports = class OffsetManager {
    * @param {{guard: () => Error|null}} [preparation] the caller's identity, conjoined with this
    *   manager's own ownership guard; its refusal is thrown, not reported as `false`
    * @returns {Promise<boolean>} whether the clear was applied
-   * @throws {Error} whatever the commit raised
+   * @throws {Error} whatever the commit raised, or `JoinWindowDeferral` unwritten while a join
+   *   window is open
    */
   async commitAndClear({ topic, partition, offset }, preparation) {
     let written = false
@@ -1338,6 +1359,7 @@ module.exports = class OffsetManager {
           },
           {
             guard,
+            attempt: { refusal: () => this.joinWindowRefusal() },
             onWrite: () => {
               written = true
             },

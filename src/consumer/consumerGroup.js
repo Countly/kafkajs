@@ -17,6 +17,7 @@ const Subscription = require('./subscription')
 const IdleWait = require('./idleWait')
 const LeaderUnionWatch = require('./leaderUnionWatch')
 const JoinWindow = require('./joinWindow')
+const { JoinWindowDeferral } = JoinWindow
 const { FetchPreparation, InvocationPreparation, fencedDelay } = require('./fetchPreparation')
 
 /** Stands for an acquisition that ended before a batch prepared under it was stamped. */
@@ -1593,6 +1594,7 @@ module.exports = class ConsumerGroup {
             this.lastSoughtAt > since || this.lastAcquiredAt > since || this.hasSeekGates(),
           isStaleSince: (topic, partition, since) => this.isStaleSince(topic, partition, since),
           isGated: (topic, partition) => this.hasSeekGates() && this.isSeekGated(topic, partition),
+          inJoinWindow: () => Boolean(this.joinWindow?.active),
         },
         isRebalancePending: () => Boolean(this.rebalanceCoordinator?.verdict),
         markPolled: () => this.rebalanceCoordinator?.pollTimer.poll(),
@@ -1630,6 +1632,7 @@ module.exports = class ConsumerGroup {
       this.acquired = new Map()
       this.haltedPartitions.clear()
       this.deferredPartitions.clear()
+      this.joinWindow?.resets.clear()
     }
     for (const { topic, partitions } of revoked) {
       for (const partition of partitions) {
@@ -1640,6 +1643,7 @@ module.exports = class ConsumerGroup {
         if (!rebuildOffsets) this.clearPartitionRetry?.(key)
         this.haltedPartitions.delete(key)
         this.deferredPartitions.delete(key)
+        this.joinWindow?.resets.delete(key)
         this.seekOffset.pop(topic, partition)
       }
     }
@@ -2528,6 +2532,7 @@ module.exports = class ConsumerGroup {
       this.markRecreated(topic, partition)
       this.haltedPartitions.delete(`${topic}|${partition}`)
       this.deferredPartitions.delete(`${topic}|${partition}`)
+      this.joinWindow?.resets.delete(`${topic}|${partition}`)
     }
   }
 
@@ -2703,27 +2708,36 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Whether any seek could gate a partition: a seek is queued or a reservation is held. Constant
-   * time, so a round with no seek pays nothing for the per-partition check.
+   * Whether any seek could gate a partition: a seek is queued, a reservation is held or a reset
+   * waits for the join window. Constant time, so a round with no seek pays nothing for the
+   * per-partition check.
    * @returns {boolean}
    */
   hasSeekGates() {
-    return this.seekOffset.size !== 0 || this.operations.reserved !== 0
+    return (
+      this.seekOffset.size !== 0 ||
+      this.operations.reserved !== 0 ||
+      (this.joinWindow?.resets.size ?? 0) !== 0
+    )
   }
 
   /**
    * Whether a seek holds an owned partition back from Fetch, validation, resolution and default
-   * commits: a seek of it is queued, or the reservation this acquisition took in this run and
-   * incarnation is held. A reservation taken by another acquisition, run, incarnation or consumer
-   * blocks only a new pop (`seekOffsets`), never this owner's fetch.
+   * commits: a seek of it is queued, its out-of-range reset waits for the join window
+   * (`JoinWindow#resets`), or the reservation this acquisition took in this run and incarnation
+   * is held. A reservation taken by another acquisition, run, incarnation or consumer blocks only
+   * a new pop (`seekOffsets`), never this owner's fetch.
    * @param {string} topic
    * @param {number|string} partition
    * @returns {boolean} false for a partition this member does not own
    */
   isSeekGated(topic, partition) {
-    const acquired = this.acquired.get(`${topic}|${partition}`)
+    const key = `${topic}|${partition}`
+    const acquired = this.acquired.get(key)
     if (acquired === undefined) return false
     if (this.seekOffset.size !== 0 && this.seekOffset.has(topic, Number(partition))) return true
+    const resets = this.joinWindow?.resets
+    if (resets && resets.size !== 0 && resets.has(key)) return true
     const owner = this.operations.reservation(topic, partition)?.owner
     return (
       owner !== undefined &&
@@ -2928,12 +2942,16 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Ends the join window, if one is open.
+   * Ends the join window, if one is open, and wakes the idle fetchers, so a node whose partitions
+   * a seek or reset gated through the window applies it at once rather than after `maxWaitTime`.
    * @param {import('./joinWindow').JoinWindowEnd} end
    * @returns {Promise<void>|null} the owed flush (`flushHeldCommits`), null when none
    */
   endJoinWindow(end) {
-    return this.joinWindow?.end(end) ?? null
+    if (!this.joinWindow?.active) return null
+    const flush = this.joinWindow.end(end)
+    this.idleWait?.wake()
+    return flush
   }
 
   /**
@@ -4449,9 +4467,31 @@ module.exports = class ConsumerGroup {
   }
 
   /**
+   * Defers an owned partition's out-of-range reset while the join window is open: the reset's
+   * OffsetFetch, ListOffsets and OffsetCommit would wait behind the round or carry the generation it
+   * replaces. The partition is gated until the window closes; then the next Fetch sees the
+   * out-of-range answer again and resets under the new generation.
+   * @private
+   * @param {{topic: string, partition: number}} e the partition that was out of range
+   * @returns {boolean} whether the reset was deferred
+   */
+  deferResetToWindowEnd({ topic, partition }) {
+    const key = `${topic}|${partition}`
+    if (!this.acquired.has(key) || !this.joinWindow?.deferReset(key)) return false
+    this.logger.debug('Offset out of range during a rebalance, resetting after it', {
+      topic,
+      partition,
+      groupId: this.groupId,
+      memberId: this.memberId,
+    })
+    return true
+  }
+
+  /**
    * Recovers one partition from `OFFSET_OUT_OF_RANGE`: drops a preferred read replica, or else
-   * resets the partition to its topic's default offset. Under the none policy the leader's answer
-   * halts the partition instead, with the offset that was requested, and resets nothing.
+   * resets the partition to its topic's default offset, after the join window when one is open
+   * (`deferResetToWindowEnd`). Under the none policy the leader's answer halts the partition
+   * instead, with the offset that was requested, and resets nothing.
    * @param {{topic: string, partition: number, offset?: string}} e the partition that was out of
    *   range, with the decimal offset the request asked for when it is known
    * @param {import('../producer/generation')} [fence] the run that saw it: the reset commit is
@@ -4493,6 +4533,7 @@ module.exports = class ConsumerGroup {
     } else {
       const stale = () => context && this.isRequestStale(e.topic, e.partition, context.requestClock)
       if (stale()) return
+      if (this.deferResetToWindowEnd(e)) return
       this.logger.error('Offset out of range, resetting to default offset', {
         topic: e.topic,
         partition: e.partition,
@@ -4501,14 +4542,21 @@ module.exports = class ConsumerGroup {
       })
 
       const caller = fence ? { guard: fence.guard, fence } : undefined
-      await this.offsetManager.setDefaultOffset(
-        { topic: e.topic, partition: e.partition },
-        ...(context
-          ? [this.boundToRequest(e.topic, e.partition, context.requestClock, caller)]
-          : caller
-            ? [caller]
-            : [])
-      )
+      try {
+        await this.offsetManager.setDefaultOffset(
+          { topic: e.topic, partition: e.partition },
+          ...(context
+            ? [this.boundToRequest(e.topic, e.partition, context.requestClock, caller)]
+            : caller
+              ? [caller]
+              : [])
+        )
+      } catch (error) {
+        if (!(error instanceof JoinWindowDeferral)) throw error
+        // Nothing was written; a Fetch after the window sees the out-of-range answer again.
+        this.deferResetToWindowEnd(e)
+        return
+      }
       fence?.check()
       if (stale()) return
       this.markChanged(e.topic, e.partition)
@@ -4608,8 +4656,10 @@ module.exports = class ConsumerGroup {
    * A rebalance callback may read while a stop is under way: it then applies and waits for no
    * seek and returns the established position, and a queued seek dies with the run. Otherwise,
    * while a seek of the partition is queued or in flight (`isSeekGated`) and its cell's
-   * reservation is held, the read waits for the release with no timer (`awaitSeekRelease`), so
-   * it never returns the position a seek in flight is replacing; a halt is reported only once no
+   * reservation is held, the read waits for the release with no timer (`awaitWhile`), so
+   * it never returns the position a seek in flight is replacing; a seek or reset a join window
+   * holds back is waited for the same way until the window closes, except by a rebalance callback,
+   * which runs inside the round; a halt is reported only once no
    * seek gates the partition, so a queued seek that repairs it is waited for. A read from a
    * callback carries that invocation's guard and fence through seek, resolution and the answer,
    * so a callback that settled, expired or was retired meanwhile publishes nothing and gets its
@@ -4668,8 +4718,17 @@ module.exports = class ConsumerGroup {
       check()
       if (!quiescent && this.isSeekGated(topic, partition)) {
         const held = this.operations.reservation(topic, partition)
-        if (held !== null) await this.awaitSeekRelease(entry, held, preparation?.fence, check)
-        else pass++
+        if (held !== null) {
+          await this.awaitWhile(
+            () => this.operations.reservation(topic, partition) === held,
+            preparation?.fence,
+            check
+          )
+        } else if (!invocation && this.joinWindow?.active) {
+          // The seek or reset is applied once the window closes. A rebalance callback runs inside
+          // the round, which waits for it, so it does not wait.
+          await this.awaitWhile(() => Boolean(this.joinWindow?.active), preparation?.fence, check)
+        } else pass++
         continue
       }
       const halted = this.haltedPartitions.get(key)
@@ -4684,17 +4743,17 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Waits, with no timer, until the reservation a seek of the partition holds or is blocked on is
-   * released, or the run, the caller or the partition's authority changes.
+   * Waits, with no timer, for a wake of the run's idle fetchers (a seek's reservation released, a
+   * join window closed) while `waiting` holds, or until the run, the caller or the partition's
+   * authority changes.
    * @private
-   * @param {{topic: string, partition: number}} entry the partition `position()` reads
-   * @param {import('./offsetManager/offsetOperations').Reservation} held the observed reservation
+   * @param {() => boolean} waiting whether what `position()` waits for still stands
    * @param {import('../producer/generation')|undefined} fence the caller's lifetime, if any
    * @param {() => void} check throws the caller's refusal
    * @returns {Promise<void>} once the wait ended; the caller rechecks before it reads
    * @throws {Error} the caller's refusal, or the stopping error once the run is disposed
    */
-  async awaitSeekRelease({ topic, partition }, held, fence, check) {
+  async awaitWhile(waiting, fence, check) {
     const run = this.idleWait
     if (run.disposed) throw consumerStoppingError()
     await run.wait(
@@ -4705,7 +4764,7 @@ module.exports = class ConsumerGroup {
         } catch {
           return false
         }
-        return this.operations.reservation(topic, partition) === held
+        return waiting()
       },
       fence
     )
@@ -4736,7 +4795,10 @@ module.exports = class ConsumerGroup {
    * failed (refused before its write, rejected, or written with no answer) changes no position:
    * the partition keeps its cursor, committed cache, pending sentinel and halt, nothing is looked
    * up because of it, one WARN is logged and the error reaches the caller (`position()`, or the
-   * fetch loop's error policy). The application seeks again if it still wants the position. A
+   * fetch loop's error policy). The application seeks again if it still wants the position. While a
+   * join window is open no seek is popped, and one whose commit a window opening refused before its
+   * write (`JoinWindowDeferral`) is queued again, so its partition stays gated and the seek is
+   * applied after the round. A
    * popped seek that is no longer current (`isCurrentSeek`) is refused before its write and
    * settles nothing; one popped with no acquisition to compare (a partition assigned without one)
    * is never refused for it. Its identity is captured in the step that pops it, before any
@@ -4768,6 +4830,8 @@ module.exports = class ConsumerGroup {
       for (const partition of partitions) {
         preparation?.check()
         if (!this.hasSeekOffset({ topic, partition })) continue
+        // Applied once the join window has closed; the queued seek keeps its partition gated.
+        if (this.joinWindow?.active) continue
         const key = `${topic}|${partition}`
         const acquired = this.acquired.get(key)
         const admitted = acquired?.soughtAt
@@ -4808,6 +4872,17 @@ module.exports = class ConsumerGroup {
           failure = { error }
         } finally {
           attempt.release()
+        }
+        if (failure?.error instanceof JoinWindowDeferral) {
+          // A join window opened before its commit was written: queued again, unless a newer seek
+          // took its place or the partition changed hands meanwhile.
+          if (
+            !this.seekOffset.has(topic, partition) &&
+            (acquired === undefined || this.isCurrentSeek(key, acquired, admitted))
+          ) {
+            this.seekOffset.set(topic, partition, seekEntry.offset)
+          }
+          continue
         }
         if (failure) {
           if (attempt.accepted !== true) this.warnFailedSeek(seekEntry, failure.error)
