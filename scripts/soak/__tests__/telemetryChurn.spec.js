@@ -26,6 +26,7 @@ const {
   WORKER_TOKEN,
   compactRuns,
   controlManifest,
+  describeError,
   labelOf,
   logInputs,
   recordId,
@@ -2415,29 +2416,58 @@ describe('telemetry profile worker', () => {
     await expect(worker.reopen({ tick: 5 })).rejects.toThrow('no replacement Get within 15000 ms')
   })
 
+  const metadataRecord = (index, responseAt) => ({
+    type: 'request',
+    apiKey: 3,
+    index,
+    requestKey: `r${index}`,
+    socketId: 1,
+    normal: true,
+    writeAt: responseAt - 1,
+    response: { errorCode: 0, responseAt },
+  })
+  const connectRecord = (index, socketId, at) => ({ type: 'connect', index, socketId, at })
+  const pushRecord = (index, socketId) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response: { errorCode: 0, responseAt: index * 10 + 1 },
+  })
+  const coreRecord = (index, writeAt) => ({
+    type: 'request',
+    apiKey: 0,
+    index,
+    requestKey: `r${index}`,
+    socketId: 2,
+    normal: true,
+    writeAt,
+    response: { errorCode: 0, responseAt: writeAt + 2 },
+  })
+  /** A lifecycle that read Metadata and then had an accepted Push on telemetry socket 3. */
+  const listedRecords = () => [metadataRecord(1, 5), connectRecord(2, 3, 6), pushRecord(3, 3)]
+
   test('faults one telemetry socket beside ordinary work and proves the recovery Get', async () => {
-    const records = []
+    const records = listedRecords()
     const current = { id: 'producer-lc-2', observer: observerOf(records) }
     const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
-    const tap = { retire: jest.fn(() => fault), telemetry: () => [] }
+    const tap = {
+      retire: jest.fn(() => fault),
+      telemetry: () => [{ segment: current.id, ordinal: 3 }],
+    }
     let slept = 0
     const { worker, ordinary } = make({
       current,
       tap,
       sleep: async () => {
         slept += 1
-        if (slept === 1)
-          records.push({
-            type: 'request',
-            apiKey: 1,
-            index: 1,
-            requestKey: 'r1',
-            socketId: 2,
-            normal: true,
-            writeAt: 12,
-            response: { errorCode: 0, responseAt: 14 },
-          })
-        if (slept === 2) records.push(getRecord(2, 4, { writeAt: 40 }))
+        if (slept === 1) records.push(coreRecord(4, 12))
+        if (slept === 2) records.push(getRecord(5, 4, { writeAt: 40 }))
       },
     })
     const claim = await worker.retire({ tick: 3 })
@@ -2448,16 +2478,88 @@ describe('telemetry profile worker', () => {
       faulted: 3,
       declaredAt: 10,
       faultedAt: 15,
-      core: 'r1',
-      get: 'r2',
+      core: 'r4',
+      get: 'r5',
     })
     expect(worker.owed.has('retire')).toBe(true)
+  })
+
+  test('arms the fault of an idle lifecycle only after a core request moved telemetry to a listed broker', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    let open = [{ segment: current.id, ordinal: 2 }]
+    const log = []
+    const tap = {
+      retire: jest.fn(() => {
+        log.push(['retire', open.map((r) => r.ordinal)])
+        return { segment: current.id, ordinal: 4, declaredAt: 60, hit: Promise.resolve(65) }
+      }),
+      telemetry: () => open,
+    }
+    const steps = [
+      () => {
+        open = []
+        records.push(connectRecord(4, 4, 31))
+      },
+      () => (open = [{ segment: current.id, ordinal: 4 }]),
+      () => records.push(pushRecord(5, 4)),
+      () => records.push(coreRecord(6, 61)),
+      () => records.push(getRecord(7, 5, { writeAt: 70 })),
+    ]
+    const { worker, ordinary } = make({
+      current,
+      tap,
+      sleep: async () => steps.shift()?.(),
+    })
+    ordinary.core.mockImplementation(async () => {
+      log.push(['core'])
+      if (!records.some((r) => r.apiKey === 3)) records.push(metadataRecord(3, 30))
+    })
+    const claim = await worker.retire({ tick: 0 })
+    expect(log).toEqual([['core'], ['retire', [4]], ['core']])
+    expect(claim).toMatchObject({ tick: 0, faulted: 4, core: 'r6', get: 'r7' })
+  })
+
+  test('never arms a fault on a bootstrap-address socket telemetry has not left', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2), metadataRecord(3, 25)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: the one open telemetry socket (2) has no accepted Get or Push'
+    )
+    expect(ordinary.core).not.toHaveBeenCalled()
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('says that no Metadata was read when a core request of an idle lifecycle read none', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: no Metadata answer has been read'
+    )
+    expect(ordinary.core).toHaveBeenCalledTimes(1)
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('fits every wait of the retire stage inside its budget, so the inner step names the failure', async () => {
+    const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
+    const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
+    const tap = { retire: () => fault, telemetry: () => [{ segment: current.id, ordinal: 3 }] }
+    const { worker } = make({ current, tap })
+    let now = 0
+    worker.clock = { now: () => (now += 2000) }
+    const error = await worker.retire({ tick: 3 }).catch((e) => e)
+    expect(error.message).toMatch(/^producer: no core request beside the fault within \d+ ms$/)
+    expect(Number(/within (\d+) ms/.exec(error.message)[1])).toBeLessThan(8000)
   })
 
   test.each([new Error('core failed'), undefined, null, false, 0])(
     'preserves the exact core rejection %p beside a retirement',
     async (reason) => {
-      const current = { id: 'producer-lc-2', observer: observerOf([]) }
+      const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
       const tap = {
         retire: () => ({
           segment: current.id,
@@ -2465,10 +2567,12 @@ describe('telemetry profile worker', () => {
           declaredAt: 10,
           hit: Promise.resolve(15),
         }),
+        telemetry: () => [{ segment: current.id, ordinal: 3 }],
       }
       const { worker, ordinary } = make({ current, tap })
       ordinary.core.mockRejectedValueOnce(reason)
       await expect(worker.retire({ tick: 3 })).rejects.toBe(reason)
+      expect(ordinary.core).toHaveBeenCalledTimes(1)
       expect(worker.claims.retirements).toEqual([])
     }
   )
@@ -2741,6 +2845,38 @@ describe('telemetry profile worker', () => {
     await expect(
       new TelemetryWorkerProcess({ kind: 'admin', soak: {}, proc: {}, env }).run()
     ).rejects.toThrow('needs its parent channel')
+  })
+})
+
+describe('telemetry failure descriptions', () => {
+  test('names the inner errors and causes of a nested aggregate in order', () => {
+    const inner = new AggregateError(
+      [new Error('first real cause'), new TypeError('second')],
+      'Telemetry cleanup failed'
+    )
+    const outer = new AggregateError(
+      [inner, new Error('late', { cause: new RangeError('why late') })],
+      'Telemetry churn failed'
+    )
+    expect(describeError(outer)).toBe(
+      'Telemetry churn failed; AggregateError: Telemetry cleanup failed; Error: first real cause; ' +
+        'TypeError: second; Error: late; RangeError: why late'
+    )
+  })
+
+  test('gives a plain error its message alone and bounds the fan-out, the depth and a message', () => {
+    expect(describeError(new Error('boom'))).toBe('boom')
+    expect(describeError(undefined)).toBe('undefined')
+    const wide = new AggregateError(
+      Array.from({ length: 40 }, (_, i) => new Error(`e${i}`)),
+      'wide'
+    )
+    expect(describeError(wide).split('; ')).toHaveLength(16)
+    const long = new AggregateError([new Error('x'.repeat(5000))], 'long')
+    expect(describeError(long)).toBe(`long; Error: ${'x'.repeat(1024)}`)
+    const loop = new Error('loop')
+    loop.cause = loop
+    expect(describeError(loop).split('; ')).toHaveLength(5)
   })
 })
 

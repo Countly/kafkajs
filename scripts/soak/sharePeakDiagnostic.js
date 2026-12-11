@@ -39,7 +39,7 @@ const main = async ([selector, directory]) => {
     )
   }
   const { buildTelemetryChurn, PROFILES } = require('./soak')
-  const { sourceStamp } = require('./telemetryChurn')
+  const { describeError, sourceStamp } = require('./telemetryChurn')
   const identity = {
     diagnostic: true,
     scope: 'shadow',
@@ -76,7 +76,12 @@ const main = async ([selector, directory]) => {
   } catch (error) {
     fs.writeFileSync(
       path.join(directory, 'failure.json'),
-      JSON.stringify({ ...identity, error: error.stack, partial: owner.evidence() })
+      JSON.stringify({
+        ...identity,
+        error: error.stack,
+        inner: describeError(error),
+        partial: owner.evidence(),
+      })
     )
     throw error
   } finally {
