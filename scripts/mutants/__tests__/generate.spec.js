@@ -405,10 +405,10 @@ describe('scripts/mutants/generate.js', () => {
         [`${OFFSETS}/resetSchedules.spec.js`, `${OFFSETS}/commitOffsets.spec.js`],
       ],
       [
-        'offset manager: the seek publication fence',
+        'offset manager: the default reset fence',
         'src/consumer/offsetManager/index.js',
         'async commitAndClear(',
-        '        this.operations.apply(ticket, topic, partition)',
+        '      this.operations.fence(ticket, topic, partition)',
         'removed-call',
         [`${OFFSETS}/resetSchedules.spec.js`, `${OFFSETS}/commitOffsets.spec.js`],
       ],
