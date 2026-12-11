@@ -3165,14 +3165,15 @@ module.exports = class Runner extends EventEmitter {
     let token = invocation ? invocation.context.membership : ownership?.token()
     let release = ownership?.retain(token)
     // A rebalance callback runs inside the round, so the join window must not hold its commit.
-    // Any other commit the window held moves to the membership the round applied, unless that
+    // Any other commit the window let go moves to the ownership the round renews, unless that
     // round revoked a partition it names (`refuseHeld`) or its own membership was lost.
     const held = invocation
       ? { withinRound: true }
       : {
           refuseHeld: (revoked) => this.heldCommitRefusal(revoked, offsets.topics, batch, token),
-          onHeld: () => {
+          onRenewed: (revoked) => {
             if (ownership?.refusal(token)?.reason !== 'stale-assignment') return
+            if (this.heldCommitRefusal(revoked, offsets.topics, batch)) return
             release?.()
             token = ownership.token()
             release = ownership.retain(token)

@@ -550,7 +550,7 @@ describe('Consumer > Runner', () => {
       expect(consumerGroup.commitOffsets).toHaveBeenCalledWith(offsets, {
         guard: expect.any(Function),
         refuseHeld: expect.any(Function),
-        onHeld: expect.any(Function),
+        onRenewed: expect.any(Function),
       })
     })
 

@@ -154,6 +154,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       ...runOptions,
       eachMessage: async ({ partition, message }) => {
         deliveries.push({ partition, offset: Number(message.offset), at: performance.now() })
+        await state.onMessage?.({ partition, message })
       },
     })
     await until(
@@ -311,7 +312,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     30000
   )
 
-  it('holds user commits until the apply, sends the kept ones in call order under the new generation and refuses the revoked one', async () => {
+  it('holds user commits until the round knows its assignment, sends the kept ones in call order under the new generation and refuses the revoked one', async () => {
     await startMember({ autoCommit: false })
     const { commitsBefore, release } = await parkRound('SyncGroup')
     const answered = []
@@ -345,6 +346,38 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     ])
     expect(refusal).toBeInstanceOf(KafkaJSCommitFailedError)
     expect(refusal.reason).toBe('stale-assignment')
+  }, 30000)
+
+  it('lets a held commit go before the revoke listener runs, so a listener awaiting it does not stall the round', async () => {
+    let pending = null
+    const { joins, crashes } = await startMember({
+      autoCommit: false,
+      rebalanceListener: { onPartitionsRevoked: () => pending },
+    })
+    const { commitsBefore, generation, release } = await parkRound('SyncGroup')
+    state.onMessage = async ({ partition, message }) => {
+      if (partition !== KEPT[0] || pending) return
+      pending = consumer
+        .commitOffsets([{ topic: TOPIC, partition, offset: String(Number(message.offset) + 1) }])
+        .catch((error) => error)
+      await pending
+    }
+    await until(() => pending, 'a handler commit in the window')
+
+    await sleep(300)
+    const commitsInWindow = requests('OffsetCommit').length - commitsBefore
+    release()
+    await until(() => joins.length >= 2, 'the round after the release')
+
+    const sent = requests('OffsetCommit')
+      .slice(commitsBefore)
+      .filter((r) => names(r, KEPT[0]))
+    expect({ commitsInWindow, committed: await pending, crashes }).toEqual({
+      commitsInWindow: 0,
+      committed: undefined,
+      crashes: [],
+    })
+    expect(sent[0].fields.groupGenerationId).toBe(generation)
   }, 30000)
 
   describe('an automatic commit refused by a rebalance', () => {

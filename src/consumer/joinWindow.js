@@ -1,6 +1,6 @@
 /**
- * How a join window ended: `applied` when the round installed its SyncGroup assignment, otherwise
- * the round's failure when it had one.
+ * How a join window ended for the commits it held: `applied` when the round reached its SyncGroup
+ * assignment, otherwise the round's failure when it had one.
  * @typedef {{ applied: boolean, error?: Error|null }} JoinWindowEnd
  */
 
@@ -13,15 +13,26 @@
  */
 
 /**
+ * Moves a commit sent under the old ownership to the ownership the round renews; called with the
+ * revoked `topic|partition` keys at the renewal.
+ * @callback Adoption
+ * @param {Set<string>} revoked
+ * @returns {void}
+ */
+
+/**
  * The classic cooperative join window: from the JoinGroup a round sends until the SyncGroup
- * assignment it receives is applied, the group's generation is moving, so no commit is sent. This
+ * assignment it receives is known, the group's generation is moving, so no commit is sent. This
  * is the Java client's `generationIfStable()` rule and franz-go's `noCommitDuringJoinAndSync` lock.
  *
- * An automatic commit inside the window is skipped (its offsets stay resolved) and owes one flush,
- * run once the round applies. Any other commit waits for the window to end. Everything held is let
- * go in call order, the flush at the place of the first skipped commit. A held commit's refusal
- * check runs when the round reveals the partitions it revokes, before the round releases them, so
- * a handler of a revoked partition is answered before the round waits for that handler.
+ * Other commits wait (`wait`) until the round knows its assignment (`release`), which is before
+ * the round waits for any handler or calls any rebalance listener: user code there may itself wait
+ * for a commit the window held. A held commit's refusal check runs at that moment too, so a commit
+ * that names a revoked partition is rejected rather than sent. A commit let go before the round
+ * renews its ownership is moved to the renewed one (`adopt`, `renewed`).
+ *
+ * Automatic commits are skipped (their offsets stay resolved) until the round has applied its
+ * assignment (`end`), which then runs the one flush they owe.
  *
  * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
  * @see https://github.com/twmb/franz-go/blob/master/pkg/kgo/consumer_group.go
@@ -30,9 +41,17 @@ class JoinWindow {
   constructor() {
     /** Whether a round is between its JoinGroup and its applied assignment. */
     this.active = false
+    /** Whether other commits still wait: the round does not know its assignment yet. */
+    this.holding = false
+    /** Whether the round has renewed its ownership. */
+    this.isRenewed = false
     /** @type {Array<{ resolve: Function, reject: Function, refuse?: HeldRefusal }>} */
     this.waiters = []
-    /** @type {Promise<void>|null} the flush owed by a skipped automatic commit */
+    /** @type {Adoption[]} */
+    this.adoptions = []
+    /** @type {Set<string>} the `topic|partition` keys the round revokes */
+    this.revoked = new Set()
+    /** @type {(() => Promise<void>)|null} the flush owed by a skipped automatic commit */
     this.flush = null
   }
 
@@ -42,22 +61,24 @@ class JoinWindow {
    */
   begin() {
     this.active = true
+    this.holding = true
+    this.isRenewed = false
+    this.revoked = new Set()
   }
 
   /**
-   * Records a skipped automatic commit. The first one of a window queues `flush`, which runs only
-   * if the round applies.
+   * Records a skipped automatic commit; the first one of a window keeps `flush`.
    * @param {() => Promise<void>} flush commits what the skipped commits left resolved; never rejects
    * @returns {void}
    */
   skip(flush) {
-    this.flush ??= this.wait().then(({ applied }) => (applied ? flush() : undefined))
+    this.flush ??= flush
   }
 
   /**
-   * Waits for the window to end.
+   * Waits for the round to know its assignment.
    * @param {HeldRefusal} [refuse] the held commit's refusal check
-   * @returns {Promise<JoinWindowEnd>} resolves at the end of the window; rejects with `refuse`'s
+   * @returns {Promise<JoinWindowEnd>} resolves on `release` or `end`; rejects with `refuse`'s
    *   error when the round revokes a partition the commit cannot keep
    */
   wait(refuse) {
@@ -67,20 +88,20 @@ class JoinWindow {
   }
 
   /**
-   * Tells the held commits what the round revokes.
+   * Tells the held commits what the round revokes, rejecting those that cannot keep it.
    * @param {Array<{ topic: string, partitions: number[] }>} revoked
    * @returns {void}
    */
   revoke(revoked) {
-    if (!this.active || revoked.length === 0) return
-    const keys = new Set()
+    if (!this.active) return
     for (const { topic, partitions } of revoked) {
-      for (const partition of partitions) keys.add(`${topic}|${partition}`)
+      for (const partition of partitions) this.revoked.add(`${topic}|${partition}`)
     }
+    if (this.revoked.size === 0) return
     this.waiters = this.waiters.filter(({ reject, refuse }) => {
       let refusal = null
       try {
-        refusal = refuse?.(keys) ?? null
+        refusal = refuse?.(this.revoked) ?? null
       } catch (error) {
         refusal = error
       }
@@ -90,19 +111,55 @@ class JoinWindow {
   }
 
   /**
-   * Closes the window and lets everything held go, in call order. A no-op once closed.
+   * Lets the held commits go, in call order: the round knows its assignment.
    * @param {JoinWindowEnd} end
-   * @returns {Promise<void>|null} the owed flush, settled once it has run; null when nothing was
-   *   skipped
+   * @returns {void}
+   */
+  release(end) {
+    if (!this.holding) return
+    this.holding = false
+    const { waiters } = this
+    this.waiters = []
+    for (const { resolve } of waiters) resolve(end)
+  }
+
+  /**
+   * Has `adoption` run when the round renews its ownership, or at once when it already did or no
+   * round is open.
+   * @param {Adoption} adoption
+   * @returns {void}
+   */
+  adopt(adoption) {
+    if (this.active && !this.isRenewed) this.adoptions.push(adoption)
+    else adoption(this.revoked)
+  }
+
+  /**
+   * Runs the adoptions: the round has just renewed its ownership.
+   * @returns {void}
+   */
+  renewed() {
+    if (!this.active) return
+    this.isRenewed = true
+    const { adoptions } = this
+    this.adoptions = []
+    for (const adoption of adoptions) adoption(this.revoked)
+  }
+
+  /**
+   * Closes the window: lets anything still held go and, when the round applied, runs the owed
+   * flush. A no-op once closed.
+   * @param {JoinWindowEnd} end
+   * @returns {Promise<void>|null} the owed flush; null when nothing is owed
    */
   end(end) {
     if (!this.active) return null
+    this.release(end)
     this.active = false
-    const { waiters, flush } = this
-    this.waiters = []
+    this.adoptions = []
+    const { flush } = this
     this.flush = null
-    for (const { resolve } of waiters) resolve(end)
-    return flush
+    return end.applied && flush ? flush() : null
   }
 }
 

@@ -1435,8 +1435,7 @@ module.exports = class ConsumerGroup {
     }
 
     const { added, revoked } = this.groupMembership.diffAssignment(currentMemberAssignment)
-    // Commits held by the join window learn what is revoked before anything waits for its handlers.
-    this.joinWindow?.revoke(revoked)
+    this.releaseHeldCommits(revoked)
 
     // Before anything prunes them, and before `updateAssignment` replaces the membership the
     // offset manager commits under.
@@ -1449,6 +1448,7 @@ module.exports = class ConsumerGroup {
     check()
     if (withdrawn() || superseded()) return aborted(revoked)
     this.ownership.renew()
+    this.joinWindow?.renewed()
     let installed
     try {
       installed = this.publishAssignment(currentMemberAssignment, {
@@ -2857,17 +2857,18 @@ module.exports = class ConsumerGroup {
    *   window must not hold
    * @property {import('./joinWindow').HeldRefusal} [refuseHeld] checked when a round the commit
    *   waits for revokes partitions
-   * @property {() => void} [onHeld] called once the commit waited and every round it waited for
-   *   applied, before it is sent
+   * @property {import('./joinWindow').Adoption} [onRenewed] moves the commit to the ownership the
+   *   round renews, when it was let go before the renewal
    */
 
   /**
    * The join window's gate, in front of every classic commit of this group (`JoinWindow`). Outside
    * a window it does nothing. Inside one, an automatic commit is skipped and owes the window's one
-   * flush when `due` says it would have sent anything; any other commit waits until the window ends
-   * and every window that opens meanwhile too, then is sent under the generation the round applied.
-   * A round that ends without applying rejects it: with the caller's own refusal, a stop, or a
-   * `KafkaJSCommitFailedError` (`membership-lost`) carrying the round's failure.
+   * flush when `due` says it would have sent anything; any other commit waits until the round
+   * knows its assignment (`releaseHeldCommits`), and through every window that opens meanwhile,
+   * then is sent under the generation the round joined. A round that ends first rejects it: with
+   * the caller's own refusal, a stop, or a `KafkaJSCommitFailedError` (`membership-lost`) carrying
+   * the round's failure.
    * @private
    * @param {HeldCommitOptions & { guard?: () => Error|null }} options
    * @param {() => boolean} [due] whether an automatic commit would send now
@@ -2881,7 +2882,7 @@ module.exports = class ConsumerGroup {
       if (due()) window.skip(() => this.flushHeldCommits())
       return true
     }
-    while (window.active) {
+    while (window.holding) {
       const end = await window.wait(options.refuseHeld)
       if (!end.applied) {
         throw (
@@ -2894,8 +2895,26 @@ module.exports = class ConsumerGroup {
         )
       }
     }
-    options.onHeld?.()
+    if (options.onRenewed && window.active) window.adopt(options.onRenewed)
     return false
+  }
+
+  /**
+   * Lets the commits the join window holds go, once the round knows its assignment and before it
+   * waits for any handler or calls any listener, which may themselves wait for such a commit. The
+   * offset manager takes the joined generation first, as the pre-release commit does; a held commit
+   * that names a revoked partition is rejected instead (`JoinWindow#revoke`).
+   * @private
+   * @param {Array<{ topic: string, partitions: number[] }>} revoked what the round revokes
+   * @returns {void}
+   */
+  releaseHeldCommits(revoked) {
+    const window = this.joinWindow
+    if (!window?.active) return
+    window.revoke(revoked)
+    if (!window.holding) return
+    this.offsetManager?.useMembership({ generationId: this.generationId, memberId: this.memberId })
+    window.release({ applied: true })
   }
 
   /**

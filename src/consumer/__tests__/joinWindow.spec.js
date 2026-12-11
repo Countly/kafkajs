@@ -10,18 +10,21 @@ const settle = async () => {
 }
 
 describe('JoinWindow', () => {
-  it('lets held commits go in call order when the window ends', async () => {
+  it('lets held commits go in call order once the round knows its assignment', async () => {
     const window = new JoinWindow()
     window.begin()
     const order = []
     const first = window.wait().then(() => order.push('first'))
     const second = window.wait().then(() => order.push('second'))
 
-    window.end({ applied: true })
+    window.release({ applied: true })
     await Promise.all([first, second])
 
     expect(order).toEqual(['first', 'second'])
-    expect(window.active).toBe(false)
+    expect({ active: window.active, holding: window.holding }).toEqual({
+      active: true,
+      holding: false,
+    })
   })
 
   it('owes one flush for any number of skipped commits, run only when the round applied', async () => {
@@ -30,6 +33,8 @@ describe('JoinWindow', () => {
     window.begin()
     window.skip(flush)
     window.skip(flush)
+    window.release({ applied: true })
+    expect(flush).not.toHaveBeenCalled()
     await window.end({ applied: true })
 
     window.begin()
@@ -49,15 +54,32 @@ describe('JoinWindow', () => {
     window.revoke([{ topic: 't', partitions: [2] }])
 
     await expect(refused).rejects.toBe(refusal)
-    expect(window.active).toBe(true)
-    window.end({ applied: true })
+    expect(window.holding).toBe(true)
+    window.release({ applied: true })
     await expect(kept).resolves.toEqual({ applied: true })
+  })
+
+  it('runs an adoption at the renewal with the revoked partitions, or at once after it', () => {
+    const window = new JoinWindow()
+    window.begin()
+    window.revoke([{ topic: 't', partitions: [2] }])
+    const early = jest.fn()
+    const late = jest.fn()
+
+    window.adopt(early)
+    expect(early).not.toHaveBeenCalled()
+    window.renewed()
+    window.adopt(late)
+
+    expect(early).toHaveBeenCalledWith(new Set(['t|2']))
+    expect(late).toHaveBeenCalledWith(new Set(['t|2']))
   })
 
   it('does nothing once ended', () => {
     const window = new JoinWindow()
     expect(window.end({ applied: true })).toBeNull()
     window.revoke([{ topic: 't', partitions: [0] }])
+    window.release({ applied: true })
     expect(window.waiters).toEqual([])
   })
 })
@@ -70,10 +92,11 @@ describe('ConsumerGroup > the join window gate', () => {
       commitOffsets: jest.fn(async () => {}),
       commitOffsetsIfNecessary: jest.fn(async () => {}),
       commitDue: jest.fn(() => due),
+      useMembership: jest.fn(),
     }
     Object.assign(group, {
       groupId: 'gate-group',
-      groupMembership: { kind, rebalanceProtocol: () => protocol },
+      groupMembership: { kind, rebalanceProtocol: () => protocol, generationId: 7, memberId: 'm' },
       joinWindow: new JoinWindow(),
       offsetManager,
       rebalanceCoordinator: null,
@@ -96,11 +119,12 @@ describe('ConsumerGroup > the join window gate', () => {
     expect(offsetManager.commitOffsets).toHaveBeenCalledTimes(2)
   })
 
-  it('skips automatic commits inside the window and sends one flush once the round applied', async () => {
+  it('skips automatic commits until the round applied, then sends one flush', async () => {
     const { group, offsetManager } = groupOf()
     group.beginJoinWindow()
 
     await group.commitOffsets({}, { auto: true })
+    group.releaseHeldCommits([])
     await group.commitOffsets({}, { auto: true })
     await group.commitOffsetsIfNecessary({ auto: true })
     expect(offsetManager.commitOffsets).not.toHaveBeenCalled()
@@ -141,25 +165,41 @@ describe('ConsumerGroup > the join window gate', () => {
     expect(offsetManager.commitOffsets).not.toHaveBeenCalled()
   })
 
-  it('holds other commits until the apply, then sends them in call order', async () => {
+  it('holds other commits until the round knows its assignment, then sends them in call order under the joined generation', async () => {
     const { group, offsetManager } = groupOf()
     group.beginJoinWindow()
-    const onHeld = jest.fn()
-    const first = group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, { onHeld })
+    const onRenewed = jest.fn()
+    const first = group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, { onRenewed })
     const second = group.commitOffsets({ topics: [{ topic: 'b', partitions: [] }] }, {})
     await settle()
     expect(offsetManager.commitOffsets).not.toHaveBeenCalled()
 
-    group.endJoinWindow({ applied: true })
+    group.releaseHeldCommits([])
     await Promise.all([first, second])
+    expect(onRenewed).not.toHaveBeenCalled()
+    group.joinWindow.renewed()
 
+    expect(offsetManager.useMembership).toHaveBeenCalledWith({ generationId: 7, memberId: 'm' })
     expect(
       offsetManager.commitOffsets.mock.calls.map(([offsets]) => offsets.topics[0].topic)
     ).toEqual(['a', 'b'])
-    expect(onHeld).toHaveBeenCalledTimes(1)
+    expect(onRenewed).toHaveBeenCalledTimes(1)
   })
 
-  it('rejects a held commit whose round ended without applying, with the round failure as cause', async () => {
+  it('lets a held commit go before anything the round waits for, while automatic ones stay skipped', async () => {
+    const { group, offsetManager } = groupOf()
+    group.beginJoinWindow()
+    const held = group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, {})
+
+    group.releaseHeldCommits([{ topic: 'a', partitions: [3] }])
+    await held
+    await group.commitOffsets({}, { auto: true })
+
+    expect(offsetManager.commitOffsets).toHaveBeenCalledTimes(1)
+    expect(group.joinWindow.active).toBe(true)
+  })
+
+  it('rejects a held commit whose round ended without its assignment, with the round failure as cause', async () => {
     const { group, offsetManager } = groupOf()
     group.beginJoinWindow()
     const cause = new Error('join deadline')
