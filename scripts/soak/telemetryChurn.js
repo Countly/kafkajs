@@ -5049,7 +5049,7 @@ class TelemetryWorkerProcess {
           await new Promise((resolve) => setImmediate(resolve))
           await new Promise((resolve) => setImmediate(resolve))
           const reading = readMemory('settled', () => this.clock.now())
-          heapSpaces?.record(reading, memory.collections)
+          await heapSpaces?.record(reading, memory.collections)
           engine.record(reading)
           return {
             ...snapshot,

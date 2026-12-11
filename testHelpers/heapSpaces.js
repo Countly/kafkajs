@@ -26,29 +26,40 @@ const SPACE_KINDS = Object.freeze({
 })
 
 /**
- * How far the sum of the spaces may lie outside the `heapUsed` read just before and just after
- * them: the few objects the reads allocate, never a whole space.
+ * How far the space sum may lie from `heapUsed`, the `heapUsed` reads from each other, and
+ * `new_space` from its second read: the few objects the reads allocate, never a collection or a
+ * background allocation buffer.
  */
 const SPACE_SUM_TOLERANCE = 16384
 
-/**
- * @param {() => Array<{space_name: string, space_used_size: number}>} [statistics] the engine's
- *   heap space statistics
- * @returns {Record<string, number>} the used bytes of every space, empty ones included
- */
-const readSpaces = (statistics = v8.getHeapSpaceStatistics) =>
-  Object.fromEntries(statistics().map((space) => [space.space_name, space.space_used_size]))
+/** The most synchronous reads one heap reading takes before it is invalid. */
+const READ_ATTEMPTS = 10
 
 /**
- * Splits one reading's heap into object and engine bytes. The spaces are read one by one while
- * the engine may still sweep in the background or the reads allocate, so their sum is checked
- * against `heapUsed` read on both sides of them rather than at one instant.
+ * @typedef {Array<{space_name: string, space_used_size: number}>} SpaceStatistics the engine's
+ *   heap space statistics
+ */
+
+/**
+ * @param {SpaceStatistics} statistics heap space statistics
+ * @returns {Record<string, number>} the used bytes of every space, empty ones included
+ */
+const usedBySpace = (statistics) =>
+  Object.fromEntries(statistics.map((space) => [space.space_name, space.space_used_size]))
+
+/** @returns {Promise<void>} resolves after one macrotask */
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
+
+/**
+ * Splits one reading's heap into object and engine bytes. Valid only when the spaces sum to
+ * `heapUsed` read just before them, and `heapUsed` read just after them agrees, each within
+ * `SPACE_SUM_TOLERANCE`.
  * @param {Record<string, number>|undefined} spaces used bytes by space name
  * @param {number} heapUsed `heapUsed` read just before the spaces
  * @param {number} heapUsedAfter `heapUsed` read just after the spaces
  * @returns {{object: number, engine: number, problem: string|null}} the two sums; `problem` names
- *   why the reading is invalid (missing spaces, an unknown name, a non-count size, or a sum more
- *   than `SPACE_SUM_TOLERANCE` outside the two `heapUsed` reads), and then the sums decide nothing
+ *   why the reading is invalid (missing spaces, an unknown name, a non-count size, or a sum or
+ *   `heapUsedAfter` off `heapUsed`), and then the sums decide nothing
  */
 const splitHeap = (spaces, heapUsed, heapUsedAfter) => {
   const sums = { object: 0, engine: 0 }
@@ -62,12 +73,10 @@ const splitHeap = (spaces, heapUsed, heapUsedAfter) => {
     sums[kind] += used
   }
   const total = sums.object + sums.engine
-  const low = Math.min(heapUsed, heapUsedAfter)
-  const high = Math.max(heapUsed, heapUsedAfter)
   if (
     ![heapUsed, heapUsedAfter].every(Number.isSafeInteger) ||
-    total < low - SPACE_SUM_TOLERANCE ||
-    total > high + SPACE_SUM_TOLERANCE
+    Math.abs(total - heapUsed) > SPACE_SUM_TOLERANCE ||
+    Math.abs(heapUsedAfter - heapUsed) > SPACE_SUM_TOLERANCE
   )
     return {
       ...sums,
@@ -77,10 +86,84 @@ const splitHeap = (spaces, heapUsed, heapUsedAfter) => {
 }
 
 /**
- * @param {{spaces: Record<string, number>, heapUsed: number, heapUsedAfter: number}} point one
- *   settled checkpoint
- * @returns {{object: number, engine: number, problem: string|null}} `splitHeap` of its spaces
+ * Checks one synchronous `heapUsed`, spaces, `heapUsed`, spaces, `heapUsed` sequence. Only the
+ * main thread allocates outside `new_space` during it, so any other space that changed between
+ * the two space reads was torn by a collection or a background allocation buffer.
+ * @param {number[]} heapUsed the three `heapUsed` reads
+ * @param {Record<string, number>} first the first space read
+ * @param {Record<string, number>} second the second space read
+ * @returns {string|null} why the sequence is torn or invalid, or null when it is exact
  */
-const splitCheckpoint = (point) => splitHeap(point.spaces, point.heapUsed, point.heapUsedAfter)
+const readProblem = ([m1, m2, m3], first, second) => {
+  const problem = splitHeap(first, m1, m2).problem ?? splitHeap(second, m2, m3).problem
+  if (problem) return problem
+  if (Math.max(m1, m2, m3) - Math.min(m1, m2, m3) > SPACE_SUM_TOLERANCE)
+    return `heapUsed moved ${m1}, ${m2}, ${m3} across the reading`
+  const names = new Set([...Object.keys(first), ...Object.keys(second)])
+  for (const name of names) {
+    const moved = second[name] - first[name]
+    if (name === 'new_space' ? !(Math.abs(moved) <= SPACE_SUM_TOLERANCE) : moved !== 0)
+      return `heap space ${name} moved from ${first[name]} to ${second[name]} across the reading`
+  }
+  return null
+}
 
-module.exports = { SPACE_KINDS, SPACE_SUM_TOLERANCE, readSpaces, splitHeap, splitCheckpoint }
+/**
+ * Takes one heap reading whose spaces are exact: `heapUsed`, spaces, `heapUsed`, spaces,
+ * `heapUsed`, synchronously, accepted only when `readProblem` finds nothing. A torn sequence is
+ * retried after one event-loop turn; after `attempts` torn sequences the reading is invalid.
+ * @param {object} sources
+ * @param {() => {heapUsed: number}} sources.usage the memory reading, e.g. `process.memoryUsage`
+ * @param {() => SpaceStatistics} [sources.statistics] the engine's heap space statistics
+ * @param {() => Promise<void>} [sources.turn] the pause before a retry
+ * @param {number} [sources.attempts] the most sequences to take
+ * @returns {Promise<{usage: object, statistics: SpaceStatistics, heapUsedAfter: number,
+ *   attempts: number, problem: string|null}>} the first memory and space reads of the last
+ *   sequence, `heapUsed` read right after those spaces, the sequences taken, and why the reading
+ *   is invalid, or null
+ */
+const readHeap = async ({
+  usage,
+  statistics = v8.getHeapSpaceStatistics,
+  turn = nextTurn,
+  attempts = READ_ATTEMPTS,
+}) => {
+  for (let attempt = 1; ; attempt++) {
+    const first = usage()
+    const rows = statistics()
+    const heapUsedAfter = usage().heapUsed
+    const again = statistics()
+    const last = usage().heapUsed
+    const problem = readProblem(
+      [first.heapUsed, heapUsedAfter, last],
+      usedBySpace(rows),
+      usedBySpace(again)
+    )
+    if (problem === null || attempt >= attempts)
+      return { usage: first, statistics: rows, heapUsedAfter, attempts: attempt, problem }
+    await turn()
+  }
+}
+
+/**
+ * @param {{spaces: Record<string, number>, heapUsed: number, heapUsedAfter: number,
+ *   heapRead?: {problem: string|null}}} point one settled checkpoint
+ * @returns {{object: number, engine: number, problem: string|null}} `splitHeap` of its spaces,
+ *   invalid as well when its reading was
+ */
+const splitCheckpoint = (point) => {
+  const split = splitHeap(point.spaces, point.heapUsed, point.heapUsedAfter)
+  const problem = point.heapRead?.problem
+  return problem ? { ...split, problem } : split
+}
+
+module.exports = {
+  SPACE_KINDS,
+  SPACE_SUM_TOLERANCE,
+  READ_ATTEMPTS,
+  usedBySpace,
+  readProblem,
+  readHeap,
+  splitHeap,
+  splitCheckpoint,
+}

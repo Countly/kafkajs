@@ -163,6 +163,7 @@ const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
  *   data, code and time
  * @param {function(number):Array<number>} [options.heapUsedOf] the row's `heapUsed` before and
  *   after its spaces, from the true used size
+ * @param {{index: number, problem: string}|null} [options.torn] a heap space row recorded invalid
  * @returns {object} the report of canned samples on the candidate grid
  */
 const reportOf = ({
@@ -175,6 +176,7 @@ const reportOf = ({
   stages = stagesOf(),
   engineGap = null,
   heapGap = null,
+  torn = null,
   grid = GRID,
 }) => {
   const samples = grid.map((at) => sampleOf(at, dataAt(at), codeAt(at)))
@@ -196,6 +198,7 @@ const reportOf = ({
         collections: 100 + i,
         heapUsed,
         heapUsedAfter,
+        problem: torn?.index === i ? torn.problem : null,
         spaces: spaces(dataAt(grid[i]), codeAt(grid[i]), grid[i]),
       }
     })
@@ -600,7 +603,7 @@ describe('HeapSpaceJournal', () => {
   ]
   const execArgv = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
 
-  test('records each reading in fixed storage with the collection count, every space and heapUsed on both sides of the spaces', () => {
+  test('records each reading in fixed storage with the collection count, every space and heapUsed on both sides of the spaces', async () => {
     const calls = []
     let used = 6400
     const journal = new HeapSpaceJournal({
@@ -617,15 +620,18 @@ describe('HeapSpaceJournal', () => {
       execArgv,
     })
     const before = journal.journalState()
-    journal.record({ at: 10.5 }, 4)
-    journal.record({ at: 40.25 }, 6)
-    expect(calls).toEqual(['heapUsed', 'spaces', 'heapUsed', 'heapUsed', 'spaces', 'heapUsed'])
+    await journal.record({ at: 10.5 }, 4)
+    await journal.record({ at: 40.25 }, 6)
+    const sequence = ['heapUsed', 'spaces', 'heapUsed', 'spaces', 'heapUsed']
+    expect(calls).toEqual([...sequence, ...sequence])
     expect(journal.values()).toEqual([
       {
         at: 10.5,
         collections: 4,
         heapUsed: 6500,
         heapUsedAfter: 6600,
+        attempts: 1,
+        problem: null,
         spaces: [
           ['old_space', 8192, 6000, 7000],
           ['new_space', 2048, 500, 1500],
@@ -634,8 +640,10 @@ describe('HeapSpaceJournal', () => {
       {
         at: 40.25,
         collections: 6,
-        heapUsed: 6700,
-        heapUsedAfter: 6800,
+        heapUsed: 6800,
+        heapUsedAfter: 6900,
+        attempts: 1,
+        problem: null,
         spaces: [
           ['old_space', 8192, 6000, 7000],
           ['new_space', 2048, 500, 1500],
@@ -648,23 +656,34 @@ describe('HeapSpaceJournal', () => {
     expect(after.cursor).toBeGreaterThan(before.cursor)
   })
 
-  test('refuses a row past its capacity instead of growing', () => {
-    const journal = new HeapSpaceJournal({ capacity: 1, bytes: 1024, statistics: spaces, execArgv })
-    journal.record({ at: 1 }, 1)
-    expect(() => journal.record({ at: 2 }, 2)).toThrow('heap spaces journal overflow')
+  test('refuses a row past its capacity instead of growing', async () => {
+    const journal = new HeapSpaceJournal({
+      capacity: 1,
+      bytes: 1024,
+      statistics: spaces,
+      heapUsed: () => 6500,
+      execArgv,
+    })
+    await journal.record({ at: 1 }, 1)
+    await expect(journal.record({ at: 2 }, 2)).rejects.toThrow('heap spaces journal overflow')
     expect(journal.journalState().overflow).toBe(true)
     expect(journal.values()).toHaveLength(1)
   })
 
-  test('takes no reading in a worker without exactly the single-threaded long-window flags', () => {
+  test('takes no reading in a worker without exactly the single-threaded long-window flags', async () => {
     for (const flags of [
       ['--expose-gc', '--no-flush-bytecode'],
       ['--expose-gc', '--single-threaded', '--no-flush-bytecode'],
       [...execArgv, '--no-lazy'],
     ]) {
       const statistics = jest.fn(spaces)
-      const journal = new HeapSpaceJournal({ capacity: 1, statistics, execArgv: flags })
-      expect(() => journal.record({ at: 1 }, 1)).toThrow(
+      const journal = new HeapSpaceJournal({
+        capacity: 1,
+        statistics,
+        heapUsed: () => 6500,
+        execArgv: flags,
+      })
+      await expect(journal.record({ at: 1 }, 1)).rejects.toThrow(
         `Invalid memory reading: node ran with [${flags.join(' ')}], not [${execArgv.join(' ')}]`
       )
       expect(statistics).not.toHaveBeenCalled()
@@ -672,12 +691,39 @@ describe('HeapSpaceJournal', () => {
     }
   })
 
-  test('fits the real engine statistics of this Node in its reserved row', () => {
+  test('keeps a reading still torn after every attempt as an invalid row', async () => {
+    let torn = 0
+    const journal = new HeapSpaceJournal({
+      capacity: 1,
+      bytes: 1024,
+      statistics: () => {
+        const rows = spaces()
+        rows[0].space_used_size += torn++ % 2
+        return rows
+      },
+      heapUsed: () => 6500,
+      execArgv,
+    })
+    await journal.record({ at: 1 }, 1)
+    expect(journal.values()[0]).toMatchObject({
+      attempts: 10,
+      problem: 'heap space old_space moved from 6000 to 6001 across the reading',
+      spaces: [
+        ['old_space', 8192, 6000, 7000],
+        ['new_space', 2048, 500, 1500],
+      ],
+    })
+  })
+
+  test('fits the real engine statistics of this Node in its reserved row, read exactly', async () => {
     const journal = new HeapSpaceJournal({ capacity: 2, execArgv })
-    journal.record({ at: 1 }, 1)
-    journal.record({ at: 2 }, 2)
-    expect(journal.values()[0].spaces.length).toBeGreaterThanOrEqual(5)
-    expect(Number.isSafeInteger(journal.values()[0].heapUsedAfter)).toBe(true)
+    await journal.record({ at: 1 }, 1)
+    await journal.record({ at: 2 }, 2)
+    const [row] = journal.values()
+    expect(row.spaces.length).toBeGreaterThanOrEqual(5)
+    expect(Number.isSafeInteger(row.heapUsedAfter)).toBe(true)
+    expect(row).toMatchObject({ problem: null })
+    expect(row.attempts).toBeLessThanOrEqual(10)
     expect(journal.journalState().overflow).toBe(false)
   })
 })
@@ -801,10 +847,15 @@ describe('shadow report', () => {
     expect(warmup.code).toMatchObject({ engineGrowthBytes: 0, tripped: false })
   })
 
-  test('accepts heap spaces whose sum lies between the heapUsed read before and after them, as when the engine sweeps meanwhile', () => {
-    const report = reportOf({ dataAt: line(0), heapUsedOf: (used) => [used + 150 * KIB, used] })
-    expect(report).toMatchObject({ complete: true })
-    expect(report.readings[0].dataBytes).toBe(20 * MIB)
+  test('is incomplete when the heapUsed reads of a row disagree, as when the engine sweeps between them, even if the spaces match the later one', () => {
+    const swept = reportOf({ dataAt: line(0), heapUsedOf: (used) => [used + 150 * KIB, used] })
+    expect(swept).toMatchObject({ complete: false })
+    expect(swept.error).toMatch(
+      /^invalid memory reading at sample 0: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+    )
+    const within = reportOf({ dataAt: line(0), heapUsedOf: (used) => [used, used + 16 * KIB] })
+    expect(within).toMatchObject({ complete: true })
+    expect(within.readings[0].dataBytes).toBe(20 * MIB)
   })
 
   test('is incomplete when the heap spaces lie below both heapUsed reads of their row, even if they match the sample heapUsed', () => {
@@ -837,6 +888,17 @@ describe('shadow report', () => {
     )
     expect(reportOf({ dataAt: line(0), heapGap: 4 }).error).toBe(
       'no heap space reading for sample 4'
+    )
+  })
+
+  test('is incomplete for a heap space row recorded invalid, even when its sums add up', () => {
+    const torn = reportOf({
+      dataAt: line(0),
+      torn: { index: 3, problem: 'heap space code_space moved from 1 to 2 across the reading' },
+    })
+    expect(torn).toMatchObject({ complete: false })
+    expect(torn.error).toBe(
+      'invalid memory reading at sample 3: heap space code_space moved from 1 to 2 across the reading'
     )
   })
 
