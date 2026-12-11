@@ -18,7 +18,8 @@ const reading = (at, data = 1000000) => {
     external: 100,
     arrayBuffers: 50,
     retained: data + 300,
-    engine: { code: 200, bytecode: 100 },
+    spaces: { old_space: data - 100, code_space: 100, trusted_space: 200 },
+    engine: { code: 200, bytecode: 100, scripts: 0 },
   }
   return {
     ...row,
@@ -310,6 +311,12 @@ describe('warm-up lifecycle witnesses', () => {
       },
       (p) => {
         p.scalar.readings.closed.heapUsed++
+      },
+      (p) => {
+        p.scalar.readings.closed.gc.checkpoints[0].spaces = { old_space: 1, mystery_space: 1 }
+      },
+      (p) => {
+        p.scalar.readings.closed.gc.checkpoints[1].spaces.old_space += 16385
       },
       (p) => {
         p.witness.readings.manifest.tree = 'b'.repeat(40)

@@ -7,6 +7,7 @@
  */
 const v8 = require('node:v8')
 const { FixedJournal } = require('../../testHelpers/fixedJournal')
+const { splitHeap } = require('../../testHelpers/heapSpaces')
 const { slope } = require('./bounds')
 const { LIVE_SEED, WARMUP_SEED } = require('./liveSeed')
 
@@ -19,7 +20,7 @@ const MINUTE_MS = 60000
  * are what the longer run needs to keep the existing journals, segments and IPC bounds from overflowing.
  */
 const LONG_WINDOW = Object.freeze({
-  version: 2,
+  version: 3,
   v8Flags: Object.freeze(['--no-flush-bytecode']),
   env: 'TELEMETRY_LONG_WINDOW',
   arms: Object.freeze(['unseeded', 'seeded', 'warmup-seed']),
@@ -43,6 +44,8 @@ const LONG_WINDOW = Object.freeze({
     maskingSlopeBytesPerMinute: -32 * KIB,
     endpointBytes: MIB,
     firstUseBytes: MIB,
+    sourceGrowthBytes: KIB,
+    engineWindowBytes: 2 * MIB,
     sigmas: 3,
   }),
 })
@@ -180,8 +183,9 @@ const identityOf = ({ arm, replicate, tree, env = process.env }) => {
 
 /**
  * The engine's heap-space sizes and the collection count beside every measured reading of one worker,
- * in fixed storage reserved before the baseline, so a down-step in the series can be attributed to a
- * space. Like the engine code journal it is shadow evidence and never enters a verdict.
+ * in fixed storage reserved before the baseline. The long window's data series is the used size of
+ * the object spaces in these rows plus external, so every measured reading needs one; it is read
+ * right after the memory reading, before anything else allocates.
  */
 class HeapSpaceJournal {
   /**
@@ -298,18 +302,23 @@ class ShadowReport {
    * @param {string} worker.kind the client kind
    * @param {'unseeded'|'seeded'|'warmup-seed'} worker.arm the arm of the job
    * @param {object[]} worker.samples the verdict input samples: `{admittedAtMs, completedAtMs,
-   *   snapshot.memory:{at, retainedBytes, gc:{admittedAt, completedAt, observed}}}`
-   * @param {{readings:Array<{at:number, code:number, bytecode:number}>}} worker.engine the engine
-   *   code archive of the worker, joined to a sample by the reading's clock time
+   *   snapshot.memory:{at, heapUsed, external, retainedBytes, gc:{admittedAt, completedAt,
+   *   observed}}}`
+   * @param {{readings:Array<{at:number, code:number, bytecode:number, scripts:number}>}}
+   *   worker.engine the engine code archive of the worker, joined to a sample by the reading's
+   *   clock time
    * @param {Array<{at:number, collections:number, spaces:Array<Array>}>} [worker.heapSpaces] the heap
-   *   space rows of the worker, joined the same way; readings without one report `heap: null`
+   *   space rows of the worker, joined the same way; every reading needs one, since data is the
+   *   used size of the object spaces plus external (`splitHeap`)
    * @param {Array<{stage:string, startedAt:number, doneAt:number}>} worker.stages the worker's stages
    * @param {number} worker.endAt the worker clock time at the end of the window
    * @param {object|null} [worker.seed] the worker's seed summary, passed through
    * @param {object} [params] the candidate, `LONG_WINDOW` by default
    * @returns {object} `complete: true` with the readings, the mid-cycle and boundary series, first-use
-   *   growth, the masking flag and the would-be verdicts; otherwise `complete: false` with the
-   *   reason. It never throws and every record is `diagnostic` with `acceptance: false`.
+   *   growth, the code guards (bytecode plus script source flat, engine spaces under their cap,
+   *   both from the end of the warm-up), the masking flag and the would-be verdicts; otherwise
+   *   `complete: false` with the reason. It never throws and every record is `diagnostic` with
+   *   `acceptance: false`.
    */
   static of(
     { kind, arm, samples, engine, heapSpaces = [], stages, endAt, seed = null },
@@ -332,8 +341,9 @@ class ShadowReport {
    * @param {object[]} samples @param {object} engine @param {object[]} heapSpaces
    * @param {object[]} stages @param {number} endAt @param {string} arm @param {object} params
    * @returns {object} the measured part of the report
-   * @throws {Error} for an incomplete frozen grid, a reading without its engine row or collection
-   *   interval, or a prescribed mid-cycle reading outside the quiet interval
+   * @throws {Error} for an incomplete frozen grid, a reading without its engine row, heap space
+   *   row or collection interval, invalid heap spaces, or a prescribed mid-cycle reading outside
+   *   the quiet interval
    */
   static measure(samples, engine, heapSpaces, stages, endAt, arm, params) {
     if (!samples?.length) throw new Error('no readings')
@@ -343,14 +353,22 @@ class ShadowReport {
       const memory = sample.snapshot?.memory
       const code = codeAt.get(memory?.at)
       if (!code) throw new Error(`no engine reading for sample ${index}`)
+      const row = heapAt.get(memory.at)
+      if (!row) throw new Error(`no heap space reading for sample ${index}`)
       const gc = memory.gc
       if (![gc?.admittedAt, gc?.completedAt].every(Number.isFinite))
         throw new Error(`no collection interval for sample ${index}`)
       const raw = memory.retainedBytes
       const codeBytes = code.code + code.bytecode
-      if (![raw, codeBytes, sample.completedAtMs].every(Number.isFinite))
+      const sourceBytes = code.bytecode + code.scripts
+      if (
+        ![raw, codeBytes, sourceBytes, memory.external, sample.completedAtMs].every(Number.isFinite)
+      )
         throw new Error(`a non-finite reading at sample ${index}`)
-      const row = heapAt.get(memory.at)
+      const used = Object.fromEntries(row.spaces.map(([name, , usedBytes]) => [name, usedBytes]))
+      const heap = splitHeap(used, memory.heapUsed)
+      if (heap.problem)
+        throw new Error(`invalid memory reading at sample ${index}: ${heap.problem}`)
       return {
         index,
         admittedAtMs: sample.admittedAtMs,
@@ -358,9 +376,11 @@ class ShadowReport {
         minutes: sample.completedAtMs / MINUTE_MS,
         rawBytes: raw,
         codeBytes,
-        dataBytes: raw - codeBytes,
+        sourceBytes,
+        engineBytes: heap.engine,
+        dataBytes: heap.object + memory.external,
         gc: { admittedAt: gc.admittedAt, completedAt: gc.completedAt, observed: gc.observed },
-        heap: row ? ShadowReport.heapOf(row) : null,
+        heap: ShadowReport.heapOf(row),
       }
     })
     for (const [index, at] of SAMPLE_AT.entries()) {
@@ -411,6 +431,18 @@ class ShadowReport {
       dataBytes: entry.dataBytes - first.dataBytes,
     }
     const { thresholds } = params
+    const window = readings.filter((r) => r.admittedAtMs >= params.warmupMs)
+    const sourceGrowth = Math.max(0, ...window.map((r) => r.sourceBytes - entry.sourceBytes))
+    const engineGrowth = window.at(-1).engineBytes - entry.engineBytes
+    const code = {
+      fromAtMs: entry.admittedAtMs,
+      sourceGrowthBytes: sourceGrowth,
+      sourceBoundBytes: thresholds.sourceGrowthBytes,
+      engineGrowthBytes: engineGrowth,
+      engineBoundBytes: thresholds.engineWindowBytes,
+      tripped:
+        sourceGrowth > thresholds.sourceGrowthBytes || engineGrowth > thresholds.engineWindowBytes,
+    }
     const series = fitSeries(mid)
     const slopeBytes = series.data.slopeBytesPerMinute
     const masked = slopeBytes < thresholds.maskingSlopeBytesPerMinute
@@ -443,6 +475,7 @@ class ShadowReport {
         boundBytes: thresholds.firstUseBytes,
         tripped: growth.dataBytes > thresholds.firstUseBytes,
       },
+      code,
       masked,
       wouldBe: {
         s1:

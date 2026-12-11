@@ -130,21 +130,45 @@ const descriptor = (index) => ({ ...maximumDescriptor(index), value: 90071992547
  */
 const SEED = Object.freeze({
   root: Symbol.for('resource.seed.root'),
-  modes: Object.freeze(['close', 'close-warmup', 'warmup-only']),
+  modes: Object.freeze([
+    'close',
+    'close-warmup',
+    'warmup-only',
+    'graph',
+    'array',
+    'function',
+    'tierup',
+  ]),
   closeBytes: 131072,
   warmupBytes: 1048577,
   warmupAtClose: 2,
+  graphObjects: 1024,
+  graphBufferBytes: 65536,
+  arrayLength: 37500,
+  functionStatements: 256,
 })
 
+/** Module-level work the `tierup` seed makes hot, so only optimized code grows, never bytecode. */
+const TIER_UP = Object.freeze(
+  Array.from({ length: 8 }, (_, k) => (acc, i) => (acc * 31 + i * (k + 1)) % 1000003)
+)
+
 /**
- * Leaks on the public closes of one pass. `close` leaks `SEED.closeBytes` on every close in the
- * measured pass (and in the warm-up too for `close-warmup`); `warmup-only` leaks
- * `SEED.warmupBytes` once, at the first close after the matched position of the warm-up, and
- * nothing in the measured pass.
+ * Leaks on the public closes of one pass, through the product's own `Kafka` class. Every mode but
+ * `close-warmup` and `warmup-only` leaks in the measured pass only:
+ *
+ * | Mode | What each close keeps |
+ * |---|---|
+ * | `close`, `close-warmup` | a `SEED.closeBytes` Buffer (and in the warm-up too for `close-warmup`) |
+ * | `warmup-only` | a `SEED.warmupBytes` Buffer once, at the warm-up close after its matched position |
+ * | `graph` | `SEED.graphObjects` small objects with their own strings, plus a 64 KiB Buffer |
+ * | `array` | one array of `SEED.arrayLength` doubles (300,000 bytes), at the first close after matched |
+ * | `function` | a function compiled from fresh source; it keeps code, not data |
+ * | `tierup` | nothing: it makes one module-level function hot, so V8 optimizes it |
  */
 class ProductSeed {
   /**
-   * @param {'close'|'close-warmup'|'warmup-only'} mode which passes leak
+   * @param {string} mode one of `SEED.modes`
    * @param {boolean} warm whether this is the warm-up pass
    * @returns {ProductSeed|null} the seed of this pass, or null when this pass does not leak
    * @throws {Error} for an unknown mode
@@ -153,7 +177,9 @@ class ProductSeed {
     if (!mode) return null
     if (!SEED.modes.includes(mode)) throw new Error(`Unknown seed mode ${mode}`)
     const leaks =
-      mode === 'close-warmup' || (mode === 'close' && !warm) || (mode === 'warmup-only' && warm)
+      mode === 'close-warmup' ||
+      (mode === 'warmup-only' && warm) ||
+      (mode !== 'warmup-only' && !warm)
     return leaks ? new ProductSeed(mode) : null
   }
 
@@ -168,16 +194,53 @@ class ProductSeed {
   /** @returns {void} leaks what this mode leaks at one public close */
   close() {
     this.closes += 1
-    const bytes =
-      this.mode === 'warmup-only'
-        ? this.closes === SEED.warmupAtClose
-          ? SEED.warmupBytes
-          : 0
-        : SEED.closeBytes
-    if (bytes === 0) return
+    const kept = this.leak()
+    if (kept === null) return
     Kafka[SEED.root] ??= []
-    Kafka[SEED.root].push(Buffer.alloc(bytes, 0x5a))
-    this.bytes += bytes
+    Kafka[SEED.root].push(kept.value)
+    this.bytes += kept.bytes
+  }
+
+  /**
+   * @returns {{value: *, bytes: number}|null} what this close keeps and its nominal data bytes, or
+   *   null when it keeps nothing
+   */
+  leak() {
+    const buffer = (bytes) => ({ value: Buffer.alloc(bytes, 0x5a), bytes })
+    switch (this.mode) {
+      case 'warmup-only':
+        return this.closes === SEED.warmupAtClose ? buffer(SEED.warmupBytes) : null
+      case 'graph': {
+        const nodes = Array.from({ length: SEED.graphObjects }, (_, i) => ({
+          index: this.closes * SEED.graphObjects + i,
+          label: `seed-${this.closes}-${i}-`.padEnd(64, 'x'),
+        }))
+        return { value: { nodes, ...buffer(SEED.graphBufferBytes) }, bytes: SEED.graphBufferBytes }
+      }
+      case 'array':
+        return this.matchedBytes !== null && this.bytes === 0
+          ? { value: new Array(SEED.arrayLength).fill(0.5), bytes: SEED.arrayLength * 8 }
+          : null
+      case 'function': {
+        const body = Array.from(
+          { length: SEED.functionStatements },
+          (_, k) => `x = (x * ${k + 7} + ${this.closes}) % 1000003`
+        )
+        // eslint-disable-next-line no-new-func -- the seeded control compiles fresh source on purpose
+        const fresh = new Function('x', `${body.join('\n')}\nreturn x`)
+        fresh(1)
+        return { value: fresh, bytes: 0 }
+      }
+      case 'tierup': {
+        const hot = TIER_UP[(this.closes - 1) % TIER_UP.length]
+        let acc = 0
+        for (let i = 0; i < 200000; i++) acc = hot(acc, i)
+        this.checksum = acc
+        return null
+      }
+      default:
+        return buffer(SEED.closeBytes)
+    }
   }
 
   /** @returns {void} records how much leaked up to the matched position */
@@ -221,7 +284,7 @@ class MemoryForeground {
     if (witnesses) this.witnesses = witnesses
     this.codecs = [0]
     this.timers = new Set()
-    this.ops = []
+    this.ops = { count: 0, bytes: 0 }
     this.opened = 0
     this.joins = 0
     this.handled = null
@@ -379,7 +442,8 @@ class MemoryForeground {
   }
 
   /**
-   * Runs the fixed number of ordinary operations of this kind and records each outcome as scalars.
+   * Runs the fixed number of ordinary operations of this kind and counts them, keeping no rows, so
+   * the harness itself does not grow with the lifecycles it measures.
    * @returns {Promise<void>} every operation had its expected outcome
    * @throws {Error} when an operation fails or returns something other than its expected outcome
    */
@@ -388,8 +452,17 @@ class MemoryForeground {
     for (let index = 0; index < OPS_PER_LIFECYCLE; index++) {
       const ok = await this.operate(lifecycle * OPS_PER_LIFECYCLE + index)
       if (!ok) throw new Error(`The ${OPERATION[this.kind]} operation did not return as expected`)
-      this.ops.push({ lifecycle, op: OPERATION[this.kind], bytes: RECORD_BYTES, ok })
+      this.ops.count += 1
+      this.ops.bytes += RECORD_BYTES
     }
+  }
+
+  /**
+   * @returns {{op: string, lifecycles: number, count: number, bytes: number}} the operations run
+   *   so far, in the shape of `foregroundCatalogue(...).ops`
+   */
+  opsSoFar() {
+    return { op: OPERATION[this.kind], lifecycles: this.opened, ...this.ops }
   }
 
   /**
@@ -449,7 +522,7 @@ class MemoryForeground {
 
   /**
    * @returns {{enabled:boolean, api71:number, api72:number, liveSockets:number,
-   *   liveRequests:number, ops:object[]}} what the wire saw and the operations that ran; a
+   *   liveRequests:number, ops:object}} what the wire saw and the operations that ran; a
    *   disabled client must show no telemetry request
    */
   facts() {
@@ -459,7 +532,7 @@ class MemoryForeground {
       api72: this.wire.tally('PushTelemetry'),
       liveSockets: this.wire.sockets().length,
       liveRequests: this.wire.requests().length,
-      ops: this.ops.map((op) => ({ ...op })),
+      ops: this.opsSoFar(),
     }
   }
 
@@ -483,11 +556,12 @@ class MemoryForeground {
 
 /**
  * Runs the disabled control of an arm: the same kind, wire and fixed operations as the enabled
- * client, over `lifecycles` public opens, with settled readings C0 after the first and C1 after
- * the last (both with the client connected and idle), then a public close, release of the client
- * and of everything it owned, and a settled reading once nothing of it remains. The control makes
- * no telemetry call; its facts say so. Only C0 and C1 may take twelve collection pairs; the
- * released reading retains the six-pair budget.
+ * client, over `lifecycles` public opens, with settled readings C0 after the first, one after
+ * each lifecycle in between, and C1 after the last (all with the client connected and idle), then
+ * a public close, release of the client and of everything it owned, and a settled reading once
+ * nothing of it remains. The control makes no telemetry call; its facts say so. Only C0 and C1
+ * may take twelve collection pairs; the readings in between and the released reading retain the
+ * six-pair budget.
  * @param {object} arm
  * @param {string} arm.kind public client kind
  * @param {number} arm.lifecycles how many times the client is opened and works
@@ -496,9 +570,9 @@ class MemoryForeground {
  * @param {import('../../../../testHelpers/processMemory').NativeJournal} arm.journal observing
  *   the native codecs, which must see no call
  * @param {MemoryForeground[]} arm.live the clients a failed run still has to close
- * @returns {Promise<{c0:object, c1:object, released:object, facts:object,
- *   releasedResources:object}>} the three settled readings, the control's facts and the roles
- *   still live after its release
+ * @returns {Promise<{c0:object, between:object[], c1:object, released:object, facts:object,
+ *   releasedResources:object}>} the settled readings, the control's facts and the roles still
+ *   live after its release
  */
 const runControl = async ({ kind, lifecycles, memory, roles, journal, live }) => {
   const settled = (rounds) => roles.run('fixture', () => memory.settled(null, null, rounds))
@@ -510,10 +584,12 @@ const runControl = async ({ kind, lifecycles, memory, roles, journal, live }) =>
     await client.open()
     const c0 = await settled(CONTROL_SETTLE_ROUNDS)
     memory.mark('control:c0')
+    const between = []
     for (let index = 1; index < lifecycles; index++) {
       await client.close(0)
       await client.drain()
       await client.open()
+      if (index < lifecycles - 1) between.push(await settled())
     }
     const c1 = await settled(CONTROL_SETTLE_ROUNDS)
     memory.mark('control:c1')
@@ -530,7 +606,7 @@ const runControl = async ({ kind, lifecycles, memory, roles, journal, live }) =>
     live.splice(live.indexOf(client), 1)
     const released = await settled()
     memory.mark('control:released')
-    return { c0, c1, released, facts, releasedResources: roles.read() }
+    return { c0, between, c1, released, facts, releasedResources: roles.read() }
   })
 }
 

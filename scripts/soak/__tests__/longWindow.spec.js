@@ -108,34 +108,53 @@ const stagesOf = (lifecycleMs = 4000) =>
     ]
   }).flat()
 
-/** @returns {object} one worker sample taken at `at` ms into the phase, 350 ms of collection */
+/** The external bytes of every canned sample. */
+const EXTERNAL = MIB
+
+/**
+ * @returns {object} one worker sample taken at `at` ms into the phase, 350 ms of collection, whose
+ *   object spaces plus external are `data` and whose engine spaces are `code`
+ */
 const sampleOf = (at, data, code) => ({
   admittedAtMs: at,
   completedAtMs: at + 360,
   snapshot: {
     memory: {
       at: PHASE_AT + at + 350,
+      heapUsed: data + code - EXTERNAL,
+      external: EXTERNAL,
       retainedBytes: data + code,
       gc: { admittedAt: PHASE_AT + at + 10, completedAt: PHASE_AT + at + 350, observed: 2 },
     },
   },
 })
 
+/** @returns {Array<Array>} heap space rows `[name, size, used, physical]` for `data` and `code` */
+const spacesOf = (data, code) => [
+  ['old_space', data - EXTERNAL + 4096, data - EXTERNAL, data - EXTERNAL],
+  ['code_space', code + 4096, code, code],
+]
+
 const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
 
 /**
  * @param {object} options
- * @param {function(number):number} options.dataAt the data series (raw less engine code) by time
- * @param {function(number):number} [options.codeAt] engine code plus bytecode by time
+ * @param {function(number):number} options.dataAt the data series (object spaces plus external)
+ * @param {function(number):number} [options.codeAt] the engine spaces by time
+ * @param {function(number):number} [options.bytecodeAt] bytecode by time
+ * @param {function(number, number, number):Array<Array>} [options.spaces] heap space rows from
+ *   data, code and time
  * @returns {object} the report of canned samples on the candidate grid
  */
 const reportOf = ({
   arm = 'unseeded',
   dataAt,
   codeAt = () => 4 * MIB,
+  bytecodeAt = () => MIB,
+  spaces = spacesOf,
   stages = stagesOf(),
-  heap = false,
   engineGap = null,
+  heapGap = null,
   grid = GRID,
 }) => {
   const samples = grid.map((at) => sampleOf(at, dataAt(at), codeAt(at)))
@@ -145,19 +164,17 @@ const reportOf = ({
       phase: 'settled',
       at: sample.snapshot.memory.at,
       code: codeAt(grid[i]) - MIB,
-      bytecode: MIB,
+      bytecode: bytecodeAt(grid[i]),
+      scripts: 64 * KIB,
     }))
     .filter((_, i) => i !== engineGap)
-  const heapSpaces = heap
-    ? samples.map((sample, i) => ({
-        at: sample.snapshot.memory.at,
-        collections: 100 + i,
-        spaces: [
-          ['old_space', 8000 + i, 6000 + i, 7000],
-          ['new_space', 2000, 500, 1500],
-        ],
-      }))
-    : undefined
+  const heapSpaces = samples
+    .map((sample, i) => ({
+      at: sample.snapshot.memory.at,
+      collections: 100 + i,
+      spaces: spaces(dataAt(grid[i]), codeAt(grid[i]), grid[i]),
+    }))
+    .filter((_, i) => i !== heapGap)
   return ShadowReport.of({
     kind: 'producer',
     arm,
@@ -673,7 +690,7 @@ describe('shadow report', () => {
     expect(report.readings.filter((row) => row.class === 'warmup')).toHaveLength(12)
   })
 
-  test('subtracts engine code from the raw series for the data slope', () => {
+  test('reads data from the object spaces and external, so engine space growth never moves the data slope', () => {
     const report = reportOf({
       dataAt: () => 20 * MIB,
       codeAt: (at) => 4 * MIB + 100 * KIB * minutesOf(at),
@@ -681,10 +698,68 @@ describe('shadow report', () => {
     expect(report.mid.raw.slopeBytesPerMinute).toBeCloseTo(100 * KIB, 3)
     expect(report.mid.data.slopeBytesPerMinute).toBeCloseTo(0, 3)
     expect(report.readings[0]).toMatchObject({
-      rawBytes: expect.any(Number),
-      codeBytes: expect.any(Number),
+      rawBytes: 24 * MIB,
+      codeBytes: 4 * MIB,
+      sourceBytes: MIB + 64 * KIB,
+      engineBytes: 4 * MIB,
+      dataBytes: 20 * MIB,
     })
-    expect(report.readings[0].dataBytes).toBeCloseTo(20 * MIB, 3)
+  })
+
+  test('trips the code guard when bytecode or script source grows more than 1 KiB after the warm-up, never for warm-up growth', () => {
+    const grown = (bytes) => (at) => MIB + (at >= 900000 ? bytes : 0)
+    expect(reportOf({ dataAt: line(0), bytecodeAt: grown(KIB) }).code).toEqual({
+      fromAtMs: 420000,
+      sourceGrowthBytes: KIB,
+      sourceBoundBytes: KIB,
+      engineGrowthBytes: 0,
+      engineBoundBytes: 2 * MIB,
+      tripped: false,
+    })
+    expect(reportOf({ dataAt: line(0), bytecodeAt: grown(KIB + 1) }).code).toMatchObject({
+      sourceGrowthBytes: KIB + 1,
+      tripped: true,
+    })
+    const warmup = reportOf({ dataAt: line(0), bytecodeAt: (at) => MIB + (at >= 400000 ? MIB : 0) })
+    expect(warmup.code).toMatchObject({ sourceGrowthBytes: 0, tripped: false })
+    const fallen = reportOf({ dataAt: line(0), bytecodeAt: (at) => (at >= 900000 ? 0 : MIB) })
+    expect(fallen.code).toMatchObject({ sourceGrowthBytes: 0, tripped: false })
+  })
+
+  test('trips the code guard when the engine spaces grow more than 2 MiB from the end of the warm-up', () => {
+    const grown = (bytes) => (at) => 4 * MIB + (at >= 900000 ? bytes : 0)
+    expect(reportOf({ dataAt: line(0), codeAt: grown(2 * MIB) }).code).toMatchObject({
+      engineGrowthBytes: 2 * MIB,
+      tripped: false,
+    })
+    const tripped = reportOf({ dataAt: line(0), codeAt: grown(2 * MIB + 1) })
+    expect(tripped.code).toMatchObject({ engineGrowthBytes: 2 * MIB + 1, tripped: true })
+    expect(tripped.mid.data.slopeBytesPerMinute).toBeCloseTo(0, 3)
+    const warmup = reportOf({ dataAt: line(0), codeAt: (at) => (at >= 420000 ? 7 * MIB : 4 * MIB) })
+    expect(warmup.code).toMatchObject({ engineGrowthBytes: 0, tripped: false })
+  })
+
+  test('is incomplete for a reading whose heap spaces are unknown or do not add up to heapUsed', () => {
+    const unknown = reportOf({
+      dataAt: line(0),
+      spaces: (data, code) => [...spacesOf(data, code), ['mystery_space', 0, 0, 0]],
+    })
+    expect(unknown).toMatchObject({ complete: false })
+    expect(unknown.error).toBe(
+      'invalid memory reading at sample 0: unknown heap space mystery_space'
+    )
+    const short = reportOf({
+      dataAt: line(0),
+      spaces: (data, code, at) =>
+        at === 450000 ? spacesOf(data - 16385, code) : spacesOf(data, code),
+    })
+    expect(short).toMatchObject({ complete: false })
+    expect(short.error).toMatch(
+      /^invalid memory reading at sample 13: heap spaces sum to \d+, heapUsed is \d+$/
+    )
+    expect(reportOf({ dataAt: line(0), heapGap: 4 }).error).toBe(
+      'no heap space reading for sample 4'
+    )
   })
 
   test('reports the median of pairwise slopes so one outlier cannot move Theil-Sen', () => {
@@ -776,8 +851,8 @@ describe('shadow report', () => {
     expect(jump.wouldBe.s2).toMatchObject({ slopeOk: true, endpointOk: false, pass: false })
   })
 
-  test('attributes readings to heap spaces and collections when the journal rows exist', () => {
-    const report = reportOf({ dataAt: line(0), heap: true })
+  test('attributes every reading to its heap spaces and collections', () => {
+    const report = reportOf({ dataAt: line(0) })
     expect(report.readings[3]).toMatchObject({
       gc: {
         admittedAt: PHASE_AT + GRID[3] + 10,
@@ -785,17 +860,16 @@ describe('shadow report', () => {
         observed: 2,
       },
       heap: {
-        committedBytes: 8003 + 2000,
-        usedBytes: 6003 + 500,
-        physicalBytes: 8500,
+        committedBytes: 23 * MIB + 8192,
+        usedBytes: 23 * MIB,
+        physicalBytes: 23 * MIB,
         collections: 103,
         spaces: [
-          ['old_space', 8003, 6003, 7000],
-          ['new_space', 2000, 500, 1500],
+          ['old_space', 19 * MIB + 4096, 19 * MIB, 19 * MIB],
+          ['code_space', 4 * MIB + 4096, 4 * MIB, 4 * MIB],
         ],
       },
     })
-    expect(reportOf({ dataAt: line(0) }).readings[3].heap).toBeNull()
   })
 
   test('is incomplete, never throwing, for a missing engine row, too few mid readings or no samples', () => {
@@ -862,8 +936,14 @@ describe('shadow report', () => {
           at: sample.snapshot.memory.at,
           code: 3 * MIB,
           bytecode: MIB,
+          scripts: 0,
         })),
       },
+      heapSpaces: samples.map((sample, i) => ({
+        at: sample.snapshot.memory.at,
+        collections: i,
+        spaces: spacesOf(line(0)(GRID[i]), 4 * MIB),
+      })),
       stages: stagesOf(),
       endAt: PHASE_AT + 1320000,
       seed,
@@ -886,7 +966,7 @@ describe('long-window records', () => {
       },
     })
 
-  test('marks every record diagnostic and acceptance-ineligible and carries candidate v2 with its V8 flags and commit', () => {
+  test('marks every record diagnostic and acceptance-ineligible and carries the current candidate with its V8 flags and commit', () => {
     expect(identity()).toMatchObject({
       diagnostic: true,
       scope: 'shadow',
@@ -902,7 +982,7 @@ describe('long-window records', () => {
       flags: ['--expose-gc', '--no-flush-bytecode'],
     })
     expect(identity().candidate).toEqual({
-      version: 2,
+      version: 3,
       v8Flags: ['--no-flush-bytecode'],
       warmupMs: 420000,
       measureMs: 900000,

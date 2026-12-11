@@ -1332,10 +1332,12 @@ const SEED_WARMUP_BYTES = 1048577
 const CLOSED_CEILING = 'closed transient data bytes exceed 256 KiB'
 const FIRST_USE_BOUND = 'warm-up first-use data bytes exceed 1 MiB'
 const SEEDED = 'seeded control is not acceptance evidence'
+const BYTECODE_GROWTH = 'enabled bytecode grew after its first lifecycle'
 
 /**
  * Runs a public arm seeded with a leak through a product-reachable root, and judges it.
- * @param {'close'|'close-warmup'|'warmup-only'} mode which passes leak
+ * @param {'close'|'close-warmup'|'warmup-only'|'graph'|'array'|'function'|'tierup'} mode what
+ *   leaks, and in which passes (see `ProductSeed`)
  * @param {string} kind public client kind
  * @returns {Promise<{judged: {verdict: string, problems: string[]}, readings: object}>} the
  *   verdict and the child's own account of what it leaked
@@ -1389,6 +1391,55 @@ quiet(KINDS)(
   120000
 )
 
+quiet(KINDS)(
+  'retained object graph seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('graph', kind)
+    expect(readings.seeds.warm).toBeNull()
+    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(2 * 65536)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(CLOSED_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'one 300 KB array seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('array', kind)
+    expect(readings.seeds.measured).toMatchObject({ bytes: 300000, afterMatched: 300000 })
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(CLOSED_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'fresh source compiled per close seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('function', kind)
+    expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(BYTECODE_GROWTH)
+    expect(judged.problems).not.toContain(CLOSED_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'pure tier-up seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('tierup', kind)
+    expect(readings.seeds.measured).toMatchObject({ bytes: 0 })
+    expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
+    expect(judged.problems).toEqual([SEEDED])
+  },
+  120000
+)
+
 /**
  * Runs the code-accounting child on this Node line.
  * @returns {Promise<{code: number|null, signal: string|null, stdout: string, stderr: string}>}
@@ -1423,14 +1474,15 @@ quietOnce(
       stderr: '',
     })
     const { compile, heapArray, typedArray } = JSON.parse(run.stdout)
-    // Compiling and running functions moves the code counters, and they never account for more
-    // bytes than the heap grew by, so subtracting them cannot hide a leak.
-    expect(compile.code).toBeGreaterThanOrEqual(131072)
+    // Compiling fresh source moves bytecode, which the source guard sees; data does not fall.
+    expect(compile.source).toBeGreaterThanOrEqual(131072)
     expect(compile.data).toBeGreaterThanOrEqual(-65536)
-    // An array of at least 1 MiB moves the data bytes by at least 1 MiB and the code counters little.
+    // An array of at least 1 MiB moves the data bytes by at least 1 MiB, the engine spaces little
+    // and the source not at all.
     for (const step of [heapArray, typedArray]) {
       expect(step.data).toBeGreaterThanOrEqual(1048576)
-      expect(step.code).toBeLessThanOrEqual(262144)
+      expect(step.engine).toBeLessThanOrEqual(262144)
+      expect(step.source).toBeLessThanOrEqual(1024)
     }
   },
   120000

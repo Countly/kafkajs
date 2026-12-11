@@ -7,9 +7,12 @@ const {
   ProcessMemory,
   PendingSampler,
   NativeJournal,
+  dataBytes,
   readProcStatus,
   selectPeakSource,
+  sourceBytes,
 } = require('../processMemory')
+const { SPACE_KINDS, splitHeap } = require('../heapSpaces')
 
 const STATUS = 'Name:\tnode\nVmHWM:\t    4096 kB\nVmRSS:\t    2048 kB\nThreads:\t4\n'
 
@@ -330,15 +333,69 @@ describe('ProcessMemory', () => {
       '--expose-gc',
       '--no-lazy',
       '--no-lazy-feedback-allocation',
+      '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
     ])
+  })
+
+  test('records every heap space and the script source size at each checkpoint', async () => {
+    const spaces = { old_space: 8, code_space: 2 }
+    const { memory } = meter({ spaces: () => ({ ...spaces }) })
+
+    const point = (await memory.settled()).gc.checkpoints.at(-1)
+
+    expect(point.spaces).toEqual(spaces)
+    expect(Number.isSafeInteger(point.engine.scripts)).toBe(true)
   })
 
   test('refuses a settled reading without a collection function', async () => {
     const { memory } = meter({ gc: null })
 
     await expect(memory.settled()).rejects.toThrow('A settled reading needs node --expose-gc')
+  })
+})
+
+describe('data bytes', () => {
+  /** A settled reading whose final checkpoint has the given spaces. */
+  const reading = (spaces, heapUsed, external = 7) => ({
+    gc: {
+      checkpoints: [
+        { heapUsed: 1, external: 1, spaces: { old_space: 1 } },
+        { heapUsed, external, spaces, engine: { bytecode: 40, scripts: 2 } },
+      ],
+    },
+  })
+
+  test('counts the object spaces and external memory of the final checkpoint, never engine spaces', () => {
+    const spaces = { new_space: 10, old_space: 100, large_object_space: 5, code_space: 900 }
+
+    expect(dataBytes(reading(spaces, 1015))).toBe(122)
+    expect(sourceBytes(reading(spaces, 1015).gc.checkpoints.at(-1))).toBe(42)
+  })
+
+  test('refuses a reading with an unknown space or with spaces that do not sum to heapUsed', () => {
+    expect(() => dataBytes(reading({ old_space: 10, mystery_space: 1 }, 11))).toThrow(
+      'Invalid memory reading: unknown heap space mystery_space'
+    )
+    expect(() => dataBytes(reading({ old_space: 10 }, 10 + 16385))).toThrow(
+      'Invalid memory reading: heap spaces sum to 10, heapUsed is 16395'
+    )
+    expect(() => dataBytes(reading(undefined, 10))).toThrow(
+      'Invalid memory reading: heap spaces are missing'
+    )
+  })
+
+  test('classifies every space once and accepts a sum within 16384 bytes of heapUsed', () => {
+    const kinds = Object.values(SPACE_KINDS)
+    expect(kinds.filter((kind) => kind === 'object')).toHaveLength(6)
+    expect(kinds.filter((kind) => kind === 'engine')).toHaveLength(7)
+    expect(splitHeap({ old_space: 10, trusted_space: 4 }, 14 + 16384)).toEqual({
+      object: 10,
+      engine: 4,
+      problem: null,
+    })
+    expect(splitHeap({ old_space: -1 }, 0).problem).toBe('heap space old_space size is not a count')
   })
 })
 

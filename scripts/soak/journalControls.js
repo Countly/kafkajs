@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { MEMORY_FLAGS } = require('../../testHelpers/processMemory')
+const { splitHeap } = require('../../testHelpers/heapSpaces')
 const { TELEMETRY } = require('./soak')
 const { WORKER_FLAGS } = require('./telemetryChurn')
 const { JournalConstancy } = require('../../testHelpers/fixedJournal')
@@ -265,10 +266,12 @@ const run = (directory, { kinds = KINDS, protocols = PROTOCOLS } = {}) => {
       if (protocol === 'live') assert(Number.isFinite(memory.gc.observed))
       else {
         assert(memory.gc.checkpoints.length >= 2 && memory.gc.checkpoints.length <= 6)
-        for (const checkpoint of memory.gc.checkpoints)
+        for (const checkpoint of memory.gc.checkpoints) {
           assert(
             Number.isFinite(checkpoint.engine.code) && Number.isFinite(checkpoint.engine.bytecode)
           )
+          assert.equal(splitHeap(checkpoint.spaces, checkpoint.heapUsed).problem, null)
+        }
       }
       if (mode === 'fixed')
         assert.equal(row.snapshot.journals.workload.byteLength, result.storage.before.byteLength)

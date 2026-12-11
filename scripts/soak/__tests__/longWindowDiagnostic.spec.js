@@ -21,6 +21,8 @@ const workerOf = (kind) => {
       snapshot: {
         memory: {
           at: at + 100,
+          heapUsed: 90000,
+          external: 10000,
           retainedBytes: 100000,
           gc: { admittedAt: at, completedAt: at + 100, observed: 2 },
         },
@@ -65,8 +67,17 @@ const workerOf = (kind) => {
           at: snapshot.memory.at,
           code: 1000,
           bytecode: 1000,
+          scripts: 0,
         })),
       },
+      heapSpaces: samples.map(({ snapshot }, i) => ({
+        at: snapshot.memory.at,
+        collections: i,
+        spaces: [
+          ['old_space', 96000, 88000, 88000],
+          ['code_space', 4096, 2000, 2000],
+        ],
+      })),
     },
   }
 }

@@ -261,6 +261,7 @@ const measure = async (kind) => {
       startup,
       loaded,
       c0: control.c0,
+      between: control.between,
       c1: control.c1,
       released: control.released,
       control: control.facts,

@@ -664,6 +664,14 @@ describe('resource artifact validation', () => {
     psi: { memorySomeAvg10: 0.1 },
   })
 
+  /** Engine spaces of every fixture checkpoint; the old space holds the rest of `heapUsed`. */
+  const ENGINE_SPACES = { code_space: 100, trusted_space: 200, read_only_space: 0 }
+  /** Sets a checkpoint's old space so its spaces add up to its `heapUsed` again. */
+  const balance = (point) => {
+    const total = Object.values(point.spaces).reduce((a, b) => a + b, 0)
+    point.spaces.old_space += point.heapUsed - total
+  }
+
   /** One settled reading: heap is whatever makes heap plus external the retained bytes. */
   const settled = (at, rss, external, retained) => {
     const reading = {
@@ -679,7 +687,8 @@ describe('resource artifact validation', () => {
       at: completedAt,
       admittedAt: completedAt - 100,
       observed: 2,
-      engine: { bytecode: 100, code: 100 },
+      spaces: { new_space: 0, old_space: reading.heapUsed - 300, ...ENGINE_SPACES },
+      engine: { bytecode: 100, code: 100, scripts: 50 },
     }))
     return {
       ...reading,
@@ -819,6 +828,7 @@ describe('resource artifact validation', () => {
             '--expose-gc',
             '--no-lazy',
             '--no-lazy-feedback-allocation',
+            '--no-flush-bytecode',
             '--min-semi-space-size=1',
             '--max-semi-space-size=1',
           ],
@@ -837,6 +847,7 @@ describe('resource artifact validation', () => {
         startup: settled(10, 41 * MIB, 1e6, 2e6),
         loaded: settled(50, 70 * MIB, 3e6, 5e6),
         c0: settled(1500, 73 * MIB, 3e6, 6e6),
+        between: [settled(1750, 73 * MIB, 3e6, 6.05e6)],
         c1: settled(2000, 74 * MIB, 3e6, 6.1e6),
         released: settled(3000, 72 * MIB, 3e6, 5.9e6),
         warmup: {
@@ -851,7 +862,7 @@ describe('resource artifact validation', () => {
           probe: 'disabled',
           liveSockets: 0,
           liveRequests: 0,
-          ops: foreground.ops,
+          ops: { ...foreground.ops },
         },
         matched: { ...settled(4000, 80 * MIB, 4e6, 30e6), ...registry },
         actives: [
@@ -891,7 +902,7 @@ describe('resource artifact validation', () => {
                 api72: 9,
                 liveSockets: 0,
                 liveRequests: 0,
-                ops: foreground.ops,
+                ops: { ...foreground.ops },
               },
               pushes: { gzip: { accepted: 4, transmittedBytes: 4000 } },
               decoded: [{ codec: 'gzip', format: true, rawBytes: 350000, transmittedBytes: 4000 }],
@@ -923,6 +934,7 @@ describe('resource artifact validation', () => {
     const broken = record(arm, kind)
     const checkpoints = [
       broken.readings.c0,
+      ...broken.readings.between,
       broken.readings.c1,
       broken.readings.released,
       broken.readings.warmup?.m0,
@@ -932,13 +944,24 @@ describe('resource artifact validation', () => {
       broken.readings.closed,
     ].filter(Boolean)
     const previous = checkpoints.map((reading) => ({ ...reading }))
+    const spaces = new Map(
+      checkpoints.flatMap((reading) =>
+        reading.gc.checkpoints.map((point) => [point, JSON.stringify(point.spaces)])
+      )
+    )
     change(broken.readings, broken)
-    // A scalar gate control changes the same final value in its otherwise unchanged GC history.
+    // A scalar gate control changes the same final value in its otherwise unchanged GC history,
+    // and its old space with it unless the change set the spaces itself.
     checkpoints.forEach((reading, index) => {
       for (const point of reading.gc?.checkpoints ?? []) {
         if (point === null || typeof point !== 'object') continue
         for (const field of ['rss', 'heapUsed', 'external', 'arrayBuffers', 'retained'])
           if (point[field] === previous[index][field]) point[field] = reading[field]
+        if (
+          JSON.stringify(point.spaces) === spaces.get(point) &&
+          Number.isSafeInteger(point.heapUsed)
+        )
+          balance(point)
       }
     })
     return judgeMemoryArm(broken)
@@ -956,7 +979,7 @@ describe('resource artifact validation', () => {
 
   describe('diagnostic acceptance isolation and recorded boundary replay', () => {
     test.each([{ diagnostic: true }, { acceptanceEligible: false }])(
-      'rejects diagnostic marker %p even in a schema-6 envelope',
+      'rejects diagnostic marker %p even in a current-schema envelope',
       (marker) => {
         expect(judgeMemoryArm({ ...record('public'), ...marker })).toEqual({
           verdict: 'fail',
@@ -975,6 +998,7 @@ describe('resource artifact validation', () => {
         for (const point of reading.gc.checkpoints) {
           point.retained = reading.retained
           point.heapUsed = reading.heapUsed
+          balance(point)
         }
         const output = new MemoryOutput(
           { arm: 'public', kind: 'producer', childId: whole.readings.manifest.childId },
@@ -1153,6 +1177,28 @@ describe('resource artifact validation', () => {
       expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
     })
 
+    test('rejects schema 6, whose data bytes subtracted engine code instead of reading the object spaces', () => {
+      const old = record('public')
+      old.schema = 6
+      for (const reading of [old.readings.c0, old.readings.matched, old.readings.closed])
+        for (const point of reading.gc.checkpoints) delete point.spaces
+      expect(SCHEMA).toBe(7)
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('fails a reading whose heap spaces do not add up to heapUsed', () => {
+      const result = judged(
+        'public',
+        (r) => (r.matched.gc.checkpoints.at(-1).spaces.old_space += 16385)
+      )
+      expect(result.verdict).toBe('fail')
+      expect(result.problems).toContainEqual(
+        expect.stringMatching(
+          /^matched is an invalid memory reading: heap spaces sum to \d+, heapUsed is \d+$/
+        )
+      )
+    })
+
     test('rejects the earlier schema and an aggregate-only record', () => {
       const old = {
         schema: 1,
@@ -1221,7 +1267,7 @@ describe('resource artifact validation', () => {
       ],
       [
         'a changed foreground catalogue',
-        (r) => (r.manifest.foreground.ops[0].bytes = 1),
+        (r) => (r.manifest.foreground.ops.bytes = 1),
         'foreground catalogue is not the fixed one',
       ],
       [
@@ -1245,6 +1291,26 @@ describe('resource artifact validation', () => {
         'enabled:held mark is incomplete',
       ],
       ['an incomplete reading', (r) => delete r.c0.rss, 'c0 reading is incomplete'],
+      [
+        'an unknown heap space',
+        (r) => (r.closed.gc.checkpoints.at(-1).spaces.mystery_space = 0),
+        'closed is an invalid memory reading: unknown heap space mystery_space',
+      ],
+      [
+        'a checkpoint without heap spaces',
+        (r) => delete r.c1.gc.checkpoints[0].spaces,
+        'c1 is an invalid memory reading: heap spaces are missing',
+      ],
+      [
+        'a checkpoint without the script source size',
+        (r) => delete r.c0.gc.checkpoints[0].engine.scripts,
+        'c0 collection checkpoint facts are incomplete',
+      ],
+      [
+        'a control without one reading per lifecycle',
+        (r) => (r.between = []),
+        'control readings are not one per lifecycle',
+      ],
       [
         'retained bytes that are not heap plus external',
         (r) => (r.matched.retained += 1),
@@ -1629,13 +1695,16 @@ describe('resource artifact validation', () => {
       reading.gc.checkpoints = Array.from({ length: rounds }, (_, i) => {
         const distance = converges ? Math.max(0, rounds - i - 2) : rounds - i - 1
         const at = reading.at - (rounds - i - 1) * 100
-        return {
+        const point = {
           ...final,
           at,
           admittedAt: at - 100,
           heapUsed: reading.heapUsed - distance * 32768,
           retained: reading.retained - distance * 32768,
+          spaces: { ...final.spaces },
         }
+        balance(point)
+        return point
       })
       reading.gc.admittedAt = reading.gc.checkpoints[0].admittedAt
       reading.gc.observed = rounds * 2
@@ -1866,13 +1935,21 @@ describe('resource artifact validation', () => {
   })
 
   describe('data bytes, the warm-up and the seeded controls', () => {
-    /** Moves a reading's data bytes by `data` from a reference reading, and its code bytes by `code`. */
+    /**
+     * Moves a reading's data bytes by `data` from a reference reading, and its code space by
+     * `code`, keeping its bytecode and script source.
+     */
     const grow = (reading, from, data, code = 0) => {
-      const base = from.gc.checkpoints.at(-1).engine
+      const base = from.gc.checkpoints.at(-1).spaces
+      const point = reading.gc.checkpoints.at(-1)
       reading.retained = from.retained + data + code
       reading.heapUsed = reading.retained - reading.external
-      reading.gc.checkpoints.at(-1).engine = { bytecode: base.bytecode, code: base.code + code }
+      Object.assign(point, { retained: reading.retained, heapUsed: reading.heapUsed })
+      point.spaces = { ...base, code_space: base.code_space + code }
+      balance(point)
     }
+    /** Moves the bytecode of a reading's final checkpoint by `bytes`. */
+    const compile = (reading, bytes) => (reading.gc.checkpoints.at(-1).engine.bytecode += bytes)
     /** Moves M and keeps the closed reading the same distance above it. */
     const moveMatched = (r, data, code = 0) => {
       grow(r.matched, r.warmup.m0, data, code)
@@ -1900,18 +1977,102 @@ describe('resource artifact validation', () => {
         judged('public', (r) => grow(r.closed, r.matched, -LIMITS.closedTransient - 1))
       ).toEqual({
         ...PASS,
-        facts: { closedDataDecrease: { matched: 29999800, closed: 29737655, delta: -262145 } },
+        facts: { closedDataDecrease: { matched: 29999700, closed: 29737555, delta: -262145 } },
       })
     })
 
-    test('records closed data decreases recomputed from the raw engine sizes', () => {
+    test('records closed data decreases recomputed from the heap spaces', () => {
       const result = judged('public', (r) => {
-        r.closed.gc.checkpoints.at(-1).engine = { bytecode: 100, code: 100 + MIB }
+        const point = r.closed.gc.checkpoints.at(-1)
+        point.spaces = {
+          ...point.spaces,
+          old_space: point.spaces.old_space - MIB,
+          code_space: point.spaces.code_space + MIB,
+        }
       })
       expect(result).toEqual({
         ...PASS,
-        facts: { closedDataDecrease: { matched: 29999800, closed: 29051224, delta: -948576 } },
+        facts: { closedDataDecrease: { matched: 29999700, closed: 29051124, delta: -948576 } },
       })
+    })
+
+    test('never counts bytecode or compiled-code statistics as data', () => {
+      const result = judged('public', (r) => {
+        Object.assign(r.closed.gc.checkpoints.at(-1).engine, {
+          bytecode: 100 + MIB,
+          code: 100 + MIB,
+        })
+      })
+      expect(result.problems).toEqual(['enabled bytecode grew after its first lifecycle'])
+      expect(result.facts).toEqual({
+        code: {
+          enabled: { readings: 5, sourceGrowth: MIB, engineGrowth: 0, engineSlope: 0 },
+        },
+      })
+    })
+
+    test.each(ARMS)(
+      'fails bytecode that grows more than 1 KiB after the first lifecycle in the control and the %s pass',
+      (arm) => {
+        const pass = arm === 'public' ? 'enabled' : 'collector'
+        expect(LIMITS.sourceGrowth).toBe(1024)
+        expect(judged(arm, (r) => compile(r.between[0], 1024))).toEqual(PASS)
+        expect(judged(arm, (r) => compile(r.between[0], 1025))).toEqual({
+          verdict: 'fail',
+          problems: ['control bytecode grew after its first lifecycle'],
+          facts: {
+            code: { control: { readings: 3, sourceGrowth: 1025, engineGrowth: 0, engineSlope: 0 } },
+          },
+        })
+        expect(judged(arm, (r) => compile(r.actives[0], 1024))).toEqual(PASS)
+        expect(judged(arm, (r) => compile(r.actives[0], 1025)).problems).toEqual([
+          `${pass} bytecode grew after its first lifecycle`,
+        ])
+        expect(
+          judged(arm, (r) => (r.closed.gc.checkpoints.at(-1).engine.scripts += 1025)).problems
+        ).toEqual([`${pass} bytecode grew after its first lifecycle`])
+      }
+    )
+
+    test('counts only bytecode increases above the first lifecycle, never a decrease', () => {
+      expect(
+        judged('public', (r) => {
+          compile(r.between[0], -50)
+          compile(r.c1, 1000)
+        })
+      ).toEqual(PASS)
+    })
+
+    test.each(ARMS)(
+      'fails compiled code that grows more than 2 MiB over the control or the %s pass, to the byte',
+      (arm) => {
+        const pass = arm === 'public' ? 'enabled' : 'collector'
+        expect(LIMITS.engineWindow).toBe(2 * MIB)
+        expect(judged(arm, (r) => grow(r.c1, r.c0, 0, 2 * MIB))).toEqual(PASS)
+        const control = judged(arm, (r) => grow(r.c1, r.c0, 0, 2 * MIB + 1))
+        expect(control.problems).toEqual(['control compiled code grew more than 2 MiB'])
+        expect(control.facts.code.control).toEqual({
+          readings: 3,
+          sourceGrowth: 0,
+          engineGrowth: 2 * MIB + 1,
+          engineSlope: (2 * MIB + 1) / 2,
+        })
+        expect(judged(arm, (r) => grow(r.closed, r.matched, 0, 2 * MIB))).toEqual(PASS)
+        expect(judged(arm, (r) => grow(r.closed, r.matched, 0, 2 * MIB + 1)).problems).toEqual([
+          `${pass} compiled code grew more than 2 MiB`,
+        ])
+      }
+    )
+
+    test('passes pure tier-up: compiled code grows in every window while bytecode stays flat', () => {
+      expect(
+        judged('public', (r) => {
+          grow(r.between[0], r.between[0], 0, 700000)
+          grow(r.c1, r.c1, 0, 1400000)
+          grow(r.matched, r.matched, 0, 300000)
+          grow(r.closed, r.closed, 0, 1500000)
+        })
+      ).toEqual(PASS)
     })
 
     test('moves compiled code only through the code bytes and a 1 MiB array through the data bytes', () => {
@@ -2135,11 +2296,17 @@ describe('resource artifact validation', () => {
     })
 
     test('fails a control whose foreground differs from the fixed catalogue, or from the enabled arm', () => {
-      expect(judged('public', (r) => (r.control.ops = r.control.ops.slice(1))).problems).toContain(
-        'control foreground differs from the fixed catalogue'
-      )
       expect(
-        judged('public', (r) => (r.enabled.ops = [...r.enabled.ops].reverse())).problems
+        judged(
+          'public',
+          (r) => (r.control.ops = { ...r.control.ops, count: r.control.ops.count - 1 })
+        ).problems
+      ).toContain('control foreground differs from the fixed catalogue')
+      expect(
+        judged(
+          'public',
+          (r) => (r.enabled.ops = { ...r.enabled.ops, bytes: r.enabled.ops.bytes + 1 })
+        ).problems
       ).toContain('enabled foreground differs from the fixed catalogue')
       expect(
         judged('collector', (r) => (r.control.ops = foregroundCatalogue('admin', 3).ops)).problems
@@ -2811,6 +2978,30 @@ describe('resource artifact validation', () => {
       const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
       expect(checked.results).toHaveLength(8)
       expect(checked.ok).toBe(true)
+    })
+
+    test('reports the code windows of every readable arm without judging them', () => {
+      writeAll()
+      const grown = record('public', 'producer')
+      grown.readings.closed.gc.checkpoints.at(-1).spaces.code_space += 4000
+      grown.readings.closed.gc.checkpoints.at(-1).spaces.old_space -= 4000
+      write('public', 'producer', grown)
+      fs.writeFileSync(path.join(directory, 'resources-collector-admin.json'), '{')
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+
+      expect(checked.code).toHaveLength(7)
+      expect(checked.code[0]).toEqual({
+        arm: 'public',
+        kind: 'producer',
+        windows: [
+          { name: 'control', readings: 3, sourceGrowth: 0, engineGrowth: 0, engineSlope: 0 },
+          { name: 'enabled', readings: 5, sourceGrowth: 0, engineGrowth: 4000, engineSlope: 1000 },
+        ],
+      })
+      expect(checked.code.some(({ arm, kind }) => arm === 'collector' && kind === 'admin')).toBe(
+        false
+      )
     })
 
     test('rejects seeded artifacts for every arm and kind, with or without exposed GC', () => {

@@ -23,6 +23,7 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
   mid: { data: { slopeBytesPerMinute: slopeKiB * KIB, endpointBytes: 0 } },
   masked: slopeKiB < -32,
   firstUse: { tripped, dataBytes: tripped ? 1572864 : 0 },
+  code: { sourceGrowthBytes: 0, engineGrowthBytes: 300 * KIB, tripped: false },
   wouldBe: {
     s1: arm === 'seeded' ? { pass: slopeKiB >= 96 } : null,
     s2: arm === 'unseeded' ? { pass: slopeKiB <= 64 } : null,
@@ -30,7 +31,7 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
 })
 
 const recordOf = ({ node, kafka = '4.3.1', arm, replicate = 1, workers }) => ({
-  candidate: { version: 2, v8Flags: ['--no-flush-bytecode'] },
+  candidate: { version: 3, v8Flags: ['--no-flush-bytecode'] },
   diagnostic: true,
   acceptanceEligible: false,
   arm,
@@ -303,7 +304,7 @@ describe('long-window acceptance', () => {
       }))
     )
 
-  test('passes exactly 39 eligible v2 artifacts from the expected run and tree', () => {
+  test('passes exactly 39 eligible current-candidate artifacts from the expected run and tree', () => {
     const records = collection()
     expect(records).toHaveLength(39)
     expect(verifyAcceptance(records, expected).nodes['26'].s3.status).toBe('pass')
@@ -422,6 +423,18 @@ describe('long-window acceptance', () => {
       'unseeded first-use overflow',
       (records) => {
         Object.assign(records[0].workers[0].firstUse, { tripped: true, dataBytes: 1048577 })
+      },
+    ],
+    [
+      'tripped code guard',
+      (records) => {
+        records[0].workers[0].code.tripped = true
+      },
+    ],
+    [
+      'worker report without a code guard',
+      (records) => {
+        delete records[0].workers[0].code
       },
     ],
     [

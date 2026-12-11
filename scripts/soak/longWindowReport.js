@@ -317,7 +317,7 @@ const verifyAcceptance = (records, { tree, runId, attempt, replayDiagnostic = fa
         }).candidate
       )
     )
-      throw new Error('Expected adopted long-window v2 identity')
+      throw new Error(`Expected adopted long-window v${LONG_WINDOW.version} identity`)
     const eligible = replayDiagnostic
       ? record.diagnostic === true && record.acceptanceEligible === false
       : record.diagnostic === false && record.acceptanceEligible === true
@@ -336,6 +336,8 @@ const verifyAcceptance = (records, { tree, runId, attempt, replayDiagnostic = fa
         throw new Error('Invalid long-window first-use measurement')
       if (record.arm === 'unseeded' && worker.firstUse.tripped)
         throw new Error('Unseeded long-window first-use exceeds 1 MiB')
+      if (worker.code?.tripped !== false)
+        throw new Error('Long-window bytecode or compiled code grew past its guard')
       if (!LONG_WINDOW.v8Flags.every((flag) => worker.execArgv?.includes(flag)))
         throw new Error('Missing long-window worker flag --no-flush-bytecode')
     }

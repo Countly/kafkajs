@@ -105,7 +105,7 @@ describe('live seeded control', () => {
     })
   })
 
-  test('reports seeded growth without a five-minute slope failure and keeps the diagnostic data slope', () => {
+  test('reports seeded growth without a five-minute slope failure and keeps the diagnostic raw slope', () => {
     const seed = LiveSeed.of(LIVE_SEED.mode, { root: {}, limits: TELEMETRY })
     const base = 10000000
     const samples = TELEMETRY.sampleAt.map((at) => {
@@ -134,9 +134,9 @@ describe('live seeded control', () => {
         code: 0,
       }))
     )
-    expect(shadow.data.slopeBytesPerMinute).toBeCloseTo(verdict.measured.slopeBytesPerMinute, 3)
-    expect(shadow.data.slopeBytesPerMinute).toBeGreaterThanOrEqual(FLOOR)
-    expect(shadow.data.slopeBytesPerMinute).toBeLessThan(RATE * 1.01)
+    expect(shadow.raw.slopeBytesPerMinute).toBeCloseTo(verdict.measured.slopeBytesPerMinute, 3)
+    expect(shadow.raw.slopeBytesPerMinute).toBeGreaterThanOrEqual(FLOOR)
+    expect(shadow.raw.slopeBytesPerMinute).toBeLessThan(RATE * 1.01)
   })
 
   test('forwards the seed beside, never into, the judged resource verdict of each worker', () => {
@@ -296,7 +296,7 @@ describe('live seeded control judge', () => {
       acceptance: false,
       complete: true,
       readings: 11,
-      data: { slopeBytesPerMinute: 131000, endpointBytes: 655360 },
+      raw: { slopeBytesPerMinute: 131000, endpointBytes: 655360 },
     },
     seed: {
       mode: LIVE_SEED.mode,
@@ -341,14 +341,14 @@ describe('live seeded control judge', () => {
       )
   })
 
-  test('fails a data slope below the seeded rate minus the stated tolerance', () => {
-    const data = (slopeBytesPerMinute) => ({
-      shadow: { ...facts('producer').shadow, data: { slopeBytesPerMinute, endpointBytes: 0 } },
+  test('fails a raw slope below the seeded rate minus the stated tolerance', () => {
+    const raw = (slopeBytesPerMinute) => ({
+      shadow: { ...facts('producer').shadow, raw: { slopeBytesPerMinute, endpointBytes: 0 } },
     })
     expect(FLOOR).toBe(RATE - LIVE_SEED.toleranceFraction * RATE)
-    expect(() => judge(changed(data(FLOOR)))).not.toThrow()
-    expect(() => judge(changed(data(FLOOR - 1)))).toThrow('shadow data slope')
-    expect(() => judge(changed(data(TELEMETRY.slopeBytesPerMinute)))).toThrow('shadow data slope')
+    expect(() => judge(changed(raw(FLOOR)))).not.toThrow()
+    expect(() => judge(changed(raw(FLOOR - 1)))).toThrow('shadow raw slope')
+    expect(() => judge(changed(raw(TELEMETRY.slopeBytesPerMinute)))).toThrow('shadow raw slope')
     for (const shadow of [
       { ...facts('producer').shadow, complete: false },
       { ...facts('producer').shadow, acceptance: true },

@@ -7,6 +7,7 @@ const crypto = require('node:crypto')
 const { types } = require('node:util')
 const { spawn, execFileSync } = require('node:child_process')
 const { MEMORY_FLAGS, SETTLE } = require('../../../testHelpers/processMemory')
+const { splitHeap } = require('../../../testHelpers/heapSpaces')
 const { phaseCatalogue, foregroundCatalogue } = require('./resourceArtifact')
 
 const ROOT = path.resolve(__dirname, '../../..')
@@ -208,6 +209,7 @@ const scalarPoint = (reading) => {
       row.retained,
       row.engine?.code,
       row.engine?.bytecode,
+      row.engine?.scripts,
     ])
       requireFact(Number.isFinite(value) && value >= 0, 'nonfinite collection scalar')
     requireFact(
@@ -215,9 +217,11 @@ const scalarPoint = (reading) => {
       'collection order or observation mismatch'
     )
     requireFact(row.retained === row.heapUsed + row.external, 'raw retained mismatch')
+    const heap = splitHeap(row.spaces, row.heapUsed)
+    requireFact(heap.problem === null, `invalid memory reading: ${heap.problem}`)
     previousAt = row.at
     const { code, bytecode } = row.engine
-    return { ...row, code, bytecode, data: row.retained - code - bytecode }
+    return { ...row, code, bytecode, engineBytes: heap.engine, data: heap.object + row.external }
   })
   const last = rows.at(-1)
   for (const key of ['at', 'rss', 'heapUsed', 'external', 'arrayBuffers', 'retained'])

@@ -16,16 +16,22 @@
  * P       = max over marks of max(high water, current RSS covered by the mark), every recorded
  *           current reading (native submission and settlement included) and the sampled peak
  * Epeak   = the same maximum over the external bytes
- * data(x) = heapUsed + external - (V8 bytecode + compiled code), at the final settle checkpoint
+ * data(x) = used bytes of V8's object spaces + external, at the final settle checkpoint
  * RSS     delta P - B <= 64 MiB,  P <= 160 MiB,  external delta Epeak - Eref <= 64 MiB
  * control C1 and C0 settled readings within 2 MiB RSS and 256 KiB data; setup peak <= 96 MiB
  * closed  data(closed) - data(M) <= 256 KiB; below -256 KiB is recorded as a fact
  * warm-up one full throwaway pass of the same kind and arm runs before M; M0 is its reading at the
  *         M position, and data(M) - data(M0) <= 1 MiB
+ * source  bytecode + external script source never rises more than 1 KiB above the control's first
+ *         lifecycle (C0, the readings between, C1) or the warm-up's end (end, M, actives, closed)
+ * code    engine spaces (code, trusted, read-only) grow at most 2 MiB over either of those windows
  * ```
  *
- * Only the control, closed and first-use gates use `data`; the RSS, external, peak and active
- * retained gates read the raw bytes. A record that declares a seed is a control, never acceptance.
+ * Every checkpoint carries the used size of every heap space. A space the shared table does not
+ * classify, or spaces that do not add up to `heapUsed`, make the record fail: there is no fallback
+ * formula. Only the control, closed and first-use gates use `data`; the RSS, external, peak and
+ * active retained gates read the raw bytes. A record that declares a seed is a control, never
+ * acceptance.
  *
  * Usage: node scripts/e2e/telemetry/resourceArtifact.js <directory> --tree <hash> --node <version>
  */
@@ -40,11 +46,13 @@ const {
   CONTROL_SETTLE_ROUNDS,
   collectionsSettled,
   dataBytes,
+  sourceBytes,
   peakReadingDecreases,
 } = require('../../../testHelpers/processMemory')
+const { splitHeap } = require('../../../testHelpers/heapSpaces')
 
 /** The version of the recorded shape; an older artifact is not evidence for the current gate. */
-const SCHEMA = 6
+const SCHEMA = 7
 
 const KINDS = Object.freeze(['producer', 'consumer', 'admin', 'shareConsumer'])
 const ARMS = Object.freeze(['public', 'collector'])
@@ -68,6 +76,8 @@ const LIMITS = Object.freeze({
   gcPauseMs: 100,
   minCollections: 2,
   acceptedPushes: 3,
+  sourceGrowth: 1024,
+  engineWindow: 2097152,
 })
 
 /** What a host may look like at the start of a run before its numbers stop meaning anything. */
@@ -341,19 +351,20 @@ const phaseCatalogue = (arm, zstdSupported) => {
  * @param {string} kind public client kind
  * @param {number} lifecycles how many times the client is opened and works
  * @returns {{lifecycles:number, opsPerLifecycle:number, recordBytes:number,
- *   ops:Array<{lifecycle:number, op:string, bytes:number, ok:boolean}>}} the fixed foreground
- *   catalogue, with the outcome every operation must have
+ *   ops:{op:string, lifecycles:number, count:number, bytes:number}}} the fixed foreground
+ *   catalogue, with the counts every client must report once it has run (each operation must
+ *   succeed for it to be counted)
  */
 const foregroundCatalogue = (kind, lifecycles) => ({
   lifecycles,
   opsPerLifecycle: OPS_PER_LIFECYCLE,
   recordBytes: RECORD_BYTES,
-  ops: Array.from({ length: lifecycles * OPS_PER_LIFECYCLE }, (_, index) => ({
-    lifecycle: Math.floor(index / OPS_PER_LIFECYCLE),
+  ops: {
     op: OPERATION[kind],
-    bytes: RECORD_BYTES,
-    ok: true,
-  })),
+    lifecycles,
+    count: lifecycles * OPS_PER_LIFECYCLE,
+    bytes: lifecycles * OPS_PER_LIFECYCLE * RECORD_BYTES,
+  },
 })
 
 /**
@@ -382,6 +393,60 @@ const noiseOf = (context) => {
   if (context.psi && context.psi.memorySomeAvg10 > NOISE.memoryPressureAvg10)
     noisy.push('memory pressure was high')
   return noisy
+}
+
+/**
+ * @param {object} readings an arm's structurally valid readings
+ * @param {'public'|'collector'} arm which arm
+ * @returns {Array<{name: string, points: object[]}>} the final checkpoints of the control (C0,
+ *   one per lifecycle in between, C1) and of the measured pass from the warm-up's end (end, M,
+ *   actives, closed), each series in order
+ */
+const codeWindows = (readings, arm) => {
+  const last = (reading) => reading.gc.checkpoints.at(-1)
+  const { c0, between, c1, warmup, matched, actives, closed } = readings
+  return [
+    { name: 'control', points: [c0, ...between, c1].map(last) },
+    {
+      name: arm === 'public' ? 'enabled' : 'collector',
+      points: [warmup.end, matched, ...actives, closed].map(last),
+    },
+  ]
+}
+
+/**
+ * @param {object[]} points settled checkpoints in order, the first being the baseline
+ * @returns {{readings: number, sourceGrowth: number, engineGrowth: number, engineSlope: number}}
+ *   the largest rise of bytecode plus external script source above the baseline (only increases
+ *   count), the engine-space growth from first to last, and that growth per step, which in the
+ *   control is one lifecycle
+ */
+const codeWindow = (points) => {
+  const engine = (point) => splitHeap(point.spaces, point.heapUsed).engine
+  const base = sourceBytes(points[0])
+  const engineGrowth = engine(points.at(-1)) - engine(points[0])
+  return {
+    readings: points.length,
+    sourceGrowth: Math.max(0, ...points.map((point) => sourceBytes(point) - base)),
+    engineGrowth,
+    engineSlope: engineGrowth / (points.length - 1),
+  }
+}
+
+/**
+ * @param {object} record one recorded arm
+ * @returns {Array<object>|null} its code windows for the report, or null when its readings do not
+ *   carry valid ones; never a verdict
+ */
+const codeReport = (record) => {
+  try {
+    const windows = codeWindows(record.readings, record.arm)
+    if (windows.some(({ points }) => points.some((p) => splitHeap(p.spaces, p.heapUsed).problem)))
+      return null
+    return windows.map(({ name, points }) => ({ name, ...codeWindow(points) }))
+  } catch {
+    return null
+  }
 }
 
 /** Judges one recorded memory arm by recomputing every fact, difference and ceiling from it. */
@@ -489,6 +554,7 @@ class MemoryArmJudge {
     const peaks = this.peaks()
     const admitted = this.control(peaks)
     this.limits(peaks, admitted)
+    this.code()
     this.native()
     if (this.record.arm === 'public') this.publicFacts()
     else this.collectorFacts()
@@ -548,9 +614,12 @@ class MemoryArmJudge {
         point.at - point.admittedAt < LIMITS.gcPauseMs ||
         !count(point.observed) ||
         !count(point.engine?.bytecode) ||
-        !count(point.engine?.code)
+        !count(point.engine?.code) ||
+        !count(point.engine?.scripts)
       )
         this.fail(`${name} collection checkpoint facts are incomplete`)
+      const { problem } = splitHeap(point.spaces, point.heapUsed)
+      if (problem) this.fail(`${name} is an invalid memory reading: ${problem}`)
       if (point.observed < LIMITS.minCollections) this.wait(`${name} collections were not observed`)
       if (index > 0 && index < points.length - 1 && collectionsSettled(points[index - 1], point))
         this.fail(`${name} collection continued after convergence`)
@@ -614,8 +683,12 @@ class MemoryArmJudge {
       ['loaded', r.loaded],
     ])
       this.checkReading(name, reading, false)
+    const between = Array.isArray(r.between) ? r.between : []
+    if (!Array.isArray(r.between) || r.between.length !== manifest.foreground?.lifecycles - 2)
+      this.fail('control readings are not one per lifecycle')
     const settled = [
       ['c0', r.c0],
+      ...between.map((reading, i) => [`control lifecycle ${i + 2}`, reading]),
       ['c1', r.c1],
       ['released', r.released],
       ['warm-up matched', r.warmup.m0],
@@ -698,6 +771,7 @@ class MemoryArmJudge {
       : []
     const checkpoints = [
       r.c0,
+      ...r.between,
       r.c1,
       r.released,
       r.warmup.m0,
@@ -711,6 +785,7 @@ class MemoryArmJudge {
       r.startup,
       r.loaded,
       r.c0,
+      ...r.between,
       r.c1,
       r.released,
       r.warmup.m0,
@@ -820,6 +895,7 @@ class MemoryArmJudge {
       ['startup', r.startup],
       ['loaded', r.loaded],
       ['control:c0', r.c0],
+      ...r.between.map((reading) => ['control:c1', reading]),
       ['control:c1', r.c1],
       ['control:released', r.released],
       ['warmup:matched', r.warmup.m0],
@@ -866,8 +942,8 @@ class MemoryArmJudge {
   /**
    * Judges the incremental RSS and external gates against the admitted control, the absolute
    * backstop, the active retained gate on raw bytes, and the first-use and closed transient gates
-   * on data bytes (heap plus external without V8 code) against the matched baseline. Closed data
-   * below the matched baseline by more than the transient ceiling is recorded without blocking a pass.
+   * on data bytes (object spaces plus external) against the matched baseline. Closed data below
+   * the matched baseline by more than the transient ceiling is recorded without blocking a pass.
    * @param {object|null} peaks what `peaks` returned @param {boolean} admitted the control verdict
    * @returns {void}
    */
@@ -895,6 +971,23 @@ class MemoryArmJudge {
         closed: dataBytes(r.closed),
         delta: closed,
       }
+  }
+
+  /**
+   * Guards what the data gates leave out. Bytecode and external script source grow only when new
+   * source is compiled, so per-instance compilation fails here even though it is not data; compiled
+   * code and its metadata may grow while functions tier up, but only up to the window cap.
+   * @returns {void} records `code` facts only when a guard fails
+   */
+  code() {
+    for (const { name, points } of codeWindows(this.readings, this.record.arm)) {
+      const window = codeWindow(points)
+      const source = window.sourceGrowth > LIMITS.sourceGrowth
+      const engine = window.engineGrowth > LIMITS.engineWindow
+      if (source) this.fail(`${name} bytecode grew after its first lifecycle`)
+      if (engine) this.fail(`${name} compiled code grew more than 2 MiB`)
+      if (source || engine) (this.facts.code ??= {})[name] = window
+    }
   }
 
   /**
@@ -1112,13 +1205,14 @@ const judgeMemoryArm = (record) => new MemoryArmJudge(record).evaluate()
  * @param {string} directory holds `resources-<arm>-<kind>.json`, one file per arm and kind
  * @param {{ tree: string, node: string }} expected the tree and Node this run belongs to
  * @returns {{ ok: boolean, results: Array<{ arm: string, kind: string, verdict: string,
- *   problems: string[] }> }} one result per expected arm and kind; `ok` only when all pass. The
- *   child must also have run on the Node the artifact is stamped for. Two
+ *   problems: string[] }>, code: object[] }} one result per expected arm and kind; `ok` only when
+ *   all pass. The child must also have run on the Node the artifact is stamped for. Two
  *   artifacts that claim the same child identity fail both, so one child's control cannot serve
- *   another arm.
+ *   another arm. `code` reports, never judges, each readable arm's code windows (`codeWindow`).
  */
 const validateResourceArtifacts = (directory, { tree, node }) => {
   const results = []
+  const code = []
   const children = new Map()
   for (const arm of ARMS)
     for (const kind of KINDS) {
@@ -1131,6 +1225,8 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           const stamped =
             record.stamp?.tree === tree && record.stamp?.node === node && childNode === node
           verdict = judgeMemoryArm(record)
+          const windows = codeReport(record)
+          if (windows) code.push({ arm, kind, windows })
           const child = record.readings?.manifest?.childId
           if (typeof child === 'string' && child.length > 0)
             children.set(child, [...(children.get(child) ?? []), results.length])
@@ -1161,7 +1257,7 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           verdict: 'fail',
           problems: ['artifact shares a child identity with another', ...results[index].problems],
         }
-  return { ok: results.every((result) => result.verdict === 'pass'), results }
+  return { ok: results.every((result) => result.verdict === 'pass'), results, code }
 }
 
 /**

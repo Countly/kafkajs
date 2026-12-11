@@ -12,6 +12,7 @@
  */
 const fs = require('node:fs')
 const { FixedJournal } = require('./fixedJournal')
+const { readSpaces, splitHeap } = require('./heapSpaces')
 const os = require('node:os')
 const v8 = require('node:v8')
 const { performance, PerformanceObserver } = require('node:perf_hooks')
@@ -19,13 +20,15 @@ const { performance, PerformanceObserver } = require('node:perf_hooks')
 const KIB = 1024
 
 /**
- * Pin both semi-space sizes to 1 MiB and request eager bytecode and feedback allocation.
- * Execution can still grow compiled code and metadata; these flags do not establish retained stability.
+ * Pin both semi-space sizes to 1 MiB, request eager bytecode and feedback allocation, and keep
+ * bytecode from being flushed, so bytecode only grows when new source is compiled. Execution can
+ * still grow compiled code and metadata; these flags do not establish retained stability.
  */
 const MEMORY_FLAGS = Object.freeze([
   '--expose-gc',
   '--no-lazy',
   '--no-lazy-feedback-allocation',
+  '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
 ])
@@ -47,18 +50,28 @@ const collectionsSettled = (before, after) =>
   )
 
 /**
- * The quantity the closed-ceiling, first-use and control-stability gates judge: the bytes the
- * heap and external memory hold, without what V8 spends on bytecode and compiled code. It is read
- * from the final checkpoint of a settled reading, so it is the same moment as `retained`. It never
- * feeds the RSS, external or peak gates.
- * @param {{heapUsed: number, external: number, gc: {checkpoints: Array<{engine: {bytecode: number,
- *   code: number}}>}}} reading a settled reading with its collection checkpoints
- * @returns {number} `heapUsed + external - (bytecode + code)` at the final checkpoint
+ * The quantity the closed-ceiling, first-use and control-stability gates judge: the used bytes of
+ * V8's object spaces plus external memory, so compiled code and its metadata never count as data.
+ * It is read from the final checkpoint of a settled reading, the same moment as `retained`. It
+ * never feeds the RSS, external or peak gates.
+ * @param {{gc: {checkpoints: Array<{heapUsed: number, external: number,
+ *   spaces: Record<string, number>}>}}} reading a settled reading with its collection checkpoints
+ * @returns {number} object-space bytes plus `external` at the final checkpoint
+ * @throws {Error} when that checkpoint's spaces are invalid (see `splitHeap`); there is no fallback
  */
 const dataBytes = (reading) => {
-  const { bytecode, code } = reading.gc.checkpoints.at(-1).engine
-  return reading.heapUsed + reading.external - (bytecode + code)
+  const point = reading.gc.checkpoints.at(-1)
+  const { object, problem } = splitHeap(point.spaces, point.heapUsed)
+  if (problem) throw new Error(`Invalid memory reading: ${problem}`)
+  return object + point.external
 }
+
+/**
+ * @param {{engine: {bytecode: number, scripts: number}}} point one settled checkpoint
+ * @returns {number} bytecode and external script source bytes, which grow only when new source is
+ *   compiled (bytecode is never flushed under `MEMORY_FLAGS`)
+ */
+const sourceBytes = (point) => point.engine.bytecode + point.engine.scripts
 
 /**
  * Records adjacent decreases of valid peak counters without changing the readings. A rebound
@@ -183,6 +196,7 @@ class ProcessMemory {
    * @param {(ms: number) => Promise<void>} [sources.sleep] the pause between collections
    * @param {() => Promise<void>} [sources.settleTurn] one turn after the second collection, in
    *   which the engine's collection callbacks run; a settled reading waits for two
+   * @param {() => Record<string, number>} [sources.spaces] used bytes of every heap space
    * @returns {ProcessMemory} an observer with no marks yet
    */
   constructor({
@@ -194,8 +208,9 @@ class ProcessMemory {
     modules = () => Object.keys(require.cache),
     sleep = pause,
     settleTurn = turn,
+    spaces = readSpaces,
   } = {}) {
-    Object.assign(this, { read, gc, usage, maxRss, now, modules, sleep, settleTurn })
+    Object.assign(this, { read, gc, usage, maxRss, now, modules, sleep, settleTurn, spaces })
     this.loadedModules = null
     this.source = selectPeakSource(read)
     this.marks = []
@@ -278,8 +293,8 @@ class ProcessMemory {
    * most six pairs by default, or twelve for resource control c0/c1. Every reading remains in the
    * evidence and contributes to peak coverage. The last reading is returned even when convergence
    * fails; no minimum or favourable endpoint is
-   * selected. Every checkpoint records the engine's bytecode and compiled-code sizes; only
-   * `dataBytes` subtracts them, and only for the gates that name it.
+   * selected. Every checkpoint records the used size of every heap space, read right after the
+   * memory reading, and the engine's bytecode, compiled-code and external script source sizes.
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
@@ -308,11 +323,17 @@ class ProcessMemory {
       if (observe) observe(round, 'after-turn-2')
       const code = v8.getHeapCodeStatistics()
       const reading = this.current()
+      const spaces = this.spaces()
       const checkpoint = {
         ...reading,
         admittedAt: started,
         observed: this.collections - observed,
-        engine: { bytecode: code.bytecode_and_metadata_size, code: code.code_and_metadata_size },
+        spaces,
+        engine: {
+          bytecode: code.bytecode_and_metadata_size,
+          code: code.code_and_metadata_size,
+          scripts: code.external_script_source_size,
+        },
       }
       const previous = checkpoints.at(-1)
       checkpoints.push(checkpoint)
@@ -677,6 +698,7 @@ module.exports = {
   CONTROL_SETTLE_ROUNDS,
   collectionsSettled,
   dataBytes,
+  sourceBytes,
   peakReadingDecreases,
   PEAK_SOURCE,
   SAMPLE_MS,
