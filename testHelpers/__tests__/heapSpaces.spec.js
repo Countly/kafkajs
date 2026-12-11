@@ -1,4 +1,12 @@
-const { READ_ATTEMPTS, readHeap, splitCheckpoint } = require('../heapSpaces')
+const {
+  READ_ATTEMPTS,
+  readHeap,
+  splitCheckpoint,
+  packRead,
+  unpackRead,
+  deltaRows,
+  sumRows,
+} = require('../heapSpaces')
 
 /**
  * A scripted engine: each attempt is five reads, `heapUsed`, spaces, `heapUsed`, spaces,
@@ -178,5 +186,64 @@ describe('readHeap', () => {
     const heap = await readHeap({ usage: () => process.memoryUsage() })
     expect(heap.problem).toBeNull()
     expect(heap.attempts).toBeLessThanOrEqual(READ_ATTEMPTS)
+  })
+})
+
+describe('packRead and unpackRead', () => {
+  const NAMES = Object.keys(SPACES)
+  const reading = (spaces) => ({
+    usage: { heapUsed: SUM, external: 4000000, rss: 1 },
+    heapUsedAfter: SUM + 1500,
+    statistics: Object.entries(spaces).map(([name, used]) => ({
+      space_name: name,
+      space_used_size: used,
+    })),
+  })
+
+  test('round-trips a reading into the checkpoint shape splitCheckpoint judges', () => {
+    const row = packRead(NAMES, reading(SPACES))
+    expect(row).toEqual([SUM, SUM + 1500, 4000000, 100000, 900000, 200000, 50000])
+    const point = unpackRead(NAMES, row)
+    expect(point).toEqual({
+      heapUsed: SUM,
+      heapUsedAfter: SUM + 1500,
+      external: 4000000,
+      spaces: SPACES,
+    })
+    expect(splitCheckpoint(point)).toEqual({ object: 1000000, engine: 250000, problem: null })
+  })
+
+  test('packs every space as -1 when the reading holds a space the names lack, so it is invalid', () => {
+    const row = packRead(NAMES, reading({ ...SPACES, mystery_space: 0 }))
+    expect(row.slice(3)).toEqual([-1, -1, -1, -1])
+    expect(splitCheckpoint(unpackRead(NAMES, row)).problem).toBe(
+      'heap space new_space size is not a count'
+    )
+  })
+
+  test('delta-encodes a series losslessly, the -1 of a missing space included', () => {
+    const rows = [
+      [SUM, SUM + 1500, 4000000, 100000, 900000],
+      [SUM + 4096, SUM + 4096, 4000000, 100000, 904096],
+      [SUM, SUM, 3999000, -1, 900000],
+    ]
+    const encoded = deltaRows(rows)
+    expect(encoded).toEqual([
+      rows[0],
+      [4096, 2596, 0, 0, 4096],
+      [-4096, -4096, -1000, -100001, -4096],
+    ])
+    expect(sumRows(encoded)).toEqual(rows)
+    expect(rows[1]).toEqual([SUM + 4096, SUM + 4096, 4000000, 100000, 904096])
+    expect(sumRows([])).toEqual([])
+  })
+
+  test('packs a named space the reading lacks as -1, so it is invalid', () => {
+    const { trusted_space: _, ...fewer } = SPACES
+    const row = packRead(NAMES, reading(fewer))
+    expect(row.slice(3)).toEqual([100000, 900000, 200000, -1])
+    expect(splitCheckpoint(unpackRead(NAMES, row)).problem).toBe(
+      'heap space trusted_space size is not a count'
+    )
   })
 })

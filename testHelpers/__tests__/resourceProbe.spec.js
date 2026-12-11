@@ -6,11 +6,13 @@ const vm = require('vm')
 const { createResourceProbe, compareSnapshots, ResourceRoles } = require('../resourceProbe')
 const { exposedGc } = require('../exposedGc')
 const { createFakeSocketFactory, socketCounts } = require('../fakeSocket')
-const { DEFAULT_THREADED_FLAGS } = require('../processMemory')
+const { DEFAULT_THREADED_FLAGS, TREND } = require('../processMemory')
+const { deltaRows, sumRows } = require('../heapSpaces')
 const {
   ARMS,
   KINDS,
   LIMITS,
+  MemoryArmJudge,
   MemoryOutput,
   REALISM,
   REGISTRY_PROBE,
@@ -700,6 +702,56 @@ describe('resource artifact validation', () => {
     }
   }
 
+  /** The space names of every fixture trend, in the order its rows carry them. */
+  const TREND_NAMES = ['new_space', 'old_space', ...Object.keys(ENGINE_SPACES)]
+
+  /**
+   * @param {number} data the read's data bytes (object spaces plus external)
+   * @param {{external?: number, young?: number}} [parts] external bytes, and how much of the data
+   *   sits in new space
+   * @returns {number[]} one packed trend read whose spaces add up to its `heapUsed`
+   */
+  const trendRow = (data, { external = 4e6, young = 0 } = {}) => {
+    const objects = data - external
+    const heapUsed = objects + 300
+    return [heapUsed, heapUsed, external, young, objects - young, 100, 200, 0]
+  }
+
+  /**
+   * @param {(lifecycle: number, read: number) => number} [dataOf] the data of each read
+   * @returns {object} a recorded trend of `TREND.lifecycles` points after the closed reading
+   */
+  const trendOf = (dataOf = () => 30e6) => ({
+    names: TREND_NAMES,
+    points: Array.from({ length: TREND.lifecycles }, (_, lifecycle) => ({
+      at: 7100 + lifecycle * 10,
+      bytecode: 100,
+      scripts: 50,
+      reads: Array.from({ length: TREND.reads }, (_, read) => trendRow(dataOf(lifecycle, read))),
+    })),
+  })
+
+  /**
+   * Re-encodes a trend's reads across the whole series with `encode`, keeping each point's count.
+   * @param {object} trend a fixture trend @param {(rows: number[][]) => number[][]} encode
+   * @returns {object} a copy whose points carry the encoded rows
+   */
+  const reencoded = (trend, encode) => {
+    const series = encode(trend.points.flatMap((point) => point.reads))
+    let next = 0
+    return {
+      ...trend,
+      points: trend.points.map((point) => ({
+        ...point,
+        reads: point.reads.map(() => series[next++]),
+      })),
+    }
+  }
+  /** @param {object} trend absolute reads @returns {object} reads as `runTrend` records them */
+  const encoded = (trend) => reencoded(trend, deltaRows)
+  /** @param {object} trend recorded reads @returns {object} absolute reads, for a test to change */
+  const decoded = (trend) => reencoded(trend, sumRows)
+
   /** The high water, covered current RSS (MiB) and covered external bytes at each phase. */
   const PEAKS = {
     startup: [41, 41, 1e6],
@@ -875,6 +927,7 @@ describe('resource artifact validation', () => {
           { phase: 'held', ...settled(6000, 85 * MIB, 6e6, 31.5e6), ...registry },
         ],
         closed: { ...settled(7000, 76 * MIB, 4e6, 30.1e6), ...registry },
+        trend: encoded(trendOf()),
         marks: phases.map(mark),
         samples: {
           count: 20,
@@ -913,7 +966,7 @@ describe('resource artifact validation', () => {
               decoded: [{ codec: 'gzip', format: true, rawBytes: 350000, transmittedBytes: 4000 }],
               reopens: [{ codec: 'gzip', events: witnessed(4500, 'connect') }],
               disconnect,
-              registry: registryCatalogue(),
+              registry: registryFingerprint(registryCatalogue(), UUID),
               uuid: UUID,
               uuidHeld: UUID,
               descriptors: 128,
@@ -954,7 +1007,12 @@ describe('resource artifact validation', () => {
         reading.gc.checkpoints.map((point) => [point, JSON.stringify(point.spaces)])
       )
     )
+    // Tests change a trend's absolute reads; the judge reads them delta-encoded, as recorded.
+    broken.readings.trend = decoded(broken.readings.trend)
     change(broken.readings, broken)
+    const { trend } = broken.readings
+    if (Array.isArray(trend?.points) && trend.points.every((point) => Array.isArray(point?.reads)))
+      broken.readings.trend = encoded(trend)
     // A scalar gate control changes the same final value in its otherwise unchanged GC history,
     // and its old space with it unless the change set the spaces itself.
     checkpoints.forEach((reading, index) => {
@@ -1934,62 +1992,146 @@ describe('resource artifact validation', () => {
     })
   })
 
-  describe('recorded retained growth', () => {
-    test.each([
-      ['producer', 785472, 969696, 131072],
-      ['consumer', 732000, 1343984, 130560],
-      ['admin', 477456, 759880, 131072],
-      ['shareConsumer', 820760, 1025512, 131072],
-    ])(
-      'preserves the public %s failure even with an unstable disabled control',
-      (kind, controlHeap, heap, backing) => {
-        const result = judged(
-          'public',
-          (r) => {
-            r.c1.heapUsed = r.c0.heapUsed + controlHeap
-            r.c1.retained = r.c1.heapUsed + r.c1.external
-            r.closed.heapUsed = r.matched.heapUsed + heap
-            r.closed.external = r.matched.external + backing
-            r.closed.arrayBuffers = r.matched.arrayBuffers + backing
-            r.closed.retained = r.closed.heapUsed + r.closed.external
-            markOf(r, 'enabled:closed').coveredExternal = r.closed.external
+  describe('the data trend', () => {
+    const TREND_CEILING = 'data grows across lifecycles above the trend ceiling'
+    const INCOMPLETE = 'trend lifecycles are incomplete'
+    const PASS = { verdict: 'pass', problems: [] }
+    /** A trend that grows by `slope` bytes per lifecycle. */
+    const linear = (slope) => trendOf((lifecycle) => 30e6 + lifecycle * slope)
+
+    test.each(ARMS)(
+      'passes a %s trend at the ceiling and fails one byte per lifecycle above it',
+      (arm) => {
+        expect(judged(arm, (r) => (r.trend = linear(LIMITS.trendSlope)))).toEqual(PASS)
+        expect(judged(arm, (r) => (r.trend = linear(LIMITS.trendSlope + 1)))).toEqual({
+          verdict: 'fail',
+          problems: [TREND_CEILING],
+          facts: {
+            trend: { slope: LIMITS.trendSlope + 1, ceiling: LIMITS.trendSlope, sourceGrowth: 0 },
           },
-          kind
-        )
-        expect(result.verdict).toBe('fail')
-        expect(result.problems).toContain('closed transient data bytes exceed 256 KiB')
-        expect(result.problems).toContain('control data bytes are unstable')
+        })
+      }
+    )
+
+    test.each(KINDS)(
+      'judges the public %s on its trend, whatever the two-point control and closed figures say',
+      (kind) => {
+        const twoPoint = (r) => {
+          r.c1.retained = r.c0.retained + MIB
+          r.c1.heapUsed = r.c1.retained - r.c1.external
+          r.closed.retained = r.matched.retained + MIB
+          r.closed.heapUsed = r.closed.retained - r.closed.external
+        }
+        expect(judged('public', twoPoint, kind)).toEqual(PASS)
+        const growing = judged('public', (r) => (r.trend = linear(2 * LIMITS.trendSlope)), kind)
+        expect(growing.problems).toEqual([TREND_CEILING])
+      }
+    )
+
+    test('takes the median of each point, so one torn read per point moves nothing', () => {
+      const torn = trendOf(
+        (lifecycle, read) => 30e6 + (read === lifecycle % 3 ? lifecycle * MIB : 0)
+      )
+      expect(judged('public', (r) => (r.trend = torn))).toEqual(PASS)
+    })
+
+    test('takes the Theil–Sen slope, so a few outlying points move nothing', () => {
+      const outliers = trendOf((lifecycle) => (lifecycle % 8 === 3 ? 30e6 + MIB : 30e6))
+      expect(judged('public', (r) => (r.trend = outliers))).toEqual(PASS)
+    })
+
+    test('counts data kept in new space at the read', () => {
+      const young = trendOf()
+      young.points.forEach((point, lifecycle) => {
+        const bytes = lifecycle * (LIMITS.trendSlope + 1)
+        point.reads = point.reads.map(() => trendRow(30e6 + bytes, { young: bytes }))
+      })
+      expect(judged('public', (r) => (r.trend = young)).problems).toEqual([TREND_CEILING])
+    })
+
+    test('counts external memory as data', () => {
+      const growing = trendOf()
+      growing.points.forEach((point, lifecycle) => {
+        const external = 4e6 + lifecycle * (LIMITS.trendSlope + 1)
+        point.reads = point.reads.map(() => trendRow(26e6 + external, { external }))
+      })
+      expect(judged('collector', (r) => (r.trend = growing)).problems).toEqual([TREND_CEILING])
+    })
+
+    test('never counts compiled code in the trend as data', () => {
+      const compiled = trendOf()
+      compiled.points.forEach((point, lifecycle) => {
+        for (const row of point.reads) {
+          row[0] += lifecycle * MIB
+          row[1] += lifecycle * MIB
+          row[TREND_NAMES.indexOf('code_space') + 3] += lifecycle * MIB
+        }
+      })
+      expect(judged('public', (r) => (r.trend = compiled))).toEqual(PASS)
+    })
+
+    test.each(ARMS)(
+      'fails %s trend bytecode that rises more than 1 KiB above the first point',
+      (arm) => {
+        const compile = (bytes) => (r) => (r.trend.points.at(-1).scripts += bytes)
+        expect(judged(arm, compile(LIMITS.sourceGrowth))).toEqual(PASS)
+        expect(judged(arm, compile(LIMITS.sourceGrowth + 1))).toEqual({
+          verdict: 'fail',
+          problems: ['trend bytecode grew after its first lifecycle'],
+          facts: { trend: { slope: 0, ceiling: LIMITS.trendSlope, sourceGrowth: 1025 } },
+        })
       }
     )
 
     test.each([
-      ['producer', 793544, 0, 300536, 65536],
-      ['consumer', 734896, 0, 287296, 65536],
-      ['admin', 479832, 0, 298128, 65536],
-      ['shareConsumer', 824976, 4608, 283392, 131072],
-    ])(
-      'preserves the collector %s failure even with an unstable disabled control',
-      (kind, controlHeap, controlExternal, heap, backing) => {
-        const result = judged(
-          'collector',
-          (r) => {
-            r.c1.heapUsed = r.c0.heapUsed + controlHeap
-            r.c1.external = r.c0.external + controlExternal
-            r.c1.retained = r.c1.heapUsed + r.c1.external
-            markOf(r, 'control:c1').coveredExternal = r.c1.external
-            r.closed.heapUsed = r.matched.heapUsed + heap
-            r.closed.external = r.matched.external + backing
-            r.closed.arrayBuffers = r.matched.arrayBuffers + backing
-            r.closed.retained = r.closed.heapUsed + r.closed.external
-            markOf(r, 'collector:closed').coveredExternal = r.closed.external
-          },
-          kind
-        )
-        expect(result.verdict).toBe('fail')
-        expect(result.problems).toContain('closed transient data bytes exceed 256 KiB')
-        expect(result.problems).toContain('control data bytes are unstable')
-      }
-    )
+      ['no trend', (r) => delete r.trend, INCOMPLETE],
+      ['one lifecycle short', (r) => r.trend.points.pop(), INCOMPLETE],
+      ['a point with two reads', (r) => r.trend.points[4].reads.pop(), INCOMPLETE],
+      ['a read one space short', (r) => r.trend.points[4].reads[1].pop(), INCOMPLETE],
+      ['a fractional value', (r) => (r.trend.points[4].reads[1][4] += 0.5), INCOMPLETE],
+      ['no space names', (r) => delete r.trend.names, INCOMPLETE],
+      ['a point without its bytecode', (r) => delete r.trend.points[4].bytecode, INCOMPLETE],
+      [
+        'a point taken before the closed reading',
+        (r) => (r.trend.points[0].at = r.closed.at - 1),
+        'trend readings are out of order',
+      ],
+      [
+        'points out of order',
+        (r) => (r.trend.points[5].at = r.trend.points[4].at - 1),
+        'trend readings are out of order',
+      ],
+      [
+        'a space the table does not classify',
+        (r) => (r.trend.names[0] = 'mystery_space'),
+        'trend lifecycle 1 is an invalid memory reading: unknown heap space mystery_space',
+      ],
+      [
+        'a space the names do not list',
+        (r) => (r.trend.points[6].reads[2][3] = -1),
+        'trend lifecycle 7 is an invalid memory reading: heap space new_space size is not a count',
+      ],
+      [
+        'spaces that do not add up to heapUsed',
+        (r) => (r.trend.points[2].reads[0][4] += 16385),
+        'trend lifecycle 3 is an invalid memory reading: heap spaces sum to 26016685, heapUsed is 26000300 before and 26000300 after',
+      ],
+      [
+        'negative external memory',
+        (r) => (r.trend.points[5].reads[0][2] = -1),
+        'trend lifecycle 6 is an invalid memory reading: external memory is not a count',
+      ],
+      [
+        'a torn read',
+        (r) =>
+          (r.trend.points[9].problem = 'heap space old_space moved from 1 to 2 across the reading'),
+        'trend lifecycle 10 is an invalid memory reading: heap space old_space moved from 1 to 2 across the reading',
+      ],
+    ])('fails %s', (_name, change, problem) => {
+      const result = judged('collector', change)
+      expect(result.verdict).toBe('fail')
+      expect(result.problems).toContain(problem)
+    })
   })
 
   describe('data bytes, the warm-up and the seeded controls', () => {
@@ -2014,44 +2156,21 @@ describe('resource artifact validation', () => {
       grow(r.closed, r.matched, 100000)
     }
     const PASS = { verdict: 'pass', problems: [] }
-    const CLOSED = 'closed transient data bytes exceed 256 KiB'
-    const UNSTABLE = 'control data bytes are unstable'
+    const TREND_CEILING = 'data grows across lifecycles above the trend ceiling'
     const FIRST_USE = 'warm-up first-use data bytes exceed 1 MiB'
+    /** Makes the trend grow by one byte per lifecycle more than its ceiling. */
+    const leak = (r) => {
+      r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
+    }
 
-    test('judges the closed ceiling on heap plus external without V8 code, to the byte', () => {
-      expect(
-        judged('public', (r) => grow(r.closed, r.matched, LIMITS.closedTransient, 150000))
-      ).toEqual(PASS)
-      expect(
-        judged('public', (r) => grow(r.closed, r.matched, LIMITS.closedTransient + 1, 150000))
-      ).toEqual({ verdict: 'fail', problems: [CLOSED] })
-    })
-
-    test('records closed data more than 256 KiB below the matched baseline without blocking a pass', () => {
-      expect(judged('public', (r) => grow(r.closed, r.matched, -LIMITS.closedTransient))).toEqual(
-        PASS
-      )
-      expect(
-        judged('public', (r) => grow(r.closed, r.matched, -LIMITS.closedTransient - 1))
-      ).toEqual({
-        ...PASS,
-        facts: { closedDataDecrease: { matched: 29999700, closed: 29737555, delta: -262145 } },
-      })
-    })
-
-    test('records closed data decreases recomputed from the heap spaces', () => {
-      const result = judged('public', (r) => {
-        const point = r.closed.gc.checkpoints.at(-1)
-        point.spaces = {
-          ...point.spaces,
-          old_space: point.spaces.old_space - MIB,
-          code_space: point.spaces.code_space + MIB,
-        }
-      })
-      expect(result).toEqual({
-        ...PASS,
-        facts: { closedDataDecrease: { matched: 29999700, closed: 29051124, delta: -948576 } },
-      })
+    test('reports the two-point closed figure, both ways, and never judges it', () => {
+      for (const bytes of [MIB, -MIB]) {
+        const broken = record('public')
+        grow(broken.readings.closed, broken.readings.matched, bytes)
+        const judge = new MemoryArmJudge(broken)
+        expect(judge.evaluate()).toEqual(PASS)
+        expect(judge.measured.final.closed).toBe(bytes)
+      }
     })
 
     test('never counts bytecode or compiled-code statistics as data', () => {
@@ -2134,20 +2253,19 @@ describe('resource artifact validation', () => {
     })
 
     test('moves compiled code only through the code bytes and a 1 MiB array through the data bytes', () => {
-      expect(judged('public', (r) => grow(r.closed, r.matched, 0, MIB))).toEqual(PASS)
-      expect(judged('public', (r) => grow(r.closed, r.matched, MIB, 0))).toEqual({
-        verdict: 'fail',
-        problems: [CLOSED],
-      })
+      const moved = (data, code) => {
+        const broken = record('public')
+        grow(broken.readings.closed, broken.readings.matched, data, code)
+        const judge = new MemoryArmJudge(broken)
+        judge.evaluate()
+        return judge.measured.final.closed
+      }
+      expect(moved(0, MIB)).toBe(0)
+      expect(moved(MIB, 0)).toBe(MIB)
     })
 
-    test('judges control stability on data bytes, so control compilation is not instability', () => {
-      expect(judged('public', (r) => grow(r.c1, r.c0, LIMITS.controlRetained, 200000))).toEqual(
-        PASS
-      )
-      expect(judged('public', (r) => grow(r.c1, r.c0, LIMITS.controlRetained + 1, 200000))).toEqual(
-        { verdict: 'inconclusive', problems: [UNSTABLE] }
-      )
+    test('admits a control whose data moves, since only the trend judges retention', () => {
+      expect(judged('public', (r) => grow(r.c1, r.c0, 4 * MIB, 200000))).toEqual(PASS)
     })
 
     test('bounds the first-use step from M0 to M at 1 MiB of data bytes, to the byte', () => {
@@ -2159,12 +2277,12 @@ describe('resource artifact validation', () => {
       })
     })
 
-    test('keeps the first-use failure when the closed ceiling also fails', () => {
+    test('keeps the first-use failure when the trend also fails', () => {
       const result = judged('public', (r) => {
         moveMatched(r, MIB + 1)
-        grow(r.closed, r.matched, LIMITS.closedTransient + 1)
+        leak(r)
       })
-      expect(result).toEqual({ verdict: 'fail', problems: [FIRST_USE, CLOSED] })
+      expect(result).toMatchObject({ verdict: 'fail', problems: [FIRST_USE, TREND_CEILING] })
     })
 
     test.each([
@@ -2226,16 +2344,16 @@ describe('resource artifact validation', () => {
     })
 
     test.each(ARMS)(
-      'reports the closed ceiling and seed rejection for a valid seeded %s record',
+      'reports the trend ceiling and seed rejection for a valid seeded %s record',
       (arm) => {
         expect(
           judged(arm, (r) => {
             r.manifest.seed = { mode: 'close', closeBytes: 131072, warmupBytes: 1048577 }
-            grow(r.closed, r.matched, LIMITS.closedTransient + 1)
+            leak(r)
           })
-        ).toEqual({
+        ).toMatchObject({
           verdict: 'fail',
-          problems: [CLOSED, 'seeded control is not acceptance evidence'],
+          problems: [TREND_CEILING, 'seeded control is not acceptance evidence'],
         })
       }
     )
@@ -2416,12 +2534,11 @@ describe('resource artifact validation', () => {
       expect(judged('public', (r) => delete markOf(r, 'control:c0').imports).verdict).toBe('fail')
       const result = judged('public', (r) => {
         markOf(r, 'enabled:gzip').imports = { count: 401, late: ['wire/pushTelemetryV0.js'] }
-        r.closed.heapUsed += LIMITS.closedTransient
-        r.closed.retained += LIMITS.closedTransient
+        r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
       })
       expect(result.verdict).toBe('fail')
       expect(result.problems).toEqual([
-        'closed transient data bytes exceed 256 KiB',
+        'data grows across lifecycles above the trend ceiling',
         'modules loaded after the disabled reference',
       ])
     })
@@ -2435,19 +2552,6 @@ describe('resource artifact validation', () => {
         (r, extra) => (r.c0.rss = r.c1.rss - extra),
         (r, extra) => (r.c1.rss = r.c0.rss - extra),
         'control RSS is unstable',
-      ],
-      [
-        'retained bytes',
-        LIMITS.controlRetained,
-        (r, extra) => {
-          r.c1.retained = r.c0.retained + extra
-          r.c1.heapUsed = r.c1.retained - r.c1.external
-        },
-        (r, extra) => {
-          r.c1.retained = r.c0.retained - extra
-          r.c1.heapUsed = r.c1.retained - r.c1.external
-        },
-        'control data bytes are unstable',
       ],
     ])(
       'admits a control whose %s differ by the bound in either direction and not by one more',
@@ -2594,15 +2698,6 @@ describe('resource artifact validation', () => {
         },
         'active retained bytes exceed the matched baseline by more than 8 MiB',
       ],
-      [
-        'closed transient bytes',
-        LIMITS.closedTransient,
-        (r, extra) => {
-          r.closed.retained = r.matched.retained + extra
-          r.closed.heapUsed = r.closed.retained - r.closed.external
-        },
-        'closed transient data bytes exceed 256 KiB',
-      ],
     ])('allows %s exactly at the bound and fails one more', (_name, bound, set, problem) => {
       expect(judged('public', (r) => set(r, bound))).toEqual({ verdict: 'pass', problems: [] })
       expect(judged('public', (r) => set(r, bound + 1))).toEqual({
@@ -2613,16 +2708,15 @@ describe('resource artifact validation', () => {
 
     test('keeps a retained violation as a failure on a noisy host and against an unstable control', () => {
       const result = judged('public', (r, whole) => {
-        r.closed.retained = r.matched.retained + LIMITS.closedTransient + 1
-        r.closed.heapUsed = r.closed.retained - r.closed.external
+        r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
         r.c0.rss = r.c1.rss - LIMITS.controlRss - 1
         whole.context.before.load = [4, 1, 1]
       })
 
-      expect(result).toEqual({
+      expect(result).toMatchObject({
         verdict: 'fail',
         problems: [
-          'closed transient data bytes exceed 256 KiB',
+          'data grows across lifecycles above the trend ceiling',
           'host load was high',
           'control RSS is unstable',
         ],
@@ -2888,14 +2982,25 @@ describe('resource artifact validation', () => {
       [
         'a same-count substitution of one registration',
         (r) => {
+          const entries = registryCatalogue()
           const metric = maximumDescriptor(5)
-          r.registry[5] = registryEntry({ ...metric, name: `y${metric.name.slice(1)}` })
+          entries[5] = registryEntry({ ...metric, name: `y${metric.name.slice(1)}` })
+          r.registry = registryFingerprint(entries, UUID)
         },
         'retained registry fingerprint differs from successful public registrations',
       ],
       [
         'a registration charged below its metadata',
-        (r) => (r.registry[0].charge -= 1),
+        (r) => {
+          const entries = registryCatalogue()
+          entries[0] = { ...entries[0], charge: entries[0].charge - 1 }
+          r.registry = registryFingerprint(entries, UUID)
+        },
+        'retained registry fingerprint differs from successful public registrations',
+      ],
+      [
+        'the full registration catalogue instead of its fingerprint',
+        (r) => (r.registry = registryCatalogue()),
         'retained registry fingerprint differs from successful public registrations',
       ],
       [

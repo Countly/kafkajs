@@ -162,6 +162,59 @@ const splitCheckpoint = (point) => {
   return problem ? { ...split, problem } : split
 }
 
+/**
+ * Packs one `readHeap` reading into a flat row, so a long series of readings stays small in a
+ * child's output: `[heapUsed, heapUsedAfter, external, ...used size of each named space]`. A space
+ * the names do not list, or a name the reading lacks, packs as -1, which `unpackRead` turns into an
+ * invalid reading; nothing is dropped silently.
+ * @param {string[]} names the space names of the series, in their fixed order
+ * @param {{usage: {heapUsed: number, external: number}, statistics: SpaceStatistics,
+ *   heapUsedAfter: number}} reading what `readHeap` returned
+ * @returns {number[]} the row
+ */
+const packRead = (names, { usage, statistics, heapUsedAfter }) => {
+  const used = usedBySpace(statistics)
+  const listed = Object.keys(used).every((name) => names.includes(name))
+  return [
+    usage.heapUsed,
+    heapUsedAfter,
+    usage.external,
+    ...names.map((name) => (listed && Number.isSafeInteger(used[name]) ? used[name] : -1)),
+  ]
+}
+
+/**
+ * @param {string[]} names the space names of the series
+ * @param {number[]} row what `packRead` returned
+ * @returns {{heapUsed: number, heapUsedAfter: number, external: number,
+ *   spaces: Record<string, number>}} the reading in the shape `splitHeap` and `splitCheckpoint` read
+ */
+const unpackRead = (names, row) => ({
+  heapUsed: row[0],
+  heapUsedAfter: row[1],
+  external: row[2],
+  spaces: Object.fromEntries(names.map((name, i) => [name, row[3 + i]])),
+})
+
+/**
+ * Delta-encodes a series of packed rows so a long series stays small in a child's output: the
+ * first row as it is, every later row minus the row before it. Lossless; `sumRows` undoes it.
+ * @param {number[][]} rows packed rows of equal width, in reading order
+ * @returns {number[][]} the encoded rows
+ */
+const deltaRows = (rows) =>
+  rows.map((row, i) => (i === 0 ? [...row] : row.map((value, j) => value - rows[i - 1][j])))
+
+/**
+ * @param {number[][]} rows what `deltaRows` returned
+ * @returns {number[][]} the original rows
+ */
+const sumRows = (rows) => {
+  const sums = []
+  for (const row of rows) sums.push(row.map((value, j) => value + (sums.at(-1)?.[j] ?? 0)))
+  return sums
+}
+
 module.exports = {
   SPACE_KINDS,
   SPACE_SUM_TOLERANCE,
@@ -171,4 +224,8 @@ module.exports = {
   readHeap,
   splitHeap,
   splitCheckpoint,
+  packRead,
+  unpackRead,
+  deltaRows,
+  sumRows,
 }

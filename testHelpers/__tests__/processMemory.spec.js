@@ -14,6 +14,7 @@ const {
   resourceFlags,
   selectPeakSource,
   sourceBytes,
+  TREND,
 } = require('../processMemory')
 const { SPACE_KINDS, splitHeap } = require('../heapSpaces')
 
@@ -287,6 +288,101 @@ describe('ProcessMemory', () => {
     expect(events.slice(0, 7)).toEqual(['gc', 'gc', 'gc', 'spaces', 'spaces', 'gc', 'spaces'])
   })
 
+  test('takes a trend point: a settle round, the seed hook, then three reads each after its own collection', async () => {
+    const events = []
+    const { memory } = meter({
+      gc: () => events.push('gc'),
+      sleep: async (ms) => events.push(`sleep ${ms}`),
+      settleTurn: async () => events.push('turn'),
+      usage: () => {
+        events.push('read')
+        return { rss: 100, heapUsed: 10, external: 7, arrayBuffers: 3 }
+      },
+      spaces: () => {
+        events.push('spaces')
+        return [{ space_name: 'old_space', space_used_size: 10 }]
+      },
+    })
+
+    const point = await memory.trendPoint(() => events.push('seed'))
+
+    const heapRead = ['gc', 'read', 'spaces', 'read', 'spaces', 'read']
+    expect(TREND).toEqual({ lifecycles: 40, reads: 3 })
+    expect(events).toEqual([
+      'gc',
+      'sleep 100',
+      'gc',
+      'turn',
+      'turn',
+      'seed',
+      ...heapRead,
+      'turn',
+      ...heapRead,
+      'turn',
+      ...heapRead,
+    ])
+    expect(point.reads).toHaveLength(3)
+    expect(point.reads.every((read) => read.problem === null)).toBe(true)
+    expect(point.engine).toEqual({ bytecode: expect.any(Number), scripts: expect.any(Number) })
+  })
+
+  test('refuses a trend point without a collection function or with the wrong flags', async () => {
+    await expect(meter({ gc: null }).memory.trendPoint()).rejects.toThrow(
+      'A trend point needs node --expose-gc'
+    )
+    const flagged = meter({ flags: ['--expose-gc'], execArgv: [] }).memory
+    await expect(flagged.trendPoint()).rejects.toThrow('Invalid memory reading')
+  })
+
+  test('runs the trend into reserved storage, packing every read and keeping each first problem', async () => {
+    const { runTrend } = require('../../src/telemetry/__tests__/fixtures/memoryForeground')
+    let heap = 1000
+    let torn = false
+    const { memory } = meter({
+      usage: () => ({ rss: 100, heapUsed: heap, external: 7, arrayBuffers: 3 }),
+      spaces: () => {
+        const old = { space_name: 'old_space', space_used_size: heap }
+        // A collection that never stops: every space read moves old space.
+        if (torn) heap++
+        return [old, { space_name: 'code_space', space_used_size: 0 }]
+      },
+    })
+    let cycles = 0
+    const roles = []
+    const trend = await runTrend({
+      memory,
+      roles: {
+        run: (role, work) => {
+          roles.push(role)
+          return work()
+        },
+      },
+      cycle: async () => {
+        cycles++
+        heap += 100
+        torn = cycles === 7
+      },
+    })
+
+    expect(cycles).toBe(TREND.lifecycles)
+    expect(roles).toEqual(Array(TREND.lifecycles).fill('fixture'))
+    expect(trend.names).toEqual(['old_space', 'code_space'])
+    expect(trend.points).toHaveLength(TREND.lifecycles)
+    const [first, second] = trend.points
+    expect(first.reads).toEqual([
+      [1100, 1100, 7, 1100, 0],
+      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0],
+    ])
+    expect(second.reads[0]).toEqual([100, 100, 0, 100, 0])
+    expect(trend.points.findIndex((point) => point.problem)).toBe(6)
+    expect(trend.points.filter((point) => point.problem)).toEqual([
+      expect.objectContaining({
+        problem: expect.stringMatching(/old_space moved .* across the reading/),
+      }),
+    ])
+  })
+
   test('keeps collecting past a delayed backing-store release and preserves every reading', async () => {
     let calls = 0
     const { memory } = meter({
@@ -445,7 +541,23 @@ describe('ProcessMemory', () => {
     await expect(memory.settled()).resolves.toMatchObject({ heapUsed: 10 })
   })
 
-  test('records every heap space, heapUsed read after them, the read attempts and the script source size at each checkpoint', async () => {
+  test('records the attempts of a checkpoint retried once, then exact', async () => {
+    let reads = 0
+    const { memory } = meter({
+      spaces: () => [
+        { space_name: 'old_space', space_used_size: 10 },
+        { space_name: 'code_space', space_used_size: reads++ === 1 ? 1 : 0 },
+      ],
+    })
+
+    const reading = await memory.settled()
+
+    expect(reading.gc.checkpoints[0].heapRead).toEqual({ attempts: 2, problem: null })
+    expect(reading.gc.checkpoints.at(-1)).not.toHaveProperty('heapRead')
+    expect(dataBytes(reading)).toBe(17)
+  })
+
+  test('records every heap space, heapUsed read after them and the script source size at each checkpoint, with no read record when the first attempt is exact', async () => {
     const spaces = { old_space: 8, code_space: 2 }
     let heapUsed = 10
     const { memory } = meter({
@@ -462,12 +574,8 @@ describe('ProcessMemory', () => {
     const point = (await memory.settled()).gc.checkpoints.at(-1)
 
     expect(point.spaces).toEqual(spaces)
-    expect(point).toMatchObject({
-      heapUsed: 8,
-      retained: 15,
-      heapUsedAfter: 7,
-      heapRead: { attempts: 1, problem: null },
-    })
+    expect(point).toMatchObject({ heapUsed: 8, retained: 15, heapUsedAfter: 7 })
+    expect(point).not.toHaveProperty('heapRead')
     expect(Number.isSafeInteger(point.engine.scripts)).toBe(true)
   })
 
