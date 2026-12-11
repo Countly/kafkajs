@@ -2852,7 +2852,7 @@ describe.each(['classic', 'consumer'])('commit edges on %s', (kind) => {
     try {
       await fixture.runner.autoCommitOffsetsIfNecessary()
       expect(fixture.stored[0]).toBe('5')
-      expect(due).toHaveBeenCalledWith({ guard: expect.any(Function) })
+      expect(due).toHaveBeenCalledWith({ auto: true, guard: expect.any(Function) })
       const [{ guard }] = due.mock.calls[0]
       expect(guard()).toBeNull()
       fixture.ownership.lose(cause, fixture.ownership.token())

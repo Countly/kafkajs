@@ -1777,6 +1777,7 @@ async function judge({ dir, matrix, config, mode, header, supervisor, journal, p
     rows: done,
     notJudged: NOT_JUDGED_ROWS,
     information: { ...informationOf(journal), heap: ctx.heap ?? null },
+    aborted: supervisor?.aborted || null,
     overall: has('FAIL')
       ? 'REJECTED'
       : has('INCONCLUSIVE') || mode !== 'acceptance'
@@ -1890,8 +1891,9 @@ function formatReport(report) {
     report.mode === 'acceptance'
       ? ''
       : ` (${report.mode} runs are diagnostic and are never ACCEPTED)`
+  const aborted = report.aborted ? `; the workload aborted: ${report.aborted}` : ''
   const lines = [
-    `CORE VERDICT: ${report.overall}${diagnostic}`,
+    `CORE VERDICT: ${report.overall}${diagnostic}${aborted}`,
     `run ${report.runId ?? '-'}  mode ${report.mode}  tree ${(report.treeSha ?? '-').slice(0, 12)}`,
     'This is a core checker verdict on K1 to K7 only; the items under NOT JUDGED are not judged here.',
     '',

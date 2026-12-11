@@ -27,6 +27,12 @@ const MIN_CONSUMER_ROUNDS = 4
 // partition that is still being fetched is delivered on again well inside this. A round that
 // stopped and restarted its fetcher would not be.
 const KEPT_DELIVERY_SPAN_MS = 3000
+// Inside one classic round, a stable member's kept partitions are written every 200 ms and fetched
+// with a 1000 ms wait, so a healthy member delivers on them at least every ~1.2 s. 2 s leaves
+// ~0.8 s for a commit or a slow broker answer and is below SLOW_ASSIGN_MS, so a round that held
+// the worker for the whole slow assign (≥ 3 s) cannot fit inside it, whichever member led.
+const KEPT_SILENCE_IN_ROUND_MS = 2000
+const MIN_CLASSIC_ROUNDS = 4
 const QUIET_MS = 4000 // longer than one slow-assign round, so a follow-up round cannot hide in it
 const QUIET_BUDGET = { attempts: 15 } // 60 s of quiet windows
 const JOIN_BUDGET = { attempts: 120, delay: 500 } // 60 s - a round plus the slow assign
@@ -182,14 +188,18 @@ const keptPartitionsOf = (before, after, topic) => {
  * @param {{rebalancing: object, groupJoin: object}[]} rounds
  * @param {{[topic: string]: number[]}} beforeStorm
  * @param {string} topic
- * @returns {{deliveries: number, roundsWithKeptPartitions: number, spansMs: number[]}} `spansMs`
- *   holds one gap per round that had a delivery on both sides of it
+ * @returns {{deliveries: number, roundsWithKeptPartitions: number, spansMs: number[],
+ *   perRound: {member: string, isLeader: boolean, durationMs: number, keptPartitions: number[],
+ *   deliveriesInRound: number, longestSilenceMs: number}[]}} `spansMs` holds one gap per round that
+ *   had a delivery on both sides of it; `perRound` has one entry per round that kept partitions,
+ *   where `longestSilenceMs` is the longest stretch inside the round with no delivery on them
  */
 const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
   let before = beforeStorm
   let deliveries = 0
   let roundsWithKeptPartitions = 0
   const spansMs = []
+  const perRound = []
 
   for (const { rebalancing, groupJoin } of rounds) {
     const kept = keptPartitionsOf(before, groupJoin.payload.memberAssignment, topic)
@@ -204,9 +214,24 @@ const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
       ({ payload }) => payload.topic === topic && kept.has(payload.partition)
     )
 
-    deliveries += onKeptPartitions.filter(
+    const insideRound = onKeptPartitions.filter(
       ({ timestamp }) => timestamp > rebalancing.timestamp && timestamp < groupJoin.timestamp
-    ).length
+    )
+    deliveries += insideRound.length
+
+    const marks = [
+      rebalancing.timestamp,
+      ...insideRound.map(({ timestamp }) => timestamp),
+      groupJoin.timestamp,
+    ]
+    perRound.push({
+      member: member.label,
+      isLeader: groupJoin.payload.isLeader,
+      durationMs: groupJoin.timestamp - rebalancing.timestamp,
+      keptPartitions: [...kept],
+      deliveriesInRound: insideRound.length,
+      longestSilenceMs: Math.max(...marks.slice(1).map((mark, i) => mark - marks[i])),
+    })
 
     const lastBefore = onKeptPartitions
       .filter(({ timestamp }) => timestamp <= rebalancing.timestamp)
@@ -218,7 +243,7 @@ const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
     }
   }
 
-  return { deliveries, roundsWithKeptPartitions, spansMs }
+  return { deliveries, roundsWithKeptPartitions, spansMs, perRound }
 }
 
 /**
@@ -359,7 +384,9 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
         // GROUP_JOIN after the marker and its REBALANCING before it.
         expect(await waitForQuiet([memberA, memberB], QUIET_MS, QUIET_BUDGET)).toBe(true)
 
-        const beforeStorm = lastAssignment(memberA).memberAssignment
+        const beforeStormOf = new Map(
+          [memberA, memberB].map((member) => [member, lastAssignment(member).memberAssignment])
+        )
         const stormStartedAt = Date.now()
 
         // The storm: a third member joins and leaves for a minute while A and B stay up.
@@ -376,13 +403,12 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
 
         // What the storm did to A, and what kept being delivered while it did it.
         const rounds = roundsAfter(memberA, stormStartedAt)
-        const kept = deliveriesOnKeptPartitions(memberA, rounds, beforeStorm, topic)
+        const kept = deliveriesOnKeptPartitions(memberA, rounds, beforeStormOf.get(memberA), topic)
         let roundDurationMs = null
         let keptPartitions = new Set()
 
         if (groupProtocol === 'classic') {
-          // The first round the storm caused on A: it gave partitions up and kept others, and its
-          // fetchers were never stopped, so the kept ones carried on being delivered while it ran.
+          // The first round the storm caused on A: the slow assign must have stretched it.
           // The GROUP_JOIN is taken from after the REBALANCING rather than from the same filter, so
           // the two can only ever be the brackets of one round.
           const { rebalancing, groupJoin } = firstRoundAfter(memberA, stormStartedAt)
@@ -392,33 +418,38 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
           roundDurationMs = groupJoin.timestamp - rebalancing.timestamp
           expect(roundDurationMs).toBeGreaterThanOrEqual(SLOW_ASSIGN_MS)
 
-          keptPartitions = keptPartitionsOf(beforeStorm, groupJoin.payload.memberAssignment, topic)
+          keptPartitions = keptPartitionsOf(
+            beforeStormOf.get(memberA),
+            groupJoin.payload.memberAssignment,
+            topic
+          )
           expect(keptPartitions.size).toBeGreaterThan(0)
 
-          const deliveredDuringRound = memberA.batches.filter(
-            ({ timestamp, payload }) =>
-              timestamp > rebalancing.timestamp &&
-              timestamp < groupJoin.timestamp &&
-              payload.topic === topic &&
-              keptPartitions.has(payload.partition)
+          // Both stable members, every round: the coordinator elects either one leader and the
+          // other follows, and a follower's round is held open by the leader's slow assign just as
+          // long. A member that stops delivering on partitions it keeps - for example because its
+          // auto-commit waits behind its own SyncGroup - fails here whichever role it had. Every
+          // stalled round is printed with its role so a failure says who stalled and for how long.
+          const roundsByMember = [memberA, memberB].map((member) =>
+            deliveriesOnKeptPartitions(
+              member,
+              roundsAfter(member, stormStartedAt),
+              beforeStormOf.get(member),
+              topic
+            )
           )
-          // The whole round is printed on failure: a zero here is either a fetcher this round
-          // stopped or a producer that had gone quiet, and only the numbers tell them apart.
+          const keptRounds = roundsByMember.flatMap(({ perRound }) => perRound)
           const observed = {
-            deliveredOnKeptPartitions: deliveredDuringRound.length > 0,
-            deliveredDuringRound: deliveredDuringRound.length,
-            roundDurationMs,
-            keptPartitions: [...keptPartitions],
-            batchesDuringRound: memberA.batches.filter(
-              ({ timestamp }) =>
-                timestamp > rebalancing.timestamp && timestamp < groupJoin.timestamp
-            ).length,
-            batchesDuringStorm: memberA.batches.filter(
-              ({ timestamp }) => timestamp >= stormStartedAt
-            ).length,
-            keptDeliverySpansMs: kept.spansMs,
+            roundsWithKeptPartitions: roundsByMember.map(
+              ({ roundsWithKeptPartitions }) => roundsWithKeptPartitions
+            ),
+            keptSilenceBoundMs: KEPT_SILENCE_IN_ROUND_MS,
+            stalledRounds: keptRounds.filter(
+              ({ longestSilenceMs }) => longestSilenceMs > KEPT_SILENCE_IN_ROUND_MS
+            ),
           }
-          expect(observed).toEqual({ ...observed, deliveredOnKeptPartitions: true })
+          expect(observed.roundsWithKeptPartitions.every((n) => n >= MIN_CLASSIC_ROUNDS)).toBe(true)
+          expect(observed).toEqual({ ...observed, stalledRounds: [] })
         } else {
           // A round on this arm is one coordinator round trip long - single-digit milliseconds -
           // so "a delivery landed inside the window" would be a coin toss rather than a test. The

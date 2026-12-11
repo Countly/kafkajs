@@ -11,9 +11,10 @@ const storage = new AsyncLocalStorage()
  */
 
 /**
- * The fields `Runner#isBatchStale` reads, plus the acquisition the batch was fetched under and the
- * group that fetched it (a transaction's `sendOffsets` matches it to the offsets' group).
- * @typedef {{ topic: string, partition: number, assignmentEpoch: number|null, acquireClock: number, ownershipKey: string, acquisition?: Acquisition, groupId?: string|null }} BatchIdentity
+ * The fields `Runner#isBatchStale` reads, plus the acquisition the batch was fetched under, the
+ * group that fetched it (a transaction's `sendOffsets` matches it to the offsets' group) and the
+ * run it belongs to (the store is process-wide: a reader checks the batch is its own).
+ * @typedef {{ topic: string, partition: number, assignmentEpoch: number|null, acquireClock: number, ownershipKey: string, acquisition?: Acquisition, groupId?: string|null, runIdentity?: object|null }} BatchIdentity
  */
 
 /**

@@ -15,6 +15,7 @@ const STORE_FILES = [
   'src/consumer/index.js',
   'src/consumer/runner.js',
   'src/consumer/consumerGroup.js',
+  'src/consumer/joinWindow.js',
   'src/producer/eosManager/index.js',
 ]
 

@@ -7,7 +7,7 @@ const { verifyProtocolAnswers } = require('./shareSoakProtocol')
 const { verifyShareQuietHeap } = require('./shareQuietHeap')
 const { problemsOf } = require('./verify')
 const { PROFILES, childArgs, digest } = require('../ci/shareSoakContract')
-const { cleanupTimestamp, validateJestReport } = require('../ci/naturalExit')
+const { cleanupTimestamp, settleTimestamp, validateJestReport } = require('../ci/naturalExit')
 const { inventory, sourceIdentity, admit } = require('../ci/shareSoakJob')
 
 /** @param {string} root Archive directory. @param {string} name Fixed required file. @returns {object} Parsed JSON. @throws {Error} On missing/invalid bytes. */
@@ -679,6 +679,7 @@ const validateArchive = async (contract, root, { sealed = true, provenance } = {
       throw new Error('Archive contract differs from frozen supplied contract')
     const exit = json(root, `${profile.stem}-exit.json`)
     const cleanupAt = cleanupTimestamp(profile.lane, text, exit)
+    const settledAt = settleTimestamp(profile.lane, text, exit, cleanupAt)
     if (
       exit.accepted !== true ||
       exit.status !== 0 ||
@@ -694,7 +695,7 @@ const validateArchive = async (contract, root, { sealed = true, provenance } = {
       exit.parentPid <= 0 ||
       exit.childPid <= 0 ||
       exit.exitedAt - exit.startedAt > profile.totalMs ||
-      exit.exitedAt - cleanupAt > 10000 ||
+      exit.exitedAt - settledAt > 10000 ||
       exit.totalMs !== profile.totalMs ||
       exit.exitMs !== 10000
     )

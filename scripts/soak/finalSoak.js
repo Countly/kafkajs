@@ -77,6 +77,12 @@ const DEFAULT_COMMAND_MS = 300000
 const ADMIN_CALL_MS = 30000
 /** How long one docker command may run before it is killed. */
 const DOCKER_MS = 60000
+/**
+ * Consecutive cluster samples, 500 ms apart, that must list the restarted broker before it counts
+ * as back. Each sample asks one random broker, so three of them over a second outlast a stale
+ * registration that one broker still shows while another has fenced it.
+ */
+const REGAIN_SAMPLES = 3
 /** How long a child killed at the end of the teardown allowance may take to end. */
 const KILL_WAIT_MS = 10000
 /** How long the final drain waits for every member to resolve the logs' ends. */
@@ -1754,14 +1760,11 @@ class Supervisor {
       failures.push(`${service} still runs (pid ${down}) after its stop`)
     await this.clock.sleepUntil(this.clock.now() + step.downMs)
     const started = await op('broker-start', ['start', service])
-    const ready = async () =>
-      (await this.admin.describeCluster().catch(() => ({ brokers: [] }))).brokers.length === 3
-    while (!(await ready()) && this.clock.now() < step.deadline)
-      await this.clock.sleepUntil(this.clock.now() + 500)
+    const regained = await this.regained(step)
     const afterStart = await inspect()
     const up = afterStart.pid
     await this.brokerState(step, 'ready', afterStart, container, started.operation)
-    if (!(await ready())) failures.push(`the cluster did not regain three brokers by the deadline`)
+    if (!regained) failures.push(`the cluster did not regain three brokers by the deadline`)
     else if (started.ok && !(up > 0))
       failures.push(`${service} has no running process after its start`)
     const expected = 2 + 2 * this.config.topics.recreate.length
@@ -1780,6 +1783,26 @@ class Supervisor {
       if (!r.reply?.ok) failures.push(`${participants[i]} has no recovery witness after ${step.id}`)
     })
     if (failures.length > 0) throw new Error(failures.join('; '))
+  }
+
+  /**
+   * Waits until `REGAIN_SAMPLES` consecutive cluster samples list three brokers including the
+   * restarted one. A failed call is no sample: it neither counts nor breaks the run of samples.
+   * @param {{ node: number, deadline: number }} step the outage step
+   * @returns {Promise<boolean>} false when the deadline came first
+   */
+  async regained(step) {
+    let streak = 0
+    while (this.clock.now() < step.deadline) {
+      const members = await this.admin.describeCluster().then(
+        ({ brokers }) => brokers.map((b) => b.nodeId),
+        () => null
+      )
+      if (members) streak = members.length === 3 && members.includes(step.node) ? streak + 1 : 0
+      if (streak >= REGAIN_SAMPLES) return true
+      await this.clock.sleepUntil(this.clock.now() + 500)
+    }
+    return false
   }
 
   /** @returns {Promise<object[]>} raw leader and ISR of every run partition */

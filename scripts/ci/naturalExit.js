@@ -15,6 +15,8 @@ const LANES = {
     ...PROFILES.short,
     spec: 'shareSoakLive.spec.js',
     cases: ['preserves share identities and resources through the short soak'],
+    /** Its spec asserts after cleanup, so the exit bound starts at the `case-settled` row. */
+    settled: true,
   },
   'soak-full': { ...PROFILES.full, cases: [TITLE] },
   shutdown: {
@@ -114,6 +116,36 @@ const cleanupTimestamp = (lane, text, { startedAt, exitedAt }, cases = LANES[lan
 }
 
 /**
+ * Selects where the post-cleanup exit interval starts. A lane whose spec asserts after cleanup
+ * stamps the end of that work in one `case-settled` row after its completion, so the interval
+ * holds only teardown and process exit; any other lane starts at its last cleanup.
+ * @param {string} lane Fixed CI child selection.
+ * @param {string} text Original child evidence JSONL.
+ * @param {object} observation Parent entry and actual child-exit observations.
+ * @param {number} cleanupAt The last completed cleanup timestamp.
+ * @returns {number} The timestamp the exit bound is measured from.
+ * @throws {Error} When the lane needs a settle row and it is missing, repeated, misplaced or
+ *   outside cleanup and exit.
+ */
+const settleTimestamp = (lane, text, { exitedAt }, cleanupAt) => {
+  if (!LANES[lane].settled) return cleanupAt
+  const rows = text.trim().split('\n').map(JSON.parse)
+  const done = rows.findLast((row) => row?.event === 'case-complete')
+  const settled = rows.filter((row) => row?.event === 'case-settled')
+  const [row] = settled
+  if (
+    settled.length !== 1 ||
+    rows.indexOf(row) < rows.indexOf(done) ||
+    row.scenario !== done.scenario ||
+    !Number.isSafeInteger(row.settledAt) ||
+    row.settledAt < cleanupAt ||
+    row.settledAt > exitedAt
+  )
+    throw new Error(`${lane}: incomplete or invalid settle evidence`)
+  return row.settledAt
+}
+
+/**
  * Builds the fixed Jest child argv for a direct lane, without forced exit.
  * @param {string} spec Repository path of the live spec.
  * @param {string} [reportStem] Adds a Jest JSON report at `.tmp/e2e/<reportStem>-jest.json`.
@@ -180,7 +212,8 @@ const validateJestReport = (
 
 /**
  * Observes actual child exit under a watchdog, archives parent facts even on rejection, and
- * enforces both inclusive bounds using original cleanup evidence. Child argv is fixed: callers
+ * enforces both inclusive bounds using original cleanup evidence (the exit bound runs from the
+ * child's last own work: its cleanup, or the settle row of a lane that asserts after it). Child argv is fixed: callers
  * cannot request forced exit or substitute a child with a different cleanup clock contract.
  * The ordinary lane with `NATURAL_EXIT_CONTROL=1` runs its seeded-timer control: the same parent
  * contract with the control's cases, budget and artifacts, which CI requires to be rejected.
@@ -191,7 +224,8 @@ const validateJestReport = (
  * @param {Function} [ports.readFile] Original JSONL evidence reader.
  * @param {Function} [ports.writeFile] Parent exit artifact writer.
  * @param {object} [ports.env] Environment that selects the soak child and the ordinary control.
- * @returns {object} Accepted original parent observations and last cleanup timestamp.
+ * @returns {object} Accepted original parent observations, last cleanup timestamp and the
+ *   timestamp the exit bound was measured from.
  * @throws {Error} On abnormal exit, invalid evidence/clock order, or either exceeded bound.
  */
 const runNaturalExit = (
@@ -268,17 +302,15 @@ const runNaturalExit = (
     }
     if (lane === 'soak')
       validateJestReport(JSON.parse(readFile('.tmp/e2e/share-soak-jest.json', 'utf8')))
-    const cleanupAt = cleanupTimestamp(
-      lane,
-      readFile(`.tmp/e2e/${stem}.jsonl`, 'utf8'),
-      observation,
-      cases
-    )
+    const text = readFile(`.tmp/e2e/${stem}.jsonl`, 'utf8')
+    const cleanupAt = cleanupTimestamp(lane, text, observation, cases)
+    const settledAt = settleTimestamp(lane, text, observation, cleanupAt)
     if (exitedAt - startedAt > totalMs) throw new Error(`${lane}: inclusive process bound exceeded`)
-    if (exitedAt - cleanupAt > exitMs) throw new Error(`${lane}: post-cleanup bound exceeded`)
+    if (exitedAt - settledAt > exitMs) throw new Error(`${lane}: post-cleanup bound exceeded`)
     observation.cleanupAt = cleanupAt
+    observation.settledAt = settledAt
     observation.accepted = true
-    return { ...observation, cleanupAt }
+    return { ...observation, cleanupAt, settledAt }
   } catch (error) {
     observation.accepted = false
     observation.rejection = error.message
@@ -345,6 +377,7 @@ const verifyControlFailure = ({ readFile = fs.readFileSync } = {}) => {
 module.exports = {
   runNaturalExit,
   cleanupTimestamp,
+  settleTimestamp,
   validateJestReport,
   verifyControlFailure,
   monotonicMs,

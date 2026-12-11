@@ -18,11 +18,25 @@ class CommittedOffsetReader {
    * @param {import('../../types').RetryOptions} [options.retry] the consumer's retry options
    * @param {CoordinatorLookup|null} [options.coordinatorLookup=null] active membership lease owner
    *   when invoked on a running consumer; omitted for standalone reads which own one operation lease
+   * @param {import('./joinWindow')|null} [options.joinWindow=null] the running consumer's join
+   *   window: a `user` read waits until the round knows its assignment, so no OffsetFetch is sent
+   *   while the round joins and syncs
+   * @param {import('./joinWindow').RequestOrigin} [options.origin='user'] `round` for a rebalance
+   *   callback's read, which runs inside the round after its SyncGroup, so the window admits it
    */
-  constructor({ cluster, groupId, retry, coordinatorLookup = null }) {
+  constructor({
+    cluster,
+    groupId,
+    retry,
+    coordinatorLookup = null,
+    joinWindow = null,
+    origin = 'user',
+  }) {
     this.cluster = cluster
     this.groupId = groupId
     this.coordinatorLookup = coordinatorLookup
+    this.joinWindow = joinWindow
+    this.origin = origin
     this.retryOptions = Object.assign({}, retry)
     this.retrier = createRetry(this.retryOptions)
   }
@@ -79,21 +93,25 @@ class CommittedOffsetReader {
         try {
           if (this.coordinatorLookup && !this.coordinatorLookup.released) {
             usedSharedLookup = true
-            return await this.coordinatorLookup.send(
-              async (coordinator, binding) => {
-                usedBinding = binding
-                operation?.check()
-                return await coordinator.offsetFetch({
-                  groupId: this.groupId,
-                  topics,
-                  memberId: null,
-                  memberEpoch: -1,
-                  requireStable: true,
-                  ...(operation && { guard: operation.guard }),
-                })
-              },
-              { fence: operation, guard: operation?.guard }
-            )
+            const send = () =>
+              this.coordinatorLookup.send(
+                async (coordinator, binding) => {
+                  usedBinding = binding
+                  operation?.check()
+                  return await coordinator.offsetFetch({
+                    groupId: this.groupId,
+                    topics,
+                    memberId: null,
+                    memberEpoch: -1,
+                    requireStable: true,
+                    ...(operation && { guard: operation.guard }),
+                  })
+                },
+                { fence: operation, guard: operation?.guard, origin: this.origin }
+              )
+            return await (this.joinWindow && this.origin === 'user'
+              ? this.joinWindow.whenReleased(send, { fence: operation })
+              : send())
           }
 
           const lease = ensureStandaloneLease()

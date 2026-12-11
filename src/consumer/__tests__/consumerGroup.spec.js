@@ -143,7 +143,10 @@ describe('ConsumerGroup', () => {
       const offsets = { topics: [{ partitions: [{ offset: '0', partition: 0 }] }] }
       await consumerGroup.commitOffsets(offsets)
       expect(consumerGroup.offsetManager.commitOffsets).toHaveBeenCalledTimes(1)
-      expect(consumerGroup.offsetManager.commitOffsets).toHaveBeenCalledWith(offsets, undefined)
+      expect(consumerGroup.offsetManager.commitOffsets).toHaveBeenCalledWith(offsets, {
+        origin: 'user',
+        claim: { token: 0, release: expect.any(Function) },
+      })
     })
   })
 })
@@ -848,7 +851,7 @@ describe('Consumer > ConsumerGroup > the pre-release commit under a close operat
     expect(operation.wait).toHaveBeenCalledTimes(1)
     expect(group.offsetManager.commitOffsets).toHaveBeenCalledWith(
       {},
-      { partitions: PARTITIONS, guard: expect.any(Function), fence: operation }
+      { partitions: PARTITIONS, guard: expect.any(Function), fence: operation, origin: 'round' }
     )
   })
 

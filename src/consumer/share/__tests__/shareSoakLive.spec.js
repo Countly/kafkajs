@@ -256,6 +256,8 @@ enabled('share consumer short soak', () => {
       expect(owner.final.timing.startedAt).toBeGreaterThanOrEqual(
         owner.timing.phases.at(-1).completedAt
       )
+      // Last, so the parent's post-cleanup exit bound times only teardown and process exit.
+      owner.settle()
     }),
     caseTimeout(BUDGET_MS)
   )
