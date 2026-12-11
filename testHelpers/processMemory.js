@@ -41,7 +41,6 @@ const MEMORY_FLAGS = Object.freeze([
   '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
-  SINGLE_THREADED,
 ])
 
 /** The report-only realism arm's flags: `MEMORY_FLAGS` on the default, multi-threaded engine. */
