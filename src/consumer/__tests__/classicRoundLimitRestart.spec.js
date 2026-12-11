@@ -39,17 +39,20 @@ const assignmentOf = (partitions) =>
  * A real classic consumer, with its real runner, group and fetch loop, over a coordinator double.
  * While `churn` is on, every SyncGroup moves the member to the other partition, so every
  * cooperative round revokes one and asks for another, and every JoinGroup takes `joinDelay` ms;
- * otherwise it answers partition 0 at once. `onSync`, when set, is called by every SyncGroup.
+ * otherwise it answers partition 0 at once. With `keep`, partition 0 stays assigned throughout and
+ * the moving partition is 1 or 2, so the member has a partition to fetch while the rounds run (a
+ * partition assigned by a round is read from the group only once no round is open).
+ * `onSync`, when set, is called by every SyncGroup.
  * `fetchFails` and `heartbeatFails` count the Fetches and Heartbeats answered REBALANCE_IN_PROGRESS.
  * @param {object} retry the consumer's `retry` options
  * @param {Function} [partitionAssigner] the consumer's one assigner
- * @param {{ heartbeatInterval?: number, joinDelay?: number }} [options]
+ * @param {{ heartbeatInterval?: number, joinDelay?: number, keep?: boolean }} [options]
  * @returns {object} the consumer, the double's records and its switches
  */
 const build = (
   retry,
   partitionAssigner = assigner,
-  { heartbeatInterval = 3000, joinDelay = 0 } = {}
+  { heartbeatInterval = 3000, joinDelay = 0, keep = false } = {}
 ) => {
   const hooks = { onSync: null }
   const state = { churn: false, flip: false, fetchFails: 0, heartbeatFails: 0 }
@@ -87,7 +90,9 @@ const build = (
     syncGroup: jest.fn(async () => {
       hooks.onSync?.()
       state.flip = state.churn ? !state.flip : false
-      return { memberAssignment: assignmentOf([state.flip ? 1 : 0]) }
+      return {
+        memberAssignment: assignmentOf(keep ? [0, state.flip ? 1 : 2] : [state.flip ? 1 : 0]),
+      }
     }),
     heartbeat: jest.fn(async () => {
       if (state.heartbeatFails > 0) {
@@ -130,7 +135,7 @@ const build = (
     leaderEpoch: () => -1,
     onPartitionRouted: () => () => {},
     getNodeIds: () => [0],
-    findTopicPartitionMetadata: () => [0, 1].map((partitionId) => ({ partitionId, leader: 0 })),
+    findTopicPartitionMetadata: () => [0, 1, 2].map((partitionId) => ({ partitionId, leader: 0 })),
     findBroker: jest.fn(async () => broker),
     findGroupCoordinator: jest.fn(async () => coordinator),
     fetchTopicsOffset: jest.fn(async (requests) =>
@@ -372,6 +377,7 @@ describe('Consumer > a classic cooperative chain that the fetch loop starts and 
     const built = build({ retries: 3, restartOnFailure }, assigner, {
       heartbeatInterval: 100,
       joinDelay: 20,
+      keep: true,
     })
     consumer = built.consumer
     const start = jest.spyOn(Runner.prototype, 'start')
