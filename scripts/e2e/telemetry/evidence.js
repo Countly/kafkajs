@@ -3701,7 +3701,11 @@ const verifyChurnFence = (kind, facts, bundles, transcripts, names) => {
       .map(([key, proof]) => ({ push: records.find((r) => r.requestKey === key), proof }))
       .sort((a, b) => a.push.index - b.push.index)
     for (const { push, proof } of proofs) {
-      const { get: governing, violation } = TelemetryProofs.subscriptionOf(records, push)
+      const { get: governing, violation } = TelemetryProofs.subscriptionOf(
+        records,
+        push,
+        transcripts[id]?.closures?.[0]
+      )
       assert(governing, `The proof Push ${id}/${push.requestKey}: ${violation}`)
       if (!governing.response.requestedMetrics.some((p) => p.startsWith('com.example.'))) continue
       let current = 'a'

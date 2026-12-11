@@ -988,14 +988,20 @@ class TelemetryProofs {
   /**
    * Judges the subscription a Push was sent under. The client keeps its instance ID and
    * subscription when telemetry moves to another socket (KIP-714), so the Get in force is found by
-   * time, on any socket of the segment, not on the Push's own socket.
+   * time, on any socket of the segment, not on the Push's own socket. A terminating Push carries
+   * the subscription `close()` captured, so it is judged at its close's start: a Get answered
+   * between then and the final's write was abandoned by the close.
    * @param {object[]} records one segment's transcript records
    * @param {object} push a Push of those records
-   * @returns {{get: object}|{violation: string}} the Get in force when the Push was written, when
-   *   it returned the Push's UUID and the same integer subscription ID, else which condition failed
+   * @param {{at:number}} [closure] the segment's public close, required for a terminating Push
+   * @returns {{get: object}|{violation: string}} the Get in force when the Push was written (when
+   *   its close began, for a final), when it returned the Push's UUID and the same integer
+   *   subscription ID, else which condition failed
    */
-  static subscriptionOf(records, push) {
-    const get = TelemetryProofs.inForce(records, push.writeAt)
+  static subscriptionOf(records, push, closure) {
+    if (push.terminating && !Number.isFinite(closure?.at))
+      return { violation: 'a terminating Push is judged without its close' }
+    const get = TelemetryProofs.inForce(records, push.terminating ? closure.at : push.writeAt)
     if (!get) return { violation: 'no subscription in force' }
     if (get.response.uuid !== push.uuid)
       return { violation: 'the subscription in force belongs to another instance ID' }

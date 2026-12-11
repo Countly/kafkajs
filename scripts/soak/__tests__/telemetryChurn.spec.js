@@ -923,6 +923,35 @@ describe('telemetry wire proofs', () => {
     )
   })
 
+  describe('a final judged by the subscription its close captured', () => {
+    const closure = { at: 30 }
+    const abandoned = get(2, {
+      response: { ...get(2).response, subscriptionId: 8, responseAt: 35 },
+    })
+    const final = (subscriptionId) => push(4, { terminating: true, subscriptionId, writeAt: 40 })
+
+    test('accepts the captured ID when a Get pending at close is answered before the final', () => {
+      const [captured, f] = [get(1), final(7)]
+      expect(TelemetryProofs.subscriptionOf([captured, abandoned, f], f, closure).get).toBe(
+        captured
+      )
+    })
+
+    test('refuses a final labelled with the abandoned Get ID', () => {
+      const f = final(8)
+      expect(TelemetryProofs.subscriptionOf([get(1), abandoned, f], f, closure)).toEqual({
+        violation: 'the Push carries another subscription ID than the one in force',
+      })
+    })
+
+    test('refuses to judge a final without its close', () => {
+      const f = final(7)
+      expect(TelemetryProofs.subscriptionOf([get(1), f], f)).toEqual({
+        violation: 'a terminating Push is judged without its close',
+      })
+    })
+  })
+
   test('finds a telemetry request written while another is unanswered', () => {
     expect(TelemetryProofs.overlap({ records: [get(1), push(2), get(3)] })).toBeNull()
     expect(
@@ -2786,6 +2815,30 @@ describe('telemetry profile worker', () => {
     })
   })
 
+  test('hangs a retire proof on the proving tick retirement, not on the latest one', async () => {
+    const custom = getRecord(3, 1, {
+      response: { ...getRecord(3, 1).response, subscriptionId: 8 },
+    })
+    const records = [
+      getRecord(1, 1),
+      { ...pushRecord(2, 1), subscriptionId: 7 },
+      custom,
+      { ...pushRecord(4, 1), subscriptionId: 8 },
+    ]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const { worker } = make({ current })
+    worker.claims.retirements = [
+      { tick: 3, segment: current.id, get: 'r1' },
+      { tick: 5, segment: current.id, get: 'r3' },
+    ]
+    worker.owed.add('retire')
+    await expect(worker.proveOwed(3)).resolves.toEqual({
+      get: 'r1',
+      push: 'r2',
+      owedBy: ['retire'],
+    })
+  })
+
   test('confirms the selection with a later Get and discharges the push owed on the current socket', async () => {
     const records = [getRecord(1, 3)]
     const current = { id: 'producer-lc-2', observer: observerOf(records) }
@@ -4439,7 +4492,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
   test('allows a final written beside the Push its close abandoned', () => {
     const abandon = (t) => {
       const records = t['producer-lc-1'].records
-      records[3].response = undefined
+      records[3].response = { errorCode: 0, responseAt: 47 }
       records[4].writeAt = 41
     }
     expect(verify(abandon)).not.toThrow()
@@ -4449,6 +4502,13 @@ describe('telemetry churn lifecycle identity and correction', () => {
         t['producer-lc-1'].records[4].terminating = false
       })
     ).toThrow('Overlapping telemetry requests: r5 was written while r4 was unanswered')
+    const cancel = (t) => {
+      const lifecycle = t['producer-lc-1']
+      lifecycle.records[3].response = undefined
+      lifecycle.records[4].writeAt = 41
+      lifecycle.cancellations = [{ requestKey: 'r4', at: 41 }]
+    }
+    expect(verify(cancel)).not.toThrow()
   })
 })
 
