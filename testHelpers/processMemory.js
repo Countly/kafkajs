@@ -35,7 +35,7 @@ const MEMORY_FLAGS = Object.freeze([
 
 /** Collection convergence is stricter than any retained gate; it never changes an acceptance value. */
 const SETTLE = Object.freeze({ rounds: 6, bytes: 16384 })
-/** Only the resource control c0/c1 may spend this many collection pairs reaching convergence. */
+/** Only resource control readings (c0, between, c1) may spend this many collection pairs settling. */
 const CONTROL_SETTLE_ROUNDS = 12
 
 /**
@@ -290,7 +290,7 @@ class ProcessMemory {
 
   /**
    * Repeats the two-collection/100 ms protocol until two successive readings converge, with at
-   * most six pairs by default, or twelve for resource control c0/c1. Every reading remains in the
+   * most six pairs by default, or twelve for resource control readings. Every reading remains in the
    * evidence and contributes to peak coverage. The last reading is returned even when convergence
    * fails; no minimum or favourable endpoint is
    * selected. Every checkpoint records the used size of every heap space, read right after the
@@ -299,7 +299,8 @@ class ProcessMemory {
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
-   * @param {number} [rounds=SETTLE.rounds] collection-pair budget; only resource control c0/c1 use
+   * @param {number} [rounds=SETTLE.rounds] collection-pair budget; only resource control readings
+   *   (c0, the lifecycles between, c1) use
    *   `CONTROL_SETTLE_ROUNDS`, with the same convergence rule
    * @returns {Promise<object>} the final reading and all GC admission/completion/engine facts
    * @throws {Error} when no collection function exists

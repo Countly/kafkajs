@@ -23,7 +23,13 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
   mid: { data: { slopeBytesPerMinute: slopeKiB * KIB, endpointBytes: 0 } },
   masked: slopeKiB < -32,
   firstUse: { tripped, dataBytes: tripped ? 1572864 : 0 },
-  code: { sourceGrowthBytes: 0, engineGrowthBytes: 300 * KIB, tripped: false },
+  code: {
+    sourceGrowthBytes: 0,
+    sourceBoundBytes: KIB,
+    engineGrowthBytes: 300 * KIB,
+    engineBoundBytes: 2048 * KIB,
+    tripped: false,
+  },
   wouldBe: {
     s1: arm === 'seeded' ? { pass: slopeKiB >= 96 } : null,
     s2: arm === 'unseeded' ? { pass: slopeKiB <= 64 } : null,
@@ -428,7 +434,7 @@ describe('long-window acceptance', () => {
     [
       'tripped code guard',
       (records) => {
-        records[0].workers[0].code.tripped = true
+        Object.assign(records[0].workers[0].code, { sourceGrowthBytes: 1025, tripped: true })
       },
     ],
     [
@@ -451,6 +457,28 @@ describe('long-window acceptance', () => {
     change(records)
     expect(typeof verifyAcceptance).toBe('function')
     expect(() => verifyAcceptance(records, expected)).toThrow()
+  })
+
+  test.each([
+    ['bytecode', { sourceGrowthBytes: 1025 }],
+    ['compiled code', { engineGrowthBytes: 2048 * KIB + 1 }],
+    ['a loosened source bound', { sourceBoundBytes: 2 * KIB }],
+    ['a loosened engine bound', { engineBoundBytes: 4096 * KIB }],
+    ['a missing growth figure', { engineGrowthBytes: undefined }],
+  ])('rejects a code guard claiming not tripped with %s', (_name, change) => {
+    const records = collection()
+    Object.assign(records[0].workers[0].code, change)
+    expect(() => verifyAcceptance(records, expected)).toThrow(
+      'Invalid long-window code measurement'
+    )
+  })
+
+  test('accepts code growth exactly at both bounds', () => {
+    const records = collection()
+    for (const record of records)
+      for (const worker of record.workers)
+        Object.assign(worker.code, { sourceGrowthBytes: KIB, engineGrowthBytes: 2048 * KIB })
+    expect(verifyAcceptance(records, expected).nodes['22'].s3.status).toBe('pass')
   })
 
   test('requires explicit replay to judge historical diagnostic records without promoting them', () => {

@@ -1734,27 +1734,33 @@ describe('resource artifact validation', () => {
       reading.gc.observed = rounds * 2
     }
 
-    test.each(['c0', 'c1'])(
+    const CONTROL = [
+      ['c0', (r) => r.c0],
+      ['control lifecycle 2', (r) => r.between[0]],
+      ['c1', (r) => r.c1],
+    ]
+
+    test.each(CONTROL)(
       'accepts %s convergence on each round from seven through twelve',
-      (name) => {
+      (_, select) => {
         for (const rounds of [7, 8, 9, 10, 11, 12])
           for (const arm of ARMS)
-            expect(judged(arm, (r) => extend(r[name], rounds))).toEqual({
+            expect(judged(arm, (r) => extend(select(r), rounds))).toEqual({
               verdict: 'pass',
               problems: [],
             })
       }
     )
 
-    test.each(['c0', 'c1'])('keeps %s inconclusive after twelve unconverged rounds', (name) => {
-      expect(judged('public', (r) => extend(r[name], 12, false))).toEqual({
+    test.each(CONTROL)('keeps %s inconclusive after twelve unconverged rounds', (name, select) => {
+      expect(judged('public', (r) => extend(select(r), 12, false))).toEqual({
         verdict: 'inconclusive',
         problems: [`${name} collections did not settle`],
       })
     })
 
-    test.each(['c0', 'c1'])('rejects a thirteenth %s collection round', (name) => {
-      const result = judged('public', (r) => extend(r[name], 13))
+    test.each(CONTROL)('rejects a thirteenth %s collection round', (name, select) => {
+      const result = judged('public', (r) => extend(select(r), 13))
       expect(result.verdict).toBe('fail')
       expect(result.problems).toContain(`${name} collection checkpoints are incomplete`)
     })

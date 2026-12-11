@@ -45,6 +45,7 @@ const LONG_WINDOW = Object.freeze({
     endpointBytes: MIB,
     firstUseBytes: MIB,
     sourceGrowthBytes: KIB,
+    /** The resource arms' compiled-code cap, about 2.2 times the largest window they measured. */
     engineWindowBytes: 2 * MIB,
     sigmas: 3,
   }),

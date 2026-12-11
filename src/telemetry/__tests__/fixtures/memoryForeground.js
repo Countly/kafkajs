@@ -146,12 +146,34 @@ const SEED = Object.freeze({
   graphBufferBytes: 65536,
   arrayLength: 37500,
   functionStatements: 256,
+  tierUpFunctions: 48,
+  tierUpStatements: 160,
+  tierUpIterations: 20000,
 })
 
-/** Module-level work the `tierup` seed makes hot, so only optimized code grows, never bytecode. */
-const TIER_UP = Object.freeze(
-  Array.from({ length: 8 }, (_, k) => (acc, i) => (acc * 31 + i * (k + 1)) % 1000003)
-)
+/**
+ * Module-level functions the `tierup` seed makes hot, built only in a child seeded with it. Each
+ * has its own source, so each optimizes to its own code; together they grow compiled code by more
+ * than the 256 KiB closed ceiling. Their bytecode is compiled at load (`--no-lazy`) and each runs
+ * once here so its feedback is allocated before any reading: the seed then grows only engine
+ * spaces, never bytecode or data.
+ */
+const TIER_UP =
+  process.env.RESOURCE_SEED === 'tierup'
+    ? Object.freeze(
+        Array.from({ length: SEED.tierUpFunctions }, (_, k) => {
+          const body = Array.from(
+            { length: SEED.tierUpStatements },
+            (_, s) => `x = (x * ${s + 31} + i + ${k}) % 1000003`
+          )
+          const source = `let x = ${k}\nfor (let i = 0; i < n; i++) {\n${body.join('\n')}\n}\nreturn x`
+          // eslint-disable-next-line no-new-func -- distinct source per function, so none share code
+          const hot = new Function('n', source)
+          hot(0)
+          return hot
+        })
+      )
+    : Object.freeze([])
 
 /**
  * Leaks on the public closes of one pass, through the product's own `Kafka` class. Every mode but
@@ -164,7 +186,7 @@ const TIER_UP = Object.freeze(
  * | `graph` | `SEED.graphObjects` small objects with their own strings, plus a 64 KiB Buffer |
  * | `array` | one array of `SEED.arrayLength` doubles (300,000 bytes), at the first close after matched |
  * | `function` | a function compiled from fresh source; it keeps code, not data |
- * | `tierup` | nothing: it makes one module-level function hot, so V8 optimizes it |
+ * | `tierup` | nothing: at the first close after matched it makes every `TIER_UP` function hot |
  */
 class ProductSeed {
   /**
@@ -189,6 +211,7 @@ class ProductSeed {
     this.closes = 0
     this.bytes = 0
     this.matchedBytes = null
+    this.checksum = null
   }
 
   /** @returns {void} leaks what this mode leaks at one public close */
@@ -231,13 +254,10 @@ class ProductSeed {
         fresh(1)
         return { value: fresh, bytes: 0 }
       }
-      case 'tierup': {
-        const hot = TIER_UP[(this.closes - 1) % TIER_UP.length]
-        let acc = 0
-        for (let i = 0; i < 200000; i++) acc = hot(acc, i)
-        this.checksum = acc
+      case 'tierup':
+        if (this.matchedBytes !== null && this.checksum === null)
+          this.checksum = TIER_UP.reduce((sum, hot) => sum + hot(SEED.tierUpIterations), 0)
         return null
-      }
       default:
         return buffer(SEED.closeBytes)
     }
@@ -559,9 +579,9 @@ class MemoryForeground {
  * client, over `lifecycles` public opens, with settled readings C0 after the first, one after
  * each lifecycle in between, and C1 after the last (all with the client connected and idle), then
  * a public close, release of the client and of everything it owned, and a settled reading once
- * nothing of it remains. The control makes no telemetry call; its facts say so. Only C0 and C1
- * may take twelve collection pairs; the readings in between and the released reading retain the
- * six-pair budget.
+ * nothing of it remains. The control makes no telemetry call; its facts say so. C0, the readings
+ * in between and C1 may take twelve collection pairs; the released reading retains the six-pair
+ * budget.
  * @param {object} arm
  * @param {string} arm.kind public client kind
  * @param {number} arm.lifecycles how many times the client is opened and works
@@ -589,7 +609,7 @@ const runControl = async ({ kind, lifecycles, memory, roles, journal, live }) =>
       await client.close(0)
       await client.drain()
       await client.open()
-      if (index < lifecycles - 1) between.push(await settled())
+      if (index < lifecycles - 1) between.push(await settled(CONTROL_SETTLE_ROUNDS))
     }
     const c1 = await settled(CONTROL_SETTLE_ROUNDS)
     memory.mark('control:c1')

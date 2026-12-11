@@ -336,8 +336,18 @@ const verifyAcceptance = (records, { tree, runId, attempt, replayDiagnostic = fa
         throw new Error('Invalid long-window first-use measurement')
       if (record.arm === 'unseeded' && worker.firstUse.tripped)
         throw new Error('Unseeded long-window first-use exceeds 1 MiB')
-      if (worker.code?.tripped !== false)
-        throw new Error('Long-window bytecode or compiled code grew past its guard')
+      const code = worker.code
+      const { sourceGrowthBytes, engineWindowBytes } = LONG_WINDOW.thresholds
+      if (
+        !Number.isFinite(code?.sourceGrowthBytes) ||
+        !Number.isFinite(code.engineGrowthBytes) ||
+        code.sourceBoundBytes !== sourceGrowthBytes ||
+        code.engineBoundBytes !== engineWindowBytes ||
+        code.tripped !==
+          (code.sourceGrowthBytes > sourceGrowthBytes || code.engineGrowthBytes > engineWindowBytes)
+      )
+        throw new Error('Invalid long-window code measurement')
+      if (code.tripped) throw new Error('Long-window bytecode or compiled code grew past its guard')
       if (!LONG_WINDOW.v8Flags.every((flag) => worker.execArgv?.includes(flag)))
         throw new Error('Missing long-window worker flag --no-flush-bytecode')
     }

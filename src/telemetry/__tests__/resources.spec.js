@@ -19,6 +19,7 @@ const {
   SupplierFamily,
 } = require('./fixtures/cycleKit')
 const { MEMORY_FLAGS, hostContext } = require('../../../testHelpers/processMemory')
+const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 const { A: SHARE_TOPIC_ID, B: OTHER_TOPIC_ID } = require('../../../testHelpers/shareHarness')
 const {
   MemoryOutput,
@@ -1433,8 +1434,10 @@ quiet(KINDS)(
   'pure tier-up seeded resource memory for %s',
   async (kind) => {
     const { judged, readings } = await seeded('tierup', kind)
+    const engine = (reading) => splitCheckpoint(reading.gc.checkpoints.at(-1)).engine
     expect(readings.seeds.measured).toMatchObject({ bytes: 0 })
     expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
+    expect(engine(readings.closed) - engine(readings.matched)).toBeGreaterThan(262144)
     expect(judged.problems).toEqual([SEEDED])
   },
   120000
