@@ -19,6 +19,7 @@ const { KafkaJSCommitFailedError } = require('../../errors')
 const createFetchManager = require('../fetchManager')
 const ConsumerGroup = require('../consumerGroup')
 const JoinWindow = require('../joinWindow')
+const Runner = require('../runner')
 const { MemberAssignment } = require('../assignerProtocol')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { prepareRecordBatches, buildRecordBatch, TOPIC } = require('./fixtures/fetchHarness')
@@ -91,6 +92,8 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     request.fields.topics.some(({ partitions }) =>
       partitions.some((entry) => entry.partition === partition)
     )
+  const offsetOf = (request, partition) =>
+    request.fields.topics[0].partitions.find((entry) => entry.partition === partition)
 
   /**
    * Starts the member over a new cluster and waits for a record on every partition. The cluster
@@ -201,6 +204,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
    * @property {object[]} [assigners] the partition assigners; cooperative sticky by default
    * @property {boolean} [batch=false] whether the member consumes with `eachBatch`, which hands
    *   each message's handler `commitOffsetsIfNecessary`
+   * @property {object} [client] the client options over the defaults
    */
 
   /**
@@ -216,9 +220,10 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       offsetReset = null,
       assigners = [PartitionAssigners.cooperativeSticky],
       batch = false,
+      client = {},
     } = {}
   ) => {
-    consumer = new Kafka(cluster.kafkaOptions({ requestTimeout: 20000 })).consumer({
+    consumer = new Kafka(cluster.kafkaOptions({ requestTimeout: 20000, ...client })).consumer({
       groupId: 'join-window',
       heartbeatInterval: 100,
       maxWaitTimeInMs: 20,
@@ -316,6 +321,41 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
         at >= start + PARKED_MS / 2 && at < start + PARKED_MS && KEPT.includes(partition)
     )
 
+  /**
+   * Holds, once, the answer to the commit of `offset` for `partition`: it is written, and waits
+   * on the wire until `release`.
+   * @param {number} partition
+   * @param {string} offset
+   * @returns {import('../../../testHelpers/schedule').Gate}
+   */
+  const holdCommitOnWire = (partition, offset) => {
+    const gate = cluster.schedule.hold({
+      api: 'OffsetCommit',
+      match: (call) => offsetOf(call, partition)?.offset === offset,
+    })
+    teardown.push(() => gate.release())
+    return gate
+  }
+
+  /**
+   * Starts a round while the commit `gate` holds is on the wire, counts the JoinGroups written
+   * before its answer, then answers it and parks the round's SyncGroup.
+   * @param {import('../../../testHelpers/schedule').Gate} gate
+   * @param {(held: object) => object} [answer] the commit's answer; the cluster's own when omitted
+   * @returns {Promise<{ parked: object, joinsWhileHeld: number, held: object }>} `held` is the
+   *   commit that was on the wire
+   */
+  const roundAfterCommit = async (gate, answer) => {
+    const held = await within(gate.arrived(), 5000, 'the commit on the wire')
+    const joins = requests('JoinGroup').length
+    const parking = parkRound('SyncGroup')
+    await sleep(PARKED_MS / 2)
+    const joinsWhileHeld = requests('JoinGroup').length - joins
+    gate.release(answer?.(held))
+    const parked = await parking
+    return { parked, joinsWhileHeld, held }
+  }
+
   /** The commit expected for each kept partition after its last delivery. */
   const keptCommits = (last) =>
     KEPT.map((p) => expect.objectContaining({ partition: p, offset: String(last[p] + 1) }))
@@ -383,11 +423,22 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     it('keeps delivering while a heartbeat is due: the handler path sends no heartbeat in the window', async () => {
       const { deliveries } = await startMember({ autoCommit: false })
       let beats = 0
-      // The heartbeat timer goes to the membership directly; only the handler path calls this.
-      const original = ConsumerGroup.prototype.heartbeat
+      let fromHandler = false
+      // The heartbeat timer calls the group too; count only the calls the handler path makes,
+      // which `Runner#heartbeat` makes before its first await.
+      const runnerBeat = Runner.prototype.heartbeat
+      jest.spyOn(Runner.prototype, 'heartbeat').mockImplementation(function (...args) {
+        fromHandler = true
+        try {
+          return runnerBeat.call(this, ...args)
+        } finally {
+          fromHandler = false
+        }
+      })
+      const groupBeat = ConsumerGroup.prototype.heartbeat
       jest.spyOn(ConsumerGroup.prototype, 'heartbeat').mockImplementation(function (...args) {
-        if (this.joinWindow.active) beats++
-        return original.call(this, ...args)
+        if (fromHandler && this.joinWindow.active) beats++
+        return groupBeat.call(this, ...args)
       })
       const { start, release } = await parkRound(park)
 
@@ -990,8 +1041,6 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       requests('Fetch')
         .slice(from)
         .filter((r) => names(r, partition))
-    const offsetOf = (request, partition) =>
-      request.fields.topics[0].partitions.find((entry) => entry.partition === partition)
     const counts = () => ({
       commits: requests('OffsetCommit').length,
       offsetFetches: requests('OffsetFetch').length,
@@ -1228,39 +1277,6 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       expect({ ...inWindow, crashes }).toEqual({ ...nothing, crashes: [] })
     }, 30000)
 
-    /**
-     * Holds, once, the answer to the commit of `offset` for `partition`: it is written, and waits
-     * on the wire until `release`.
-     * @param {number} partition
-     * @param {string} offset
-     * @returns {{ arrived: () => Promise<object>, release: () => void }}
-     */
-    const holdCommitOnWire = (partition, offset) => {
-      const gate = cluster.schedule.hold({
-        api: 'OffsetCommit',
-        match: (call) => offsetOf(call, partition)?.offset === offset,
-      })
-      teardown.push(() => gate.release())
-      return gate
-    }
-
-    /**
-     * Starts a round while the commit `gate` holds is on the wire, counts the JoinGroups written
-     * before its answer, then answers it and parks the round's SyncGroup.
-     * @returns {Promise<{ parked: object, joinsWhileHeld: number, held: object }>} `held` is the
-     *   commit that was on the wire
-     */
-    const roundAfterCommit = async (gate) => {
-      const held = await within(gate.arrived(), 5000, 'the commit on the wire')
-      const joins = requests('JoinGroup').length
-      const parking = parkRound('SyncGroup')
-      await sleep(PARKED_MS / 2)
-      const joinsWhileHeld = requests('JoinGroup').length - joins
-      gate.release()
-      const parked = await parking
-      return { parked, joinsWhileHeld, held }
-    }
-
     const soughtCommits = (partition, offset, from) =>
       commitsOf(partition, from).filter((r) => offsetOf(r, partition).offset === offset)
 
@@ -1368,29 +1384,16 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
   })
 
   describe('reads of the group inside the round', () => {
-    const offsetOf = (request, partition) =>
-      request.fields.topics[0].partitions.find((entry) => entry.partition === partition)
     const count = (api, from = 0) => requests(api).slice(from).length
 
     it('reads no committed offset in the window for a partition a reset answered inside it cleared, and reads it after the round', async () => {
       const { deliveries, crashes } = await startMember({}, { offsetReset: 'earliest' })
-      const reset = cluster.schedule.hold({
-        api: 'OffsetCommit',
-        match: (call) => names(call, KEPT[0]) && offsetOf(call, KEPT[0]).offset === '-2',
-      })
-      teardown.push(() => reset.release())
+      const reset = holdCommitOnWire(KEPT[0], '-2')
       state.outOfRange = { partition: KEPT[0], from: lastDelivered(deliveries)[KEPT[0]] + 1 }
-      const held = await within(reset.arrived(), 5000, 'the reset commit on the wire')
-      const parked = await parkRound('SyncGroup')
+      // Written before the round; the round drains it, so its answer, which clears the partition,
+      // lands inside the window.
+      const { parked } = await roundAfterCommit(reset)
       const marks = { offsetFetch: count('OffsetFetch'), listOffsets: count('ListOffsets') }
-      // Written before the round; its answer, which clears the partition, lands inside it.
-      state.committed[KEPT[0]] = '-2'
-      reset.release({
-        topics: held.fields.topics.map(({ topic, partitions }) => ({
-          topic,
-          partitions: partitions.map(({ partition }) => ({ partition, errorCode: 0 })),
-        })),
-      })
       await sleep(100)
       const fetchMark = count('Fetch')
       await sleep(PARKED_MS)
@@ -1537,7 +1540,12 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     }, 30000)
 
     it('ILLEGAL_GENERATION about a generation the member left fails that commit alone: no fetcher restart', async () => {
-      const { deliveries, joins, crashes } = await startMember()
+      // With the request timeout not enforced, the commit outlives the round's drain
+      // (`requestTimeout`): the round joins generation 2 while it is on the wire.
+      const { deliveries, joins, crashes } = await startMember(
+        {},
+        { client: { requestTimeout: 1000, enforceRequestTimeout: false } }
+      )
       const starts = createFetchManager.starts.count
       const commitGate = cluster.schedule.hold({ api: 'OffsetCommit' })
       teardown.push(() => commitGate.release())

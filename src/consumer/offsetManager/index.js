@@ -443,8 +443,10 @@ module.exports = class OffsetManager {
    * @param {object} payload the `Broker#offsetCommit` payload
    * @param {{guard?: Function, fence?: import('../../producer/generation'), since?: number,
    *   attempt?: CommitAttempt, onAccepted?: Function, onWrite?: () => void,
-   *   origin?: import('../joinWindow').RequestOrigin}} [options] the origin the join window admits
-   *   the request as (`CoordinatorLookup#send`); an immutable caller identity, checked through
+   *   origin?: import('../joinWindow').RequestOrigin, claim?: { token: number }}} [options] the
+   *   origin the join window admits the request as (`CoordinatorLookup#send`); the membership
+   *   identity the request is checked and stamped under, as it stands (`commitOffsets`), the one
+   *   current at the call by default; an immutable caller identity, checked through
    *   transmission and settlement; the terminal fence that binds the coordinator discovery and
    *   the metadata refresh a refused topic id starts; for a default selection, the seek clock it
    *   was selected at, so a cell no longer authorized refuses the request before it is written
@@ -468,16 +470,27 @@ module.exports = class OffsetManager {
    */
   async sendOffsetCommit(
     payload,
-    { guard = null, callerGuard = guard, fence, since, attempt, onAccepted, onWrite, origin } = {}
+    {
+      guard = null,
+      callerGuard = guard,
+      fence,
+      since,
+      attempt,
+      onAccepted,
+      onWrite,
+      origin,
+      claim,
+    } = {}
   ) {
     const token = this.ownership?.token()
+    const owner = claim ?? { token }
     const { revision } = this.membership()
     const release = this.ownership?.retain(token)
     let beforeWrite = true
     let decoded = null
     let answered = false
     const check = () =>
-      this.ownership?.refusal(token) ||
+      this.ownership?.refusal(owner.token) ||
       guard?.() ||
       (beforeWrite &&
         ((since !== undefined && this.seekRefusal(payload.topics, since)) ||
@@ -536,12 +549,12 @@ module.exports = class OffsetManager {
       const stampRefusal = (refusal) =>
         stampOwnership(
           stampGeneration(stampOffsetCommit(refusal, this.ownership), payload.groupGenerationId),
-          token
+          owner.token
         )
       const stamped = stampMembership(
         stampOwnership(
           stampGeneration(stampOffsetCommit(error, this.ownership), payload.groupGenerationId),
-          token
+          owner.token
         ),
         revision
       )
@@ -1564,6 +1577,9 @@ module.exports = class OffsetManager {
    *   sees the error.
    * @param {import('../joinWindow').RequestOrigin} [options.origin] what the join window admits
    *   the commit as: `auto` for an automatic one, `user` otherwise, unless given
+   * @param {{ token: number }} [options.claim] the caller's membership identity, which the caller
+   *   may move to the ownership a round renews while the commit is in flight; checked as it stands
+   *   at each check. The identity current at the call, by default
    * @returns {Promise<void>}
    * @throws {Error} the commit's failure, or `JoinWindowDeferral`, unwritten, when the join window
    *   does not admit it
@@ -1573,8 +1589,9 @@ module.exports = class OffsetManager {
     if (!this.ownership && !options.guard) return this.commitWithOwnership(offsets, options)
     const token = this.ownership?.token()
     const release = this.ownership?.retain(token)
+    const owner = options.claim ?? { token }
     const callerGuard = options.guard || null
-    const guard = () => this.ownership?.refusal(token) || callerGuard?.() || null
+    const guard = () => this.ownership?.refusal(owner.token) || callerGuard?.() || null
     try {
       return await this.commitWithOwnership(offsets, { ...options, guard, callerGuard, token })
     } finally {
@@ -1592,10 +1609,11 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} offsets the selected offsets
    * @param {{partitions?: object[], auto?: boolean, guard: Function, fence?: object,
-   *   token?: number, origin?: import('../joinWindow').RequestOrigin}} options the immutable guard
-   *   and the caller's optional terminal fence, retained through recovery so a replaced caller
-   *   publishes no coordinator to either the manager or membership; the membership identity the
-   *   commit began under; what the join window admits the commit as (`auto` or `user` by default)
+   *   token?: number, claim?: { token: number }, origin?: import('../joinWindow').RequestOrigin}}
+   *   options the immutable guard and the caller's optional terminal fence, retained through
+   *   recovery so a replaced caller publishes no coordinator to either the manager or membership;
+   *   the membership identity the commit began under, and the one it is checked under (`claim`,
+   *   `commitOffsets`); what the join window admits the commit as (`auto` or `user` by default)
    * @returns {Promise<void>} automatic refusals resolve without publishing
    * @throws {Error} explicit refusals or the original broker error
    */
@@ -1608,6 +1626,7 @@ module.exports = class OffsetManager {
       callerGuard,
       fence,
       token,
+      claim,
       origin = auto ? 'auto' : 'user',
     } = {}
   ) {
@@ -1645,6 +1664,7 @@ module.exports = class OffsetManager {
         fence,
         since,
         token,
+        claim,
         origin,
       })
       const refusal = guard?.()
@@ -1746,10 +1766,11 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} payload the `Broker#offsetCommit` payload
    * @param {{topic: string, partitions: {partition: number|string, offset: string}[]}[]} topics
-   * @param {{guard?: Function, fence?: object, since?: number, token?: number}} [options] the
-   *   guard is checked again before local publication; the fence binds the coordinator discovery;
-   *   `since` is the seek clock of a default selection; `token` is the membership identity the
-   *   commit began under and retains, whose history decides whether the commit is reported
+   * @param {{guard?: Function, fence?: object, since?: number, token?: number,
+   *   claim?: { token: number }}} [options] the guard is checked again before local publication;
+   *   the fence binds the coordinator discovery; `since` is the seek clock of a default selection;
+   *   `token` is the membership identity the commit began under and retains, whose history
+   *   decides whether the commit is reported; `claim`, the one it is sent under (`sendOffsetCommit`)
    * @returns {Promise<void>}
    * @throws {Error} whatever the commit raised; nothing is recorded then
    */

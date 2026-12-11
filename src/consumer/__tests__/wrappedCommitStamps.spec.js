@@ -44,7 +44,9 @@ describe('Consumer > an escaping commit error from a generation the member has l
   const answerIllegalGeneration = async ({ rejoin, escape = true }) => {
     const cluster = groupScript(createScriptedCluster({ nodes: NODES }), { batches: 2 })
     const resolved = jest.spyOn(Runner.prototype, 'resolveRebalanceVerdict')
-    consumer = new Kafka(cluster.kafkaOptions({ requestTimeout: 20000 })).consumer({
+    consumer = new Kafka(
+      cluster.kafkaOptions({ requestTimeout: 1000, enforceRequestTimeout: false })
+    ).consumer({
       groupId: 'escaping-commit',
       autoCommit: false,
       heartbeatInterval: 100,
@@ -74,7 +76,8 @@ describe('Consumer > an escaping commit error from a generation the member has l
     release()
     await commitGate.arrived()
     if (rejoin) {
-      // The commit is sent before the rejoin: inside a round's join window it would wait for it.
+      // The commit is sent before the rejoin and, with the request timeout not enforced, outlives
+      // the round's drain (`requestTimeout`): the round joins generation 2 while it is on the wire.
       const join = cluster.schedule.hold({ api: 'JoinGroup' })
       cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: REBALANCE_IN_PROGRESS })
       const { fields } = await join.arrived()

@@ -1318,6 +1318,8 @@ describe('Consumer > RebalanceCoordinator', () => {
       await expect(
         group.recoverFromFetch(createErrorFromCode(6)) // NOT_LEADER_FOR_PARTITION
       ).resolves.toBeUndefined()
+      // The round opens its join window before it joins.
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(cluster.refreshMetadata).toHaveBeenCalled()
       expect(joinAndSync).toHaveBeenCalledTimes(1)
