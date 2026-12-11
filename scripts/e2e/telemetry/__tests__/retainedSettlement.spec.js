@@ -43,6 +43,7 @@ const run = async (
       }
     },
     usage: () => ({ rss: 10000, heapUsed: heap, external: 50, arrayBuffers: 20 }),
+    spaces: () => [{ space_name: 'old_space', space_used_size: heap }],
   }
   const memory =
     Meter === ProcessMemory ? new Meter(sources) : new Meter(log, dir, 'scalar', sources)
@@ -168,6 +169,7 @@ test('invokes scalar hooks immediately after the second GC and around only the o
     sleep: async (ms) => order.push(`sleep:${ms}`),
     settleTurn: async () => order.push('turn'),
     usage: () => ({ rss: 100, heapUsed: 10, external: 7, arrayBuffers: 3 }),
+    spaces: () => [{ space_name: 'old_space', space_used_size: 10 }],
   })
   try {
     await memory.settled((_round, stage) => order.push(stage))
