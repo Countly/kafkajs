@@ -40,6 +40,7 @@ const {
   ProducerProbe,
   coordinatorOf,
   describeError,
+  firstProduceMs,
   readData,
 } = require('./fixtures/liveProbe')
 const {
@@ -808,8 +809,8 @@ describeRestart('Producer > transaction recovery (live)', () => {
         ]
         cleanup.add('state spies', () => spies.forEach((spy) => spy.mockRestore()))
 
-        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
-        await createTopic({ topic: inputTopic, partitions: 1, replicas: 3, awaitFullIsr: true })
+        const warmUp = await createTopic({ topic, partitions: 1, replicas: 3, warmUp: true })
+        await createTopic({ topic: inputTopic, partitions: 1, replicas: 3 })
         const admin = new Kafka({ brokers, logLevel: logLevel.NOTHING }).admin()
         await admin.connect()
         cleanup.add('admin', () => admin.disconnect())
@@ -962,6 +963,7 @@ describeRestart('Producer > transaction recovery (live)', () => {
           },
           wireVersions: wireVersionsOf(requests),
           wire: { frames: sockets.frames.trace(), replies: repliesOf(requests) },
+          warmUp: { durationMs: warmUp.durationMs, firstProduceMs: firstProduceMs(requests) },
           transactionVersion: cluster.level,
           inputBefore,
           staged,

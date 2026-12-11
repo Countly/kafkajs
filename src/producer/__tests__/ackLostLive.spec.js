@@ -18,6 +18,7 @@ const {
   ProducerProbe,
   coordinatorOf,
   describeError,
+  firstProduceMs,
   leaderOf,
   settle,
   traceCalls,
@@ -175,11 +176,11 @@ describeAckLost('Producer and consumer > a lost answer is retried without loss (
       const maxRequestSize = 1048576
 
       await cleanup.run(async () => {
-        await createTopic({
+        const warmUp = await createTopic({
           topic,
           partitions: 1,
           replicas: 3,
-          awaitFullIsr: true,
+          warmUp: true,
           config: [{ name: 'retention.ms', value: '-1' }],
         })
         const producer = kafkaOf({
@@ -269,6 +270,7 @@ describeAckLost('Producer and consumer > a lost answer is retried without loss (
           },
           wireVersions: wireVersionsOf(requests),
           wire: { frames: sockets.frames.trace(), replies: repliesOf(requests) },
+          warmUp: { durationMs: warmUp.durationMs, firstProduceMs: firstProduceMs(requests) },
           drops: drop.dropped,
           applied: { seen: applied, writes: writesWhenApplied, copies: copiesWhenApplied },
           resolved: describeError(outcome.error),

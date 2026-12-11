@@ -21,6 +21,7 @@ const { batch } = require('../../protocol/requests/fetch/__tests__/fixtures/reco
 const { createChaosSocketFactory } = require('../../../testHelpers/chaosSocket')
 const { BrokerBouncer } = require('../../../testHelpers/leaderElection')
 const rawLog = require('../../../testHelpers/rawLog')
+const { WARM_UP_HEADER } = require('../../../testHelpers/topicWarmUp')
 const { createTopic } = require('testHelpers')
 const { Kafka } = require('../../../index')
 const { waitForCondition } = require('../../consumer/__tests__/fixtures/liveScenario')
@@ -36,6 +37,7 @@ const {
   batchOwnership,
   dataRecords,
   describeError,
+  firstProduceMs,
   probeLayout,
   readUntilCovered,
   retryCoordinator,
@@ -3603,6 +3605,39 @@ describe('Producer > the live scenarios harness', () => {
       ])
 
       expect(dataRecords(log).map(({ value }) => value)).toEqual(['p0a', 'p0b', 'p1'])
+    })
+
+    test('dataRecords leaves the warm-up records out by their header and keeps every other record', () => {
+      const data = (value, headers = {}) => ({
+        value,
+        headers,
+        batchContext: { isControlBatch: false },
+      })
+      const log = new Map([
+        [
+          0,
+          {
+            records: [
+              data('warm-up', { [WARM_UP_HEADER]: Buffer.from('1') }),
+              data('a', { other: Buffer.from('1') }),
+              data('b'),
+            ],
+          },
+        ],
+      ])
+
+      expect(dataRecords(log).map(({ value }) => value)).toEqual(['a', 'b'])
+    })
+
+    test('firstProduceMs is the duration of the first Produce request, or null without one', () => {
+      const requests = [
+        { apiName: 'Metadata', duration: 900 },
+        { apiName: 'Produce', duration: 12 },
+        { apiName: 'Produce', duration: 3 },
+      ]
+
+      expect(firstProduceMs(requests)).toBe(12)
+      expect(firstProduceMs(requests.slice(0, 1))).toBeNull()
     })
 
     test('describeError keeps the identifying fields, follows causes and drops the rest', () => {

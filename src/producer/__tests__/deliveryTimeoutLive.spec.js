@@ -16,6 +16,7 @@ const {
   ProducerProbe,
   dataRecords,
   describeError,
+  firstProduceMs,
   leaderOf,
   sequenceGaps,
   settle,
@@ -85,7 +86,7 @@ describeDeadline('Producer > a lost Produce answer and the delivery deadline (li
       }
 
       await cleanup.run(async () => {
-        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
+        const warmUp = await createTopic({ topic, partitions: 1, replicas: 3, warmUp: true })
         const kafka = new Kafka({
           clientId,
           brokers,
@@ -188,6 +189,7 @@ describeDeadline('Producer > a lost Produce answer and the delivery deadline (li
           replay: REPLAY,
           wireVersions: wireVersionsOf(requests),
           wire: { frames: sockets.frames.trace(), replies: repliesOf(requests) },
+          warmUp: { durationMs: warmUp.durationMs, firstProduceMs: firstProduceMs(requests) },
           leader,
           drops: drop.dropped,
           timing: { appliedAtMs, waitingWhenApplied, elapsedMs, writesAtExpiry },
