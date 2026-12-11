@@ -165,9 +165,11 @@ const settledPartitions = (admin, topics) =>
  * Asks one broker, over a connection of its own, which node coordinates each key.
  * @param {number} port the broker's plaintext port
  * @param {{ key: string, coordinatorType: number }[]} lookups
- * @returns {Promise<string[]>} one line per key the broker does not name the moved node for
+ * @param {string} expected the moved node's `host:port` on the plaintext listener
+ * @returns {Promise<string[]>} one line per key the broker does not name the moved node and its
+ *   address for, or answers with an error
  */
-const disagreementsOf = async (port, lookups) => {
+const disagreementsOf = async (port, lookups, expected) => {
   const connection = new Connection({
     host: HOST,
     port,
@@ -180,18 +182,29 @@ const disagreementsOf = async (port, lookups) => {
   const disagreements = []
   try {
     await connection.connect()
-    for (const { key, coordinatorType } of lookups) {
-      const request = FindCoordinator.protocol({ version: 4 })({
-        groupId: key,
-        coordinatorType,
-      })
-      const { errorCode, coordinator } = await connection.send(request)
-      if (errorCode !== 0 || coordinator.nodeId !== MOVED_NODE) {
+    const answers = await Promise.allSettled(
+      lookups.map(({ key, coordinatorType }) =>
+        connection.send(FindCoordinator.protocol({ version: 4 })({ groupId: key, coordinatorType }))
+      )
+    )
+    answers.forEach((answer, i) => {
+      const { key } = lookups[i]
+      if (answer.status === 'rejected') {
+        disagreements.push(`${key}: ${answer.reason?.message}`)
+        return
+      }
+      const { coordinator } = answer.value
+      if (
+        coordinator.nodeId !== MOVED_NODE ||
+        `${coordinator.host}:${coordinator.port}` !== expected
+      ) {
         disagreements.push(
-          `${key}: error ${errorCode}, node ${coordinator.nodeId} (${coordinator.host}:${coordinator.port})`
+          `${key}: node ${coordinator.nodeId} (${coordinator.host}:${coordinator.port}), want node ${MOVED_NODE} (${expected})`
         )
       }
-    }
+    })
+  } catch (error) {
+    disagreements.push(`connection: ${error?.message}`)
   } finally {
     await connection.disconnect()
   }
@@ -223,10 +236,13 @@ const coordinatorsBack = async (admin, { groups, transactions }, plaintextPort) 
     ...groups.map((key) => ({ key, coordinatorType: COORDINATOR_TYPES.GROUP })),
     ...transactions.map((key) => ({ key, coordinatorType: COORDINATOR_TYPES.TRANSACTION })),
   ]
+  const expected = `${HOST}:${plaintextPort(MOVED_NODE)}`
   let disagreements = []
   await waitUntil('every broker naming the moved node as coordinator', 120000, async () => {
     disagreements = (
-      await Promise.all([1, 2, 3].map((id) => disagreementsOf(plaintextPort(id), lookups)))
+      await Promise.all(
+        [1, 2, 3].map((id) => disagreementsOf(plaintextPort(id), lookups, expected))
+      )
     ).flat()
     return disagreements.length === 0
   }).catch((error) => {
@@ -612,8 +628,9 @@ describe('endpoint ownership (live)', () => {
       Promise.all(
         lanes.map((lane, i) =>
           step(`${label} (${lane.spec.name})`, () => work(lane, i)).catch((error) => {
-            error.message += `\nlast client warnings:\n${lane.log.join('\n')}`
-            throw error
+            throw new Error(`${error.message}\nlast client warnings:\n${lane.log.join('\n')}`, {
+              cause: error,
+            })
           })
         )
       )
@@ -734,13 +751,14 @@ describe('endpoint ownership (live)', () => {
           groups: [{ groupId: lane.keys.offsets, topics: [{ topic: lane.topic }] }],
           requireStable: true,
         })
+        const read = committed
+          .flatMap(({ partitions }) => partitions)
+          .map(({ partition, offset, errorCode }) => [partition, offset, errorCode ?? 0])
+          .sort()
         assert.deepEqual(
-          committed
-            .flatMap(({ partitions }) => partitions)
-            .map(({ partition, offset }) => [partition, offset])
-            .sort(),
-          Array.from({ length: PARTITIONS }, (_, partition) => [partition, '2']),
-          `${name}: offsets read back after the move`
+          read,
+          Array.from({ length: PARTITIONS }, (_, partition) => [partition, '2', 0]),
+          `${name}: offsets read back after the move; an error code 88 means the stable read ran out of retries before the commit markers landed, offset 1 with code 0 means the commit never landed`
         )
         const { groups } = await lane.admin.describeGroups([lane.keys.classic])
         assert.equal(groups[0].state, 'Stable', `${name}: classic group state`)
@@ -775,13 +793,14 @@ describe('endpoint ownership (live)', () => {
       }
     }, closeLanes).catch((error) => {
       // The checks after the steps run outside `eachLane`, so show every lane's warnings here.
-      if (!error.message.includes('last client warnings:')) {
-        const logs = lanes
-          .filter(({ log }) => log.length > 0)
-          .map(({ spec, log }) => `[${spec.name}]\n${log.join('\n')}`)
-        if (logs.length > 0) error.message += `\nlast client warnings:\n${logs.join('\n')}`
-      }
-      throw error
+      if (error?.message?.includes('last client warnings:')) throw error
+      const logs = lanes
+        .filter(({ log }) => log.length > 0)
+        .map(({ spec, log }) => `[${spec.name}]\n${log.join('\n')}`)
+      if (logs.length === 0) throw error
+      throw new Error(`${error?.message}\nlast client warnings:\n${logs.join('\n')}`, {
+        cause: error,
+      })
     })
   })
 
