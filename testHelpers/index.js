@@ -420,8 +420,8 @@ const warmUpNewTopic = async (topic, partitions) => {
     brokers: [`${getHost()}:9092`],
     requestTimeout: WARM_UP_REQUEST_TIMEOUT_MS,
   }).producer({ idempotent: true })
-  await producer.connect()
   try {
+    await producer.connect()
     return await warmUpTopic(producer, topic, partitions)
   } finally {
     await producer.disconnect({ timeout: WARM_UP_DISCONNECT_MS })
