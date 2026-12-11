@@ -4091,6 +4091,7 @@ describe('telemetry churn complete-stream accounting', () => {
     requestKey: `r${index}`,
     socketId: 1,
     uuid: U,
+    subscriptionId: 7,
     writeAt: index * 10,
     response: { errorCode: 0, uuid: U, responseAt: index * 10 + 5 },
     ...over,
@@ -4100,6 +4101,7 @@ describe('telemetry churn complete-stream accounting', () => {
       response: {
         errorCode: 0,
         uuid: U,
+        subscriptionId: 7,
         requestedMetrics: ['org.apache.kafka.'],
         responseAt: index * 10 + 5,
       },
