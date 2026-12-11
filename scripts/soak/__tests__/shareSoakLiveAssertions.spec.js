@@ -83,6 +83,11 @@ const verify = (recording) =>
   })
 
 describe('share soak live verifier assertions', () => {
+  test('stamps the settle row once, after the last assertion of the live spec', () => {
+    expect(source.match(/owner\.settle\(\)/g)).toHaveLength(1)
+    expect(source.lastIndexOf('expect(')).toBeLessThan(source.indexOf('owner.settle()'))
+  })
+
   test('proves active heartbeats and every original zero-interval leave separately', () => {
     expect(() => verify(fixture())).not.toThrow()
   })
