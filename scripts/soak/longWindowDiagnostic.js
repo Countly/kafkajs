@@ -118,7 +118,11 @@ class LongWindowDiagnostic {
     try {
       result = await owner.run()
     } catch (error) {
-      this.write('failure.json', { error: error.stack, partial: owner.evidence() })
+      this.write('failure.json', {
+        error: error.stack,
+        inner: require('./telemetryChurn').describeError(error),
+        partial: owner.evidence(),
+      })
       throw error
     } finally {
       await owner.close()

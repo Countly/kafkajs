@@ -1,6 +1,7 @@
 const Cluster = require('../index')
 const { runWithDeadline, currentDeadline } = require('../../admin/deadline')
 const BrokerPool = require('../brokerPool')
+const MetadataHold = require('../metadataHold')
 const ClientTelemetry = require('../../telemetry/client')
 const TelemetryMetrics = require('../../telemetry/metrics')
 const builderFactory = require('../connectionPoolBuilder')
@@ -151,6 +152,7 @@ describe('dedicated telemetry transport', () => {
     const pool = Object.create(BrokerPool.prototype)
     pool.telemetryEndpointRevision = 0n
     pool.telemetryAdvertisements = new WeakMap()
+    pool.metadataHold = new MetadataHold(() => {})
     let ready = true
     const broker = {
       nodeId: 1,
@@ -454,7 +456,8 @@ describe('telemetry targets', () => {
   /**
    * Opens telemetry's own connection to the bootstrap address and holds its first Get, then has
    * the application read Metadata and connect both listed brokers.
-   * @returns {Promise<object>} the cluster, the scripted cluster, the manual clock and the spied builder
+   * @returns {Promise<object>} the cluster, the scripted cluster, the manual clock, the spied
+   *   builder and the held Get
    */
   const telemetryOnBootstrapThenOrdinary = async () => {
     const { cluster, scripted } = await plainlyConnected({ profile: 'telemetry', nodes: 2 })
@@ -466,23 +469,34 @@ describe('telemetry targets', () => {
     await applicationConnects(cluster, 0)
     await cluster.brokerPool.brokers[1].connect()
     for (let attempt = 0; attempt < 10; attempt++) await turn()
-    return { cluster, scripted, manual, built }
+    return { cluster, scripted, manual, built, hold }
   }
 
-  it('telemetry leaves its own connection to the bootstrap address on the first Metadata answer that lists brokers and sends its Get to a connected listed broker', async () => {
-    const { cluster, scripted, manual, built } = await telemetryOnBootstrapThenOrdinary()
+  // The bootstrap broker stays in service after the move, so the Get written there takes its answer.
+  it('telemetry lets its Get on its own connection to the bootstrap address take its answer when the first Metadata answer lists brokers, then leaves that connection and sends its next request on its own connection to a connected listed broker', async () => {
+    const { cluster, scripted, manual, built, hold } = await telemetryOnBootstrapThenOrdinary()
     try {
       expect(manual.client.candidate).toBeNull()
-      expect(manual.client.handle).toBeNull()
+      expect(manual.client.running?.action).toBe('get')
+      expect(scripted.socketOf(0, 2).destroyed).toBe(false)
       expect(built).toHaveBeenCalledTimes(1)
       expect(built.mock.calls[0][0]).toMatchObject({ nodeId: null, host: 'node0' })
 
-      fire(manual)
-      await until(() => telemetryGets(scripted).length === 2)
+      hold.deliver()
+      await until(() => built.mock.calls.length === 2 && manual.client.running === null)
+      await until(() => scripted.socketOf(0, 2).destroyed)
 
-      expect(built).toHaveBeenCalledTimes(2)
+      expect(telemetryGets(scripted)[0].answeredOrder).toBeDefined()
+      expect(manual.client.failures).toBe(0)
       expect(built.mock.calls[1][0].nodeId).not.toBeNull()
-      expect(connectionOf(telemetryGets(scripted)[1])).not.toBe('0/2')
+
+      fire(manual)
+      const telemetryRequests = () =>
+        scripted
+          .requests()
+          .filter(({ api }) => api === 'GetTelemetrySubscriptions' || api === 'PushTelemetry')
+      await until(() => telemetryRequests().length === 2)
+      expect(connectionOf(telemetryRequests()[1])).not.toBe('0/2')
     } finally {
       scripted.cancelReplyHolds()
       manual.client.suspend()

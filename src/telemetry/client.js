@@ -1,6 +1,8 @@
 const { KafkaJSNonRetriableError, KafkaJSInvalidConfigurationError } = require('../errors')
 const TelemetryPayload = require('./payload')
 const MAX_TIMER = 2147483647
+/** What a request returns when it stops before writing because its bootstrap address was left. */
+const LEFT = Symbol('left')
 const UUID =
   /^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Globals are read per call so fake timers installed after load drive the default clock.
@@ -160,6 +162,13 @@ module.exports = class ClientTelemetry {
    * client instance id and subscription are kept; the immediate unknown-subscription recovery is
    * available again, since an earlier one was spent on the endpoint left. `reattach` then opens a
    * socket on a listed broker the application has connected.
+   *
+   * The bootstrap address (node id null) is left differently when a request holds a socket or an
+   * open there: the broker behind it is still in service, so the request settles there instead of
+   * being cut with its request unanswered. An open finishes its setup, and a written Get or push
+   * takes its answer and is handled as usual; nothing new is written on that socket. Then the
+   * socket is retired, a request that stopped before writing runs again at once, and telemetry
+   * re-attaches (see `retireLeft`). The request's watchdog still bounds the wait.
    * @returns {void}
    */
   leaveWithdrawnCandidate() {
@@ -174,6 +183,10 @@ module.exports = class ClientTelemetry {
     this.candidate = null
     this.recoveryUsed = false
     const op = this.running
+    if (op && candidate.nodeId === null && (op.handle || op.opening)) {
+      op.leaving = true
+      return
+    }
     if (op) {
       this.running = null
       this.abandon(op)
@@ -210,6 +223,20 @@ module.exports = class ClientTelemetry {
     )
       return
     this.run('attach').catch(() => this.stop())
+  }
+
+  /**
+   * Retires the bootstrap socket a request settled on after `leaveWithdrawnCandidate` deferred the
+   * leave, so the next request opens on a listed broker.
+   * @param {object} op the settled request
+   * @returns {void}
+   */
+  retireLeft(op) {
+    const handle = op.handle
+    if (this.handle === handle) this.handle = null
+    this.transportRevision = this.issue()
+    this.payload.retire()
+    if (handle) this.observeRetire(handle)
   }
 
   /** @param {object} handle captured dedicated socket @returns {void} rejection observed immediately */
@@ -281,6 +308,7 @@ module.exports = class ClientTelemetry {
     const work = async () => {
       if (!op.handle && !(await this.attach(op))) return null
       if (!current() || action === 'attach') return null
+      if (op.leaving) return LEFT
       const options = { guard: () => (current() ? null : this.error('closed')) }
       if (action === 'get') {
         this.state = 'GETTING'
@@ -306,6 +334,7 @@ module.exports = class ClientTelemetry {
       })
       if (!result || !current() || !resource.isCurrent() || !this.metrics.isCurrent(op.snapshot))
         return null
+      if (op.leaving) return LEFT
       op.result = result
       op.phase = 'push'
       options.guard = () =>
@@ -354,6 +383,10 @@ module.exports = class ClientTelemetry {
       }
       if (op.expired || this.clock.now() >= op.deadline)
         throw Object.assign(this.error('timeout'), { retriable: true })
+      if (response === LEFT) {
+        this.schedule(action, 0)
+        return
+      }
       if (response === null) {
         if (this.state !== 'DORMANT') this.schedule(action, this.interval())
         return
@@ -393,8 +426,10 @@ module.exports = class ClientTelemetry {
         this.running = null
         this.clock.clearTimeout(this.watchdog)
         this.watchdog = null
+        if (op.leaving) this.retireLeft(op)
         // Its timer already fired (and waited out any throttle), so the due request runs now.
         if (op.due) this.run(op.due).catch(() => this.stop())
+        else if (op.leaving) this.reattach()
       }
     }
   }

@@ -6,7 +6,10 @@ const os = require('os')
 const path = require('path')
 const {
   canonicalUuid,
+  judgeListedTelemetry,
+  listedTelemetry,
   readCreatedTopicConfig,
+  readMetadata,
   TelemetryExportReader,
   TelemetryWireObserver,
   withTelemetryResource,
@@ -4803,5 +4806,164 @@ describe('offline decoder preparation', () => {
       ])
     )
     expect(args.slice(-2)).toEqual(['org.countly.kafkajs.telemetry.FullTelemetryDecoder', raw])
+  })
+})
+
+describe('listed telemetry stream', () => {
+  const metadata = (index, responseAt) => ({
+    type: 'request',
+    apiKey: 3,
+    index,
+    socketId: 1,
+    writeAt: responseAt - 1,
+    response: { responseAt },
+  })
+  const connect = (index, socketId, at) => ({ type: 'connect', index, socketId, at })
+  const push = (index, socketId, over = {}) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    socketId,
+    uuid: ID,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response: { errorCode: 0, responseAt: index * 10 + 1 },
+    ...over,
+  })
+  const get = (index, socketId, over = {}) => ({
+    type: 'request',
+    apiKey: 71,
+    index,
+    socketId,
+    uuid: ID,
+    writeAt: index * 10,
+    response: { errorCode: 0, uuid: ID, responseAt: index * 10 + 1 },
+    ...over,
+  })
+  const listed = { segment: 's', ordinal: 3 }
+  const established = [metadata(1, 10), connect(2, 3, 11), push(3, 3)]
+
+  test('returns the one open socket that carried an accepted Push written after the Metadata answer', () => {
+    expect(listedTelemetry(established, [listed], ID)).toBe(listed)
+    expect(readMetadata(established)).toBe(true)
+  })
+
+  test('accepts a successful Get after the Metadata answer when an empty subscription sends no Push', () => {
+    const polling = [metadata(1, 10), connect(2, 3, 11), get(3, 3)]
+    expect(listedTelemetry(polling, [listed], ID)).toBe(listed)
+  })
+
+  test('keeps a socket dialed before the Metadata answer that telemetry still pushes on after it', () => {
+    const kept = [connect(1, 3, 5), metadata(2, 10), push(3, 3)]
+    expect(listedTelemetry(kept, [listed], ID)).toBe(listed)
+  })
+
+  test.each([
+    ['no Metadata answer', [connect(2, 3, 11), push(3, 3)], [listed]],
+    [
+      'an unanswered Metadata request',
+      [{ ...metadata(1, 10), response: undefined }, connect(2, 3, 11), push(3, 3)],
+      [listed],
+    ],
+    [
+      'a bootstrap-address socket whose accepted Push was written before the Metadata answer',
+      [connect(1, 3, 1), push(2, 3), metadata(3, 25)],
+      [listed],
+    ],
+    ['no accepted Push on the socket', [metadata(1, 10), connect(2, 3, 11)], [listed]],
+    [
+      'an accepted Push on another socket',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 4)],
+      [listed],
+    ],
+    [
+      'a refused Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { response: { errorCode: 7 } })],
+      [listed],
+    ],
+    [
+      'an empty Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { metricsBytes: 0 })],
+      [listed],
+    ],
+    [
+      'only a terminating Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { terminating: true })],
+      [listed],
+    ],
+    [
+      "another client's Push",
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        push(3, 3, { uuid: canonicalUuid('AAAAAAAAAAAAAAAAAAAAAA') }),
+      ],
+      [listed],
+    ],
+    [
+      'a failed Get',
+      [metadata(1, 10), connect(2, 3, 11), get(3, 3, { response: { errorCode: 7 } })],
+      [listed],
+    ],
+    [
+      'a Get written before the Metadata answer',
+      [connect(1, 3, 1), get(2, 3), metadata(3, 25)],
+      [listed],
+    ],
+    [
+      'a Push written before the Metadata answer but answered after it',
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        push(3, 3, { writeAt: 5, response: { errorCode: 0, responseAt: 15 } }),
+      ],
+      [listed],
+    ],
+    [
+      'an unanswered Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { response: undefined })],
+      [listed],
+    ],
+    [
+      'a Get answered for another client',
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        get(3, 3, {
+          response: { errorCode: 0, uuid: canonicalUuid('AAAAAAAAAAAAAAAAAAAAAA'), responseAt: 31 },
+        }),
+      ],
+      [listed],
+    ],
+    ['the bootstrap socket still open beside it', established, [{ ordinal: 2 }, listed]],
+    ['no open telemetry socket', established, []],
+  ])('refuses %s', (_name, records, open) => {
+    expect(listedTelemetry(records, open, ID)).toBeUndefined()
+  })
+
+  test.each([
+    ['no Metadata answer', [connect(2, 3, 11), push(3, 3)], [listed], /no Metadata answer/],
+    ['no open telemetry socket', established, [], /0 open telemetry sockets/],
+    [
+      'two open telemetry sockets',
+      established,
+      [{ ordinal: 2 }, listed],
+      /2 open telemetry sockets/,
+    ],
+    [
+      'an open socket without an exchange after the answer',
+      [metadata(1, 10), connect(2, 3, 11)],
+      [listed],
+      /telemetry socket \(3\) has no accepted Get or Push/,
+    ],
+  ])('names the failing condition for %s', (_name, records, open, reason) => {
+    expect(judgeListedTelemetry(records, open, ID)).toEqual({
+      waiting: expect.stringMatching(reason),
+    })
+  })
+
+  test('reads no Metadata from a transcript without an answered Metadata request', () => {
+    expect(readMetadata([connect(1, 1, 1), push(2, 1)])).toBe(false)
   })
 })

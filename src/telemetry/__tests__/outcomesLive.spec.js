@@ -14,6 +14,7 @@ const { runCase } = require('../../../scripts/e2e/telemetry/evidence')
 const { runShareEnvelope } = require('../../../scripts/e2e/telemetry/shareEnvelope')
 const {
   TelemetryWireObserver,
+  listedTelemetry,
   readCreatedTopicConfig,
   withTelemetryResource,
 } = require('../../../testHelpers/telemetryFixtures')
@@ -548,26 +549,22 @@ class OutcomeCase {
   }
 
   /**
-   * Waits for a faulted member's stream on the socket it keeps. Telemetry starts on the bootstrap
-   * address and leaves that socket on the client's first Metadata answer that lists brokers, so a
-   * fault is armed only once that first telemetry socket closed and the one open telemetry socket
-   * carried an accepted normal Push.
+   * Waits for a faulted member's stream on the socket it keeps after it reads Metadata (see
+   * `listedTelemetry`), so a fault is never armed on a bootstrap-address socket telemetry leaves.
+   * Telemetry must also have left its first socket: that one is closed by the time the stream on
+   * another socket is established.
    * @param {object} member `{ client, observer, faults }` of a client that has read Metadata
    * @returns {Promise<string>} the client instance UUID
    */
   async establishListed({ client, observer, faults }) {
     const uuid = await client.clientInstanceId({ timeout: 5000 })
-    await this.find('an established telemetry stream on a listed broker', 8000, () => {
-      const first = faults.records.find((r) => r.telemetry)
-      const open = faults.telemetry()
-      return (
-        first?.closed &&
-        open.length === 1 &&
-        observer
-          .accepted({ uuid })
-          .find((p) => p.socketId === open[0].ordinal && p.metricsBytes > 0)
-      )
-    })
+    await this.find(
+      'an established telemetry stream on a listed broker',
+      8000,
+      () =>
+        faults.records.find((r) => r.telemetry)?.closed &&
+        listedTelemetry(observer.readTranscript(), faults.telemetry(), uuid)
+    )
     return uuid
   }
 

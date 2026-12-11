@@ -16,6 +16,7 @@ const MetadataCache = require('./metadataCache')
 const OrdinaryTopology = require('./ordinaryTopology')
 const BootstrapTransport = require('./bootstrapTransport')
 const MetadataRequests = require('./metadataRequests')
+const MetadataHold = require('./metadataHold')
 const createRetry = require('../retry')
 const shuffle = require('../utils/shuffle')
 const { CLUSTER_REBOOTSTRAP } = require('./instrumentationEvents')
@@ -338,6 +339,14 @@ module.exports = class BrokerPool {
 
     this.telemetryAdvertisementListener = null
     /**
+     * This pool's Metadata requests not yet settled, counted by each broker and held by the line
+     * until an answer is published; see `telemetryCandidates`. Its release wakes telemetry only
+     * while a bootstrap broker is attached, the only time the count changes the candidates.
+     */
+    this.metadataHold = new MetadataHold(() => {
+      if (this.bootstrap.broker) this.notifyTelemetryAdvertisements()
+    })
+    /**
      * Every broker of this pool is built here, so each one names the identity the pool currently
      * holds in its ApiVersions requests, follows the pool's recovery strategy and reports a
      * REBOOTSTRAP_REQUIRED answer to `onApiVersionsFailure`.
@@ -359,6 +368,7 @@ module.exports = class BrokerPool {
           nodeId: broker.nodeId ?? -1,
         }),
         onApiVersionsFailure: (error, source) => this.onApiVersionsFailure(error, source),
+        metadataHold: this.metadataHold,
         ...options,
       })
       this.bindTelemetryNode(broker)
@@ -946,11 +956,18 @@ module.exports = class BrokerPool {
    * any application connection, so the application's requests are the same with telemetry on or off.
    *
    * - an ordinary broker is connected: the advertisements of the connected ordinary brokers;
-   * - else the bootstrap broker is connected: its advertisement alone (node id null), the address
-   *   and versions it already negotiated, used only as the address of telemetry's own connection;
-   * - else none: telemetry waits until the application connects a broker. Once a Metadata image
-   *   names brokers the bootstrap broker is gone, so telemetry waits for a listed broker and
-   *   opens its own connection to it as soon as the application connects one.
+   * - else the bootstrap broker is connected and no Metadata request of this pool is about to be
+   *   sent by a refresh attempt, queued or unanswered: its advertisement alone (node id null), the
+   *   address and versions it already negotiated, used only as the address of telemetry's own
+   *   connection;
+   * - else none: telemetry waits until the application connects a broker, or until the Metadata in
+   *   flight settles. An answer that names brokers detaches the bootstrap broker, so telemetry then
+   *   waits for a listed broker and opens its own connection to it as soon as the application
+   *   connects one; it never opens a connection on the bootstrap address only to leave it when
+   *   that answer arrives. Once the last request settles without naming a broker, telemetry is
+   *   woken and the bootstrap broker is offered again. With no Metadata in flight (an idle
+   *   producer) the bootstrap broker is offered at once, and after a rebootstrap the same rule
+   *   applies to the new one.
    *
    * Revisions are issued on pool/generation/node changes and never reused on this owner, so a
    * rebuilt or rotated bootstrap broker is a new endpoint.
@@ -963,7 +980,7 @@ module.exports = class BrokerPool {
       const advertisement = this.advertisementOf(broker)
       if (advertisement) result.push(advertisement)
     }
-    const bootstrap = result.length === 0 && this.seedBroker
+    const bootstrap = result.length === 0 && !this.metadataHold.held && this.seedBroker
     const advertisement = bootstrap ? this.advertisementOf(bootstrap) : null
     return Object.freeze(advertisement ? [advertisement] : result)
   }
@@ -1735,7 +1752,7 @@ module.exports = class BrokerPool {
     let dispatched = false
     let requestFailure = null
     try {
-      await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
+      const attempt = async (bail) => {
         // One attempt selects again once, uncharged, when the line had no broker to send on for it;
         // a second such failure is a charged retry, so the backoff and the budget end the loop.
         let reselects = 0
@@ -1831,6 +1848,17 @@ module.exports = class BrokerPool {
             dispatched ||= Boolean(demand.sent)
           }
         }
+      }
+      // The whole attempt counts as Metadata in flight, from before the seed is dialled, so the
+      // seed's ready signal cannot offer telemetry the bootstrap address ahead of this request.
+      // Released per attempt: the backoff between attempts holds nothing.
+      await this.retryFor(fence)(async (bail) => {
+        this.metadataHold.enter()
+        try {
+          return await attempt(bail)
+        } finally {
+          this.metadataHold.leave()
+        }
       })
 
       if (this.recoveries !== recoveries) {
@@ -1872,6 +1900,7 @@ module.exports = class BrokerPool {
           bound: this.requestTimeout + METADATA_BOUND_MARGIN_MS,
           timeout: this.requestTimeout,
           publish: (answer, demands) => this.publishAnswer(answer, demands),
+          hold: this.metadataHold,
         }),
       }
     }
