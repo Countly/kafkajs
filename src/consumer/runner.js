@@ -3030,30 +3030,41 @@ module.exports = class Runner extends EventEmitter {
    * @param {object|null|undefined} batch the batch committing, `null` for none, `undefined` for
    *   the calling handler's
    * @param {boolean} ifNecessary whether the interval or threshold decides (`autoCommitOffsetsIfNecessary`)
-   * @returns {Promise<void>}
+   * @returns {Promise<void>|undefined} undefined when nothing is committed; not async, so the
+   *   per-message path costs no more promise turns than the commit itself
    * @throws {Error} any other commit failure, as `autoCommitOffsets` raises it
    */
-  async autoCommitDelivered(batch, ifNecessary) {
-    try {
-      await (ifNecessary ? this.autoCommitOffsetsIfNecessary(batch) : this.autoCommitOffsets(batch))
-    } catch (error) {
-      const group = this.consumerGroup
-      const code = attributedOffsetCommit(error)?.code
-      if (
-        group.kind !== 'classic' ||
-        group.rebalanceProtocol() !== COOPERATIVE ||
-        (code !== ILLEGAL_GENERATION && code !== REBALANCE_IN_PROGRESS)
-      ) {
-        throw error
-      }
-      const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.OFFSET_COMMIT)
-      if (verdict) this.rebalanceCoordinator.requestRejoin(verdict)
-      this.logger.debug('Automatic commit refused by a rebalance; its offsets stay resolved', {
-        groupId: group.groupId,
-        memberId: group.memberId,
-        error: error.message,
-      })
+  autoCommitDelivered(batch, ifNecessary) {
+    const pending = ifNecessary
+      ? this.autoCommitOffsetsIfNecessary(batch)
+      : this.autoCommitOffsets(batch)
+    return pending?.catch((error) => this.absorbRebalanceRefusal(error))
+  }
+
+  /**
+   * Fails an automatic commit alone when a cooperative rebalance refused it (see
+   * `autoCommitDelivered`); rethrows anything else.
+   * @param {Error} error the commit's failure
+   * @returns {void}
+   * @throws {Error} `error`, unless it is such a refusal
+   */
+  absorbRebalanceRefusal(error) {
+    const group = this.consumerGroup
+    const code = attributedOffsetCommit(error)?.code
+    if (
+      group.kind !== 'classic' ||
+      group.rebalanceProtocol() !== COOPERATIVE ||
+      (code !== ILLEGAL_GENERATION && code !== REBALANCE_IN_PROGRESS)
+    ) {
+      throw error
     }
+    const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.OFFSET_COMMIT)
+    if (verdict) this.rebalanceCoordinator.requestRejoin(verdict)
+    this.logger.debug('Automatic commit refused by a rebalance; its offsets stay resolved', {
+      groupId: group.groupId,
+      memberId: group.memberId,
+      error: error.message,
+    })
   }
 
   /**

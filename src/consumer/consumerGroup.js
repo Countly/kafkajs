@@ -2829,7 +2829,12 @@ module.exports = class ConsumerGroup {
    * @returns {Promise<void>}
    */
   async commitOffsetsIfNecessary(options) {
-    if (await this.holdCommit(options ?? {}, () => this.offsetManager?.commitDue() === true)) return
+    if (
+      this.joinWindow?.active &&
+      (await this.holdCommit(options ?? {}, () => this.offsetManager?.commitDue() === true))
+    ) {
+      return
+    }
     await this.offsetManager.commitOffsetsIfNecessary(options)
   }
 
@@ -2841,7 +2846,7 @@ module.exports = class ConsumerGroup {
    * @returns {Promise<void>}
    */
   async commitOffsets(offsets, options) {
-    if (await this.holdCommit(options ?? {})) return
+    if (this.joinWindow?.active && (await this.holdCommit(options ?? {}))) return
     await this.offsetManager.commitOffsets(offsets, options)
   }
 

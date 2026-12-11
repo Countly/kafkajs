@@ -206,9 +206,15 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       ])
     )
 
-  /** The kept-partition deliveries since `start`. */
-  const keptSince = (deliveries, start) =>
-    deliveries.filter(({ at, partition }) => at >= start && KEPT.includes(partition))
+  /**
+   * The kept-partition deliveries in the second half of the parked window that began at `start`:
+   * a handler path that awaits the parked coordinator has stalled by then.
+   */
+  const keptLate = (deliveries, start) =>
+    deliveries.filter(
+      ({ at, partition }) =>
+        at >= start + PARKED_MS / 2 && at < start + PARKED_MS && KEPT.includes(partition)
+    )
 
   /** The commit expected for each kept partition after its last delivery. */
   const keptCommits = (last) =>
@@ -252,7 +258,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       const parked = await parkRound(park)
 
       await sleep(PARKED_MS)
-      const inWindow = keptSince(deliveries, parked.start)
+      const inWindow = keptLate(deliveries, parked.start)
       const { commitsInWindow, last, after } = await endRound({ deliveries, ...parked })
 
       const flushes = flushesOf(after)
@@ -279,7 +285,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       const { start, release } = await parkRound(park)
 
       await sleep(PARKED_MS)
-      const inWindow = keptSince(deliveries, start)
+      const inWindow = keptLate(deliveries, start)
       release()
 
       expect(inWindow.length).toBeGreaterThanOrEqual(5)
@@ -370,8 +376,11 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       const commitGate = cluster.schedule.hold({ api: 'OffsetCommit' })
       teardown.push(() => commitGate.release())
       const held = await within(commitGate.arrived(), 5000, 'a held commit')
+      const sync = cluster.schedule.hold({ api: 'SyncGroup' })
+      teardown.push(() => sync.release())
       cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: REBALANCE_IN_PROGRESS })
-      await until(() => joins.length >= 2, 'the round to generation 2')
+      // Answered mid-round: generation 2 is joined, its assignment not yet synced.
+      await within(sync.arrived(), 5000, 'the SyncGroup of generation 2')
 
       commitGate.release({
         topics: held.fields.topics.map(({ topic, partitions }) => ({
@@ -382,6 +391,9 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
           })),
         })),
       })
+      await sleep(300)
+      sync.release()
+      await until(() => joins.length >= 2, 'the round to generation 2')
       const delivered = deliveries.length
       await until(() => deliveries.length > delivered + 5, 'delivery after the refusal')
 
