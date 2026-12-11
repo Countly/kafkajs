@@ -1,5 +1,7 @@
 const { KafkaJSError } = require('../errors')
 const { MAX_DELAY } = require('../producer/deadline')
+const handlerContext = require('./handlerContext')
+const { consumerStoppingError } = require('./rebalanceErrorContract')
 
 /**
  * How a join window ended for the calls it held: `applied` when the round reached its SyncGroup
@@ -10,14 +12,17 @@ const { MAX_DELAY } = require('../producer/deadline')
 /**
  * Where a coordinator request of the membership comes from, which decides what the window does
  * with it (`JoinWindow#admit`):
- * - `round`: the round's own requests (JoinGroup, SyncGroup, the heartbeat timer, LeaveGroup) and
- *   a rebalance listener's, which runs inside the round after its SyncGroup: always sent;
+ * - `round`: the round's own requests (JoinGroup, SyncGroup, LeaveGroup) and a rebalance
+ *   listener's, which runs inside the round after its SyncGroup: always sent;
+ * - `beat`: a heartbeat, the timer's or a handler's, which share one request: always sent, and
+ *   drained before the round's JoinGroup like any request admitted before it, so none waits behind
+ *   that JoinGroup on the coordinator's connection;
  * - `user`: `commitOffsets()`, `commitOffsetsIfNecessary()` and `committed()`: refused until the
  *   round knows its assignment; the caller waits for that (`whenReleased`);
  * - `loop`: the fetch loop's own work and `position()`: a seek's or reset's commit, an offset
  *   resolution; refused until the round has applied its assignment, and never waited for here;
  * - `auto`: an automatic commit: refused as `loop`, and owes the window's one flush.
- * @typedef {'round'|'user'|'loop'|'auto'} RequestOrigin
+ * @typedef {'round'|'beat'|'user'|'loop'|'auto'} RequestOrigin
  */
 
 /** The answer of a wait the window did not need: nothing was held. */
@@ -43,9 +48,10 @@ class JoinWindowDeferral extends KafkaJSError {
 
 /**
  * Moves a commit sent under the old ownership to the ownership the round renews; called with the
- * revoked `topic|partition` keys at the renewal.
+ * revoked `topic|partition` keys and the ownership identity the round renewed from, at the renewal.
  * @callback Adoption
  * @param {Set<string>} revoked
+ * @param {number} [from] undefined when no round renewed since the last `begin`
  * @returns {void}
  */
 
@@ -53,6 +59,7 @@ class JoinWindowDeferral extends KafkaJSError {
  * @typedef {object} Waiter
  * @property {'release'|'end'} until
  * @property {HeldRefusal} [refuse]
+ * @property {string} [own] the calling handler's batch `topic|partition`
  * @property {(end: JoinWindowEnd) => void} resolve
  * @property {(error: Error) => void} reject
  */
@@ -72,8 +79,13 @@ class JoinWindowDeferral extends KafkaJSError {
  * `begin` waits (`drain`) for the requests admitted before it, so none is written after the round's
  * JoinGroup. Inside the window nothing waits but user calls, on the one wait list (`wait`), and
  * every wait ends at the latest on the round's end, a stop, or the revoke its refusal names:
- * `release` comes before the round waits for any handler or listener, so a handler that waits here
- * can never be what the round waits for.
+ * `release` comes before the round waits for any handler or listener, and a handler whose own
+ * partition the round revokes is refused instead of waiting, so a handler that waits here can never
+ * be what the round waits for.
+ *
+ * One caller-side check is left outside the gate: the handler's `heartbeat()` skips while the
+ * window is active (`Runner#heartbeat`). It shares one request with the timer's beat, which keeps
+ * the membership alive through the round, so the gate cannot refuse the one and not the other.
  *
  * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
  * @see https://github.com/twmb/franz-go/blob/master/pkg/kgo/consumer_group.go
@@ -81,8 +93,7 @@ class JoinWindowDeferral extends KafkaJSError {
 class JoinWindow {
   /**
    * @param {object} [options]
-   * @param {number} [options.drainTimeout=30000] how long `begin`'s drain waits at most: the
-   *   request timeout
+   * @param {number} [options.drainTimeout=30000] how long `begin`'s drain waits at most
    * @param {() => Promise<void>} [options.flush] commits what the skipped automatic commits left
    *   resolved; never rejects
    */
@@ -97,6 +108,8 @@ class JoinWindow {
     this.adoptions = []
     /** Whether the round has renewed its ownership. */
     this.isRenewed = false
+    /** @type {number|undefined} the ownership identity the last renewal since `begin` replaced */
+    this.renewedFrom = undefined
     /** @type {Set<string>} the `topic|partition` keys the round revokes */
     this.revoked = new Set()
     /** Whether an automatic commit was skipped, so the window owes one flush when applied. */
@@ -125,7 +138,7 @@ class JoinWindow {
    * @returns {boolean} whether a request of that origin may be sent now
    */
   admits(origin) {
-    if (this.phase === 'idle' || origin === 'round') return true
+    if (this.phase === 'idle' || origin === 'round' || origin === 'beat') return true
     return origin === 'user' && this.phase === 'released'
   }
 
@@ -159,6 +172,7 @@ class JoinWindow {
   begin() {
     this.phase = 'open'
     this.isRenewed = false
+    this.renewedFrom = undefined
     this.revoked = new Set()
   }
 
@@ -182,18 +196,12 @@ class JoinWindow {
   }
 
   /**
-   * Records a skipped automatic commit: the window owes one flush when applied.
-   * @returns {void}
-   */
-  skip() {
-    if (this.active) this.owed = true
-  }
-
-  /**
    * The one wait of the window. Resolves with how the wait ended: on `release` for a `release`
    * waiter, and on `end` for any; at once when nothing holds it. Rejects with the `refuse` error
    * once the round revokes what the caller cannot keep, with the stop error when it would wait, or
-   * with `fence`'s.
+   * with `fence`'s. A handler whose own batch partition the round revokes is refused too, with
+   * `CONSUMER_STOPPING` unless `refuse` names an error: the round may wait for that handler, so it
+   * must not wait for the round, whatever partition it waits for.
    * @param {object} [options]
    * @param {'release'|'end'} [options.until='release']
    * @param {HeldRefusal} [options.refuse]
@@ -202,7 +210,9 @@ class JoinWindow {
    * @returns {Promise<JoinWindowEnd>}
    */
   wait({ until = 'release', refuse, fence } = {}) {
-    const refusal = this.refusalOf(refuse)
+    const batch = handlerContext.current()
+    const own = batch && `${batch.topic}|${batch.partition}`
+    const refusal = this.refusalOf(refuse, own)
     if (refusal) return Promise.reject(refusal)
     if (!this.holds(until)) return Promise.resolve(UNHELD)
     if (this.stopError) return Promise.reject(this.stopError)
@@ -214,7 +224,7 @@ class JoinWindow {
         action(value)
       }
       /** @type {Waiter} */
-      const waiter = { until, refuse, resolve: settle(resolve), reject: settle(reject) }
+      const waiter = { until, refuse, own, resolve: settle(resolve), reject: settle(reject) }
       this.waiters.add(waiter)
       if (fence) unlink = fence.register(waiter.reject)
     })
@@ -253,7 +263,7 @@ class JoinWindow {
     }
     this.phase = 'released'
     for (const waiter of [...this.waiters]) {
-      const refusal = this.refusalOf(waiter.refuse)
+      const refusal = this.refusalOf(waiter.refuse, waiter.own)
       if (refusal) waiter.reject(refusal)
       else if (waiter.until === 'release') waiter.resolve(UNHELD)
     }
@@ -267,19 +277,21 @@ class JoinWindow {
    */
   adopt(adoption) {
     if (this.active && !this.isRenewed) this.adoptions.push(adoption)
-    else adoption(this.revoked)
+    else adoption(this.revoked, this.renewedFrom)
   }
 
   /**
    * Runs the adoptions: the round has just renewed its ownership.
+   * @param {number} from the ownership identity the renewal replaced
    * @returns {void}
    */
-  renewed() {
+  renewed(from) {
     if (!this.active) return
     this.isRenewed = true
+    this.renewedFrom = from
     const { adoptions } = this
     this.adoptions = []
-    for (const adoption of adoptions) adoption(this.revoked)
+    for (const adoption of adoptions) adoption(this.revoked, from)
   }
 
   /**
@@ -341,15 +353,19 @@ class JoinWindow {
   /**
    * @private
    * @param {HeldRefusal} [refuse]
-   * @returns {Error|null} what `refuse` returns, or throws, for the revoked keys known so far
+   * @param {string} [own] the calling handler's batch `topic|partition`
+   * @returns {Error|null} what `refuse` returns, or throws, for the revoked keys known so far;
+   *   else `CONSUMER_STOPPING` when they hold `own`
    */
-  refusalOf(refuse) {
-    if (!refuse || this.revoked.size === 0 || this.phase === 'idle') return null
+  refusalOf(refuse, own) {
+    if (this.revoked.size === 0 || this.phase === 'idle') return null
     try {
-      return refuse(this.revoked) ?? null
+      const refusal = refuse?.(this.revoked)
+      if (refusal) return refusal
     } catch (error) {
       return error
     }
+    return own !== undefined && this.revoked.has(own) ? consumerStoppingError() : null
   }
 
   /**

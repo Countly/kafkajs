@@ -407,7 +407,10 @@ module.exports = class ConsumerGroup {
 
     /** Gates every coordinator request while a classic cooperative round joins (`JoinWindow`). */
     this.joinWindow = new JoinWindow({
-      drainTimeout: requestTimeout,
+      // The broker completes the new generation without a member whose JoinGroup has not come
+      // within the rebalance timeout, counted from the rebalance's start, which this member learns
+      // only from a later answer. The drain takes at most half of it, and no more than one request.
+      drainTimeout: Math.min(requestTimeout, (rebalanceTimeout ?? Infinity) / 2),
       flush: () => this.flushHeldCommits(),
     })
     /** The one pending coordinator lookup of this membership, shared by its protocol and commits. */
@@ -1453,8 +1456,9 @@ module.exports = class ConsumerGroup {
 
     check()
     if (withdrawn() || superseded()) return aborted(revoked)
+    const renewedFrom = this.ownership.token()
     this.ownership.renew()
-    this.joinWindow?.renewed()
+    this.joinWindow?.renewed(renewedFrom)
     let installed
     try {
       installed = this.publishAssignment(currentMemberAssignment, {
@@ -2873,8 +2877,15 @@ module.exports = class ConsumerGroup {
    *   commit, which runs inside the round, so the window admits it
    * @property {import('./joinWindow').HeldRefusal} [refuseHeld] checked when a round the commit
    *   waits for revokes partitions
-   * @property {import('./joinWindow').Adoption} [onRenewed] moves the commit to the ownership the
-   *   round renews, when it was let go before the renewal
+   * @property {CommitClaim} [claim] the caller's claim, shared with its own guard across attempts;
+   *   a fresh one by default
+   */
+
+  /**
+   * The membership identity a user commit is checked and stamped under, down to its write and
+   * answer (`OffsetManager#commitOffsets`), and the release of its retention. Whoever creates it
+   * releases it; an adoption moves both (`commitThroughWindow`).
+   * @typedef {{ token: number, release?: () => void }} CommitClaim
    */
 
   /**
@@ -2885,6 +2896,11 @@ module.exports = class ConsumerGroup {
    * then is sent under the generation the round joined. A round that ends first rejects it: with
    * the caller's own refusal, a stop, or a `KafkaJSCommitFailedError` (`membership-lost`) carrying
    * the round's failure.
+   *
+   * The round renews the ownership after the release, so a user commit let go before the renewal
+   * is still in flight under the replaced identity. Its claim moves to the renewed one (`adopt`)
+   * when that renewal alone made it stale and the round revoked nothing the commit names
+   * (`refuseHeld`); otherwise it keeps the old identity and is refused as `stale-assignment`.
    * @private
    * @param {HeldCommitOptions & { guard?: () => Error|null }} options
    * @param {(options: object) => Promise<void>} commit sends with the options given
@@ -2894,6 +2910,21 @@ module.exports = class ConsumerGroup {
   async commitThroughWindow(options, commit) {
     const window = this.joinWindow
     if (!window || options.auto || options.origin === 'round') return commit(options)
+    const { ownership } = this
+    const claim = options.claim ?? {
+      token: ownership?.token(),
+      release: ownership?.retain(ownership.token()),
+    }
+    let settled = false
+    const adopt = (revoked, from) => {
+      if (settled || claim.token !== from) return
+      if (ownership.refusal(from)?.reason !== 'stale-assignment' || options.refuseHeld?.(revoked)) {
+        return
+      }
+      claim.release?.()
+      claim.token = ownership.token()
+      claim.release = ownership.retain(claim.token)
+    }
     const send = (end) => {
       if (!end.applied) {
         throw (
@@ -2905,10 +2936,15 @@ module.exports = class ConsumerGroup {
           })
         )
       }
-      if (options.onRenewed && window.active) window.adopt(options.onRenewed)
-      return commit({ ...options, origin: 'user' })
+      if (ownership) window.adopt(adopt)
+      return commit({ ...options, claim, origin: 'user' })
     }
-    return window.whenReleased(send, { refuse: options.refuseHeld, fence: options.fence })
+    try {
+      return await window.whenReleased(send, { refuse: options.refuseHeld, fence: options.fence })
+    } finally {
+      settled = true
+      if (!options.claim) claim.release?.()
+    }
   }
 
   /**
@@ -4766,8 +4802,8 @@ module.exports = class ConsumerGroup {
   /**
    * Waits for the end of the join window that refuses a read's seek, reset or resolution, then
    * reads again: the round renews the ownership the first read captured. A partition the round
-   * revokes is refused at once instead (`JoinWindow#wait`): the round may be waiting for this very
-   * handler before it can end.
+   * revokes is refused at once instead, and so is any read from a handler of one
+   * (`JoinWindow#wait`): the round may be waiting for that handler before it can end.
    * @private
    * @param {{topic: string, partition: number}} entry
    * @param {{ operation?: import('./groupProtocol/interface').ConsumerOperation, invocation?: object|null }} context

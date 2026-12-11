@@ -312,7 +312,7 @@ module.exports = class ClassicGroupProtocol {
               force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
               guard,
               untilStop: true,
-              origin: 'round',
+              origin: 'beat',
             }
           )
         } catch (e) {

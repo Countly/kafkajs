@@ -1,13 +1,17 @@
 const { KafkaJSCommitFailedError } = require('../../errors')
 const ConsumerGroup = require('../consumerGroup')
+const CoordinatorLookup = require('../coordinatorLookup')
+const GroupOwnership = require('../groupOwnership')
 const Runner = require('../runner')
 const JoinWindow = require('../joinWindow')
+const handlerContext = require('../handlerContext')
 const { JoinWindowDeferral } = JoinWindow
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
 const { stampOffsetCommit } = require('../rebalanceErrorContract')
 const { createErrorFromCode } = require('../../protocol/error')
 const Generation = require('../../producer/generation')
 const { newLogger } = require('testHelpers')
+const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 /** Lets queued promise continuations run. */
 const settle = async () => {
@@ -51,10 +55,10 @@ describe('JoinWindow', () => {
   }
 
   it.each([
-    ['idle', { round: true, user: true, loop: true, auto: true }],
-    ['open', { round: true, user: false, loop: false, auto: false }],
-    ['released', { round: true, user: true, loop: false, auto: false }],
-    ['ended', { round: true, user: true, loop: true, auto: true }],
+    ['idle', { round: true, beat: true, user: true, loop: true, auto: true }],
+    ['open', { round: true, beat: true, user: false, loop: false, auto: false }],
+    ['released', { round: true, beat: true, user: true, loop: false, auto: false }],
+    ['ended', { round: true, beat: true, user: true, loop: true, auto: true }],
   ])('admits, when %s, only the origins it lets reach the coordinator', (phase, expected) => {
     const window = phases[phase]()
     const admitted = Object.fromEntries(
@@ -92,25 +96,43 @@ describe('JoinWindow', () => {
     expect(flush).toHaveBeenCalledTimes(1)
   })
 
-  it('drains the requests admitted before it opened, and only those', async () => {
+  it("drains every request admitted before it opened, heartbeats and automatic commits included, and not the round's own", async () => {
     const window = new JoinWindow()
-    const first = window.admit('user')
-    const second = window.admit('loop')
-    window.admit('round')
+    const leaves = ['user', 'loop', 'auto', 'beat'].map((origin) => window.admit(origin))
+    expect(window.admit('round')).toBeNull()
+    expect(window.inFlight).toBe(4)
     window.begin()
     let drained = false
     const drain = window.drain().then(() => {
       drained = true
     })
 
-    first()
-    first()
-    await settle()
-    expect({ drained, inFlight: window.inFlight }).toEqual({ drained: false, inFlight: 1 })
-    second()
+    for (const leave of leaves.slice(0, -1)) {
+      leave()
+      leave()
+      await settle()
+      expect(drained).toBe(false)
+    }
+    expect(window.inFlight).toBe(1)
+    leaves.at(-1)()
     await drain
     expect(window.drains.size).toBe(0)
     await expect(window.drain()).resolves.toBeUndefined()
+  })
+
+  it('ends a drain when the round ends while it waits', async () => {
+    const window = new JoinWindow()
+    window.admit('user')
+    window.begin()
+    let drained = false
+    window.drain().then(() => {
+      drained = true
+    })
+
+    window.end({ applied: false })
+    await settle()
+
+    expect({ drained, drains: window.drains.size }).toEqual({ drained: true, drains: 0 })
   })
 
   it('gives up draining after its timeout, so a stuck coordinator delays the round only that long', async () => {
@@ -168,6 +190,29 @@ describe('JoinWindow', () => {
     await expect(kept).resolves.toEqual({ applied: true })
   })
 
+  it('refuses a handler whose own partition the round revokes, whatever it waits for, and only it', async () => {
+    const window = phases.open()
+    const inHandler = (partition, work) => handlerContext.run({ topic: 't', partition }, work)
+    const named = new Error('the caller refuses first')
+    const revokedHandler = inHandler(2, () => window.wait({ until: 'end' }))
+    const refusedFirst = inHandler(2, () => window.wait({ refuse: () => named }))
+    const keptHandler = inHandler(0, () => window.wait({ until: 'end' }))
+    const detached = window.wait({ until: 'end' })
+
+    window.release([{ topic: 't', partitions: [2] }])
+
+    await expect(revokedHandler).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
+    await expect(refusedFirst).rejects.toBe(named)
+    await expect(inHandler(2, () => window.wait({ until: 'end' }))).rejects.toMatchObject({
+      type: 'CONSUMER_STOPPING',
+    })
+    window.end({ applied: true })
+    await expect(Promise.all([keptHandler, detached])).resolves.toEqual([
+      { applied: true },
+      { applied: true },
+    ])
+  })
+
   it("ends a held wait when the caller's fence closes", async () => {
     const window = phases.open()
     const fence = new Generation()
@@ -197,19 +242,28 @@ describe('JoinWindow', () => {
     expect(send).toHaveBeenCalledTimes(2)
   })
 
-  it('runs an adoption at the renewal with the revoked partitions, or at once after it', () => {
+  it('runs an adoption at the renewal with the revoked partitions and the identity it replaced, or at once after it', () => {
     const window = phases.open()
     window.release([{ topic: 't', partitions: [2] }])
     const early = jest.fn()
     const late = jest.fn()
+    const ended = jest.fn()
+    const next = jest.fn()
 
     window.adopt(early)
     expect(early).not.toHaveBeenCalled()
-    window.renewed()
+    window.renewed(4)
     window.adopt(late)
+    window.end({ applied: true })
+    window.adopt(ended)
+    window.begin()
+    window.end({ applied: false })
+    window.adopt(next)
 
-    expect(early).toHaveBeenCalledWith(new Set(['t|2']))
-    expect(late).toHaveBeenCalledWith(new Set(['t|2']))
+    expect(early).toHaveBeenCalledWith(new Set(['t|2']), 4)
+    expect(late).toHaveBeenCalledWith(new Set(['t|2']), 4)
+    expect(ended).toHaveBeenCalledWith(new Set(['t|2']), 4)
+    expect(next).toHaveBeenCalledWith(new Set(), undefined)
   })
 
   it('refuses held and later waits once stopped while a round holds them, until a new run resumes it', async () => {
@@ -254,11 +308,35 @@ describe('ConsumerGroup > the join window gate', () => {
       groupId: 'gate-group',
       groupMembership: { kind, rebalanceProtocol: () => protocol, generationId: 7, memberId: 'm' },
       joinWindow: new JoinWindow({ flush: () => group.flushHeldCommits() }),
+      ownership: new GroupOwnership(),
       offsetManager,
       rebalanceCoordinator: null,
       logger: newLogger(),
     })
     return { group, offsetManager }
+  }
+
+  /** Renews the group's ownership as the round does once it applies (`ConsumerGroup#syncGroup`). */
+  const renew = (group) => {
+    const from = group.ownership.token()
+    group.ownership.renew()
+    group.joinWindow.renewed(from)
+  }
+
+  /** A commit answer the test gives; `answer()` lets every commit sent so far resolve. */
+  const answerLater = (offsetManager) => {
+    const claims = []
+    let answer
+    const answered = new Promise((resolve) => {
+      answer = resolve
+    })
+    const sent = async (options) => {
+      claims.push(options.claim)
+      await answered
+    }
+    offsetManager.commitOffsets.mockImplementation((_, options) => sent(options))
+    offsetManager.commitOffsetsIfNecessary.mockImplementation(sent)
+    return { claims, answer }
   }
 
   const topicsOf = (manager) => manager.commitOffsets.mock.calls.map(([o]) => o.topics[0].topic)
@@ -329,8 +407,7 @@ describe('ConsumerGroup > the join window gate', () => {
   it('holds user commits until the round knows its assignment, then sends them in call order under the joined generation', async () => {
     const { group, offsetManager } = groupOf()
     await group.beginJoinWindow(ROUND)
-    const onRenewed = jest.fn()
-    const first = group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, { onRenewed })
+    const first = group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, {})
     const second = group.commitOffsetsIfNecessary({})
     const third = group.commitOffsets({ topics: [{ topic: 'b', partitions: [] }] }, {})
     await settle()
@@ -338,14 +415,112 @@ describe('ConsumerGroup > the join window gate', () => {
 
     group.releaseHeldCommits([])
     await Promise.all([first, second, third])
-    expect(onRenewed).not.toHaveBeenCalled()
-    group.joinWindow.renewed()
 
+    const user = expect.objectContaining({
+      origin: 'user',
+      claim: { token: 0, release: expect.any(Function) },
+    })
     expect(offsetManager.useMembership).toHaveBeenCalledWith({ generationId: 7, memberId: 'm' })
     expect(topicsOf(offsetManager)).toEqual(['a', 'b'])
-    expect(offsetManager.commitOffsetsIfNecessary).toHaveBeenCalledWith({ origin: 'user' })
-    expect(offsetManager.commitOffsets.mock.calls[0][1]).toMatchObject({ origin: 'user' })
-    expect(onRenewed).toHaveBeenCalledTimes(1)
+    expect(offsetManager.commitOffsetsIfNecessary).toHaveBeenCalledWith(user)
+    expect(offsetManager.commitOffsets.mock.calls.map(([, options]) => options)).toEqual([
+      user,
+      user,
+    ])
+  })
+
+  describe('a user commit let go before the round renews its ownership', () => {
+    const forms = [
+      [
+        'consumer.commitOffsets(), under its own claim',
+        (group, claim) =>
+          group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, { claim }),
+      ],
+      [
+        "a handler's commitOffsetsIfNecessary(offsets)",
+        (group) => group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, {}),
+      ],
+      ["a handler's commitOffsetsIfNecessary()", (group) => group.commitOffsetsIfNecessary({})],
+    ]
+
+    it.each(forms)(
+      '%s moves, still in flight, to the renewed ownership, and retains nothing after it settles',
+      async (_, commit) => {
+        const { group, offsetManager } = groupOf()
+        const { ownership } = group
+        const { claims, answer } = answerLater(offsetManager)
+        await group.beginJoinWindow(ROUND)
+        const own = { token: ownership.token(), release: ownership.retain(ownership.token()) }
+        const sent = commit(group, own)
+
+        group.releaseHeldCommits([{ topic: 'b', partitions: [3] }])
+        await settle()
+        expect(claims.map(({ token }) => token)).toEqual([0])
+        renew(group)
+        answer()
+        await sent
+        own.release()
+
+        expect(claims[0].token).toBe(ownership.token())
+        expect(ownership.refusal(claims[0].token)).toBeNull()
+        expect(ownership.states.get(ownership.token()).holders).toBe(0)
+        expect(ownership.states.has(0)).toBe(false)
+      }
+    )
+
+    it.each(forms)(
+      '%s moves at once when the round renewed before it was sent',
+      async (_, commit) => {
+        const { group, offsetManager } = groupOf()
+        const { claims, answer } = answerLater(offsetManager)
+        await group.beginJoinWindow(ROUND)
+        const sent = commit(group, { token: group.ownership.token() })
+
+        // A round that revokes nothing renews in the same step as the release.
+        group.releaseHeldCommits([])
+        renew(group)
+        await settle()
+        answer()
+        await sent
+
+        expect(claims.map(({ token }) => token)).toEqual([group.ownership.token()])
+      }
+    )
+
+    it('keeps its old ownership, so it is refused, when its membership was lost before the renewal', async () => {
+      const { group, offsetManager } = groupOf()
+      const { claims, answer } = answerLater(offsetManager)
+      await group.beginJoinWindow(ROUND)
+      const sent = group.commitOffsetsIfNecessary({})
+      group.releaseHeldCommits([])
+      await settle()
+
+      group.ownership.lose(new Error('lost'), group.ownership.token())
+      renew(group)
+      const refusal = group.ownership.refusal(claims[0].token)
+      answer()
+      await sent
+
+      expect(claims.map(({ token }) => token)).toEqual([0])
+      expect(refusal).toMatchObject({ reason: 'membership-lost' })
+    })
+
+    it('keeps its old ownership when a renewal before this round had already replaced it', async () => {
+      const { group, offsetManager } = groupOf()
+      const { claims, answer } = answerLater(offsetManager)
+      const claim = { token: group.ownership.token() }
+      group.ownership.renew()
+      await group.beginJoinWindow(ROUND)
+      const sent = group.commitOffsets({ topics: [{ topic: 'a', partitions: [] }] }, { claim })
+      group.releaseHeldCommits([])
+      await settle()
+
+      renew(group)
+      answer()
+      await sent
+
+      expect(claims).toEqual([{ token: 0 }])
+    })
   })
 
   it('lets a held commit go before anything the round waits for, and refuses one naming a revoked partition', async () => {
@@ -408,6 +583,70 @@ describe('ConsumerGroup > the join window gate', () => {
     group.endJoinWindow({ applied: false })
 
     await expect(held).rejects.toBe(refusal)
+  })
+
+  it('wakes the idle fetchers when a window ends, so a partition it gated is fetched at once', async () => {
+    const { group } = groupOf()
+    group.idleWait = { wake: jest.fn() }
+
+    group.endJoinWindow({ applied: true })
+    expect(group.idleWait.wake).not.toHaveBeenCalled()
+    await group.beginJoinWindow(ROUND)
+    group.endJoinWindow({ applied: false })
+
+    expect(group.idleWait.wake).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ConsumerGroup > the join window of a real group', () => {
+  const groupOf = (options = {}) =>
+    new ConsumerGroup({
+      logger: newLogger(),
+      topics: ['topic1'],
+      cluster: withCoordinatorLeases({}),
+      ...options,
+    })
+
+  it.each([
+    ['the request timeout when it is the smaller', 20000, 60000, 20000],
+    ['half the rebalance timeout when the request timeout is as large', 60000, 60000, 30000],
+    ['half the rebalance timeout under a very large request timeout', 600000, 60000, 30000],
+  ])(
+    'bounds the drain before the JoinGroup by %s',
+    (_, requestTimeout, rebalanceTimeout, drainTimeout) => {
+      const group = groupOf({ requestTimeout, rebalanceTimeout })
+      expect(group.joinWindow.drainTimeout).toBe(drainTimeout)
+    }
+  )
+
+  it('lets a new run hold calls in a window again after a stop refused them', async () => {
+    const group = groupOf({ rebalanceTimeout: 60000 })
+    group.joinWindow.begin()
+    group.onStopRequested()
+    await expect(group.joinWindow.wait()).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
+
+    group.startIdleWait()
+    const held = group.joinWindow.wait()
+    group.joinWindow.release([])
+
+    await expect(held).resolves.toEqual({ applied: true })
+  })
+})
+
+describe('CoordinatorLookup > the join window gate', () => {
+  it('admits a send that names no origin as loop work, which an open window refuses unwritten', async () => {
+    const sendToCoordinator = jest.fn(async (lease, work) => work({}, {}))
+    const cluster = { acquireCoordinatorLease: () => ({ active: true }), sendToCoordinator }
+    const gate = new JoinWindow()
+    const admit = jest.spyOn(gate, 'admit')
+    const lookup = new CoordinatorLookup({ cluster, groupId: 'g', gate })
+
+    await expect(lookup.send(async () => 'idle')).resolves.toBe('idle')
+    gate.begin()
+    await expect(lookup.send(async () => 'open')).rejects.toBeInstanceOf(JoinWindowDeferral)
+
+    expect(admit.mock.calls).toEqual([['loop'], ['loop']])
+    expect(sendToCoordinator).toHaveBeenCalledTimes(1)
   })
 })
 

@@ -1492,7 +1492,10 @@ module.exports = class Runner extends EventEmitter {
     // Stop ends ordinary heartbeats; eligible commits retain their own coordinator lookup.
     if (!this.running) return
     // Inside a join window the round's own requests and the heartbeat manager's timer, re-armed by
-    // the JoinGroup answer, keep the membership alive; the handler path sends none (`JoinWindow`).
+    // the JoinGroup answer, keep the membership alive; the handler path sends none, so it never
+    // waits behind the round's JoinGroup or SyncGroup. The gate cannot tell it from the timer's
+    // beat, whose request it shares, so this is the one caller-side check (`JoinWindow`); a beat
+    // admitted before the window is drained before the JoinGroup.
     if (this.consumerGroup.joinWindow?.active) return
 
     try {
@@ -3170,25 +3173,16 @@ module.exports = class Runner extends EventEmitter {
     // A commit from a rebalance callback keeps that invocation's membership, expiry and original
     // acquisition cells through its retries and the sender; it never adopts what is current at
     // transmission.
-    // The membership the commit is checked under, down to its write and answer (`claim`).
-    const claim = { token: invocation ? invocation.context.membership : ownership?.token() }
-    let release = ownership?.retain(claim.token)
-    // A rebalance callback runs inside the round, so the join window admits its commit. Any other
-    // commit the window let go moves to the ownership the round renews, even on the wire, unless
-    // that round revoked a partition it names (`refuseHeld`) or its own membership was lost.
+    const token = invocation ? invocation.context.membership : ownership?.token()
+    /** @type {import('./consumerGroup').CommitClaim} shared with the join window's adoption */
+    const claim = { token, release: ownership?.retain(token) }
+    // A rebalance callback runs inside the round, so the join window admits its commit.
     const held = invocation
       ? { origin: 'round' }
       : {
           claim,
           refuseHeld: (revoked) =>
             this.heldCommitRefusal(revoked, offsets.topics, batch, claim.token),
-          onRenewed: (revoked) => {
-            if (ownership?.refusal(claim.token)?.reason !== 'stale-assignment') return
-            if (this.heldCommitRefusal(revoked, offsets.topics, batch)) return
-            release?.()
-            claim.token = ownership.token()
-            release = ownership.retain(claim.token)
-          },
         }
     // A close callback commits while the stop runs; its invocation guard still expires it.
     const closing = Boolean(invocation) && this.stopRequested
@@ -3211,7 +3205,7 @@ module.exports = class Runner extends EventEmitter {
         memberId: this.consumerGroup.memberId,
         offsets,
       })
-      release?.()
+      claim.release?.()
       if (!offsets.topics?.length) return
       return Promise.reject(
         this.stopRequested
@@ -3266,6 +3260,6 @@ module.exports = class Runner extends EventEmitter {
 
         throw e
       }
-    }).finally(() => release?.())
+    }).finally(() => claim.release?.())
   }
 }
