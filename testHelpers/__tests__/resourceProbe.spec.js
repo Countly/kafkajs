@@ -6,7 +6,7 @@ const vm = require('vm')
 const { createResourceProbe, compareSnapshots, ResourceRoles } = require('../resourceProbe')
 const { exposedGc } = require('../exposedGc')
 const { createFakeSocketFactory, socketCounts } = require('../fakeSocket')
-const { TREND } = require('../processMemory')
+const { MEMORY_FLAGS, TREND } = require('../processMemory')
 const { deltaRows, sumRows } = require('../heapSpaces')
 const {
   ARMS,
@@ -879,14 +879,7 @@ describe('resource artifact validation', () => {
           arm,
           kind,
           ...child,
-          execArgv: [
-            '--expose-gc',
-            '--no-lazy',
-            '--no-lazy-feedback-allocation',
-            '--no-flush-bytecode',
-            '--min-semi-space-size=1',
-            '--max-semi-space-size=1',
-          ],
+          execArgv: [...MEMORY_FLAGS],
           instrumented: { inspector: false, coverage: false, jest: false },
           peakSource: { name: 'proc-self-status-vmhwm', units: 'bytes' },
           gc: { available: true, native: true },
@@ -1982,7 +1975,14 @@ describe('resource artifact validation', () => {
         'conflicting extra semi-space flags',
         (argv) => [...argv, '--min-semi-space-size=16', '--max-semi-space-size=16'],
       ],
-      ['a single-threaded engine', (argv) => [...argv, '--single-threaded']],
+      ['an extra engine flag', (argv) => [...argv, '--single-threaded']],
+      [
+        "the other engine's flag",
+        (argv) => [
+          ...argv.slice(0, 6),
+          argv[6] === '--single-threaded' ? '--no-memory-pool' : '--single-threaded',
+        ],
+      ],
       ['reordered flags', (argv) => [...argv].reverse()],
       ['a flag string instead of an array', (argv) => argv.join(' ')],
     ])('rejects %s', (_name, change) => {

@@ -224,7 +224,8 @@ recomputes the data quantity; RSS, external, peak and active-retention gates kee
 quantities. Every active
 reading and collection checkpoint still faces the 8 MiB ceiling; unsettled active readings are recorded
 as facts. Control, matched, warm-up and closed readings still require settlement. Memory children use
-`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags. Five-minute
+`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags, plus
+`--single-threaded` on Node 22 and 24 or `--no-memory-pool` on Node 26. Five-minute
 live workers and live-flags controls use the same young-space pin without eager compilation;
 long-window workers use
 `--expose-gc --no-flush-bytecode --single-threaded`.

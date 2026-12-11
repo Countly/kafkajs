@@ -23,15 +23,22 @@ const KIB = 1024
 const SINGLE_THREADED = '--single-threaded'
 
 /**
+ * The engine flags that keep resident size in step with the heap. V8 pools freed pages and
+ * returns them to the system on a timer, and the kernel counts resident pages of other threads
+ * lazily, so with background threads a reading's RSS depends on timing. From V8 14 the pool can be
+ * turned off (`--no-memory-pool`) and background threads stay; before it, V8 runs single-threaded.
+ * Single-threaded V8 14 holds about 5 MiB more resident at setup, past the 96 MiB allowance.
+ * @param {string} [v8] a V8 version, `process.versions.v8` by default
+ * @returns {string[]} the flags for that engine
+ */
+const engineFlags = (v8 = process.versions.v8) =>
+  Number(v8.split('.')[0]) >= 14 ? ['--no-memory-pool'] : [SINGLE_THREADED]
+
+/**
  * Pin both semi-space sizes to 1 MiB, request eager bytecode and feedback allocation, and keep
- * bytecode from being flushed, so bytecode only grows when new source is compiled. Execution can
- * still grow compiled code and metadata; these flags do not establish retained stability.
- *
- * The engine keeps its background threads. A background compiler buffer held across one reading
- * can move data by a few hundred KB, which is why retention is judged as a robust trend rather
- * than by two readings: over 40 lifecycles the unseeded slope stayed within 1.8 KB per lifecycle
- * with or without `--single-threaded`, and the single-threaded engine raised the Node 26 setup peak
- * past its 96 MiB allowance.
+ * bytecode from being flushed, so bytecode only grows when new source is compiled; then the
+ * running engine's `engineFlags`. Execution can still grow compiled code and metadata; these flags
+ * do not establish retained stability.
  */
 const MEMORY_FLAGS = Object.freeze([
   '--expose-gc',
@@ -40,6 +47,7 @@ const MEMORY_FLAGS = Object.freeze([
   '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
+  ...engineFlags(),
 ])
 
 /**
@@ -784,6 +792,7 @@ class BoundaryWitness {
 module.exports = {
   SINGLE_THREADED,
   MEMORY_FLAGS,
+  engineFlags,
   flagsProblem,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,

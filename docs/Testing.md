@@ -656,9 +656,10 @@ handled prefix is accepted and the rest released.
 
 Five-minute workers use exactly
 `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`; the live-flags journal controls
-use the same flags for comparability. Resource children keep their eager-compilation flags with the
-engine's background threads, since their data is judged by a slope over 40 lifecycles that a buffer
-held across one reading does not move. Long-window workers use
+use the same flags for comparability. Resource children keep their eager-compilation flags and one
+engine flag that keeps resident size in step with the heap: `--single-threaded` on Node 22 and 24,
+and `--no-memory-pool` on Node 26, whose V8 can stop pooling freed pages and keeps its background
+threads. Long-window workers use
 `--expose-gc --no-flush-bytecode --single-threaded`. Each such process checks its own flags and
 takes no reading without them.
 
