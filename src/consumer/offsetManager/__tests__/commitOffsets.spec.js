@@ -288,7 +288,7 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
    */
   const failDefaultReset = async (written) => {
     const failure = createErrorFromCode(NOT_COORDINATOR_FOR_GROUP_CODE)
-    mockCluster.defaultOffset = jest.fn(() => '0')
+    mockCluster.defaultOffset = jest.fn(() => '-1')
     offsetManager.topicConfigurations = { [topic1]: { fromBeginning: false } }
     offsetManager.committedOffsets()[topic1] = { 0: '7' }
     mockCoordinator.offsetCommit.mockImplementation(async (request, options) => {
