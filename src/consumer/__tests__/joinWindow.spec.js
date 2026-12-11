@@ -1,7 +1,10 @@
 const { KafkaJSCommitFailedError } = require('../../errors')
 const ConsumerGroup = require('../consumerGroup')
+const Runner = require('../runner')
 const JoinWindow = require('../joinWindow')
 const { COOPERATIVE, EAGER } = require('../groupProtocol/interface')
+const { stampOffsetCommit } = require('../rebalanceErrorContract')
+const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
 
 /** Lets queued promise continuations run. */
@@ -235,4 +238,47 @@ describe('ConsumerGroup > the join window gate', () => {
     expect(offsetManager.commitOffsets).toHaveBeenCalledTimes(1)
     expect(group.joinWindow.active).toBe(true)
   })
+})
+
+describe('Runner > an automatic commit refused by a rebalance', () => {
+  /** A runner whose automatic commit fails with `failure`; only the refusal handling is real. */
+  const runnerOf = ({ kind = 'classic', protocol = COOPERATIVE } = {}, failure) => {
+    const runner = Object.create(Runner.prototype)
+    Object.assign(runner, {
+      consumerGroup: { kind, rebalanceProtocol: () => protocol, groupId: 'g', memberId: 'm' },
+      rebalanceCoordinator: {
+        classify: jest.fn(() => ({ kind: 'revoked' })),
+        requestRejoin: jest.fn(),
+      },
+      logger: newLogger(),
+      autoCommitOffsets: jest.fn(() => Promise.reject(failure)),
+    })
+    return runner
+  }
+
+  it.each([
+    ['the consumer protocol (KIP-848)', { kind: 'consumer' }, 22],
+    ['the consumer protocol (KIP-848)', { kind: 'consumer' }, 27],
+    ['eager rebalancing', { protocol: EAGER }, 22],
+    ['eager rebalancing', { protocol: EAGER }, 27],
+  ])(
+    'keeps the old path under %s for code %d: the commit fails as before',
+    async (_, options, code) => {
+      const failure = stampOffsetCommit(createErrorFromCode(code))
+      const runner = runnerOf(options, failure)
+
+      await expect(runner.autoCommitDelivered(null, false)).rejects.toBe(failure)
+      expect(runner.rebalanceCoordinator.requestRejoin).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([22, 27])(
+    'fails it alone under classic cooperative rebalancing for code %d and asks for a rejoin',
+    async (code) => {
+      const runner = runnerOf({}, stampOffsetCommit(createErrorFromCode(code)))
+
+      await expect(runner.autoCommitDelivered(null, false)).resolves.toBeUndefined()
+      expect(runner.rebalanceCoordinator.requestRejoin).toHaveBeenCalledWith({ kind: 'revoked' })
+    }
+  )
 })

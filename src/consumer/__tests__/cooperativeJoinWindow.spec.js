@@ -23,6 +23,7 @@ const { prepareRecordBatches, buildRecordBatch, TOPIC } = require('./fixtures/fe
 const { waitForCondition } = require('./fixtures/liveScenario')
 
 const ILLEGAL_GENERATION = 22
+const UNKNOWN_MEMBER_ID = 25
 const REBALANCE_IN_PROGRESS = 27
 const NODES = [{ id: 0, host: 'node0', port: 9092 }]
 const MEMBER = 'member-1'
@@ -89,13 +90,27 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     )
 
   /**
-   * Starts the member and waits for a record on every partition.
+   * Starts the member over a new cluster and waits for a record on every partition. The cluster
+   * keeps the offsets it was asked to commit, by partition, and OffsetFetch answers with them;
+   * while `state.crashed` is set it records none. Fetch serves up to `state.end[partition]` when
+   * `state.end` is set.
    * @param {{ autoCommit?: boolean, autoCommitInterval?: number, autoCommitThreshold?: number }}
    *   [runOptions] the `run` options over the defaults
    * @returns {Promise<{ deliveries: object[], joins: object[], crashes: object[] }>}
    */
   const startMember = async (runOptions = {}) => {
-    state = { generation: 0, leader: true, assignment: [0, 1, REVOKED], feeding: true, muted: null }
+    state = {
+      generation: 0,
+      leader: true,
+      assignment: [0, 1, REVOKED],
+      feeding: true,
+      muted: null,
+      committed: {},
+      crashed: false,
+      end: null,
+    }
+    const serves = (partition, offset) =>
+      state.feeding && (state.end === null || offset <= state.end[partition])
     cluster = groupScript(createScriptedCluster({ nodes: NODES }), { partitions: 3 })
       .answer('JoinGroup', ({ protocolType, groupProtocols: [protocol] }) => ({
         protocolType,
@@ -119,12 +134,18 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
           partitions: topics[0].partitions.map(({ partition, fetchOffset }) => ({
             partition,
             errorCode: 0,
-            records: (state.feeding && records[Number(fetchOffset)]) || false,
+            records:
+              (serves(partition, Number(fetchOffset)) && records[Number(fetchOffset)]) || false,
           })),
         }
       })
       .answer('OffsetCommit', async ({ topics }) => {
         await state.muted
+        for (const entry of topics) {
+          for (const { partition, offset } of entry.partitions) {
+            if (!state.crashed) state.committed[partition] = offset
+          }
+        }
         return {
           topics: topics.map((entry) => ({
             topic: entry.topic,
@@ -132,11 +153,33 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
           })),
         }
       })
+      .answer('OffsetFetch', ({ groupId, topics }) => ({
+        groupId,
+        topics: topics.map((entry) => ({
+          topic: entry.topic,
+          partitions: entry.partitions.map(({ partition }) => ({
+            partition,
+            offset: state.committed[partition] ?? '-1',
+            leaderEpoch: -1,
+            metadata: null,
+            errorCode: 0,
+          })),
+        })),
+      }))
       .answer('Heartbeat', async () => {
         await state.muted
         return {}
       })
+    return joinMember(runOptions)
+  }
 
+  /**
+   * Starts a member of the group over the current cluster.
+   * @param {object} runOptions the `run` options over the defaults
+   * @param {{ waitForRecords?: boolean }} [options] whether to wait for a record on every partition
+   * @returns {Promise<{ deliveries: object[], joins: object[], crashes: object[] }>}
+   */
+  const joinMember = async (runOptions, { waitForRecords = true } = {}) => {
     consumer = new Kafka(cluster.kafkaOptions({ requestTimeout: 20000 })).consumer({
       groupId: 'join-window',
       heartbeatInterval: 100,
@@ -157,10 +200,12 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
         await state.onMessage?.({ partition, message })
       },
     })
-    await until(
-      () => [0, 1, REVOKED].every((p) => deliveries.some(({ partition }) => partition === p)),
-      'a record on every partition'
-    )
+    if (waitForRecords) {
+      await until(
+        () => [0, 1, REVOKED].every((p) => deliveries.some(({ partition }) => partition === p)),
+        'a record on every partition'
+      )
+    }
     return { deliveries, joins, crashes }
   }
 
@@ -281,7 +326,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       expect(after.indexOf(releases[0])).toBeLessThan(after.indexOf(flushes[0]))
     }, 30000)
 
-    it('keeps delivering while a heartbeat is due: the handler path sends none in the window', async () => {
+    it('keeps delivering while a heartbeat is due: the handler path does not wait on the parked coordinator', async () => {
       const { deliveries } = await startMember({ autoCommit: false })
       const { start, release } = await parkRound(park)
 
@@ -379,6 +424,185 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     })
     expect(sent[0].fields.groupGenerationId).toBe(generation)
   }, 30000)
+
+  it('rejects a held commit whose round loses the membership, and sends nothing for it', async () => {
+    const { crashes } = await startMember({ autoCommit: false })
+    const { commitsBefore, release } = await parkRound('SyncGroup')
+    const held = consumer.commitOffsets([{ topic: TOPIC, partition: KEPT[0], offset: '1' }]).then(
+      () => null,
+      (error) => error
+    )
+    let lost = false
+    // Not muted: a scheduled answer goes around the answerer.
+    cluster.schedule.once({ api: 'Heartbeat' }, () => {
+      lost = true
+      return { errorCode: UNKNOWN_MEMBER_ID }
+    })
+    await until(() => lost, 'a heartbeat answered UNKNOWN_MEMBER_ID in the window')
+
+    release()
+    const refusal = await within(held, 10000, 'the held commit to settle')
+    await sleep(300)
+
+    const sent = requests('OffsetCommit')
+      .slice(commitsBefore)
+      .filter((r) => names(r, KEPT[0]))
+    expect(refusal).toBeInstanceOf(KafkaJSCommitFailedError)
+    expect({ sent, crashes }).toEqual({ sent: [], crashes: [] })
+  }, 30000)
+
+  it('moves a held commit still in flight when the round renews its ownership to the renewed one', async () => {
+    const { joins, crashes } = await startMember({ autoCommit: false })
+    const { commitsBefore, generation, release } = await parkRound('SyncGroup')
+    const commitGate = cluster.schedule.hold({
+      api: 'OffsetCommit',
+      match: (call) => names(call, KEPT[0]),
+    })
+    teardown.push(() => commitGate.release())
+    const committed = consumer
+      .commitOffsets([{ topic: TOPIC, partition: KEPT[0], offset: '1' }])
+      .then(
+        () => 'committed',
+        (error) => error
+      )
+
+    await sleep(300)
+    const commitsInWindow = requests('OffsetCommit').length - commitsBefore
+    release()
+    const sent = await within(commitGate.arrived(), 5000, 'the held commit on the wire')
+    // GROUP_JOIN is emitted after the round renewed its ownership.
+    await until(() => joins.length >= 2, 'the round to apply')
+    commitGate.release()
+
+    expect({ commitsInWindow, committed: await committed, crashes }).toEqual({
+      commitsInWindow: 0,
+      committed: 'committed',
+      crashes: [],
+    })
+    expect(sent.fields.groupGenerationId).toBe(generation)
+  }, 30000)
+
+  describe('a member that crashes inside a round re-delivers at most that round', () => {
+    const PARTITIONS = [0, 1, REVOKED]
+
+    /**
+     * Crashes the member (the cluster records none of its commits from here on, as for a process
+     * that died) and shuts it down, then starts a fresh member of the group that is served the
+     * records up to the old member's `last` ones, and waits until it reads past them.
+     * @param {object} last the old member's last delivered offset by partition
+     * @returns {Promise<{ firstFetch: object, redelivered: object }>} by partition: the offset
+     *   the fresh member fetched first and the offsets it delivered
+     */
+    const crashAndRestart = async (last) => {
+      state.crashed = true
+      await within(consumer.disconnect(), 10000, 'the crashed member to stop')
+      const fetchesBefore = requests('Fetch').length
+      Object.assign(state, {
+        crashed: false,
+        leader: true,
+        assignment: PARTITIONS,
+        feeding: true,
+        end: last,
+        muted: null,
+      })
+      const { deliveries } = await joinMember({}, { waitForRecords: false })
+      const fetched = (p) =>
+        requests('Fetch')
+          .slice(fetchesBefore)
+          .flatMap((r) => r.fields.topics[0].partitions)
+          .filter(({ partition }) => partition === p)
+          .map(({ fetchOffset }) => Number(fetchOffset))
+      await until(
+        () => PARTITIONS.every((p) => fetched(p).includes(last[p] + 1)),
+        'the fresh member to read past the old one'
+      )
+      return {
+        firstFetch: Object.fromEntries(PARTITIONS.map((p) => [p, fetched(p)[0]])),
+        redelivered: Object.fromEntries(
+          PARTITIONS.map((p) => [
+            p,
+            deliveries.filter(({ partition }) => partition === p).map(({ offset }) => offset),
+          ])
+        ),
+      }
+    }
+
+    it.each([
+      [
+        'before the round applies',
+        async ({ release }) => {
+          state.crashed = true
+          release()
+        },
+        (atOpen) => ({ kept: atOpen, revoked: atOpen }),
+      ],
+      [
+        'after the apply, while the flush is held',
+        async ({ release }) => {
+          const flush = cluster.schedule.hold({
+            api: 'OffsetCommit',
+            match: (call) => KEPT.some((p) => names(call, p)),
+          })
+          teardown.push(() => flush.release())
+          release()
+          await within(flush.arrived(), 5000, 'the flush after the apply')
+          state.crashed = true
+          // The round awaits its flush before it ends, and so does the shutdown.
+          flush.release()
+        },
+        (atOpen, next) => ({ kept: atOpen, revoked: next }),
+      ],
+      [
+        'after the flush is answered',
+        async ({ release }, last) => {
+          release()
+          await until(
+            () => KEPT.every((p) => state.committed[p] === String(last[p] + 1)),
+            'the flush to be answered'
+          )
+        },
+        (atOpen, next) => ({ kept: next, revoked: next }),
+      ],
+    ])('%s', (_, crashPoint, expectedFrom) => crashMidRound(crashPoint, expectedFrom), 30000)
+
+    /**
+     * Crashes the member at `crashPoint` of a round whose SyncGroup is parked and checks what a
+     * fresh member re-delivers.
+     * @param {(parked: object, last: object) => Promise<void>} crashPoint runs the round up to
+     *   the crash
+     * @param {(atOpen: object, next: object) => { kept: object, revoked: object }} expectedFrom
+     *   where the fresh member starts, from the offsets committed when the window opened and the
+     *   ones after the old member's last delivery
+     * @returns {Promise<void>}
+     */
+    const crashMidRound = async (crashPoint, expectedFrom) => {
+      const { deliveries, crashes } = await startMember()
+      const parked = await parkRound('SyncGroup')
+      // Commits sent before the window have been answered by now; none is sent inside it.
+      await sleep(50)
+      const atOpen = Object.fromEntries(PARTITIONS.map((p) => [p, Number(state.committed[p])]))
+      await sleep(PARKED_MS)
+      const inWindow = keptLate(deliveries, parked.start)
+      state.feeding = false
+      await sleep(300)
+      const last = lastDelivered(deliveries)
+      const next = Object.fromEntries(PARTITIONS.map((p) => [p, last[p] + 1]))
+
+      await crashPoint(parked, last)
+      const { firstFetch, redelivered } = await crashAndRestart(last)
+
+      const { kept, revoked } = expectedFrom(atOpen, next)
+      const expected = { ...kept, [REVOKED]: revoked[REVOKED] }
+      const roundRecords = (p) =>
+        deliveries
+          .filter(({ partition, offset }) => partition === p && offset >= expected[p])
+          .map(({ offset }) => offset)
+      expect({ inWindow: inWindow.length >= 5, crashes }).toEqual({ inWindow: true, crashes: [] })
+      expect(KEPT.every((p) => atOpen[p] > 0)).toBe(true)
+      expect(firstFetch).toEqual(expected)
+      expect(redelivered).toEqual(Object.fromEntries(PARTITIONS.map((p) => [p, roundRecords(p)])))
+    }
+  })
 
   describe('an automatic commit refused by a rebalance', () => {
     it('REBALANCE_IN_PROGRESS fails that commit alone: no fetcher restart, a background round runs', async () => {

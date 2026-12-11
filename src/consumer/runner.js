@@ -1491,8 +1491,8 @@ module.exports = class Runner extends EventEmitter {
     if (this.retirement) throw this.retirement
     // Stop ends ordinary heartbeats; eligible commits retain their own coordinator lookup.
     if (!this.running) return
-    // A join window's JoinGroup or SyncGroup holds the coordinator connection, which keeps the
-    // membership alive meanwhile; the heartbeat manager's own timer still runs (`JoinWindow`).
+    // Inside a join window the round's own requests and the heartbeat manager's timer, re-armed by
+    // the JoinGroup answer, keep the membership alive; the handler path sends none (`JoinWindow`).
     if (this.consumerGroup.joinWindow?.active) return
 
     try {
@@ -3030,15 +3030,24 @@ module.exports = class Runner extends EventEmitter {
    * @param {object|null|undefined} batch the batch committing, `null` for none, `undefined` for
    *   the calling handler's
    * @param {boolean} ifNecessary whether the interval or threshold decides (`autoCommitOffsetsIfNecessary`)
-   * @returns {Promise<void>|undefined} undefined when nothing is committed; not async, so the
-   *   per-message path costs no more promise turns than the commit itself
+   * @returns {Promise<void>|undefined} undefined when nothing is committed; not async, and other
+   *   protocols get the commit's own promise, so the per-message path costs no extra promise turn
    * @throws {Error} any other commit failure, as `autoCommitOffsets` raises it
    */
   autoCommitDelivered(batch, ifNecessary) {
     const pending = ifNecessary
       ? this.autoCommitOffsetsIfNecessary(batch)
       : this.autoCommitOffsets(batch)
-    return pending?.catch((error) => this.absorbRebalanceRefusal(error))
+    if (!pending || !this.isClassicCooperative()) return pending
+    return pending.catch((error) => this.absorbRebalanceRefusal(error))
+  }
+
+  /**
+   * @returns {boolean} whether the group is a classic member with cooperative rebalancing
+   */
+  isClassicCooperative() {
+    const group = this.consumerGroup
+    return group.kind === 'classic' && group.rebalanceProtocol() === COOPERATIVE
   }
 
   /**
@@ -3052,8 +3061,7 @@ module.exports = class Runner extends EventEmitter {
     const group = this.consumerGroup
     const code = attributedOffsetCommit(error)?.code
     if (
-      group.kind !== 'classic' ||
-      group.rebalanceProtocol() !== COOPERATIVE ||
+      !this.isClassicCooperative() ||
       (code !== ILLEGAL_GENERATION && code !== REBALANCE_IN_PROGRESS)
     ) {
       throw error
