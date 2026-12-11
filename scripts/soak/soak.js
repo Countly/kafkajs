@@ -7455,6 +7455,15 @@ class ShareSoak {
     })
   }
 
+  /**
+   * Stamps the end of the case's own work on the cleanup clock. The live spec calls it after its
+   * last assertion, so the parent's post-cleanup exit bound times only teardown and process exit.
+   * @returns {void}
+   */
+  settle() {
+    this.row('case-settled', { settledAt: Number(process.hrtime.bigint() / 1000000n) })
+  }
+
   /** @returns {void} Restores original owner observers once, before a passing completion. */
   restore() {
     if (this.restored) return

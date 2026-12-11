@@ -3371,6 +3371,34 @@ describe('Share soak owner', () => {
     expect(shares.restore).toHaveBeenCalledTimes(1)
   })
 
+  test('settle appends one case-settled row after the completion, stamped on the cleanup clock', async () => {
+    const { owner, rows } = build()
+    await owner.run()
+    await owner.close()
+    const hrtimeMs = () => Number(process.hrtime.bigint() / 1000000n)
+    const before = hrtimeMs()
+    owner.settle()
+    const after = hrtimeMs()
+
+    const done = rows.find(({ event }) => event === 'case-complete')
+    const settled = rows.filter(({ event }) => event === 'case-settled')
+    expect(settled).toHaveLength(1)
+    expect(rows.at(-1)).toBe(settled[0])
+    expect(settled[0]).toMatchObject({
+      case: SHARE_SOAK_TITLE,
+      scenario: done.scenario,
+      scope: 'scored',
+      profile: 'tv2',
+      schema: done.schema,
+      selector: done.selector,
+      soakProfile: done.soakProfile,
+      stem: done.stem,
+    })
+    expect(Number.isSafeInteger(settled[0].settledAt)).toBe(true)
+    expect(settled[0].settledAt).toBeGreaterThanOrEqual(before)
+    expect(settled[0].settledAt).toBeLessThanOrEqual(after)
+  })
+
   test('completes with exact counts and every physical identity once', async () => {
     const { owner, rows } = build()
     await owner.run()

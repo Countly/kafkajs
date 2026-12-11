@@ -185,6 +185,11 @@ const fixture = (lane, { control = false } = {}) => {
     startedAt: 1000,
     exitedAt: 1000 + totalMs,
     result: { status: 0, signal: null },
+    /** The short soak spec's settle row, stamped when its assertions end; only that lane has one. */
+    settled:
+      lane === 'soak'
+        ? { event: 'case-settled', scenario: 'score', scope: 'scored', settledAt: completedAt }
+        : undefined,
     rows: cases.map((title, index) => {
       const at = completedAt - (cases.length - index - 1) * 20000
       return {
@@ -238,12 +243,11 @@ const fixture = (lane, { control = false } = {}) => {
           })
         if (file !== `.tmp/e2e/${stem}.jsonl` || encoding !== 'utf8')
           throw new Error('Wrong evidence input')
-        return (
-          state.text ??
-          (soak ? withPriming(state.rows) : state.rows)
-            .map((row) => JSON.stringify(row))
-            .join('\n') + '\n'
-        )
+        if (state.text !== undefined) return state.text
+        const rows = soak
+          ? [...withPriming(state.rows), ...(state.settled ? [state.settled] : [])]
+          : state.rows
+        return rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
       },
       writeFile: (file, text) => artifacts.set(file, JSON.parse(text)),
     })
@@ -280,6 +284,7 @@ describe.each(['soak', 'soak-full', 'shutdown'])('CI natural exit > %s', (lane) 
     const cleanup = state.rows.at(-1).cleanup
     cleanup.completedAt--
     if (cleanup.clock) cleanup.clock.completedAt--
+    if (state.settled) state.settled.settledAt--
     expect(run).toThrow(/cleanup bound/)
   })
 
@@ -289,6 +294,7 @@ describe.each(['soak', 'soak-full', 'shutdown'])('CI natural exit > %s', (lane) 
     const cleanup = state.rows.at(-1).cleanup
     cleanup.completedAt++
     if (cleanup.clock) cleanup.clock.completedAt++
+    if (state.settled) state.settled.settledAt++
     expect(run).toThrow(/process bound/)
   })
 
@@ -489,6 +495,76 @@ describe('CI natural exit > soak cleanup contract', () => {
     const { state, run } = fixture('soak')
     mutate(state.rows[0])
     expect(run).toThrow(/cleanup evidence/)
+  })
+})
+
+describe('CI natural exit > soak settle row', () => {
+  /**
+   * Serializes the soak evidence with the given settle rows placed after the priming boundary and
+   * before (`early`) or after the completion.
+   * @param {object} state Fixture state.
+   * @param {object[]} settles Settle rows to write.
+   * @param {boolean} [early] Whether they precede the completion row.
+   * @returns {void}
+   */
+  const writeSettles = (state, settles, early = false) => {
+    const [start, prime, boundary, ...scored] = withPriming(state.rows)
+    const rows = early
+      ? [start, prime, boundary, ...settles, ...scored]
+      : [start, prime, boundary, ...scored, ...settles]
+    state.text = rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
+  }
+
+  test('measures the exit bound from the settle stamp, not from the cleanup stamp', () => {
+    const { state, run } = fixture('soak')
+    const settledAt = state.exitedAt - 10000
+    const { cleanup } = state.rows[0]
+    cleanup.completedAt -= 50000
+    cleanup.clock.completedAt -= 50000
+    expect(state.exitedAt - cleanup.completedAt).toBe(60000)
+
+    expect(run()).toMatchObject({
+      accepted: true,
+      cleanupAt: settledAt - 50000,
+      settledAt,
+    })
+  })
+
+  test('rejects an exit 10001 ms after the settle stamp however early cleanup ended', () => {
+    const { state, run } = fixture('soak')
+    const { cleanup } = state.rows[0]
+    cleanup.completedAt -= 50000
+    cleanup.clock.completedAt -= 50000
+    state.settled.settledAt--
+    expect(run).toThrow(/post-cleanup bound/)
+  })
+
+  test.each([
+    ['stamped before cleanup ended', (state) => ({ settledAt: state.settled.settledAt - 1 })],
+    ['stamped after the exit', (state) => ({ settledAt: state.exitedAt + 1 })],
+    ['with a fractional stamp', (state) => ({ settledAt: state.settled.settledAt + 0.5 })],
+    ['of another scenario', () => ({ scenario: 'another' })],
+  ])('rejects a settle row %s', (_name, change) => {
+    const { state, run } = fixture('soak')
+    writeSettles(state, [{ ...state.settled, ...change(state) }])
+    expect(run).toThrow('soak: incomplete or invalid settle evidence')
+  })
+
+  test.each([
+    ['missing', (state) => writeSettles(state, [])],
+    ['repeated', (state) => writeSettles(state, [state.settled, state.settled])],
+    ['before the completion', (state) => writeSettles(state, [state.settled], true)],
+  ])('rejects a settle row that is %s', (_name, arrange) => {
+    const { state, run } = fixture('soak')
+    arrange(state)
+    expect(run).toThrow('soak: incomplete or invalid settle evidence')
+  })
+
+  test.each(['soak-full', 'shutdown'])('%s measures its exit bound from cleanup', (lane) => {
+    const { state, run } = fixture(lane)
+    const cleanupAt = state.rows.at(-1).cleanup.completedAt
+    expect(state.settled).toBeUndefined()
+    expect(run()).toMatchObject({ accepted: true, cleanupAt, settledAt: cleanupAt })
   })
 })
 
