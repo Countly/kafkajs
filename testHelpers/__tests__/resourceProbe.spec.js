@@ -1201,16 +1201,28 @@ describe('resource artifact validation', () => {
       )
     })
 
-    test('accepts heap spaces whose sum lies between heapUsed before and after them, and fails one with no heapUsed after', () => {
-      const swept = (r) => {
+    test('fails heap spaces torn by a sweep between the heapUsed reads, one recorded torn, and one with no heapUsed after', () => {
+      const swept = judged('public', (r) => {
         const point = r.matched.gc.checkpoints.at(-1)
         point.spaces.old_space -= 150000
         point.heapUsedAfter = point.heapUsed - 150000
-      }
-      const clean = judged('public', () => {})
-      const result = judged('public', swept)
-      expect(result.verdict).toBe(clean.verdict)
-      expect(JSON.stringify(result)).not.toMatch(/invalid memory reading/)
+      })
+      expect(swept.verdict).toBe('fail')
+      expect(swept.problems).toContainEqual(
+        expect.stringMatching(
+          /^matched is an invalid memory reading: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+        )
+      )
+      const torn = judged('public', (r) => {
+        r.matched.gc.checkpoints.at(-1).heapRead = {
+          attempts: 10,
+          problem: 'heap space code_space moved from 100 to 101 across the reading',
+        }
+      })
+      expect(torn.verdict).toBe('fail')
+      expect(torn.problems).toContainEqual(
+        'matched is an invalid memory reading: heap space code_space moved from 100 to 101 across the reading'
+      )
       const missing = judged('public', (r) => {
         const point = r.matched.gc.checkpoints.at(-1)
         point.spaces.old_space -= 1

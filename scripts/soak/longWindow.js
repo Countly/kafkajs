@@ -7,7 +7,7 @@
  */
 const v8 = require('node:v8')
 const { FixedJournal } = require('../../testHelpers/fixedJournal')
-const { splitHeap } = require('../../testHelpers/heapSpaces')
+const { readHeap, splitHeap } = require('../../testHelpers/heapSpaces')
 const { slope } = require('./bounds')
 const { LIVE_SEED, WARMUP_SEED } = require('./liveSeed')
 
@@ -208,22 +208,26 @@ class HeapSpaceJournal {
   }
 
   /**
-   * Appends the heap spaces for a reading just taken; nothing about the reading changes.
+   * Appends one `readHeap` reading of the heap spaces for a reading just taken; nothing about the
+   * reading changes. A reading still torn after every attempt is kept with its `problem`.
    * @param {{at:number}} reading the reading's monotonic time
    * @param {number} collections the collections the engine reported so far
-   * @returns {void}
+   * @returns {Promise<void>}
    * @throws {Error} when the journal is full
    */
-  record({ at }, collections) {
-    const heapUsed = this.heapUsed()
-    const statistics = this.statistics()
-    const heapUsedAfter = this.heapUsed()
+  async record({ at }, collections) {
+    const heap = await readHeap({
+      usage: () => ({ heapUsed: this.heapUsed() }),
+      statistics: this.statistics,
+    })
     this.rows.push({
       at,
       collections,
-      heapUsed,
-      heapUsedAfter,
-      spaces: statistics.map((space) => [
+      heapUsed: heap.usage.heapUsed,
+      heapUsedAfter: heap.heapUsedAfter,
+      attempts: heap.attempts,
+      problem: heap.problem,
+      spaces: heap.statistics.map((space) => [
         space.space_name,
         space.space_size,
         space.space_used_size,
@@ -239,7 +243,8 @@ class HeapSpaceJournal {
 
   /**
    * @returns {Array<{at:number, collections:number, heapUsed:number, heapUsedAfter:number,
-   *   spaces:Array<[string,number,number,number]>}>} the rows, after the run
+   *   attempts:number, problem:string|null, spaces:Array<[string,number,number,number]>}>} the
+   *   rows, after the run
    */
   values() {
     return this.rows.values()
@@ -320,9 +325,10 @@ class ShadowReport {
    *   worker.engine the engine code archive of the worker, joined to a sample by the reading's
    *   clock time
    * @param {Array<{at:number, collections:number, heapUsed:number, heapUsedAfter:number,
-   *   spaces:Array<Array>}>} [worker.heapSpaces] the heap space rows of the worker, joined the
-   *   same way; every reading needs one, since data is the used size of the object spaces plus
-   *   external (`splitHeap` against the row's own two `heapUsed` reads)
+   *   problem?:string|null, spaces:Array<Array>}>} [worker.heapSpaces] the heap space rows of the
+   *   worker, joined the same way; every reading needs one, since data is the used size of the
+   *   object spaces plus external (`splitHeap` against the row's own two `heapUsed` reads; a row
+   *   with a `problem` is invalid)
    * @param {Array<{stage:string, startedAt:number, doneAt:number}>} worker.stages the worker's stages
    * @param {number} worker.endAt the worker clock time at the end of the window
    * @param {object|null} [worker.seed] the worker's seed summary, passed through
@@ -380,8 +386,8 @@ class ShadowReport {
         throw new Error(`a non-finite reading at sample ${index}`)
       const used = Object.fromEntries(row.spaces.map(([name, , usedBytes]) => [name, usedBytes]))
       const heap = splitHeap(used, row.heapUsed, row.heapUsedAfter)
-      if (heap.problem)
-        throw new Error(`invalid memory reading at sample ${index}: ${heap.problem}`)
+      const problem = row.problem ?? heap.problem
+      if (problem) throw new Error(`invalid memory reading at sample ${index}: ${problem}`)
       return {
         index,
         admittedAtMs: sample.admittedAtMs,

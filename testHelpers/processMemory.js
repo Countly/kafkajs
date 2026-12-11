@@ -12,7 +12,7 @@
  */
 const fs = require('node:fs')
 const { FixedJournal } = require('./fixedJournal')
-const { readSpaces, splitCheckpoint } = require('./heapSpaces')
+const { readHeap, splitCheckpoint, usedBySpace } = require('./heapSpaces')
 const os = require('node:os')
 const v8 = require('node:v8')
 const { performance, PerformanceObserver } = require('node:perf_hooks')
@@ -196,7 +196,8 @@ class ProcessMemory {
    * @param {(ms: number) => Promise<void>} [sources.sleep] the pause between collections
    * @param {() => Promise<void>} [sources.settleTurn] one turn after the second collection, in
    *   which the engine's collection callbacks run; a settled reading waits for two
-   * @param {() => Record<string, number>} [sources.spaces] used bytes of every heap space
+   * @param {() => Array<{space_name: string, space_used_size: number}>} [sources.spaces] the
+   *   engine's heap space statistics
    * @returns {ProcessMemory} an observer with no marks yet
    */
   constructor({
@@ -208,7 +209,7 @@ class ProcessMemory {
     modules = () => Object.keys(require.cache),
     sleep = pause,
     settleTurn = turn,
-    spaces = readSpaces,
+    spaces = v8.getHeapSpaceStatistics,
   } = {}) {
     Object.assign(this, { read, gc, usage, maxRss, now, modules, sleep, settleTurn, spaces })
     this.loadedModules = null
@@ -237,11 +238,11 @@ class ProcessMemory {
   /**
    * Takes one current reading and folds it into what the next mark covers. `arrayBuffers` is part
    * of `external`, so `retained` does not add it again.
+   * @param {object} [usage] a memory reading just taken, instead of a new one
    * @returns {{at:number, rss:number, heapUsed:number, external:number, arrayBuffers:number,
    *   retained:number}} the reading
    */
-  current() {
-    const usage = this.usage()
+  current(usage = this.usage()) {
     const rss = usage.rss
     this.covered = Math.max(this.covered, rss)
     this.coveredExternal = Math.max(this.coveredExternal, usage.external)
@@ -293,9 +294,10 @@ class ProcessMemory {
    * most six pairs by default, or twelve for resource control readings. Every reading remains in the
    * evidence and contributes to peak coverage. The last reading is returned even when convergence
    * fails; no minimum or favourable endpoint is
-   * selected. Every checkpoint records the used size of every heap space, read right after the
-   * memory reading, `heapUsedAfter` read right after the spaces, and the engine's bytecode,
-   * compiled-code and external script source sizes.
+   * selected. Every checkpoint records one `readHeap` reading (the memory reading, the used size
+   * of every heap space, `heapUsedAfter`, and in `heapRead` its attempts and any problem, which
+   * makes the checkpoint invalid), then the engine's bytecode, compiled-code and external script
+   * source sizes.
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
@@ -323,16 +325,16 @@ class ProcessMemory {
       if (observe) observe(round, 'before-turn-2')
       await this.settleTurn()
       if (observe) observe(round, 'after-turn-2')
+      const heap = await readHeap({ usage: this.usage, statistics: this.spaces })
+      const reading = this.current(heap.usage)
       const code = v8.getHeapCodeStatistics()
-      const reading = this.current()
-      const spaces = this.spaces()
-      const heapUsedAfter = this.usage().heapUsed
       const checkpoint = {
         ...reading,
         admittedAt: started,
         observed: this.collections - observed,
-        spaces,
-        heapUsedAfter,
+        spaces: usedBySpace(heap.statistics),
+        heapUsedAfter: heap.heapUsedAfter,
+        heapRead: { attempts: heap.attempts, problem: heap.problem },
         engine: {
           bytecode: code.bytecode_and_metadata_size,
           code: code.code_and_metadata_size,
