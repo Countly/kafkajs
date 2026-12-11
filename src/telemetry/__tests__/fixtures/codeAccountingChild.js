@@ -20,7 +20,7 @@ const ROOT = path.join(__dirname, '..', '..', '..', '..')
 const { ProcessMemory, dataBytes, sourceBytes } = require(
   path.join(ROOT, 'testHelpers', 'processMemory.js')
 )
-const { splitHeap } = require(path.join(ROOT, 'testHelpers', 'heapSpaces.js'))
+const { splitCheckpoint } = require(path.join(ROOT, 'testHelpers', 'heapSpaces.js'))
 
 const FUNCTIONS = 600
 const STATEMENTS = 40
@@ -32,7 +32,7 @@ const TYPED_BYTES = MIB + 65536
 const last = (reading) => reading.gc.checkpoints.at(-1)
 
 /** @param {object} reading a settled reading @returns {number} its engine-space bytes */
-const engineBytes = (reading) => splitHeap(last(reading).spaces, last(reading).heapUsed).engine
+const engineBytes = (reading) => splitCheckpoint(last(reading)).engine
 
 /**
  * @param {object} before the settled reading before a step @param {object} after the one after it

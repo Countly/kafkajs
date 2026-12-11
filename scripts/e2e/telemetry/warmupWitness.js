@@ -7,7 +7,7 @@ const crypto = require('node:crypto')
 const { types } = require('node:util')
 const { spawn, execFileSync } = require('node:child_process')
 const { MEMORY_FLAGS, SETTLE } = require('../../../testHelpers/processMemory')
-const { splitHeap } = require('../../../testHelpers/heapSpaces')
+const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 const { phaseCatalogue, foregroundCatalogue } = require('./resourceArtifact')
 
 const ROOT = path.resolve(__dirname, '../../..')
@@ -217,7 +217,7 @@ const scalarPoint = (reading) => {
       'collection order or observation mismatch'
     )
     requireFact(row.retained === row.heapUsed + row.external, 'raw retained mismatch')
-    const heap = splitHeap(row.spaces, row.heapUsed)
+    const heap = splitCheckpoint(row)
     requireFact(heap.problem === null, `invalid memory reading: ${heap.problem}`)
     previousAt = row.at
     const { code, bytecode } = row.engine

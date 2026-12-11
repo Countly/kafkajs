@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { MEMORY_FLAGS } = require('../../testHelpers/processMemory')
-const { splitHeap } = require('../../testHelpers/heapSpaces')
+const { splitCheckpoint } = require('../../testHelpers/heapSpaces')
 const { TELEMETRY } = require('./soak')
 const { WORKER_FLAGS } = require('./telemetryChurn')
 const { JournalConstancy } = require('../../testHelpers/fixedJournal')
@@ -270,7 +270,7 @@ const run = (directory, { kinds = KINDS, protocols = PROTOCOLS } = {}) => {
           assert(
             Number.isFinite(checkpoint.engine.code) && Number.isFinite(checkpoint.engine.bytecode)
           )
-          assert.equal(splitHeap(checkpoint.spaces, checkpoint.heapUsed).problem, null)
+          assert.equal(splitCheckpoint(checkpoint).problem, null)
         }
       }
       if (mode === 'fixed')

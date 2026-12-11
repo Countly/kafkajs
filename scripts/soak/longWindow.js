@@ -185,7 +185,7 @@ const identityOf = ({ arm, replicate, tree, env = process.env }) => {
  * The engine's heap-space sizes and the collection count beside every measured reading of one worker,
  * in fixed storage reserved before the baseline. The long window's data series is the used size of
  * the object spaces in these rows plus external, so every measured reading needs one; it is read
- * right after the memory reading, before anything else allocates.
+ * right after the memory reading, with the heap's used size read on both sides of the spaces.
  */
 class HeapSpaceJournal {
   /**
@@ -193,14 +193,17 @@ class HeapSpaceJournal {
    * @param {number} [options.capacity] the most readings one worker takes
    * @param {number} [options.bytes] arena bytes, `capacity` rows of `heapSpaceRowBytes` by default
    * @param {function():object[]} [options.statistics] the engine's heap space statistics
+   * @param {function():number} [options.heapUsed] the heap's used size
    */
   constructor({
     capacity = LONG_WINDOW.heapSpaceRows,
     bytes = capacity * LONG_WINDOW.heapSpaceRowBytes,
     statistics = () => v8.getHeapSpaceStatistics(),
+    heapUsed = () => v8.getHeapStatistics().used_heap_size,
   } = {}) {
     this.rows = new FixedJournal({ name: 'heap spaces', capacity, bytes })
     this.statistics = statistics
+    this.heapUsed = heapUsed
   }
 
   /**
@@ -211,10 +214,15 @@ class HeapSpaceJournal {
    * @throws {Error} when the journal is full
    */
   record({ at }, collections) {
+    const heapUsed = this.heapUsed()
+    const statistics = this.statistics()
+    const heapUsedAfter = this.heapUsed()
     this.rows.push({
       at,
       collections,
-      spaces: this.statistics().map((space) => [
+      heapUsed,
+      heapUsedAfter,
+      spaces: statistics.map((space) => [
         space.space_name,
         space.space_size,
         space.space_used_size,
@@ -228,7 +236,10 @@ class HeapSpaceJournal {
     return this.rows.journalState()
   }
 
-  /** @returns {Array<{at:number, collections:number, spaces:Array<[string,number,number,number]>}>} the rows, after the run */
+  /**
+   * @returns {Array<{at:number, collections:number, heapUsed:number, heapUsedAfter:number,
+   *   spaces:Array<[string,number,number,number]>}>} the rows, after the run
+   */
   values() {
     return this.rows.values()
   }
@@ -307,9 +318,10 @@ class ShadowReport {
    * @param {{readings:Array<{at:number, code:number, bytecode:number, scripts:number}>}}
    *   worker.engine the engine code archive of the worker, joined to a sample by the reading's
    *   clock time
-   * @param {Array<{at:number, collections:number, spaces:Array<Array>}>} [worker.heapSpaces] the heap
-   *   space rows of the worker, joined the same way; every reading needs one, since data is the
-   *   used size of the object spaces plus external (`splitHeap`)
+   * @param {Array<{at:number, collections:number, heapUsed:number, heapUsedAfter:number,
+   *   spaces:Array<Array>}>} [worker.heapSpaces] the heap space rows of the worker, joined the
+   *   same way; every reading needs one, since data is the used size of the object spaces plus
+   *   external (`splitHeap` against the row's own two `heapUsed` reads)
    * @param {Array<{stage:string, startedAt:number, doneAt:number}>} worker.stages the worker's stages
    * @param {number} worker.endAt the worker clock time at the end of the window
    * @param {object|null} [worker.seed] the worker's seed summary, passed through
@@ -366,7 +378,7 @@ class ShadowReport {
       )
         throw new Error(`a non-finite reading at sample ${index}`)
       const used = Object.fromEntries(row.spaces.map(([name, , usedBytes]) => [name, usedBytes]))
-      const heap = splitHeap(used, memory.heapUsed)
+      const heap = splitHeap(used, row.heapUsed, row.heapUsedAfter)
       if (heap.problem)
         throw new Error(`invalid memory reading at sample ${index}: ${heap.problem}`)
       return {

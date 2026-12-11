@@ -12,7 +12,7 @@
  */
 const fs = require('node:fs')
 const { FixedJournal } = require('./fixedJournal')
-const { readSpaces, splitHeap } = require('./heapSpaces')
+const { readSpaces, splitCheckpoint } = require('./heapSpaces')
 const os = require('node:os')
 const v8 = require('node:v8')
 const { performance, PerformanceObserver } = require('node:perf_hooks')
@@ -54,14 +54,14 @@ const collectionsSettled = (before, after) =>
  * V8's object spaces plus external memory, so compiled code and its metadata never count as data.
  * It is read from the final checkpoint of a settled reading, the same moment as `retained`. It
  * never feeds the RSS, external or peak gates.
- * @param {{gc: {checkpoints: Array<{heapUsed: number, external: number,
+ * @param {{gc: {checkpoints: Array<{heapUsed: number, heapUsedAfter: number, external: number,
  *   spaces: Record<string, number>}>}}} reading a settled reading with its collection checkpoints
  * @returns {number} object-space bytes plus `external` at the final checkpoint
  * @throws {Error} when that checkpoint's spaces are invalid (see `splitHeap`); there is no fallback
  */
 const dataBytes = (reading) => {
   const point = reading.gc.checkpoints.at(-1)
-  const { object, problem } = splitHeap(point.spaces, point.heapUsed)
+  const { object, problem } = splitCheckpoint(point)
   if (problem) throw new Error(`Invalid memory reading: ${problem}`)
   return object + point.external
 }
@@ -294,7 +294,8 @@ class ProcessMemory {
    * evidence and contributes to peak coverage. The last reading is returned even when convergence
    * fails; no minimum or favourable endpoint is
    * selected. Every checkpoint records the used size of every heap space, read right after the
-   * memory reading, and the engine's bytecode, compiled-code and external script source sizes.
+   * memory reading, `heapUsedAfter` read right after the spaces, and the engine's bytecode,
+   * compiled-code and external script source sizes.
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
@@ -324,11 +325,13 @@ class ProcessMemory {
       const code = v8.getHeapCodeStatistics()
       const reading = this.current()
       const spaces = this.spaces()
+      const heapUsedAfter = this.usage().heapUsed
       const checkpoint = {
         ...reading,
         admittedAt: started,
         observed: this.collections - observed,
         spaces,
+        heapUsedAfter,
         engine: {
           bytecode: code.bytecode_and_metadata_size,
           code: code.code_and_metadata_size,

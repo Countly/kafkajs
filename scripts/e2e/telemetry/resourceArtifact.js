@@ -28,7 +28,8 @@
  * ```
  *
  * Every checkpoint carries the used size of every heap space. A space the shared table does not
- * classify, or spaces that do not add up to `heapUsed`, make the record fail: there is no fallback
+ * classify, or spaces whose sum lies outside the `heapUsed` read before and after them, make the
+ * record fail: there is no fallback
  * formula. Only the control, closed and first-use gates use `data`; the RSS, external, peak and
  * active retained gates read the raw bytes. A record that declares a seed is a control, never
  * acceptance.
@@ -49,7 +50,7 @@ const {
   sourceBytes,
   peakReadingDecreases,
 } = require('../../../testHelpers/processMemory')
-const { splitHeap } = require('../../../testHelpers/heapSpaces')
+const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 
 /** The version of the recorded shape; an older artifact is not evidence for the current gate. */
 const SCHEMA = 7
@@ -422,7 +423,7 @@ const codeWindows = (readings, arm) => {
  *   control is one lifecycle
  */
 const codeWindow = (points) => {
-  const engine = (point) => splitHeap(point.spaces, point.heapUsed).engine
+  const engine = (point) => splitCheckpoint(point).engine
   const base = sourceBytes(points[0])
   const engineGrowth = engine(points.at(-1)) - engine(points[0])
   return {
@@ -441,8 +442,7 @@ const codeWindow = (points) => {
 const codeReport = (record) => {
   try {
     const windows = codeWindows(record.readings, record.arm)
-    if (windows.some(({ points }) => points.some((p) => splitHeap(p.spaces, p.heapUsed).problem)))
-      return null
+    if (windows.some(({ points }) => points.some((p) => splitCheckpoint(p).problem))) return null
     return windows.map(({ name, points }) => ({ name, ...codeWindow(points) }))
   } catch {
     return null
@@ -618,7 +618,7 @@ class MemoryArmJudge {
         !count(point.engine?.scripts)
       )
         this.fail(`${name} collection checkpoint facts are incomplete`)
-      const { problem } = splitHeap(point.spaces, point.heapUsed)
+      const { problem } = splitCheckpoint(point)
       if (problem) this.fail(`${name} is an invalid memory reading: ${problem}`)
       if (point.observed < LIMITS.minCollections) this.wait(`${name} collections were not observed`)
       if (index > 0 && index < points.length - 1 && collectionsSettled(points[index - 1], point))

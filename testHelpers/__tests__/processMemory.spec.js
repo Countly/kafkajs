@@ -181,6 +181,10 @@ describe('ProcessMemory', () => {
         events.push('read')
         return { rss: 100, heapUsed: 10, external: 7, arrayBuffers: 3 }
       },
+      spaces: () => {
+        events.push('spaces')
+        return { old_space: 10 }
+      },
     })
     const settled = memory.settled()
     events.push('first await')
@@ -194,11 +198,15 @@ describe('ProcessMemory', () => {
       'collection callbacks',
       'collection callbacks',
       'read',
+      'spaces',
+      'read',
       'gc',
       'sleep 100',
       'gc',
       'collection callbacks',
       'collection callbacks',
+      'read',
+      'spaces',
       'read',
     ])
     expect(reading).toMatchObject({ retained: 17, rss: 100 })
@@ -339,13 +347,21 @@ describe('ProcessMemory', () => {
     ])
   })
 
-  test('records every heap space and the script source size at each checkpoint', async () => {
+  test('records every heap space, heapUsed read after them and the script source size at each checkpoint', async () => {
     const spaces = { old_space: 8, code_space: 2 }
-    const { memory } = meter({ spaces: () => ({ ...spaces }) })
+    let heapUsed = 10
+    const { memory } = meter({
+      spaces: () => {
+        heapUsed -= 1
+        return { ...spaces }
+      },
+      usage: () => ({ rss: 100, heapUsed, external: 7, arrayBuffers: 3 }),
+    })
 
     const point = (await memory.settled()).gc.checkpoints.at(-1)
 
     expect(point.spaces).toEqual(spaces)
+    expect(point).toMatchObject({ heapUsed: 9, heapUsedAfter: 8 })
     expect(Number.isSafeInteger(point.engine.scripts)).toBe(true)
   })
 
@@ -358,11 +374,11 @@ describe('ProcessMemory', () => {
 
 describe('data bytes', () => {
   /** A settled reading whose final checkpoint has the given spaces. */
-  const reading = (spaces, heapUsed, external = 7) => ({
+  const reading = (spaces, heapUsed, external = 7, heapUsedAfter = heapUsed) => ({
     gc: {
       checkpoints: [
-        { heapUsed: 1, external: 1, spaces: { old_space: 1 } },
-        { heapUsed, external, spaces, engine: { bytecode: 40, scripts: 2 } },
+        { heapUsed: 1, heapUsedAfter: 1, external: 1, spaces: { old_space: 1 } },
+        { heapUsed, heapUsedAfter, external, spaces, engine: { bytecode: 40, scripts: 2 } },
       ],
     },
   })
@@ -379,23 +395,40 @@ describe('data bytes', () => {
       'Invalid memory reading: unknown heap space mystery_space'
     )
     expect(() => dataBytes(reading({ old_space: 10 }, 10 + 16385))).toThrow(
-      'Invalid memory reading: heap spaces sum to 10, heapUsed is 16395'
+      'Invalid memory reading: heap spaces sum to 10, heapUsed is 16395 before and 16395 after'
+    )
+    expect(() => dataBytes(reading({ old_space: 10 }, 10, 7, null))).toThrow(
+      'Invalid memory reading: heap spaces sum to 10, heapUsed is 10 before and null after'
     )
     expect(() => dataBytes(reading(undefined, 10))).toThrow(
       'Invalid memory reading: heap spaces are missing'
     )
   })
 
-  test('classifies every space once and accepts a sum within 16384 bytes of heapUsed', () => {
+  test('classifies every space once and accepts a sum within 16384 bytes of the heapUsed reads around it', () => {
     const kinds = Object.values(SPACE_KINDS)
     expect(kinds.filter((kind) => kind === 'object')).toHaveLength(6)
     expect(kinds.filter((kind) => kind === 'engine')).toHaveLength(7)
-    expect(splitHeap({ old_space: 10, trusted_space: 4 }, 14 + 16384)).toEqual({
+    expect(splitHeap({ old_space: 10, trusted_space: 4 }, 14 + 16384, 14 + 16384)).toEqual({
       object: 10,
       engine: 4,
       problem: null,
     })
-    expect(splitHeap({ old_space: -1 }, 0).problem).toBe('heap space old_space size is not a count')
+    expect(splitHeap({ old_space: -1 }, 0, 0).problem).toBe(
+      'heap space old_space size is not a count'
+    )
+  })
+
+  test('accepts a sum anywhere between heapUsed before and after the spaces, as when the engine sweeps meanwhile', () => {
+    const spaces = { old_space: 200000 }
+    expect(splitHeap(spaces, 350000, 200000).problem).toBeNull()
+    expect(splitHeap(spaces, 200000, 350000).problem).toBeNull()
+    expect(splitHeap(spaces, 350000, 216385).problem).toBe(
+      'heap spaces sum to 200000, heapUsed is 350000 before and 216385 after'
+    )
+    expect(splitHeap(spaces, 183615, 150000).problem).toBe(
+      'heap spaces sum to 200000, heapUsed is 183615 before and 150000 after'
+    )
   })
 })
 

@@ -666,10 +666,11 @@ describe('resource artifact validation', () => {
 
   /** Engine spaces of every fixture checkpoint; the old space holds the rest of `heapUsed`. */
   const ENGINE_SPACES = { code_space: 100, trusted_space: 200, read_only_space: 0 }
-  /** Sets a checkpoint's old space so its spaces add up to its `heapUsed` again. */
+  /** Sets a checkpoint's old space and `heapUsedAfter` so its spaces add up to its `heapUsed` again. */
   const balance = (point) => {
     const total = Object.values(point.spaces).reduce((a, b) => a + b, 0)
     point.spaces.old_space += point.heapUsed - total
+    point.heapUsedAfter = point.heapUsed
   }
 
   /** One settled reading: heap is whatever makes heap plus external the retained bytes. */
@@ -688,6 +689,7 @@ describe('resource artifact validation', () => {
       admittedAt: completedAt - 100,
       observed: 2,
       spaces: { new_space: 0, old_space: reading.heapUsed - 300, ...ENGINE_SPACES },
+      heapUsedAfter: reading.heapUsed,
       engine: { bytecode: 100, code: 100, scripts: 50 },
     }))
     return {
@@ -1194,8 +1196,30 @@ describe('resource artifact validation', () => {
       expect(result.verdict).toBe('fail')
       expect(result.problems).toContainEqual(
         expect.stringMatching(
-          /^matched is an invalid memory reading: heap spaces sum to \d+, heapUsed is \d+$/
+          /^matched is an invalid memory reading: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
         )
+      )
+    })
+
+    test('accepts heap spaces whose sum lies between heapUsed before and after them, and fails one with no heapUsed after', () => {
+      const swept = (r) => {
+        const point = r.matched.gc.checkpoints.at(-1)
+        point.spaces.old_space -= 150000
+        point.heapUsedAfter = point.heapUsed - 150000
+      }
+      const clean = judged('public', () => {})
+      const result = judged('public', swept)
+      expect(result.verdict).toBe(clean.verdict)
+      expect(JSON.stringify(result)).not.toMatch(/invalid memory reading/)
+      const missing = judged('public', (r) => {
+        const point = r.matched.gc.checkpoints.at(-1)
+        point.spaces.old_space -= 1
+        point.spaces.new_space += 1
+        delete point.heapUsedAfter
+      })
+      expect(missing.verdict).toBe('fail')
+      expect(missing.problems).toContainEqual(
+        expect.stringMatching(/^matched is an invalid memory reading: .* undefined after$/)
       )
     })
 

@@ -73,6 +73,8 @@ const workerOf = (kind) => {
       heapSpaces: samples.map(({ snapshot }, i) => ({
         at: snapshot.memory.at,
         collections: i,
+        heapUsed: 90000,
+        heapUsedAfter: 90000,
         spaces: [
           ['old_space', 96000, 88000, 88000],
           ['code_space', 4096, 2000, 2000],

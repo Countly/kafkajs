@@ -161,6 +161,8 @@ const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
  * @param {function(number):number} [options.bytecodeAt] bytecode by time
  * @param {function(number, number, number):Array<Array>} [options.spaces] heap space rows from
  *   data, code and time
+ * @param {function(number):Array<number>} [options.heapUsedOf] the row's `heapUsed` before and
+ *   after its spaces, from the true used size
  * @returns {object} the report of canned samples on the candidate grid
  */
 const reportOf = ({
@@ -169,6 +171,7 @@ const reportOf = ({
   codeAt = () => 4 * MIB,
   bytecodeAt = () => MIB,
   spaces = spacesOf,
+  heapUsedOf = (used) => [used, used + 2048],
   stages = stagesOf(),
   engineGap = null,
   heapGap = null,
@@ -186,11 +189,16 @@ const reportOf = ({
     }))
     .filter((_, i) => i !== engineGap)
   const heapSpaces = samples
-    .map((sample, i) => ({
-      at: sample.snapshot.memory.at,
-      collections: 100 + i,
-      spaces: spaces(dataAt(grid[i]), codeAt(grid[i]), grid[i]),
-    }))
+    .map((sample, i) => {
+      const [heapUsed, heapUsedAfter] = heapUsedOf(sample.snapshot.memory.heapUsed)
+      return {
+        at: sample.snapshot.memory.at,
+        collections: 100 + i,
+        heapUsed,
+        heapUsedAfter,
+        spaces: spaces(dataAt(grid[i]), codeAt(grid[i]), grid[i]),
+      }
+    })
     .filter((_, i) => i !== heapGap)
   return ShadowReport.of({
     kind: 'producer',
@@ -591,15 +599,31 @@ describe('HeapSpaceJournal', () => {
     { space_name: 'new_space', space_size: 2048, space_used_size: 500, physical_space_size: 1500 },
   ]
 
-  test('records each reading in fixed storage with the collection count and every space', () => {
-    const journal = new HeapSpaceJournal({ capacity: 3, bytes: 3 * 1024, statistics: spaces })
+  test('records each reading in fixed storage with the collection count, every space and heapUsed on both sides of the spaces', () => {
+    const calls = []
+    let used = 6400
+    const journal = new HeapSpaceJournal({
+      capacity: 3,
+      bytes: 3 * 1024,
+      statistics: () => {
+        calls.push('spaces')
+        return spaces()
+      },
+      heapUsed: () => {
+        calls.push('heapUsed')
+        return (used += 100)
+      },
+    })
     const before = journal.journalState()
     journal.record({ at: 10.5 }, 4)
     journal.record({ at: 40.25 }, 6)
+    expect(calls).toEqual(['heapUsed', 'spaces', 'heapUsed', 'heapUsed', 'spaces', 'heapUsed'])
     expect(journal.values()).toEqual([
       {
         at: 10.5,
         collections: 4,
+        heapUsed: 6500,
+        heapUsedAfter: 6600,
         spaces: [
           ['old_space', 8192, 6000, 7000],
           ['new_space', 2048, 500, 1500],
@@ -608,6 +632,8 @@ describe('HeapSpaceJournal', () => {
       {
         at: 40.25,
         collections: 6,
+        heapUsed: 6700,
+        heapUsedAfter: 6800,
         spaces: [
           ['old_space', 8192, 6000, 7000],
           ['new_space', 2048, 500, 1500],
@@ -633,6 +659,7 @@ describe('HeapSpaceJournal', () => {
     journal.record({ at: 1 }, 1)
     journal.record({ at: 2 }, 2)
     expect(journal.values()[0].spaces.length).toBeGreaterThanOrEqual(5)
+    expect(Number.isSafeInteger(journal.values()[0].heapUsedAfter)).toBe(true)
     expect(journal.journalState().overflow).toBe(false)
   })
 })
@@ -756,6 +783,22 @@ describe('shadow report', () => {
     expect(warmup.code).toMatchObject({ engineGrowthBytes: 0, tripped: false })
   })
 
+  test('accepts heap spaces whose sum lies between the heapUsed read before and after them, as when the engine sweeps meanwhile', () => {
+    const report = reportOf({ dataAt: line(0), heapUsedOf: (used) => [used + 150 * KIB, used] })
+    expect(report).toMatchObject({ complete: true })
+    expect(report.readings[0].dataBytes).toBe(20 * MIB)
+  })
+
+  test('is incomplete when the heap spaces lie below both heapUsed reads of their row, even if they match the sample heapUsed', () => {
+    const swept = reportOf({
+      dataAt: line(0),
+      heapUsedOf: (used) => [used + 150 * KIB, used + 140 * KIB],
+    })
+    expect(swept.error).toMatch(
+      /^invalid memory reading at sample 0: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+    )
+  })
+
   test('is incomplete for a reading whose heap spaces are unknown or do not add up to heapUsed', () => {
     const unknown = reportOf({
       dataAt: line(0),
@@ -772,7 +815,7 @@ describe('shadow report', () => {
     })
     expect(short).toMatchObject({ complete: false })
     expect(short.error).toMatch(
-      /^invalid memory reading at sample 13: heap spaces sum to \d+, heapUsed is \d+$/
+      /^invalid memory reading at sample 13: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
     )
     expect(reportOf({ dataAt: line(0), heapGap: 4 }).error).toBe(
       'no heap space reading for sample 4'
@@ -959,6 +1002,8 @@ describe('shadow report', () => {
       heapSpaces: samples.map((sample, i) => ({
         at: sample.snapshot.memory.at,
         collections: i,
+        heapUsed: sample.snapshot.memory.heapUsed,
+        heapUsedAfter: sample.snapshot.memory.heapUsed,
         spaces: spacesOf(line(0)(GRID[i]), 4 * MIB),
       })),
       stages: stagesOf(),
