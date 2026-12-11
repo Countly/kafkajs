@@ -1947,7 +1947,7 @@ module.exports = class Runner extends EventEmitter {
       }
 
       await this.heartbeat()
-      await this.autoCommitDelivered(handlerContext.current() ?? null, true)
+      await this.autoCommitDelivered(undefined, true)
 
       if (this.consumerGroup.isPaused(topic, partition)) {
         break
@@ -3027,7 +3027,8 @@ module.exports = class Runner extends EventEmitter {
    * the rebalance coordinator as a rejoin request, and the fetchers keep running. Only a lost or
    * eager verdict stops them, through that request; an answer about a generation already left is
    * dropped there.
-   * @param {object|null} batch the batch committing, `null` for none
+   * @param {object|null|undefined} batch the batch committing, `null` for none, `undefined` for
+   *   the calling handler's
    * @param {boolean} ifNecessary whether the interval or threshold decides (`autoCommitOffsetsIfNecessary`)
    * @returns {Promise<void>}
    * @throws {Error} any other commit failure, as `autoCommitOffsets` raises it

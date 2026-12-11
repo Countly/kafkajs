@@ -374,6 +374,7 @@ describe('Consumer > Runner', () => {
       expect(consumerGroup.commitOffsets).toHaveBeenCalledTimes(1)
       expect(consumerGroup.commitOffsets).toHaveBeenCalledWith(offsets, {
         guard: expect.any(Function),
+        refuseHeld: expect.any(Function),
       })
     })
 
@@ -548,6 +549,8 @@ describe('Consumer > Runner', () => {
       expect(consumerGroup.commitOffsets.mock.calls.length).toBeGreaterThanOrEqual(1)
       expect(consumerGroup.commitOffsets).toHaveBeenCalledWith(offsets, {
         guard: expect.any(Function),
+        refuseHeld: expect.any(Function),
+        onHeld: expect.any(Function),
       })
     })
 

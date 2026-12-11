@@ -2828,8 +2828,8 @@ module.exports = class ConsumerGroup {
    *   manager
    * @returns {Promise<void>}
    */
-  async commitOffsetsIfNecessary(options = {}) {
-    if (await this.holdCommit(options, () => this.offsetManager?.commitDue() === true)) return
+  async commitOffsetsIfNecessary(options) {
+    if (await this.holdCommit(options ?? {}, () => this.offsetManager?.commitDue() === true)) return
     await this.offsetManager.commitOffsetsIfNecessary(options)
   }
 
@@ -2840,8 +2840,8 @@ module.exports = class ConsumerGroup {
    *   forwarded verbatim to the offset manager, which owns what each flag means
    * @returns {Promise<void>}
    */
-  async commitOffsets(offsets, options = {}) {
-    if (await this.holdCommit(options)) return
+  async commitOffsets(offsets, options) {
+    if (await this.holdCommit(options ?? {})) return
     await this.offsetManager.commitOffsets(offsets, options)
   }
 

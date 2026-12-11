@@ -90,10 +90,11 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
 
   /**
    * Starts the member and waits for a record on every partition.
-   * @param {object} [options] consumer options over the scenario's
+   * @param {{ autoCommit?: boolean, autoCommitInterval?: number, autoCommitThreshold?: number }}
+   *   [runOptions] the `run` options over the defaults
    * @returns {Promise<{ deliveries: object[], joins: object[], crashes: object[] }>}
    */
-  const startMember = async (options = {}) => {
+  const startMember = async (runOptions = {}) => {
     state = { generation: 0, leader: true, assignment: [0, 1, REVOKED], feeding: true, muted: null }
     cluster = groupScript(createScriptedCluster({ nodes: NODES }), { partitions: 3 })
       .answer('JoinGroup', ({ protocolType, groupProtocols: [protocol] }) => ({
@@ -141,7 +142,6 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       heartbeatInterval: 100,
       maxWaitTimeInMs: 20,
       partitionAssigners: [PartitionAssigners.cooperativeSticky],
-      ...options,
     })
     const deliveries = []
     const joins = []
@@ -151,6 +151,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     await consumer.connect()
     await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
     await consumer.run({
+      ...runOptions,
       eachMessage: async ({ partition, message }) => {
         deliveries.push({ partition, offset: Number(message.offset), at: performance.now() })
       },
