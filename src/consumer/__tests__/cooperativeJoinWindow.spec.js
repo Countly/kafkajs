@@ -702,6 +702,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       state.feeding = false
       await sleep(100)
       const releasedAt = cluster.requests().length
+      const releasedTime = performance.now()
       parked.release()
       const sought = await within(position, 5000, 'the position after the round')
       await until(() => commitsOf(KEPT[0], mark.commits).length > 0, 'the seek commit')
@@ -712,8 +713,11 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       state.feeding = true
       await until(
         () =>
-          deliveries.some(({ partition, offset }) => partition === KEPT[0] && offset === SOUGHT),
-        'a delivery from the sought offset'
+          deliveries.some(
+            ({ partition, offset, at }) =>
+              partition === KEPT[0] && offset === SOUGHT && at > releasedTime
+          ),
+        'a delivery from the sought offset after the round'
       )
 
       const all = cluster.requests()
