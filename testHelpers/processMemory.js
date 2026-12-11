@@ -83,7 +83,7 @@ const collectionsSettled = (before, after) =>
   )
 
 /**
- * The quantity the closed-ceiling, first-use and control-stability gates judge: the used bytes of
+ * The quantity the first-use gate judges and the closed and control figures report: the used bytes of
  * V8's object spaces plus external memory, so compiled code and its metadata never count as data.
  * It is read from the final checkpoint of a settled reading, the same moment as `retained`. It
  * never feeds the RSS, external or peak gates.

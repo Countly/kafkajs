@@ -2184,6 +2184,13 @@ describe('resource artifact validation', () => {
       for (const bytes of [MIB, -MIB]) {
         const broken = record('public')
         grow(broken.readings.closed, broken.readings.matched, bytes)
+        const [before, last] = broken.readings.closed.gc.checkpoints.slice(-2)
+        Object.assign(before, {
+          retained: last.retained,
+          heapUsed: last.heapUsed,
+          spaces: { ...last.spaces },
+        })
+        balance(before)
         const judge = new MemoryArmJudge(broken)
         expect(judge.evaluate()).toEqual(PASS)
         expect(judge.measured.final.closed).toBe(bytes)
