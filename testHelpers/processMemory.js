@@ -295,9 +295,10 @@ class ProcessMemory {
    * evidence and contributes to peak coverage. The last reading is returned even when convergence
    * fails; no minimum or favourable endpoint is
    * selected. Every checkpoint records one `readHeap` reading (the memory reading, the used size
-   * of every heap space, `heapUsedAfter`, and in `heapRead` its attempts and any problem, which
-   * makes the checkpoint invalid), then the engine's bytecode, compiled-code and external script
-   * source sizes.
+   * of every heap space, `heapUsedAfter`, and, only when it took more than one attempt or failed,
+   * `heapRead` with its attempts and any problem, which makes the checkpoint invalid; the child
+   * output bound leaves no room for it on every checkpoint), then the engine's bytecode,
+   * compiled-code and external script source sizes.
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
@@ -334,7 +335,9 @@ class ProcessMemory {
         observed: this.collections - observed,
         spaces: usedBySpace(heap.statistics),
         heapUsedAfter: heap.heapUsedAfter,
-        heapRead: { attempts: heap.attempts, problem: heap.problem },
+        ...((heap.attempts > 1 || heap.problem) && {
+          heapRead: { attempts: heap.attempts, problem: heap.problem },
+        }),
         engine: {
           bytecode: code.bytecode_and_metadata_size,
           code: code.code_and_metadata_size,
