@@ -1214,6 +1214,7 @@ const supervise = (script, kind, extraEnv = {}) =>
       RESOURCE_CHILD_ID: producer.childId,
       RESOURCE_TREE: producer.tree,
       RESOURCE_RUN_ID: producer.runId,
+      MALLOC_ARENA_MAX: '2',
       ...extraEnv,
     }
     delete env.NODE_V8_COVERAGE
