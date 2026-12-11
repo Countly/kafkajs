@@ -18,11 +18,16 @@ const {
   NativeResultFamily,
   SupplierFamily,
 } = require('./fixtures/cycleKit')
-const { MEMORY_FLAGS, hostContext } = require('../../../testHelpers/processMemory')
+const {
+  MEMORY_FLAGS,
+  DEFAULT_THREADED_FLAGS,
+  hostContext,
+} = require('../../../testHelpers/processMemory')
 const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 const { A: SHARE_TOPIC_ID, B: OTHER_TOPIC_ID } = require('../../../testHelpers/shareHarness')
 const {
   MemoryOutput,
+  REALISM,
   SCHEMA,
   judgeMemoryArm,
 } = require('../../../scripts/e2e/telemetry/resourceArtifact')
@@ -1191,9 +1196,10 @@ describe('share acknowledgement proof', () => {
  * back whatever happened, so a failure leaves its evidence.
  * @param {string} script fixture file name @param {string} kind public client kind
  * @param {Record<string, string>} [extraEnv] variables a seeded control adds to the child
+ * @param {readonly string[]} [flags] the child's node flags, `MEMORY_FLAGS` but for the realism arm
  * @returns {Promise<object>} exit, output and receipt facts and the readings line
  */
-const supervise = (script, kind, extraEnv = {}) =>
+const supervise = (script, kind, extraEnv = {}, flags = MEMORY_FLAGS) =>
   new Promise((resolve) => {
     const file = path.join(__dirname, 'fixtures', script)
     // The child runs without coverage, inspector or Jest, so none of them can add to its memory.
@@ -1217,7 +1223,7 @@ const supervise = (script, kind, extraEnv = {}) =>
       ...extraEnv,
     }
     delete env.NODE_V8_COVERAGE
-    const child = spawn(process.execPath, [...MEMORY_FLAGS, file, kind], {
+    const child = spawn(process.execPath, [...flags, file, kind], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -1266,10 +1272,11 @@ const supervise = (script, kind, extraEnv = {}) =>
  * @param {object} before host context before the child @param {object} after after it
  * @param {string|null} [control] the seeded control's name: its record is kept in `controls/`,
  *   never beside the acceptance artifacts the validator reads
+ * @param {string|null} [file] the artifact path to use instead, relative to the directory
  * @returns {object} the record that was judged, also written to the artifact directory when one
  *   is configured
  */
-const record = (arm, kind, run, before, after, control = null) => {
+const record = (arm, kind, run, before, after, control = null, file = null) => {
   const { readings, failure, ...exit } = run
   const artifact = {
     schema: SCHEMA,
@@ -1289,12 +1296,15 @@ const record = (arm, kind, run, before, after, control = null) => {
   }
   const directory = process.env.TELEMETRY_RESOURCES_ARTIFACT_DIR
   if (directory) {
-    const file = path.join(
+    const target = path.join(
       directory,
-      control ? path.join('controls', `${control}-${kind}.json`) : `resources-${arm}-${kind}.json`
+      file ??
+        (control
+          ? path.join('controls', `${control}-${kind}.json`)
+          : `resources-${arm}-${kind}.json`)
     )
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, JSON.stringify(artifact))
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, JSON.stringify(artifact))
   }
   return artifact
 }
@@ -1325,6 +1335,40 @@ quiet(KINDS)(
 )
 
 const quietOnce = process.env.TELEMETRY_RESOURCES_QUIET === '1' ? test : test.skip
+
+// The gated arms run single-threaded; this twin keeps the default engine on record. The validator
+// reports it against the gated noise band and never judges it.
+quietOnce(
+  `default-threaded report-only resource memory for ${REALISM.kind}`,
+  async () => {
+    const before = hostContext()
+    const run = await supervise(
+      'publicMemoryChild.js',
+      REALISM.kind,
+      { RESOURCE_THREADS: 'default' },
+      DEFAULT_THREADED_FLAGS
+    )
+    const artifact = record(
+      REALISM.arm,
+      REALISM.kind,
+      run,
+      before,
+      hostContext(),
+      null,
+      REALISM.file
+    )
+    expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({
+      code: 0,
+      signal: null,
+      stderr: '',
+    })
+    expect(artifact.readings.manifest.execArgv).toEqual([...DEFAULT_THREADED_FLAGS])
+    expect(judgeMemoryArm(artifact).problems).toContain(
+      'child did not declare the required memory flags'
+    )
+  },
+  120000
+)
 
 /** The seeded controls of D169: what each leaks, in bytes, and the reasons the judge must give. */
 const SEED_CLOSE_BYTES = 131072

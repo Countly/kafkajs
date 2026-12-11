@@ -13,7 +13,8 @@
  * disconnect's own resolution continuation, with the observed order recorded for replay; then,
  * once everything is released, it prints one JSON line with every reading. The run, tree and
  * child identity come from the parent. `RESOURCE_SEED` selects a seeded control, which leaks
- * through a product-reachable root and declares itself in the manifest. It never calls
+ * through a product-reachable root and declares itself in the manifest. `RESOURCE_THREADS=default`
+ * runs it as the report-only default-threaded arm (`resourceFlags`). It never calls
  * `process.exit`: a handle it leaves behind keeps the process alive, which the parent fails.
  */
 const path = require('node:path')
@@ -29,11 +30,12 @@ const {
   ProcessMemory,
   SAMPLE_MS,
   hostContext,
+  resourceFlags,
 } = require(path.join(ROOT, 'testHelpers', 'processMemory.js'))
 
 // Everything above is a builtin or the builtin-only probe: the startup reading precedes any import
 // of the application.
-const memory = new ProcessMemory()
+const memory = new ProcessMemory({ flags: resourceFlags() })
 const startup = { ...memory.current(), modules: process.moduleLoadList.length }
 memory.mark('startup')
 

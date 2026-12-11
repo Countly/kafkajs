@@ -8,6 +8,7 @@
 const v8 = require('node:v8')
 const { FixedJournal } = require('../../testHelpers/fixedJournal')
 const { splitHeap } = require('../../testHelpers/heapSpaces')
+const { SINGLE_THREADED, flagsProblem } = require('../../testHelpers/processMemory')
 const { slope } = require('./bounds')
 const { LIVE_SEED, WARMUP_SEED } = require('./liveSeed')
 
@@ -18,10 +19,12 @@ const MINUTE_MS = 60000
 /**
  * The frozen method. `thresholds` are the S1/S2 limits and the S3 sigma count; the sizes
  * are what the longer run needs to keep the existing journals, segments and IPC bounds from overflowing.
+ * Workers run single-threaded, like the resource arms (`MEMORY_FLAGS`), because their data series
+ * is judged; version 4 refuses the default-threaded records of version 3.
  */
 const LONG_WINDOW = Object.freeze({
-  version: 3,
-  v8Flags: Object.freeze(['--no-flush-bytecode']),
+  version: 4,
+  v8Flags: Object.freeze(['--no-flush-bytecode', SINGLE_THREADED]),
   env: 'TELEMETRY_LONG_WINDOW',
   arms: Object.freeze(['unseeded', 'seeded', 'warmup-seed']),
   warmupMs: 420000,
@@ -186,7 +189,8 @@ const identityOf = ({ arm, replicate, tree, env = process.env }) => {
  * The engine's heap-space sizes and the collection count beside every measured reading of one worker,
  * in fixed storage reserved before the baseline. The long window's data series is the used size of
  * the object spaces in these rows plus external, so every measured reading needs one; it is read
- * right after the memory reading, with the heap's used size read on both sides of the spaces.
+ * right after the memory reading, with the heap's used size read on both sides of the spaces. A
+ * worker that does not run with exactly the long-window flags records no row.
  */
 class HeapSpaceJournal {
   /**
@@ -195,16 +199,19 @@ class HeapSpaceJournal {
    * @param {number} [options.bytes] arena bytes, `capacity` rows of `heapSpaceRowBytes` by default
    * @param {function():object[]} [options.statistics] the engine's heap space statistics
    * @param {function():number} [options.heapUsed] the heap's used size
+   * @param {readonly string[]} [options.execArgv] the worker's node flags, `process.execArgv`
    */
   constructor({
     capacity = LONG_WINDOW.heapSpaceRows,
     bytes = capacity * LONG_WINDOW.heapSpaceRowBytes,
     statistics = () => v8.getHeapSpaceStatistics(),
     heapUsed = () => v8.getHeapStatistics().used_heap_size,
+    execArgv = process.execArgv,
   } = {}) {
     this.rows = new FixedJournal({ name: 'heap spaces', capacity, bytes })
     this.statistics = statistics
     this.heapUsed = heapUsed
+    this.flagsProblem = flagsProblem(['--expose-gc', ...LONG_WINDOW.v8Flags], execArgv)
   }
 
   /**
@@ -212,9 +219,11 @@ class HeapSpaceJournal {
    * @param {{at:number}} reading the reading's monotonic time
    * @param {number} collections the collections the engine reported so far
    * @returns {void}
-   * @throws {Error} when the journal is full
+   * @throws {Error} when the journal is full, or when the worker runs without exactly the
+   *   long-window flags (an invalid reading)
    */
   record({ at }, collections) {
+    if (this.flagsProblem) throw new Error(`Invalid memory reading: ${this.flagsProblem}`)
     const heapUsed = this.heapUsed()
     const statistics = this.statistics()
     const heapUsedAfter = this.heapUsed()

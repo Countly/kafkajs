@@ -16,11 +16,16 @@ const Module = require('node:module')
 const inspector = require('node:inspector')
 
 const ROOT = path.join(__dirname, '..', '..', '..', '..')
-const { ProcessMemory, PendingSampler, NativeJournal, hostContext, SAMPLE_MS } = require(
-  path.join(ROOT, 'testHelpers', 'processMemory.js')
-)
+const {
+  ProcessMemory,
+  PendingSampler,
+  NativeJournal,
+  hostContext,
+  resourceFlags,
+  SAMPLE_MS,
+} = require(path.join(ROOT, 'testHelpers', 'processMemory.js'))
 
-const memory = new ProcessMemory()
+const memory = new ProcessMemory({ flags: resourceFlags() })
 const startup = { ...memory.current(), modules: process.moduleLoadList.length }
 memory.mark('startup')
 

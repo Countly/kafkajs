@@ -32,7 +32,7 @@ const workerOf = (kind) => {
   )
   return {
     kind,
-    execArgv: ['--expose-gc', '--no-flush-bytecode'],
+    execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
     input: {
       diagnostic: true,
       acceptanceEligible: false,
@@ -268,7 +268,7 @@ describe('long-window driver', () => {
         processes: {},
         handshakes: KINDS.map((kind) => ({
           kind,
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       },
     }
@@ -297,7 +297,7 @@ describe('long-window driver', () => {
         processes: {},
         handshakes: KINDS.map((kind) => ({
           kind,
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       },
     }
@@ -312,10 +312,10 @@ describe('long-window driver', () => {
       const archived = read(name)
       expect(archived.candidate).toMatchObject({
         version: LONG_WINDOW.version,
-        v8Flags: ['--no-flush-bytecode'],
+        v8Flags: ['--no-flush-bytecode', '--single-threaded'],
       })
       for (const worker of archived.workers)
-        expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode'])
+        expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode', '--single-threaded'])
     }
     for (const kind of KINDS) {
       const handshake = result.archive.handshakes.find((row) => row.kind === kind)
@@ -324,14 +324,15 @@ describe('long-window driver', () => {
         [],
         ['--expose-gc'],
         ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
+        ['--expose-gc', '--no-flush-bytecode'],
       ]) {
         handshake.execArgv = execArgv
-        await expect(run.execute()).rejects.toThrow(/no-flush-bytecode/)
+        await expect(run.execute()).rejects.toThrow(/no-flush-bytecode --single-threaded/)
         const worker = read('long-window.json').workers.find((row) => row.kind === kind)
         expect(worker.complete).toBe(false)
         expect(worker).not.toHaveProperty('wouldBe')
       }
-      handshake.execArgv = ['--expose-gc', '--no-flush-bytecode']
+      handshake.execArgv = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
     }
     result.archive.handshakes.pop()
     await expect(run.execute()).rejects.toThrow(/no-flush-bytecode/)

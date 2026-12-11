@@ -349,7 +349,7 @@ const verifyAcceptance = (records, { tree, runId, attempt, replayDiagnostic = fa
         throw new Error('Invalid long-window code measurement')
       if (code.tripped) throw new Error('Long-window bytecode or compiled code grew past its guard')
       if (!LONG_WINDOW.v8Flags.every((flag) => worker.execArgv?.includes(flag)))
-        throw new Error('Missing long-window worker flag --no-flush-bytecode')
+        throw new Error(`Missing long-window worker flags ${LONG_WINDOW.v8Flags.join(' ')}`)
     }
   }
   const summary = summarise(records)

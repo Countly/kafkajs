@@ -2757,7 +2757,7 @@ class TelemetryProcesses {
       (!Array.isArray(message.execArgv) ||
         !LONG_WINDOW.v8Flags.every((flag) => message.execArgv.includes(flag)))
     )
-      return bad('missing long-window worker flag --no-flush-bytecode')
+      return bad(`missing long-window worker flags ${LONG_WINDOW.v8Flags.join(' ')}`)
     if (message.type === 'receipt') worker.receiptAt = this.now()
     if (message.type === 'decode') {
       if (!worker.error) this.onDecode(kind, message)

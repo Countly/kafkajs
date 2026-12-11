@@ -222,9 +222,10 @@ subtracted, and RSS, external, peak and active-retention gates keep their origin
 Unseeded closed data below −256 KiB is recorded as facts without blocking acceptance. Every active
 reading and collection checkpoint still faces the 8 MiB ceiling; unsettled active readings are recorded
 as facts. Control, matched, warm-up and closed readings still require settlement. Memory children use
-`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags. Five-minute live workers and live-flags controls
-use the same young-space pin without eager compilation; long-window workers keep
-`--expose-gc --no-flush-bytecode`.
+`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags and
+`--single-threaded`. Five-minute live workers and live-flags controls use the same young-space pin
+without eager compilation or `--single-threaded`; long-window workers use
+`--expose-gc --no-flush-bytecode --single-threaded`.
 
 One measured warm-up lifecycle of the same kind and arm completes the same catalogue, closes and
 releases before M; M0 records the old matched position. The first-use data step M − M0 must be at

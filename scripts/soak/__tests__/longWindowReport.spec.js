@@ -37,7 +37,7 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
 })
 
 const recordOf = ({ node, kafka = '4.3.1', arm, replicate = 1, workers }) => ({
-  candidate: { version: 3, v8Flags: ['--no-flush-bytecode'] },
+  candidate: { version: 4, v8Flags: ['--no-flush-bytecode', '--single-threaded'] },
   diagnostic: true,
   acceptanceEligible: false,
   arm,
@@ -305,7 +305,7 @@ describe('long-window acceptance', () => {
           diagnostic: false,
           acceptance: true,
           scope: 'acceptance',
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       }))
     )
@@ -392,6 +392,12 @@ describe('long-window acceptance', () => {
       'missing worker flag',
       (records) => {
         records[0].workers[0].execArgv = []
+      },
+    ],
+    [
+      'default-threaded worker',
+      (records) => {
+        records[0].workers[0].execArgv = ['--expose-gc', '--no-flush-bytecode']
       },
     ],
     [

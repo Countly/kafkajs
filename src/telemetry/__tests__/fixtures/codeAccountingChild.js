@@ -11,13 +11,14 @@
  * - a retained array a little over 1 MiB, on the heap and as a typed array, moves the data bytes
  *   by at least 1 MiB while the engine spaces stay near still, so a real leak is never engine.
  *
- * Every reading's spaces must add up to `heapUsed`, or `dataBytes` throws and the child fails.
+ * Every reading's spaces must add up to `heapUsed`, or `dataBytes` throws and the child fails; a
+ * process without exactly `MEMORY_FLAGS` takes no reading.
  * It never calls `process.exit`.
  */
 const path = require('node:path')
 
 const ROOT = path.join(__dirname, '..', '..', '..', '..')
-const { ProcessMemory, dataBytes, sourceBytes } = require(
+const { MEMORY_FLAGS, ProcessMemory, dataBytes, sourceBytes } = require(
   path.join(ROOT, 'testHelpers', 'processMemory.js')
 )
 const { splitCheckpoint } = require(path.join(ROOT, 'testHelpers', 'heapSpaces.js'))
@@ -64,7 +65,7 @@ const compiled = (index) => {
 
 /** @returns {Promise<{compile: object, heapArray: object, typedArray: object}>} the three steps */
 const run = async () => {
-  const memory = new ProcessMemory()
+  const memory = new ProcessMemory({ flags: MEMORY_FLAGS })
   const keep = []
   const base = await memory.settled()
   for (let index = 0; index < FUNCTIONS; index++) keep.push(compiled(index))

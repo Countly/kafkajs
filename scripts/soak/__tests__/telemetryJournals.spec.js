@@ -928,6 +928,7 @@ describe('telemetry journal calibration children', () => {
       '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
+      '--single-threaded',
     ])
     for (const { flags } of arms) expect(flags).toEqual(MEMORY_FLAGS)
     expect(arms.map((row) => row.rest)).toEqual([

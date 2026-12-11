@@ -598,6 +598,7 @@ describe('HeapSpaceJournal', () => {
     { space_name: 'old_space', space_size: 8192, space_used_size: 6000, physical_space_size: 7000 },
     { space_name: 'new_space', space_size: 2048, space_used_size: 500, physical_space_size: 1500 },
   ]
+  const execArgv = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
 
   test('records each reading in fixed storage with the collection count, every space and heapUsed on both sides of the spaces', () => {
     const calls = []
@@ -613,6 +614,7 @@ describe('HeapSpaceJournal', () => {
         calls.push('heapUsed')
         return (used += 100)
       },
+      execArgv,
     })
     const before = journal.journalState()
     journal.record({ at: 10.5 }, 4)
@@ -647,15 +649,31 @@ describe('HeapSpaceJournal', () => {
   })
 
   test('refuses a row past its capacity instead of growing', () => {
-    const journal = new HeapSpaceJournal({ capacity: 1, bytes: 1024, statistics: spaces })
+    const journal = new HeapSpaceJournal({ capacity: 1, bytes: 1024, statistics: spaces, execArgv })
     journal.record({ at: 1 }, 1)
     expect(() => journal.record({ at: 2 }, 2)).toThrow('heap spaces journal overflow')
     expect(journal.journalState().overflow).toBe(true)
     expect(journal.values()).toHaveLength(1)
   })
 
+  test('takes no reading in a worker without exactly the single-threaded long-window flags', () => {
+    for (const flags of [
+      ['--expose-gc', '--no-flush-bytecode'],
+      ['--expose-gc', '--single-threaded', '--no-flush-bytecode'],
+      [...execArgv, '--no-lazy'],
+    ]) {
+      const statistics = jest.fn(spaces)
+      const journal = new HeapSpaceJournal({ capacity: 1, statistics, execArgv: flags })
+      expect(() => journal.record({ at: 1 }, 1)).toThrow(
+        `Invalid memory reading: node ran with [${flags.join(' ')}], not [${execArgv.join(' ')}]`
+      )
+      expect(statistics).not.toHaveBeenCalled()
+      expect(journal.values()).toEqual([])
+    }
+  })
+
   test('fits the real engine statistics of this Node in its reserved row', () => {
-    const journal = new HeapSpaceJournal({ capacity: 2 })
+    const journal = new HeapSpaceJournal({ capacity: 2, execArgv })
     journal.record({ at: 1 }, 1)
     journal.record({ at: 2 }, 2)
     expect(journal.values()[0].spaces.length).toBeGreaterThanOrEqual(5)
@@ -1041,11 +1059,11 @@ describe('long-window records', () => {
       attempt: '1',
       kafka: '4.3.1',
       node: process.version,
-      flags: ['--expose-gc', '--no-flush-bytecode'],
+      flags: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
     })
     expect(identity().candidate).toEqual({
-      version: 3,
-      v8Flags: ['--no-flush-bytecode'],
+      version: 4,
+      v8Flags: ['--no-flush-bytecode', '--single-threaded'],
       warmupMs: 420000,
       measureMs: 900000,
       sampleMs: 30000,
@@ -1156,7 +1174,7 @@ describe('long-window worker flags', () => {
         churn.KINDS.map((kind) => ({
           kind,
           execArgv: on
-            ? ['--expose-gc', '--no-flush-bytecode']
+            ? ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
             : ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
         }))
       )
@@ -1174,6 +1192,8 @@ describe('long-window worker flags', () => {
         ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
         '--no-flush-bytecode',
         ['--expose-gc', '--no-flush-bytecode'],
+        ['--expose-gc', '--single-threaded'],
+        ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
       ]) {
         const processes = new c.TelemetryProcesses({ script: 'driver.js', spawn: child })
         for (const kind of c.KINDS) {
@@ -1185,9 +1205,11 @@ describe('long-window worker flags', () => {
       }
       return Promise.all(
         checks.map(async ({ hello, kind, execArgv }) => {
-          if (Array.isArray(execArgv) && execArgv.includes('--no-flush-bytecode'))
-            await expect(hello).resolves.toMatchObject({ kind, execArgv })
-          else await expect(hello).rejects.toThrow('--no-flush-bytecode')
+          if (execArgv?.length === 3) await expect(hello).resolves.toMatchObject({ kind, execArgv })
+          else
+            await expect(hello).rejects.toThrow(
+              'missing long-window worker flags --no-flush-bytecode --single-threaded'
+            )
         })
       )
     })

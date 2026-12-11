@@ -1,5 +1,6 @@
 const fs = require('fs')
 const {
+  DEFAULT_THREADED_FLAGS,
   MEMORY_FLAGS,
   PEAK_SOURCE,
   WINDOW_CAPACITY,
@@ -8,7 +9,9 @@ const {
   PendingSampler,
   NativeJournal,
   dataBytes,
+  flagsProblem,
   readProcStatus,
+  resourceFlags,
   selectPeakSource,
   sourceBytes,
 } = require('../processMemory')
@@ -346,7 +349,35 @@ describe('ProcessMemory', () => {
       '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
+      '--single-threaded',
     ])
+  })
+
+  test('keeps the default multi-threaded engine only for the report-only resource arm', () => {
+    expect(DEFAULT_THREADED_FLAGS).toEqual(MEMORY_FLAGS.slice(0, -1))
+    expect(DEFAULT_THREADED_FLAGS).not.toContain('--single-threaded')
+    expect(resourceFlags({})).toBe(MEMORY_FLAGS)
+    expect(resourceFlags({ RESOURCE_THREADS: 'single' })).toBe(MEMORY_FLAGS)
+    expect(resourceFlags({ RESOURCE_THREADS: 'default' })).toBe(DEFAULT_THREADED_FLAGS)
+  })
+
+  test('takes no settled reading in a process without exactly the flags it requires', async () => {
+    for (const execArgv of [
+      [...DEFAULT_THREADED_FLAGS],
+      [...MEMORY_FLAGS, '--inspect'],
+      [...MEMORY_FLAGS].reverse(),
+      [],
+    ]) {
+      const gc = jest.fn()
+      const { memory } = meter({ gc, flags: MEMORY_FLAGS, execArgv })
+      await expect(memory.settled()).rejects.toThrow(
+        `Invalid memory reading: node ran with [${execArgv.join(' ')}], not [${MEMORY_FLAGS.join(' ')}]`
+      )
+      expect(gc).not.toHaveBeenCalled()
+    }
+    expect(flagsProblem(MEMORY_FLAGS, [...MEMORY_FLAGS])).toBeNull()
+    const { memory } = meter({ flags: MEMORY_FLAGS, execArgv: [...MEMORY_FLAGS] })
+    await expect(memory.settled()).resolves.toMatchObject({ heapUsed: 10 })
   })
 
   test('records every heap space, heapUsed read after them and the script source size at each checkpoint', async () => {

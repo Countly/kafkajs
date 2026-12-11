@@ -19,10 +19,20 @@ const { performance, PerformanceObserver } = require('node:perf_hooks')
 
 const KIB = 1024
 
+/** Runs V8 without background threads: compilation and collection happen on the main thread. */
+const SINGLE_THREADED = '--single-threaded'
+
 /**
  * Pin both semi-space sizes to 1 MiB, request eager bytecode and feedback allocation, and keep
  * bytecode from being flushed, so bytecode only grows when new source is compiled. Execution can
  * still grow compiled code and metadata; these flags do not establish retained stability.
+ *
+ * `--single-threaded` is a gate-semantics choice. On Node 24 and 26 the background optimizing
+ * compiler holds allocation buffers of 160–440 KB in old, code and trusted space, and V8 counts an
+ * open buffer as used. A buffer held across a reading moved data by 77–233 KB in about one series
+ * in four, which no read protocol can detect. Without background threads the data noise is about
+ * ±3 KB on every Node line. Retention is unchanged, but RSS, peaks and timings are those of a
+ * single-threaded engine; `DEFAULT_THREADED_FLAGS` keeps a report-only arm on the default engine.
  */
 const MEMORY_FLAGS = Object.freeze([
   '--expose-gc',
@@ -31,7 +41,29 @@ const MEMORY_FLAGS = Object.freeze([
   '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
+  SINGLE_THREADED,
 ])
+
+/** The report-only realism arm's flags: `MEMORY_FLAGS` on the default, multi-threaded engine. */
+const DEFAULT_THREADED_FLAGS = Object.freeze(MEMORY_FLAGS.filter((f) => f !== SINGLE_THREADED))
+
+/**
+ * @param {readonly string[]} flags the exact node flags a measured process must run with
+ * @param {readonly string[]} [execArgv] the flags it runs with, `process.execArgv` by default
+ * @returns {string|null} why the process may not take a gated reading, or null when it may
+ */
+const flagsProblem = (flags, execArgv = process.execArgv) =>
+  execArgv.length === flags.length && flags.every((flag, i) => execArgv[i] === flag)
+    ? null
+    : `node ran with [${execArgv.join(' ')}], not [${flags.join(' ')}]`
+
+/**
+ * @param {object} [env] the environment, `process.env` by default
+ * @returns {readonly string[]} the flags a resource child must run with: `DEFAULT_THREADED_FLAGS`
+ *   when `RESOURCE_THREADS` is `default` (the realism arm), `MEMORY_FLAGS` otherwise
+ */
+const resourceFlags = (env = process.env) =>
+  env.RESOURCE_THREADS === 'default' ? DEFAULT_THREADED_FLAGS : MEMORY_FLAGS
 
 /** Collection convergence is stricter than any retained gate; it never changes an acceptance value. */
 const SETTLE = Object.freeze({ rounds: 6, bytes: 16384 })
@@ -59,8 +91,15 @@ const collectionsSettled = (before, after) =>
  * @returns {number} object-space bytes plus `external` at the final checkpoint
  * @throws {Error} when that checkpoint's spaces are invalid (see `splitHeap`); there is no fallback
  */
-const dataBytes = (reading) => {
-  const point = reading.gc.checkpoints.at(-1)
+const dataBytes = (reading) => checkpointData(reading.gc.checkpoints.at(-1))
+
+/**
+ * @param {{external: number, heapUsed: number, heapUsedAfter: number,
+ *   spaces: Record<string, number>}} point one collection checkpoint
+ * @returns {number} its object-space bytes plus `external`
+ * @throws {Error} when its spaces are invalid (see `splitHeap`)
+ */
+const checkpointData = (point) => {
   const { object, problem } = splitCheckpoint(point)
   if (problem) throw new Error(`Invalid memory reading: ${problem}`)
   return object + point.external
@@ -197,6 +236,9 @@ class ProcessMemory {
    * @param {() => Promise<void>} [sources.settleTurn] one turn after the second collection, in
    *   which the engine's collection callbacks run; a settled reading waits for two
    * @param {() => Record<string, number>} [sources.spaces] used bytes of every heap space
+   * @param {readonly string[]|null} [sources.flags] the exact node flags a settled reading needs;
+   *   null for an ungated process
+   * @param {readonly string[]} [sources.execArgv] the flags this process runs with
    * @returns {ProcessMemory} an observer with no marks yet
    */
   constructor({
@@ -209,8 +251,11 @@ class ProcessMemory {
     sleep = pause,
     settleTurn = turn,
     spaces = readSpaces,
+    flags = null,
+    execArgv = process.execArgv,
   } = {}) {
     Object.assign(this, { read, gc, usage, maxRss, now, modules, sleep, settleTurn, spaces })
+    this.flagsProblem = flags && flagsProblem(flags, execArgv)
     this.loadedModules = null
     this.source = selectPeakSource(read)
     this.marks = []
@@ -303,9 +348,11 @@ class ProcessMemory {
    *   (c0, the lifecycles between, c1) use
    *   `CONTROL_SETTLE_ROUNDS`, with the same convergence rule
    * @returns {Promise<object>} the final reading and all GC admission/completion/engine facts
-   * @throws {Error} when no collection function exists
+   * @throws {Error} when no collection function exists, or when the process runs without the
+   *   flags it was constructed to require (an invalid reading)
    */
   async settled(observe = null, completed = null, rounds = SETTLE.rounds) {
+    if (this.flagsProblem) throw new Error(`Invalid memory reading: ${this.flagsProblem}`)
     if (typeof this.gc !== 'function') throw new Error('A settled reading needs node --expose-gc')
     const admittedAt = this.now()
     const before = this.collections
@@ -697,11 +744,16 @@ class BoundaryWitness {
 }
 
 module.exports = {
+  SINGLE_THREADED,
   MEMORY_FLAGS,
+  DEFAULT_THREADED_FLAGS,
+  flagsProblem,
+  resourceFlags,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
   collectionsSettled,
   dataBytes,
+  checkpointData,
   sourceBytes,
   peakReadingDecreases,
   PEAK_SOURCE,

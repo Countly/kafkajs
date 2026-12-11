@@ -34,6 +34,11 @@
  * active retained gates read the raw bytes. A record that declares a seed is a control, never
  * acceptance.
  *
+ * Every child runs with exactly `MEMORY_FLAGS`, single-threaded, so no background compiler buffer
+ * reaches data. The summary also reports, never judges, each arm's peaks, data quantities and
+ * times, the data steps inside settled readings, and a default-threaded twin of the public
+ * producer arm (`realism/public-producer.json`) against the gated noise band.
+ *
  * Usage: node scripts/e2e/telemetry/resourceArtifact.js <directory> --tree <hash> --node <version>
  */
 const fs = require('node:fs')
@@ -43,17 +48,33 @@ const { StringDecoder } = require('node:string_decoder')
 const { compareSnapshots } = require('../../../testHelpers/resourceProbe')
 const {
   MEMORY_FLAGS,
+  DEFAULT_THREADED_FLAGS,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
   collectionsSettled,
   dataBytes,
+  checkpointData,
   sourceBytes,
   peakReadingDecreases,
 } = require('../../../testHelpers/processMemory')
 const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 
-/** The version of the recorded shape; an older artifact is not evidence for the current gate. */
-const SCHEMA = 7
+/**
+ * The version of the recorded shape; an older artifact is not evidence for the current gate.
+ * Version 8: children run `--single-threaded` (`MEMORY_FLAGS`).
+ */
+const SCHEMA = 8
+
+/** The largest data step between two collection checkpoints of one settled reading the report
+ * expects of a single-threaded run, in bytes; a larger step is listed, never judged. */
+const NOISE_STEP_BYTES = 16384
+
+/** The report-only default-threaded arm: which arm and kind it repeats, and where it is recorded. */
+const REALISM = Object.freeze({
+  arm: 'public',
+  kind: 'producer',
+  file: 'realism/public-producer.json',
+})
 
 const KINDS = Object.freeze(['producer', 'consumer', 'admin', 'shareConsumer'])
 const ARMS = Object.freeze(['public', 'collector'])
@@ -455,6 +476,159 @@ const codeReport = (record) => {
   }
 }
 
+/**
+ * @param {object} r one arm's readings
+ * @returns {Array<[string, object]>} every settled reading with its name, in catalogue order
+ */
+const settledOf = (r) => [
+  ['c0', r.c0],
+  ...(Array.isArray(r.between) ? r.between : []).map((reading, i) => [
+    `control lifecycle ${i + 2}`,
+    reading,
+  ]),
+  ['c1', r.c1],
+  ['released', r.released],
+  ['warm-up matched', r.warmup.m0],
+  ['warm-up closed', r.warmup.end],
+  ['matched', r.matched],
+  ...(Array.isArray(r.actives) ? r.actives.map((a, i) => [`active ${i + 1}`, a]) : []),
+  ['closed', r.closed],
+]
+
+/** @param {() => *} fn a report computation @returns {*} its result, or null when it throws */
+const attempt = (fn) => {
+  try {
+    return fn()
+  } catch {
+    return null
+  }
+}
+
+/** @param {number[]} values at least one @returns {number} their median (mean of the middle two) */
+const median = (values) => {
+  const sorted = [...values].sort((a, b) => a - b)
+  const middle = sorted.length >> 1
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+/**
+ * Report-only numbers of one arm, so runs and engine modes can be compared; never a verdict.
+ * Checkpoints whose spaces are invalid are counted and left out of the medians and steps.
+ * @param {object} r the arm's readings @param {object|null} peaks what `peaks` returned
+ * @param {object} exit the child's exit facts
+ * @returns {object|null} the peak, the gated peak differences, the data gate quantities (final
+ *   checkpoint, null when one is invalid, and median over each settled reading's valid
+ *   checkpoints), the invalid checkpoint count, the run and settle times and the data steps
+ *   between consecutive valid checkpoints of every settled reading; null when unreadable
+ */
+const armMeasures = (r, peaks, exit) => {
+  try {
+    const settled = settledOf(r)
+    const valid = (reading) =>
+      reading.gc.checkpoints.filter((point) => !splitCheckpoint(point).problem).map(checkpointData)
+    const data = (reading) => {
+      const points = valid(reading)
+      if (!points.length) throw new Error('no valid checkpoint')
+      return median(points)
+    }
+    const gates = (of) => ({
+      controlData: of(r.c1) - of(r.c0),
+      firstUse: of(r.matched) - of(r.warmup.m0),
+      closed: of(r.closed) - of(r.matched),
+    })
+    const final = attempt(() => gates(dataBytes))
+    return {
+      peak: peaks?.P ?? null,
+      rssDelta: peaks ? peaks.P - peaks.B : null,
+      externalDelta: peaks ? peaks.Epeak - peaks.Eref : null,
+      setupPeak: peaks?.setupPeak ?? null,
+      controlRss: r.c1.rss - r.c0.rss,
+      final,
+      median: gates(data),
+      invalid: settled.reduce((n, [, x]) => n + x.gc.checkpoints.length - valid(x).length, 0),
+      durationMs: r.marks.at(-1).at - r.marks[0].at,
+      closedAfterMarkMs: exit?.closedAfterMarkMs ?? null,
+      settleMs: Math.max(...settled.map(([, x]) => x.gc.completedAt - x.gc.admittedAt)),
+      series: settled.map(([name, reading]) => {
+        const points = valid(reading)
+        return { name, steps: points.slice(1).map((bytes, i) => bytes - points[i]) }
+      }),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Summarises the data noise of a run's gated arms: every step between consecutive collection
+ * checkpoints of one settled reading, where nothing but the reading itself runs.
+ * @param {Array<{arm:string, kind:string, measured:object|null}>} arms judged gated arms
+ * @returns {{series:number, steps:number, low:number|null, high:number|null, over:object[]}}
+ *   settled readings with at least one step, their steps, the step band and every step larger
+ *   than `NOISE_STEP_BYTES` in size
+ */
+const dataNoise = (arms) => {
+  const steps = []
+  const over = []
+  let series = 0
+  for (const { arm, kind, measured } of arms)
+    for (const { name, steps: own } of measured?.series ?? []) {
+      if (own.length) series += 1
+      for (const step of own) {
+        steps.push(step)
+        if (Math.abs(step) > NOISE_STEP_BYTES) over.push({ arm, kind, name, step })
+      }
+    }
+  return {
+    series,
+    steps: steps.length,
+    low: steps.length ? Math.min(...steps) : null,
+    high: steps.length ? Math.max(...steps) : null,
+    over,
+  }
+}
+
+/**
+ * Compares the report-only default-threaded arm with its gated twin. Its data gate quantities use
+ * the median over each settled reading's checkpoints, since a background compiler buffer can
+ * inflate one checkpoint; a quantity whose difference from the gated twin's lies outside the
+ * gated noise band is a finding. Nothing here is a verdict.
+ * @param {object|null} record the realism record, or null when none was recorded
+ * @param {object|null} gated the gated twin's measures
+ * @param {{low:number|null, high:number|null}} noise the gated noise band (`dataNoise`)
+ * @param {{tree:string, node:string}} expected the tree and Node of this run
+ * @returns {object|null} measures, differences and findings, or `{problem}` when the record is not
+ *   a default-threaded run of this tree and Node
+ */
+const realismOf = (record, gated, noise, { tree, node }) => {
+  if (!record) return null
+  const manifest = record.readings?.manifest
+  if (
+    record.arm !== REALISM.arm ||
+    record.kind !== REALISM.kind ||
+    record.stamp?.tree !== tree ||
+    record.stamp?.node !== node ||
+    manifest?.node !== node ||
+    !same(manifest?.execArgv, DEFAULT_THREADED_FLAGS) ||
+    record.exit?.code !== 0
+  )
+    return { problem: 'not a completed default-threaded run of this tree and Node' }
+  const peaks = attempt(() => new MemoryArmJudge(record).peaks())
+  const measured = armMeasures(record.readings, peaks, record.exit)
+  if (!measured || !gated?.final) return { problem: 'readings are not comparable' }
+  const band = noise.low === null ? null : { low: noise.low, high: noise.high }
+  const findings = []
+  const differences = {}
+  for (const quantity of ['controlData', 'firstUse', 'closed']) {
+    const difference = measured.median[quantity] - gated.final[quantity]
+    differences[quantity] = difference
+    if (!band || difference < band.low || difference > band.high)
+      findings.push(`default-threaded ${quantity} differs from the gated arm by ${difference} B`)
+  }
+  const { series, ...numbers } = measured
+  return { measured: numbers, noise: dataNoise([{ ...REALISM, measured }]), differences, findings }
+}
+
 /** Judges one recorded memory arm by recomputing every fact, difference and ceiling from it. */
 class MemoryArmJudge {
   /**
@@ -468,6 +642,8 @@ class MemoryArmJudge {
     this.failures = []
     this.inconclusive = []
     this.facts = {}
+    /** @type {object|null} report-only numbers (`armMeasures`), once the readings were judged */
+    this.measured = null
   }
 
   /** @param {string} problem a broken fact or an observed violation @returns {void} */
@@ -560,6 +736,7 @@ class MemoryArmJudge {
     const peaks = this.peaks()
     const admitted = this.control(peaks)
     this.limits(peaks, admitted)
+    this.measured = armMeasures(this.readings, peaks, this.record.exit)
     this.code()
     this.native()
     if (this.record.arm === 'public') this.publicFacts()
@@ -691,20 +868,9 @@ class MemoryArmJudge {
       ['loaded', r.loaded],
     ])
       this.checkReading(name, reading, false)
-    const between = Array.isArray(r.between) ? r.between : []
     if (!Array.isArray(r.between) || r.between.length !== manifest.foreground?.lifecycles - 2)
       this.fail('control readings are not one per lifecycle')
-    const settled = [
-      ['c0', r.c0],
-      ...between.map((reading, i) => [`control lifecycle ${i + 2}`, reading]),
-      ['c1', r.c1],
-      ['released', r.released],
-      ['warm-up matched', r.warmup.m0],
-      ['warm-up closed', r.warmup.end],
-      ['matched', r.matched],
-      ...(Array.isArray(r.actives) ? r.actives.map((a, i) => [`active ${i + 1}`, a]) : []),
-      ['closed', r.closed],
-    ]
+    const settled = settledOf(r)
     if (!Array.isArray(r.actives) || r.actives.length !== codecCount + 1)
       this.fail('active readings are not one per codec and one held')
     for (const [name, reading] of settled) this.checkReading(name, reading, true)
@@ -1213,14 +1379,18 @@ const judgeMemoryArm = (record) => new MemoryArmJudge(record).evaluate()
  * @param {string} directory holds `resources-<arm>-<kind>.json`, one file per arm and kind
  * @param {{ tree: string, node: string }} expected the tree and Node this run belongs to
  * @returns {{ ok: boolean, results: Array<{ arm: string, kind: string, verdict: string,
- *   problems: string[] }>, code: object[] }} one result per expected arm and kind; `ok` only when
- *   all pass. The child must also have run on the Node the artifact is stamped for. Two
- *   artifacts that claim the same child identity fail both, so one child's control cannot serve
- *   another arm. `code` reports, never judges, each readable arm's code windows (`codeWindow`).
+ *   problems: string[] }>, code: object[], measures: object[], noise: object,
+ *   realism: object|null }} one result per expected arm and kind; `ok` only when all pass. The
+ *   child must also have run on the Node the artifact is stamped for. Two artifacts that claim the
+ *   same child identity fail both, so one child's control cannot serve another arm. The rest
+ *   reports and never judges: `code` each readable arm's code windows (`codeWindow`), `measures`
+ *   its peaks, data quantities and times (`armMeasures`), `noise` the gated data steps
+ *   (`dataNoise`) and `realism` the default-threaded arm (`realismOf`).
  */
 const validateResourceArtifacts = (directory, { tree, node }) => {
   const results = []
   const code = []
+  const measures = []
   const children = new Map()
   for (const arm of ARMS)
     for (const kind of KINDS) {
@@ -1232,7 +1402,9 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           const childNode = record.readings?.manifest?.node
           const stamped =
             record.stamp?.tree === tree && record.stamp?.node === node && childNode === node
-          verdict = judgeMemoryArm(record)
+          const judge = new MemoryArmJudge(record)
+          verdict = judge.evaluate()
+          if (judge.measured) measures.push({ arm, kind, measured: judge.measured })
           const windows = codeReport(record)
           if (windows) code.push({ arm, kind, windows })
           const child = record.readings?.manifest?.childId
@@ -1265,7 +1437,29 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           verdict: 'fail',
           problems: ['artifact shares a child identity with another', ...results[index].problems],
         }
-  return { ok: results.every((result) => result.verdict === 'pass'), results, code }
+  const noise = dataNoise(measures)
+  const twin = measures.find(({ arm, kind }) => arm === REALISM.arm && kind === REALISM.kind)
+  const realismFile = path.join(directory, REALISM.file)
+  const realism = realismOf(
+    fs.existsSync(realismFile)
+      ? (attempt(() => JSON.parse(fs.readFileSync(realismFile, 'utf8'))) ?? {})
+      : null,
+    twin?.measured ?? null,
+    noise,
+    { tree, node }
+  )
+  return {
+    ok: results.every((result) => result.verdict === 'pass'),
+    results,
+    code,
+    measures: measures.map(({ arm, kind, measured: { series, ...numbers } }) => ({
+      arm,
+      kind,
+      ...numbers,
+    })),
+    noise,
+    realism,
+  }
 }
 
 /**
@@ -1300,6 +1494,11 @@ module.exports = {
   RECORD_BYTES,
   REGISTRY_PROBE,
   SCHEMA,
+  NOISE_STEP_BYTES,
+  REALISM,
+  armMeasures,
+  dataNoise,
+  realismOf,
   foregroundCatalogue,
   immediateBoundary,
   judgeMemoryArm,
