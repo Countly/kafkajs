@@ -319,7 +319,7 @@
         "scripts/soak/__tests__/longWindow.spec.js \u203a warm-up-only seed still refuses an unknown mode",
         "scripts/soak/__tests__/longWindow.spec.js \u203a long-window worker flags its judged input diagnostic and exports heap spaces only on the long limits",
         "scripts/soak/__tests__/longWindow.spec.js \u203a long-window worker flags pins young space only for five-minute workers and preserves long-window flags",
-        "scripts/soak/__tests__/longWindow.spec.js \u203a long-window worker flags rejects each long-window worker handshake without no-flush-bytecode and accepts its actual flags",
+        "scripts/soak/__tests__/longWindow.spec.js \u203a long-window worker flags rejects each long-window worker handshake without the long-window flags and accepts its actual flags",
         "scripts/soak/__tests__/longWindowReport.spec.js \u203a long-window report counts S1 over seeded workers, S2 over unseeded workers and first-use trips per Node",
         "scripts/soak/__tests__/longWindowReport.spec.js \u203a long-window report passes S3 when the seeded mean less three pooled SDs reaches 96 and the unseeded mean plus three stays within 64",
         "scripts/soak/__tests__/longWindowReport.spec.js \u203a long-window report fails S3 and counts the S2 misses of a Node whose unseeded replicates scatter",

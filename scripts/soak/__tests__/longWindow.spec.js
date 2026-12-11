@@ -1244,8 +1244,9 @@ describe('long-window worker flags', () => {
     expect(process.execArgv).toEqual(parentFlags)
   })
 
-  test('rejects each long-window worker handshake without no-flush-bytecode and accepts its actual flags', async () => {
+  test('rejects each long-window worker handshake without the long-window flags and accepts its actual flags', async () => {
     await withModules(true, ({ churn: c }) => {
+      const accepted = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
       const checks = []
       for (const execArgv of [
         undefined,
@@ -1255,7 +1256,7 @@ describe('long-window worker flags', () => {
         '--no-flush-bytecode',
         ['--expose-gc', '--no-flush-bytecode'],
         ['--expose-gc', '--single-threaded'],
-        ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
+        accepted,
       ]) {
         const processes = new c.TelemetryProcesses({ script: 'driver.js', spawn: child })
         for (const kind of c.KINDS) {
@@ -1267,7 +1268,7 @@ describe('long-window worker flags', () => {
       }
       return Promise.all(
         checks.map(async ({ hello, kind, execArgv }) => {
-          if (execArgv?.length === 3) await expect(hello).resolves.toMatchObject({ kind, execArgv })
+          if (execArgv === accepted) await expect(hello).resolves.toMatchObject({ kind, execArgv })
           else
             await expect(hello).rejects.toThrow(
               'missing long-window worker flags --no-flush-bytecode --single-threaded'
