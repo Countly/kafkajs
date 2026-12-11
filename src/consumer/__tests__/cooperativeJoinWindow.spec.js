@@ -634,9 +634,9 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
         ({ error }) => expect(error).toMatchObject({ type: 'CONSUMER_STOPPING' }),
       ],
       [
-        'consumer.committed() is refused once the round revokes the handler',
+        'consumer.committed() from a handler of a revoked partition is answered after the release',
         () => consumer.committed([{ topic: TOPIC, partition: REVOKED }]),
-        ({ error }) => expect(error).toMatchObject({ type: 'CONSUMER_STOPPING' }),
+        ({ value }) => expect(value).toEqual([expect.objectContaining({ partition: REVOKED })]),
       ],
       [
         'a held commit is refused for the revoked partition',
@@ -829,30 +829,42 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
    * Every call a handler can make that reaches the group, from a handler of a revoked and of a kept
    * partition. Auto-commit is off, so any request in the window comes from the call itself, except
    * for `seek()` then `position()`: a seek is committed only with auto-commit on, and only then does
-   * the read wait for the window. A call that writes waits (`waits`), and a revoked handler's is
-   * refused at the release; one that
-   * reads what the member holds (`position()` of a resolved partition, `heartbeat()`) settles in the
-   * window. Left out, as they cannot fail on their own call: `seek()` alone, which writes nothing
-   * with auto-commit off (its commit is pinned by the seek tests below), and `pause()` / `resume()`,
-   * which change local state only. Only a revoked handler can stall the round, through the revoke
-   * listener that waits for it; a kept handler's rows pin what is written and when it settles.
+   * the read wait for the window. A call that writes or reads the coordinator waits (`waits`); a
+   * revoked handler's is refused at the release (`revoked`), except `committed()`, a read answered
+   * after the release. One that reads what the member holds (`position()` of a resolved partition)
+   * settles in the window. Left out, as they cannot fail on their own call: `seek()` alone, which
+   * writes nothing with auto-commit off (its commit is pinned by the seek tests below),
+   * `pause()` / `resume()`, which change local state only, and `heartbeat()`, a request the window
+   * always admits (its skip in the window is pinned by the heartbeat test above). Only a revoked
+   * handler can stall the round, through the revoke listener that waits for it; a kept handler's
+   * rows pin what is written and when it settles.
    */
   describe('every call a handler can make while the round is parked', () => {
     const SOUGHT = '5'
     const next = (message) => String(Number(message.offset) + 1)
     const BATCH = { batch: true }
+    /** `revoked`: what a waiting call from a revoked handler gets at the release. */
+    const REFUSED = { waits: true, revoked: 'refused' }
     const calls = [
       [
         'commitOffsets()',
-        true,
+        REFUSED,
         (partition, message) =>
           consumer.commitOffsets([{ topic: TOPIC, partition, offset: next(message) }]),
       ],
-      ['committed()', true, (partition) => consumer.committed([{ topic: TOPIC, partition }])],
-      ['position()', false, (partition) => consumer.position({ topic: TOPIC, partition })],
+      [
+        'committed()',
+        { waits: true, revoked: 'settled' },
+        (partition) => consumer.committed([{ topic: TOPIC, partition }]),
+      ],
+      [
+        'position()',
+        { waits: false, revoked: 'settled' },
+        (partition) => consumer.position({ topic: TOPIC, partition }),
+      ],
       [
         'seek() then position()',
-        true,
+        REFUSED,
         (partition) => {
           consumer.seek({ topic: TOPIC, partition, offset: SOUGHT })
           return consumer.position({ topic: TOPIC, partition })
@@ -862,37 +874,36 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       ],
       [
         'commitOffsetsIfNecessary(), due by its threshold',
-        true,
+        REFUSED,
         (partition, message, payload) => payload.commitOffsetsIfNecessary(),
         BATCH,
         { autoCommitThreshold: 1 },
       ],
       [
         'commitOffsetsIfNecessary(offsets)',
-        true,
+        REFUSED,
         (partition, message, payload) =>
           payload.commitOffsetsIfNecessary({
             topics: [{ topic: TOPIC, partitions: [{ partition, offset: next(message) }] }],
           }),
         BATCH,
       ],
-      ['heartbeat()', false, (partition, message, payload) => payload.heartbeat()],
     ]
-    const table = calls.flatMap(([name, waits, call, memberOptions = {}, runOptions = {}]) =>
+    const table = calls.flatMap(([name, expected, call, memberOptions = {}, runOptions = {}]) =>
       [
         ['revoked', REVOKED],
         ['kept', KEPT[0]],
       ].map(([kind, partition]) => [
         name,
         kind,
-        waits ? 'waits for the release' : 'settles in the window',
-        { waits, partition, call, memberOptions, runOptions },
+        expected.waits ? 'waits for the release' : 'settles in the window',
+        { ...expected, partition, call, memberOptions, runOptions },
       ])
     )
 
     it.each(table)(
       '%s from a handler of a %s partition %s, the round applies, and nothing but the round is written in the window',
-      async (_, kind, __, { waits, partition, call, memberOptions, runOptions }) => {
+      async (_, kind, __, { waits, revoked, partition, call, memberOptions, runOptions }) => {
         const { joins, crashes } = await startMember(
           {
             autoCommit: false,
@@ -923,10 +934,9 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
           settledInWindow: !waits,
           crashes: [],
         })
-        // A revoked handler's call that waits is refused at the release; any other call settles.
         const outcome = error === undefined ? 'settled' : (error.reason ?? error.type ?? error.name)
         expect(outcome).toEqual(
-          kind === 'revoked' && waits
+          kind === 'revoked' && revoked === 'refused'
             ? expect.stringMatching(/^(stale-assignment|CONSUMER_STOPPING)$/)
             : 'settled'
         )

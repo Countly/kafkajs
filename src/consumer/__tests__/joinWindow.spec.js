@@ -190,7 +190,7 @@ describe('JoinWindow', () => {
     await expect(kept).resolves.toEqual({ applied: true })
   })
 
-  it('refuses a handler of its run whose own partition the round revokes, whatever it waits for, and only it', async () => {
+  it('refuses an end wait of a handler of its run whose own partition the round revokes, and only it', async () => {
     const run = { isCurrent: () => true }
     const window = new JoinWindow({ runIdentity: run })
     window.begin()
@@ -199,6 +199,7 @@ describe('JoinWindow', () => {
     const named = new Error('the caller refuses first')
     const revokedHandler = inHandler(2, () => window.wait({ until: 'end' }))
     const refusedFirst = inHandler(2, () => window.wait({ refuse: () => named }))
+    const releaseWait = inHandler(2, () => window.wait({ until: 'release' }))
     const keptHandler = inHandler(0, () => window.wait({ until: 'end' }))
     const otherRun = inHandler(2, () => window.wait({ until: 'end' }), { isCurrent: () => true })
     const detached = window.wait({ until: 'end' })
@@ -207,6 +208,10 @@ describe('JoinWindow', () => {
 
     await expect(revokedHandler).rejects.toMatchObject({ type: 'CONSUMER_STOPPING' })
     await expect(refusedFirst).rejects.toBe(named)
+    await expect(releaseWait).resolves.toEqual({ applied: true })
+    await expect(inHandler(2, () => window.whenReleased(async () => 'answered'))).resolves.toBe(
+      'answered'
+    )
     await expect(inHandler(2, () => window.wait({ until: 'end' }))).rejects.toMatchObject({
       type: 'CONSUMER_STOPPING',
     })

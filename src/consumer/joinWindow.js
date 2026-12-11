@@ -59,7 +59,7 @@ class JoinWindowDeferral extends KafkaJSError {
  * @typedef {object} Waiter
  * @property {'release'|'end'} until
  * @property {HeldRefusal} [refuse]
- * @property {string} [own] the calling handler's batch `topic|partition`
+ * @property {string} [own] the calling handler's batch `topic|partition`; `end` waits only
  * @property {(end: JoinWindowEnd) => void} resolve
  * @property {(error: Error) => void} reject
  */
@@ -79,9 +79,9 @@ class JoinWindowDeferral extends KafkaJSError {
  * `begin` waits (`drain`) for the requests admitted before it, so none is written after the round's
  * JoinGroup. Inside the window nothing waits but user calls, on the one wait list (`wait`), and
  * every wait ends at the latest on the round's end, a stop, or the revoke its refusal names:
- * `release` comes before the round waits for any handler or listener, and a handler whose own
- * partition the round revokes is refused instead of waiting, so a handler that waits here can never
- * be what the round waits for.
+ * `release` comes before the round waits for any handler or listener, and an `end` wait from a
+ * handler whose own partition the round revokes is refused instead of waiting, so a handler that
+ * waits here can never be what the round waits for.
  *
  * One caller-side check is left outside the gate: the handler's `heartbeat()` skips while the
  * window is active (`Runner#heartbeat`). It shares one request with the timer's beat, which keeps
@@ -202,9 +202,9 @@ class JoinWindow {
    * The one wait of the window. Resolves with how the wait ended: on `release` for a `release`
    * waiter, and on `end` for any; at once when nothing holds it. Rejects with the `refuse` error
    * once the round revokes what the caller cannot keep, with the stop error when it would wait, or
-   * with `fence`'s. A handler of this run whose own batch partition the round revokes is refused, with
-   * `CONSUMER_STOPPING` unless `refuse` names an error: the round may wait for that handler, so it
-   * must not wait for the round, whatever partition it waits for.
+   * with `fence`'s. An `end` wait from a handler of this run whose own batch partition the round
+   * revokes is refused, with `CONSUMER_STOPPING` unless `refuse` names an error: the round waits for
+   * that handler before it ends. A `release` wait is not: the release comes before that handler wait.
    * @param {object} [options]
    * @param {'release'|'end'} [options.until='release']
    * @param {HeldRefusal} [options.refuse]
@@ -215,7 +215,7 @@ class JoinWindow {
   wait({ until = 'release', refuse, fence } = {}) {
     const batch = handlerContext.current()
     const own =
-      this.runIdentity && batch?.runIdentity === this.runIdentity
+      until === 'end' && this.runIdentity && batch?.runIdentity === this.runIdentity
         ? `${batch.topic}|${batch.partition}`
         : undefined
     const refusal = this.refusalOf(refuse, own)
