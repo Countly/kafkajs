@@ -62,7 +62,7 @@ describe('ProcessMemory', () => {
     const readings = { rss: 100, heapUsed: 10, external: 7, arrayBuffers: 3 }
     const status = { vmhwm: 500, vmrss: 100 }
     let tick = 0
-    const memory = new ProcessMemory({
+    const sources = {
       read: () => status,
       gc: () => {},
       usage: () => ({ ...readings }),
@@ -70,7 +70,12 @@ describe('ProcessMemory', () => {
       now: () => ++tick,
       sleep: async () => {},
       ...overrides,
-    })
+    }
+    // Spaces that agree with the scripted heap, so a reading is never torn unless a test says so.
+    sources.spaces ??= () => [
+      { space_name: 'old_space', space_used_size: sources.usage().heapUsed },
+    ]
+    const memory = new ProcessMemory(sources)
     instances.push(memory)
     return { memory, readings, status }
   }
@@ -201,12 +206,14 @@ describe('ProcessMemory', () => {
       'gc',
       'collection callbacks',
       'collection callbacks',
+      'gc',
       ...heapRead,
       'gc',
       'sleep 100',
       'gc',
       'collection callbacks',
       'collection callbacks',
+      'gc',
       ...heapRead,
     ])
     expect(reading).toMatchObject({ retained: 17, rss: 100 })
@@ -220,7 +227,64 @@ describe('ProcessMemory', () => {
     // Only the scripted collections may be reported; a real engine collection is not ours.
     owner.memory.observer.disconnect()
 
-    expect((await owner.memory.settled()).gc.observed).toBe(4)
+    expect((await owner.memory.settled()).gc.observed).toBe(6)
+  })
+
+  test('reads in the same tick as a final collection after the settlement turns, so turn garbage is not data', async () => {
+    const events = []
+    let heap = 1000
+    const { memory } = meter({
+      gc: () => {
+        heap = 1000
+        events.push('gc')
+        queueMicrotask(() => events.push('tick'))
+      },
+      sleep: async () => events.push('sleep'),
+      settleTurn: async () => {
+        heap += 50000
+        events.push('turn')
+      },
+      usage: () => {
+        events.push('read')
+        return { rss: 100, heapUsed: heap, external: 7, arrayBuffers: 3 }
+      },
+      spaces: () => {
+        events.push('spaces')
+        return [{ space_name: 'old_space', space_used_size: heap }]
+      },
+    })
+
+    const reading = await memory.settled()
+
+    const round = ['gc', 'sleep', 'tick', 'gc', 'turn', 'tick', 'turn', 'gc']
+    const heapRead = ['read', 'spaces', 'read', 'spaces', 'read']
+    expect(events.slice(0, round.length + heapRead.length + 1)).toEqual([
+      ...round,
+      ...heapRead,
+      'tick',
+    ])
+    expect(reading.gc.checkpoints.map((point) => point.heapUsed)).toEqual([1000, 1000])
+    expect(reading.retained).toBe(1007)
+  })
+
+  test('collects again before re-reading a torn checkpoint', async () => {
+    const events = []
+    let reads = 0
+    const { memory } = meter({
+      gc: () => events.push('gc'),
+      spaces: () => {
+        events.push('spaces')
+        return [
+          { space_name: 'old_space', space_used_size: 10 },
+          { space_name: 'code_space', space_used_size: reads++ === 1 ? 1 : 0 },
+        ]
+      },
+    })
+
+    const point = (await memory.settled()).gc.checkpoints[0]
+
+    expect(point.heapRead).toEqual({ attempts: 2, problem: null })
+    expect(events.slice(0, 7)).toEqual(['gc', 'gc', 'gc', 'spaces', 'spaces', 'gc', 'spaces'])
   })
 
   test('keeps collecting past a delayed backing-store release and preserves every reading', async () => {
@@ -229,14 +293,14 @@ describe('ProcessMemory', () => {
       gc: () => (calls += 1),
       usage: () => ({
         rss: 100,
-        heapUsed: calls < 4 ? 969696 : calls < 6 ? 900000 : 100,
-        external: calls < 4 ? 131072 : calls < 6 ? 65536 : 0,
-        arrayBuffers: calls < 4 ? 131072 : calls < 6 ? 65536 : 0,
+        heapUsed: calls < 6 ? 969696 : calls < 9 ? 900000 : 100,
+        external: calls < 6 ? 131072 : calls < 9 ? 65536 : 0,
+        arrayBuffers: calls < 6 ? 131072 : calls < 9 ? 65536 : 0,
       }),
     })
     const reading = await memory.settled()
 
-    expect(calls).toBeGreaterThanOrEqual(8)
+    expect(calls).toBeGreaterThanOrEqual(12)
     expect(reading.gc.checkpoints.map((point) => point.retained)).toEqual([
       1100768, 965536, 100, 100,
     ])
@@ -254,9 +318,9 @@ describe('ProcessMemory', () => {
 
     const reading = await memory.settled()
 
-    expect(calls).toBe(12)
+    expect(calls).toBe(18)
     expect(reading.gc.checkpoints).toHaveLength(6)
-    expect(reading.retained).toBe(3600000)
+    expect(reading.retained).toBe(5400000)
   })
 
   test('gives only the resource control c0 and c1 twelve rounds', async () => {
@@ -295,7 +359,7 @@ describe('ProcessMemory', () => {
       gc: () => collections++,
       usage: () => ({
         rss: 100,
-        heapUsed: Math.min(collections / 2, rounds - 1) * 32768,
+        heapUsed: Math.min(collections / 3, rounds - 1) * 32768,
         external: 0,
         arrayBuffers: 0,
       }),
@@ -312,9 +376,9 @@ describe('ProcessMemory', () => {
       usage: () => ({ rss: 100, heapUsed: calls * 32768, external: 0, arrayBuffers: 0 }),
     })
     const reading = await memory.settled(null, null, 12)
-    expect(calls).toBe(24)
+    expect(calls).toBe(36)
     expect(reading.gc.checkpoints).toHaveLength(12)
-    expect(reading.retained).toBe(786432)
+    expect(reading.retained).toBe(1179648)
   })
 
   test.each(['heapUsed', 'external', 'arrayBuffers'])(
@@ -329,7 +393,7 @@ describe('ProcessMemory', () => {
             heapUsed: 1,
             external: 1,
             arrayBuffers: 1,
-            [field]: (collections / 2) * increment,
+            [field]: (collections / 3) * increment,
           }),
         })
         const reading = await memory.settled()

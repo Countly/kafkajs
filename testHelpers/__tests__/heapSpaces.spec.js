@@ -56,6 +56,14 @@ describe('readHeap', () => {
     expect(heap.statistics).toContainEqual({ space_name: 'old_space', space_used_size: 900000 })
   })
 
+  test('runs the collection right before every sequence, a retry included, with no turn between', async () => {
+    const torn = { ...exact, spaces: [SPACES, { ...SPACES, old_space: SPACES.old_space + 1 }] }
+    const { log, sources } = engine([torn, exact])
+    const heap = await readHeap({ ...sources, collect: () => log.push('gc') })
+    expect(log).toEqual(['gc', ...READ, 'turn', 'gc', ...READ])
+    expect(heap).toMatchObject({ attempts: 2, problem: null })
+  })
+
   test.each(['old_space', 'code_space', 'trusted_space'])(
     'retries a reading whose %s moved by one byte between the space reads, then accepts the next',
     async (name) => {

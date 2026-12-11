@@ -342,7 +342,8 @@ class ProcessMemory {
    * selected. Every checkpoint records one `readHeap` reading (the memory reading, the used size
    * of every heap space, `heapUsedAfter`, and in `heapRead` its attempts and any problem, which
    * makes the checkpoint invalid), then the engine's bytecode, compiled-code and external script
-   * source sizes.
+   * source sizes. After the two settlement turns a third collection runs in the same tick as the
+   * reading, and again before each torn-read retry, so what the turns allocated is not data.
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
@@ -372,7 +373,7 @@ class ProcessMemory {
       if (observe) observe(round, 'before-turn-2')
       await this.settleTurn()
       if (observe) observe(round, 'after-turn-2')
-      const heap = await readHeap({ usage: this.usage, statistics: this.spaces })
+      const heap = await readHeap({ usage: this.usage, statistics: this.spaces, collect: this.gc })
       const reading = this.current(heap.usage)
       const code = v8.getHeapCodeStatistics()
       const checkpoint = {

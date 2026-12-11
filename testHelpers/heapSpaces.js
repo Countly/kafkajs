@@ -112,11 +112,14 @@ const readProblem = ([m1, m2, m3], first, second) => {
  * Takes one heap reading whose spaces are exact: `heapUsed`, spaces, `heapUsed`, spaces,
  * `heapUsed`, synchronously, accepted only when `readProblem` finds nothing. A torn sequence is
  * retried after one event-loop turn; after `attempts` torn sequences the reading is invalid.
+ * When `collect` is given, every sequence starts with it, in the same tick as the reads, so no
+ * garbage allocated in an earlier turn reaches the reading.
  * @param {object} sources
  * @param {() => {heapUsed: number}} sources.usage the memory reading, e.g. `process.memoryUsage`
  * @param {() => SpaceStatistics} [sources.statistics] the engine's heap space statistics
  * @param {() => Promise<void>} [sources.turn] the pause before a retry
  * @param {number} [sources.attempts] the most sequences to take
+ * @param {(() => void)|null} [sources.collect] a full collection run right before each sequence
  * @returns {Promise<{usage: object, statistics: SpaceStatistics, heapUsedAfter: number,
  *   attempts: number, problem: string|null}>} the first memory and space reads of the last
  *   sequence, `heapUsed` read right after those spaces, the sequences taken, and why the reading
@@ -127,8 +130,10 @@ const readHeap = async ({
   statistics = v8.getHeapSpaceStatistics,
   turn = nextTurn,
   attempts = READ_ATTEMPTS,
+  collect = null,
 }) => {
   for (let attempt = 1; ; attempt++) {
+    if (collect) collect()
     const first = usage()
     const rows = statistics()
     const heapUsedAfter = usage().heapUsed

@@ -3204,12 +3204,43 @@ describe('resource artifact validation', () => {
         },
       })
       expect(checked.noise.steps).toBe(checked.noise.series)
-      expect(checked.noise).toMatchObject({
+      expect(checked.noise).toEqual({
+        series: checked.noise.series,
+        steps: checked.noise.steps,
         low: 0,
         high: 20000,
-        over: [{ arm: 'public', kind: 'producer', name: 'active 1', step: 20000 }],
+        over: [
+          {
+            arm: 'public',
+            kind: 'producer',
+            name: 'active 1',
+            step: 20000,
+            parts: { new: 0, old: 20000, largeObject: 0, shared: 0, external: 0 },
+          },
+        ],
       })
       expect(checked.realism).toBeNull()
+    })
+
+    test('reports data without new space, the Theil–Sen control slope and the settle rounds, without judging them', () => {
+      writeAll()
+      const moved = record('public', 'producer')
+      const point = moved.readings.c1.gc.checkpoints.at(-1)
+      point.spaces.new_space += 40000
+      point.spaces.old_space -= 40000
+      moved.readings.between[0] = settled(1750, 73 * MIB, 3e6, 7.05e6)
+      write('public', 'producer', moved)
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+      const measured = checked.measures.find((m) => m.arm === 'public' && m.kind === 'producer')
+
+      expect(checked.ok).toBe(true)
+      expect(measured.oldGeneration).toEqual({
+        ...measured.final,
+        controlData: measured.final.controlData - 40000,
+      })
+      expect(measured.controlSlope).toBe(50000)
+      expect(measured.settleRounds).toEqual({ control: 2, other: 2 })
     })
 
     test('compares the default-threaded arm by its medians against the gated noise band, never judging it', () => {

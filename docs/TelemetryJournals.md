@@ -169,7 +169,7 @@ twelve six-minute calibration arms. The separate `journal-controls` job runs, pe
 admin workload under both protocols and the live-flags arms of the other three, six six-minute arms
 each, so neither job's timeout grows. The `resource` protocol uses the resource workers'
 executable, `MEMORY_FLAGS` and unchanged `ProcessMemory.settled()` protocol (two collections 100
-ms apart, two event-loop turns, up to six pairs). The `live` protocol runs the fixed journal under
+ms apart, two event-loop turns, a third collection in the same tick as the read, up to six pairs). The `live` protocol runs the fixed journal under
 the telemetry worker's exact flags (`WORKER_FLAGS`, `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`) and its settled reading
 (two collections 100 ms apart, two event-loop turns, one pass), with the same warm-up, window, grid
 and evaluator; its results also carry the shadow raw, code and data series of its samples. It waits for the original eleven sample admissions over the real 60-second warm-up and

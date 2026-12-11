@@ -35,9 +35,12 @@
  * acceptance.
  *
  * Every child runs with exactly `MEMORY_FLAGS`, single-threaded, so no background compiler buffer
- * reaches data. The summary also reports, never judges, each arm's peaks, data quantities and
- * times, the data steps inside settled readings, and a default-threaded twin of the public
- * producer arm (`realism/public-producer.json`) against the gated noise band.
+ * reaches data. Each checkpoint is read in the same tick as a full collection, so garbage the
+ * settlement turns allocated is not data. The summary also reports, never judges, each arm's
+ * peaks, data quantities and times, its data quantities without new space, the Theil–Sen data
+ * slope per control lifecycle, settle rounds, the data steps inside settled readings split by
+ * heap space, and a default-threaded twin of the public producer arm
+ * (`realism/public-producer.json`) against the gated noise band.
  *
  * Usage: node scripts/e2e/telemetry/resourceArtifact.js <directory> --tree <hash> --node <version>
  */
@@ -61,13 +64,52 @@ const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 
 /**
  * The version of the recorded shape; an older artifact is not evidence for the current gate.
- * Version 8: children run `--single-threaded` (`MEMORY_FLAGS`).
+ * Version 9: each settled checkpoint is read in the same tick as a final collection.
  */
-const SCHEMA = 8
+const SCHEMA = 9
 
 /** The largest data step between two collection checkpoints of one settled reading the report
  * expects of a single-threaded run, in bytes; a larger step is listed, never judged. */
 const NOISE_STEP_BYTES = 16384
+
+/** The parts the report splits data into, by heap space; `external` is the fifth part. */
+const DATA_PARTS = Object.freeze({
+  new: ['new_space', 'new_large_object_space'],
+  old: ['old_space'],
+  largeObject: ['large_object_space'],
+  shared: ['shared_space', 'shared_large_object_space'],
+})
+
+/**
+ * @param {{spaces: Record<string, number>, external: number}} point one valid checkpoint
+ * @returns {{new: number, old: number, largeObject: number, shared: number, external: number}}
+ *   its data by part; the parts sum to `checkpointData(point)`
+ */
+const dataParts = (point) => ({
+  ...Object.fromEntries(
+    Object.entries(DATA_PARTS).map(([part, names]) => [
+      part,
+      names.reduce((sum, name) => sum + (point.spaces[name] ?? 0), 0),
+    ])
+  ),
+  external: point.external,
+})
+
+/** @param {object} point one valid checkpoint @returns {number} its data without new space */
+const oldGenerationData = (point) => checkpointData(point) - dataParts(point).new
+
+/**
+ * Theil–Sen slope: the median of the slopes between every pair of points, so a few outlying
+ * readings cannot move it.
+ * @param {number[]} values readings at equal steps, at least two
+ * @returns {number} the change per step
+ */
+const theilSen = (values) => {
+  const slopes = []
+  for (let i = 0; i < values.length; i++)
+    for (let j = i + 1; j < values.length; j++) slopes.push((values[j] - values[i]) / (j - i))
+  return median(slopes)
+}
 
 /** The report-only default-threaded arm: which arm and kind it repeats, and where it is recorded. */
 const REALISM = Object.freeze({
@@ -518,40 +560,70 @@ const median = (values) => {
  * @param {object} exit the child's exit facts
  * @returns {object|null} the peak, the gated peak differences, the data gate quantities (final
  *   checkpoint, null when one is invalid, and median over each settled reading's valid
- *   checkpoints), the invalid checkpoint count, the run and settle times and the data steps
- *   between consecutive valid checkpoints of every settled reading; null when unreadable
+ *   checkpoints), the same quantities without new space (`oldGeneration`), the Theil–Sen data
+ *   slope per control lifecycle, the invalid checkpoint count, the run and settle times, the
+ *   most settle rounds of a control and of any other reading, and per settled reading its rounds
+ *   and the data steps between consecutive valid checkpoints with each step split by part
+ *   (`dataParts`); null when unreadable
  */
 const armMeasures = (r, peaks, exit) => {
   try {
     const settled = settledOf(r)
-    const valid = (reading) =>
-      reading.gc.checkpoints.filter((point) => !splitCheckpoint(point).problem).map(checkpointData)
+    const validPoints = (reading) =>
+      reading.gc.checkpoints.filter((point) => !splitCheckpoint(point).problem)
+    const valid = (reading) => validPoints(reading).map(checkpointData)
     const data = (reading) => {
       const points = valid(reading)
       if (!points.length) throw new Error('no valid checkpoint')
       return median(points)
+    }
+    const finalPoint = (reading) => {
+      const point = reading.gc.checkpoints.at(-1)
+      if (splitCheckpoint(point).problem) throw new Error('invalid final checkpoint')
+      return point
     }
     const gates = (of) => ({
       controlData: of(r.c1) - of(r.c0),
       firstUse: of(r.matched) - of(r.warmup.m0),
       closed: of(r.closed) - of(r.matched),
     })
-    const final = attempt(() => gates(dataBytes))
+    const control = [r.c0, ...(Array.isArray(r.between) ? r.between : []), r.c1]
+    const rounds = (readings) => Math.max(...readings.map((x) => x.gc.checkpoints.length))
     return {
       peak: peaks?.P ?? null,
       rssDelta: peaks ? peaks.P - peaks.B : null,
       externalDelta: peaks ? peaks.Epeak - peaks.Eref : null,
       setupPeak: peaks?.setupPeak ?? null,
       controlRss: r.c1.rss - r.c0.rss,
-      final,
+      final: attempt(() => gates(dataBytes)),
       median: gates(data),
+      oldGeneration: attempt(() => gates((x) => oldGenerationData(finalPoint(x)))),
+      controlSlope: attempt(() => theilSen(control.map(dataBytes))),
       invalid: settled.reduce((n, [, x]) => n + x.gc.checkpoints.length - valid(x).length, 0),
       durationMs: r.marks.at(-1).at - r.marks[0].at,
       closedAfterMarkMs: exit?.closedAfterMarkMs ?? null,
       settleMs: Math.max(...settled.map(([, x]) => x.gc.completedAt - x.gc.admittedAt)),
+      settleRounds: {
+        control: rounds(control),
+        other: rounds(settled.map(([, x]) => x).filter((x) => !control.includes(x))),
+      },
       series: settled.map(([name, reading]) => {
-        const points = valid(reading)
-        return { name, steps: points.slice(1).map((bytes, i) => bytes - points[i]) }
+        const points = validPoints(reading)
+        const parts = points.map(dataParts)
+        return {
+          name,
+          rounds: reading.gc.checkpoints.length,
+          steps: points
+            .slice(1)
+            .map((point, i) => checkpointData(point) - checkpointData(points[i])),
+          parts: parts
+            .slice(1)
+            .map((part, i) =>
+              Object.fromEntries(
+                Object.entries(part).map(([key, bytes]) => [key, bytes - parts[i][key]])
+              )
+            ),
+        }
       }),
     }
   } catch {
@@ -565,19 +637,19 @@ const armMeasures = (r, peaks, exit) => {
  * @param {Array<{arm:string, kind:string, measured:object|null}>} arms judged gated arms
  * @returns {{series:number, steps:number, low:number|null, high:number|null, over:object[]}}
  *   settled readings with at least one step, their steps, the step band and every step larger
- *   than `NOISE_STEP_BYTES` in size
+ *   than `NOISE_STEP_BYTES` in size with its split by part
  */
 const dataNoise = (arms) => {
   const steps = []
   const over = []
   let series = 0
   for (const { arm, kind, measured } of arms)
-    for (const { name, steps: own } of measured?.series ?? []) {
+    for (const { name, steps: own, parts } of measured?.series ?? []) {
       if (own.length) series += 1
-      for (const step of own) {
+      own.forEach((step, i) => {
         steps.push(step)
-        if (Math.abs(step) > NOISE_STEP_BYTES) over.push({ arm, kind, name, step })
-      }
+        if (Math.abs(step) > NOISE_STEP_BYTES) over.push({ arm, kind, name, step, parts: parts[i] })
+      })
     }
   return {
     series,

@@ -85,7 +85,7 @@ test('records ordered post-GC and settlement-turn scalars with phase and native 
   }
   expect(validateSettlements(events, [reading])).toEqual([])
   expect(settlementReport(events).pairs.map((pair) => pair.postGcToReading.retained)).toEqual([
-    2048, 2048,
+    0, 0,
   ])
 })
 
@@ -103,10 +103,12 @@ test('adds no collections, settlement turns, waits or timer resources to the rea
     'turn',
     'turn',
     'gc',
+    'gc',
     'sleep:100',
     'gc',
     'turn',
     'turn',
+    'gc',
   ])
   expect(interval).not.toHaveBeenCalled()
   expect(timeout).not.toHaveBeenCalled()
@@ -186,6 +188,7 @@ test('invokes scalar hooks immediately after the second GC and around only the o
           'before-turn-2',
           'turn',
           'after-turn-2',
+          'gc',
         ])
         .flat()
     )
