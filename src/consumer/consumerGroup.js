@@ -1594,7 +1594,7 @@ module.exports = class ConsumerGroup {
             this.lastSoughtAt > since || this.lastAcquiredAt > since || this.hasSeekGates(),
           isStaleSince: (topic, partition, since) => this.isStaleSince(topic, partition, since),
           isGated: (topic, partition) => this.hasSeekGates() && this.isSeekGated(topic, partition),
-          inJoinWindow: () => Boolean(this.joinWindow?.active),
+          inJoinWindow: (preparation) => this.isDeferredByWindow(preparation),
         },
         isRebalancePending: () => Boolean(this.rebalanceCoordinator?.verdict),
         markPolled: () => this.rebalanceCoordinator?.pollTimer.poll(),
@@ -2929,6 +2929,17 @@ module.exports = class ConsumerGroup {
     if (!window.holding) return
     this.offsetManager?.useMembership({ generationId: this.generationId, memberId: this.memberId })
     window.release({ applied: true })
+  }
+
+  /**
+   * Whether the join window defers a seek, an offset reset or an offset resolution made under
+   * `preparation`: while a round is open, except for a rebalance callback's own read, which runs
+   * inside the round after its SyncGroup, as its commits do (`withinRound`).
+   * @param {{ withinRound?: boolean }} [preparation]
+   * @returns {boolean}
+   */
+  isDeferredByWindow(preparation) {
+    return Boolean(this.joinWindow?.active) && !preparation?.withinRound
   }
 
   /**
@@ -4657,9 +4668,11 @@ module.exports = class ConsumerGroup {
    * seek and returns the established position, and a queued seek dies with the run. Otherwise,
    * while a seek of the partition is queued or in flight (`isSeekGated`) and its cell's
    * reservation is held, the read waits for the release with no timer (`awaitWhile`), so
-   * it never returns the position a seek in flight is replacing; a seek or reset a join window
-   * holds back is waited for the same way until the window closes, except by a rebalance callback,
-   * which runs inside the round; a halt is reported only once no
+   * it never returns the position a seek in flight is replacing; a seek, reset or resolution a
+   * join window defers (`isDeferredByWindow`) is waited for the same way until the window closes.
+   * A rebalance callback runs inside the round, which waits for it, so the window does not defer
+   * its read: its seek, deferred reset (`applyDeferredReset`) and resolution are applied at once,
+   * after the round's SyncGroup, as its commits are; a halt is reported only once no
    * seek gates the partition, so a queued seek that repairs it is waited for. A read from a
    * callback carries that invocation's guard and fence through seek, resolution and the answer,
    * so a callback that settled, expired or was retired meanwhile publishes nothing and gets its
@@ -4705,6 +4718,7 @@ module.exports = class ConsumerGroup {
             ownershipToken: token,
             assignmentEpoch: epoch,
             guard: refusal,
+            withinRound: Boolean(invocation),
           })
         : undefined
     const check = () => {
@@ -4724,17 +4738,9 @@ module.exports = class ConsumerGroup {
             preparation?.fence,
             check
           )
-        } else if (!invocation && this.joinWindow?.active) {
-          // The seek or reset is applied once the window closes. The round renews the ownership
-          // this read captured, so it reads again after it. A rebalance callback runs inside the
-          // round, which waits for it, so it does not wait.
-          const live = () => {
-            if (operation?.guard()) throw operation.guard()
-            if (this.isStopping()) throw consumerStoppingError()
-          }
-          await this.awaitWhile(() => Boolean(this.joinWindow?.active), operation, live)
-          return this.position(entry, { operation, invocation })
-        } else pass++
+        } else if (this.isDeferredByWindow(preparation)) {
+          return this.positionAfterWindow(entry, { operation, invocation })
+        } else if (!(await this.applyDeferredReset(topic, partition, manager, preparation))) pass++
         continue
       }
       const halted = this.haltedPartitions.get(key)
@@ -4744,8 +4750,55 @@ module.exports = class ConsumerGroup {
         manager.resolvedOffsetAt(topic, partition) ?? manager.heldOffsetAt(topic, partition)
       )
       if (/^\d+$/.test(offset)) return offset
+      // The window defers the resolution of a cleared cell.
+      if (this.isDeferredByWindow(preparation)) {
+        return this.positionAfterWindow(entry, { operation, invocation })
+      }
     }
     throw new KafkaJSNonRetriableError(`Position is not yet resolved for ${topic}[${partition}]`)
+  }
+
+  /**
+   * Waits for the join window that defers a read's seek, reset or resolution to close, then reads
+   * again: the round renews the ownership the first read captured.
+   * @private
+   * @param {{topic: string, partition: number}} entry
+   * @param {{ operation?: import('./groupProtocol/interface').ConsumerOperation, invocation?: object|null }} context
+   * @returns {Promise<string>} see `position`
+   */
+  async positionAfterWindow(entry, { operation, invocation }) {
+    const live = () => {
+      if (operation?.guard()) throw operation.guard()
+      if (this.isStopping()) throw consumerStoppingError()
+    }
+    await this.awaitWhile(() => Boolean(this.joinWindow?.active), operation, live)
+    return this.position(entry, { operation, invocation })
+  }
+
+  /**
+   * Applies, for a rebalance callback's read (`withinRound`), the out-of-range reset the join window
+   * deferred for a partition, so the callback reads the reset position: the round it runs inside
+   * waits for it, so it cannot wait for the window. A partition the round revokes drops its
+   * deferred reset instead, as the revoke does; its next owner resets it.
+   * @private
+   * @param {string} topic
+   * @param {number} partition
+   * @param {import('./offsetManager')} manager the read's offset manager
+   * @param {InvocationPreparation} [preparation] the read's identity
+   * @returns {Promise<boolean>} whether a deferred reset was applied or dropped
+   * @throws {Error} the reset's failure, which keeps it deferred, or the read's refusal
+   */
+  async applyDeferredReset(topic, partition, manager, preparation) {
+    const window = this.joinWindow
+    const key = `${topic}|${partition}`
+    if (!preparation?.withinRound || !window?.resets.has(key)) return false
+    if (!window.revoked.has(key)) {
+      await manager.setDefaultOffset({ topic, partition }, preparation)
+      preparation.check()
+      this.markChanged(topic, partition)
+    }
+    window.resets.delete(key)
+    return true
   }
 
   /**
@@ -4802,9 +4855,10 @@ module.exports = class ConsumerGroup {
    * the partition keeps its cursor, committed cache, pending sentinel and halt, nothing is looked
    * up because of it, one WARN is logged and the error reaches the caller (`position()`, or the
    * fetch loop's error policy). The application seeks again if it still wants the position. While a
-   * join window is open no seek is popped, and one whose commit a window opening refused before its
-   * write (`JoinWindowDeferral`) is queued again, so its partition stays gated and the seek is
-   * applied after the round. A
+   * join window is open (`isDeferredByWindow`) no seek is popped under auto-commit, and one whose
+   * commit a window opening refused before its write (`JoinWindowDeferral`) is queued again, so its
+   * partition stays gated and the seek is applied after the round; a seek without auto-commit
+   * writes nothing and is applied at once. A
    * popped seek that is no longer current (`isCurrentSeek`) is refused before its write and
    * settles nothing; one popped with no acquisition to compare (a partition assigned without one)
    * is never refused for it. Its identity is captured in the step that pops it, before any
@@ -4836,8 +4890,9 @@ module.exports = class ConsumerGroup {
       for (const partition of partitions) {
         preparation?.check()
         if (!this.hasSeekOffset({ topic, partition })) continue
-        // Applied once the join window has closed; the queued seek keeps its partition gated.
-        if (this.joinWindow?.active) continue
+        // A seek that commits is applied once the join window has closed; the queued seek keeps its
+        // partition gated. Without auto-commit it writes nothing, so it is applied at once.
+        if (manager.autoCommit && this.isDeferredByWindow(preparation)) continue
         const key = `${topic}|${partition}`
         const acquired = this.acquired.get(key)
         const admitted = acquired?.soughtAt
@@ -4887,6 +4942,8 @@ module.exports = class ConsumerGroup {
             (acquired === undefined || this.isCurrentSeek(key, acquired, admitted))
           ) {
             this.seekOffset.set(topic, partition, seekEntry.offset)
+            // A window that has already closed woke the fetchers before this seek was back.
+            if (!this.joinWindow?.active) this.idleWait.wake()
           }
           continue
         }

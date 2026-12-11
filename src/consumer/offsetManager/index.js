@@ -237,7 +237,7 @@ module.exports = class OffsetManager {
    * @param {{clock: () => number, changedSince: (since: number) => boolean,
    *   isStaleSince: (topic: string, partition: number|string, since: number) => boolean,
    *   isGated: (topic: string, partition: number|string) => boolean,
-   *   inJoinWindow?: () => boolean}}
+   *   inJoinWindow?: (preparation?: {withinRound?: boolean}) => boolean}}
    *   [options.seeks] the consumer group's seek state: the clock a default selection is stamped
    *                                with, whether anything was sought or acquired since a clock
    *                                (constant time), and the one per-cell authority check
@@ -245,7 +245,8 @@ module.exports = class OffsetManager {
    *                                left out of the selection and of the request at its write;
    *                                whether a seek gates a cell (`isGated`), which ordinary
    *                                resolution then leaves alone; and whether a join window is
-   *                                open (`inJoinWindow`), which defers a seek's or reset's commit
+   *                                open for a caller (`inJoinWindow`), which defers a seek's or
+   *                                reset's commit and every offset resolution
    *                                (`joinWindowRefusal`). Absent in isolated managers, which never
    *                                check.
    * @param {import('../../../types').Logger} [options.logger] where this manager reports a stale
@@ -1009,7 +1010,7 @@ module.exports = class OffsetManager {
         try {
           await this.sendOffsetCommit(payload, {
             guard,
-            attempt: { refusal: () => this.joinWindowRefusal() },
+            attempt: { refusal: () => this.joinWindowRefusal(preparation) },
             ...(preparation && { fence: preparation.fence }),
           })
         } catch (error) {
@@ -1060,10 +1061,11 @@ module.exports = class OffsetManager {
    * reset that began before the window opened is not written behind the round's JoinGroup or
    * SyncGroup under the generation the round replaces; its caller defers it.
    * @private
+   * @param {{ withinRound?: boolean }} [preparation] the caller; a rebalance callback's is let through
    * @returns {JoinWindowDeferral|null}
    */
-  joinWindowRefusal() {
-    return this.seeks?.inJoinWindow?.() ? new JoinWindowDeferral() : null
+  joinWindowRefusal(preparation) {
+    return this.seeks?.inJoinWindow?.(preparation) ? new JoinWindowDeferral() : null
   }
 
   /**
@@ -1213,7 +1215,7 @@ module.exports = class OffsetManager {
         {
           guard,
           attempt: {
-            refusal: () => this.joinWindowRefusal() || attempt.refusal?.() || null,
+            refusal: () => this.joinWindowRefusal(preparation) || attempt.refusal?.() || null,
             release: () => attempt.release?.(),
           },
           ...(preparation && { fence: preparation.fence }),
@@ -1359,7 +1361,7 @@ module.exports = class OffsetManager {
           },
           {
             guard,
-            attempt: { refusal: () => this.joinWindowRefusal() },
+            attempt: { refusal: () => this.joinWindowRefusal(preparation) },
             onWrite: () => {
               written = true
             },
@@ -1880,6 +1882,11 @@ module.exports = class OffsetManager {
    * A cell whose answer was dropped keeps its invalid offset and is resolved again, at once by the
    * caller (`ConsumerGroup#seekOffsets`) and at the latest by the next fetch round.
    *
+   * While a join window is open (`inJoinWindow`) nothing is resolved and no OffsetFetch is sent,
+   * whatever cleared the cell, so none waits behind the round on the coordinator connection. An
+   * unresolved cell is left out of Fetch meanwhile, and the window's end wakes the fetchers that
+   * resolve it. A rebalance callback's read is let through: it runs after the round's SyncGroup.
+   *
    * Unresolved cells go through `ResetResolver`, which applies each topic's reset policy. A cell
    * the none policy refuses gets no position and no ListOffsets request: its refusal, carrying the
    * identity captured before the first await, is held for `takeResetRefusals` and the cell is
@@ -1891,11 +1898,13 @@ module.exports = class OffsetManager {
    *   marking and publication, so a refused round leaves no trace; absent, nothing changes
    * @returns {Promise<boolean>} `false` when an answer was dropped because the cell was superseded
    *                              or the topic was recreated while a request was in flight, `true`
-   *                              otherwise (a cell a sibling had already resolved is not a drop)
+   *                              otherwise (a cell a sibling had already resolved is not a drop,
+   *                              nor is one a join window defers)
    * @throws {Error} the preparation's refusal; the ticket ends either way
    */
   async resolveOffsets(preparation) {
     this.refuse(preparation)
+    if (this.joinWindowRefusal(preparation)) return true
     const invalidOffset = (topic) => (partition) => {
       return (
         !this.resetRefusals.get(topic)?.has(partition) &&
@@ -1927,7 +1936,13 @@ module.exports = class OffsetManager {
         pendingPartitions.map(({ topic }) => [topic, this.cluster.topicId(topic)])
       )
       const contexts = this.captureResetContexts(pendingPartitions, preparation)
-      const { responses } = await this.fetchCommittedOffsets(pendingPartitions, preparation)
+      let responses
+      try {
+        ;({ responses } = await this.fetchCommittedOffsets(pendingPartitions, preparation))
+      } catch (error) {
+        if (error instanceof JoinWindowDeferral) return true
+        throw error
+      }
       this.refuse(preparation)
 
       let complete = true
@@ -2441,8 +2456,8 @@ module.exports = class OffsetManager {
    *   the request, and the re-send delay is bound to its fence so cancelling clears the timer
    * @returns {Promise<{responses: Array}>}
    * @throws {Error} the last error, once the deadline passes, the consumer is stopping, a
-   *   rebalance is pending, or - for a stale epoch - the member has no epoch; or the
-   *   preparation's refusal
+   *   rebalance is pending, or - for a stale epoch - the member has no epoch; the preparation's
+   *   refusal; or `JoinWindowDeferral`, unsent, once a join window has opened
    */
   async fetchCommittedOffsets(topics, preparation) {
     if (this.groupId === undefined) {
@@ -2479,6 +2494,8 @@ module.exports = class OffsetManager {
         return await this.sendWithCoordinatorLease(
           async (coordinator) => {
             this.refuse(preparation)
+            const deferral = this.joinWindowRefusal(preparation)
+            if (deferral) throw deferral
             return await coordinator.offsetFetch({
               groupId: this.groupId,
               topics: this.withTopicIds(topics),
