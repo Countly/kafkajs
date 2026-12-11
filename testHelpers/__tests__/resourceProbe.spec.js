@@ -1042,11 +1042,38 @@ describe('resource artifact validation', () => {
       }
     )
 
-    test.each([262144, 262145, 8388608, 8388609])(
+    /**
+     * Writes a record through the recorder's output parser, as the parent reads a child.
+     * @param {object} whole a fixture record @returns {string} the replayed record's verdict
+     */
+    const replayed = (whole) => {
+      const output = new MemoryOutput(
+        { arm: 'public', kind: 'producer', childId: whole.readings.manifest.childId },
+        () => 1000
+      )
+      output.write(
+        Buffer.from(
+          JSON.stringify({
+            receipt: 'disconnect',
+            kind: 'producer',
+            uuid: whole.readings.uuid,
+            childId: whole.readings.manifest.childId,
+            at: whole.readings.disconnect[1].at,
+          }) + '\n'
+        )
+      )
+      output.write(Buffer.from(JSON.stringify({ readings: whole.readings }) + '\n'))
+      const parsed = output.finish()
+      expect(parsed.failure).toBeNull()
+      const copy = JSON.parse(JSON.stringify({ ...whole, readings: parsed.readings }))
+      return judgeMemoryArm(copy).verdict
+    }
+
+    test.each([8388608, 8388609])(
       'replays actual recorder bytes for retained boundary %s',
       (delta) => {
         const whole = record('public')
-        const reading = delta < 8388608 ? whole.readings.closed : whole.readings.actives[0]
+        const reading = whole.readings.actives[0]
         reading.retained = whole.readings.matched.retained + delta
         reading.heapUsed = reading.retained - reading.external
         for (const point of reading.gc.checkpoints) {
@@ -1054,30 +1081,16 @@ describe('resource artifact validation', () => {
           point.heapUsed = reading.heapUsed
           balance(point)
         }
-        const output = new MemoryOutput(
-          { arm: 'public', kind: 'producer', childId: whole.readings.manifest.childId },
-          () => 1000
-        )
-        output.write(
-          Buffer.from(
-            JSON.stringify({
-              receipt: 'disconnect',
-              kind: 'producer',
-              uuid: whole.readings.uuid,
-              childId: whole.readings.manifest.childId,
-              at: whole.readings.disconnect[1].at,
-            }) + '\n'
-          )
-        )
-        output.write(Buffer.from(JSON.stringify({ readings: whole.readings }) + '\n'))
-        const parsed = output.finish()
-        expect(parsed.failure).toBeNull()
-        const copy = JSON.parse(JSON.stringify({ ...whole, readings: parsed.readings }))
-        expect(judgeMemoryArm(copy).verdict).toBe(
-          delta === 262145 || delta === 8388609 ? 'fail' : 'pass'
-        )
+        expect(replayed(whole)).toBe(delta === 8388609 ? 'fail' : 'pass')
       }
     )
+
+    test.each([0, 1])('replays actual recorder bytes for the trend ceiling plus %s', (over) => {
+      const whole = record('public')
+      const slope = LIMITS.trendSlope + over
+      whole.readings.trend = encoded(trendOf((lifecycle) => 30e6 + lifecycle * slope))
+      expect(replayed(whole)).toBe(over ? 'fail' : 'pass')
+    })
   })
 
   describe('a complete record', () => {
