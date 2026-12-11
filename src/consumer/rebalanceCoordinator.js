@@ -394,9 +394,10 @@ module.exports = class RebalanceCoordinator {
         )
         if (result?.refused) {
           const action = this.consumerGroup.refusal?.refuse(result.refused, this.consumerGroup)
-          await this.holdNothing({ round, kind, previous, cooperative, additionHold, result })
-          // Nothing usable was applied: the withheld ownership refuses whatever was held.
+          // Nothing usable will be applied: what the window held is refused before the release
+          // below waits for handlers, which may be the ones holding.
           group.endJoinWindow?.({ applied: false, error: result.refused })
+          await this.holdNothing({ round, kind, previous, cooperative, additionHold, result })
           if (action === 'verify') {
             const verified = await this.consumerGroup.verifyAssignment(round)
             if (verified && !verified.refused) {

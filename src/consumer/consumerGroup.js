@@ -935,6 +935,7 @@ module.exports = class ConsumerGroup {
     this.retireLeaderlessRefresh()
     this.idleWait.dispose()
     this.idleWait = this.createRun()
+    this.joinWindow?.resume()
     this.subscriptionState.clearPauses()
     this.retainSubscription(this.topicsSubscribed)
     return this.idleWait
@@ -947,10 +948,12 @@ module.exports = class ConsumerGroup {
    * their own fence, within `requestTimeout` when it is not enforced; only a forced close ends the
    * lookup for them. Cancels pending sentinel
    * resolutions for either group protocol. Queued seeks stay queued, so the final commit still
-   * leaves their partitions out; they end with the run.
+   * leaves their partitions out; they end with the run. Commits and reads the join window holds are
+   * refused, so the stop does not wait for the round's answer.
    * @returns {void}
    */
   onStopRequested() {
+    this.joinWindow?.stop(consumerStoppingError())
     this.coordinatorLookup.releaseUnfenced(consumerStoppingError())
     this.rebalanceHooks?.retire({ run: this.idleWait }, consumerStoppingError())
     this.roundContext?.retire(consumerStoppingError())
@@ -2926,6 +2929,8 @@ module.exports = class ConsumerGroup {
     const window = this.joinWindow
     if (!window?.active) return
     window.revoke(revoked)
+    // A `position()` waiting on a revoked partition stops waiting (`positionAfterWindow`).
+    if (window.revoked.size) this.idleWait?.wake()
     if (!window.holding) return
     this.offsetManager?.useMembership({ generationId: this.generationId, memberId: this.memberId })
     window.release({ applied: true })
@@ -4760,16 +4765,20 @@ module.exports = class ConsumerGroup {
 
   /**
    * Waits for the join window that defers a read's seek, reset or resolution to close, then reads
-   * again: the round renews the ownership the first read captured.
+   * again: the round renews the ownership the first read captured. A partition the round revokes is
+   * refused at once instead: the round may be waiting for this very handler before it can close.
    * @private
    * @param {{topic: string, partition: number}} entry
    * @param {{ operation?: import('./groupProtocol/interface').ConsumerOperation, invocation?: object|null }} context
    * @returns {Promise<string>} see `position`
    */
   async positionAfterWindow(entry, { operation, invocation }) {
+    const key = `${entry.topic}|${entry.partition}`
+    const window = this.joinWindow
     const live = () => {
       if (operation?.guard()) throw operation.guard()
       if (this.isStopping()) throw consumerStoppingError()
+      if (window.active && window.revoked.has(key)) throw consumerStoppingError()
     }
     await this.awaitWhile(() => Boolean(this.joinWindow?.active), operation, live)
     return this.position(entry, { operation, invocation })

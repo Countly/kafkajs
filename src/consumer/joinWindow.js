@@ -73,6 +73,29 @@ class JoinWindow {
      * @type {Set<string>}
      */
     this.resets = new Set()
+    /** @type {Error|null} set by `stop`: every wait is refused with it until `resume` */
+    this.stopError = null
+  }
+
+  /**
+   * Refuses every held commit and read, and any later one, with `error`: the consumer is stopping,
+   * so nothing waits for the round.
+   * @param {Error} error
+   * @returns {void}
+   */
+  stop(error) {
+    this.stopError = error
+    const { waiters } = this
+    this.waiters = []
+    for (const { reject } of waiters) reject(error)
+  }
+
+  /**
+   * Lets waits hold again: a new run has started.
+   * @returns {void}
+   */
+  resume() {
+    this.stopError = null
   }
 
   /**
@@ -109,9 +132,10 @@ class JoinWindow {
    * Waits for the round to know its assignment.
    * @param {HeldRefusal} [refuse] the held commit's refusal check
    * @returns {Promise<JoinWindowEnd>} resolves on `release` or `end`; rejects with `refuse`'s
-   *   error when the round revokes a partition the commit cannot keep
+   *   error when the round revokes a partition the commit cannot keep, or with the `stop` error
    */
   wait(refuse) {
+    if (this.stopError) return Promise.reject(this.stopError)
     return new Promise((resolve, reject) => {
       this.waiters.push({ resolve, reject, refuse })
     })

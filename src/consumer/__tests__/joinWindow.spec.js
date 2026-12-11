@@ -78,6 +78,23 @@ describe('JoinWindow', () => {
     expect(late).toHaveBeenCalledWith(new Set(['t|2']))
   })
 
+  it('refuses held and later waits once stopped, until a new run resumes it', async () => {
+    const window = new JoinWindow()
+    window.begin()
+    const stopping = new Error('stopping')
+    const held = window.wait()
+
+    window.stop(stopping)
+    window.begin()
+
+    await expect(held).rejects.toBe(stopping)
+    await expect(window.wait()).rejects.toBe(stopping)
+    window.resume()
+    const next = window.wait()
+    window.release({ applied: true })
+    await expect(next).resolves.toEqual({ applied: true })
+  })
+
   it('does nothing once ended', () => {
     const window = new JoinWindow()
     expect(window.end({ applied: true })).toBeNull()

@@ -17,6 +17,7 @@ jest.mock('../fetchManager', () => {
 const { Kafka, PartitionAssigners } = require('../../../index')
 const { KafkaJSCommitFailedError } = require('../../errors')
 const createFetchManager = require('../fetchManager')
+const ConsumerGroup = require('../consumerGroup')
 const OffsetManager = require('../offsetManager')
 const { MemberAssignment } = require('../assignerProtocol')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
@@ -96,7 +97,8 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
    * keeps the offsets it was asked to commit, by partition, and OffsetFetch answers with them;
    * while `state.crashed` is set it records none. Fetch serves up to `state.end[partition]` when
    * `state.end` is set, and answers OFFSET_OUT_OF_RANGE for `state.outOfRange.partition` from
-   * `state.outOfRange.from` on.
+   * `state.outOfRange.from` on. The next SyncGroup answers an assignment the member refuses while
+   * `state.refuseSync` is set.
    * @param {{ autoCommit?: boolean, autoCommitInterval?: number, autoCommitThreshold?: number }}
    *   [runOptions] the `run` options over the defaults
    * @param {MemberOptions} [memberOptions]
@@ -126,12 +128,19 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
           ? [{ memberId: MEMBER, groupInstanceId: null, memberMetadata: protocol.metadata }]
           : [],
       }))
-      .answer('SyncGroup', () => ({
-        memberAssignment: MemberAssignment.encode({
-          version: 1,
-          assignment: { [TOPIC]: state.assignment },
-        }).toString('hex'),
-      }))
+      .answer('SyncGroup', () => {
+        if (state.refuseSync) {
+          state.refuseSync = false
+          // Shorter than its version: the member refuses it.
+          return { memberAssignment: '00' }
+        }
+        return {
+          memberAssignment: MemberAssignment.encode({
+            version: 1,
+            assignment: { [TOPIC]: state.assignment },
+          }).toString('hex'),
+        }
+      })
       .answer('Fetch', async ({ topics }) => {
         await sleep(10)
         return {
@@ -355,15 +364,26 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       expect(after.indexOf(releases[0])).toBeLessThan(after.indexOf(flushes[0]))
     }, 30000)
 
-    it('keeps delivering while a heartbeat is due: the handler path does not wait on the parked coordinator', async () => {
+    it('keeps delivering while a heartbeat is due: the handler path sends no heartbeat in the window', async () => {
       const { deliveries } = await startMember({ autoCommit: false })
+      const handlerBeats = []
+      // The heartbeat timer goes to the membership directly; only the handler path calls this.
+      const original = ConsumerGroup.prototype.heartbeat
+      jest.spyOn(ConsumerGroup.prototype, 'heartbeat').mockImplementation(function (...args) {
+        handlerBeats.push(performance.now())
+        return original.call(this, ...args)
+      })
       const { start, release } = await parkRound(park)
 
       await sleep(PARKED_MS)
       const inWindow = keptLate(deliveries, start)
+      const beatsInWindow = handlerBeats.filter((at) => at >= start).length
       release()
 
-      expect(inWindow.length).toBeGreaterThanOrEqual(5)
+      expect({ delivered: inWindow.length >= 5, beatsInWindow }).toEqual({
+        delivered: true,
+        beatsInWindow: 0,
+      })
     }, 30000)
   })
 
@@ -510,6 +530,131 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     })
     expect(sent.fields.groupGenerationId).toBe(generation)
   }, 30000)
+
+  /** Has the first handler for `partition` from here on run `call` once; `outcome()` settles it. */
+  const callFromHandler = (partition, call) => {
+    let pending = null
+    state.onMessage = async ({ partition: delivered, message }) => {
+      if (delivered !== partition || pending) return
+      pending = call(message).then(
+        (value) => ({ value }),
+        (error) => ({ error })
+      )
+      await pending
+    }
+    return { started: () => pending !== null, outcome: () => pending }
+  }
+
+  describe('a handler of a partition the round revokes, under a revoke listener the apply waits on it for', () => {
+    it.each([
+      [
+        'position() after a seek is refused when the round revokes it',
+        () => {
+          consumer.seek({ topic: TOPIC, partition: REVOKED, offset: '5' })
+          return consumer.position({ topic: TOPIC, partition: REVOKED })
+        },
+        ({ error }) => expect(error).toMatchObject({ type: 'CONSUMER_STOPPING' }),
+      ],
+      [
+        'consumer.committed() reads once the round has its assignment',
+        () => consumer.committed([{ topic: TOPIC, partition: REVOKED }]),
+        ({ value }) => expect(value).toEqual([expect.objectContaining({ partition: REVOKED })]),
+      ],
+      [
+        'a held commit is refused for the revoked partition',
+        () => consumer.commitOffsets([{ topic: TOPIC, partition: REVOKED, offset: '1' }]),
+        ({ error }) => expect(error).toMatchObject({ reason: 'stale-assignment' }),
+      ],
+    ])(
+      '%s, and the round applies without waiting for its deadline',
+      async (_, read, check) => {
+        const { joins, crashes } = await startMember({
+          rebalanceListener: { onPartitionsRevoked: () => {} },
+        })
+        const parked = await parkRound('SyncGroup')
+        const handler = callFromHandler(REVOKED, read)
+        await until(handler.started, 'a read from a handler of the revoked partition')
+        await sleep(300)
+        let settledInWindow = false
+        handler.outcome().then(() => (settledInWindow = true))
+        await sleep(0)
+
+        parked.release()
+        await until(() => joins.length >= 2, 'the round to apply')
+
+        expect({ settledInWindow, crashes }).toEqual({ settledInWindow: false, crashes: [] })
+        check(await handler.outcome())
+      },
+      30000
+    )
+  })
+
+  it('refuses a held commit at once when the round refuses its assignment, then verifies it in the same generation', async () => {
+    const { joins, crashes } = await startMember({
+      autoCommit: false,
+      rebalanceListener: { onPartitionsLost: () => {} },
+    })
+    const parked = await parkRound('SyncGroup')
+    const handler = callFromHandler(KEPT[0], (message) =>
+      consumer.commitOffsets([
+        { topic: TOPIC, partition: KEPT[0], offset: String(Number(message.offset) + 1) },
+      ])
+    )
+    await until(handler.started, 'a handler commit in the window')
+    const syncsFrom = requests('SyncGroup').length - 1
+    state.refuseSync = true
+
+    parked.release()
+    const { error } = await within(handler.outcome(), 3000, 'the held commit to settle')
+    await until(() => joins.length >= 2, 'the verified assignment to apply')
+
+    const syncs = requests('SyncGroup').slice(syncsFrom)
+    const sent = requests('OffsetCommit')
+      .slice(parked.commitsBefore)
+      .filter((r) => names(r, KEPT[0]))
+    expect(error).toBeInstanceOf(KafkaJSCommitFailedError)
+    expect({ reason: error.reason, sent, crashes }).toEqual({
+      reason: 'membership-lost',
+      sent: [],
+      crashes: [],
+    })
+    expect(syncs.map((r) => r.fields.generationId)).toEqual([parked.generation, parked.generation])
+  }, 30000)
+
+  it.each([['stop'], ['disconnect']])(
+    '%s inside the window refuses the held commit and read at once',
+    async (close) => {
+      const { crashes } = await startMember({ autoCommit: false })
+      const parked = await parkRound('SyncGroup')
+      const handler = callFromHandler(KEPT[0], (message) =>
+        consumer.commitOffsets([
+          { topic: TOPIC, partition: KEPT[0], offset: String(Number(message.offset) + 1) },
+        ])
+      )
+      await until(handler.started, 'a handler commit in the window')
+      const read = consumer.committed([{ topic: TOPIC, partition: KEPT[1] }]).then(
+        () => null,
+        (error) => error
+      )
+      await sleep(100)
+
+      const closing = consumer[close]()
+      const [{ error }, readError] = await within(
+        Promise.all([handler.outcome(), read]),
+        3000,
+        'the held commit and read to settle while the round is parked'
+      )
+      parked.release()
+      await within(closing, 10000, `the ${close}`)
+
+      expect({ commit: error?.type, read: readError?.type, crashes }).toEqual({
+        commit: 'CONSUMER_STOPPING',
+        read: 'CONSUMER_STOPPING',
+        crashes: [],
+      })
+    },
+    30000
+  )
 
   describe('a member that crashes inside a round re-delivers at most that round', () => {
     const PARTITIONS = [0, 1, REVOKED]
