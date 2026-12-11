@@ -1,14 +1,30 @@
 const { KafkaJSError } = require('../errors')
+const { MAX_DELAY } = require('../producer/deadline')
 
 /**
- * How a join window ended for the commits it held: `applied` when the round reached its SyncGroup
+ * How a join window ended for the calls it held: `applied` when the round reached its SyncGroup
  * assignment, otherwise the round's failure when it had one.
  * @typedef {{ applied: boolean, error?: Error|null }} JoinWindowEnd
  */
 
 /**
- * Refuses, unwritten, the commit of a seek or offset reset that would be written while a join
- * window is open; the caller puts the seek or reset back until the window has closed.
+ * Where a coordinator request of the membership comes from, which decides what the window does
+ * with it (`JoinWindow#admit`):
+ * - `round`: the round's own requests (JoinGroup, SyncGroup, the heartbeat timer, LeaveGroup) and
+ *   a rebalance listener's, which runs inside the round after its SyncGroup: always sent;
+ * - `user`: `commitOffsets()`, `commitOffsetsIfNecessary()` and `committed()`: refused until the
+ *   round knows its assignment; the caller waits for that (`whenReleased`);
+ * - `loop`: the fetch loop's own work and `position()`: a seek's or reset's commit, an offset
+ *   resolution; refused until the round has applied its assignment, and never waited for here;
+ * - `auto`: an automatic commit: refused as `loop`, and owes the window's one flush.
+ * @typedef {'round'|'user'|'loop'|'auto'} RequestOrigin
+ */
+
+/** The answer of a wait the window did not need: nothing was held. */
+const UNHELD = Object.freeze({ applied: true })
+
+/**
+ * Refuses, unwritten, a coordinator request the join window does not admit (`JoinWindow#admit`).
  */
 class JoinWindowDeferral extends KafkaJSError {
   constructor() {
@@ -18,8 +34,8 @@ class JoinWindowDeferral extends KafkaJSError {
 }
 
 /**
- * A refusal check a held commit registers: called once the round knows what it revokes, with the
- * revoked `topic|partition` keys; an error it returns rejects the held commit at once.
+ * A refusal check a held call registers: called with the revoked `topic|partition` keys once the
+ * round knows them; an error it returns rejects the call at once.
  * @callback HeldRefusal
  * @param {Set<string>} revoked
  * @returns {Error|null}
@@ -34,147 +50,213 @@ class JoinWindowDeferral extends KafkaJSError {
  */
 
 /**
- * The classic cooperative join window: from the JoinGroup a round sends until the SyncGroup
- * assignment it receives is known, the group's generation is moving, so no commit is sent. This
- * is the Java client's `generationIfStable()` rule and franz-go's `noCommitDuringJoinAndSync` lock.
+ * @typedef {object} Waiter
+ * @property {'release'|'end'} until
+ * @property {HeldRefusal} [refuse]
+ * @property {(end: JoinWindowEnd) => void} resolve
+ * @property {(error: Error) => void} reject
+ */
+
+/**
+ * The classic cooperative join window: from the JoinGroup a round sends until the round has
+ * applied the SyncGroup assignment it received, the group's generation is moving, so no request
+ * but the round's own goes to the coordinator. This is the Java client's `generationIfStable()`
+ * rule and franz-go's `noCommitDuringJoinAndSync` lock. It is the one owner of that state:
  *
- * Other commits wait (`wait`) until the round knows its assignment (`release`), which is before
- * the round waits for any handler or calls any rebalance listener: user code there may itself wait
- * for a commit the window held. A held commit's refusal check runs at that moment too, so a commit
- * that names a revoked partition is rejected rather than sent. A commit let go before the round
- * renews its ownership is moved to the renewed one (`adopt`, `renewed`).
+ * ```
+ *   idle ──begin──▶ open ──release──▶ released ──end──▶ idle
+ *          (drain)   JoinGroup sent    assignment known    applied, refused, failed or lost
+ * ```
  *
- * Automatic commits are skipped (their offsets stay resolved) until the round has applied its
- * assignment (`end`), which then runs the one flush they owe. A seek or an out-of-range reset waits
- * for `end` too, its partition gated (`JoinWindowDeferral`).
+ * Every coordinator request of the membership passes `admit` with its origin (`RequestOrigin`).
+ * `begin` waits (`drain`) for the requests admitted before it, so none is written after the round's
+ * JoinGroup. Inside the window nothing waits but user calls, on the one wait list (`wait`), and
+ * every wait ends at the latest on the round's end, a stop, or the revoke its refusal names:
+ * `release` comes before the round waits for any handler or listener, so a handler that waits here
+ * can never be what the round waits for.
  *
  * @see https://github.com/apache/kafka/blob/4.3.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
  * @see https://github.com/twmb/franz-go/blob/master/pkg/kgo/consumer_group.go
  */
 class JoinWindow {
-  constructor() {
-    /** Whether a round is between its JoinGroup and its applied assignment. */
-    this.active = false
-    /** Whether other commits still wait: the round does not know its assignment yet. */
-    this.holding = false
-    /** Whether the round has renewed its ownership. */
-    this.isRenewed = false
-    /** @type {Array<{ resolve: Function, reject: Function, refuse?: HeldRefusal }>} */
-    this.waiters = []
+  /**
+   * @param {object} [options]
+   * @param {number} [options.drainTimeout=30000] how long `begin`'s drain waits at most: the
+   *   request timeout
+   * @param {() => Promise<void>} [options.flush] commits what the skipped automatic commits left
+   *   resolved; never rejects
+   */
+  constructor({ drainTimeout = 30000, flush = async () => {} } = {}) {
+    this.drainTimeout = drainTimeout
+    this.flush = flush
+    /** @type {'idle'|'open'|'released'} */
+    this.phase = 'idle'
+    /** @type {Set<Waiter>} in call order */
+    this.waiters = new Set()
     /** @type {Adoption[]} */
     this.adoptions = []
+    /** Whether the round has renewed its ownership. */
+    this.isRenewed = false
     /** @type {Set<string>} the `topic|partition` keys the round revokes */
     this.revoked = new Set()
-    /** @type {(() => Promise<void>)|null} the flush owed by a skipped automatic commit */
-    this.flush = null
+    /** Whether an automatic commit was skipped, so the window owes one flush when applied. */
+    this.owed = false
     /**
-     * The `topic|partition` keys whose out-of-range reset waits for `end`; their partitions are
-     * gated meanwhile, and the next Fetch after `end` sees the out-of-range answer again.
+     * The `topic|partition` keys whose out-of-range reset waits for the end; their partitions are
+     * gated meanwhile, and the next Fetch after the end sees the out-of-range answer again.
      * @type {Set<string>}
      */
     this.resets = new Set()
     /** @type {Error|null} set by `stop`: every wait is refused with it until `resume` */
     this.stopError = null
+    /** Requests admitted and not settled yet, which `begin`'s drain waits for. */
+    this.inFlight = 0
+    /** @type {Set<() => void>} */
+    this.drains = new Set()
+  }
+
+  /** @returns {boolean} whether a round is between its JoinGroup and the end of its apply */
+  get active() {
+    return this.phase !== 'idle'
   }
 
   /**
-   * Refuses every held commit and read, and any later one, with `error`: the consumer is stopping,
-   * so nothing waits for the round.
-   * @param {Error} error
-   * @returns {void}
+   * @param {RequestOrigin} origin
+   * @returns {boolean} whether a request of that origin may be sent now
    */
-  stop(error) {
-    this.stopError = error
-    const { waiters } = this
-    this.waiters = []
-    for (const { reject } of waiters) reject(error)
+  admits(origin) {
+    if (this.phase === 'idle' || origin === 'round') return true
+    return origin === 'user' && this.phase === 'released'
   }
 
   /**
-   * Lets waits hold again: a new run has started.
-   * @returns {void}
+   * The gate every coordinator request of the membership passes before anything is written.
+   * @param {RequestOrigin} [origin='loop']
+   * @returns {(() => void)|null} ends the request's admission once it settled; null for the round's
+   *   own, which nothing waits for
+   * @throws {JoinWindowDeferral} when the window does not admit it
    */
-  resume() {
-    this.stopError = null
+  admit(origin = 'loop') {
+    if (origin === 'round') return null
+    if (!this.admits(origin)) {
+      if (origin === 'auto') this.owed = true
+      throw new JoinWindowDeferral()
+    }
+    this.inFlight += 1
+    let settled = false
+    return () => {
+      if (settled) return
+      settled = true
+      this.inFlight -= 1
+      if (this.inFlight === 0) this.settleDrains()
+    }
   }
 
   /**
-   * Defers one partition's out-of-range reset to after the window, while it is open.
-   * @param {string} key `topic|partition`
-   * @returns {boolean} whether it was deferred: false once the window has closed
-   */
-  deferReset(key) {
-    if (this.active) this.resets.add(key)
-    return this.active
-  }
-
-  /**
-   * Opens the window: the round is about to send its JoinGroup.
+   * Opens the window: the round is about to send its JoinGroup, once `drain` resolves.
    * @returns {void}
    */
   begin() {
-    this.active = true
-    this.holding = true
+    this.phase = 'open'
     this.isRenewed = false
     this.revoked = new Set()
   }
 
   /**
-   * Records a skipped automatic commit; the first one of a window keeps `flush`.
-   * @param {() => Promise<void>} flush commits what the skipped commits left resolved; never rejects
-   * @returns {void}
+   * Waits until no admitted request is in flight, at most `drainTimeout`: one admitted before
+   * `begin` is written before the round's JoinGroup. Such a request waits only for the coordinator,
+   * never for the round.
+   * @returns {Promise<void>} never rejects
    */
-  skip(flush) {
-    this.flush ??= flush
-  }
-
-  /**
-   * Waits for the round to know its assignment.
-   * @param {HeldRefusal} [refuse] the held commit's refusal check
-   * @returns {Promise<JoinWindowEnd>} resolves on `release` or `end`; rejects with `refuse`'s
-   *   error when the round revokes a partition the commit cannot keep, or with the `stop` error
-   */
-  wait(refuse) {
-    if (this.stopError) return Promise.reject(this.stopError)
-    return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject, refuse })
+  drain() {
+    if (this.inFlight === 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.drains.delete(done)
+        resolve()
+      }
+      const timer = setTimeout(done, Math.min(this.drainTimeout, MAX_DELAY))
+      this.drains.add(done)
     })
   }
 
   /**
-   * Tells the held commits what the round revokes, rejecting those that cannot keep it.
+   * Records a skipped automatic commit: the window owes one flush when applied.
+   * @returns {void}
+   */
+  skip() {
+    if (this.active) this.owed = true
+  }
+
+  /**
+   * The one wait of the window. Resolves with how the wait ended: on `release` for a `release`
+   * waiter, and on `end` for any; at once when nothing holds it. Rejects with the `refuse` error
+   * once the round revokes what the caller cannot keep, with the stop error when it would wait, or
+   * with `fence`'s.
+   * @param {object} [options]
+   * @param {'release'|'end'} [options.until='release']
+   * @param {HeldRefusal} [options.refuse]
+   * @param {{ register: (cancel: (error: Error) => void) => () => void }} [options.fence] the
+   *   caller's lifetime
+   * @returns {Promise<JoinWindowEnd>}
+   */
+  wait({ until = 'release', refuse, fence } = {}) {
+    const refusal = this.refusalOf(refuse)
+    if (refusal) return Promise.reject(refusal)
+    if (!this.holds(until)) return Promise.resolve(UNHELD)
+    if (this.stopError) return Promise.reject(this.stopError)
+    return new Promise((resolve, reject) => {
+      let unlink = () => {}
+      const settle = (action) => (value) => {
+        unlink()
+        this.waiters.delete(waiter)
+        action(value)
+      }
+      /** @type {Waiter} */
+      const waiter = { until, refuse, resolve: settle(resolve), reject: settle(reject) }
+      this.waiters.add(waiter)
+      if (fence) unlink = fence.register(waiter.reject)
+    })
+  }
+
+  /**
+   * Runs a user request once the round knows its assignment: waits while the window is open, and
+   * again when a window opened before the request was written (`JoinWindowDeferral`).
+   * @template T
+   * @param {(end: JoinWindowEnd) => Promise<T>} send called with how the wait ended
+   * @param {{ refuse?: HeldRefusal, fence?: { register: (cancel: (error: Error) => void) => () => void } }} [options]
+   *   as for `wait`
+   * @returns {Promise<T>}
+   */
+  async whenReleased(send, { refuse, fence } = {}) {
+    for (;;) {
+      const end = await this.wait({ until: 'release', refuse, fence })
+      try {
+        return await send(end)
+      } catch (error) {
+        if (!(error instanceof JoinWindowDeferral)) throw error
+      }
+    }
+  }
+
+  /**
+   * Lets the calls held until the release go, in call order: the round knows its assignment and
+   * what it revokes. A held call whose refusal names a revoked partition is rejected instead.
    * @param {Array<{ topic: string, partitions: number[] }>} revoked
    * @returns {void}
    */
-  revoke(revoked) {
-    if (!this.active) return
+  release(revoked) {
+    if (this.phase !== 'open') return
     for (const { topic, partitions } of revoked) {
       for (const partition of partitions) this.revoked.add(`${topic}|${partition}`)
     }
-    if (this.revoked.size === 0) return
-    this.waiters = this.waiters.filter(({ reject, refuse }) => {
-      let refusal = null
-      try {
-        refusal = refuse?.(this.revoked) ?? null
-      } catch (error) {
-        refusal = error
-      }
-      if (refusal) reject(refusal)
-      return !refusal
-    })
-  }
-
-  /**
-   * Lets the held commits go, in call order: the round knows its assignment.
-   * @param {JoinWindowEnd} end
-   * @returns {void}
-   */
-  release(end) {
-    if (!this.holding) return
-    this.holding = false
-    const { waiters } = this
-    this.waiters = []
-    for (const { resolve } of waiters) resolve(end)
+    this.phase = 'released'
+    for (const waiter of [...this.waiters]) {
+      const refusal = this.refusalOf(waiter.refuse)
+      if (refusal) waiter.reject(refusal)
+      else if (waiter.until === 'release') waiter.resolve(UNHELD)
+    }
   }
 
   /**
@@ -201,20 +283,81 @@ class JoinWindow {
   }
 
   /**
-   * Closes the window: lets anything still held go, drops the deferred resets and, when the round
+   * Defers one partition's out-of-range reset to after the window, while it is open.
+   * @param {string} key `topic|partition`
+   * @returns {boolean} whether it was deferred: false once the window has closed
+   */
+  deferReset(key) {
+    if (this.active) this.resets.add(key)
+    return this.active
+  }
+
+  /**
+   * Closes the window: ends every wait with `end`, drops the deferred resets and, when the round
    * applied, runs the owed flush. A no-op once closed.
    * @param {JoinWindowEnd} end
    * @returns {Promise<void>|null} the owed flush; null when nothing is owed
    */
   end(end) {
     if (!this.active) return null
-    this.release(end)
-    this.active = false
+    this.phase = 'idle'
+    for (const waiter of [...this.waiters]) waiter.resolve(end)
     this.adoptions = []
     this.resets.clear()
-    const { flush } = this
-    this.flush = null
-    return end.applied && flush ? flush() : null
+    this.settleDrains()
+    const { owed } = this
+    this.owed = false
+    return end.applied && owed ? this.flush() : null
+  }
+
+  /**
+   * Refuses every held call, and any later wait, with `error`: the consumer is stopping, so nothing
+   * waits for the round. The window itself stays open until the round ends.
+   * @param {Error} error
+   * @returns {void}
+   */
+  stop(error) {
+    this.stopError = error
+    for (const waiter of [...this.waiters]) waiter.reject(error)
+  }
+
+  /**
+   * Lets waits hold again: a new run has started.
+   * @returns {void}
+   */
+  resume() {
+    this.stopError = null
+  }
+
+  /**
+   * @private
+   * @param {'release'|'end'} until
+   * @returns {boolean} whether a wait for `until` has to wait now
+   */
+  holds(until) {
+    return this.phase === 'open' || (until === 'end' && this.phase === 'released')
+  }
+
+  /**
+   * @private
+   * @param {HeldRefusal} [refuse]
+   * @returns {Error|null} what `refuse` returns, or throws, for the revoked keys known so far
+   */
+  refusalOf(refuse) {
+    if (!refuse || this.revoked.size === 0 || this.phase === 'idle') return null
+    try {
+      return refuse(this.revoked) ?? null
+    } catch (error) {
+      return error
+    }
+  }
+
+  /**
+   * @private
+   * @returns {void}
+   */
+  settleDrains() {
+    for (const done of [...this.drains]) done()
   }
 }
 

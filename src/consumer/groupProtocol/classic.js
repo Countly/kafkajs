@@ -312,6 +312,7 @@ module.exports = class ClassicGroupProtocol {
               force: this.coordinatorUnknown && Boolean(this.coordinatorLookup.currentBinding),
               guard,
               untilStop: true,
+              origin: 'round',
             }
           )
         } catch (e) {
@@ -681,7 +682,7 @@ module.exports = class ClassicGroupProtocol {
             this.coordinatorUnknown = false
             return await broker.joinGroup(joinRequest, joinOptions)
           },
-          { fence: round?.fence, guard: joinRefusal }
+          { fence: round?.fence, guard: joinRefusal, origin: 'round' }
         )
         onJoinAnswer?.(null)
       } catch (joinError) {
@@ -1199,7 +1200,7 @@ module.exports = class ClassicGroupProtocol {
             this.coordinatorUnknown = false
             return await broker.syncGroup(syncPayload, { guard: round.guard })
           },
-          { fence: round.fence, guard: round.guard }
+          { fence: round.fence, guard: round.guard, origin: 'round' }
         )
       ))
     } catch (error) {
@@ -1255,7 +1256,7 @@ module.exports = class ClassicGroupProtocol {
             this.coordinatorUnknown = false
             return await broker.syncGroup(syncPayload, { guard: round.guard })
           },
-          { fence: round.fence, guard: round.guard }
+          { fence: round.fence, guard: round.guard, origin: 'round' }
         )
       ))
     } catch (error) {
@@ -1519,6 +1520,7 @@ module.exports = class ClassicGroupProtocol {
               ...(this.coordinatorUnknown && { binding: leaveOn }),
               fence: operation,
               guard: operation?.guard,
+              origin: 'round',
             }
           )
         }

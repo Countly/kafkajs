@@ -405,8 +405,13 @@ module.exports = class ConsumerGroup {
     this.notifiedRevision = null
     this.maxPrefetchBatches = maxPrefetchBatches
 
+    /** Gates every coordinator request while a classic cooperative round joins (`JoinWindow`). */
+    this.joinWindow = new JoinWindow({
+      drainTimeout: requestTimeout,
+      flush: () => this.flushHeldCommits(),
+    })
     /** The one pending coordinator lookup of this membership, shared by its protocol and commits. */
-    this.coordinatorLookup = new CoordinatorLookup({ cluster, groupId })
+    this.coordinatorLookup = new CoordinatorLookup({ cluster, groupId, gate: this.joinWindow })
 
     const membershipOptions = {
       ownership: this.ownership,
@@ -559,9 +564,6 @@ module.exports = class ConsumerGroup {
      * so the report is made once per pending period rather than once per fetch round.
      */
     this.staleAssignmentPending = false
-
-    /** Holds commits while a classic cooperative round joins and syncs (`JoinWindow`). */
-    this.joinWindow = new JoinWindow()
   }
 
   /**
@@ -1597,7 +1599,6 @@ module.exports = class ConsumerGroup {
             this.lastSoughtAt > since || this.lastAcquiredAt > since || this.hasSeekGates(),
           isStaleSince: (topic, partition, since) => this.isStaleSince(topic, partition, since),
           isGated: (topic, partition) => this.hasSeekGates() && this.isSeekGated(topic, partition),
-          inJoinWindow: (preparation) => this.isDeferredByWindow(preparation),
         },
         isRebalancePending: () => Boolean(this.rebalanceCoordinator?.verdict),
         markPolled: () => this.rebalanceCoordinator?.pollTimer.poll(),
@@ -2839,39 +2840,37 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Commits through the offset manager when the interval or threshold is due, behind the join
-   * window (`holdCommit`).
+   * Commits through the offset manager when the interval or threshold is due, through the join
+   * window (`commitThroughWindow`).
    * @param {HeldCommitOptions & { guard?: () => Error|null }} [options] forwarded to the offset
    *   manager
    * @returns {Promise<void>}
    */
-  async commitOffsetsIfNecessary(options) {
-    if (
-      this.joinWindow?.active &&
-      (await this.holdCommit(options ?? {}, () => this.offsetManager?.commitDue() === true))
-    ) {
-      return
-    }
-    await this.offsetManager.commitOffsetsIfNecessary(options)
+  async commitOffsetsIfNecessary(options = {}) {
+    await this.commitThroughWindow(options, (sent) =>
+      this.offsetManager.commitOffsetsIfNecessary(sent)
+    )
   }
 
   /**
-   * Commits through the offset manager, behind the join window (`holdCommit`).
+   * Commits through the offset manager, through the join window (`commitThroughWindow`).
    * @param {import("../../types").Offsets} [offsets]
    * @param {HeldCommitOptions & { partitions?: import('./groupProtocol/interface').TopicPartitions[]|null, guard?: () => Error|null }} [options]
    *   forwarded verbatim to the offset manager, which owns what each flag means
    * @returns {Promise<void>}
    */
-  async commitOffsets(offsets, options) {
-    if (this.joinWindow?.active && (await this.holdCommit(options ?? {}))) return
-    await this.offsetManager.commitOffsets(offsets, options)
+  async commitOffsets(offsets, options = {}) {
+    await this.commitThroughWindow(options, (sent) =>
+      this.offsetManager.commitOffsets(offsets, sent)
+    )
   }
 
   /**
    * @typedef {object} HeldCommitOptions
-   * @property {boolean} [auto] an automatic commit: skipped inside the join window
-   * @property {boolean} [withinRound] made by the round itself (a rebalance callback), which the
-   *   window must not hold
+   * @property {boolean} [auto] an automatic commit: the join window refuses it unsent and owes one
+   *   flush for it
+   * @property {import('./joinWindow').RequestOrigin} [origin] `round` for a rebalance callback's
+   *   commit, which runs inside the round, so the window admits it
    * @property {import('./joinWindow').HeldRefusal} [refuseHeld] checked when a round the commit
    *   waits for revokes partitions
    * @property {import('./joinWindow').Adoption} [onRenewed] moves the commit to the ownership the
@@ -2879,28 +2878,23 @@ module.exports = class ConsumerGroup {
    */
 
   /**
-   * The join window's gate, in front of every classic commit of this group (`JoinWindow`). Outside
-   * a window it does nothing. Inside one, an automatic commit is skipped and owes the window's one
-   * flush when `due` says it would have sent anything; any other commit waits until the round
+   * Sends a classic commit of this group through the join window (`JoinWindow`). An automatic
+   * commit and a rebalance callback's go as they are: the window refuses an automatic one unsent
+   * and owes its one flush. Any other is the application's (`user`): it waits until the round
    * knows its assignment (`releaseHeldCommits`), and through every window that opens meanwhile,
    * then is sent under the generation the round joined. A round that ends first rejects it: with
    * the caller's own refusal, a stop, or a `KafkaJSCommitFailedError` (`membership-lost`) carrying
    * the round's failure.
    * @private
    * @param {HeldCommitOptions & { guard?: () => Error|null }} options
-   * @param {() => boolean} [due] whether an automatic commit would send now
-   * @returns {Promise<boolean>} true when the commit was skipped
-   * @throws {Error} the refusal of a held commit
+   * @param {(options: object) => Promise<void>} commit sends with the options given
+   * @returns {Promise<void>}
+   * @throws {Error} the commit's failure, or the refusal of a held one
    */
-  async holdCommit(options, due = () => true) {
+  async commitThroughWindow(options, commit) {
     const window = this.joinWindow
-    if (!window?.active || options.withinRound) return false
-    if (options.auto) {
-      if (due()) window.skip(() => this.flushHeldCommits())
-      return true
-    }
-    while (window.holding) {
-      const end = await window.wait(options.refuseHeld)
+    if (!window || options.auto || options.origin === 'round') return commit(options)
+    const send = (end) => {
       if (!end.applied) {
         throw (
           options.guard?.() ||
@@ -2911,50 +2905,41 @@ module.exports = class ConsumerGroup {
           })
         )
       }
+      if (options.onRenewed && window.active) window.adopt(options.onRenewed)
+      return commit({ ...options, origin: 'user' })
     }
-    if (options.onRenewed && window.active) window.adopt(options.onRenewed)
-    return false
+    return window.whenReleased(send, { refuse: options.refuseHeld, fence: options.fence })
   }
 
   /**
-   * Lets the commits the join window holds go, once the round knows its assignment and before it
-   * waits for any handler or calls any listener, which may themselves wait for such a commit. The
-   * offset manager takes the joined generation first, as the pre-release commit does; a held commit
-   * that names a revoked partition is rejected instead (`JoinWindow#revoke`).
+   * Lets the calls the join window holds until the release go, once the round knows its
+   * assignment and before it waits for any handler or calls any listener, which may themselves
+   * wait for such a call. The offset manager takes the joined generation first, as the
+   * pre-release commit does; a held call whose refusal names a revoked partition is rejected
+   * instead (`JoinWindow#release`).
    * @private
    * @param {Array<{ topic: string, partitions: number[] }>} revoked what the round revokes
    * @returns {void}
    */
   releaseHeldCommits(revoked) {
     const window = this.joinWindow
-    if (!window?.active) return
-    window.revoke(revoked)
-    // A `position()` waiting on a revoked partition stops waiting (`positionAfterWindow`).
-    if (window.revoked.size) this.idleWait?.wake()
-    if (!window.holding) return
+    if (window?.phase !== 'open') return
     this.offsetManager?.useMembership({ generationId: this.generationId, memberId: this.memberId })
-    window.release({ applied: true })
+    window.release(revoked)
   }
 
   /**
-   * Whether the join window defers a seek, an offset reset or an offset resolution made under
-   * `preparation`: while a round is open, except for a rebalance callback's own read, which runs
-   * inside the round after its SyncGroup, as its commits do (`withinRound`).
-   * @param {{ withinRound?: boolean }} [preparation]
-   * @returns {boolean}
+   * Opens the join window of a classic cooperative round, other rounds have none, and waits until
+   * the coordinator requests admitted before it settled, so none is written after the JoinGroup.
+   * @param {object} round the round, whose stop and deadline bound the wait
+   * @returns {Promise<void>}
+   * @throws {Error} the round's stop or expiry
    */
-  isDeferredByWindow(preparation) {
-    return Boolean(this.joinWindow?.active) && !preparation?.withinRound
-  }
-
-  /**
-   * Opens the join window of a classic cooperative round; other rounds have none.
-   * @returns {void}
-   */
-  beginJoinWindow() {
-    if (this.kind === 'classic' && this.rebalanceProtocol() === COOPERATIVE) {
-      this.joinWindow?.begin()
-    }
+  async beginJoinWindow(round) {
+    const window = this.joinWindow
+    if (!window || this.kind !== 'classic' || this.rebalanceProtocol() !== COOPERATIVE) return
+    window.begin()
+    await round.wait(() => window.drain())
   }
 
   /**
@@ -3064,7 +3049,10 @@ module.exports = class ConsumerGroup {
         if (!current()) return
         const commit = () => {
           if (!current()) return
-          return manager.commitOffsets({}, { partitions, guard: refusal, fence: operation })
+          return manager.commitOffsets(
+            {},
+            { partitions, guard: refusal, fence: operation, origin: 'round' }
+          )
         }
         if (scope) await scope.wait(commit)
         else await commit()
@@ -4674,9 +4662,9 @@ module.exports = class ConsumerGroup {
    * while a seek of the partition is queued or in flight (`isSeekGated`) and its cell's
    * reservation is held, the read waits for the release with no timer (`awaitWhile`), so
    * it never returns the position a seek in flight is replacing; a seek, reset or resolution a
-   * join window defers (`isDeferredByWindow`) is waited for the same way until the window closes.
-   * A rebalance callback runs inside the round, which waits for it, so the window does not defer
-   * its read: its seek, deferred reset (`applyDeferredReset`) and resolution are applied at once,
+   * join window refuses (`isRefusedByWindow`) is waited for until the window ends
+   * (`positionAfterWindow`). A rebalance callback runs inside the round, which waits for it, so the
+   * window admits its read: its seek, deferred reset (`applyDeferredReset`) and resolution are applied at once,
    * after the round's SyncGroup, as its commits are; a halt is reported only once no
    * seek gates the partition, so a queued seek that repairs it is waited for. A read from a
    * callback carries that invocation's guard and fence through seek, resolution and the answer,
@@ -4723,7 +4711,7 @@ module.exports = class ConsumerGroup {
             ownershipToken: token,
             assignmentEpoch: epoch,
             guard: refusal,
-            withinRound: Boolean(invocation),
+            origin: invocation ? 'round' : 'loop',
           })
         : undefined
     const check = () => {
@@ -4743,7 +4731,7 @@ module.exports = class ConsumerGroup {
             preparation?.fence,
             check
           )
-        } else if (this.isDeferredByWindow(preparation)) {
+        } else if (this.isRefusedByWindow(preparation)) {
           return this.positionAfterWindow(entry, { operation, invocation })
         } else if (!(await this.applyDeferredReset(topic, partition, manager, preparation))) pass++
         continue
@@ -4755,8 +4743,8 @@ module.exports = class ConsumerGroup {
         manager.resolvedOffsetAt(topic, partition) ?? manager.heldOffsetAt(topic, partition)
       )
       if (/^\d+$/.test(offset)) return offset
-      // The window defers the resolution of a cleared cell.
-      if (this.isDeferredByWindow(preparation)) {
+      // The window refuses the resolution of a cleared cell.
+      if (this.isRefusedByWindow(preparation)) {
         return this.positionAfterWindow(entry, { operation, invocation })
       }
     }
@@ -4764,9 +4752,22 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Waits for the join window that defers a read's seek, reset or resolution to close, then reads
-   * again: the round renews the ownership the first read captured. A partition the round revokes is
-   * refused at once instead: the round may be waiting for this very handler before it can close.
+   * Whether the join window refuses the coordinator requests of work made under `preparation`: a
+   * seek's or reset's commit, an offset resolution. Only a rebalance callback's (origin `round`)
+   * goes while a round is open.
+   * @private
+   * @param {{ origin?: import('./joinWindow').RequestOrigin }} [preparation]
+   * @returns {boolean}
+   */
+  isRefusedByWindow(preparation) {
+    return this.joinWindow?.admits(preparation?.origin ?? 'loop') === false
+  }
+
+  /**
+   * Waits for the end of the join window that refuses a read's seek, reset or resolution, then
+   * reads again: the round renews the ownership the first read captured. A partition the round
+   * revokes is refused at once instead (`JoinWindow#wait`): the round may be waiting for this very
+   * handler before it can end.
    * @private
    * @param {{topic: string, partition: number}} entry
    * @param {{ operation?: import('./groupProtocol/interface').ConsumerOperation, invocation?: object|null }} context
@@ -4774,18 +4775,16 @@ module.exports = class ConsumerGroup {
    */
   async positionAfterWindow(entry, { operation, invocation }) {
     const key = `${entry.topic}|${entry.partition}`
-    const window = this.joinWindow
-    const live = () => {
-      if (operation?.guard()) throw operation.guard()
-      if (this.isStopping()) throw consumerStoppingError()
-      if (window.active && window.revoked.has(key)) throw consumerStoppingError()
-    }
-    await this.awaitWhile(() => Boolean(this.joinWindow?.active), operation, live)
+    await this.joinWindow.wait({
+      until: 'end',
+      refuse: (revoked) => (revoked.has(key) ? consumerStoppingError() : null),
+      fence: operation,
+    })
     return this.position(entry, { operation, invocation })
   }
 
   /**
-   * Applies, for a rebalance callback's read (`withinRound`), the out-of-range reset the join window
+   * Applies, for a rebalance callback's read (origin `round`), the out-of-range reset the join window
    * deferred for a partition, so the callback reads the reset position: the round it runs inside
    * waits for it, so it cannot wait for the window. A partition the round revokes drops its
    * deferred reset instead, as the revoke does; its next owner resets it.
@@ -4800,7 +4799,7 @@ module.exports = class ConsumerGroup {
   async applyDeferredReset(topic, partition, manager, preparation) {
     const window = this.joinWindow
     const key = `${topic}|${partition}`
-    if (!preparation?.withinRound || !window?.resets.has(key)) return false
+    if (preparation?.origin !== 'round' || !window?.resets.has(key)) return false
     if (!window.revoked.has(key)) {
       await manager.setDefaultOffset({ topic, partition }, preparation)
       preparation.check()
@@ -4864,10 +4863,10 @@ module.exports = class ConsumerGroup {
    * the partition keeps its cursor, committed cache, pending sentinel and halt, nothing is looked
    * up because of it, one WARN is logged and the error reaches the caller (`position()`, or the
    * fetch loop's error policy). The application seeks again if it still wants the position. While a
-   * join window is open (`isDeferredByWindow`) no seek is popped under auto-commit, and one whose
-   * commit a window opening refused before its write (`JoinWindowDeferral`) is queued again, so its
-   * partition stays gated and the seek is applied after the round; a seek without auto-commit
-   * writes nothing and is applied at once. A
+   * join window refuses the seek's commit (`isRefusedByWindow`) no seek is popped under
+   * auto-commit, so its partition stays gated and the seek is applied after the round; the pop
+   * reaches the window's gate in the same step, and a window that opens after it waits for the
+   * commit (`JoinWindow#drain`). A seek without auto-commit writes nothing and is applied at once. A
    * popped seek that is no longer current (`isCurrentSeek`) is refused before its write and
    * settles nothing; one popped with no acquisition to compare (a partition assigned without one)
    * is never refused for it. Its identity is captured in the step that pops it, before any
@@ -4899,9 +4898,9 @@ module.exports = class ConsumerGroup {
       for (const partition of partitions) {
         preparation?.check()
         if (!this.hasSeekOffset({ topic, partition })) continue
-        // A seek that commits is applied once the join window has closed; the queued seek keeps its
+        // A seek that commits is applied once the join window has ended; the queued seek keeps its
         // partition gated. Without auto-commit it writes nothing, so it is applied at once.
-        if (manager.autoCommit && this.isDeferredByWindow(preparation)) continue
+        if (manager.autoCommit && this.isRefusedByWindow(preparation)) continue
         const key = `${topic}|${partition}`
         const acquired = this.acquired.get(key)
         const admitted = acquired?.soughtAt
@@ -4942,19 +4941,6 @@ module.exports = class ConsumerGroup {
           failure = { error }
         } finally {
           attempt.release()
-        }
-        if (failure?.error instanceof JoinWindowDeferral) {
-          // A join window opened before its commit was written: queued again, unless a newer seek
-          // took its place or the partition changed hands meanwhile.
-          if (
-            !this.seekOffset.has(topic, partition) &&
-            (acquired === undefined || this.isCurrentSeek(key, acquired, admitted))
-          ) {
-            this.seekOffset.set(topic, partition, seekEntry.offset)
-            // A window that has already closed woke the fetchers before this seek was back.
-            if (!this.joinWindow?.active) this.idleWait.wake()
-          }
-          continue
         }
         if (failure) {
           if (attempt.accepted !== true) this.warnFailedSeek(seekEntry, failure.error)

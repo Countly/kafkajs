@@ -236,19 +236,15 @@ module.exports = class OffsetManager {
    *                                of their own for each request.
    * @param {{clock: () => number, changedSince: (since: number) => boolean,
    *   isStaleSince: (topic: string, partition: number|string, since: number) => boolean,
-   *   isGated: (topic: string, partition: number|string) => boolean,
-   *   inJoinWindow?: (preparation?: {withinRound?: boolean}) => boolean}}
+   *   isGated: (topic: string, partition: number|string) => boolean}}
    *   [options.seeks] the consumer group's seek state: the clock a default selection is stamped
    *                                with, whether anything was sought or acquired since a clock
    *                                (constant time), and the one per-cell authority check
    *                                (`isStaleSince`): a cell sought or acquired again after it is
    *                                left out of the selection and of the request at its write;
-   *                                whether a seek gates a cell (`isGated`), which ordinary
-   *                                resolution then leaves alone; and whether a join window is
-   *                                open for a caller (`inJoinWindow`), which defers a seek's or
-   *                                reset's commit and every offset resolution
-   *                                (`joinWindowRefusal`). Absent in isolated managers, which never
-   *                                check.
+   *                                and whether a seek gates a cell (`isGated`), which ordinary
+   *                                resolution then leaves alone. Absent in isolated managers,
+   *                                which never check.
    * @param {import('../../../types').Logger} [options.logger] where this manager reports a stale
    *                                member epoch and why an offset fetch is re-sent. Optional and
    *                                silent by default: the consumer group is the only production
@@ -446,8 +442,9 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} payload the `Broker#offsetCommit` payload
    * @param {{guard?: Function, fence?: import('../../producer/generation'), since?: number,
-   *   attempt?: CommitAttempt, onAccepted?: Function, onWrite?: () => void}} [options] an
-   *   immutable caller identity, checked through
+   *   attempt?: CommitAttempt, onAccepted?: Function, onWrite?: () => void,
+   *   origin?: import('../joinWindow').RequestOrigin}} [options] the origin the join window admits
+   *   the request as (`CoordinatorLookup#send`); an immutable caller identity, checked through
    *   transmission and settlement; the terminal fence that binds the coordinator discovery and
    *   the metadata refresh a refused topic id starts; for a default selection, the seek clock it
    *   was selected at, so a cell no longer authorized refuses the request before it is written
@@ -471,7 +468,7 @@ module.exports = class OffsetManager {
    */
   async sendOffsetCommit(
     payload,
-    { guard = null, callerGuard = guard, fence, since, attempt, onAccepted, onWrite } = {}
+    { guard = null, callerGuard = guard, fence, since, attempt, onAccepted, onWrite, origin } = {}
   ) {
     const token = this.ownership?.token()
     const { revision } = this.membership()
@@ -525,7 +522,7 @@ module.exports = class OffsetManager {
         },
         // Once written, the answer is read even after the fence closed: an ownership loss it
         // carries is learned and, with `onAccepted`, its accepted cells are recorded.
-        { fence, guard: check, observesReply: true }
+        { fence, guard: check, observesReply: true, origin }
       )
       onWrite?.()
       beforeWrite = false
@@ -627,12 +624,14 @@ module.exports = class OffsetManager {
    * @private
    * @template T
    * @param {(coordinator: import("../../../types").Broker, binding: object) => Promise<T>} work
-   * @param {{ fence?: object, guard?: () => Error|null, observesReply?: boolean }} [options]
+   * @param {{ fence?: object, guard?: () => Error|null, observesReply?: boolean,
+   *   origin?: import('../joinWindow').RequestOrigin }} [options]
    *   `observesReply`: the work records its reply even after `fence` closed, so the caller waits
-   *   for it and the connection's close waits for it as for any awaited call
+   *   for it and the connection's close waits for it as for any awaited call; `origin`: what the
+   *   membership's join window admits the request as
    * @returns {Promise<T>}
    */
-  async sendWithCoordinatorLease(work, { fence, guard, observesReply = false } = {}) {
+  async sendWithCoordinatorLease(work, { fence, guard, observesReply = false, origin } = {}) {
     const observing = observesReply ? { observesReply } : null
     if (this.coordinatorLookup) {
       let usedBinding = null
@@ -642,7 +641,7 @@ module.exports = class OffsetManager {
             usedBinding = binding
             return await work(broker, binding)
           },
-          { fence, guard, ...observing }
+          { fence, guard, ...observing, origin }
         )
       } catch (error) {
         if (!guard?.() && losesCoordinator(error)) {
@@ -1010,7 +1009,7 @@ module.exports = class OffsetManager {
         try {
           await this.sendOffsetCommit(payload, {
             guard,
-            attempt: { refusal: () => this.joinWindowRefusal(preparation) },
+            origin: preparation?.origin ?? 'loop',
             ...(preparation && { fence: preparation.fence }),
           })
         } catch (error) {
@@ -1054,18 +1053,6 @@ module.exports = class OffsetManager {
   refuse(preparation) {
     const refusal = preparation?.guard()
     if (refusal) throw refusal
-  }
-
-  /**
-   * The pre-write refusal of a seek's or reset's commit while a join window is open, so a seek or
-   * reset that began before the window opened is not written behind the round's JoinGroup or
-   * SyncGroup under the generation the round replaces; its caller defers it.
-   * @private
-   * @param {{ withinRound?: boolean }} [preparation] the caller; a rebalance callback's is let through
-   * @returns {JoinWindowDeferral|null}
-   */
-  joinWindowRefusal(preparation) {
-    return this.seeks?.inJoinWindow?.(preparation) ? new JoinWindowDeferral() : null
   }
 
   /**
@@ -1214,10 +1201,8 @@ module.exports = class OffsetManager {
         },
         {
           guard,
-          attempt: {
-            refusal: () => this.joinWindowRefusal(preparation) || attempt.refusal?.() || null,
-            release: () => attempt.release?.(),
-          },
+          attempt,
+          origin: preparation?.origin ?? 'loop',
           ...(preparation && { fence: preparation.fence }),
           onAccepted: (cells) => {
             if (!cells.some((cell) => cell.topic === topic)) return
@@ -1361,7 +1346,7 @@ module.exports = class OffsetManager {
           },
           {
             guard,
-            attempt: { refusal: () => this.joinWindowRefusal(preparation) },
+            origin: preparation?.origin ?? 'loop',
             onWrite: () => {
               written = true
             },
@@ -1577,7 +1562,11 @@ module.exports = class OffsetManager {
    *   deliberate one. A stale member epoch is logged and swallowed for it, because the next
    *   interval carries whatever epoch the heartbeats have installed by then; every other caller
    *   sees the error.
+   * @param {import('../joinWindow').RequestOrigin} [options.origin] what the join window admits
+   *   the commit as: `auto` for an automatic one, `user` otherwise, unless given
    * @returns {Promise<void>}
+   * @throws {Error} the commit's failure, or `JoinWindowDeferral`, unwritten, when the join window
+   *   does not admit it
    */
   async commitOffsets(offsets = {}, options = {}) {
     if (this.groupId === undefined) return
@@ -1603,15 +1592,24 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} offsets the selected offsets
    * @param {{partitions?: object[], auto?: boolean, guard: Function, fence?: object,
-   *   token?: number}} options the immutable guard and the caller's optional terminal fence,
-   *   retained through recovery so a replaced caller publishes no coordinator to either the
-   *   manager or membership; the membership identity the commit began under
+   *   token?: number, origin?: import('../joinWindow').RequestOrigin}} options the immutable guard
+   *   and the caller's optional terminal fence, retained through recovery so a replaced caller
+   *   publishes no coordinator to either the manager or membership; the membership identity the
+   *   commit began under; what the join window admits the commit as (`auto` or `user` by default)
    * @returns {Promise<void>} automatic refusals resolve without publishing
    * @throws {Error} explicit refusals or the original broker error
    */
   async commitWithOwnership(
     offsets,
-    { partitions = null, auto = false, guard, callerGuard, fence, token } = {}
+    {
+      partitions = null,
+      auto = false,
+      guard,
+      callerGuard,
+      fence,
+      token,
+      origin = auto ? 'auto' : 'user',
+    } = {}
   ) {
     const refusal = this.ownership?.refusal(this.ownership.token()) || guard?.()
     if (refusal) {
@@ -1641,11 +1639,20 @@ module.exports = class OffsetManager {
     }
 
     try {
-      await this.sendAndRecordCommit(payload, topics, { guard, callerGuard, fence, since, token })
+      await this.sendAndRecordCommit(payload, topics, {
+        guard,
+        callerGuard,
+        fence,
+        since,
+        token,
+        origin,
+      })
       const refusal = guard?.()
       if (refusal) throw refusal
       this.lastCommit = performance.now()
     } catch (e) {
+      // The join window refused it unsent and owes one flush for it.
+      if (e instanceof JoinWindowDeferral && origin === 'auto') return
       if (e instanceof KafkaJSCommitFailedError) {
         if (auto) {
           this.logger.debug('Skipping a commit without membership ownership')
@@ -1882,10 +1889,11 @@ module.exports = class OffsetManager {
    * A cell whose answer was dropped keeps its invalid offset and is resolved again, at once by the
    * caller (`ConsumerGroup#seekOffsets`) and at the latest by the next fetch round.
    *
-   * While a join window is open (`inJoinWindow`) nothing is resolved and no OffsetFetch is sent,
-   * whatever cleared the cell, so none waits behind the round on the coordinator connection. An
-   * unresolved cell is left out of Fetch meanwhile, and the window's end wakes the fetchers that
-   * resolve it. A rebalance callback's read is let through: it runs after the round's SyncGroup.
+   * While a join window is open the coordinator refuses the OffsetFetch unsent
+   * (`JoinWindowDeferral`) and nothing is resolved, whatever cleared the cell, so none waits behind
+   * the round. An unresolved cell is left out of Fetch meanwhile, and the window's end wakes the
+   * fetchers that resolve it. A rebalance callback's read (origin `round`) is let through: it runs
+   * after the round's SyncGroup.
    *
    * Unresolved cells go through `ResetResolver`, which applies each topic's reset policy. A cell
    * the none policy refuses gets no position and no ListOffsets request: its refusal, carrying the
@@ -1904,7 +1912,6 @@ module.exports = class OffsetManager {
    */
   async resolveOffsets(preparation) {
     this.refuse(preparation)
-    if (this.joinWindowRefusal(preparation)) return true
     const invalidOffset = (topic) => (partition) => {
       return (
         !this.resetRefusals.get(topic)?.has(partition) &&
@@ -2494,8 +2501,6 @@ module.exports = class OffsetManager {
         return await this.sendWithCoordinatorLease(
           async (coordinator) => {
             this.refuse(preparation)
-            const deferral = this.joinWindowRefusal(preparation)
-            if (deferral) throw deferral
             return await coordinator.offsetFetch({
               groupId: this.groupId,
               topics: this.withTopicIds(topics),
@@ -2504,7 +2509,11 @@ module.exports = class OffsetManager {
               ...(preparation && { guard: preparation.guard }),
             })
           },
-          { fence: preparation?.fence, guard: preparation?.guard }
+          {
+            fence: preparation?.fence,
+            guard: preparation?.guard,
+            origin: preparation?.origin ?? 'loop',
+          }
         )
       } catch (e) {
         this.refuse(preparation)

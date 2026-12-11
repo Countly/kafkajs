@@ -153,15 +153,19 @@ class CoordinatorLookup {
   #abandoned = 0
   #cluster
   #groupId
+  /** @type {import('./joinWindow')|null} */
+  #gate
 
   /**
    * @param {object} options
    * @param {import('../../types').Cluster} options.cluster
    * @param {string} options.groupId
+   * @param {import('./joinWindow')|null} [options.gate] admits each `send` by its origin
    */
-  constructor({ cluster, groupId }) {
+  constructor({ cluster, groupId, gate = null }) {
     this.#cluster = cluster
     this.#groupId = groupId
+    this.#gate = gate
   }
 
   /** @returns {boolean} whether this membership owner has been terminally released */
@@ -278,9 +282,11 @@ class CoordinatorLookup {
    *   fence waits until it settles
    * @param {boolean} [options.observesReply=false] the work reads its reply even after its fence
    *   closed (an `ON_DECODED` observer), so the caller waits for it as without a fence
+   * @param {import('./joinWindow').RequestOrigin} [options.origin='loop'] what the gate admits it as
    * @returns {Promise<T>}
-   * @throws {Error} the work's failure, the caller's refusal, the stop's error for a heartbeat the
-   *   stop refused or gave up on, or a `KafkaJSConnectionError` for another call it gave up on
+   * @throws {Error} the work's failure, the caller's refusal, the gate's `JoinWindowDeferral`, the
+   *   stop's error for a heartbeat the stop refused or gave up on, or a `KafkaJSConnectionError` for
+   *   another call it gave up on
    */
   async send(
     work,
@@ -293,6 +299,7 @@ class CoordinatorLookup {
       signal,
       untilStop = false,
       observesReply = false,
+      origin = 'loop',
     } = {}
   ) {
     /** @type {StopBound} */
@@ -307,9 +314,11 @@ class CoordinatorLookup {
     const waiter = eitherFence(call.fence, adapted.fence)
     const composedGuard = composeGuards(adapted.guard, guard)
     let admitted = false
+    let leave = null
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
+      leave = this.#gate?.admit(origin) ?? null
       const lease = this.ensureLease()
       this.#inFlight += 1
       admitted = true
@@ -329,6 +338,7 @@ class CoordinatorLookup {
       this.#calls.delete(call)
       waiter.unlink()
       adapted.cleanup()
+      leave?.()
       if (admitted && !call.abandoned) this.#finishInFlight()
     }
   }

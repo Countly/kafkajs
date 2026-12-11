@@ -387,8 +387,10 @@ module.exports = class RebalanceCoordinator {
         }
 
         const roundStartedAt = Date.now()
-        // No commit is sent from here until the assignment is applied (`JoinWindow`).
-        group.beginJoinWindow?.()
+        // From here only the round's own requests go to the coordinator until it knows its
+        // assignment, and no loop request until it applied it; the JoinGroup waits for the
+        // requests already admitted (`JoinWindow`).
+        await group.beginJoinWindow?.(round)
         let result = await this.withRecovery(round, recovery, () =>
           this.consumerGroup.joinAndSync(round)
         )
