@@ -8,7 +8,6 @@ const {
   PendingSampler,
   NativeJournal,
   dataBytes,
-  engineFlags,
   flagsProblem,
   readProcStatus,
   selectPeakSource,
@@ -509,21 +508,14 @@ describe('ProcessMemory', () => {
       '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
-      ...engineFlags(),
+      '--single-threaded',
     ])
-  })
-
-  test('turns off the V8 page pool from V8 14 and runs older engines single-threaded', () => {
-    expect(engineFlags('12.4.254.21-node.57')).toEqual(['--single-threaded'])
-    expect(engineFlags('13.6.233.17-node.63')).toEqual(['--single-threaded'])
-    expect(engineFlags('14.0.365.4')).toEqual(['--no-memory-pool'])
-    expect(engineFlags('14.6.202.34-node.40')).toEqual(['--no-memory-pool'])
-    expect(MEMORY_FLAGS.slice(6)).toEqual(engineFlags(process.versions.v8))
   })
 
   test('takes no settled reading in a process without exactly the flags it requires', async () => {
     for (const execArgv of [
-      [...MEMORY_FLAGS, '--single-threaded'],
+      MEMORY_FLAGS.filter((flag) => flag !== '--single-threaded'),
+      [...MEMORY_FLAGS, '--no-memory-pool'],
       [...MEMORY_FLAGS, '--inspect'],
       [...MEMORY_FLAGS].reverse(),
       [],

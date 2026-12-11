@@ -1970,7 +1970,7 @@ describe('resource artifact validation', () => {
   })
 
   describe('memory child flags', () => {
-    test.each(['--min-semi-space-size=1', '--max-semi-space-size=1'])(
+    test.each(['--min-semi-space-size=1', '--max-semi-space-size=1', '--single-threaded'])(
       'rejects a child missing %s',
       (flag) => {
         const result = judged('public', (r) => {
@@ -1988,14 +1988,7 @@ describe('resource artifact validation', () => {
         'conflicting extra semi-space flags',
         (argv) => [...argv, '--min-semi-space-size=16', '--max-semi-space-size=16'],
       ],
-      ['an extra engine flag', (argv) => [...argv, '--single-threaded']],
-      [
-        "the other engine's flag",
-        (argv) => [
-          ...argv.slice(0, 6),
-          argv[6] === '--single-threaded' ? '--no-memory-pool' : '--single-threaded',
-        ],
-      ],
+      ['an extra engine flag', (argv) => [...argv, '--no-memory-pool']],
       ['reordered flags', (argv) => [...argv].reverse()],
       ['a flag string instead of an array', (argv) => argv.join(' ')],
     ])('rejects %s', (_name, change) => {

@@ -4,7 +4,7 @@ const v8 = require('node:v8')
 const churn = require('../telemetryChurn')
 const controls = require('../journalControls')
 const { TELEMETRY, TelemetryResourceVerdict } = require('../soak')
-const { MEMORY_FLAGS, engineFlags } = require('../../../testHelpers/processMemory')
+const { MEMORY_FLAGS } = require('../../../testHelpers/processMemory')
 const { ReferenceWork, ReferenceShareLedger } = require('./fixtures/journalReference')
 const { NativeJournal, PendingSampler } = require('../../../testHelpers/processMemory')
 const { HandlerJournal, journalState } = require('../../../testHelpers/fixedJournal')
@@ -928,7 +928,7 @@ describe('telemetry journal calibration children', () => {
       '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
-      ...engineFlags(),
+      '--single-threaded',
     ])
     for (const { flags } of arms) expect(flags).toEqual(MEMORY_FLAGS)
     expect(arms.map((row) => row.rest)).toEqual([
