@@ -33,8 +33,8 @@ describe('Consumer > an escaping commit error from a generation the member has l
   })
 
   /**
-   * Holds a commit sent while a rejoin is pending, answers the rejoin with generation 2 and then
-   * the commit with ILLEGAL_GENERATION.
+   * Holds a commit, runs a rejoin to generation 2 while it is outstanding and then answers the
+   * commit with ILLEGAL_GENERATION.
    * @param {{ rejoin: boolean, escape?: boolean }} options `rejoin` false leaves the member at its
    *   generation: no rejoin runs; `escape` false has the handler catch the commit's error
    * @returns {Promise<{ lost: number, joins: number, deliveries: number, fetchOffsets: string[] }>}
@@ -71,20 +71,18 @@ describe('Consumer > an escaping commit error from a generation the member has l
     await until(() => requests('Fetch').length > 0, 'the first fetch')
 
     const commitGate = cluster.schedule.hold({ api: 'OffsetCommit' })
+    release()
+    await commitGate.arrived()
     if (rejoin) {
+      // The commit is sent before the rejoin: inside a round's join window it would wait for it.
       const join = cluster.schedule.hold({ api: 'JoinGroup' })
       cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: REBALANCE_IN_PROGRESS })
       const { fields } = await join.arrived()
-      release()
-      await commitGate.arrived()
       join.release({ ...cluster.answerers.get('JoinGroup')(fields), generationId: 2 })
       await until(
         () => requests('SyncGroup').length >= 2 && requests('SyncGroup')[1].answeredOrder != null,
         'the second sync'
       )
-    } else {
-      release()
-      await commitGate.arrived()
     }
     commitGate.release({
       topics: [{ topic: TOPIC, partitions: [{ partition: 0, errorCode: ILLEGAL_GENERATION }] }],

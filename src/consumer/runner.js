@@ -52,6 +52,8 @@ const { COOPERATIVE, ConsumerOperation, isCallDeadline } = require('./groupProto
 
 /** A coordinator that is not, or no longer, the group's (Kafka error code 16). */
 const NOT_COORDINATOR = 16
+const ILLEGAL_GENERATION = 22
+const REBALANCE_IN_PROGRESS = 27
 
 const isSameOffset = (offsetA, offsetB) => Long.fromValue(offsetA).equals(Long.fromValue(offsetB))
 
@@ -1489,6 +1491,9 @@ module.exports = class Runner extends EventEmitter {
     if (this.retirement) throw this.retirement
     // Stop ends ordinary heartbeats; eligible commits retain their own coordinator lookup.
     if (!this.running) return
+    // A join window's JoinGroup or SyncGroup holds the coordinator connection, which keeps the
+    // membership alive meanwhile; the heartbeat manager's own timer still runs (`JoinWindow`).
+    if (this.consumerGroup.joinWindow?.active) return
 
     try {
       const interval = this.consumerGroup.heartbeatInterval()
@@ -1942,7 +1947,7 @@ module.exports = class Runner extends EventEmitter {
       }
 
       await this.heartbeat()
-      await this.autoCommitOffsetsIfNecessary()
+      await this.autoCommitDelivered(handlerContext.current() ?? null, true)
 
       if (this.consumerGroup.isPaused(topic, partition)) {
         break
@@ -2034,6 +2039,7 @@ module.exports = class Runner extends EventEmitter {
 
           return this.consumerGroup.commitOffsetsIfNecessary({
             guard: () => this.commitRefusal(undefined, batch),
+            refuseHeld: (revoked) => this.heldCommitRefusal(revoked, undefined, batch),
           })
         },
         uncommittedOffsets: () => this.consumerGroup.uncommittedOffsets(),
@@ -2120,7 +2126,10 @@ module.exports = class Runner extends EventEmitter {
     const refusal = guard()
     if (refusal) throw refusal
     if (!checked) {
-      return this.consumerGroup.commitOffsets(offsets, { guard })
+      return this.consumerGroup.commitOffsets(offsets, {
+        guard,
+        refuseHeld: (revoked) => this.heldCommitRefusal(revoked, undefined, batch),
+      })
     }
 
     const topics = checked
@@ -2142,7 +2151,37 @@ module.exports = class Runner extends EventEmitter {
       return
     }
 
-    return this.consumerGroup.commitOffsets({ ...offsets, topics }, { guard })
+    return this.consumerGroup.commitOffsets(
+      { ...offsets, topics },
+      { guard, refuseHeld: (revoked) => this.heldCommitRefusal(revoked, topics, batch) }
+    )
+  }
+
+  /**
+   * The refusal of a commit the join window holds (`JoinWindow`), checked when the round reveals
+   * what it revokes: the commit names a revoked partition, or runs for a batch of one. It is the
+   * stale-assignment refusal a commit that outlived its assignment gets.
+   * @param {Set<string>} revoked the `topic|partition` keys the round revokes
+   * @param {Array<{ topic: string, partitions: Array<{ partition: number|string }> }>} [topics]
+   *   the partitions the commit names
+   * @param {object|null} [batch] the calling handler's batch
+   * @param {number} [token] the membership the commit began under
+   * @returns {KafkaJSCommitFailedError|null}
+   */
+  heldCommitRefusal(revoked, topics = [], batch = null, token = undefined) {
+    const named = ({ topic, partitions }) =>
+      partitions.some(({ partition }) => revoked.has(`${topic}|${Number(partition)}`))
+    if (!(batch && revoked.has(`${batch.topic}|${batch.partition}`)) && !topics.some(named)) {
+      return null
+    }
+    const ownership = this.consumerGroup.ownership
+    return stampCommitRefusal(
+      new KafkaJSCommitFailedError('The commit outlived its assignment', {
+        reason: 'stale-assignment',
+      }),
+      ownership,
+      token ?? ownership?.token()
+    )
   }
 
   /**
@@ -2539,7 +2578,7 @@ module.exports = class Runner extends EventEmitter {
 
         const lastOffset = batch.lastOffset()
         this.resolveBatchOffset(batch, lastOffset, batch.leaderEpochAt(lastOffset))
-        await this.autoCommitOffsetsIfNecessary(null)
+        await this.autoCommitDelivered(null, true)
 
         this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
           ...payload,
@@ -2614,14 +2653,11 @@ module.exports = class Runner extends EventEmitter {
         return
       }
 
-      if (
+      await this.autoCommitDelivered(
+        batch,
         this.consumerGroup.offsetManager?.autoCommitInterval != null ||
-        this.consumerGroup.offsetManager?.autoCommitThreshold != null
-      ) {
-        await this.autoCommitOffsetsIfNecessary(batch)
-      } else {
-        await this.autoCommitOffsets(batch)
-      }
+          this.consumerGroup.offsetManager?.autoCommitThreshold != null
+      )
       this.outages.commit.end()
       await this.heartbeat()
     }
@@ -2977,7 +3013,44 @@ module.exports = class Runner extends EventEmitter {
   autoCommitOffsetsIfNecessary(batch = handlerContext.current() ?? null) {
     if (this.autoCommit && !this.commitRefusal(undefined, batch)) {
       return this.consumerGroup.commitOffsetsIfNecessary({
+        auto: true,
         guard: () => this.commitRefusal(undefined, batch),
+      })
+    }
+  }
+
+  /**
+   * The automatic commit after delivered records: per batch, or by interval or threshold.
+   *
+   * Under classic cooperative rebalancing a commit answered ILLEGAL_GENERATION (22) or
+   * REBALANCE_IN_PROGRESS (27) fails alone: its offsets stay resolved, the answer is handed to
+   * the rebalance coordinator as a rejoin request, and the fetchers keep running. Only a lost or
+   * eager verdict stops them, through that request; an answer about a generation already left is
+   * dropped there.
+   * @param {object|null} batch the batch committing, `null` for none
+   * @param {boolean} ifNecessary whether the interval or threshold decides (`autoCommitOffsetsIfNecessary`)
+   * @returns {Promise<void>}
+   * @throws {Error} any other commit failure, as `autoCommitOffsets` raises it
+   */
+  async autoCommitDelivered(batch, ifNecessary) {
+    try {
+      await (ifNecessary ? this.autoCommitOffsetsIfNecessary(batch) : this.autoCommitOffsets(batch))
+    } catch (error) {
+      const group = this.consumerGroup
+      const code = attributedOffsetCommit(error)?.code
+      if (
+        group.kind !== 'classic' ||
+        group.rebalanceProtocol() !== COOPERATIVE ||
+        (code !== ILLEGAL_GENERATION && code !== REBALANCE_IN_PROGRESS)
+      ) {
+        throw error
+      }
+      const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.OFFSET_COMMIT)
+      if (verdict) this.rebalanceCoordinator.requestRejoin(verdict)
+      this.logger.debug('Automatic commit refused by a rebalance; its offsets stay resolved', {
+        groupId: group.groupId,
+        memberId: group.memberId,
+        error: error.message,
       })
     }
   }
@@ -3077,8 +3150,22 @@ module.exports = class Runner extends EventEmitter {
     // A commit from a rebalance callback keeps that invocation's membership, expiry and original
     // acquisition cells through its retries and the sender; it never adopts what is current at
     // transmission.
-    const token = invocation ? invocation.context.membership : ownership?.token()
-    const release = ownership?.retain(token)
+    let token = invocation ? invocation.context.membership : ownership?.token()
+    let release = ownership?.retain(token)
+    // A rebalance callback runs inside the round, so the join window must not hold its commit.
+    // Any other commit the window held moves to the membership the round applied, unless that
+    // round revoked a partition it names (`refuseHeld`) or its own membership was lost.
+    const held = invocation
+      ? { withinRound: true }
+      : {
+          refuseHeld: (revoked) => this.heldCommitRefusal(revoked, offsets.topics, batch, token),
+          onHeld: () => {
+            if (ownership?.refusal(token)?.reason !== 'stale-assignment') return
+            release?.()
+            token = ownership.token()
+            release = ownership.retain(token)
+          },
+        }
     // A close callback commits while the stop runs; its invocation guard still expires it.
     const closing = Boolean(invocation) && this.stopRequested
     const authority = () =>
@@ -3121,6 +3208,7 @@ module.exports = class Runner extends EventEmitter {
         if (refusal) return bail(refusal)
         await this.consumerGroup.commitOffsets(offsets, {
           guard,
+          ...held,
           ...(operation && { fence: operation }),
         })
       } catch (e) {

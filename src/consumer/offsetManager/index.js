@@ -1407,19 +1407,27 @@ module.exports = class OffsetManager {
    *   ownership refusal nor a stale member epoch
    */
   async commitOffsetsIfNecessary(options) {
-    const now = performance.now()
-
-    const timeoutReached =
-      this.autoCommitInterval != null && now >= this.lastCommit + this.autoCommitInterval
-
-    const thresholdReached =
-      this.autoCommitThreshold != null &&
-      this.countResolvedOffsets().gte(Long.fromValue(this.autoCommitThreshold))
-
-    if (timeoutReached || thresholdReached) {
+    if (this.commitDue()) {
       this.resolvedCount = null
       return this.commitOffsets({}, { ...options, auto: true })
     }
+  }
+
+  /**
+   * Whether `commitOffsetsIfNecessary` would commit now: the interval has elapsed or the resolved
+   * offsets reach the threshold.
+   * @returns {boolean}
+   */
+  commitDue() {
+    const timeoutReached =
+      this.autoCommitInterval != null &&
+      performance.now() >= this.lastCommit + this.autoCommitInterval
+
+    return (
+      timeoutReached ||
+      (this.autoCommitThreshold != null &&
+        this.countResolvedOffsets().gte(Long.fromValue(this.autoCommitThreshold)))
+    )
   }
 
   /**

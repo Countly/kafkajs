@@ -16,6 +16,7 @@ const SubscriptionState = require('./subscriptionState')
 const Subscription = require('./subscription')
 const IdleWait = require('./idleWait')
 const LeaderUnionWatch = require('./leaderUnionWatch')
+const JoinWindow = require('./joinWindow')
 const { FetchPreparation, InvocationPreparation, fencedDelay } = require('./fetchPreparation')
 
 /** Stands for an acquisition that ended before a batch prepared under it was stamped. */
@@ -100,7 +101,7 @@ const {
   isFatalTopicError,
   REBALANCE_PATHS,
 } = require('./rebalanceErrorContract')
-const { EAGER } = require('./groupProtocol/interface')
+const { EAGER, COOPERATIVE } = require('./groupProtocol/interface')
 const describeThrown = require('../network/describeThrown')
 const { isConnectionLoss } = require('../network/connectionFailure')
 const dictionary = require('../utils/dictionary')
@@ -557,6 +558,9 @@ module.exports = class ConsumerGroup {
      * so the report is made once per pending period rather than once per fetch round.
      */
     this.staleAssignmentPending = false
+
+    /** Holds commits while a classic cooperative round joins and syncs (`JoinWindow`). */
+    this.joinWindow = new JoinWindow()
   }
 
   /**
@@ -1431,6 +1435,8 @@ module.exports = class ConsumerGroup {
     }
 
     const { added, revoked } = this.groupMembership.diffAssignment(currentMemberAssignment)
+    // Commits held by the join window learn what is revoked before anything waits for its handlers.
+    this.joinWindow?.revoke(revoked)
 
     // Before anything prunes them, and before `updateAssignment` replaces the membership the
     // offset manager commits under.
@@ -2815,19 +2821,118 @@ module.exports = class ConsumerGroup {
     return this.subscriptionState.isPaused(topic, partition)
   }
 
-  async commitOffsetsIfNecessary(options) {
+  /**
+   * Commits through the offset manager when the interval or threshold is due, behind the join
+   * window (`holdCommit`).
+   * @param {HeldCommitOptions & { guard?: () => Error|null }} [options] forwarded to the offset
+   *   manager
+   * @returns {Promise<void>}
+   */
+  async commitOffsetsIfNecessary(options = {}) {
+    if (await this.holdCommit(options, () => this.offsetManager?.commitDue() === true)) return
     await this.offsetManager.commitOffsetsIfNecessary(options)
   }
 
   /**
-   * Commits through the offset manager.
+   * Commits through the offset manager, behind the join window (`holdCommit`).
    * @param {import("../../types").Offsets} [offsets]
-   * @param {{ partitions?: import('./groupProtocol/interface').TopicPartitions[]|null, auto?: boolean, guard?: () => Error|null }} [options]
+   * @param {HeldCommitOptions & { partitions?: import('./groupProtocol/interface').TopicPartitions[]|null, guard?: () => Error|null }} [options]
    *   forwarded verbatim to the offset manager, which owns what each flag means
    * @returns {Promise<void>}
    */
-  async commitOffsets(offsets, options) {
+  async commitOffsets(offsets, options = {}) {
+    if (await this.holdCommit(options)) return
     await this.offsetManager.commitOffsets(offsets, options)
+  }
+
+  /**
+   * @typedef {object} HeldCommitOptions
+   * @property {boolean} [auto] an automatic commit: skipped inside the join window
+   * @property {boolean} [withinRound] made by the round itself (a rebalance callback), which the
+   *   window must not hold
+   * @property {import('./joinWindow').HeldRefusal} [refuseHeld] checked when a round the commit
+   *   waits for revokes partitions
+   * @property {() => void} [onHeld] called once the commit waited and every round it waited for
+   *   applied, before it is sent
+   */
+
+  /**
+   * The join window's gate, in front of every classic commit of this group (`JoinWindow`). Outside
+   * a window it does nothing. Inside one, an automatic commit is skipped and owes the window's one
+   * flush when `due` says it would have sent anything; any other commit waits until the window ends
+   * and every window that opens meanwhile too, then is sent under the generation the round applied.
+   * A round that ends without applying rejects it: with the caller's own refusal, a stop, or a
+   * `KafkaJSCommitFailedError` (`membership-lost`) carrying the round's failure.
+   * @private
+   * @param {HeldCommitOptions & { guard?: () => Error|null }} options
+   * @param {() => boolean} [due] whether an automatic commit would send now
+   * @returns {Promise<boolean>} true when the commit was skipped
+   * @throws {Error} the refusal of a held commit
+   */
+  async holdCommit(options, due = () => true) {
+    const window = this.joinWindow
+    if (!window?.active || options.withinRound) return false
+    if (options.auto) {
+      if (due()) window.skip(() => this.flushHeldCommits())
+      return true
+    }
+    while (window.active) {
+      const end = await window.wait(options.refuseHeld)
+      if (!end.applied) {
+        throw (
+          options.guard?.() ||
+          (this.isStopping() ? consumerStoppingError() : null) ||
+          new KafkaJSCommitFailedError('The rebalance this commit waited for did not complete', {
+            cause: end.error ?? undefined,
+            reason: 'membership-lost',
+          })
+        )
+      }
+    }
+    options.onHeld?.()
+    return false
+  }
+
+  /**
+   * Opens the join window of a classic cooperative round; other rounds have none.
+   * @returns {void}
+   */
+  beginJoinWindow() {
+    if (this.kind === 'classic' && this.rebalanceProtocol() === COOPERATIVE) {
+      this.joinWindow?.begin()
+    }
+  }
+
+  /**
+   * Ends the join window, if one is open.
+   * @param {import('./joinWindow').JoinWindowEnd} end
+   * @returns {Promise<void>|null} the owed flush (`flushHeldCommits`), null when none
+   */
+  endJoinWindow(end) {
+    return this.joinWindow?.end(end) ?? null
+  }
+
+  /**
+   * The one automatic commit a join window owes for the commits it skipped, sent after the round
+   * applied, under the generation it applied. A failure is logged: a membership it reveals reaches
+   * the member through its heartbeat, as for the pre-release commit.
+   * @private
+   * @returns {Promise<void>} always resolves
+   */
+  async flushHeldCommits() {
+    try {
+      await this.commitOffsets(
+        {},
+        { auto: true, guard: () => this.rebalanceCoordinator?.runner?.retirement ?? null }
+      )
+    } catch (error) {
+      this.logger.warn('Commit of the offsets held through a rebalance failed', {
+        groupId: this.groupId,
+        memberId: this.memberId,
+        generationId: this.generationId,
+        error: error.message || error,
+      })
+    }
   }
 
   uncommittedOffsets() {

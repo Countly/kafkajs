@@ -346,6 +346,8 @@ module.exports = class RebalanceCoordinator {
       if (isLostRound && group.kind === 'consumer') {
         ownsLostRecovery = true
       }
+      /** @type {Promise<void>|null} the commit the join window owes once this round applied */
+      let heldFlush = null
       try {
         if (reason) {
           this.instrumentationEmitter.emit(REBALANCING, {
@@ -385,12 +387,16 @@ module.exports = class RebalanceCoordinator {
         }
 
         const roundStartedAt = Date.now()
+        // No commit is sent from here until the assignment is applied (`JoinWindow`).
+        group.beginJoinWindow?.()
         let result = await this.withRecovery(round, recovery, () =>
           this.consumerGroup.joinAndSync(round)
         )
         if (result?.refused) {
           const action = this.consumerGroup.refusal?.refuse(result.refused, this.consumerGroup)
           await this.holdNothing({ round, kind, previous, cooperative, additionHold, result })
+          // Nothing usable was applied: the withheld ownership refuses whatever was held.
+          group.endJoinWindow?.({ applied: false, error: result.refused })
           if (action === 'verify') {
             const verified = await this.consumerGroup.verifyAssignment(round)
             if (verified && !verified.refused) {
@@ -422,6 +428,7 @@ module.exports = class RebalanceCoordinator {
         // so their typed outcome is not raced against the round's wait.
         const applied = await (hooks ? applyResult() : round.wait(applyResult))
         const { revoked, added } = applied
+        heldFlush = group.endJoinWindow?.({ applied: !applied.aborted }) ?? null
 
         // Java's onJoinComplete: the round decides what the two events carry, not the apply. A
         // cooperative round reports the apply's delta; an eager one reports both whole sets; a lost
@@ -513,6 +520,9 @@ module.exports = class RebalanceCoordinator {
           this.withheldRecoveryRounds = 0
         }
 
+        // Before any follow-up JoinGroup opens the next window: sent under the applied generation.
+        await heldFlush
+
         const next = await this.followUp(revoked.length > 0 && cooperative, {
           lostContinuation: ownsLostRecovery,
           withheldContinuation: ownsWithheldRecovery,
@@ -526,6 +536,7 @@ module.exports = class RebalanceCoordinator {
           ownsWithheldRecovery = false
         }
       } catch (error) {
+        group.endJoinWindow?.({ applied: false, error })
         if (group.refusal?.open && group.isRoundDeadlineOnly?.(round, error)) {
           this.logger.debug(
             'Rebalance round timed out while waiting for a usable assignment; keeping the refusal episode open',
@@ -544,6 +555,7 @@ module.exports = class RebalanceCoordinator {
         }
         throw error
       } finally {
+        group.endJoinWindow?.({ applied: false })
         if (hooks) this.finishListenerRound(round, additionHold)
         round.retire()
       }
