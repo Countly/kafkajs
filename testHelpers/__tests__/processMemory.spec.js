@@ -290,11 +290,12 @@ describe('ProcessMemory', () => {
   })
 
   test.each([7, 8, 9, 10, 11, 12])('allows a control to converge on round %i', async (rounds) => {
-    let round = 0
+    let collections = 0
     const { memory } = meter({
+      gc: () => collections++,
       usage: () => ({
         rss: 100,
-        heapUsed: Math.min(++round, rounds - 1) * 32768,
+        heapUsed: Math.min(collections / 2, rounds - 1) * 32768,
         external: 0,
         arrayBuffers: 0,
       }),
@@ -320,14 +321,15 @@ describe('ProcessMemory', () => {
     'uses the exact 16384-byte convergence boundary for %s',
     async (field) => {
       for (const increment of [16384, 16385]) {
-        let pair = 0
+        let collections = 0
         const { memory } = meter({
+          gc: () => collections++,
           usage: () => ({
             rss: 1,
             heapUsed: 1,
             external: 1,
             arrayBuffers: 1,
-            [field]: ++pair * increment,
+            [field]: (collections / 2) * increment,
           }),
         })
         const reading = await memory.settled()
