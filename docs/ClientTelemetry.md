@@ -151,10 +151,15 @@ queue, throttling and failure state separate from foreground operations. It send
 request on any application connection. It picks from the current connected broker
 advertisements, or, while only the bootstrap connection is up, from that connection's
 address and negotiated versions; it requires version 0 of both telemetry APIs, then
-negotiates again on the dedicated socket and completes a successful Get. It stays on
+negotiates again on the dedicated socket and completes a successful Get. While no broker
+is known and a Metadata request of the client is unanswered, it does not use the
+bootstrap address: it waits for the answer, which names the brokers it opens on instead,
+and a request that ends without naming one lets it use the bootstrap address. It stays on
 that broker until the dedicated socket fails or Metadata moves or drops that broker;
 a dedicated socket to the bootstrap address is left on the first Metadata answer that
-lists brokers. The client instance ID and subscription are kept across a move: a Get,
+lists brokers, after a request already under way on it finishes (an open completes, a
+written Get or push takes its answer, nothing new is written). The client instance ID and
+subscription are kept across a move: a Get,
 or a push not yet written, runs again at once on a current broker, and a push already
 written is followed by the next one after the push interval. When no listed broker is
 connected, telemetry stays idle until the application connects one. While it holds a
