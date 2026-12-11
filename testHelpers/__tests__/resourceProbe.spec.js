@@ -1194,7 +1194,13 @@ describe('resource artifact validation', () => {
       const old = record('public')
       old.schema = 7
       old.readings.manifest.execArgv = [...DEFAULT_THREADED_FLAGS]
-      expect(SCHEMA).toBe(8)
+      expect(SCHEMA).toBe(9)
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('rejects schema 8, whose checkpoints were read two turns after the last collection', () => {
+      const old = record('public')
+      old.schema = 8
       expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
     })
 
