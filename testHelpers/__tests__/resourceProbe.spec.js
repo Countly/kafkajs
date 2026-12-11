@@ -721,7 +721,7 @@ describe('resource artifact validation', () => {
    * @returns {object} a recorded trend of `TREND.lifecycles` points after the closed reading
    */
   const trendOf = (dataOf = () => 30e6) => ({
-    names: TREND_NAMES,
+    names: [...TREND_NAMES],
     points: Array.from({ length: TREND.lifecycles }, (_, lifecycle) => ({
       at: 7100 + lifecycle * 10,
       bytecode: 100,
