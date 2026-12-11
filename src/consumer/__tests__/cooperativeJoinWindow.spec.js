@@ -366,18 +366,18 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
 
     it('keeps delivering while a heartbeat is due: the handler path sends no heartbeat in the window', async () => {
       const { deliveries } = await startMember({ autoCommit: false })
-      const handlerBeats = []
+      let beats = 0
       // The heartbeat timer goes to the membership directly; only the handler path calls this.
       const original = ConsumerGroup.prototype.heartbeat
       jest.spyOn(ConsumerGroup.prototype, 'heartbeat').mockImplementation(function (...args) {
-        handlerBeats.push(performance.now())
+        if (this.joinWindow.active) beats++
         return original.call(this, ...args)
       })
       const { start, release } = await parkRound(park)
 
       await sleep(PARKED_MS)
       const inWindow = keptLate(deliveries, start)
-      const beatsInWindow = handlerBeats.filter((at) => at >= start).length
+      const beatsInWindow = beats
       release()
 
       expect({ delivered: inWindow.length >= 5, beatsInWindow }).toEqual({
@@ -575,9 +575,10 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
         const handler = callFromHandler(REVOKED, read)
         await until(handler.started, 'a read from a handler of the revoked partition')
         await sleep(300)
-        let settledInWindow = false
-        handler.outcome().then(() => (settledInWindow = true))
+        let settled = false
+        handler.outcome().then(() => (settled = true))
         await sleep(0)
+        const settledInWindow = settled
 
         parked.release()
         await until(() => joins.length >= 2, 'the round to apply')
