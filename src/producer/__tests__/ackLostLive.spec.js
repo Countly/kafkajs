@@ -179,6 +179,7 @@ describeAckLost('Producer and consumer > a lost answer is retried without loss (
           topic,
           partitions: 1,
           replicas: 3,
+          awaitFullIsr: true,
           config: [{ name: 'retention.ms', value: '-1' }],
         })
         const producer = kafkaOf({

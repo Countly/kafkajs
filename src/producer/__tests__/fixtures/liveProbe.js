@@ -878,7 +878,8 @@ class ProducerProbe {
    * The closing probe. It sends on a fresh ordinary topic (RF 2), apart from the workload's log.
    * @param {object} options
    * @param {{ send: Function }} [options.sender] the producer, or a fresh transaction of it
-   * @param {string} options.topic the probe topic, created here
+   * @param {string} options.topic the probe topic, created here and waited on until both replicas
+   *   are in sync, so the first acks -1 write does not race a short request timeout
    * @param {() => Promise<void>} [options.finish] ends a transaction the sender opened, after the
    *   send was delivered
    * @param {number} [options.isolationLevel] how the probe topic is read back; read_committed for
@@ -910,6 +911,7 @@ class ProducerProbe {
         topic,
         partitions: 1,
         replicas: 2,
+        awaitFullIsr: true,
         config: [
           { name: 'max.message.bytes', value: String(PROBE_TOPIC_LIMIT) },
           { name: 'retention.ms', value: '-1' },

@@ -808,8 +808,8 @@ describeRestart('Producer > transaction recovery (live)', () => {
         ]
         cleanup.add('state spies', () => spies.forEach((spy) => spy.mockRestore()))
 
-        await createTopic({ topic, partitions: 1, replicas: 3 })
-        await createTopic({ topic: inputTopic, partitions: 1, replicas: 3 })
+        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
+        await createTopic({ topic: inputTopic, partitions: 1, replicas: 3, awaitFullIsr: true })
         const admin = new Kafka({ brokers, logLevel: logLevel.NOTHING }).admin()
         await admin.connect()
         cleanup.add('admin', () => admin.disconnect())

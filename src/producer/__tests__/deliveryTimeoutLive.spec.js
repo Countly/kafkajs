@@ -85,7 +85,7 @@ describeDeadline('Producer > a lost Produce answer and the delivery deadline (li
       }
 
       await cleanup.run(async () => {
-        await createTopic({ topic, partitions: 1, replicas: 3 })
+        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
         const kafka = new Kafka({
           clientId,
           brokers,

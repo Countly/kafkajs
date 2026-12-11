@@ -9,6 +9,7 @@ const Cluster = require('../src/cluster')
 const Broker = require('../src/broker')
 const waitFor = require('../src/utils/waitFor')
 const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
+const { waitForFullIsr } = require('./topicReplicas')
 const connectionBuilder = require('../src/cluster/connectionPoolBuilder')
 const ConnectionPool = require('../src/network/connectionPool')
 const defaultSocketFactory = require('../src/network/socketFactory')
@@ -402,7 +403,24 @@ const waitForTopicPropagation = async (topic, partitions, { signal, brokers } = 
   }
 }
 
-const createTopic = async ({ topic, partitions = 1, replicas = 1, config = [] }) => {
+/**
+ * Creates a topic and waits until every broker serves it.
+ * @param {object} options
+ * @param {string} options.topic
+ * @param {number} [options.partitions=1]
+ * @param {number} [options.replicas=1]
+ * @param {object[]} [options.config=[]] topic config entries
+ * @param {boolean} [options.awaitFullIsr=false] also wait until every replica of every partition is
+ *   in sync, so a first write with acks -1 does not wait on a follower's first fetch
+ * @returns {Promise<void>}
+ */
+const createTopic = async ({
+  topic,
+  partitions = 1,
+  replicas = 1,
+  config = [],
+  awaitFullIsr = false,
+}) => {
   const kafka = new Kafka({ clientId: 'testHelpers', brokers: [`${getHost()}:9092`] })
   const admin = kafka.admin()
 
@@ -424,6 +442,7 @@ const createTopic = async ({ topic, partitions = 1, replicas = 1, config = [] })
           ],
         })
         await waitForTopicPropagation(topic, partitions)
+        if (awaitFullIsr) await waitForFullIsr(admin, topic)
         return
       } catch (e) {
         if (!TOPIC_NOT_READY_ERRORS.includes(e.type) || attempt >= CREATE_TOPIC_ATTEMPTS) {

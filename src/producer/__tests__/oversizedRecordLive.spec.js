@@ -305,7 +305,7 @@ describeOversized('Producer > records above a size limit (live)', () => {
       const scenario = new Scenario({ arm })
       await scenario.run(async () => {
         const topic = scenario.topic('local')
-        await createTopic({ topic, partitions: 1, replicas: 3 })
+        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
         const sender = await scenario.begin()
         await scenario.probe.capture(
           () => sender.send({ topic, messages: [{ value: 'valid-before' }], acks: arm.acks }),
@@ -388,7 +388,7 @@ describeOversized('Producer > records above a size limit (live)', () => {
       })
       await scenario.run(async () => {
         const topic = scenario.topic('split')
-        await createTopic({ topic, partitions: 1, replicas: 3 })
+        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
         const sender = await scenario.begin()
         await scenario.probe.capture(
           () => sender.send({ topic, messages: [{ value: 'warm' }], acks: arm.acks }),
@@ -456,6 +456,7 @@ describeOversized('Producer > records above a size limit (live)', () => {
           topic,
           partitions: 1,
           replicas: 3,
+          awaitFullIsr: true,
           config: [{ name: 'max.message.bytes', value: String(TOPIC_LIMIT) }],
         })
         const readBack = await topicConfig(scenario.brokers, topic, 'max.message.bytes')
@@ -534,7 +535,7 @@ describeOversized('Producer > records above a size limit (live)', () => {
       const scenario = new Scenario({ arm })
       await scenario.run(async () => {
         const topic = scenario.topic('acks')
-        await createTopic({ topic, partitions: 1, replicas: 3 })
+        await createTopic({ topic, partitions: 1, replicas: 3, awaitFullIsr: true })
         const sender = await scenario.begin()
         await scenario.probe.capture(
           () => sender.send({ topic, messages: [{ value: 'valid' }], acks: -1 }),
