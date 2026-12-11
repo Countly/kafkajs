@@ -412,6 +412,7 @@ module.exports = class ConsumerGroup {
       // only from a later answer. The drain takes at most half of it, and no more than one request.
       drainTimeout: Math.min(requestTimeout, (rebalanceTimeout ?? Infinity) / 2),
       flush: () => this.flushHeldCommits(),
+      runIdentity,
     })
     /** The one pending coordinator lookup of this membership, shared by its protocol and commits. */
     this.coordinatorLookup = new CoordinatorLookup({ cluster, groupId, gate: this.joinWindow })

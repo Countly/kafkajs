@@ -114,6 +114,21 @@ const markWritten = (call, onWrite) => () => {
 }
 
 /**
+ * Wraps `onWrite` so a heartbeat's join window admission ends once it is on the wire: the round's
+ * JoinGroup then follows it on the connection, and no answer of it is waited for.
+ * @param {(() => (() => void)|void)|null} onWrite
+ * @param {() => void} leave ends the admission; idempotent
+ * @returns {() => () => void}
+ */
+const leaveOnWrite = (onWrite, leave) => () => {
+  const afterWrite = onWrite?.()
+  return () => {
+    leave()
+    if (typeof afterWrite === 'function') afterWrite()
+  }
+}
+
+/**
  * Owns the group coordinator lease for one membership lifecycle; the cluster's coordinator
  * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs,
  * leaves, and offset operations all borrow guarded coordinator operations from this owner rather
@@ -315,10 +330,12 @@ class CoordinatorLookup {
     const composedGuard = composeGuards(adapted.guard, guard)
     let admitted = false
     let leave = null
+    let written = onWrite
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
       leave = this.#gate?.admit(origin) ?? null
+      if (origin === 'beat' && leave) written = leaveOnWrite(onWrite, leave)
       const lease = this.ensureLease()
       this.#inFlight += 1
       admitted = true
@@ -329,7 +346,7 @@ class CoordinatorLookup {
         force,
         fence: waiter.fence,
         guard: composedGuard,
-        onWrite: call.untilStop ? markWritten(call, onWrite) : onWrite,
+        onWrite: call.untilStop ? markWritten(call, written) : written,
         // A call that reads its reply after its own fence closed still ends at the stop's bound.
         replyFence: observesReply ? call.fence : waiter.fence,
       })

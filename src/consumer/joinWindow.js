@@ -14,9 +14,9 @@ const { consumerStoppingError } = require('./rebalanceErrorContract')
  * with it (`JoinWindow#admit`):
  * - `round`: the round's own requests (JoinGroup, SyncGroup, LeaveGroup) and a rebalance
  *   listener's, which runs inside the round after its SyncGroup: always sent;
- * - `beat`: a heartbeat, the timer's or a handler's, which share one request: always sent, and
- *   drained before the round's JoinGroup like any request admitted before it, so none waits behind
- *   that JoinGroup on the coordinator's connection;
+ * - `beat`: a heartbeat, the timer's or a handler's, which share one request: always sent; one
+ *   admitted before the round's JoinGroup is drained only until it is written (`CoordinatorLookup`),
+ *   so none is written after that JoinGroup and waits behind it on the coordinator's connection;
  * - `user`: `commitOffsets()`, `commitOffsetsIfNecessary()` and `committed()`: refused until the
  *   round knows its assignment; the caller waits for that (`whenReleased`);
  * - `loop`: the fetch loop's own work and `position()`: a seek's or reset's commit, an offset
@@ -96,10 +96,13 @@ class JoinWindow {
    * @param {number} [options.drainTimeout=30000] how long `begin`'s drain waits at most
    * @param {() => Promise<void>} [options.flush] commits what the skipped automatic commits left
    *   resolved; never rejects
+   * @param {object|null} [options.runIdentity] the run whose handlers `wait` refuses when the round
+   *   revokes their partition; the handler store is process-wide, so another consumer's is not
    */
-  constructor({ drainTimeout = 30000, flush = async () => {} } = {}) {
+  constructor({ drainTimeout = 30000, flush = async () => {}, runIdentity = null } = {}) {
     this.drainTimeout = drainTimeout
     this.flush = flush
+    this.runIdentity = runIdentity
     /** @type {'idle'|'open'|'released'} */
     this.phase = 'idle'
     /** @type {Set<Waiter>} in call order */
@@ -199,7 +202,7 @@ class JoinWindow {
    * The one wait of the window. Resolves with how the wait ended: on `release` for a `release`
    * waiter, and on `end` for any; at once when nothing holds it. Rejects with the `refuse` error
    * once the round revokes what the caller cannot keep, with the stop error when it would wait, or
-   * with `fence`'s. A handler whose own batch partition the round revokes is refused too, with
+   * with `fence`'s. A handler of this run whose own batch partition the round revokes is refused, with
    * `CONSUMER_STOPPING` unless `refuse` names an error: the round may wait for that handler, so it
    * must not wait for the round, whatever partition it waits for.
    * @param {object} [options]
@@ -211,7 +214,10 @@ class JoinWindow {
    */
   wait({ until = 'release', refuse, fence } = {}) {
     const batch = handlerContext.current()
-    const own = batch && `${batch.topic}|${batch.partition}`
+    const own =
+      this.runIdentity && batch?.runIdentity === this.runIdentity
+        ? `${batch.topic}|${batch.partition}`
+        : undefined
     const refusal = this.refusalOf(refuse, own)
     if (refusal) return Promise.reject(refusal)
     if (!this.holds(until)) return Promise.resolve(UNHELD)

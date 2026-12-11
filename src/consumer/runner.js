@@ -1495,7 +1495,7 @@ module.exports = class Runner extends EventEmitter {
     // the JoinGroup answer, keep the membership alive; the handler path sends none, so it never
     // waits behind the round's JoinGroup or SyncGroup. The gate cannot tell it from the timer's
     // beat, whose request it shares, so this is the one caller-side check (`JoinWindow`); a beat
-    // admitted before the window is drained before the JoinGroup.
+    // admitted before the window is written before the JoinGroup.
     if (this.consumerGroup.joinWindow?.active) return
 
     try {

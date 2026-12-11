@@ -190,13 +190,17 @@ describe('JoinWindow', () => {
     await expect(kept).resolves.toEqual({ applied: true })
   })
 
-  it('refuses a handler whose own partition the round revokes, whatever it waits for, and only it', async () => {
-    const window = phases.open()
-    const inHandler = (partition, work) => handlerContext.run({ topic: 't', partition }, work)
+  it('refuses a handler of its run whose own partition the round revokes, whatever it waits for, and only it', async () => {
+    const run = { isCurrent: () => true }
+    const window = new JoinWindow({ runIdentity: run })
+    window.begin()
+    const inHandler = (partition, work, runIdentity = run) =>
+      handlerContext.run({ topic: 't', partition, runIdentity }, work)
     const named = new Error('the caller refuses first')
     const revokedHandler = inHandler(2, () => window.wait({ until: 'end' }))
     const refusedFirst = inHandler(2, () => window.wait({ refuse: () => named }))
     const keptHandler = inHandler(0, () => window.wait({ until: 'end' }))
+    const otherRun = inHandler(2, () => window.wait({ until: 'end' }), { isCurrent: () => true })
     const detached = window.wait({ until: 'end' })
 
     window.release([{ topic: 't', partitions: [2] }])
@@ -207,7 +211,8 @@ describe('JoinWindow', () => {
       type: 'CONSUMER_STOPPING',
     })
     window.end({ applied: true })
-    await expect(Promise.all([keptHandler, detached])).resolves.toEqual([
+    await expect(Promise.all([keptHandler, otherRun, detached])).resolves.toEqual([
+      { applied: true },
       { applied: true },
       { applied: true },
     ])
@@ -603,6 +608,7 @@ describe('ConsumerGroup > the join window of a real group', () => {
     new ConsumerGroup({
       logger: newLogger(),
       topics: ['topic1'],
+      topicConfigurations: { topic1: {} },
       cluster: withCoordinatorLeases({}),
       ...options,
     })
@@ -647,6 +653,43 @@ describe('CoordinatorLookup > the join window gate', () => {
 
     expect(admit.mock.calls).toEqual([['loop'], ['loop']])
     expect(sendToCoordinator).toHaveBeenCalledTimes(1)
+  })
+
+  it("ends a heartbeat's admission at its write and a commit's at its answer, so a drain waits only for the commit", async () => {
+    let answer
+    const answered = new Promise((resolve) => {
+      answer = resolve
+    })
+    const writes = []
+    const sendToCoordinator = jest.fn((lease, work, { onWrite }) => {
+      writes.push(() => onWrite?.()?.())
+      return answered.then(() => work({}, {}))
+    })
+    const cluster = { acquireCoordinatorLease: () => ({ active: true }), sendToCoordinator }
+    const gate = new JoinWindow()
+    const lookup = new CoordinatorLookup({ cluster, groupId: 'g', gate })
+    const beat = lookup.send(async () => 'beat', { origin: 'beat' })
+    const commit = lookup.send(async () => 'commit', { origin: 'user' })
+    const admitted = gate.inFlight
+
+    writes.forEach((write) => write())
+    const afterWrite = gate.inFlight
+    gate.begin()
+    let drained = false
+    const drain = gate.drain().then(() => {
+      drained = true
+    })
+    await new Promise(setImmediate)
+    const drainedBeforeAnswer = drained
+    answer()
+
+    await expect(Promise.all([beat, commit, drain])).resolves.toEqual(['beat', 'commit', undefined])
+    expect({ admitted, afterWrite, drainedBeforeAnswer, inFlight: gate.inFlight }).toEqual({
+      admitted: 2,
+      afterWrite: 1,
+      drainedBeforeAnswer: false,
+      inFlight: 0,
+    })
   })
 })
 

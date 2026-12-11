@@ -145,6 +145,7 @@ describe('ConsumerGroup', () => {
       expect(consumerGroup.offsetManager.commitOffsets).toHaveBeenCalledTimes(1)
       expect(consumerGroup.offsetManager.commitOffsets).toHaveBeenCalledWith(offsets, {
         origin: 'user',
+        claim: { token: 0, release: expect.any(Function) },
       })
     })
   })

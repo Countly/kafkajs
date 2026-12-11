@@ -727,10 +727,12 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
         commitGate.release()
         const { error } = await within(handler.outcome(), 5000, 'the user commit to settle')
 
-        const report = reported.find(
-          ({ topics }) =>
-            topics[0].partitions.find(({ partition }) => partition === KEPT[0])?.offset ===
-            offsetOf(sent, KEPT[0]).offset
+        // A reported cell keeps the caller's form: a `Long` offset, a string partition key.
+        const report = reported.find(({ topics }) =>
+          topics[0].partitions.some(
+            ({ partition, offset }) =>
+              Number(partition) === KEPT[0] && String(offset) === offsetOf(sent, KEPT[0]).offset
+          )
         )
         expect({ error, reported: report !== undefined, crashes }).toEqual({
           error: undefined,
@@ -743,37 +745,40 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
     )
   })
 
-  it('writes the JoinGroup only once a heartbeat already on the wire is answered, so none waits behind it', async () => {
-    const { joins, crashes } = await startMember()
+  it('writes the JoinGroup while a heartbeat written before it still waits for its answer', async () => {
+    const { joins, crashes } = await startMember({ autoCommit: false })
     const beat = cluster.schedule.hold({ api: 'Heartbeat' })
     teardown.push(() => beat.release())
     const held = await within(beat.arrived(), 5000, 'a heartbeat on the wire')
     const joinsBefore = requests('JoinGroup').length
-    let refused = false
-    cluster.schedule.once({ api: 'OffsetCommit' }, ({ fields }) => {
-      refused = true
-      return {
-        topics: fields.topics.map(({ topic, partitions }) => ({
-          topic,
-          partitions: partitions.map(({ partition }) => ({
-            partition,
-            errorCode: REBALANCE_IN_PROGRESS,
-          })),
+    cluster.schedule.once({ api: 'OffsetCommit' }, ({ fields }) => ({
+      topics: fields.topics.map(({ topic, partitions }) => ({
+        topic,
+        partitions: partitions.map(({ partition }) => ({
+          partition,
+          errorCode: REBALANCE_IN_PROGRESS,
         })),
-      }
-    })
-    await until(() => refused, 'a commit answered REBALANCE_IN_PROGRESS')
-    await sleep(300)
-    const joinsWhileHeld = requests('JoinGroup').length - joinsBefore
+      })),
+    }))
+    // The commit's answer asks the group to rejoin while the heartbeat is held.
+    const commit = consumer
+      .commitOffsets([{ topic: TOPIC, partition: KEPT[0], offset: '1' }])
+      .catch(() => {})
+    await until(() => requests('JoinGroup').length > joinsBefore, 'the JoinGroup')
+    const beatRecord = () => requests('Heartbeat').find((r) => r.order === held.order)
+    const joinedWhileHeld = beatRecord().answeredOrder === undefined
 
     beat.release()
     await until(() => joins.length >= 2, 'the round after the heartbeat')
+    await commit
 
-    const answered = requests('Heartbeat').find((r) => r.order === held.order).answeredOrder
-    const join = requests('JoinGroup')[joinsBefore]
-    expect({ joinsWhileHeld, joinedAfterAnswer: join.order > answered, crashes }).toEqual({
-      joinsWhileHeld: 0,
-      joinedAfterAnswer: true,
+    expect({
+      joinedWhileHeld,
+      joinedAfterBeat: requests('JoinGroup')[joinsBefore].order > held.order,
+      crashes,
+    }).toEqual({
+      joinedWhileHeld: true,
+      joinedAfterBeat: true,
       crashes: [],
     })
   }, 30000)
