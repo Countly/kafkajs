@@ -3118,11 +3118,11 @@ const churnRecord = (transcript, key) => {
 }
 
 /**
- * The strict proof of one Push on the socket of a replacement Get.
+ * The strict proof of one Push after a replacement Get, by subscription (`provingPush`).
  * @param {object} transcript the segment @param {object} get the replacement Get
  * @param {string} pushKey the advertised proving Push @returns {object} the proving Push
- * @throws {Error} unless the advertised Push is the first accepted nonempty nonterminating one,
- *   on the same socket, later in order and strictly after the Get's response
+ * @throws {Error} unless the advertised Push is the first accepted nonempty nonterminating one
+ *   later in order, strictly after the Get's response and under the subscription in force
  */
 const churnProof = (transcript, get, pushKey) => {
   const { TelemetryProofs } = require('../../soak/telemetryChurn')
@@ -3130,7 +3130,6 @@ const churnProof = (transcript, get, pushKey) => {
   assert(found, `No proving Push after the Get ${get.requestKey}`)
   assert.equal(found.requestKey, pushKey, 'The advertised proving Push is not the first one')
   assert(found.index > get.index && found.writeAt > get.response.responseAt)
-  assert.equal(found.socketId, get.socketId, 'The proving Push is on another socket')
   return found
 }
 
@@ -3239,7 +3238,8 @@ const verifyChurnRetirement = ({ claim, transcript, uuid }) => {
  * current Push proof a nonempty reopened lifecycle owes. Intermediate selections are proved by
  * ordered set/readbacks; a batch may return to the previous selection and subscription ID.
  * @param {object} input `claim`, `tick`, the parent's `rotation`, the segment `transcript`, the
- *   worker `uuid`, the `selection` the table requires and the `previous` subscription ID
+ *   worker `uuid`, the `selection` the table requires, the `previous` subscription ID and the
+ *   tick's `retirement` claim, if any
  * @returns {void} @throws {Error} naming the first contradicted proof
  */
 const verifyChurnTransition = ({
@@ -3250,6 +3250,7 @@ const verifyChurnTransition = ({
   uuid,
   selection,
   previous,
+  retirement = null,
 }) => {
   const { TelemetryProofs } = require('../../soak/telemetryChurn')
   assert(rotation, 'No parent set and readback for the transition')
@@ -3281,15 +3282,18 @@ const verifyChurnTransition = ({
   assert(claim.proof, 'A lifecycle change without its current Push proof')
   assert.deepEqual([...claim.proof.owedBy].sort(), owed)
   assert(list.length > 0, 'A proof cannot be owed under an empty selection')
-  const first = TelemetryProofs.gets(transcript.records, uuid).find(
-    (g) => g.socketId === claim.proof.socketId
+  const owedGet = TelemetryProofs.owedGet(
+    transcript.records,
+    uuid,
+    owed.includes('retire') ? retirement : null,
+    claim.segment
   )
   assert.equal(
-    first?.requestKey,
+    owedGet?.requestKey,
     claim.proof.get,
-    'The proof Get is not the socket replacement Get'
+    'The proof Get is not the replacement Get of the latest obligation'
   )
-  churnProof(transcript, first, claim.proof.push)
+  churnProof(transcript, owedGet, claim.proof.push)
 }
 
 /**
@@ -3319,11 +3323,14 @@ const verifyChurnLifecycles = ({ names, transcripts, uuid }) => {
       )
       if (request.apiKey === 71 && request.response?.errorCode === 0) assigned = true
     }
-    for (const push of TelemetryProofs.accepted(records))
+    for (const push of TelemetryProofs.accepted(records)) {
+      const { get, violation } = TelemetryProofs.subscriptionOf(records, push)
+      assert(get, `A Push was accepted: ${violation}`)
       assert(
-        TelemetryProofs.governing(records, push)?.response.requestedMetrics.length > 0,
+        get.response.requestedMetrics.length > 0,
         'A Push was accepted under an empty selection'
       )
+    }
     const pushes = records.filter((r) => r.type === 'request' && r.apiKey === 72 && !r.terminating)
     const rejected = pushes.filter((r) => r.response?.errorCode)
     const previous = position > 0 ? transcripts[names[position - 1]].records : []
@@ -3606,6 +3613,7 @@ const verifyChurnWorker = ({ kind, uuid, facts, transcripts, schedule, archive }
       uuid,
       selection: table.selection(tick.index),
       previous,
+      retirement: claims.retirements.find((r) => r.tick === tick.number) ?? null,
     })
     const get = churnRecord(segment(claim.segment), claim.get)
     assert(get.writeAt >= claim.releasedAt, 'The next handshake preceded the subscription release')
@@ -3689,8 +3697,9 @@ const verifyChurnFence = (kind, facts, bundles, transcripts, names) => {
       .map(([key, proof]) => ({ push: records.find((r) => r.requestKey === key), proof }))
       .sort((a, b) => a.push.index - b.push.index)
     for (const { push, proof } of proofs) {
-      const governing = TelemetryProofs.governing(records, push)
-      if (!governing?.response.requestedMetrics.some((p) => p.startsWith('com.example.'))) continue
+      const { get: governing, violation } = TelemetryProofs.subscriptionOf(records, push)
+      assert(governing, `The proof Push ${id}/${push.requestKey}: ${violation}`)
+      if (!governing.response.requestedMetrics.some((p) => p.startsWith('com.example.'))) continue
       let current = 'a'
       let update = null
       for (const entry of journal) {
