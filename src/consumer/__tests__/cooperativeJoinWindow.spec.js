@@ -362,7 +362,7 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
         .catch((error) => error)
       await pending
     }
-    await until(() => pending, 'a handler commit in the window')
+    await until(() => pending !== null, 'a handler commit in the window')
 
     await sleep(300)
     const commitsInWindow = requests('OffsetCommit').length - commitsBefore
