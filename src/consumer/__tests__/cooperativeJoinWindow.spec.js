@@ -864,8 +864,12 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
       const sought = commitsOf(KEPT[0], parked.commitsBefore).filter(
         (r) => offsetOf(r, KEPT[0]).offset === String(SOUGHT)
       )
-      // Losing the partition drops the seek.
-      expect({ inWindow, sought }).toEqual({ inWindow: 0, sought: [] })
+      // The partition comes back with the next round, and the seek is committed under it.
+      expect(inWindow).toBe(0)
+      expect(sought.length).toBeGreaterThan(0)
+      expect(sought.map((r) => r.fields.groupGenerationId)).toEqual(
+        sought.map(() => state.generation)
+      )
     }, 30000)
 
     it('still commits a seek at once under eager rebalancing', async () => {
