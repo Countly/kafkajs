@@ -1614,8 +1614,12 @@ class ShareInteropCase {
     let total = 0n
     for (const { type, error, firstOffset, lastOffset } of this.js.acks) {
       if (type === 'renew') continue
-      if (error !== null)
-        throw new Error(`The JavaScript member reported ${type}: ${error.message}`)
+      if (error !== null) {
+        const cause = error.cause instanceof Error ? error.cause.message : String(error.cause)
+        throw new Error(
+          `The JavaScript member reported ${type}: ${error.message} (reason: ${error.reason}, cause: ${cause})`
+        )
+      }
       if (type === 'accept') total += BigInt(lastOffset) - BigInt(firstOffset) + 1n
     }
     return total

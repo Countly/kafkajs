@@ -1300,8 +1300,9 @@ module.exports = class OffsetManager {
   /**
    * One OffsetCommit for a single partition followed by the clear of its cached offset, position
    * and epoch, under a mutation ticket: the inline reset's commit. The clear is a post-await write,
-   * so it is applied only while the ticket is still current. A concrete offset settles a
-   * recreation reset only when the topic is provably the incarnation the commit was sent for.
+   * so it is applied only while the ticket is still current. The offset is always the topic's
+   * default sentinel (`Cluster#defaultOffset`), so the clear fences the partition and never settles
+   * a recreation reset.
    *
    * A commit failure ends it with `false`; one that was written and did not clear forgets the
    * cached offset, so the position is read back.
@@ -1322,7 +1323,6 @@ module.exports = class OffsetManager {
         : null
     this.refuse(preparation)
     const ticket = this.operations.begin([{ topic, partition }], { mutation: true })
-    const requestedId = this.cluster.topicId(topic)
     const release = this.ownership?.retain(token)
     let cleared = false
 
@@ -1350,13 +1350,7 @@ module.exports = class OffsetManager {
 
       this.clearOffsets({ topic, partition })
       cleared = true
-      if (
-        groupId !== undefined &&
-        !isInvalidOffset(offset) &&
-        this.isConfirmedIncarnation(topic, requestedId)
-      ) {
-        this.operations.apply(ticket, topic, partition)
-      } else this.operations.fence(ticket, topic, partition)
+      this.operations.fence(ticket, topic, partition)
       return true
     } catch (error) {
       if (error instanceof KafkaJSCommitFailedError) return false

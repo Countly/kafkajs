@@ -127,6 +127,38 @@ describe('Protocol > Requests > Fetch > v4 > decodeMessages', () => {
       expect(decoded.nextBatchOffset).toBe('9007199254740996')
     })
 
+    test.each([
+      ['a small offset', 41n, 7],
+      ['the largest safe sum', 2n ** 53n - 2n, 0],
+      ['the first sum past the safe range', 2n ** 53n - 1n, 0],
+      ['a sum that rounds as a number', 2n ** 53n - 1n, 2],
+      ['a negative first offset', -5n, 3],
+      ['a first offset below -2^53 whose number sum looks safe', -(2n ** 53n) - 1n, 2 ** 31 - 1],
+      ['a first offset of exactly 2^53', 2n ** 53n, 5],
+      ['a first offset of exactly -2^53', -(2n ** 53n), 5],
+      ['the smallest int64 first offset', -(2n ** 63n), 7],
+    ])('is the exact signed 64-bit sum for %s', async (_, baseOffset, lastOffsetDelta) => {
+      const decoded = await decode(batch({ baseOffset, partitionLeaderEpoch: 1, lastOffsetDelta }))
+
+      expect(decoded.nextBatchOffset).toBe((baseOffset + BigInt(lastOffsetDelta) + 1n).toString())
+      expect(decoded.nextBatchLeaderEpoch).toBe(1)
+    })
+
+    test('is set on the object given, after its own keys, and that object is returned', async () => {
+      const into = { partition: 7 }
+      const decoded = await decodeMessages(new Decoder(block(withRecords(10n, 1, 2))), {}, into)
+
+      expect(decoded).toBe(into)
+      expect(Object.keys(decoded)).toEqual([
+        'partition',
+        'messages',
+        'nextBatchOffset',
+        'nextBatchLeaderEpoch',
+      ])
+      expect(decoded.nextBatchOffset).toBe('11')
+      expect(decoded.nextBatchLeaderEpoch).toBe(2)
+    })
+
     test('is reported up to the largest signed 64-bit offset', async () => {
       const decoded = await decode(batch({ baseOffset: 9223372036854775806n }))
 

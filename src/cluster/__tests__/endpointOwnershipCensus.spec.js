@@ -439,6 +439,8 @@ describe('Endpoint ownership census', () => {
     'a partition listener that disconnects during a leader-hint move waits for the replaced connection by its %s, its drain reserved before the listener runs, no dial to the hinted address and nothing left behind',
     async (end) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      // A client left running by an earlier test would arm its timers on this clock.
+      expect(jest.getTimerCount()).toBe(0)
       const scripted = new ScriptedCluster({
         nodes: [...THREE, { id: 12, host: HOST, port: 9096 }],
       })

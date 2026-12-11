@@ -948,19 +948,21 @@ class ProducerProbe {
     const unlisten = this.producer.on(this.producer.events.REQUEST, ({ payload }) =>
       requests.push(payload)
     )
-    this.inEntry = true
-    let delivered
-    try {
-      delivered = settle(
-        sender.send({ topic, messages, acks: -1, compression: CompressionTypes.None })
-      )
-    } finally {
-      this.inEntry = false
-    }
-    const waitingAfterEntry = this.admission.waitingBytes
-    const entry = this.resources()
+    let waitingAfterEntry
+    let entry
     let outcome
     try {
+      this.inEntry = true
+      let delivered
+      try {
+        delivered = settle(
+          sender.send({ topic, messages, acks: -1, compression: CompressionTypes.None })
+        )
+      } finally {
+        this.inEntry = false
+      }
+      waitingAfterEntry = this.admission.waitingBytes
+      entry = this.resources()
       outcome = await step(() => delivered, budgetMs + 5000, 'The closing probe send')
     } finally {
       unlisten()
