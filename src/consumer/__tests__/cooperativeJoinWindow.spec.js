@@ -18,6 +18,7 @@ const { Kafka, PartitionAssigners } = require('../../../index')
 const { KafkaJSCommitFailedError } = require('../../errors')
 const createFetchManager = require('../fetchManager')
 const ConsumerGroup = require('../consumerGroup')
+const Runner = require('../runner')
 const OffsetManager = require('../offsetManager')
 const { MemberAssignment } = require('../assignerProtocol')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
@@ -366,13 +367,23 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
 
     it('keeps delivering while a heartbeat is due: the handler path sends no heartbeat in the window', async () => {
       const { deliveries } = await startMember({ autoCommit: false })
-      // The callers of each handler-path heartbeat made while the window is open.
+      // The handler path's `Runner#heartbeat` calls the group synchronously; the heartbeat timer,
+      // which keeps the membership alive through the round, calls it on its own.
+      let handlerPath = false
+      const runnerHeartbeat = Runner.prototype.heartbeat
+      jest.spyOn(Runner.prototype, 'heartbeat').mockImplementation(function (...args) {
+        handlerPath = true
+        try {
+          return runnerHeartbeat.call(this, ...args)
+        } finally {
+          handlerPath = false
+        }
+      })
       const beats = []
-      // The heartbeat timer goes to the membership directly; only the handler path calls this.
-      const original = ConsumerGroup.prototype.heartbeat
+      const groupHeartbeat = ConsumerGroup.prototype.heartbeat
       jest.spyOn(ConsumerGroup.prototype, 'heartbeat').mockImplementation(function (...args) {
-        if (this.joinWindow.active) beats.push(new Error('heartbeat in the window').stack)
-        return original.call(this, ...args)
+        if (handlerPath && this.joinWindow.active) beats.push(new Error('in the window').stack)
+        return groupHeartbeat.call(this, ...args)
       })
       const { start, release } = await parkRound(park)
 
