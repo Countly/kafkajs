@@ -2,7 +2,7 @@ const createRetry = require('../retry')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const CoordinatorLookup = require('./coordinatorLookup')
 const losesCoordinator = require('../cluster/coordinatorLoss')
-const { KafkaJSError, KafkaJSInvariantViolation, isStaleCoordinator } = require('../errors')
+const { KafkaJSInvariantViolation, isStaleCoordinator } = require('../errors')
 
 /**
  * Reads a group's committed offsets from its coordinator as an observation: stable reads
@@ -19,14 +19,24 @@ class CommittedOffsetReader {
    * @param {CoordinatorLookup|null} [options.coordinatorLookup=null] active membership lease owner
    *   when invoked on a running consumer; omitted for standalone reads which own one operation lease
    * @param {import('./joinWindow')|null} [options.joinWindow=null] the running consumer's join
-   *   window: a read waits while it holds, so no OffsetFetch queues behind the round's JoinGroup
-   *   or SyncGroup; null for a rebalance callback's read, which runs after them
+   *   window: a `user` read waits until the round knows its assignment, so no OffsetFetch is sent
+   *   while the round joins and syncs
+   * @param {import('./joinWindow').RequestOrigin} [options.origin='user'] `round` for a rebalance
+   *   callback's read, which runs inside the round after its SyncGroup, so the window admits it
    */
-  constructor({ cluster, groupId, retry, coordinatorLookup = null, joinWindow = null }) {
+  constructor({
+    cluster,
+    groupId,
+    retry,
+    coordinatorLookup = null,
+    joinWindow = null,
+    origin = 'user',
+  }) {
     this.cluster = cluster
     this.groupId = groupId
     this.coordinatorLookup = coordinatorLookup
     this.joinWindow = joinWindow
+    this.origin = origin
     this.retryOptions = Object.assign({}, retry)
     this.retrier = createRetry(this.retryOptions)
   }
@@ -83,25 +93,25 @@ class CommittedOffsetReader {
         try {
           if (this.coordinatorLookup && !this.coordinatorLookup.released) {
             usedSharedLookup = true
-            while (this.joinWindow?.holding) await this.joinWindow.wait()
-            return await this.coordinatorLookup.send(
-              async (coordinator, binding) => {
-                usedBinding = binding
-                operation?.check()
-                if (this.joinWindow?.holding) {
-                  throw new KafkaJSError('A rebalance round opened before the read was sent')
-                }
-                return await coordinator.offsetFetch({
-                  groupId: this.groupId,
-                  topics,
-                  memberId: null,
-                  memberEpoch: -1,
-                  requireStable: true,
-                  ...(operation && { guard: operation.guard }),
-                })
-              },
-              { fence: operation, guard: operation?.guard }
-            )
+            const send = () =>
+              this.coordinatorLookup.send(
+                async (coordinator, binding) => {
+                  usedBinding = binding
+                  operation?.check()
+                  return await coordinator.offsetFetch({
+                    groupId: this.groupId,
+                    topics,
+                    memberId: null,
+                    memberEpoch: -1,
+                    requireStable: true,
+                    ...(operation && { guard: operation.guard }),
+                  })
+                },
+                { fence: operation, guard: operation?.guard, origin: this.origin }
+              )
+            return await (this.joinWindow && this.origin === 'user'
+              ? this.joinWindow.whenReleased(send, { fence: operation })
+              : send())
           }
 
           const lease = ensureStandaloneLease()

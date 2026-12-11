@@ -1156,6 +1156,9 @@ describe('Consumer > partition handler retry state', () => {
         },
         retry: { retries: 3, restartOnFailure: policy },
         run: { partitionsConsumedConcurrently: 3 },
+        // The scripted coordinator enforces no request timeout: the held commit outlives the
+        // round's drain (`requestTimeout`), so the round syncs while it is on the wire.
+        config: { requestTimeout: 100 },
       }
     )
     let joins = 0
@@ -3884,6 +3887,9 @@ describe('Consumer > how a classic run ends', () => {
         const run = await begin({
           config: {
             heartbeatInterval: 500,
+            // The scripted coordinator enforces no request timeout: the held commit outlives the
+            // round's drain (`requestTimeout`), so the round joins while it is on the wire.
+            requestTimeout: 100,
             partitionAssigners: [
               () => ({
                 name: 'eager',

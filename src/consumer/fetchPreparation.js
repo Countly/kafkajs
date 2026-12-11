@@ -122,16 +122,16 @@ class InvocationPreparation {
    * @param {number} options.ownershipToken the membership identity
    * @param {number} options.assignmentEpoch the assignment the read is for
    * @param {() => Error|null} options.guard the invocation and acquisition refusal
-   * @param {boolean} [options.withinRound=false] a rebalance callback's read, which runs inside the
-   *   round, so the join window does not defer its seek, reset or resolution
+   * @param {import('./joinWindow').RequestOrigin} [options.origin='loop'] `round` for a rebalance
+   *   callback's read, which runs inside the round, so the join window admits its requests
    */
-  constructor({ manager, fence, ownershipToken, assignmentEpoch, guard, withinRound = false }) {
+  constructor({ manager, fence, ownershipToken, assignmentEpoch, guard, origin = 'loop' }) {
     this.manager = manager
     this.fence = fence
     this.ownershipToken = ownershipToken
     this.assignmentEpoch = assignmentEpoch
     this.guard = guard
-    this.withinRound = withinRound
+    this.origin = origin
   }
 
   /** @returns {void} @throws {Error} what `guard()` returned */

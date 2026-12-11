@@ -2221,8 +2221,8 @@ module.exports = (params) => {
   const committed = async (topicPartitions) => {
     requireGroup()
     refuseRetiredCaller()
-    // A rebalance callback runs after the round's SyncGroup: the join window does not hold its read.
-    const joinWindow = ownHook() ? null : (consumerGroup?.joinWindow ?? null)
+    // A rebalance callback runs inside the round after its SyncGroup: the join window admits its read.
+    const origin = ownHook() ? 'round' : 'user'
     if (!Array.isArray(topicPartitions)) {
       throw new KafkaJSNonRetriableError('committed requires an array of topic partitions')
     }
@@ -2243,7 +2243,8 @@ module.exports = (params) => {
         groupId,
         retry,
         coordinatorLookup: consumerGroup?.coordinatorLookup ?? null,
-        joinWindow,
+        joinWindow: consumerGroup?.joinWindow ?? null,
+        origin,
       }).read(entries, { operation })
     )
   }
