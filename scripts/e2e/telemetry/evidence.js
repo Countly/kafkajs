@@ -3298,13 +3298,15 @@ const verifyChurnTransition = ({
 
 /**
  * The cross-segment identity and correction rules of one worker's lifecycles: one nonzero UUID on
- * every telemetry request (only setup Gets before the first assignment carry the zero ID), no Push
+ * every telemetry request (only setup Gets before the first assignment carry the zero ID), no
+ * telemetry request written while another is unanswered (`TelemetryProofs.overlap`), no Push
  * accepted under an empty selection, and the one corrective Push: only a lifecycle that follows a
  * sent final has it, only as error 42 and only before its first accepted Push. Successful Gets,
  * subscription changes and telemetry-only replacements never refill it.
  * @param {{names:string[], transcripts:Object<string,object>, uuid:string}} input the kind's segment
  *   IDs in lifecycle order, the transcripts and the assigned UUID
- * @returns {void} @throws {Error} naming the first rotation, empty-selection Push or excess correction
+ * @returns {void} @throws {Error} naming the first rotation, overlap, empty-selection Push or excess
+ *   correction
  */
 const verifyChurnLifecycles = ({ names, transcripts, uuid }) => {
   const { TelemetryProofs } = require('../../soak/telemetryChurn')
@@ -3323,6 +3325,8 @@ const verifyChurnLifecycles = ({ names, transcripts, uuid }) => {
       )
       if (request.apiKey === 71 && request.response?.errorCode === 0) assigned = true
     }
+    const overlap = TelemetryProofs.overlap(transcripts[id])
+    assert(!overlap, `Overlapping telemetry requests: ${overlap}`)
     for (const push of TelemetryProofs.accepted(records)) {
       const { get, violation } = TelemetryProofs.subscriptionOf(records, push)
       assert(get, `A Push was accepted: ${violation}`)
@@ -3613,7 +3617,7 @@ const verifyChurnWorker = ({ kind, uuid, facts, transcripts, schedule, archive }
       uuid,
       selection: table.selection(tick.index),
       previous,
-      retirement: claims.retirements.find((r) => r.tick === tick.number) ?? null,
+      retirement: TelemetryProofs.retirementOf(claims.retirements, tick.number),
     })
     const get = churnRecord(segment(claim.segment), claim.get)
     assert(get.writeAt >= claim.releasedAt, 'The next handshake preceded the subscription release')

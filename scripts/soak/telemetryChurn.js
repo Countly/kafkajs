@@ -992,13 +992,15 @@ class TelemetryProofs {
    * @param {object[]} records one segment's transcript records
    * @param {object} push a Push of those records
    * @returns {{get: object}|{violation: string}} the Get in force when the Push was written, when
-   *   it returned the Push's UUID and subscription ID, else which condition failed
+   *   it returned the Push's UUID and the same integer subscription ID, else which condition failed
    */
   static subscriptionOf(records, push) {
     const get = TelemetryProofs.inForce(records, push.writeAt)
     if (!get) return { violation: 'no subscription in force' }
     if (get.response.uuid !== push.uuid)
       return { violation: 'the subscription in force belongs to another instance ID' }
+    if (!Number.isInteger(push.subscriptionId) || !Number.isInteger(get.response.subscriptionId))
+      return { violation: 'the Push or the Get in force has no integer subscription ID' }
     if (get.response.subscriptionId !== push.subscriptionId)
       return { violation: 'the Push carries another subscription ID than the one in force' }
     return { get }
@@ -1015,20 +1017,51 @@ class TelemetryProofs {
   }
 
   /**
+   * The Get in force is chosen by answer time, not write order: across sockets the last written
+   * Get need not be the last answered one.
    * @param {object[]} records one segment's transcript records @param {number} at monotonic time
-   * @returns {object|undefined} the Get whose selection is in force then: the last successful Get
-   *   answered at or before that time
+   * @returns {object|undefined} the successful Get with the latest answer at or before that time;
+   *   on equal answer times the later record
    */
   static inForce(records, at) {
-    return records
-      .filter(
-        (r) =>
-          r.type === 'request' &&
-          r.apiKey === 71 &&
-          r.response?.errorCode === 0 &&
-          r.response.responseAt <= at
-      )
-      .at(-1)
+    let best
+    for (const r of records) {
+      if (r.type !== 'request' || r.apiKey !== 71 || r.response?.errorCode !== 0) continue
+      const answered = r.response.responseAt
+      if (!(answered <= at)) continue
+      const latest = best?.response.responseAt
+      if (!best || answered > latest || (answered === latest && r.index > best.index)) best = r
+    }
+    return best
+  }
+
+  /**
+   * The client holds one telemetry request at a time, so a Get or Push written while another is
+   * unanswered is a defect, and `inForce` relies on its absence. A cancelled request is settled at
+   * its cancellation's start, when the exchange was abandoned. A terminating Push is exempt: close
+   * abandons the running request and may write the final beside it.
+   * @param {{records:object[], cancellations?:object[]}} transcript one segment's transcript
+   * @returns {string|null} names the first request written while another was unanswered, else null
+   */
+  static overlap({ records, cancellations = [] }) {
+    const abandonedAt = new Map(cancellations.map((c) => [c.requestKey, c.at]))
+    const requests = records
+      .filter((r) => r.type === 'request' && (r.apiKey === 71 || r.apiKey === 72))
+      .sort((a, b) => a.writeAt - b.writeAt || a.index - b.index)
+    let holder = null
+    let until = -Infinity
+    for (const r of requests) {
+      if (r.writeAt < until && !r.terminating)
+        return `${r.requestKey} was written while ${holder.requestKey} was unanswered`
+      const settled = r.response
+        ? r.response.responseAt
+        : Math.max(r.writeAt, abandonedAt.get(r.requestKey) ?? Infinity)
+      if (settled > until) {
+        holder = r
+        until = settled
+      }
+    }
+    return null
   }
 
   /**
@@ -1074,6 +1107,15 @@ class TelemetryProofs {
     const gets = TelemetryProofs.gets(records, uuid)
     if (retirement?.segment !== segment) return gets[0]
     return gets.find((g) => g.requestKey === retirement.get)
+  }
+
+  /**
+   * The retirement an owed proof hangs on, one rule for the worker and the verifier.
+   * @param {{tick:number}[]} retirements retirement claims @param {number} tick the proving tick
+   * @returns {object|null} that tick's retirement, if any
+   */
+  static retirementOf(retirements, tick) {
+    return retirements.find((r) => r.tick === tick) ?? null
   }
 
   /**
@@ -3378,7 +3420,7 @@ class TelemetryWorker {
     const current = TelemetryProofs.owedGet(
       segment.observer.readTranscript({ after: 0 }),
       this.uuid,
-      this.owed.has('retire') ? this.claims.retirements.at(-1) : null,
+      this.owed.has('retire') ? TelemetryProofs.retirementOf(this.claims.retirements, tick) : null,
       segment.id
     )
     if (!current) throw new Error(`${this.kind}: the segment has no replacement Get`)

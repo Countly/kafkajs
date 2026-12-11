@@ -57,6 +57,7 @@ const {
   verifyChurnStages,
   verifyChurnStream,
   verifyChurnTransition,
+  verifyChurnWorker,
   verifyDecoderMemory,
 } = require('../../e2e/telemetry/evidence')
 
@@ -883,6 +884,76 @@ describe('telemetry wire proofs', () => {
     expect(violation([foreign], push(2))).toBe(
       'the subscription in force belongs to another instance ID'
     )
+    const missing = 'the Push or the Get in force has no integer subscription ID'
+    expect(violation([get(1)], push(2, { subscriptionId: undefined }))).toBe(missing)
+    const unset = get(1, { response: { ...get(1).response, subscriptionId: undefined } })
+    expect(violation([unset], push(2, { subscriptionId: undefined }))).toBe(missing)
+  })
+
+  test('refuses a stale subscription ID after a newer Get on another socket', () => {
+    const newer = get(2, { socketId: 4, response: { ...get(2).response, subscriptionId: 8 } })
+    const stale = push(3, { socketId: 1, subscriptionId: 7 })
+    const records = [get(1), newer, stale]
+    expect(TelemetryProofs.subscriptionOf(records, stale)).toEqual({
+      violation: 'the Push carries another subscription ID than the one in force',
+    })
+    expect(TelemetryProofs.provingPush(records, records[0])).toBeUndefined()
+  })
+
+  test('takes the Get answered last as in force, not the Get written last', () => {
+    const a = get(1, {
+      writeAt: 10,
+      response: { ...get(1).response, requestedMetrics: [], subscriptionId: 7, responseAt: 50 },
+    })
+    const b = get(2, {
+      socketId: 4,
+      writeAt: 20,
+      response: { ...get(2).response, subscriptionId: 8, responseAt: 40 },
+    })
+    const p = push(3, { socketId: 4, subscriptionId: 8, writeAt: 60 })
+    expect(TelemetryProofs.inForce([a, b, p], 60)).toBe(a)
+    expect(TelemetryProofs.inForce([a, b, p], 45)).toBe(b)
+    expect(TelemetryProofs.subscriptionOf([a, b, p], p).violation).toBe(
+      'the Push carries another subscription ID than the one in force'
+    )
+    const tied = get(3, { response: { ...get(3).response, responseAt: 50 } })
+    expect(TelemetryProofs.inForce([a, b, tied], 50)).toBe(tied)
+    expect(TelemetryProofs.overlap({ records: [a, b, p] })).toBe(
+      'r2 was written while r1 was unanswered'
+    )
+  })
+
+  test('finds a telemetry request written while another is unanswered', () => {
+    expect(TelemetryProofs.overlap({ records: [get(1), push(2), get(3)] })).toBeNull()
+    expect(
+      TelemetryProofs.overlap({ records: [get(1), push(2, { writeAt: 15 }), get(3)] })
+    ).toBeNull()
+    expect(TelemetryProofs.overlap({ records: [get(1), push(2, { writeAt: 14 })] })).toBe(
+      'r2 was written while r1 was unanswered'
+    )
+    const unanswered = push(2, { response: undefined })
+    expect(TelemetryProofs.overlap({ records: [unanswered, get(3)] })).toBe(
+      'r3 was written while r2 was unanswered'
+    )
+    const cancelled = {
+      records: [unanswered, get(3)],
+      cancellations: [{ requestKey: 'r2', at: 25 }],
+    }
+    expect(TelemetryProofs.overlap(cancelled)).toBeNull()
+    cancelled.cancellations[0].at = 31
+    expect(TelemetryProofs.overlap(cancelled)).toBe('r3 was written while r2 was unanswered')
+    const final = push(3, { terminating: true, writeAt: 12 })
+    expect(TelemetryProofs.overlap({ records: [get(1), final] })).toBeNull()
+  })
+
+  test('hangs an owed proof on the retirement of the proving tick only', () => {
+    const retirements = [
+      { tick: 3, get: 'r1' },
+      { tick: 6, get: 'r2' },
+    ]
+    expect(TelemetryProofs.retirementOf(retirements, 3)).toBe(retirements[0])
+    expect(TelemetryProofs.retirementOf(retirements, 6)).toBe(retirements[1])
+    expect(TelemetryProofs.retirementOf(retirements, 9)).toBeNull()
   })
 
   test('declares the first Push of a socket telemetry moved to and refuses an ungoverned Push', () => {
@@ -4208,6 +4279,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
     response: {
       errorCode: 0,
       uuid: U,
+      subscriptionId: 7,
       requestedMetrics: ['org.apache.kafka.'],
       responseAt: index * 10 + 5,
     },
@@ -4220,6 +4292,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
     requestKey: `r${index}`,
     socketId: 1,
     uuid: U,
+    subscriptionId: 7,
     terminating: false,
     metricsBytes: 10,
     writeAt: index * 10,
@@ -4324,8 +4397,199 @@ describe('telemetry churn lifecycle identity and correction', () => {
       },
       'A Push was accepted: the Push carries another subscription ID than the one in force',
     ],
+    [
+      'a stale subscription ID after a newer Get on another socket',
+      (t) =>
+        (t['producer-lc-2'].records = [
+          get(1),
+          get(2, { socketId: 4, response: { ...get(2).response, subscriptionId: 8 } }),
+          push(3),
+        ]),
+      'A Push was accepted: the Push carries another subscription ID than the one in force',
+    ],
+    [
+      'a Push without a subscription ID',
+      (t) => (t['producer-lc-2'].records[1].subscriptionId = undefined),
+      'A Push was accepted: the Push or the Get in force has no integer subscription ID',
+    ],
+    [
+      'Gets answered out of order across sockets',
+      (t) =>
+        (t['producer-lc-2'].records = [
+          get(1, { response: { ...get(1).response, requestedMetrics: [], responseAt: 50 } }),
+          get(2, {
+            socketId: 4,
+            response: { ...get(2).response, subscriptionId: 8, responseAt: 40 },
+          }),
+          push(6, { socketId: 4, subscriptionId: 8 }),
+        ]),
+      'Overlapping telemetry requests: r2 was written while r1 was unanswered',
+    ],
+    [
+      'a Push written while a Get is unanswered',
+      (t) => (t['producer-lc-2'].records[1].writeAt = 12),
+      'Overlapping telemetry requests: r2 was written while r1 was unanswered',
+    ],
   ])('refuses %s', (_name, change, message) => {
     expect(verify(change)).toThrow(message)
+  })
+
+  test('allows a final written beside the Push its close abandoned', () => {
+    const abandon = (t) => {
+      const records = t['producer-lc-1'].records
+      records[3].response = undefined
+      records[4].writeAt = 41
+    }
+    expect(verify(abandon)).not.toThrow()
+    expect(
+      verify((t) => {
+        abandon(t)
+        t['producer-lc-1'].records[4].terminating = false
+      })
+    ).toThrow('Overlapping telemetry requests: r5 was written while r4 was unanswered')
+  })
+})
+
+describe('telemetry churn worker proof on a retire and subscription tick', () => {
+  const churnModule = require('../telemetryChurn')
+  const SELECTION = 'org.apache.kafka.'
+  const schedule = { perKind: 2, name: (kind, i) => `${kind}-lc-${i}` }
+  const tick = { number: 3, index: 0, actions: ['retire', 'subscription'] }
+
+  beforeEach(() => {
+    jest
+      .spyOn(churnModule, 'TelemetrySchedule')
+      .mockImplementation(() => ({ ticks: [tick], selection: () => SELECTION }))
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  const get = (index, socketId, subscriptionId) => ({
+    type: 'request',
+    apiKey: 71,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    writeAt: index * 10,
+    response: {
+      errorCode: 0,
+      uuid: U,
+      subscriptionId,
+      pushIntervalMs: 1000,
+      requestedMetrics: [SELECTION],
+      responseAt: index * 10 + 5,
+    },
+  })
+  const push = (index, socketId, subscriptionId, response) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    subscriptionId,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response,
+  })
+  /**
+   * One worker: a setup lifecycle, then a lifecycle whose telemetry socket is faulted at tick 3 and
+   * whose recovery Get, on a new socket, is also the tick's selection Get. The owed proof hangs on
+   * that recovery Get, not on the lifecycle's first Get.
+   * @returns {object} `verifyChurnWorker` input
+   */
+  const input = () => {
+    const ok = (index) => ({ errorCode: 0, responseAt: index * 10 + 5 })
+    return {
+      kind: 'producer',
+      uuid: U,
+      schedule,
+      archive: {
+        rotations: [
+          {
+            tick: 3,
+            index: 0,
+            selection: SELECTION,
+            readback: SELECTION,
+            setAt: 50,
+            readbackAt: 51,
+          },
+        ],
+      },
+      transcripts: {
+        'producer-lc-0': { records: [get(1, 1, 7)] },
+        'producer-lc-1': {
+          records: [
+            get(1, 1, 7),
+            push(2, 1, 7, ok(2)),
+            push(4, 1, 7, undefined),
+            {
+              type: 'request',
+              apiKey: 3,
+              index: 5,
+              requestKey: 'r5',
+              socketId: 2,
+              writeAt: 50,
+              response: ok(5),
+            },
+            get(6, 3, 8),
+            push(7, 3, 8, ok(7)),
+          ],
+          sockets: [
+            { id: 1, kind: 'telemetry', closedAt: 45 },
+            { id: 2, kind: 'normal' },
+            { id: 3, kind: 'telemetry' },
+          ],
+          faults: [{ socketId: 1, at: 35 }],
+          cancellations: [
+            { requestKey: 'r4', socketId: 1, at: 35, end: 45, disposition: 'faulted-transport' },
+          ],
+        },
+      },
+      facts: {
+        journal: [{ seq: 1, type: 'select', from: 'producer-lc-0', to: 'producer-lc-1' }],
+        claims: {
+          setup: { segment: 'producer-lc-0', uuid: U, get: 'r1' },
+          initial: { segment: 'producer-lc-1', cachedUuid: U, get: 'r1', push: 'r2' },
+          reopens: [],
+          retirements: [
+            {
+              tick: 3,
+              segment: 'producer-lc-1',
+              faulted: 1,
+              core: 'r5',
+              get: 'r6',
+              declaredAt: 30,
+            },
+          ],
+          transitions: [
+            {
+              tick: 3,
+              index: 0,
+              selection: SELECTION,
+              segment: 'producer-lc-1',
+              receivedAt: 55,
+              releasedAt: 55,
+              after: 5,
+              get: 'r6',
+              subscriptionId: 8,
+              proof: { get: 'r6', push: 'r7', owedBy: ['retire'] },
+            },
+          ],
+          proofs: [{ tick: 3, segment: 'producer-lc-1', push: 'r7', owedBy: ['retire'] }],
+        },
+      },
+    }
+  }
+
+  test('hangs the proof on the tick retirement recovery Get, not on the first Get', () => {
+    expect(() => verifyChurnWorker(input())).not.toThrow()
+    const first = input()
+    first.facts.claims.transitions[0].proof.get = 'r1'
+    expect(() => verifyChurnWorker(first)).toThrow(
+      'The proof Get is not the replacement Get of the latest obligation'
+    )
   })
 })
 
