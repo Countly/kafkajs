@@ -366,23 +366,24 @@ describe('Consumer > a classic cooperative round parked at the coordinator', () 
 
     it('keeps delivering while a heartbeat is due: the handler path sends no heartbeat in the window', async () => {
       const { deliveries } = await startMember({ autoCommit: false })
-      let beats = 0
+      // The callers of each handler-path heartbeat made while the window is open.
+      const beats = []
       // The heartbeat timer goes to the membership directly; only the handler path calls this.
       const original = ConsumerGroup.prototype.heartbeat
       jest.spyOn(ConsumerGroup.prototype, 'heartbeat').mockImplementation(function (...args) {
-        if (this.joinWindow.active) beats++
+        if (this.joinWindow.active) beats.push(new Error('heartbeat in the window').stack)
         return original.call(this, ...args)
       })
       const { start, release } = await parkRound(park)
 
       await sleep(PARKED_MS)
       const inWindow = keptLate(deliveries, start)
-      const beatsInWindow = beats
+      const beatsInWindow = [...beats]
       release()
 
       expect({ delivered: inWindow.length >= 5, beatsInWindow }).toEqual({
         delivered: true,
-        beatsInWindow: 0,
+        beatsInWindow: [],
       })
     }, 30000)
   })
