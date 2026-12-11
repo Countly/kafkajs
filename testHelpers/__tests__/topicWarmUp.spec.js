@@ -1,4 +1,6 @@
 const { WARM_UP_HEADER, isWarmUp, warmUpTopic } = require('../topicWarmUp')
+const { warmUpNewTopic } = require('..')
+const { Kafka } = require('../../index')
 
 /** A producer whose send to each partition settles as `answers[partition]` says. */
 const producerAnswering = (answers) => ({
@@ -49,5 +51,23 @@ describe('testHelpers > topicWarmUp', () => {
     expect(isWarmUp({ headers: {} })).toBe(false)
     expect(isWarmUp({ headers: null })).toBe(false)
     expect(isWarmUp({})).toBe(false)
+  })
+
+  test('warmUpNewTopic disconnects its producer when the connect fails', async () => {
+    const failure = new Error('connect failed')
+    const producer = {
+      connect: jest.fn().mockRejectedValue(failure),
+      send: jest.fn(),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+    }
+    const spy = jest.spyOn(Kafka.prototype, 'producer').mockReturnValue(producer)
+    try {
+      await expect(warmUpNewTopic('topic-d', 2)).rejects.toBe(failure)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(producer.send).not.toHaveBeenCalled()
+    expect(producer.disconnect).toHaveBeenCalledTimes(1)
+    expect(producer.disconnect).toHaveBeenCalledWith({ timeout: 5000 })
   })
 })

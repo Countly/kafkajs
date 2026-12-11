@@ -3381,6 +3381,7 @@ module.exports = class Broker {
     connection.failIfNotConnected(attempt)
     const build = this.lookupRequest(apiKey, definition)
     const protocol = build(payload)
+    this.assertVersionSupportedAfterNegotiation(protocol)
     return connection.send({
       ...protocol,
       guard: captured,
@@ -3396,12 +3397,16 @@ module.exports = class Broker {
    * slot negotiates, `versions`) does not advertise the request's `{ apiKey, apiVersion }`.
    * @private
    * @param {{ request: { apiKey: number, apiVersion?: number } }} protocolRequest
+   * @param {import("../../types").ApiVersions|null} [versions] the table to check against, when
+   *   the caller already holds it
    * @returns {void}
-   * @throws {KafkaJSError} retriable, so the caller can rebuild against the renegotiated table
+   * @throws {KafkaJSError} retriable, so the caller can rebuild against the negotiated table
    */
-  assertVersionSupportedAfterNegotiation(protocolRequest) {
+  assertVersionSupportedAfterNegotiation(
+    protocolRequest,
+    versions = this.versionsFor(protocolRequest.request.apiKey)
+  ) {
     const { apiKey, apiVersion } = protocolRequest.request
-    const versions = this.versionsFor(apiKey)
     if (typeof apiVersion !== 'number' || !versions) return
     const range = versions[apiKey]
     const minVersion = range?.minVersion == null ? 0 : range.minVersion
@@ -3412,7 +3417,7 @@ module.exports = class Broker {
       apiVersion > range.maxVersion
     ) {
       throw new KafkaJSError(
-        `Renegotiated API versions for ${this.connectionPool.brokerAddress} no longer support API key ${apiKey} v${apiVersion}`,
+        `The negotiated API versions for ${this.connectionPool.brokerAddress} do not support API key ${apiKey} v${apiVersion}`,
         { retriable: true }
       )
     }
@@ -3441,8 +3446,8 @@ module.exports = class Broker {
    * Only then is the generation captured and the request handed to the pool's established-send
    * path, which has no await or reconnect before Connection#send. `ApiVersions` *is* the
    * negotiation request, so it skips the slot setup (it would re-enter `connect()`'s non-reentrant
-   * lock) and is acquired with a plain dial. Per request on a ready slot this costs two slot
-   * lookups, two generation comparisons and two integer range comparisons, with no allocation.
+   * lock) and is acquired with a plain dial. Per request on a ready slot this costs one slot
+   * lookup, two generation comparisons and two integer range comparisons, with no allocation.
    *
    * The request is bound to the pool it started on: every acquisition and the send go through that
    * one pool, and after each await the pool is checked to still be the broker's. If it was
@@ -3532,7 +3537,10 @@ module.exports = class Broker {
           }
           if (connection.isConnected() && this.slotNegotiated(pool, index)) break
         }
-        this.assertVersionSupportedAfterNegotiation(protocolRequest)
+        this.assertVersionSupportedAfterNegotiation(
+          protocolRequest,
+          this.slotTables[index].versions
+        )
       }
 
       this.throwIfRefused(guard)
