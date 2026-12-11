@@ -495,30 +495,41 @@ and settlement included) and of the sampled peak; the external peak is taken the
 
 | Gate | Limit |
 |---|---|
-| Control stability: C1 against C0 | RSS within 2 MiB, data within 256 KiB |
+| Control stability: C1 against C0 | RSS within 2 MiB |
 | Setup and control absolute peak (through the control's release) | at most 96 MiB |
 | Telemetry RSS peak above the control, P minus B | at most 64 MiB |
 | Whole-arm absolute peak P | at most 160 MiB |
 | External memory peak above the control | at most 64 MiB (`arrayBuffers` is inside external and is never added again) |
 | Heap plus external above the matched disconnected baseline | at most 8 MiB while active |
-| Data above the matched disconnected baseline once closed | at most 256 KiB |
 | First use | first use M − M0 ≤ 1 MiB in data |
-| Unseeded closed data | closed data below −256 KiB is recorded as facts, not inconclusive (a decrease is not a leak) |
+| Data trend over 40 lifecycles after the measured pass | Theil–Sen slope at most `LIMITS.trendSlope` bytes per lifecycle |
 
 The matched baseline is a separate reading: the enabled client disconnected with its registered descriptors,
-its UUID and its counters retained. It is not the control. In schema 6, control stability and the closed
-ceiling judge Δdata = Δ(heapUsed + external) − Δ(V8 code_and_metadata_size + bytecode_and_metadata_size)
-at the same final settle checkpoint. Raw retained bytes and the engine readings remain recorded, and
-the validator recomputes data from them. Only V8 code and bytecode are excluded; RSS, external, peak
-and active-retention gates keep their original quantities, limits and settle protocol.
+its UUID and its counters retained. It is not the control. Data is the used size of V8's object spaces
+plus external memory (`testHelpers/heapSpaces.js` classifies every space; an unknown space or a space sum
+off `heapUsed` makes a reading invalid). Raw retained bytes and the engine readings remain recorded, and
+the validator recomputes data from them; RSS, external, peak and active-retention gates keep their
+original quantities, limits and settle protocol.
+
+Retention after M is judged as a trend, not by two settled readings. After the measured pass the same
+client (the collector arm: the same collector catalogue) runs 40 more lifecycles, and after each one
+the child takes a trend point: a collection, 100 ms, a collection, two turns, then three stable reads,
+each in the same tick as its own full collection. A point is the median data of its three reads; the
+gate is the Theil–Sen slope of the 40 points, the median of every pairwise slope, so neither one torn
+read nor a few outlying points move it. Bytecode and external script source may not rise more than
+1 KiB above the first point. The two-point figures (C1 − C0 data, closed − M data) stay in the summary,
+reported and never judged: one full collection can keep or free 16–45 KB of old space that the next one
+frees or keeps, so a single pair of readings cannot tell that from a leak.
 
 Before the matched baseline M, one measured warm-up lifecycle runs the same kind, arm and catalogue,
 then closes and releases it. M0 records the old matched position before that lifecycle; the first-use
-bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds of 131,072 bytes per close
-(at least 512 KiB total), both after warm-up and also during warm-up, and a warm-up-only seed of
-1 MiB + 1. Each must fail its closed or first-use bound. Code-accounting controls distinguish
-compilation from retained arrays, and none of the 24 unseeded arms across those Node lines may exceed
-+256 KiB of closed data (a larger decrease is recorded as facts). A static sweep checks production source for dynamic code generation.
+bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds that leak at every close
+after warm-up (and also during warm-up for one of them): a 131,072-byte Buffer, an object graph with a
+64 KiB Buffer, a 300 KB array, fresh source compiled per close, and young objects kept just before each
+trend point's reads; each must fail the trend or, for fresh source, the bytecode guard. A warm-up-only
+seed of 1 MiB + 1 must fail the first-use bound, and pure tier-up must pass. Code-accounting controls
+distinguish compilation from retained arrays, and every unseeded arm across those Node lines must pass.
+A static sweep checks production source for dynamic code generation.
 
 Native work is journaled from the production codec calls (weak-issued job, input and result identities, byte lengths,
 distinct backing stores counted once, a reading at each submission and settlement, readings every 20 ms
@@ -678,7 +689,7 @@ baseline and at least ten post-collection readings spanning at least 270 s insid
 least 300 s, each recorded with its real admission and completion time. The slope (at most 64 KiB per
 minute) and last minus first (at most 1 MiB) are judged by the long-window lane, and memory after close
 by the broker-free resource arms; the five-minute lane no longer judges a closed ceiling. These live retained gates still
-judge heap plus external; the schema 6 data gates and measured warm-up above apply to the broker-free
+judge heap plus external; the schema 10 data trend and measured warm-up above apply to the broker-free
 resource arms. Every live reading records V8 code bytes in shadow only, with raw, code and data slopes;
 the live acceptance quantities remain unchanged pending the controls and an explicit decision.
 

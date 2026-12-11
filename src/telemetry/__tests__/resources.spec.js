@@ -21,6 +21,7 @@ const {
 const {
   MEMORY_FLAGS,
   DEFAULT_THREADED_FLAGS,
+  TREND,
   hostContext,
 } = require('../../../testHelpers/processMemory')
 const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
@@ -1374,15 +1375,17 @@ quietOnce(
 const SEED_CLOSE_BYTES = 131072
 const SEED_MIN_TOTAL = 524288
 const SEED_WARMUP_BYTES = 1048577
-const CLOSED_CEILING = 'closed transient data bytes exceed 256 KiB'
+const SEED_ARRAY_BYTES = 300000
+const TREND_CEILING = 'data grows across lifecycles above the trend ceiling'
 const FIRST_USE_BOUND = 'warm-up first-use data bytes exceed 1 MiB'
 const SEEDED = 'seeded control is not acceptance evidence'
 const BYTECODE_GROWTH = 'enabled bytecode grew after its first lifecycle'
+const TREND_BYTECODE = 'trend bytecode grew after its first lifecycle'
 
 /**
  * Runs a public arm seeded with a leak through a product-reachable root, and judges it.
- * @param {'close'|'close-warmup'|'warmup-only'|'graph'|'array'|'function'|'tierup'} mode what
- *   leaks, and in which passes (see `ProductSeed`)
+ * @param {'close'|'close-warmup'|'warmup-only'|'graph'|'array'|'function'|'tierup'|'young'} mode
+ *   what leaks, and in which passes (see `ProductSeed`)
  * @param {string} kind public client kind
  * @returns {Promise<{judged: {verdict: string, problems: string[]}, readings: object}>} the
  *   verdict and the child's own account of what it leaked
@@ -1403,7 +1406,7 @@ quiet(KINDS)(
     expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
     expect(judged.verdict).toBe('fail')
     expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(CLOSED_CEILING)
+    expect(judged.problems).toContain(TREND_CEILING)
   },
   120000
 )
@@ -1416,7 +1419,7 @@ quiet(KINDS)(
     expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
     expect(judged.verdict).toBe('fail')
     expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(CLOSED_CEILING)
+    expect(judged.problems).toContain(TREND_CEILING)
   },
   120000
 )
@@ -1431,7 +1434,7 @@ quiet(KINDS)(
     expect(judged.verdict).toBe('fail')
     expect(judged.problems).toContain(SEEDED)
     expect(judged.problems).toContain(FIRST_USE_BOUND)
-    expect(judged.problems).not.toContain(CLOSED_CEILING)
+    expect(judged.problems).not.toContain(TREND_CEILING)
   },
   120000
 )
@@ -1441,22 +1444,25 @@ quiet(KINDS)(
   async (kind) => {
     const { judged, readings } = await seeded('graph', kind)
     expect(readings.seeds.warm).toBeNull()
-    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(2 * 65536)
+    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(TREND.lifecycles * 65536)
     expect(judged.verdict).toBe('fail')
     expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(CLOSED_CEILING)
+    expect(judged.problems).toContain(TREND_CEILING)
   },
   120000
 )
 
 quiet(KINDS)(
-  'one 300 KB array seeded resource memory for %s',
+  'a 300 KB array per close seeded resource memory for %s',
   async (kind) => {
     const { judged, readings } = await seeded('array', kind)
-    expect(readings.seeds.measured).toMatchObject({ bytes: 300000, afterMatched: 300000 })
+    expect(readings.seeds.measured.afterMatched).toBe(readings.seeds.measured.bytes)
+    expect(readings.seeds.measured.bytes).toBeGreaterThanOrEqual(
+      TREND.lifecycles * SEED_ARRAY_BYTES
+    )
     expect(judged.verdict).toBe('fail')
     expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(CLOSED_CEILING)
+    expect(judged.problems).toContain(TREND_CEILING)
   },
   120000
 )
@@ -1465,11 +1471,23 @@ quiet(KINDS)(
   'fresh source compiled per close seeded resource memory for %s',
   async (kind) => {
     const { judged, readings } = await seeded('function', kind)
-    expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
+    expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(TREND.lifecycles)
     expect(judged.verdict).toBe('fail')
     expect(judged.problems).toContain(SEEDED)
     expect(judged.problems).toContain(BYTECODE_GROWTH)
-    expect(judged.problems).not.toContain(CLOSED_CEILING)
+    expect(judged.problems).toContain(TREND_BYTECODE)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'young objects kept just before each trend read seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('young', kind)
+    expect(readings.seeds.measured).toMatchObject({ reads: TREND.lifecycles, bytes: 0 })
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(TREND_CEILING)
   },
   120000
 )

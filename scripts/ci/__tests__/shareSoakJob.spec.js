@@ -629,7 +629,7 @@ describe('required memory gate composition', () => {
     )
     expect(jobs['share-soak-verdict']).toContain('needs: [select, share-soak, share-soak-verify]')
     expect(jobs.resources).toContain('node: [22, 24, 26]')
-    expect(jobs.resources).toContain('    timeout-minutes: 105')
+    expect(jobs.resources).toContain('    timeout-minutes: 120')
     expect(jobs.resources).toContain(
       '- name: Upload resource and calibration evidence\n' +
         '        if: always()\n' +

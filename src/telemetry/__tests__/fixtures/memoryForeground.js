@@ -11,7 +11,8 @@
  * share-only helpers, so an arm can finish all loading before its control.
  */
 const path = require('node:path')
-const { CONTROL_SETTLE_ROUNDS } = require('../../../../testHelpers/processMemory')
+const { CONTROL_SETTLE_ROUNDS, TREND } = require('../../../../testHelpers/processMemory')
+const { deltaRows, packRead, usedBySpace } = require('../../../../testHelpers/heapSpaces')
 
 const ROOT = path.join(__dirname, '..', '..', '..', '..')
 const { Kafka } = require(path.join(ROOT, 'index.js'))
@@ -138,6 +139,7 @@ const SEED = Object.freeze({
     'array',
     'function',
     'tierup',
+    'young',
   ]),
   closeBytes: 131072,
   warmupBytes: 1048577,
@@ -154,7 +156,7 @@ const SEED = Object.freeze({
 /**
  * Module-level functions the `tierup` seed makes hot, built only in a child seeded with it. Each
  * has its own source, so each optimizes to its own code; together they grow compiled code by more
- * than the 256 KiB closed ceiling. Their bytecode is compiled at load (`--no-lazy`) and each runs
+ * than 256 KiB. Their bytecode is compiled at load (`--no-lazy`) and each runs
  * once here so its feedback is allocated before any reading: the seed then grows only engine
  * spaces, never bytecode or data.
  */
@@ -176,17 +178,19 @@ const TIER_UP =
     : Object.freeze([])
 
 /**
- * Leaks on the public closes of one pass, through the product's own `Kafka` class. Every mode but
- * `close-warmup` and `warmup-only` leaks in the measured pass only:
+ * Leaks on the public closes of one pass, and of the trend lifecycles after it, through the
+ * product's own `Kafka` class. Every mode but `close-warmup` and `warmup-only` leaks in the
+ * measured pass and its trend only:
  *
  * | Mode | What each close keeps |
  * |---|---|
  * | `close`, `close-warmup` | a `SEED.closeBytes` Buffer (and in the warm-up too for `close-warmup`) |
  * | `warmup-only` | a `SEED.warmupBytes` Buffer once, at the warm-up close after its matched position |
  * | `graph` | `SEED.graphObjects` small objects with their own strings, plus a 64 KiB Buffer |
- * | `array` | one array of `SEED.arrayLength` doubles (300,000 bytes), at the first close after matched |
+ * | `array` | one array of `SEED.arrayLength` doubles (300,000 bytes), at every close after matched |
  * | `function` | a function compiled from fresh source; it keeps code, not data |
  * | `tierup` | nothing: at the first close after matched it makes every `TIER_UP` function hot |
+ * | `young` | nothing at a close; just before each trend point's reads it keeps `SEED.graphObjects` small objects, still young |
  */
 class ProductSeed {
   /**
@@ -209,6 +213,7 @@ class ProductSeed {
   constructor(mode) {
     this.mode = mode
     this.closes = 0
+    this.reads = 0
     this.bytes = 0
     this.matchedBytes = null
     this.checksum = null
@@ -217,11 +222,34 @@ class ProductSeed {
   /** @returns {void} leaks what this mode leaks at one public close */
   close() {
     this.closes += 1
-    const kept = this.leak()
+    this.keep(this.leak())
+  }
+
+  /** @returns {void} the `young` mode keeps fresh small objects right before a trend point's reads */
+  beforeRead() {
+    if (this.mode !== 'young') return
+    this.reads += 1
+    this.keep({ value: this.objects(this.reads), bytes: 0 })
+  }
+
+  /** @param {{value: *, bytes: number}|null} kept what to keep @returns {void} */
+  keep(kept) {
     if (kept === null) return
     Kafka[SEED.root] ??= []
     Kafka[SEED.root].push(kept.value)
     this.bytes += kept.bytes
+  }
+
+  /**
+   * @param {number} round which close or read this is, so every label is distinct
+   * @returns {Array<{index: number, label: string}>} `SEED.graphObjects` small objects, each with
+   *   its own 64-character string
+   */
+  objects(round) {
+    return Array.from({ length: SEED.graphObjects }, (_, i) => ({
+      index: round * SEED.graphObjects + i,
+      label: `seed-${round}-${i}-`.padEnd(64, 'x'),
+    }))
   }
 
   /**
@@ -234,14 +262,11 @@ class ProductSeed {
       case 'warmup-only':
         return this.closes === SEED.warmupAtClose ? buffer(SEED.warmupBytes) : null
       case 'graph': {
-        const nodes = Array.from({ length: SEED.graphObjects }, (_, i) => ({
-          index: this.closes * SEED.graphObjects + i,
-          label: `seed-${this.closes}-${i}-`.padEnd(64, 'x'),
-        }))
+        const nodes = this.objects(this.closes)
         return { value: { nodes, ...buffer(SEED.graphBufferBytes) }, bytes: SEED.graphBufferBytes }
       }
       case 'array':
-        return this.matchedBytes !== null && this.bytes === 0
+        return this.matchedBytes !== null
           ? { value: new Array(SEED.arrayLength).fill(0.5), bytes: SEED.arrayLength * 8 }
           : null
       case 'function': {
@@ -258,6 +283,8 @@ class ProductSeed {
         if (this.matchedBytes !== null && this.checksum === null)
           this.checksum = TIER_UP.reduce((sum, hot) => sum + hot(SEED.tierUpIterations), 0)
         return null
+      case 'young':
+        return null
       default:
         return buffer(SEED.closeBytes)
     }
@@ -269,12 +296,13 @@ class ProductSeed {
   }
 
   /**
-   * @returns {{mode: string, closes: number, bytes: number, afterMatched: number}} what this pass
-   *   leaked in all and after the matched position
+   * @returns {{mode: string, closes: number, reads: number, bytes: number,
+   *   afterMatched: number}} what this pass and its trend leaked in all and after the matched
+   *   position, and how many trend points the `young` mode kept objects before
    */
   summary() {
-    const { mode, closes, bytes } = this
-    return { mode, closes, bytes, afterMatched: bytes - (this.matchedBytes ?? 0) }
+    const { mode, closes, reads, bytes } = this
+    return { mode, closes, reads, bytes, afterMatched: bytes - (this.matchedBytes ?? 0) }
   }
 
   /** @returns {void} drops every leaked buffer from the product root */
@@ -631,6 +659,54 @@ const runControl = async ({ kind, lifecycles, memory, roles, journal, live }) =>
 }
 
 /**
+ * Runs the data trend of an arm after its measured pass: `TREND.lifecycles` lifecycles, each
+ * followed by one trend point (`ProcessMemory#trendPoint`). The readings go into storage reserved
+ * before the first lifecycle, so the record itself does not grow with the lifecycles it measures.
+ * @param {object} trend
+ * @param {import('../../../../testHelpers/processMemory').ProcessMemory} trend.memory the meter
+ * @param {import('../../../../testHelpers/resourceProbe').ResourceRoles} trend.roles the roles
+ * @param {() => Promise<void>} trend.cycle one lifecycle of the arm, ending once it is released
+ * @param {(() => void)|null} [trend.beforeRead] seeded-control hook run just before each point's reads
+ * @returns {Promise<{names: string[], points: Array<{at: number, bytecode: number,
+ *   scripts: number, reads: number[][], problem?: string}>}>} the space names and per point its
+ *   time in whole milliseconds rounded up, bytecode and external script source, and its reads
+ *   packed by `packRead` and delta-encoded across the whole series by `deltaRows`; `problem` is the
+ *   first reason a read of that point is invalid
+ */
+const runTrend = async ({ memory, roles, cycle, beforeRead = null }) => {
+  const names = Object.keys(usedBySpace(memory.spaces()))
+  const { lifecycles, reads } = TREND
+  const width = 3 + names.length
+  const rows = new Float64Array(lifecycles * reads * width)
+  const scalars = new Float64Array(lifecycles * 3)
+  const problems = new Array(lifecycles).fill(null)
+  for (let lifecycle = 0; lifecycle < lifecycles; lifecycle++) {
+    await cycle()
+    const point = await roles.run('fixture', () => memory.trendPoint(beforeRead))
+    point.reads.forEach((read, index) => {
+      rows.set(packRead(names, read), (lifecycle * reads + index) * width)
+      problems[lifecycle] ??= read.problem
+    })
+    scalars.set([Math.ceil(point.at), point.engine.bytecode, point.engine.scripts], lifecycle * 3)
+  }
+  const series = deltaRows(
+    Array.from({ length: lifecycles * reads }, (_, k) =>
+      Array.from(rows.subarray(k * width, (k + 1) * width))
+    )
+  )
+  return {
+    names,
+    points: problems.map((problem, lifecycle) => ({
+      at: scalars[lifecycle * 3],
+      bytecode: scalars[lifecycle * 3 + 1],
+      scripts: scalars[lifecycle * 3 + 2],
+      reads: series.slice(lifecycle * reads, (lifecycle + 1) * reads),
+      ...(problem && { problem }),
+    })),
+  }
+}
+
+/**
  * Builds one current payload and one actually retired native completion in a separate async
  * scope. Only scalar proof leaves this scope: neither the successful Buffer nor the resolved
  * promises can remain in the caller's loop frame through its closed memory checkpoint.
@@ -677,6 +753,7 @@ module.exports = {
   descriptor,
   foregroundCatalogue,
   runControl,
+  runTrend,
   nativePair,
   preloadProtocols,
   until,

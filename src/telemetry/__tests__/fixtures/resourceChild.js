@@ -8,7 +8,9 @@
  * application import and runs its own same-kind disabled control, in this process, before the
  * collector exists; it does not borrow another child's baseline. It then runs the collector
  * catalogue once as a measured warm-up (its readings at the matched position, M0, and after its
- * release) before the arm itself. It prints one JSON line of readings and never calls
+ * release) before the arm itself, and after it the data trend (`runTrend`): the collector catalogue
+ * again per lifecycle, unobserved by the native journal, with one trend point after each release.
+ * It prints one JSON line of readings and never calls
  * `process.exit`: a handle it leaves behind keeps the process alive, which the parent fails.
  */
 const path = require('node:path')
@@ -39,7 +41,7 @@ Module._resolveFilename = function (request, ...rest) {
   return nativeResolve.call(this, target, ...rest)
 }
 
-const { foregroundCatalogue, nativePair, runControl } = require('./memoryForeground')
+const { foregroundCatalogue, nativePair, runControl, runTrend } = require('./memoryForeground')
 const { ResourceRoles } = require(path.join(ROOT, 'testHelpers', 'resourceProbe.js'))
 const { phaseCatalogue } = require(
   path.join(ROOT, 'scripts', 'e2e', 'telemetry', 'resourceArtifact.js')
@@ -257,6 +259,22 @@ const measure = async (kind) => {
     witnesses?.check('warmupEnd', end)
     memory.mark('warmup:closed')
     const arm = await pass(false)
+    const trend = await runTrend({
+      memory,
+      roles,
+      cycle: async () => {
+        const { metrics, subscription, slots } = maximum(kind)
+        slots.forEach((slot) => metrics.retireNode(slot))
+        slots.length = 0
+        metrics.resetTransient()
+        const builder = new TelemetryPayload(1n)
+        const snapshot = metrics.snapshot(bindNodes(metrics, subscription))
+        for (const codec of codecs) await nativePair(builder, snapshot, codec, () => {})
+        metrics.abandon(snapshot)
+        builder.retire()
+        metrics.resetTransient()
+      },
+    })
     contexts.final = hostContext()
     const readings = {
       manifest,
@@ -274,6 +292,7 @@ const measure = async (kind) => {
       matched: arm.matched,
       actives: arm.actives,
       closed: arm.closed,
+      trend,
       builds: arm.builds,
       resources: { released: control.releasedResources },
       samples: arm.samples,

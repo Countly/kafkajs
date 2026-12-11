@@ -10,8 +10,10 @@
  * UUID, accepted ordinary pushes with real GZIP and detected ZSTD, a retired native completion
  * with an immediate same-object reopen per codec, and a final public close. Each reopen calls
  * connect, and the final close prints its explicit disconnect receipt, in the public
- * disconnect's own resolution continuation, with the observed order recorded for replay; then,
- * once everything is released, it prints one JSON line with every reading. The run, tree and
+ * disconnect's own resolution continuation, with the observed order recorded for replay. The same
+ * client then runs the data trend (`runTrend`): public lifecycles with uncompressed pushes, one
+ * trend point after each close. Once everything is released, it prints one JSON line with every
+ * reading. The run, tree and
  * child identity come from the parent. `RESOURCE_SEED` selects a seeded control, which leaks
  * through a product-reachable root and declares itself in the manifest. `RESOURCE_THREADS=default`
  * runs it as the report-only default-threaded arm (`resourceFlags`). It never calls
@@ -59,11 +61,12 @@ const {
   descriptor,
   foregroundCatalogue,
   runControl,
+  runTrend,
   until,
   within,
 } = require('./memoryForeground')
 const { ResourceRoles } = require(path.join(ROOT, 'testHelpers', 'resourceProbe.js'))
-const { phaseCatalogue } = require(
+const { phaseCatalogue, registryFingerprint } = require(
   path.join(ROOT, 'scripts', 'e2e', 'telemetry', 'resourceArtifact.js')
 )
 const gzipModule = require('../../../protocol/message/compression/gzip')
@@ -381,7 +384,20 @@ const measure = async (kind) => {
         const closed = { ...settledClosed, registry: enabled.fingerprint(uuid) }
         memory.mark('enabled:closed')
         const closedResources = roles.read()
-        const registry = enabled.registry.map((entry) => ({ ...entry }))
+        const registry = registryFingerprint(enabled.registry, uuid)
+        // Uncompressed pushes from here on: the trend runs no native job, so the journal stays the
+        // measured pass's own.
+        enabled.codecs = [0]
+        const trend = await runTrend({
+          memory,
+          roles,
+          cycle: async () => {
+            await enabled.open()
+            await enabled.close(0)
+            await enabled.drain()
+          },
+          beforeRead: seed ? () => seed.beforeRead() : null,
+        })
         enabled.release()
         live.splice(live.indexOf(enabled), 1)
         return {
@@ -399,6 +415,7 @@ const measure = async (kind) => {
           reopens,
           disconnect: disconnect.summary(),
           registry,
+          trend,
           samples: sampler.summary(),
           native: journal.summary(),
           seed: seed?.summary() ?? null,
@@ -473,6 +490,7 @@ const measure = async (kind) => {
       reopens: arm.reopens,
       disconnect: arm.disconnect,
       registry: arm.registry,
+      trend: arm.trend,
       uuid: arm.uuid,
       uuidHeld: arm.uuidHeld,
       ...(activeCensus ? { activeCensus: arm.censusCoverage } : {}),

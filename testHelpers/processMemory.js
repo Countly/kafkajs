@@ -71,6 +71,12 @@ const SETTLE = Object.freeze({ rounds: 6, bytes: 16384 })
 const CONTROL_SETTLE_ROUNDS = 12
 
 /**
+ * The data trend of a resource arm: one point after each of `lifecycles` public lifecycles that
+ * follow the measured pass, each point the median of `reads` stable reads.
+ */
+const TREND = Object.freeze({ lifecycles: 40, reads: 3 })
+
+/**
  * @param {object|undefined} before preceding post-GC reading
  * @param {object} after latest post-GC reading
  * @returns {boolean} whether heap and backing-store accounting have stopped changing materially
@@ -410,6 +416,44 @@ class ProcessMemory {
     }
     if (completed) completed(result)
     return result
+  }
+
+  /**
+   * Takes one point of a data trend: a collection, the 100 ms pause, a second collection and two
+   * turns, as a settled round does; then `beforeRead`, if given, synchronously; then `TREND.reads`
+   * stable reads, each in the same tick as its own full collection and one turn apart. Each read
+   * folds into peak coverage.
+   * @param {(() => void)|null} [beforeRead] seeded-control hook that runs just before the reads
+   * @returns {Promise<{at: number, reads: object[], engine: {bytecode: number, scripts: number}}>}
+   *   the reads as `readHeap` returned them, and the bytecode and external script source after them
+   * @throws {Error} when no collection function exists, or when the process runs without the
+   *   flags it was constructed to require (an invalid reading)
+   */
+  async trendPoint(beforeRead = null) {
+    if (this.flagsProblem) throw new Error(`Invalid memory reading: ${this.flagsProblem}`)
+    if (typeof this.gc !== 'function') throw new Error('A trend point needs node --expose-gc')
+    this.gc()
+    await this.sleep(GC_PAUSE_MS)
+    this.gc()
+    await this.settleTurn()
+    await this.settleTurn()
+    if (beforeRead) beforeRead()
+    const reads = []
+    for (let read = 0; read < TREND.reads; read++) {
+      if (read > 0) await this.settleTurn()
+      const heap = await readHeap({ usage: this.usage, statistics: this.spaces, collect: this.gc })
+      this.current(heap.usage)
+      reads.push(heap)
+    }
+    const code = v8.getHeapCodeStatistics()
+    return {
+      at: this.now(),
+      reads,
+      engine: {
+        bytecode: code.bytecode_and_metadata_size,
+        scripts: code.external_script_source_size,
+      },
+    }
   }
 
   /** @returns {void} stops watching collections */
@@ -758,6 +802,7 @@ module.exports = {
   resourceFlags,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
+  TREND,
   collectionsSettled,
   dataBytes,
   checkpointData,

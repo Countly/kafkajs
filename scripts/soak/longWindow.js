@@ -9,6 +9,7 @@ const v8 = require('node:v8')
 const { FixedJournal } = require('../../testHelpers/fixedJournal')
 const { readHeap, splitHeap } = require('../../testHelpers/heapSpaces')
 const { SINGLE_THREADED, flagsProblem } = require('../../testHelpers/processMemory')
+const { theilSen } = require('../../testHelpers/robustTrend')
 const { slope } = require('./bounds')
 const { LIVE_SEED, WARMUP_SEED } = require('./liveSeed')
 
@@ -258,24 +259,6 @@ class HeapSpaceJournal {
   values() {
     return this.rows.values()
   }
-}
-
-/**
- * Median of every pairwise slope: the robust estimator the candidate reports beside OLS.
- * @param {Array<[number, number]>} points `[x, y]`
- * @returns {number} the median slope; the mean of the two middle slopes for an even count
- * @throws {Error} unless two points have different x
- */
-const theilSen = (points) => {
-  const slopes = []
-  for (let i = 0; i < points.length; i++)
-    for (let j = i + 1; j < points.length; j++)
-      if (points[j][0] !== points[i][0])
-        slopes.push((points[j][1] - points[i][1]) / (points[j][0] - points[i][0]))
-  if (slopes.length === 0) throw new Error('a slope needs at least two different x')
-  slopes.sort((a, b) => a - b)
-  const middle = slopes.length >> 1
-  return slopes.length % 2 ? slopes[middle] : (slopes[middle - 1] + slopes[middle]) / 2
 }
 
 /** Picks the readings taken in the quiet middle of a reopen cycle from the worker's own stage times. */
