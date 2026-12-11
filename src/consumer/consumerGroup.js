@@ -4725,9 +4725,15 @@ module.exports = class ConsumerGroup {
             check
           )
         } else if (!invocation && this.joinWindow?.active) {
-          // The seek or reset is applied once the window closes. A rebalance callback runs inside
-          // the round, which waits for it, so it does not wait.
-          await this.awaitWhile(() => Boolean(this.joinWindow?.active), preparation?.fence, check)
+          // The seek or reset is applied once the window closes. The round renews the ownership
+          // this read captured, so it reads again after it. A rebalance callback runs inside the
+          // round, which waits for it, so it does not wait.
+          const live = () => {
+            if (operation?.guard()) throw operation.guard()
+            if (this.isStopping()) throw consumerStoppingError()
+          }
+          await this.awaitWhile(() => Boolean(this.joinWindow?.active), operation, live)
+          return this.position(entry, { operation, invocation })
         } else pass++
         continue
       }
