@@ -4,9 +4,10 @@
  * no broker, telemetry opens no connection of its own on the bootstrap address: the answer is about
  * to name the brokers it should use instead (see `BrokerPool#telemetryCandidates`).
  *
- * Each holder adds one increment and one decrement and allocates nothing. A request sent through
- * `Broker#metadata` alone has one holder (two integer operations); a request of a refresh attempt
- * has three, the attempt, the shared request line and the broker (six integer operations).
+ * Each holder adds one increment and one decrement and allocates nothing per request. A request
+ * sent through `Broker#metadata` alone has one holder (two integer operations); a request of a
+ * refresh attempt has up to three, the attempt, the shared request line and the broker (up to six
+ * integer operations; concurrent demands that share one line round cost less each).
  */
 module.exports = class MetadataHold {
   /**

@@ -120,15 +120,13 @@ const knownTopicIds = (topicIds) => {
  * sent again routes by them. Best effort: a failure is logged and never changes how the batches
  * settle.
  * @param {import("../../types").Cluster} cluster
- * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined} results
- *   the answer; anything but an array carries no hint
+ * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} results the answer
  * @param {HintedRequest} request
  * @param {import('./generation')} [fence] the producer lifecycle the request was sent under
  * @param {import('../../types').Logger} logger
  * @returns {void}
  */
 const publishAnswerHints = (cluster, results, request, fence, logger) => {
-  if (!Array.isArray(results)) return
   let hints = null
   let nodeEndpoints
   for (const { error } of results) {

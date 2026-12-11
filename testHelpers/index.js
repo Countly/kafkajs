@@ -570,6 +570,7 @@ module.exports = {
   newLogger,
   retryProtocol,
   createTopic,
+  warmUpNewTopic,
   waitForTopicPropagation,
   disconnectPropagationBrokers,
   waitFor: testWaitFor,

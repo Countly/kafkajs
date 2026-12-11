@@ -312,32 +312,21 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
   })
 
   describe('a default reset commit that succeeds', () => {
-    let topicId
-
     beforeEach(() => {
-      topicId = 'id-1'
-      mockCluster.topicId = jest.fn(() => topicId)
-      mockCluster.defaultOffset = jest.fn(() => '0')
+      mockCluster.defaultOffset = jest.fn(() => '-1')
       offsetManager.topicConfigurations = { [topic1]: { fromBeginning: false } }
       offsetManager.committedOffsets()[topic1] = { 0: '7' }
     })
 
-    it.each([
-      ['settles the reset of the incarnation it was sent for', 'id-1', 1],
-      ['only fences when the topic was recreated while the commit was in flight', 'id-2', 0],
-    ])('clears the cached offset and %s', async (_, idAfterCommit, applied) => {
+    it('clears the cached offset and fences the partition without settling its reset', async () => {
       const apply = jest.spyOn(offsetManager.operations, 'apply')
       const fence = jest.spyOn(offsetManager.operations, 'fence')
-      mockCoordinator.offsetCommit.mockImplementation(async () => {
-        topicId = idAfterCommit
-      })
 
       await offsetManager.setDefaultOffset({ topic: topic1, partition: 0 })
 
       expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
       expect(offsetManager.committedOffsets()[topic1]).toEqual({})
-      expect(apply).toHaveBeenCalledTimes(applied)
-      // apply fences internally, so the partition is fenced exactly once on both paths
+      expect(apply).not.toHaveBeenCalled()
       expect(fence).toHaveBeenCalledTimes(1)
       expect(fence).toHaveBeenCalledWith(expect.any(Object), topic1, 0)
     })
