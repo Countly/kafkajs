@@ -39,6 +39,12 @@ const {
   AlterConfigOpTypes,
   KafkaJSShareGroupsNotSupportedError,
 } = require('../../index')
+const Connection = require('../../src/network/connection')
+const defaultSocketFactory = require('../../src/network/socketFactory')
+const FindCoordinator = require('../../src/protocol/requests/findCoordinator')
+const COORDINATOR_TYPES = require('../../src/protocol/coordinatorTypes')
+const { createLogger, LEVELS } = require('../../src/loggers')
+const LoggerConsole = require('../../src/loggers/console')
 const { writeEvidence } = require('../../testHelpers/e2eEvidence')
 const KdcFixture = require('../../testHelpers/kerberos')
 const {
@@ -156,13 +162,54 @@ const settledPartitions = (admin, topics) =>
   })
 
 /**
- * Waits until every key's coordinator partition is led by the moved node again.
+ * Asks one broker, over a connection of its own, which node coordinates each key.
+ * @param {number} port the broker's plaintext port
+ * @param {{ key: string, coordinatorType: number }[]} lookups
+ * @returns {Promise<string[]>} one line per key the broker does not name the moved node for
+ */
+const disagreementsOf = async (port, lookups) => {
+  const connection = new Connection({
+    host: HOST,
+    port,
+    logger: createLogger({ level: LEVELS.NOTHING, logCreator: LoggerConsole }),
+    socketFactory: defaultSocketFactory(),
+    clientId: `eo-coordinator-check-${nonce}`,
+    connectionTimeout: 3000,
+    requestTimeout: 10000,
+  })
+  const disagreements = []
+  try {
+    await connection.connect()
+    for (const { key, coordinatorType } of lookups) {
+      const request = FindCoordinator.protocol({ version: 4 })({
+        groupId: key,
+        coordinatorType,
+      })
+      const { errorCode, coordinator } = await connection.send(request)
+      if (errorCode !== 0 || coordinator.nodeId !== MOVED_NODE) {
+        disagreements.push(
+          `${key}: error ${errorCode}, node ${coordinator.nodeId} (${coordinator.host}:${coordinator.port})`
+        )
+      }
+    }
+  } finally {
+    await connection.disconnect()
+  }
+  return disagreements.map((line) => `port ${port} answers ${line}`)
+}
+
+/**
+ * Waits until every key's coordinator partition is led by the moved node again, and until each
+ * broker answers FindCoordinator with that node for every key, so no client is sent to another
+ * node by a broker that has not applied the election yet.
  * @param {import('../../types').Admin} admin a connected admin client
  * @param {{ groups: string[], transactions: string[] }} keys the coordinated keys
+ * @param {(nodeId: number) => number} plaintextPort a node's current plaintext port
  * @returns {Promise<void>}
+ * @throws {Error} after 120 s each, naming the brokers that still answer otherwise
  */
-const coordinatorsBack = (admin, { groups, transactions }) =>
-  waitUntil('coordinators back on the moved node', 120000, async () => {
+const coordinatorsBack = async (admin, { groups, transactions }, plaintextPort) => {
+  await waitUntil('coordinators back on the moved node', 120000, async () => {
     const [offsets, txn] = await settledPartitions(admin, [OFFSETS_TOPIC, TRANSACTION_TOPIC])
     const ledBy = (partitions, key) =>
       partitions.find(
@@ -172,6 +219,20 @@ const coordinatorsBack = (admin, { groups, transactions }) =>
       groups.every((key) => ledBy(offsets, key)) && transactions.every((key) => ledBy(txn, key))
     )
   })
+  const lookups = [
+    ...groups.map((key) => ({ key, coordinatorType: COORDINATOR_TYPES.GROUP })),
+    ...transactions.map((key) => ({ key, coordinatorType: COORDINATOR_TYPES.TRANSACTION })),
+  ]
+  let disagreements = []
+  await waitUntil('every broker naming the moved node as coordinator', 120000, async () => {
+    disagreements = (
+      await Promise.all([1, 2, 3].map((id) => disagreementsOf(plaintextPort(id), lookups)))
+    ).flat()
+    return disagreements.length === 0
+  }).catch((error) => {
+    throw new Error(`${error.message}; ${disagreements.slice(0, 6).join('; ')}`, { cause: error })
+  })
+}
 
 /**
  * Checks one role's sockets against its budget: its peak, and that it settles at or below its
@@ -453,6 +514,9 @@ describe('endpoint ownership (live)', () => {
   const censuses = []
   let setup
   let transactionVersion
+  /** @param {number} nodeId @returns {number} that node's current plaintext port */
+  const plaintextPort = (nodeId) =>
+    nodeId === MOVED_NODE ? move.current.plaintext : NODE_PLAINTEXT[nodeId]
 
   before(async () => {
     const census = new SocketCensus()
@@ -569,10 +633,7 @@ describe('endpoint ownership (live)', () => {
       )
 
       // Every lane makes a controller-directed call while the old active controller is down.
-      const controllerMove = new ControllerMove({
-        plaintextPort: (nodeId) =>
-          nodeId === MOVED_NODE ? move.current.plaintext : NODE_PLAINTEXT[nodeId],
-      })
+      const controllerMove = new ControllerMove({ plaintextPort })
       const controller = await step('controller move', () =>
         controllerMove.move(() =>
           eachLane('controller-directed call with the old controller down', (lane) =>
@@ -587,7 +648,7 @@ describe('endpoint ownership (live)', () => {
       )
 
       await step('preferred election', () => electPreferredLeaders())
-      await step('coordinators back', () => coordinatorsBack(setup.admin, keys))
+      await step('coordinators back', () => coordinatorsBack(setup.admin, keys, plaintextPort))
       const electedMarks = lanes.map(({ census }) => census.frames.mark())
       const commitMarks = await eachLane('second transaction', (lane) => lane.commit(2))
 
@@ -667,12 +728,17 @@ describe('endpoint ownership (live)', () => {
           lane.epochs.every((epoch, at) => at === 0 || epoch >= lane.epochs[at - 1]),
           `${name}: consumer-protocol member epoch went back (epochs ${lane.epochs})`
         )
-        const [committed] = await lane.admin.fetchOffsets({
-          groupId: lane.keys.offsets,
-          topics: [lane.topic],
+        // EndTxn answers before the broker applies the commit markers, so a plain read can lag. A
+        // stable read waits for them, and a commit that never lands still reads back as 1.
+        const [{ topics: committed }] = await lane.admin.fetchOffsetsForGroups({
+          groups: [{ groupId: lane.keys.offsets, topics: [{ topic: lane.topic }] }],
+          requireStable: true,
         })
         assert.deepEqual(
-          committed.partitions.map(({ partition, offset }) => [partition, offset]).sort(),
+          committed
+            .flatMap(({ partitions }) => partitions)
+            .map(({ partition, offset }) => [partition, offset])
+            .sort(),
           Array.from({ length: PARTITIONS }, (_, partition) => [partition, '2']),
           `${name}: offsets read back after the move`
         )
@@ -707,7 +773,16 @@ describe('endpoint ownership (live)', () => {
           sockets,
         })
       }
-    }, closeLanes)
+    }, closeLanes).catch((error) => {
+      // The checks after the steps run outside `eachLane`, so show every lane's warnings here.
+      if (!error.message.includes('last client warnings:')) {
+        const logs = lanes
+          .filter(({ log }) => log.length > 0)
+          .map(({ spec, log }) => `[${spec.name}]\n${log.join('\n')}`)
+        if (logs.length > 0) error.message += `\nlast client warnings:\n${logs.join('\n')}`
+      }
+      throw error
+    })
   })
 
   test('a share consumer follows a port-only move of its coordinator broker', async (t) => {
@@ -789,7 +864,7 @@ describe('endpoint ownership (live)', () => {
       await consumed()
 
       await electPreferredLeaders()
-      await coordinatorsBack(setup.admin, { groups: [groupId], transactions: [] })
+      await coordinatorsBack(setup.admin, { groups: [groupId], transactions: [] }, plaintextPort)
       const elected = census.frames.mark()
       await waitUntil(`ShareGroupHeartbeat on ${newAddress}`, 30000, () =>
         census.endpointsOf(API.SHARE_GROUP_HEARTBEAT, elected).includes(newAddress)
