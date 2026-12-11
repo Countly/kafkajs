@@ -134,6 +134,9 @@ describe('Protocol > Requests > Fetch > v4 > decodeMessages', () => {
       ['a sum that rounds as a number', 2n ** 53n - 1n, 2],
       ['a negative first offset', -5n, 3],
       ['a first offset below -2^53 whose number sum looks safe', -(2n ** 53n) - 1n, 2 ** 31 - 1],
+      ['a first offset of exactly 2^53', 2n ** 53n, 5],
+      ['a first offset of exactly -2^53', -(2n ** 53n), 5],
+      ['the smallest int64 first offset', -(2n ** 63n), 7],
     ])('is the exact signed 64-bit sum for %s', async (_, baseOffset, lastOffsetDelta) => {
       const decoded = await decode(batch({ baseOffset, partitionLeaderEpoch: 1, lastOffsetDelta }))
 
