@@ -37,14 +37,12 @@
  * control and closed data figures are reported, never judged. A record that declares a seed is a
  * control, never acceptance.
  *
- * Every child runs with exactly `MEMORY_FLAGS`, single-threaded, so no background compiler buffer
- * reaches data. Each checkpoint is read in the same tick as a full collection, so garbage the
- * settlement turns allocated is not data. The summary also reports, never judges, each arm's
- * peaks, data quantities and times, its data quantities without new space, the Theil–Sen data
- * slope per control lifecycle, its trend, settle rounds, the data steps inside settled readings
- * split by heap space, every seeded control's verdict and trend (`controls/`), and a
- * default-threaded twin of the public producer arm (`realism/public-producer.json`) against the
- * gated noise band.
+ * Every child runs with exactly `MEMORY_FLAGS`. Each checkpoint is read in the same tick as a full
+ * collection, so garbage the settlement turns allocated is not data. The summary also reports,
+ * never judges, each arm's peaks, data quantities and times, its data quantities without new
+ * space, the Theil–Sen data slope per control lifecycle, its trend, settle rounds, the data steps
+ * inside settled readings split by heap space, and every seeded control's verdict and trend
+ * (`controls/`).
  *
  * Usage: node scripts/e2e/telemetry/resourceArtifact.js <directory> --tree <hash> --node <version>
  */
@@ -55,7 +53,6 @@ const { StringDecoder } = require('node:string_decoder')
 const { compareSnapshots } = require('../../../testHelpers/resourceProbe')
 const {
   MEMORY_FLAGS,
-  DEFAULT_THREADED_FLAGS,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
   TREND,
@@ -76,7 +73,7 @@ const { median, theilSen } = require('../../../testHelpers/robustTrend')
 const SCHEMA = 10
 
 /** The largest data step between two collection checkpoints of one settled reading the report
- * expects of a single-threaded run, in bytes; a larger step is listed, never judged. */
+ * expects, in bytes; a larger step is listed, never judged. */
 const NOISE_STEP_BYTES = 16384
 
 /** The parts the report splits data into, by heap space; `external` is the fifth part. */
@@ -146,13 +143,6 @@ const trendSlope = (reads) => {
   return { medians, slope: stepSlope(medians) }
 }
 
-/** The report-only default-threaded arm: which arm and kind it repeats, and where it is recorded. */
-const REALISM = Object.freeze({
-  arm: 'public',
-  kind: 'producer',
-  file: 'realism/public-producer.json',
-})
-
 const KINDS = Object.freeze(['producer', 'consumer', 'admin', 'shareConsumer'])
 const ARMS = Object.freeze(['public', 'collector'])
 
@@ -169,11 +159,12 @@ const LIMITS = Object.freeze({
   /** Two-point closed growth the retained-ownership diagnostic reports against; never a gate. */
   closedTransient: 262144,
   /**
-   * The data trend ceiling, in bytes per lifecycle (`MemoryArmJudge#trend`). PROVISIONAL until
-   * measured: below half the smallest seeded per-lifecycle leak and at least three times the
-   * largest unseeded slope.
+   * The data trend ceiling, in bytes per lifecycle (`MemoryArmJudge#trend`). Unseeded slopes
+   * stayed within 1.8 KB on Node 22 and 0.9 KB on Node 24 and 26, so this is at least three times
+   * the largest. The smallest seeded data slope (fresh source compiled at every close) is 14.9 KB,
+   * more than twice this; every deliberate data leak is 131 KB or more.
    */
-  trendSlope: 32768,
+  trendSlope: 7168,
   firstUse: 1048576,
   closeAfterMarkMs: 10000,
   outputBytes: 65536,
@@ -716,47 +707,6 @@ const dataNoise = (arms) => {
     high: steps.length ? Math.max(...steps) : null,
     over,
   }
-}
-
-/**
- * Compares the report-only default-threaded arm with its gated twin. Its data gate quantities use
- * the median over each settled reading's checkpoints, since a background compiler buffer can
- * inflate one checkpoint; a quantity whose difference from the gated twin's lies outside the
- * gated noise band is a finding. Nothing here is a verdict.
- * @param {object|null} record the realism record, or null when none was recorded
- * @param {object|null} gated the gated twin's measures
- * @param {{low:number|null, high:number|null}} noise the gated noise band (`dataNoise`)
- * @param {{tree:string, node:string}} expected the tree and Node of this run
- * @returns {object|null} measures, differences and findings, or `{problem}` when the record is not
- *   a default-threaded run of this tree and Node
- */
-const realismOf = (record, gated, noise, { tree, node }) => {
-  if (!record) return null
-  const manifest = record.readings?.manifest
-  if (
-    record.arm !== REALISM.arm ||
-    record.kind !== REALISM.kind ||
-    record.stamp?.tree !== tree ||
-    record.stamp?.node !== node ||
-    manifest?.node !== node ||
-    !same(manifest?.execArgv, DEFAULT_THREADED_FLAGS) ||
-    record.exit?.code !== 0
-  )
-    return { problem: 'not a completed default-threaded run of this tree and Node' }
-  const peaks = attempt(() => new MemoryArmJudge(record).peaks())
-  const measured = armMeasures(record.readings, peaks, record.exit)
-  if (!measured || !gated?.final) return { problem: 'readings are not comparable' }
-  const band = noise.low === null ? null : { low: noise.low, high: noise.high }
-  const findings = []
-  const differences = {}
-  for (const quantity of ['controlData', 'firstUse', 'closed']) {
-    const difference = measured.median[quantity] - gated.final[quantity]
-    differences[quantity] = difference
-    if (!band || difference < band.low || difference > band.high)
-      findings.push(`default-threaded ${quantity} differs from the gated arm by ${difference} B`)
-  }
-  const { series, ...numbers } = measured
-  return { measured: numbers, noise: dataNoise([{ ...REALISM, measured }]), differences, findings }
 }
 
 /** Judges one recorded memory arm by recomputing every fact, difference and ceiling from it. */
@@ -1547,14 +1497,12 @@ const judgeMemoryArm = (record) => new MemoryArmJudge(record).evaluate()
  * @param {{ tree: string, node: string }} expected the tree and Node this run belongs to
  * @returns {{ ok: boolean, results: Array<{ arm: string, kind: string, verdict: string,
  *   problems: string[] }>, code: object[], measures: object[], noise: object,
- *   realism: object|null, controls: object[] }} one result per expected arm and kind; `ok` only
- *   when all pass. The
+ *   controls: object[] }} one result per expected arm and kind; `ok` only when all pass. The
  *   child must also have run on the Node the artifact is stamped for. Two artifacts that claim the
  *   same child identity fail both, so one child's control cannot serve another arm. The rest
  *   reports and never judges: `code` each readable arm's code windows (`codeWindow`), `measures`
  *   its peaks, data quantities and times (`armMeasures`), `noise` the gated data steps
- *   (`dataNoise`), `realism` the default-threaded arm (`realismOf`) and `controls` the seeded
- *   controls (`seededControls`).
+ *   (`dataNoise`) and `controls` the seeded controls (`seededControls`).
  */
 const validateResourceArtifacts = (directory, { tree, node }) => {
   const results = []
@@ -1606,17 +1554,6 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           verdict: 'fail',
           problems: ['artifact shares a child identity with another', ...results[index].problems],
         }
-  const noise = dataNoise(measures)
-  const twin = measures.find(({ arm, kind }) => arm === REALISM.arm && kind === REALISM.kind)
-  const realismFile = path.join(directory, REALISM.file)
-  const realism = realismOf(
-    fs.existsSync(realismFile)
-      ? (attempt(() => JSON.parse(fs.readFileSync(realismFile, 'utf8'))) ?? {})
-      : null,
-    twin?.measured ?? null,
-    noise,
-    { tree, node }
-  )
   return {
     ok: results.every((result) => result.verdict === 'pass'),
     results,
@@ -1626,8 +1563,7 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
       kind,
       ...numbers,
     })),
-    noise,
-    realism,
+    noise: dataNoise(measures),
     controls: seededControls(path.join(directory, 'controls')),
   }
 }
@@ -1685,10 +1621,8 @@ module.exports = {
   REGISTRY_PROBE,
   SCHEMA,
   NOISE_STEP_BYTES,
-  REALISM,
   armMeasures,
   dataNoise,
-  realismOf,
   foregroundCatalogue,
   immediateBoundary,
   judgeMemoryArm,

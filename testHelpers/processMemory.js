@@ -27,12 +27,11 @@ const SINGLE_THREADED = '--single-threaded'
  * bytecode from being flushed, so bytecode only grows when new source is compiled. Execution can
  * still grow compiled code and metadata; these flags do not establish retained stability.
  *
- * `--single-threaded` is a gate-semantics choice. On Node 24 and 26 the background optimizing
- * compiler holds allocation buffers of 160–440 KB in old, code and trusted space, and V8 counts an
- * open buffer as used. A buffer held across a reading moved data by 77–233 KB in about one series
- * in four, which no read protocol can detect. Without background threads the data noise is about
- * ±3 KB on every Node line. Retention is unchanged, but RSS, peaks and timings are those of a
- * single-threaded engine; `DEFAULT_THREADED_FLAGS` keeps a report-only arm on the default engine.
+ * The engine keeps its background threads. A background compiler buffer held across one reading
+ * can move data by a few hundred KB, which is why retention is judged as a robust trend rather
+ * than by two readings: over 40 lifecycles the unseeded slope stayed within 1.8 KB per lifecycle
+ * with or without `--single-threaded`, and the single-threaded engine raised the Node 26 setup peak
+ * past its 96 MiB allowance.
  */
 const MEMORY_FLAGS = Object.freeze([
   '--expose-gc',
@@ -41,11 +40,7 @@ const MEMORY_FLAGS = Object.freeze([
   '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
-  SINGLE_THREADED,
 ])
-
-/** The report-only realism arm's flags: `MEMORY_FLAGS` on the default, multi-threaded engine. */
-const DEFAULT_THREADED_FLAGS = Object.freeze(MEMORY_FLAGS.filter((f) => f !== SINGLE_THREADED))
 
 /**
  * @param {readonly string[]} flags the exact node flags a measured process must run with
@@ -56,14 +51,6 @@ const flagsProblem = (flags, execArgv = process.execArgv) =>
   execArgv.length === flags.length && flags.every((flag, i) => execArgv[i] === flag)
     ? null
     : `node ran with [${execArgv.join(' ')}], not [${flags.join(' ')}]`
-
-/**
- * @param {object} [env] the environment, `process.env` by default
- * @returns {readonly string[]} the flags a resource child must run with: `DEFAULT_THREADED_FLAGS`
- *   when `RESOURCE_THREADS` is `default` (the realism arm), `MEMORY_FLAGS` otherwise
- */
-const resourceFlags = (env = process.env) =>
-  env.RESOURCE_THREADS === 'default' ? DEFAULT_THREADED_FLAGS : MEMORY_FLAGS
 
 /** Collection convergence is stricter than any retained gate; it never changes an acceptance value. */
 const SETTLE = Object.freeze({ rounds: 6, bytes: 16384 })
@@ -797,9 +784,7 @@ class BoundaryWitness {
 module.exports = {
   SINGLE_THREADED,
   MEMORY_FLAGS,
-  DEFAULT_THREADED_FLAGS,
   flagsProblem,
-  resourceFlags,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
   TREND,

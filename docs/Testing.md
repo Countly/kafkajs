@@ -656,13 +656,11 @@ handled prefix is accepted and the rest released.
 
 Five-minute workers use exactly
 `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`; the live-flags journal controls
-use the same flags for comparability. Resource children keep their eager-compilation flags, and
-long-window workers use `--expose-gc --no-flush-bytecode --single-threaded`. Every process whose
-data is judged (resource children and long-window workers) runs `--single-threaded`: on Node 24 and
-26 the background compiler holds allocation buffers of a few hundred KB that V8 counts as used, so a
-reading could carry one. Each such process checks its own flags and takes no reading without them.
-The resource job also runs one default-threaded public producer arm per Node; the validator reports
-its data, by median per settled reading, against the gated arms' noise band and never judges it.
+use the same flags for comparability. Resource children keep their eager-compilation flags with the
+engine's background threads, since their data is judged by a slope over 40 lifecycles that a buffer
+held across one reading does not move. Long-window workers use
+`--expose-gc --no-flush-bytecode --single-threaded`. Each such process checks its own flags and
+takes no reading without them.
 
 Memory is judged per worker against its own telemetry-disabled control of the same kind in the same
 process. In this five-minute lane the control first runs its catalogue and idle window once before C0:

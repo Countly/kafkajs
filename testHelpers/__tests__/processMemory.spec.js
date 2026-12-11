@@ -1,6 +1,5 @@
 const fs = require('fs')
 const {
-  DEFAULT_THREADED_FLAGS,
   MEMORY_FLAGS,
   PEAK_SOURCE,
   WINDOW_CAPACITY,
@@ -11,7 +10,6 @@ const {
   dataBytes,
   flagsProblem,
   readProcStatus,
-  resourceFlags,
   selectPeakSource,
   sourceBytes,
   TREND,
@@ -348,6 +346,7 @@ describe('ProcessMemory', () => {
       },
     })
     let cycles = 0
+    const lasts = []
     const roles = []
     const trend = await runTrend({
       memory,
@@ -357,7 +356,8 @@ describe('ProcessMemory', () => {
           return work()
         },
       },
-      cycle: async () => {
+      cycle: async (last) => {
+        lasts.push(last)
         cycles++
         heap += 100
         torn = cycles === 7
@@ -365,6 +365,8 @@ describe('ProcessMemory', () => {
     })
 
     expect(cycles).toBe(TREND.lifecycles)
+    expect(lasts.indexOf(true)).toBe(TREND.lifecycles - 1)
+    expect(lasts.filter(Boolean)).toHaveLength(1)
     expect(roles).toEqual(Array(TREND.lifecycles).fill('fixture'))
     expect(trend.names).toEqual(['old_space', 'code_space'])
     expect(trend.points).toHaveLength(TREND.lifecycles)
@@ -506,21 +508,12 @@ describe('ProcessMemory', () => {
       '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
-      '--single-threaded',
     ])
-  })
-
-  test('keeps the default multi-threaded engine only for the report-only resource arm', () => {
-    expect(DEFAULT_THREADED_FLAGS).toEqual(MEMORY_FLAGS.slice(0, -1))
-    expect(DEFAULT_THREADED_FLAGS).not.toContain('--single-threaded')
-    expect(resourceFlags({})).toBe(MEMORY_FLAGS)
-    expect(resourceFlags({ RESOURCE_THREADS: 'single' })).toBe(MEMORY_FLAGS)
-    expect(resourceFlags({ RESOURCE_THREADS: 'default' })).toBe(DEFAULT_THREADED_FLAGS)
   })
 
   test('takes no settled reading in a process without exactly the flags it requires', async () => {
     for (const execArgv of [
-      [...DEFAULT_THREADED_FLAGS],
+      [...MEMORY_FLAGS, '--single-threaded'],
       [...MEMORY_FLAGS, '--inspect'],
       [...MEMORY_FLAGS].reverse(),
       [],

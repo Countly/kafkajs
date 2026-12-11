@@ -23,11 +23,11 @@ const {
   PendingSampler,
   NativeJournal,
   hostContext,
-  resourceFlags,
+  MEMORY_FLAGS,
   SAMPLE_MS,
 } = require(path.join(ROOT, 'testHelpers', 'processMemory.js'))
 
-const memory = new ProcessMemory({ flags: resourceFlags() })
+const memory = new ProcessMemory({ flags: MEMORY_FLAGS })
 const startup = { ...memory.current(), modules: process.moduleLoadList.length }
 memory.mark('startup')
 

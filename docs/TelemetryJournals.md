@@ -216,16 +216,17 @@ These diagnostics are not live-worker attribution or acceptance evidence.
 
 The separate broker-free resource artifacts use schema 10. Data is the used size of V8's object
 spaces plus external memory. Retention after the measured pass is the Theil–Sen slope of 40
-lifecycle points, each the median of three stable reads; bytecode and script source may rise at
+lifecycle points, each the median of three stable reads, and must be at most 7,168 bytes per
+lifecycle; bytecode and script source may rise at
 most 1 KiB above the first point. The two-point control and closed data figures are reported and
 never judged. Raw retained bytes and the engine readings remain recorded, and the validator
 recomputes the data quantity; RSS, external, peak and active-retention gates keep their original
 quantities. Every active
 reading and collection checkpoint still faces the 8 MiB ceiling; unsettled active readings are recorded
 as facts. Control, matched, warm-up and closed readings still require settlement. Memory children use
-`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags and
-`--single-threaded`. Five-minute live workers and live-flags controls use the same young-space pin
-without eager compilation or `--single-threaded`; long-window workers use
+`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags. Five-minute
+live workers and live-flags controls use the same young-space pin without eager compilation;
+long-window workers use
 `--expose-gc --no-flush-bytecode --single-threaded`.
 
 One measured warm-up lifecycle of the same kind and arm completes the same catalogue, closes and

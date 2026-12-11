@@ -665,7 +665,8 @@ const runControl = async ({ kind, lifecycles, memory, roles, journal, live }) =>
  * @param {object} trend
  * @param {import('../../../../testHelpers/processMemory').ProcessMemory} trend.memory the meter
  * @param {import('../../../../testHelpers/resourceProbe').ResourceRoles} trend.roles the roles
- * @param {() => Promise<void>} trend.cycle one lifecycle of the arm, ending once it is released
+ * @param {(last: boolean) => Promise<void>} trend.cycle one lifecycle of the arm, ending once it
+ *   is released; `last` is true for the final lifecycle only
  * @param {(() => void)|null} [trend.beforeRead] seeded-control hook run just before each point's reads
  * @returns {Promise<{names: string[], points: Array<{at: number, bytecode: number,
  *   scripts: number, reads: number[][], problem?: string}>}>} the space names and per point its
@@ -681,7 +682,7 @@ const runTrend = async ({ memory, roles, cycle, beforeRead = null }) => {
   const scalars = new Float64Array(lifecycles * 3)
   const problems = new Array(lifecycles).fill(null)
   for (let lifecycle = 0; lifecycle < lifecycles; lifecycle++) {
-    await cycle()
+    await cycle(lifecycle === lifecycles - 1)
     const point = await roles.run('fixture', () => memory.trendPoint(beforeRead))
     point.reads.forEach((read, index) => {
       rows.set(packRead(names, read), (lifecycle * reads + index) * width)

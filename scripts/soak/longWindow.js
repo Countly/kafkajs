@@ -20,8 +20,8 @@ const MINUTE_MS = 60000
 /**
  * The frozen method. `thresholds` are the S1/S2 limits and the S3 sigma count; the sizes
  * are what the longer run needs to keep the existing journals, segments and IPC bounds from overflowing.
- * Workers run single-threaded, like the resource arms (`MEMORY_FLAGS`), because their data series
- * is judged; version 4 refuses the default-threaded records of version 3.
+ * Workers run single-threaded because their two-point data series is judged; version 4 refuses the
+ * default-threaded records of version 3.
  */
 const LONG_WINDOW = Object.freeze({
   version: 4,

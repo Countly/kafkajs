@@ -6,7 +6,7 @@ const vm = require('vm')
 const { createResourceProbe, compareSnapshots, ResourceRoles } = require('../resourceProbe')
 const { exposedGc } = require('../exposedGc')
 const { createFakeSocketFactory, socketCounts } = require('../fakeSocket')
-const { DEFAULT_THREADED_FLAGS, TREND } = require('../processMemory')
+const { TREND } = require('../processMemory')
 const { deltaRows, sumRows } = require('../heapSpaces')
 const {
   ARMS,
@@ -14,7 +14,6 @@ const {
   LIMITS,
   MemoryArmJudge,
   MemoryOutput,
-  REALISM,
   REGISTRY_PROBE,
   SCHEMA,
   foregroundCatalogue,
@@ -887,7 +886,6 @@ describe('resource artifact validation', () => {
             '--no-flush-bytecode',
             '--min-semi-space-size=1',
             '--max-semi-space-size=1',
-            '--single-threaded',
           ],
           instrumented: { inspector: false, coverage: false, jest: false },
           peakSource: { name: 'proc-self-status-vmhwm', units: 'bytes' },
@@ -1251,14 +1249,19 @@ describe('resource artifact validation', () => {
     test('rejects schema 7, whose children ran with background compiler threads', () => {
       const old = record('public')
       old.schema = 7
-      old.readings.manifest.execArgv = [...DEFAULT_THREADED_FLAGS]
-      expect(SCHEMA).toBe(9)
       expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
     })
 
     test('rejects schema 8, whose checkpoints were read two turns after the last collection', () => {
       const old = record('public')
       old.schema = 8
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('rejects schema 9, whose data gate compared two checkpoints instead of a trend', () => {
+      const old = record('public')
+      old.schema = 9
+      expect(SCHEMA).toBe(10)
       expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
     })
 
@@ -1961,7 +1964,7 @@ describe('resource artifact validation', () => {
   })
 
   describe('memory child flags', () => {
-    test.each(['--min-semi-space-size=1', '--max-semi-space-size=1', '--single-threaded'])(
+    test.each(['--min-semi-space-size=1', '--max-semi-space-size=1'])(
       'rejects a child missing %s',
       (flag) => {
         const result = judged('public', (r) => {
@@ -1979,6 +1982,7 @@ describe('resource artifact validation', () => {
         'conflicting extra semi-space flags',
         (argv) => [...argv, '--min-semi-space-size=16', '--max-semi-space-size=16'],
       ],
+      ['a single-threaded engine', (argv) => [...argv, '--single-threaded']],
       ['reordered flags', (argv) => [...argv].reverse()],
       ['a flag string instead of an array', (argv) => argv.join(' ')],
     ])('rejects %s', (_name, change) => {
@@ -3330,7 +3334,6 @@ describe('resource artifact validation', () => {
           },
         ],
       })
-      expect(checked.realism).toBeNull()
     })
 
     test('reports data without new space, the Theil–Sen control slope and the settle rounds, without judging them', () => {
@@ -3352,34 +3355,6 @@ describe('resource artifact validation', () => {
       })
       expect(measured.controlSlope).toBe(50000)
       expect(measured.settleRounds).toEqual({ control: 2, other: 2 })
-    })
-
-    test('compares the default-threaded arm by its medians against the gated noise band, never judging it', () => {
-      writeAll()
-      const realism = record(REALISM.arm, REALISM.kind)
-      realism.readings.manifest.execArgv = [...DEFAULT_THREADED_FLAGS]
-      realism.readings.manifest.childId = 'child-realism'
-      const [torn, last] = realism.readings.closed.gc.checkpoints
-      torn.spaces.old_space += 200000
-      grow(last, 30000)
-      fs.mkdirSync(path.dirname(path.join(directory, REALISM.file)))
-      fs.writeFileSync(path.join(directory, REALISM.file), JSON.stringify(realism))
-
-      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
-
-      expect(checked.ok).toBe(true)
-      expect(checked.results).toHaveLength(8)
-      expect(checked.realism).toMatchObject({
-        measured: { invalid: 1 },
-        differences: { controlData: 0, firstUse: 0, closed: 30000 },
-        findings: ['default-threaded closed differs from the gated arm by 30000 B'],
-      })
-
-      realism.readings.manifest.execArgv = record('public').readings.manifest.execArgv
-      fs.writeFileSync(path.join(directory, REALISM.file), JSON.stringify(realism))
-      expect(validateResourceArtifacts(directory, { tree: TREE, node: NODE }).realism).toEqual({
-        problem: 'not a completed default-threaded run of this tree and Node',
-      })
     })
   })
 })
