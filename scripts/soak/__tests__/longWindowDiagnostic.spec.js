@@ -308,7 +308,10 @@ describe('long-window driver', () => {
     const read = (name) => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
     for (const name of ['long-window.json', 'workers.json']) {
       const archived = read(name)
-      expect(archived.candidate).toMatchObject({ version: 2, v8Flags: ['--no-flush-bytecode'] })
+      expect(archived.candidate).toMatchObject({
+        version: LONG_WINDOW.version,
+        v8Flags: ['--no-flush-bytecode'],
+      })
       for (const worker of archived.workers)
         expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode'])
     }

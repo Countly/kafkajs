@@ -23,7 +23,7 @@ const { ShareAllocationProfile, topStacks, PROFILE_LIMITS } = require('../shareA
 const fixture = () => {
   const state = { at: 0, vmrss: 1000, vmhwm: 1200, pending: 0 }
   const peak = new SharePeak({
-    reserveBytes: 23192560,
+    reserveBytes: 23193584,
     now: () => state.at,
     proc: () => ({ vmrss: state.vmrss, vmhwm: state.vmhwm }),
     usage: () => ({ rss: 1001, heapTotal: 800, heapUsed: 600, external: 200, arrayBuffers: 100 }),
@@ -54,7 +54,7 @@ describe('share peak attribution', () => {
       acceptanceEligible: false,
       attributionComplete: false,
       complete: true,
-      reserveBytes: 23192560,
+      reserveBytes: 23193584,
       pollMs: 20,
       gridMs: 1000,
     })
@@ -144,9 +144,9 @@ describe('share peak attribution', () => {
     expect(peak.report()).toMatchObject({
       complete: false,
       diagnosticReserveBytes: bytes,
-      reserveBytes: 23192560,
+      reserveBytes: 23193584,
     })
-    expect(declaredJournalBytes('shareConsumer')).toBe(23192560)
+    expect(declaredJournalBytes('shareConsumer')).toBe(23193584)
   })
 
   test('runs the disabled share foreground, registry and public reopen without telemetry calls', async () => {

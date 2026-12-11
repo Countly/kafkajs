@@ -112,28 +112,45 @@ const stagesOf = (lifecycleMs = 4000) =>
 const EXTERNAL = MIB
 
 /**
+ * Space sizes are whole bytes, so the old space holds the whole part of the data less external,
+ * and external carries the rest of a fractional data series.
+ * @param {number} data object spaces plus external @param {number} code engine spaces
+ * @returns {{old: number, code: number, external: number}} the parts of one reading
+ */
+const partsOf = (data, code) => {
+  const old = Math.floor(data) - EXTERNAL
+  return { old, code: Math.round(code), external: data - old }
+}
+
+/**
  * @returns {object} one worker sample taken at `at` ms into the phase, 350 ms of collection, whose
  *   object spaces plus external are `data` and whose engine spaces are `code`
  */
-const sampleOf = (at, data, code) => ({
-  admittedAtMs: at,
-  completedAtMs: at + 360,
-  snapshot: {
-    memory: {
-      at: PHASE_AT + at + 350,
-      heapUsed: data + code - EXTERNAL,
-      external: EXTERNAL,
-      retainedBytes: data + code,
-      gc: { admittedAt: PHASE_AT + at + 10, completedAt: PHASE_AT + at + 350, observed: 2 },
+const sampleOf = (at, data, code) => {
+  const parts = partsOf(data, code)
+  return {
+    admittedAtMs: at,
+    completedAtMs: at + 360,
+    snapshot: {
+      memory: {
+        at: PHASE_AT + at + 350,
+        heapUsed: parts.old + parts.code,
+        external: parts.external,
+        retainedBytes: data + code,
+        gc: { admittedAt: PHASE_AT + at + 10, completedAt: PHASE_AT + at + 350, observed: 2 },
+      },
     },
-  },
-})
+  }
+}
 
 /** @returns {Array<Array>} heap space rows `[name, size, used, physical]` for `data` and `code` */
-const spacesOf = (data, code) => [
-  ['old_space', data - EXTERNAL + 4096, data - EXTERNAL, data - EXTERNAL],
-  ['code_space', code + 4096, code, code],
-]
+const spacesOf = (data, code) => {
+  const parts = partsOf(data, code)
+  return [
+    ['old_space', parts.old + 4096, parts.old, parts.old],
+    ['code_space', parts.code + 4096, parts.code, parts.code],
+  ]
+}
 
 const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
 
@@ -215,6 +232,8 @@ describe('long-window shadow candidate', () => {
       maskingSlopeBytesPerMinute: -32 * KIB,
       endpointBytes: MIB,
       firstUseBytes: MIB,
+      sourceGrowthBytes: KIB,
+      engineWindowBytes: 2 * MIB,
       sigmas: 3,
     })
     expect(LONG_WINDOW.arms).toEqual(['unseeded', 'seeded', 'warmup-seed'])
@@ -272,9 +291,9 @@ describe('long-window sizing', () => {
     expect(sizes.records).toBe(10000)
     expect(sizes.scenario).toBe('telemetry-churn')
     expect(sizes.plan).toMatchObject({ perKind: 7, cap: 16 })
-    expect(sizes.declared.share).toBe(23192560)
-    expect(sizes.declared.shareImplicit).toBe(23192560)
-    expect(sizes.allowance.share).toBe(sizes.allowance.setupPeak + 23192560)
+    expect(sizes.declared.share).toBe(23193584)
+    expect(sizes.declared.shareImplicit).toBe(23193584)
+    expect(sizes.allowance.share).toBe(sizes.allowance.setupPeak + 23193584)
     expect(sizes.allowance.producer).toBe(sizes.allowance.setupPeak)
     expect(sizes.plain.slots).toHaveLength(100)
     expect(sizes.plain.slots[0]).toBe(60000)
@@ -326,7 +345,7 @@ describe('long-window sizing', () => {
     expect(declaredJournalBytes('producer', { ...TELEMETRY, nativeRows: 1025 }) - base).toBe(
       2048 + 256
     )
-    expect(declaredJournalBytes('producer', { ...TELEMETRY, engineRows: 65 }) - base).toBe(64)
+    expect(declaredJournalBytes('producer', { ...TELEMETRY, engineRows: 65 }) - base).toBe(80)
     expect(declaredJournalBytes('producer', { ...TELEMETRY, heapSpaceRows: 2 }) - base).toBe(
       2 * LONG_WINDOW.heapSpaceRowBytes
     )
