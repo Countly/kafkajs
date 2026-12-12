@@ -17,6 +17,7 @@ const {
   MemoryOutput,
   REGISTRY_PROBE,
   SCHEMA,
+  SETUP_PEAK,
   floorPeak,
   foregroundCatalogue,
   judgeMemoryArm,
@@ -1056,6 +1057,16 @@ describe('resource artifact validation', () => {
     }
   }
   const B = 73 * MIB
+  /** The setup allowance of the records' Node 26, and the problem past it. */
+  const SETUP = SETUP_PEAK[26]
+  const OVER_SETUP = 'setup exceeds the 99 MiB admission allowance of Node 26'
+  /** Moves a record, its producer, stamp and floor to another Node version. */
+  const onNode = (version) => (r, whole) => {
+    r.manifest.node = version
+    whole.exit.producer.node = version
+    whole.stamp.node = version
+    whole.floor.readings.manifest.node = version
+  }
 
   describe('diagnostic acceptance isolation and recorded boundary replay', () => {
     test.each([{ diagnostic: true }, { acceptanceEligible: false }])(
@@ -1191,13 +1202,7 @@ describe('resource artifact validation', () => {
     })
 
     test.each([
-      [
-        'setup',
-        'control:c0',
-        96 * MIB + 1,
-        'inconclusive',
-        'setup exceeds the 96 MiB admission allowance',
-      ],
+      ['setup', 'control:c0', SETUP + 1, 'inconclusive', OVER_SETUP],
       [
         'delta',
         'enabled:gzip',
@@ -2609,17 +2614,36 @@ describe('resource artifact validation', () => {
       }
     )
 
-    test('admits a setup peak of 96 MiB and not a byte more, whatever follows', () => {
-      const setup = (bytes) => (r) => {
-        markOf(r, 'control:released').vmhwm = bytes
-        raiseFrom(r, 'warmup:matched', Math.max(bytes, 120 * MIB))
-      }
+    test.each([
+      ['22', 'v22.24.0', 86],
+      ['24', 'v24.24.0', 97],
+      ['26', 'v26.15.0', 99],
+    ])(
+      'admits a Node %s setup peak up to its allowance and not a byte more, whatever follows',
+      (major, version, mib) => {
+        const setup = (bytes) => (r, whole) => {
+          onNode(version)(r, whole)
+          markOf(r, 'control:released').vmhwm = bytes
+          raiseFrom(r, 'warmup:matched', Math.max(bytes, 120 * MIB))
+        }
 
-      expect(LIMITS.setupPeak).toBe(100663296)
-      expect(judged('public', setup(LIMITS.setupPeak))).toEqual({ verdict: 'pass', problems: [] })
-      expect(judged('public', setup(LIMITS.setupPeak + 1))).toEqual({
+        expect(SETUP_PEAK[major]).toBe(mib * MIB)
+        expect(judged('public', setup(mib * MIB))).toEqual({ verdict: 'pass', problems: [] })
+        expect(judged('public', setup(mib * MIB + 1))).toEqual({
+          verdict: 'inconclusive',
+          problems: [`setup exceeds the ${mib} MiB admission allowance of Node ${major}`],
+        })
+      }
+    )
+
+    test('admits no setup on a Node without a measured allowance', () => {
+      expect(judged('public', onNode('v28.0.0'))).toEqual({
         verdict: 'inconclusive',
-        problems: ['setup exceeds the 96 MiB admission allowance'],
+        problems: ['no setup admission allowance for Node 28'],
+      })
+      expect(judged('public', onNode('28'))).toEqual({
+        verdict: 'inconclusive',
+        problems: ['no setup admission allowance for Node 28'],
       })
     })
 
@@ -2633,10 +2657,7 @@ describe('resource artifact validation', () => {
         raiseFrom(r, 'control:c0', 140 * MIB)
       })
 
-      expect(result).toEqual({
-        verdict: 'inconclusive',
-        problems: ['setup exceeds the 96 MiB admission allowance'],
-      })
+      expect(result).toEqual({ verdict: 'inconclusive', problems: [OVER_SETUP] })
     })
 
     test('counts an earlier peak: a high water set before the enabled arm still dominates it', () => {
@@ -2663,22 +2684,23 @@ describe('resource artifact validation', () => {
     })
 
     test('allows the whole arm to reach 160 MiB with a control of 96 MiB, and not a byte more', () => {
+      const control = 96 * MIB
       const arm = (peak) => (r) => {
-        for (const reading of [r.c0, r.c1, r.released]) reading.rss = LIMITS.setupPeak
+        for (const reading of [r.c0, r.c1, r.released]) reading.rss = control
         for (const phase of ['control:c0', 'control:c1', 'control:released']) {
-          markOf(r, phase).rss = LIMITS.setupPeak
-          markOf(r, phase).covered = LIMITS.setupPeak
+          markOf(r, phase).rss = control
+          markOf(r, phase).covered = control
         }
-        raiseFrom(r, 'control:c0', LIMITS.setupPeak)
+        raiseFrom(r, 'control:c0', control)
         raiseFrom(r, 'enabled:start', peak)
       }
 
       expect(LIMITS.absolutePeak).toBe(167772160)
-      expect(judged('public', arm(LIMITS.setupPeak + LIMITS.rssDelta))).toEqual({
+      expect(judged('public', arm(control + LIMITS.rssDelta))).toEqual({
         verdict: 'pass',
         problems: [],
       })
-      expect(judged('public', arm(LIMITS.setupPeak + LIMITS.rssDelta + 1)).problems).toEqual([
+      expect(judged('public', arm(control + LIMITS.rssDelta + 1)).problems).toEqual([
         'absolute current-image peak exceeds 160 MiB',
         'telemetry RSS peak exceeds 64 MiB above the disabled control',
       ])
@@ -2686,20 +2708,17 @@ describe('resource artifact validation', () => {
 
     test('judges the absolute backstop even when the control is inadmissible, and never passes it', () => {
       const inadmissible = (peak) => (r) => {
-        markOf(r, 'control:released').vmhwm = LIMITS.setupPeak + 1
+        markOf(r, 'control:released').vmhwm = SETUP + 1
         raiseFrom(r, 'warmup:matched', peak)
       }
 
       expect(judged('public', inadmissible(LIMITS.absolutePeak))).toEqual({
         verdict: 'inconclusive',
-        problems: ['setup exceeds the 96 MiB admission allowance'],
+        problems: [OVER_SETUP],
       })
       expect(judged('public', inadmissible(LIMITS.absolutePeak + 1))).toEqual({
         verdict: 'fail',
-        problems: [
-          'absolute current-image peak exceeds 160 MiB',
-          'setup exceeds the 96 MiB admission allowance',
-        ],
+        problems: ['absolute current-image peak exceeds 160 MiB', OVER_SETUP],
       })
     })
 

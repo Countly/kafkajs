@@ -18,7 +18,7 @@
  * Epeak   = the same maximum over the external bytes
  * data(x) = used bytes of V8's object spaces + external, at the final settle checkpoint
  * RSS     delta P - B <= 64 MiB,  P <= 160 MiB,  external delta Epeak - Eref <= 64 MiB
- * control C1 and C0 settled readings within 2 MiB RSS; setup peak <= 96 MiB
+ * control C1 and C0 settled readings within 2 MiB RSS; setup peak <= SETUP_PEAK of the Node
  * warm-up one full throwaway pass of the same kind and arm runs before M; M0 is its reading at the
  *         M position, and data(M) - data(M0) <= 1 MiB
  * trend   after the measured pass, 40 more lifecycles of the same client (or collector), one point
@@ -147,11 +147,31 @@ const trendSlope = (reads) => {
 const KINDS = Object.freeze(['producer', 'consumer', 'admin', 'shareConsumer'])
 const ARMS = Object.freeze(['public', 'collector'])
 
+/**
+ * The setup admission allowance by Node major, in bytes: the absolute peak through the control's
+ * release (`peaks().setupPeak`) may not exceed it. Each entry is the largest unseeded setup peak of
+ * 30 GitHub resource jobs on that Node (2026-12-12; 240 arms each: 85,319,680 / 97,406,976 /
+ * 99,041,280 B) plus 4 MiB, rounded up to a whole MiB. 4 MiB is at least twice the widest spread of
+ * one kind over those jobs on any Node (1.74 MB). The increment above the runtime floor differs by
+ * about 9 MB between Node 22 and Node 24/26, so the allowance is per Node. A Node without an entry
+ * has no allowance: its arms stay inconclusive until it is measured the same way.
+ */
+const SETUP_PEAK = Object.freeze({ 22: 90177536, 24: 101711872, 26: 103809024 })
+
+/**
+ * @param {string|undefined} node a Node version such as `v26.15.0`
+ * @returns {{major: string|null, bytes: number|null}} its major and setup allowance, null when the
+ *   version is not readable or the major has no entry in `SETUP_PEAK`
+ */
+const setupAllowance = (node) => {
+  const major = /^v(\d+)\./.exec(node ?? '')?.[1] ?? null
+  return { major, bytes: Object.hasOwn(SETUP_PEAK, major ?? '') ? SETUP_PEAK[major] : null }
+}
+
 /** The acceptance values of one single-client memory arm, in bytes and milliseconds. */
 const LIMITS = Object.freeze({
   rssDelta: 67108864,
   externalDelta: 67108864,
-  setupPeak: 100663296,
   absolutePeak: 167772160,
   controlRss: 2097152,
   /** Two-point control drift the retained-ownership diagnostic reports against; never a gate. */
@@ -1232,8 +1252,14 @@ class MemoryArmJudge {
       this.wait('control RSS is unstable')
       admitted = false
     }
-    if (peaks.setupPeak > LIMITS.setupPeak) {
-      this.wait('setup exceeds the 96 MiB admission allowance')
+    const allowance = setupAllowance(manifest.node)
+    if (allowance.bytes === null) {
+      this.wait(`no setup admission allowance for Node ${allowance.major ?? manifest.node}`)
+      admitted = false
+    } else if (peaks.setupPeak > allowance.bytes) {
+      this.wait(
+        `setup exceeds the ${allowance.bytes / 1048576} MiB admission allowance of Node ${allowance.major}`
+      )
       admitted = false
     }
     return admitted
@@ -1680,6 +1706,7 @@ module.exports = {
   RECORD_BYTES,
   REGISTRY_PROBE,
   SCHEMA,
+  SETUP_PEAK,
   NOISE_STEP_BYTES,
   armMeasures,
   codeReport,
@@ -1693,6 +1720,7 @@ module.exports = {
   registryCatalogue,
   registryEntry,
   registryFingerprint,
+  setupAllowance,
   validateResourceArtifacts,
 }
 

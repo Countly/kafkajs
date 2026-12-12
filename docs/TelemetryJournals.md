@@ -99,7 +99,8 @@ All declared journal bytes count toward the baseline, the setup peak and the 160
 peak. The share consumer's setup allowance is **96 MiB plus its declared journal bytes**,
 100,663,296 + 23,192,560 = 123,855,856 bytes (118.12 MiB); every other kind keeps 96 MiB. The
 64 MiB increase over the control and the 160 MiB absolute peak are unchanged for every kind.
-The broker-free resource lane keeps its own unchanged 96 MiB allowance.
+The broker-free resource lane has its own per-Node setup allowance, measured on its own children
+(see `docs/Testing.md`).
 
 The extra allowance is an exact constant, never a measurement: `declaredJournalBytes(kind)` sums
 the allocations that the journal limits imply. The worker records it as

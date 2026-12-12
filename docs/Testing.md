@@ -496,7 +496,7 @@ and settlement included) and of the sampled peak; the external peak is taken the
 | Gate | Limit |
 |---|---|
 | Control stability: C1 against C0 | RSS within 2 MiB |
-| Setup and control absolute peak (through the control's release) | at most 96 MiB |
+| Setup and control absolute peak (through the control's release) | at most the Node's allowance: 86 MiB on Node 22, 97 MiB on Node 24, 99 MiB on Node 26 |
 | Telemetry RSS peak above the control, P minus B | at most 64 MiB |
 | Whole-arm absolute peak P | at most 160 MiB |
 | External memory peak above the control | at most 64 MiB (`arrayBuffers` is inside external and is never added again) |
@@ -504,10 +504,17 @@ and settlement included) and of the sampled peak; the external peak is taken the
 | First use | first use M − M0 ≤ 1 MiB in data |
 | Data trend over 40 lifecycles after the measured pass | Theil–Sen slope at most `LIMITS.trendSlope` bytes per lifecycle |
 
+The setup allowance (`SETUP_PEAK` in `resourceArtifact.js`) comes from data: per Node, the largest
+unseeded setup peak of 30 GitHub resource jobs plus 4 MiB, rounded up to a whole MiB. 4 MiB is at least
+twice the widest spread of one kind over those jobs on any Node. Seeded controls are held to the same
+allowance. A Node without an entry has no allowance, so its arms are inconclusive until it is measured
+the same way; an entry changes only with a new measurement of at least 30 jobs.
+
 Each resource job also runs one runtime floor child (`runtimeFloorChild.js`): the same flags, the same
 memory probe and the control's settled readings, but no package. Every arm's record carries it, and the
 summary reports each arm's and seeded control's setup peak, the floor's own peak through the same phase,
-and the increment between them. These three numbers are reported and never judged.
+and the increment between them. These three numbers are reported and never judged. The increment
+differs by about 9 MB between Node 22 and Node 24/26, which is why the allowance is per Node.
 
 The matched baseline is a separate reading: the enabled client disconnected with its registered descriptors,
 its UUID and its counters retained. It is not the control. Data is the used size of V8's object spaces
@@ -543,7 +550,7 @@ distinct backing stores counted once, a reading at each submission and settlemen
 while work is pending, and per pending window its first and last reading time, reading count and peaks) and
 at most one job may be occupied at a time. Each window must span its job from submission to settlement, the
 next phase mark must cover each native reading, and the sampled peak must cover each window. An unstable or inflated control, a
-setup above 96 MiB, a missing exposed collection function, a missing or incoherent peak source, collections
+setup above the Node's allowance (or a Node without one), a missing exposed collection function, a missing or incoherent peak source, collections
 that were not observed or a noisy host make the result inconclusive and are never rescued by subtraction. A
 broken fact (a control that performed telemetry, a wrong phase, a replaced collection function, a decreasing
 peak, a missing codec, a failed exit) or an observed violation fails, and a failure outranks an
