@@ -173,17 +173,25 @@ describe('Producer > a commit whose outcome is unknown', () => {
     await expect(transaction.abort()).rejects.toEqual(TransactionState.pendingCommitError('abort'))
   })
 
-  test('after a coordinator lookup that ran out of its own retries, rejects with its last error', async () => {
-    const { cluster, transaction } = await createCommittingProducer()
+  test('after a coordinator lookup that ran out of its own retries, sent nothing and stays pending as a coordinator that could not be found', async () => {
+    const { broker, cluster, transaction } = await createCommittingProducer()
     const refused = new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
       code: 'ECONNREFUSED',
     })
+    const spent = new KafkaJSNumberOfRetriesExceeded(refused, { retryCount: 2, retryTime: 1 })
     cluster.dropCoordinatorBindings()
-    cluster.findGroupCoordinator.mockRejectedValue(
-      new KafkaJSNumberOfRetriesExceeded(refused, { retryCount: 2, retryTime: 1 })
-    )
+    cluster.findGroupCoordinator.mockRejectedValue(spent)
 
-    await expect(transaction.commit()).rejects.toBe(refused)
+    const rejected = await transaction.commit().catch((e) => e)
+
+    expect(rejected).toMatchObject({
+      message:
+        'The transaction coordinator could not be found; the commit is pending, call commit() again',
+      retriable: true,
+    })
+    expect(rejected.cause).toBe(spent)
+    expect(broker.endTxn).not.toHaveBeenCalled()
+    await expect(transaction.abort()).rejects.toEqual(TransactionState.pendingCommitError('abort'))
   })
 
   test('after a coordinator lookup that gave up on an error that is not retriable, is not pending: the transaction can only be aborted', async () => {

@@ -20,6 +20,7 @@ const { newLogger } = require('testHelpers')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const HELD_MS = 1500
+const GROUP_AUTHORIZATION_FAILED = 30
 const HEARTBEAT_INTERVAL_MS = 50
 const EPISODE_TIMEOUT_MS = 25000
 
@@ -791,6 +792,17 @@ describe.each(['classic', 'consumer'])(
       let stopped = false
       const stopping = held.consumer.stop().then(() => (stopped = true))
 
+      // A lookup that lost its connection is retried; the retry is refused, so the lookup fails.
+      held.rig.cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: -1,
+          host: '',
+          port: -1,
+          errorCode: GROUP_AUTHORIZATION_FAILED,
+          errorMessage: null,
+        })),
+      }))
       held.fail(new Error('The scripted lookup failed'))
       const error = await outside
       await stopping

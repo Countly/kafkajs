@@ -15041,7 +15041,7 @@
         "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown a commit() called while another is under way joins it while the commit is sent again: one EndTxn, and both resolve",
         "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown a commit() called while another is under way joins it while the first commit is on the wire",
         "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown after a coordinator lookup that gave up on an error that is not retriable, is not pending: the transaction can only be aborted",
-        "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown after a coordinator lookup that ran out of its own retries, rejects with its last error",
+        "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown after a coordinator lookup that ran out of its own retries, sent nothing and stays pending as a coordinator that could not be found",
         "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown after a lost connection on every attempt, rejects with the last error itself, which is retriable",
         "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown after a request timeout on every attempt, rejects with the last error itself, which is retriable",
         "src/producer/__tests__/pendingCommit.spec.js \u203a Producer > a commit whose outcome is unknown after a retriable code on every attempt, rejects with the last error itself, which is retriable",
