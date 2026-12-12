@@ -20,11 +20,13 @@ const MINUTE_MS = 60000
 /**
  * The frozen method. `thresholds` are the S1/S2 limits and the S3 sigma count; the sizes
  * are what the longer run needs to keep the existing journals, segments and IPC bounds from overflowing.
- * Workers run single-threaded because their two-point data series is judged; version 4 refuses the
- * default-threaded records of version 3.
+ * Workers run single-threaded because their two-point data series is judged. First-use growth runs
+ * between two quiet mid-cycle readings (`firstUseFromMs` to `firstUseToMs`): the 60 s and 420 s
+ * readings fall on a reopen and swing by up to 1.5 MiB. Version 5 refuses the records of version 4,
+ * which measured first-use between those reopen readings.
  */
 const LONG_WINDOW = Object.freeze({
-  version: 4,
+  version: 5,
   v8Flags: Object.freeze(['--no-flush-bytecode', SINGLE_THREADED]),
   env: 'TELEMETRY_LONG_WINDOW',
   arms: Object.freeze(['unseeded', 'seeded', 'warmup-seed']),
@@ -32,6 +34,8 @@ const LONG_WINDOW = Object.freeze({
   measureMs: 900000,
   sampleMs: 30000,
   firstSampleMs: 60000,
+  firstUseFromMs: 90000,
+  firstUseToMs: 450000,
   reopenMs: 60000,
   corpusRecords: 44000,
   nativeRows: 4096,
@@ -154,8 +158,18 @@ const identityOf = ({ arm, replicate, tree, env = process.env }) => {
     throw new Error(`Invalid long-window replicate ${replicate}`)
   if (typeof tree !== 'string' || tree.length === 0)
     throw new Error('A long-window record needs its commit')
-  const { version, v8Flags, warmupMs, measureMs, sampleMs, reopenMs, corpusRecords, thresholds } =
-    LONG_WINDOW
+  const {
+    version,
+    v8Flags,
+    warmupMs,
+    measureMs,
+    sampleMs,
+    firstUseFromMs,
+    firstUseToMs,
+    reopenMs,
+    corpusRecords,
+    thresholds,
+  } = LONG_WINDOW
   return {
     diagnostic: true,
     scope: 'shadow',
@@ -177,6 +191,8 @@ const identityOf = ({ arm, replicate, tree, env = process.env }) => {
       measureMs,
       sampleMs,
       sampleAt: SAMPLE_AT,
+      firstUseFromMs,
+      firstUseToMs,
       reopenMs,
       corpusRecords,
       recordsPerMinute: corpusRecords / ((warmupMs + measureMs) / MINUTE_MS),
@@ -326,7 +342,7 @@ class ShadowReport {
    * @param {object|null} [worker.seed] the worker's seed summary, passed through
    * @param {object} [params] the candidate, `LONG_WINDOW` by default
    * @returns {object} `complete: true` with the readings, the mid-cycle and boundary series, first-use
-   *   growth, the code guards (bytecode plus script source flat, engine spaces under their cap,
+   *   growth between the two quiet first-use readings, the code guards (bytecode plus script source flat, engine spaces under their cap,
    *   both from the end of the warm-up), the masking flag and the would-be verdicts; otherwise
    *   `complete: false` with the reason. It never throws and every record is `diagnostic` with
    *   `acceptance: false`.
@@ -353,8 +369,8 @@ class ShadowReport {
    * @param {object[]} stages @param {number} endAt @param {string} arm @param {object} params
    * @returns {object} the measured part of the report
    * @throws {Error} for an incomplete frozen grid, a reading without its engine row, heap space
-   *   row or collection interval, invalid heap spaces, or a prescribed mid-cycle reading outside
-   *   the quiet interval
+   *   row or collection interval, invalid heap spaces, or a prescribed mid-cycle or first-use
+   *   reading outside the quiet interval
    */
   static measure(samples, engine, heapSpaces, stages, endAt, arm, params) {
     if (!samples?.length) throw new Error('no readings')
@@ -426,7 +442,7 @@ class ShadowReport {
     const prescribed = SAMPLE_AT.filter(
       (at) => at > params.warmupMs && at % params.reopenMs === params.sampleMs
     )
-    for (const at of prescribed)
+    for (const at of [params.firstUseFromMs, ...prescribed])
       if (!middle.has(SAMPLE_AT.indexOf(at)))
         throw new Error(`prescribed mid-cycle reading at ${at} ms is not quiet`)
     if (mid.length !== prescribed.length)
@@ -435,11 +451,12 @@ class ShadowReport {
       raw: seriesOf(rows.map((r) => [r.minutes, r.rawBytes])),
       data: seriesOf(rows.map((r) => [r.minutes, r.dataBytes])),
     })
-    const first = readings[SAMPLE_AT.indexOf(params.firstSampleMs)]
+    const first = readings[SAMPLE_AT.indexOf(params.firstUseFromMs)]
+    const settled = readings[SAMPLE_AT.indexOf(params.firstUseToMs)]
     const entry = readings[SAMPLE_AT.indexOf(params.warmupMs)]
     const growth = {
-      rawBytes: entry.rawBytes - first.rawBytes,
-      dataBytes: entry.dataBytes - first.dataBytes,
+      rawBytes: settled.rawBytes - first.rawBytes,
+      dataBytes: settled.dataBytes - first.dataBytes,
     }
     const { thresholds } = params
     const window = readings.filter((r) => r.admittedAtMs >= params.warmupMs)
@@ -481,7 +498,7 @@ class ShadowReport {
       },
       firstUse: {
         fromAtMs: first.admittedAtMs,
-        toAtMs: entry.admittedAtMs,
+        toAtMs: settled.admittedAtMs,
         ...growth,
         boundBytes: thresholds.firstUseBytes,
         tripped: growth.dataBytes > thresholds.firstUseBytes,

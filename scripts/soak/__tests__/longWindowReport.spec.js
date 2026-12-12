@@ -37,7 +37,7 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
 })
 
 const recordOf = ({ node, kafka = '4.3.1', arm, replicate = 1, workers }) => ({
-  candidate: { version: 4, v8Flags: ['--no-flush-bytecode', '--single-threaded'] },
+  candidate: { version: 5, v8Flags: ['--no-flush-bytecode', '--single-threaded'] },
   diagnostic: true,
   acceptanceEligible: false,
   arm,
