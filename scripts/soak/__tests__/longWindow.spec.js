@@ -164,6 +164,7 @@ const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
  * @param {function(number):Array<number>} [options.heapUsedOf] the row's `heapUsed` before and
  *   after its spaces, from the true used size
  * @param {{index: number, problem: string}|null} [options.torn] a heap space row recorded invalid
+ * @param {object} [options.params] the candidate, `LONG_WINDOW` by default
  * @returns {object} the report of canned samples on the candidate grid
  */
 const reportOf = ({
@@ -178,6 +179,7 @@ const reportOf = ({
   heapGap = null,
   torn = null,
   grid = GRID,
+  params = LONG_WINDOW,
 }) => {
   const samples = grid.map((at) => sampleOf(at, dataAt(at), codeAt(at)))
   const readings = samples
@@ -203,15 +205,18 @@ const reportOf = ({
       }
     })
     .filter((_, i) => i !== heapGap)
-  return ShadowReport.of({
-    kind: 'producer',
-    arm,
-    samples,
-    engine: { readings },
-    heapSpaces,
-    stages,
-    endAt: PHASE_AT + LONG.warmupMs + LONG.measureMs,
-  })
+  return ShadowReport.of(
+    {
+      kind: 'producer',
+      arm,
+      samples,
+      engine: { readings },
+      heapSpaces,
+      stages,
+      endAt: PHASE_AT + LONG.warmupMs + LONG.measureMs,
+    },
+    params
+  )
 }
 
 /** @param {number} perMinute bytes per minute @returns {function(number):number} an exact line */
@@ -963,7 +968,15 @@ describe('shadow report', () => {
     expect(seeded.firstUse).toMatchObject({ dataBytes: 11 * 131072, tripped: true })
   })
 
-  test('rejects the full grid when the 90 s first-use reading overlaps a lifecycle', () => {
+  test('makes the report incomplete when the closing first-use reading is not quiet', () => {
+    const params = { ...LONG_WINDOW, firstUseToMs: 480000 }
+    const report = reportOf({ dataAt: line(0), params })
+    expect(report.complete).toBe(false)
+    expect(report.error).toMatch(/mid-cycle.*480000/)
+    expect(report).not.toHaveProperty('firstUse')
+  })
+
+  test('makes the report incomplete when the 90 s first-use reading overlaps a lifecycle', () => {
     const stages = stagesOf().map((stage) =>
       stage.stage === 'lifecycle' && stage.tick === 0
         ? { ...stage, doneAt: PHASE_AT + 95000 }

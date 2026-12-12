@@ -23,7 +23,10 @@ const MINUTE_MS = 60000
  * Workers run single-threaded because their two-point data series is judged. First-use growth runs
  * between two quiet mid-cycle readings (`firstUseFromMs` to `firstUseToMs`): the 60 s and 420 s
  * readings fall on a reopen and swing by up to 1.5 MiB. Version 5 refuses the records of version 4,
- * which measured first-use between those reopen readings.
+ * which measured first-use between those reopen readings. The first reopen (60 s) now lies before
+ * every long-window check; the one-time growth of a first reconnect is judged by the broker-free
+ * resource arms (`src/telemetry/__tests__/resources.spec.js`), whose warm-up pass connects, reopens
+ * and closes before `resourceArtifact.js` bounds data(M) - data(M0) at 1 MiB.
  */
 const LONG_WINDOW = Object.freeze({
   version: 5,
@@ -342,9 +345,9 @@ class ShadowReport {
    * @param {object|null} [worker.seed] the worker's seed summary, passed through
    * @param {object} [params] the candidate, `LONG_WINDOW` by default
    * @returns {object} `complete: true` with the readings, the mid-cycle and boundary series, first-use
-   *   growth between the two quiet first-use readings, the code guards (bytecode plus script source flat, engine spaces under their cap,
-   *   both from the end of the warm-up), the masking flag and the would-be verdicts; otherwise
-   *   `complete: false` with the reason. It never throws and every record is `diagnostic` with
+   *   growth between the two quiet first-use readings, the code guards (bytecode plus script
+   *   source flat, engine spaces under their cap, both from the end of the warm-up), the masking
+   *   flag and the would-be verdicts; otherwise `complete: false` with the reason. It never throws and every record is `diagnostic` with
    *   `acceptance: false`.
    */
   static of(
@@ -442,7 +445,7 @@ class ShadowReport {
     const prescribed = SAMPLE_AT.filter(
       (at) => at > params.warmupMs && at % params.reopenMs === params.sampleMs
     )
-    for (const at of [params.firstUseFromMs, ...prescribed])
+    for (const at of new Set([params.firstUseFromMs, params.firstUseToMs, ...prescribed]))
       if (!middle.has(SAMPLE_AT.indexOf(at)))
         throw new Error(`prescribed mid-cycle reading at ${at} ms is not quiet`)
     if (mid.length !== prescribed.length)

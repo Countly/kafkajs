@@ -10,7 +10,7 @@ const {
   verifyAcceptance,
 } = require('../longWindowReport')
 
-const { identityOf } = require('../longWindow')
+const { LONG_WINDOW, identityOf } = require('../longWindow')
 
 const KIB = 1024
 const KINDS = ['producer', 'consumer', 'admin', 'shareConsumer']
@@ -37,7 +37,10 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
 })
 
 const recordOf = ({ node, kafka = '4.3.1', arm, replicate = 1, workers }) => ({
-  candidate: { version: 5, v8Flags: ['--no-flush-bytecode', '--single-threaded'] },
+  candidate: {
+    version: LONG_WINDOW.version,
+    v8Flags: ['--no-flush-bytecode', '--single-threaded'],
+  },
   diagnostic: true,
   acceptanceEligible: false,
   arm,
