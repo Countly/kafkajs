@@ -442,6 +442,7 @@ const measure = async (kind) => {
   try {
     const control = await runControlObserved()
     contexts.boundary = hostContext()
+    ProductSeed.prepare(process.env.RESOURCE_SEED)
 
     if (witnesses)
       witnesses.exclude(

@@ -10,12 +10,14 @@ const { MEMORY_FLAGS, TREND } = require('../processMemory')
 const { deltaRows, sumRows } = require('../heapSpaces')
 const {
   ARMS,
+  FLOOR_PHASES,
   KINDS,
   LIMITS,
   MemoryArmJudge,
   MemoryOutput,
   REGISTRY_PROBE,
   SCHEMA,
+  floorPeak,
   foregroundCatalogue,
   judgeMemoryArm,
   maximumDescriptor,
@@ -832,6 +834,29 @@ describe('resource artifact validation', () => {
     ...REGISTRY_PROBE,
   })
 
+  /** A clean runtime floor whose high water peaks at 55 MiB at the control's release. */
+  const runtimeFloor = () => ({
+    exit: { code: 0, signal: null, stderrBytes: 0 },
+    readings: {
+      manifest: {
+        node: NODE,
+        v8: '14.0',
+        execArgv: [...MEMORY_FLAGS],
+        peakSource: { name: 'proc-self-status-vmhwm', units: 'bytes' },
+      },
+      marks: FLOOR_PHASES.map((phase, index) => ({
+        phase,
+        at: 10 + index,
+        rss: 50 * MIB,
+        vmhwm: (phase === 'control:released' ? 55 : 54) * MIB,
+        maxRss: 55 * MIB,
+        covered: 50 * MIB,
+        coveredExternal: 1e6,
+        imports: null,
+      })),
+    },
+  })
+
   /** A passing record of one arm, built fresh so each test can break exactly one fact. */
   const record = (arm, kind = 'producer') => {
     const phases = phaseCatalogue(arm, false)
@@ -874,6 +899,7 @@ describe('resource artifact validation', () => {
         closedAfterMarkMs: 250,
         producer: { arm, kind, ...child },
       },
+      floor: runtimeFloor(),
       readings: {
         manifest: {
           arm,
@@ -3369,6 +3395,70 @@ describe('resource artifact validation', () => {
       expect(measured.controlSlope).toBe(50000)
       expect(measured.settleRounds).toEqual({ control: 2, other: 2 })
     })
+
+    test('reports every setup peak above the runtime floor, seeded controls included, without judging it', () => {
+      writeAll()
+      const seeded = record('public', 'consumer')
+      seeded.readings.manifest.seed = { mode: 'tierup' }
+      fs.mkdirSync(path.join(directory, 'controls'))
+      fs.writeFileSync(
+        path.join(directory, 'controls', 'seeded-tierup-consumer.json'),
+        JSON.stringify(seeded)
+      )
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+
+      expect(checked.ok).toBe(true)
+      for (const measured of checked.measures)
+        expect(measured).toMatchObject({
+          setupPeak: 80 * MIB,
+          runtimeFloor: 55 * MIB,
+          setupIncrement: 25 * MIB,
+        })
+      expect(checked.controls).toEqual([
+        expect.objectContaining({
+          file: 'seeded-tierup-consumer.json',
+          setupPeak: 80 * MIB,
+          setupIncrement: 25 * MIB,
+        }),
+      ])
+    })
+  })
+
+  describe('the runtime floor', () => {
+    test('is the largest high water or covered RSS through the release of its control', () => {
+      const floor = runtimeFloor()
+      expect(floorPeak(floor, NODE)).toBe(55 * MIB)
+      floor.readings.marks[2].covered = 56 * MIB
+      expect(floorPeak(floor, NODE)).toBe(56 * MIB)
+    })
+
+    test.each([
+      ['missing', (f) => Object.keys(f).forEach((key) => delete f[key])],
+      ['without readings', (f) => (f.readings = null)],
+      ['that exited with a code', (f) => (f.exit.code = 1)],
+      ['that was killed', (f) => (f.exit.signal = 'SIGKILL')],
+      ['that wrote to stderr', (f) => (f.exit.stderrBytes = 1)],
+      ['on another Node', (f) => (f.readings.manifest.node = 'v24.0.0')],
+      ['without the memory flags', (f) => f.readings.manifest.execArgv.pop()],
+      ['without the peak source', (f) => (f.readings.manifest.peakSource = null)],
+      ['missing a mark', (f) => f.readings.marks.pop()],
+      ['with a mark without high water', (f) => (f.readings.marks[1].vmhwm = null)],
+    ])(
+      'reports no floor and no increment for a floor %s, and judges the arm as before',
+      (_, change) => {
+        const r = record('public')
+        change(r.floor)
+        expect(floorPeak(r.floor, NODE)).toBeNull()
+        const judge = new MemoryArmJudge(r)
+        expect(judge.evaluate()).toEqual({ verdict: 'pass', problems: [] })
+        expect(judge.measured).toMatchObject({
+          setupPeak: 80 * MIB,
+          runtimeFloor: null,
+          setupIncrement: null,
+        })
+      }
+    )
   })
 })
 

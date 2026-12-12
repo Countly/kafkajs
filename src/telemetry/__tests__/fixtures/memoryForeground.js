@@ -154,28 +154,12 @@ const SEED = Object.freeze({
 })
 
 /**
- * Module-level functions the `tierup` seed makes hot, built only in a child seeded with it. Each
- * has its own source, so each optimizes to its own code; together they grow compiled code by more
- * than 256 KiB. Their bytecode is compiled at load (`--no-lazy`) and each runs
- * once here so its feedback is allocated before any reading: the seed then grows only engine
- * spaces, never bytecode or data.
+ * The functions the `tierup` seed makes hot, built by `ProductSeed.prepare` in a child seeded
+ * with it. Each has its own source, so each optimizes to its own code; together they grow
+ * compiled code by more than 256 KiB.
+ * @type {ReadonlyArray<(n: number) => number>}
  */
-const TIER_UP =
-  process.env.RESOURCE_SEED === 'tierup'
-    ? Object.freeze(
-        Array.from({ length: SEED.tierUpFunctions }, (_, k) => {
-          const body = Array.from(
-            { length: SEED.tierUpStatements },
-            (_, s) => `x = (x * ${s + 31} + i + ${k}) % 1000003`
-          )
-          const source = `let x = ${k}\nfor (let i = 0; i < n; i++) {\n${body.join('\n')}\n}\nreturn x`
-          // eslint-disable-next-line no-new-func -- distinct source per function, so none share code
-          const hot = new Function('n', source)
-          hot(0)
-          return hot
-        })
-      )
-    : Object.freeze([])
+let tierUp = Object.freeze([])
 
 /**
  * Leaks on the public closes of one pass, and of the trend lifecycles after it, through the
@@ -189,7 +173,7 @@ const TIER_UP =
  * | `graph` | `SEED.graphObjects` small objects with their own strings, plus a 64 KiB Buffer |
  * | `array` | one array of `SEED.arrayLength` doubles (300,000 bytes), at every close after matched |
  * | `function` | a function compiled from fresh source; it keeps code, not data |
- * | `tierup` | nothing: at the first close after matched it makes every `TIER_UP` function hot |
+ * | `tierup` | nothing: at the first close after matched it makes every prepared function hot |
  * | `young` | nothing at a close; just before each trend point's reads it keeps `SEED.graphObjects` small objects, still young |
  */
 class ProductSeed {
@@ -207,6 +191,31 @@ class ProductSeed {
       (mode === 'warmup-only' && warm) ||
       (mode !== 'warmup-only' && !warm)
     return leaks ? new ProductSeed(mode) : null
+  }
+
+  /**
+   * Builds the `tierup` functions, once. Called after the control is released and before the
+   * warm-up's first reading: their compilation stays out of the setup peak, and their bytecode
+   * (`--no-lazy`) and feedback (each runs once) exist before any gated reading, so the seed then
+   * grows only engine spaces, never bytecode or data.
+   * @param {string|undefined} mode the seed mode of this child
+   * @returns {void}
+   */
+  static prepare(mode) {
+    if (mode !== 'tierup' || tierUp.length) return
+    tierUp = Object.freeze(
+      Array.from({ length: SEED.tierUpFunctions }, (_, k) => {
+        const body = Array.from(
+          { length: SEED.tierUpStatements },
+          (_, s) => `x = (x * ${s + 31} + i + ${k}) % 1000003`
+        )
+        const source = `let x = ${k}\nfor (let i = 0; i < n; i++) {\n${body.join('\n')}\n}\nreturn x`
+        // eslint-disable-next-line no-new-func -- distinct source per function, so none share code
+        const hot = new Function('n', source)
+        hot(0)
+        return hot
+      })
+    )
   }
 
   /** @param {string} mode the seed mode @returns {ProductSeed} a seed that has leaked nothing */
@@ -281,7 +290,7 @@ class ProductSeed {
       }
       case 'tierup':
         if (this.matchedBytes !== null && this.checksum === null)
-          this.checksum = TIER_UP.reduce((sum, hot) => sum + hot(SEED.tierUpIterations), 0)
+          this.checksum = tierUp.reduce((sum, hot) => sum + hot(SEED.tierUpIterations), 0)
         return null
       case 'young':
         return null

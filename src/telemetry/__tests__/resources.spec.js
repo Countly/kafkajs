@@ -22,8 +22,11 @@ const { MEMORY_FLAGS, TREND, hostContext } = require('../../../testHelpers/proce
 const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 const { A: SHARE_TOPIC_ID, B: OTHER_TOPIC_ID } = require('../../../testHelpers/shareHarness')
 const {
+  LIMITS,
+  MemoryArmJudge,
   MemoryOutput,
   SCHEMA,
+  codeReport,
   judgeMemoryArm,
 } = require('../../../scripts/e2e/telemetry/resourceArtifact')
 const {
@@ -1260,16 +1263,60 @@ const supervise = (script, kind, extraEnv = {}) =>
   })
 
 /**
+ * Runs one fixture child with exactly `MEMORY_FLAGS`, without coverage, and collects its output.
+ * @param {string} script fixture file name
+ * @returns {Promise<{code: number|null, signal: string|null, stdout: string, stderr: string}>}
+ */
+const plainChild = (script) =>
+  new Promise((resolve) => {
+    const env = { ...process.env }
+    delete env.NODE_V8_COVERAGE
+    const file = path.join(__dirname, 'fixtures', script)
+    const child = spawn(process.execPath, [...MEMORY_FLAGS, file], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    const limit = setTimeout(() => child.kill('SIGKILL'), 90000)
+    child.stdout.on('data', (chunk) => (stdout += chunk))
+    child.stderr.on('data', (chunk) => (stderr += chunk))
+    child.on('close', (code, signal) => {
+      clearTimeout(limit)
+      resolve({ code, signal, stdout, stderr })
+    })
+  })
+
+let floorRun = null
+
+/**
+ * @returns {Promise<{exit: {code: number|null, signal: string|null, stderrBytes: number},
+ *   readings: object|null}>} this job's runtime floor (`runtimeFloorChild.js`), run once and
+ *   recorded with every arm; `readings` is null when its output is not one JSON line
+ */
+const runtimeFloor = () =>
+  (floorRun ??= plainChild('runtimeFloorChild.js').then(({ code, signal, stdout, stderr }) => {
+    const parsed = () => {
+      try {
+        return JSON.parse(stdout).floor ?? null
+      } catch {
+        return null
+      }
+    }
+    return { exit: { code, signal, stderrBytes: Buffer.byteLength(stderr) }, readings: parsed() }
+  }))
+
+/**
  * Records one measured arm where the resource job collects it, before any assertion runs.
  * @param {string} arm `public` or `collector` @param {string} kind public client kind
  * @param {object} run what `supervise` returned
  * @param {object} before host context before the child @param {object} after after it
  * @param {string|null} [control] the seeded control's name: its record is kept in `controls/`,
  *   never beside the acceptance artifacts the validator reads
- * @returns {object} the record that was judged, also written to the artifact directory when one
- *   is configured
+ * @returns {Promise<object>} the record that was judged, with the job's runtime floor, also
+ *   written to the artifact directory when one is configured
  */
-const record = (arm, kind, run, before, after, control = null) => {
+const record = async (arm, kind, run, before, after, control = null) => {
   const { readings, failure, ...exit } = run
   const artifact = {
     schema: SCHEMA,
@@ -1285,6 +1332,7 @@ const record = (arm, kind, run, before, after, control = null) => {
     },
     context: { before, after },
     exit: { ...exit, failure },
+    floor: await runtimeFloor(),
     readings,
   }
   const directory = process.env.TELEMETRY_RESOURCES_ARTIFACT_DIR
@@ -1307,7 +1355,7 @@ quiet(KINDS)(
   async (kind) => {
     const before = hostContext()
     const run = await supervise('publicMemoryChild.js', kind)
-    const judged = judgeMemoryArm(record('public', kind, run, before, hostContext()))
+    const judged = judgeMemoryArm(await record('public', kind, run, before, hostContext()))
     expect(judged).toMatchObject({ verdict: 'pass', problems: [] })
   },
   120000
@@ -1318,7 +1366,7 @@ quiet(KINDS)(
   async (kind) => {
     const before = hostContext()
     const run = await supervise('resourceChild.js', kind)
-    const judged = judgeMemoryArm(record('collector', kind, run, before, hostContext()))
+    const judged = judgeMemoryArm(await record('collector', kind, run, before, hostContext()))
     expect(judged).toMatchObject({ verdict: 'pass', problems: [] })
   },
   120000
@@ -1342,14 +1390,21 @@ const TREND_BYTECODE = 'trend bytecode grew after its first lifecycle'
  * @param {'close'|'close-warmup'|'warmup-only'|'graph'|'array'|'function'|'tierup'|'young'} mode
  *   what leaks, and in which passes (see `ProductSeed`)
  * @param {string} kind public client kind
- * @returns {Promise<{judged: {verdict: string, problems: string[]}, readings: object}>} the
- *   verdict and the child's own account of what it leaked
+ * @returns {Promise<{judged: {verdict: string, problems: string[]}, readings: object,
+ *   measured: object|null, code: object[]|null}>} the verdict, the child's own account of what it
+ *   leaked, and what the judge measured: its report numbers and code windows
  */
 const seeded = async (mode, kind) => {
   const before = hostContext()
   const run = await supervise('publicMemoryChild.js', kind, { RESOURCE_SEED: mode })
-  const artifact = record('public', kind, run, before, hostContext(), `seeded-${mode}`)
-  return { judged: judgeMemoryArm(artifact), readings: artifact.readings }
+  const artifact = await record('public', kind, run, before, hostContext(), `seeded-${mode}`)
+  const judge = new MemoryArmJudge(artifact)
+  return {
+    judged: judge.evaluate(),
+    readings: artifact.readings,
+    measured: judge.measured,
+    code: codeReport(artifact),
+  }
 }
 
 quiet(KINDS)(
@@ -1450,44 +1505,25 @@ quiet(KINDS)(
 quiet(KINDS)(
   'pure tier-up seeded resource memory for %s',
   async (kind) => {
-    const { judged, readings } = await seeded('tierup', kind)
+    const { judged, readings, measured, code } = await seeded('tierup', kind)
     const engine = (reading) => splitCheckpoint(reading.gc.checkpoints.at(-1)).engine
     expect(readings.seeds.measured).toMatchObject({ bytes: 0 })
     expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
     expect(engine(readings.closed) - engine(readings.matched)).toBeGreaterThan(262144)
     expect(judged.problems).toEqual([SEEDED])
+    // The trend and code guards judged the tier-up growth itself, so their pass is not vacuous.
+    expect(measured.trend.slope).toBeLessThanOrEqual(LIMITS.trendSlope)
+    expect(measured.trend.sourceGrowth).toBeLessThanOrEqual(LIMITS.sourceGrowth)
+    expect(code.map((window) => window.name)).toEqual(['control', 'enabled'])
+    expect(code[1].engineGrowth).toBeGreaterThan(262144)
   },
   120000
 )
 
-/**
- * Runs the code-accounting child on this Node line.
- * @returns {Promise<{code: number|null, signal: string|null, stdout: string, stderr: string}>}
- */
-const codeAccounting = () =>
-  new Promise((resolve) => {
-    const env = { ...process.env }
-    delete env.NODE_V8_COVERAGE
-    const file = path.join(__dirname, 'fixtures', 'codeAccountingChild.js')
-    const child = spawn(process.execPath, [...MEMORY_FLAGS, file], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    let stdout = ''
-    let stderr = ''
-    const limit = setTimeout(() => child.kill('SIGKILL'), 90000)
-    child.stdout.on('data', (chunk) => (stdout += chunk))
-    child.stderr.on('data', (chunk) => (stderr += chunk))
-    child.on('close', (code, signal) => {
-      clearTimeout(limit)
-      resolve({ code, signal, stdout, stderr })
-    })
-  })
-
 quietOnce(
   'code accounting resource memory for the V8 code counters',
   async () => {
-    const run = await codeAccounting()
+    const run = await plainChild('codeAccountingChild.js')
     expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({
       code: 0,
       signal: null,

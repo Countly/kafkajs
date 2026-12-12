@@ -39,7 +39,8 @@
  *
  * Every child runs with exactly `MEMORY_FLAGS`. Each checkpoint is read in the same tick as a full
  * collection, so garbage the settlement turns allocated is not data. The summary also reports,
- * never judges, each arm's peaks, data quantities and times, its data quantities without new
+ * never judges, each arm's peaks, its setup peak above the job's runtime floor (a `MEMORY_FLAGS`
+ * child that loads no package, recorded with every arm), data quantities and times, its data quantities without new
  * space, the Theil–Sen data slope per control lifecycle, its trend, settle rounds, the data steps
  * inside settled readings split by heap space, and every seeded control's verdict and trend
  * (`controls/`).
@@ -552,6 +553,45 @@ const codeReport = (record) => {
   }
 }
 
+/** The marks a runtime floor child (`runtimeFloorChild.js`) records, in order. */
+const FLOOR_PHASES = Object.freeze([
+  'startup',
+  'loaded',
+  'control:c0',
+  'control:c1',
+  'control:released',
+])
+
+/**
+ * Recomputes the setup peak of the job's runtime floor: a child with exactly `MEMORY_FLAGS` on the
+ * arm's Node that loads no package and takes the control's settled readings.
+ * @param {{exit?: object, readings?: object|null}|undefined} floor the floor the record carries
+ * @param {string|undefined} node the Node version the arm's child declared
+ * @returns {number|null} its largest high water or covered RSS through `control:released`, or
+ *   null when the floor is missing, did not exit cleanly, ran another Node, flags or peak source,
+ *   or lacks a mark
+ */
+const floorPeak = (floor, node) => {
+  const { exit, readings } = floor ?? {}
+  const manifest = readings?.manifest
+  const marks = readings?.marks
+  if (exit?.code !== 0 || exit.signal !== null || exit.stderrBytes !== 0) return null
+  if (
+    typeof node !== 'string' ||
+    manifest?.node !== node ||
+    !same(manifest.execArgv, MEMORY_FLAGS) ||
+    !same(manifest.peakSource, PEAK_SOURCE) ||
+    !Array.isArray(marks) ||
+    !same(
+      marks.map((mark) => mark?.phase),
+      FLOOR_PHASES
+    ) ||
+    !marks.every((mark) => count(mark.vmhwm) && count(mark.covered))
+  )
+    return null
+  return Math.max(...marks.map((mark) => Math.max(mark.vmhwm, mark.covered)))
+}
+
 /**
  * @param {object} r one arm's readings
  * @returns {Array<[string, object]>} every settled reading with its name, in catalogue order
@@ -605,7 +645,9 @@ const trendReport = (trend) => {
  * Checkpoints whose spaces are invalid are counted and left out of the medians and steps.
  * @param {object} r the arm's readings @param {object|null} peaks what `peaks` returned
  * @param {object} exit the child's exit facts
- * @returns {object|null} the peak, the gated peak differences, the data gate quantities (final
+ * @param {number|null} floor the job's runtime floor (`floorPeak`), null when unusable
+ * @returns {object|null} the peak, the gated peak differences, the setup peak with the runtime
+ *   floor and the setup increment above it (null without a usable floor), the data gate quantities (final
  *   checkpoint, null when one is invalid, and median over each settled reading's valid
  *   checkpoints; two-point figures, never judged), the same quantities without new space
  *   (`oldGeneration`), the Theil–Sen data slope per control lifecycle, the trend (`trendReport`,
@@ -614,7 +656,7 @@ const trendReport = (trend) => {
  *   and the data steps between consecutive valid checkpoints with each step split by part
  *   (`dataParts`); null when unreadable
  */
-const armMeasures = (r, peaks, exit) => {
+const armMeasures = (r, peaks, exit, floor) => {
   try {
     const settled = settledOf(r)
     const validPoints = (reading) =>
@@ -642,6 +684,8 @@ const armMeasures = (r, peaks, exit) => {
       rssDelta: peaks ? peaks.P - peaks.B : null,
       externalDelta: peaks ? peaks.Epeak - peaks.Eref : null,
       setupPeak: peaks?.setupPeak ?? null,
+      runtimeFloor: floor,
+      setupIncrement: peaks && floor !== null ? peaks.setupPeak - floor : null,
       controlRss: r.c1.rss - r.c0.rss,
       final: attempt(() => gates(dataBytes)),
       median: gates(data),
@@ -817,7 +861,12 @@ class MemoryArmJudge {
     const admitted = this.control(peaks)
     this.limits(peaks, admitted)
     this.trend()
-    this.measured = armMeasures(this.readings, peaks, this.record.exit)
+    this.measured = armMeasures(
+      this.readings,
+      peaks,
+      this.record.exit,
+      floorPeak(this.record.floor, manifest?.node)
+    )
     this.code()
     this.native()
     if (this.record.arm === 'public') this.publicFacts()
@@ -1570,10 +1619,12 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
 
 /**
  * Reports the seeded controls a run recorded beside its acceptance artifacts, so the trend ceiling
- * keeps its evidence in every run: each control's verdict, problems and trend. Never a verdict.
+ * keeps its evidence in every run: each control's verdict, problems, trend and setup peak with its
+ * increment over the runtime floor. Never a verdict.
  * @param {string} directory the `controls/` directory of a run
  * @returns {Array<{file: string, verdict: string, problems: string[], slope: number|null,
- *   spread: number|null}>} one row per control record, by file name
+ *   spread: number|null, setupPeak: number|null, setupIncrement: number|null}>} one row per
+ *   control record, by file name
  */
 const seededControls = (directory) =>
   (fs.existsSync(directory) ? fs.readdirSync(directory).sort() : [])
@@ -1584,7 +1635,15 @@ const seededControls = (directory) =>
       )
       const { verdict, problems } = judge.evaluate()
       const trend = judge.measured?.trend ?? null
-      return { file, verdict, problems, slope: trend?.slope ?? null, spread: trend?.spread ?? null }
+      return {
+        file,
+        verdict,
+        problems,
+        slope: trend?.slope ?? null,
+        spread: trend?.spread ?? null,
+        setupPeak: judge.measured?.setupPeak ?? null,
+        setupIncrement: judge.measured?.setupIncrement ?? null,
+      }
     })
 
 /**
@@ -1609,6 +1668,7 @@ const main = (argv) => {
 
 module.exports = {
   ARMS,
+  FLOOR_PHASES,
   KINDS,
   LIMITS,
   MemoryArmJudge,
@@ -1622,7 +1682,9 @@ module.exports = {
   SCHEMA,
   NOISE_STEP_BYTES,
   armMeasures,
+  codeReport,
   dataNoise,
+  floorPeak,
   foregroundCatalogue,
   immediateBoundary,
   judgeMemoryArm,

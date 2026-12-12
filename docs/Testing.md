@@ -504,6 +504,11 @@ and settlement included) and of the sampled peak; the external peak is taken the
 | First use | first use M − M0 ≤ 1 MiB in data |
 | Data trend over 40 lifecycles after the measured pass | Theil–Sen slope at most `LIMITS.trendSlope` bytes per lifecycle |
 
+Each resource job also runs one runtime floor child (`runtimeFloorChild.js`): the same flags, the same
+memory probe and the control's settled readings, but no package. Every arm's record carries it, and the
+summary reports each arm's and seeded control's setup peak, the floor's own peak through the same phase,
+and the increment between them. These three numbers are reported and never judged.
+
 The matched baseline is a separate reading: the enabled client disconnected with its registered descriptors,
 its UUID and its counters retained. It is not the control. Data is the used size of V8's object spaces
 plus external memory (`testHelpers/heapSpaces.js` classifies every space; an unknown space or a space sum
@@ -527,7 +532,9 @@ bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds that leak
 after warm-up (and also during warm-up for one of them): a 131,072-byte Buffer, an object graph with a
 64 KiB Buffer, a 300 KB array, fresh source compiled per close, and young objects kept just before each
 trend point's reads; each must fail the trend or, for fresh source, the bytecode guard. A warm-up-only
-seed of 1 MiB + 1 must fail the first-use bound, and pure tier-up must pass. Code-accounting controls
+seed of 1 MiB + 1 must fail the first-use bound, and pure tier-up must pass; it builds its functions
+after the control's release and before the warm-up, so their compilation stays out of the setup peak
+and their bytecode exists before any gated reading. Code-accounting controls
 distinguish compilation from retained arrays, and every unseeded arm across those Node lines must pass.
 A static sweep checks production source for dynamic code generation.
 
