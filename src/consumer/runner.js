@@ -463,7 +463,8 @@ module.exports = class Runner extends EventEmitter {
    * The exchange calls this once, inside itself, with the membership it was sent under, before
    * any caller resumes. It is logged at ERROR, rate limited per membership, and unless a waiting
    * join already failed with it, held for the fetch loop: the next admission reports it through
-   * the run's crash (`admitWork`), and idle waits are interrupted so that comes at once. The member
+   * the run's crash (`admitWork`), and idle waits and a handler retry wait end so that comes at
+   * once (the fetch attempt claims it right after its wait). The member
    * keeps its membership until then; a heartbeat of that membership applied before that cancels
    * it. A refusal of a stopped or retired run, or of a membership it no longer holds, is dropped.
    * @private
@@ -495,13 +496,14 @@ module.exports = class Runner extends EventEmitter {
     if (joinFailed) return
     this.lookupRefusals.hold(error, authority)
     this.consumerGroup.idleWait.interrupt()
+    this.cancelHandlerBackoff?.()
   }
 
   /**
    * The refused heartbeat lookup this run ends with. The first call that finds a held refusal of
    * the membership the run holds now claims it, once: it becomes the run's failure, which every
-   * later admission refuses work with, and a handler retry wait ends. A held refusal of another
-   * membership, or found while the run stops, is dropped and idle waits sleep again.
+   * later admission refuses work with. A held refusal of another membership, or found while the
+   * run stops, is dropped and idle waits sleep again.
    * @private
    * @returns {Error|null} the run's failure, non-retriable over the refusal; null while none
    */
@@ -511,7 +513,6 @@ module.exports = class Runner extends EventEmitter {
       const refusal = this.lookupRefusals.claim(live ? this.membershipIdentity() : null)
       if (refusal) {
         this.lookupFailure = this.markOwnRequest(nonRetriableOver(refusal), 'heartbeat')
-        this.cancelHandlerBackoff?.()
       } else {
         this.consumerGroup.idleWait.resume()
       }
@@ -521,8 +522,9 @@ module.exports = class Runner extends EventEmitter {
 
   /**
    * The run's one admission check for new work: every Fetch (a fetcher's local retry included),
-   * every queued batch, every handler call and the loop's own heartbeats pass it. Work already
-   * running finishes; the round then ends with the failure (`scheduleFetchManager`).
+   * every queued batch, every handler call and the loop's own heartbeats (`heartbeat(true)`) pass
+   * it. Work already running finishes; the round then ends with the failure
+   * (`scheduleFetchManager`).
    * @private
    * @returns {void}
    * @throws {Error} the run's claimed lookup failure (`claimLookupFailure`)
@@ -530,26 +532,6 @@ module.exports = class Runner extends EventEmitter {
   admitWork() {
     const failure = this.claimLookupFailure()
     if (failure) throw failure
-  }
-
-  /**
-   * The fetch loop's own heartbeat, admitted before and after. Unlike the handler's `heartbeat()`
-   * callback it reports a refused lookup only through the admission: a refusal its exchange
-   * dropped as stale, or gave to a waiting join, ends nothing here.
-   * @private
-   * @returns {Promise<void>}
-   * @throws {Error} the run's lookup failure, or what the heartbeat threw
-   */
-  async loopHeartbeat() {
-    this.admitWork()
-    try {
-      await this.heartbeat()
-    } catch (error) {
-      this.admitWork()
-      if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.REFUSED) return
-      throw error
-    }
-    this.admitWork()
   }
 
   /**
@@ -837,6 +819,20 @@ module.exports = class Runner extends EventEmitter {
         return true
       }
 
+      /**
+       * The attempt's check after each await that can outlast a stop: a stopped, retired or force
+       * stopped run ends it quietly, a refused assignment and the run's lookup failure end it.
+       * @returns {Promise<boolean>} true when the attempt ended
+       */
+      const checkpoint = async () => {
+        if (this.refusalForced || this.stopRequested || this.retirement) return true
+        if (this.refusal.error) {
+          bail(this.refusal.error)
+          return true
+        }
+        return endOnLookupFailure()
+      }
+
       if (await endOnLookupFailure()) return
       const coordinator = this.rebalanceCoordinator
       const waiting = coordinator.takeVerdict()
@@ -904,9 +900,7 @@ module.exports = class Runner extends EventEmitter {
       }
 
       if (verdict && (await recover(verdict))) return
-      if (this.refusalForced || this.stopRequested || this.retirement) return
-      if (this.refusal.error) return bail(this.refusal.error)
-      if (await endOnLookupFailure()) return
+      if (await checkpoint()) return
       if (coordinator.hasFatalVerdict()) {
         await recover(coordinator.takeVerdict())
         return
@@ -931,9 +925,7 @@ module.exports = class Runner extends EventEmitter {
       if (result.delay !== undefined)
         await this.waitForHandlerRetry(Math.max(result.delay, ride ?? 0))
       else if (ride !== undefined) await sleep(ride)
-      if (this.refusalForced || this.stopRequested || this.retirement) return
-      if (this.refusal.error) return bail(this.refusal.error)
-      if (await endOnLookupFailure()) return
+      if (await checkpoint()) return
       // A fatal membership answer that arrived during the wait outranks every loop error.
       if (coordinator.hasFatalVerdict()) {
         await recover(coordinator.takeVerdict())
@@ -1645,9 +1637,17 @@ module.exports = class Runner extends EventEmitter {
    * A call the group reports idle (classic, none in flight, none due) skips the group call and only
    * ends the outage, as the group call would have: the eachMessage loop pays one check per message.
    * A group without the probe always gets the call.
+   *
+   * The fetch loop's own call (`loop`) is admitted before and after (`admitWork`), and reports a
+   * refused lookup only through that admission: a refusal its exchange dropped as stale, or gave
+   * to a waiting join, ends nothing there. The handler's `heartbeat()` rejects with it.
+   * @param {boolean} [loop=false] whether the fetch loop itself is calling
    * @returns {Promise<void>}
+   * @throws {Error} the retirement reason, the run's lookup failure (`loop` only), or the
+   *   heartbeat's classified error
    */
-  async heartbeat() {
+  async heartbeat(loop = false) {
+    if (loop) this.admitWork()
     if (this.retirement) throw this.retirement
     // Stop ends ordinary heartbeats; eligible commits retain their own coordinator lookup.
     if (!this.running) return
@@ -1687,8 +1687,13 @@ module.exports = class Runner extends EventEmitter {
         return
       }
 
+      if (loop) {
+        this.admitWork()
+        if (lookupOutcomeOf(e) === LOOKUP_OUTCOMES.REFUSED) return
+      }
       throw this.markOwnRequest(stampHeartbeat(e, this.consumerGroup.ownership), 'heartbeat')
     }
+    if (loop) this.admitWork()
   }
 
   /**
@@ -2124,7 +2129,7 @@ module.exports = class Runner extends EventEmitter {
         break
       }
 
-      await this.loopHeartbeat()
+      await this.heartbeat(true)
       await this.autoCommitDelivered(undefined, true)
 
       if (this.consumerGroup.isPaused(topic, partition)) {
@@ -2414,7 +2419,7 @@ module.exports = class Runner extends EventEmitter {
       // A round that produced nothing is still a poll: an idle consumer must not be evicted for
       // not having handed a handler anything.
       this.pollTimer.poll()
-      await this.loopHeartbeat()
+      await this.heartbeat(true)
     } else {
       this.outages.fetch.end(nodeId)
     }
@@ -2767,12 +2772,12 @@ module.exports = class Runner extends EventEmitter {
           duration: Date.now() - startBatchProcess,
         })
 
-        await this.loopHeartbeat()
+        await this.heartbeat(true)
         return
       }
 
       if (batch.isEmpty()) {
-        await this.loopHeartbeat()
+        await this.heartbeat(true)
         return
       }
 
@@ -2841,7 +2846,7 @@ module.exports = class Runner extends EventEmitter {
           this.consumerGroup.offsetManager?.autoCommitThreshold != null
       )
       this.outages.commit.end()
-      await this.loopHeartbeat()
+      await this.heartbeat(true)
     }
 
     this.inFlightHandlers++

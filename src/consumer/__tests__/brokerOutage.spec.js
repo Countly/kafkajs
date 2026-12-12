@@ -1826,6 +1826,7 @@ describe('Consumer > broker outages', () => {
 
     it.each([
       [1, true],
+      [1, false],
       [2, true],
       [2, false],
     ])(

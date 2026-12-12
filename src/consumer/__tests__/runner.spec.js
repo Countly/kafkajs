@@ -250,7 +250,7 @@ describe('Consumer > Runner', () => {
           ],
         ])
         expect(consumerGroup.idleWait.interrupt).toHaveBeenCalledTimes(1)
-        await expect(runner.loopHeartbeat()).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+        await expect(runner.heartbeat(true)).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
         expectFailureOver(runner.lookupFailure, refused)
         expect(consumerGroup.heartbeat).not.toHaveBeenCalled()
       }
@@ -260,7 +260,7 @@ describe('Consumer > Runner', () => {
       const refused = refuseNextExchange()
 
       await expect(runner.heartbeat()).rejects.toBe(refused)
-      await expect(runner.loopHeartbeat()).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+      await expect(runner.heartbeat(true)).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
 
       expectFailureOver(runner.lookupFailure, refused)
       expect(consumerGroup.heartbeat).toHaveBeenCalledTimes(1)
@@ -272,7 +272,7 @@ describe('Consumer > Runner', () => {
         const error = jest.spyOn(runner.logger, 'error')
         const refused = refuseNextExchange()
 
-        const loop = runner.loopHeartbeat()
+        const loop = runner.heartbeat(true)
         if (first === 'timer') runner.onHeartbeatError(refused)
         await expect(loop).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
         const failure = runner.lookupFailure
@@ -281,7 +281,7 @@ describe('Consumer > Runner', () => {
         expect(refusalLines(error)).toBe(1)
         expectFailureOver(failure, refused)
         expect(runner.lookupRefusals.pending).toBeNull()
-        await expect(runner.loopHeartbeat()).rejects.toBe(failure)
+        await expect(runner.heartbeat(true)).rejects.toBe(failure)
       }
     )
 
@@ -300,7 +300,7 @@ describe('Consumer > Runner', () => {
       expect(runner.lookupRefusals.pending).toBeNull()
       expect(runner.lookupRefusals.episode).toBeNull()
       expect(consumerGroup.idleWait.resume).toHaveBeenCalledTimes(1)
-      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
       expect(runner.lookupFailure).toBeNull()
     })
 
@@ -334,7 +334,7 @@ describe('Consumer > Runner', () => {
       refuse()
       consumerGroup.groupMembership.membershipRevision = 2
 
-      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
 
       expect(runner.lookupFailure).toBeNull()
       expect(consumerGroup.idleWait.resume).toHaveBeenCalledTimes(1)
@@ -350,7 +350,7 @@ describe('Consumer > Runner', () => {
         const error = jest.spyOn(runner.logger, 'error')
         refuseNextExchange(endedLookup(), { ...runner.membershipIdentity(), [field]: 'earlier' })
 
-        await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+        await expect(runner.heartbeat(true)).resolves.toBeUndefined()
 
         expect(errorLines(error)).not.toContain(REFUSAL_LOG)
         expect(runner.lookupRefusals.pending).toBeNull()
@@ -362,7 +362,7 @@ describe('Consumer > Runner', () => {
       const error = jest.spyOn(runner.logger, 'error')
       const refused = refuseNextExchange(endedLookup(), null, true)
 
-      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
       runner.onHeartbeatError(refused)
 
       expect(refusalLines(error)).toBe(1)
@@ -420,7 +420,7 @@ describe('Consumer > Runner', () => {
         'Background heartbeat failed without a rebalance verdict',
         expect.objectContaining({ name: 'KafkaJSGroupCoordinatorNotFound' })
       )
-      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
       expect(runner.lookupFailure).toBeNull()
     })
 
@@ -544,11 +544,36 @@ describe('Consumer > Runner', () => {
         })
 
         await runner.start()
-        await waitFor(() => onCrash.mock.calls.length > 0)
-        await sleep(20)
+        // The run settles only once its crash was reported: no later crash can follow.
+        await waitFor(() => onCrash.mock.calls.length > 0 && !runner.running)
 
+        expect(runner.consuming).toBe(false)
         expect(onCrash).toHaveBeenCalledTimes(1)
         expectFailureOver(onCrash.mock.calls[0][0], refused)
+      })
+
+      it('a refusal recorded while the round waits out its handler retry backoff ends that wait and crashes at once, not after the backoff', async () => {
+        jest.useFakeTimers()
+        try {
+          runner.fetchManager = { start: jest.fn(async () => {}), stop: jest.fn(async () => {}) }
+          jest
+            .spyOn(runner, 'accountHandlerFailures')
+            .mockReturnValueOnce({ error: undefined, delay: 30000, outage: undefined })
+          runner.scheduleFetchManager()
+          for (let turn = 0; turn < 50 && !runner.cancelHandlerBackoff; turn++) {
+            await jest.advanceTimersByTimeAsync(1)
+          }
+          expect(runner.cancelHandlerBackoff).not.toBeNull()
+
+          const refused = refuse()
+          await jest.advanceTimersByTimeAsync(100)
+
+          expect(runner.cancelHandlerBackoff).toBeNull()
+          expect(onCrash).toHaveBeenCalledTimes(1)
+          expectFailureOver(onCrash.mock.calls[0][0], refused)
+        } finally {
+          jest.useRealTimers()
+        }
       })
 
       it('a handler that lets its refused heartbeat() reject ends the run through one crash with the refusal', async () => {
@@ -562,9 +587,9 @@ describe('Consumer > Runner', () => {
         const refused = refuseNextExchange()
 
         await runner.start()
-        await waitFor(() => onCrash.mock.calls.length > 0)
-        await sleep(20)
+        await waitFor(() => onCrash.mock.calls.length > 0 && !runner.running)
 
+        expect(runner.consuming).toBe(false)
         expect(eachMessage).toHaveBeenCalledTimes(1)
         expect(onCrash).toHaveBeenCalledTimes(1)
         expectFailureOver(onCrash.mock.calls[0][0], refused)

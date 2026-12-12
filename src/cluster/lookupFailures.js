@@ -12,7 +12,12 @@ const {
   spentBudgetOf,
 } = require('../errors')
 
-/** The transient failures passes ended with: their attempt's retrier asks again on each. */
+/**
+ * The transient failures passes ended with: their attempt's retrier asks again on each. A failure
+ * one broker's connection gave several lookups may be marked by one and read by another; that is
+ * safe because only failures the retrier itself retries (`createRetry.isRetriable`) are marked,
+ * and the mark only tells the registry that it came out of a pass rather than a guard or a cancel.
+ */
 const transientEnds = new WeakSet()
 
 /**
