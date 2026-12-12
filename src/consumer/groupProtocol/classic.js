@@ -286,7 +286,7 @@ module.exports = class ClassicGroupProtocol {
     /** @type {Object|null} set by `attach`, absent until a `Runner` exists */
     this.heartbeatManager = null
 
-    this.sharedHeartbeat = sharedPromiseTo(async ({ interval, guard }) => {
+    this.sharedHeartbeat = sharedPromiseTo(async ({ interval, guard, onAccepted }) => {
       const { groupId, generationId, memberId } = this
       const token = this.ownership?.token()
       const { membershipRevision } = this
@@ -335,6 +335,7 @@ module.exports = class ClassicGroupProtocol {
         if (late) throw late
         this.instrumentationEmitter.emit(HEARTBEAT, payload)
         this.lastRequest = Date.now()
+        if (this.membershipRevision === membershipRevision) onAccepted?.()
       }
     })
   }
@@ -1382,14 +1383,16 @@ module.exports = class ClassicGroupProtocol {
 
   /**
    * Sends a heartbeat when the interval has passed, on a coordinator found again if the cached one
-   * was retired. Concurrent calls share one request, and the first caller's `guard` governs it.
-   * @param {{ interval: number, guard?: () => Error|null }} options `guard` is the caller's refusal,
-   *   checked again after the coordinator lookup and before the write
+   * was retired. Concurrent calls share one request, and the first caller's options govern it.
+   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: () => void }} options
+   *   `guard` is the caller's refusal, checked again after the coordinator lookup and before the
+   *   write; `onAccepted` runs once, inside the exchange, when a heartbeat was answered with success
+   *   for the membership it was sent under, never for a call that sent nothing
    * @returns {Promise<void>}
    * @throws {Error} the guard's refusal, when it refuses after the lookup
    */
-  async heartbeat({ interval, guard }) {
-    return this.sharedHeartbeat({ interval, guard })
+  async heartbeat({ interval, guard, onAccepted }) {
+    return this.sharedHeartbeat({ interval, guard, onAccepted })
   }
 
   /**

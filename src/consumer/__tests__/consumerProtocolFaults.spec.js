@@ -1892,3 +1892,74 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
     }
   )
 })
+
+describe('Consumer > a joining member whose heartbeat coordinator lookup ended', () => {
+  /** @param {string} outcome @returns {Error} a lookup that ended so over code 30 */
+  const endedLookup = (outcome) =>
+    markLookupOutcome(
+      new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+        cause: new KafkaJSProtocolError(createErrorFromCode(30)),
+      }),
+      outcome
+    )
+
+  /** The two lookup sites of a heartbeat, each failing with `ended`. */
+  const SITES = [
+    [
+      'with no coordinator known, at discovery',
+      (ended) => ({
+        currentBinding: null,
+        invalidate: jest.fn(() => true),
+        resolve: jest.fn(async () => {
+          throw ended
+        }),
+        send: jest.fn(),
+      }),
+    ],
+    [
+      'with a coordinator known, before its frame is written',
+      (ended, broker) => ({
+        currentBinding: { transport: { broker } },
+        invalidate: jest.fn(() => true),
+        resolve: jest.fn(),
+        send: jest.fn(async () => {
+          throw ended
+        }),
+      }),
+    ],
+  ]
+
+  test.each(SITES)(
+    '%s, a refused lookup fails the waiting join with that refusal at once, writing no heartbeat',
+    async (_site, lookupFailingWith) => {
+      const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
+      const coordinator = { consumerGroupHeartbeat: jest.fn() }
+      const h = build('JOINING', failure(16), lookupFailingWith(refused, coordinator))
+      const join = h.p.rebalance({}).catch((error) => error)
+
+      await expect(h.p.heartbeat({ interval: 0 })).rejects.toBe(refused)
+
+      expect(await join).toBe(refused)
+      expect(coordinator.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.broker.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.p.state).toBe('JOINING')
+    }
+  )
+
+  test.each(SITES)(
+    '%s, a lookup that spent its retries leaves the waiting join to its own deadline',
+    async (_site, lookupFailingWith) => {
+      const spent = endedLookup(LOOKUP_OUTCOMES.UNAVAILABLE)
+      const h = build('JOINING', failure(16), lookupFailingWith(spent, {}))
+      let settled = null
+      const join = h.p.rebalance({}).catch((error) => (settled = error))
+
+      await expect(h.p.heartbeat({ interval: 0 })).rejects.toBe(spent)
+      await new Promise(setImmediate)
+
+      expect(settled).toBeNull()
+      h.p.onStopRequested()
+      expect(await join).toMatchObject({ type: 'CONSUMER_STOPPING' })
+    }
+  )
+})

@@ -29,7 +29,7 @@ const {
   markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
-const { stampOffsetCommit, stampMembership } = require('../rebalanceErrorContract')
+const { stampOffsetCommit, stampMembership, stampOwnership } = require('../rebalanceErrorContract')
 const { ConsumerOperation } = require('../groupProtocol/interface')
 
 const UNKNOWN = -1
@@ -145,6 +145,144 @@ describe('Consumer > Runner', () => {
     // the flag is restored here and the runner is torn down through its own `stop()`.
     runner.running = true
     await runner.stop()
+  })
+
+  describe('a heartbeat whose coordinator lookup a broker refused', () => {
+    const REFUSAL_LOG = 'A broker refused the coordinator lookup of a group heartbeat'
+    const REFUSED_BY = {
+      name: 'KafkaJSProtocolError',
+      type: 'GROUP_AUTHORIZATION_FAILED',
+      code: '30',
+    }
+
+    /** @param {string} [outcome] @returns {Error} a lookup that ended with that outcome over code 30 */
+    const endedLookup = (outcome = LOOKUP_OUTCOMES.REFUSED) =>
+      markLookupOutcome(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+          cause: new KafkaJSProtocolError(createErrorFromCode(30)),
+        }),
+        outcome
+      )
+
+    /** @returns {string[]} the messages logged at error level */
+    const errorLines = (spy) => spy.mock.calls.map(([message]) => message)
+
+    beforeEach(() => {
+      consumerGroup.idleWait = { wake: jest.fn() }
+      consumerGroup.groupMembership = { membershipRevision: 1, generationId: 1 }
+      runner.running = true
+      jest.spyOn(runner.rebalanceCoordinator, 'classify').mockReturnValue(null)
+    })
+
+    it.each(['classic', 'consumer'])(
+      'a %s timer heartbeat logs it at error with its refusal and holds it: the next loop heartbeat throws it once with heartbeat provenance, sending nothing',
+      async (kind) => {
+        consumerGroup.kind = kind
+        const error = jest.spyOn(runner.logger, 'error')
+        const refused = endedLookup()
+
+        runner.onHeartbeatError(refused)
+
+        expect(error).toHaveBeenCalledWith(REFUSAL_LOG, {
+          groupId: 'test-group',
+          memberId: 'test-member',
+          membershipProtocol: kind,
+          operation: 'heartbeat',
+          refusedBy: REFUSED_BY,
+        })
+        expect(consumerGroup.idleWait.wake).toHaveBeenCalledTimes(1)
+        await expect(runner.loopHeartbeat()).rejects.toBe(refused)
+        expect(consumerGroup.heartbeat).not.toHaveBeenCalled()
+        expect(runner.requestClassOf(refused)).toBe('heartbeat')
+        await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+        expect(consumerGroup.heartbeat).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('the handler heartbeat callback rejects on the refused exchange and leaves it held for the loop', async () => {
+      const refused = endedLookup()
+      consumerGroup.heartbeat.mockRejectedValueOnce(refused)
+
+      await expect(runner.heartbeat()).rejects.toBe(refused)
+      await expect(runner.loopHeartbeat()).rejects.toBe(refused)
+
+      expect(consumerGroup.heartbeat).toHaveBeenCalledTimes(1)
+    })
+
+    it('one exchange shared by the loop and the timer is logged and reported once, whichever resumes first', async () => {
+      const error = jest.spyOn(runner.logger, 'error')
+      const refused = endedLookup()
+      consumerGroup.heartbeat.mockRejectedValueOnce(refused)
+
+      await expect(runner.loopHeartbeat()).rejects.toBe(refused)
+      runner.onHeartbeatError(refused)
+
+      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+      expect(errorLines(error).filter((line) => line === REFUSAL_LOG)).toHaveLength(1)
+    })
+
+    it('a heartbeat accepted before the loop takes it clears it, but one that sends nothing does not', async () => {
+      runner.onHeartbeatError(endedLookup())
+      runner.heartbeatAccepted()
+      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+
+      const refused = endedLookup()
+      runner.onHeartbeatError(refused)
+      consumerGroup.heartbeatIdle = () => true
+      await expect(runner.heartbeat()).resolves.toBeUndefined()
+
+      await expect(runner.loopHeartbeat()).rejects.toBe(refused)
+    })
+
+    it('a refusal held for a membership replaced under the same member id is dropped', async () => {
+      runner.onHeartbeatError(endedLookup())
+      consumerGroup.groupMembership.membershipRevision = 2
+
+      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+    })
+
+    it('a refusal of a request sent under an earlier membership is neither held nor logged', async () => {
+      const error = jest.spyOn(runner.logger, 'error')
+      const stale = stampOwnership(endedLookup(), consumerGroup.ownership.token())
+      consumerGroup.ownership.renew()
+
+      runner.onHeartbeatError(stale)
+
+      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+      expect(errorLines(error)).not.toContain(REFUSAL_LOG)
+    })
+
+    it('a stop drops the held refusal', () => {
+      runner.onHeartbeatError(endedLookup())
+
+      runner.latchStop()
+
+      expect(runner.lookupRefusals.pending).toBeNull()
+    })
+
+    it('a held refusal ends the next Fetch before it is sent, and the next delivery before its handler', async () => {
+      const refused = endedLookup()
+      runner.onHeartbeatError(refused)
+      await expect(runner.fetch(1)).rejects.toBe(refused)
+      expect(consumerGroup.fetch).not.toHaveBeenCalled()
+
+      const delivered = endedLookup()
+      runner.onHeartbeatError(delivered)
+      await expect(runner.handleBatch(emptyBatch)).rejects.toBe(delivered)
+      expect(eachBatch).not.toHaveBeenCalled()
+    })
+
+    it('a spent lookup is logged at debug and not held', async () => {
+      const debug = jest.spyOn(runner.logger, 'debug')
+
+      runner.onHeartbeatError(endedLookup(LOOKUP_OUTCOMES.UNAVAILABLE))
+
+      expect(debug).toHaveBeenCalledWith(
+        'Background heartbeat failed without a rebalance verdict',
+        expect.objectContaining({ name: 'KafkaJSGroupCoordinatorNotFound' })
+      )
+      await expect(runner.loopHeartbeat()).resolves.toBeUndefined()
+    })
   })
 
   describe('heartbeat after stop', () => {
@@ -2018,41 +2156,6 @@ describe('Consumer > Runner', () => {
           name: 'OpaqueFailure',
         })
       )
-    })
-
-    it.each([
-      [
-        'a refused lookup at error level, naming its deciding refusal',
-        LOOKUP_OUTCOMES.REFUSED,
-        'error',
-        {
-          refusedBy: {
-            name: 'KafkaJSProtocolError',
-            type: 'GROUP_AUTHORIZATION_FAILED',
-            code: '30',
-          },
-        },
-      ],
-      ['a spent lookup at debug level, with no refusal', LOOKUP_OUTCOMES.UNAVAILABLE, 'debug', {}],
-    ])('a background heartbeat logs %s', (_case, outcome, level, extra) => {
-      jest.spyOn(runner.rebalanceCoordinator, 'classify').mockReturnValueOnce(null)
-      const logs = {
-        error: jest.spyOn(runner.logger, 'error'),
-        debug: jest.spyOn(runner.logger, 'debug'),
-      }
-      const refusal = new KafkaJSProtocolError(createErrorFromCode(30))
-      const ended = markLookupOutcome(
-        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', { cause: refusal }),
-        outcome
-      )
-
-      runner.onHeartbeatError(ended)
-
-      const [, fields] = logs[level].mock.calls.find(
-        ([message]) => message === 'Background heartbeat failed without a rebalance verdict'
-      )
-      expect(fields).toMatchObject({ name: 'KafkaJSGroupCoordinatorNotFound', ...extra })
-      expect(Object.hasOwn(fields, 'refusedBy')).toBe(level === 'error')
     })
 
     it('a forced fatal claim logs a crash handler that fails', async () => {

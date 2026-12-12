@@ -1666,10 +1666,17 @@ now logged.
   coordinator up again after a lookup ended, whatever code it carries: its join outage rides a
   lookup that spent its retries and looks up again until `sessionTimeout`, as the Java client
   keeps looking up the coordinator while it joins, and a lookup that reached `retry.maxTotalTime`
-  or was refused crashes the consumer at once. With `groupProtocol: 'consumer'` the
-  background heartbeat keeps its membership on a refused lookup, backs off and logs it at error
-  level with the refusal's `name`, `type` and `code` as `refusedBy`, while a heartbeat answered `GROUP_AUTHORIZATION_FAILED` stays fatal, as in the Java
-  client. A transactional producer treats a spent lookup as a
+  or was refused crashes the consumer at once. A heartbeat lookup refused while the consumer
+  runs, under either group protocol, keeps the membership until the fetch loop's next step,
+  which reports it with `consumer.crash` (`restart: false` unless `retry.restartOnFailure`
+  returns `true`); it is logged at error level at once and then at most once a minute, with the
+  refusal's `name`, `type` and `code` as `refusedBy`, and a heartbeat accepted before that step
+  cancels it. In kafkajs 2.2.4 heartbeats were sent only from the fetch loop, so such a
+  refusal crashed the consumer there too; a refusal met only by this client's background
+  heartbeat timer, which 2.2.4 did not have, now reaches that same crash instead of only a log
+  line. The Java client reports the lookup error from `poll()` and keeps the member; a heartbeat
+  answered `GROUP_AUTHORIZATION_FAILED` stays a fatal consumer-protocol membership error, as in
+  the Java client. A transactional producer treats a spent lookup as a
   coordinator that could not be found: `commit()` stays pending and can be called again, and
   `sendOffsets()` and a send inside the transaction make it abortable, so `abort()` ends it and the
   producer stays usable. The wrappers copy `code` and `type` from their `cause`, so a spent lookup

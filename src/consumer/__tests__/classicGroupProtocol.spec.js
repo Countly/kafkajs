@@ -1279,6 +1279,44 @@ describe('Consumer > classic group protocol > the idle heartbeat probe', () => {
     expect(protocol.heartbeatIdle(Infinity)).toBe(true)
   })
 
+  it('reports an accepted heartbeat once, and nothing for a call that sends nothing or is refused', async () => {
+    const onAccepted = jest.fn()
+    const { protocol } = joinedProtocol()
+
+    await protocol.heartbeat({ interval: INTERVAL, onAccepted })
+    expect(onAccepted).not.toHaveBeenCalled()
+    now += INTERVAL
+    await protocol.heartbeat({ interval: INTERVAL, onAccepted })
+    expect(onAccepted).toHaveBeenCalledTimes(1)
+
+    const refused = joinedProtocol(async () => {
+      throw createErrorFromCode(27)
+    })
+    now += INTERVAL
+    await expect(refused.protocol.heartbeat({ interval: INTERVAL, onAccepted })).rejects.toThrow()
+    expect(onAccepted).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports no success answered after its membership was replaced', async () => {
+    let answer
+    const onAccepted = jest.fn()
+    const { protocol, coordinator } = joinedProtocol(
+      () => new Promise((resolve) => (answer = resolve))
+    )
+
+    now += INTERVAL
+    const call = protocol.heartbeat({ interval: INTERVAL, onAccepted })
+    for (let i = 0; i < 20 && coordinator.heartbeat.mock.calls.length === 0; i++) {
+      await Promise.resolve()
+    }
+    protocol.membershipRevision += 1
+    answer()
+    await call
+
+    expect(coordinator.heartbeat).toHaveBeenCalledTimes(1)
+    expect(onAccepted).not.toHaveBeenCalled()
+  })
+
   it('leaves the consumer-protocol member out: its group is never idle, so every call reaches it', () => {
     expect('heartbeatIdle' in ConsumerProtocol.prototype).toBe(false)
     const forward = (groupMembership) =>

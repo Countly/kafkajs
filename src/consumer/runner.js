@@ -30,6 +30,7 @@ const RefusalEpisode = require('./refusalEpisode')
 const Outage = require('./outage')
 const { FetchOutage } = Outage
 const HeartbeatManager = require('./heartbeatManager')
+const { LookupRefusals, sameMembership } = require('./lookupRefusals')
 const {
   REBALANCE_PATHS,
   walkAttributedCauses,
@@ -50,6 +51,9 @@ const {
   verdictMembership,
   isObsoleteVerdict,
   consumerStoppingError,
+  sentGeneration,
+  sentMembership,
+  sentOwnership,
 } = require('./rebalanceErrorContract')
 const { COOPERATIVE, ConsumerOperation, isCallDeadline } = require('./groupProtocol/interface')
 
@@ -266,6 +270,8 @@ module.exports = class Runner extends EventEmitter {
     /** Set while an eager rebalance is stopping the world; see `handleRebalanceError`. */
     this.quiescing = false
     this.pollTimer = new PollTimer({ pollDeadline: maxPollInterval })
+    /** Heartbeat coordinator lookups a broker refused, held for the fetch loop to report. */
+    this.lookupRefusals = new LookupRefusals()
     /** The run's episode of assignments this classic member cannot use. */
     this.refusal = new RefusalEpisode({
       maxPollInterval,
@@ -416,29 +422,113 @@ module.exports = class Runner extends EventEmitter {
     const verdict = this.rebalanceCoordinator.classify(error, REBALANCE_PATHS.HEARTBEAT)
 
     if (!verdict) {
-      // Nothing else reports this one: the timer discards the tick's promise, so an authorization
-      // failure or a connection error on the heartbeat path would otherwise be silent until the
-      // fetch loop happens to hit the same error. A refused coordinator lookup (a group
-      // authorization failure, say) keeps the membership but needs an operator, so it is an error.
-      const refused = lookupOutcomeOf(error) === LOOKUP_OUTCOMES.REFUSED
-      this.logger[refused ? 'error' : 'debug'](
-        'Background heartbeat failed without a rebalance verdict',
-        {
-          groupId: this.consumerGroup.groupId,
-          memberId: this.consumerGroup.memberId,
-          path: REBALANCE_PATHS.HEARTBEAT,
-          membershipProtocol: this.consumerGroup.kind || 'classic',
-          error: error.message || error,
-          type: error.type,
-          name: error.name,
-          ...(refused ? { refusedBy: refusalOf(endedLookupOf(error)) } : null),
-        }
-      )
+      if (this.noteLookupRefusal(error)) return
+      // Nothing else reports this one: the timer discards the tick's promise, so a connection error
+      // on the heartbeat path would otherwise be silent until the fetch loop hits the same error.
+      this.logger.debug('Background heartbeat failed without a rebalance verdict', {
+        groupId: this.consumerGroup.groupId,
+        memberId: this.consumerGroup.memberId,
+        path: REBALANCE_PATHS.HEARTBEAT,
+        membershipProtocol: this.consumerGroup.kind || 'classic',
+        error: error.message || error,
+        type: error.type,
+        name: error.name,
+      })
 
       return
     }
 
     this.rebalanceCoordinator.requestRejoin(verdict)
+  }
+
+  /**
+   * The membership a heartbeat refusal is held for: the one its request was sent under, as its
+   * stamps name it, else the current one. A later membership, even under a reused member id or
+   * epoch, has another revision or ownership identity.
+   * @private
+   * @param {Error|null} [error] the refusal; null for the membership the loop serves now
+   * @returns {import('./lookupRefusals').MembershipIdentity}
+   */
+  membershipIdentity(error = null) {
+    const membership = this.consumerGroup.groupMembership
+    return {
+      revision: sentMembership(error) ?? membership?.membershipRevision,
+      generation: sentGeneration(error) ?? membership?.generationId,
+      token: sentOwnership(error) ?? this.consumerGroup.ownership?.token(),
+    }
+  }
+
+  /**
+   * Takes a heartbeat whose coordinator lookup a broker refused (a group authorization failure, a
+   * rejected login): only a lookup that ended `refused`, never a single probe or a copied code.
+   * The first caller of the exchange logs it, rate limited, and holds it for the fetch loop, which
+   * reports it through the run's crash at its next checkpoint (`takeLookupRefusal`). The member
+   * keeps its membership until then; a heartbeat accepted before that clears it. A refusal of a
+   * stopped run or of a replaced membership is dropped.
+   * @private
+   * @param {Error} error what a heartbeat of the timer, the loop or a handler threw
+   * @returns {boolean} whether it was such a refusal of the live membership
+   */
+  noteLookupRefusal(error) {
+    if (lookupOutcomeOf(error) !== LOOKUP_OUTCOMES.REFUSED) return false
+    if (!this.running || this.stopRequested || this.retirement) return false
+    const identity = this.membershipIdentity(error)
+    if (!sameMembership(identity, this.membershipIdentity())) return false
+    if (!this.isEligibleRoundLoopError(error)) return false
+    if (!this.lookupRefusals.see(error)) return true
+
+    stampHeartbeat(error, this.consumerGroup.ownership)
+    this.lookupRefusals.hold(error, identity)
+    const fields = {
+      groupId: this.consumerGroup.groupId,
+      memberId: this.consumerGroup.memberId,
+      membershipProtocol: this.consumerGroup.kind || 'classic',
+      operation: 'heartbeat',
+      refusedBy: refusalOf(endedLookupOf(error)),
+    }
+    if (this.lookupRefusals.logs(identity)) {
+      this.logger.error('A broker refused the coordinator lookup of a group heartbeat', fields)
+    } else {
+      this.logger.debug(
+        'A broker refused the coordinator lookup of a group heartbeat again',
+        fields
+      )
+    }
+    this.consumerGroup.idleWait.wake()
+    return true
+  }
+
+  /**
+   * A fetch loop checkpoint: throws the held heartbeat refusal of the live membership, once, as a
+   * heartbeat failure of the loop, so the loop's error selection and the crash policy decide it.
+   * @private
+   * @returns {void}
+   * @throws {Error} the held refusal
+   */
+  takeLookupRefusal() {
+    if (!this.lookupRefusals.pending) return
+    const error =
+      this.running && !this.stopRequested && !this.retirement
+        ? this.lookupRefusals.claim(this.membershipIdentity())
+        : this.lookupRefusals.claim(null)
+    if (error) throw this.markOwnRequest(error, 'heartbeat')
+  }
+
+  /**
+   * The fetch loop's own heartbeat: a checkpoint for a held lookup refusal before and after the
+   * heartbeat. Unlike the handler's `heartbeat()` callback it reports a refusal it meets.
+   * @private
+   * @returns {Promise<void>}
+   * @throws {Error} the held refusal, or what the heartbeat threw
+   */
+  async loopHeartbeat() {
+    this.takeLookupRefusal()
+    try {
+      await this.heartbeat()
+    } catch (error) {
+      this.takeLookupRefusal()
+      throw error
+    }
   }
 
   /**
@@ -1334,6 +1424,7 @@ module.exports = class Runner extends EventEmitter {
     this.stopRequested = true
     this.running = false
     this.clearHandlerRetries()
+    this.lookupRefusals.clear()
     // Ends the inter-round yield at once, so a chain waiting one out does not hold this stop open.
     this.rebalanceCoordinator.notifyStopRequested()
     this.refusal.close()
@@ -1536,6 +1627,7 @@ module.exports = class Runner extends EventEmitter {
       }
       if (this.consumerGroup.kind !== 'consumer') this.outages.heartbeat.end()
     } catch (e) {
+      this.noteLookupRefusal(e)
       const verdict = this.rebalanceCoordinator.classify(e, REBALANCE_PATHS.HEARTBEAT)
 
       if (verdict) {
@@ -1557,14 +1649,16 @@ module.exports = class Runner extends EventEmitter {
   }
 
   /**
-   * Ends the heartbeat outage for a consumer-protocol success the live run accepted. The one clock
-   * effect of that protocol: its shared exchange calls this once, before either waiting caller
-   * resumes, whether the handler or the timer started it. Classic ignores it.
+   * A heartbeat the live membership's coordinator accepted: its shared exchange calls this once,
+   * before either waiting caller resumes, whether the handler or the timer started it. It clears a
+   * held lookup refusal and its log episode, and under the consumer protocol ends the heartbeat
+   * outage; a classic member's outage clock keeps its own rule (see `heartbeat`).
    * @private
    * @returns {void}
    */
   heartbeatAccepted() {
-    this.outages.heartbeat.end()
+    if (this.consumerGroup.kind === 'consumer') this.outages.heartbeat.end()
+    this.lookupRefusals.clear()
   }
 
   /**
@@ -1980,7 +2074,7 @@ module.exports = class Runner extends EventEmitter {
         break
       }
 
-      await this.heartbeat()
+      await this.loopHeartbeat()
       await this.autoCommitDelivered(undefined, true)
 
       if (this.consumerGroup.isPaused(topic, partition)) {
@@ -2234,6 +2328,8 @@ module.exports = class Runner extends EventEmitter {
       return []
     }
 
+    // Before any Fetch, a fetcher's local retry included: a held heartbeat refusal ends the round.
+    this.takeLookupRefusal()
     const startFetch = Date.now()
 
     this.instrumentationEmitter.emit(FETCH_START, { nodeId })
@@ -2268,7 +2364,7 @@ module.exports = class Runner extends EventEmitter {
       // A round that produced nothing is still a poll: an idle consumer must not be evicted for
       // not having handed a handler anything.
       this.pollTimer.poll()
-      await this.heartbeat()
+      await this.loopHeartbeat()
     } else {
       this.outages.fetch.end(nodeId)
     }
@@ -2548,6 +2644,7 @@ module.exports = class Runner extends EventEmitter {
 
     /** @param {import('./batch')} batch */
     const onBatch = async (batch) => {
+      this.takeLookupRefusal()
       const startBatchProcess = Date.now()
       const payload = {
         topic: batch.topic,
@@ -2619,12 +2716,12 @@ module.exports = class Runner extends EventEmitter {
           duration: Date.now() - startBatchProcess,
         })
 
-        await this.heartbeat()
+        await this.loopHeartbeat()
         return
       }
 
       if (batch.isEmpty()) {
-        await this.heartbeat()
+        await this.loopHeartbeat()
         return
       }
 
@@ -2693,7 +2790,7 @@ module.exports = class Runner extends EventEmitter {
           this.consumerGroup.offsetManager?.autoCommitThreshold != null
       )
       this.outages.commit.end()
-      await this.heartbeat()
+      await this.loopHeartbeat()
     }
 
     this.inFlightHandlers++

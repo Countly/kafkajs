@@ -8,7 +8,7 @@ const CoordinatorLookup = require('../coordinatorLookup')
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const { SentFields, buildRequest } = require('./heartbeatState')
 const describeThrown = require('../../network/describeThrown')
-const { lookupOutcomeOf } = require('../../errors')
+const { LOOKUP_OUTCOMES, lookupOutcomeOf } = require('../../errors')
 const {
   MEMBER_STATES,
   transition,
@@ -822,6 +822,18 @@ module.exports = class ConsumerGroupProtocol {
   }
 
   /**
+   * Fails a waiting join or rejoin, once, with a heartbeat whose coordinator lookup a broker
+   * refused, so the round reports that refusal before its join deadline. Anything else, and a
+   * member that is not joining, is left alone.
+   * @private
+   * @param {Error} error the heartbeat's failure
+   * @returns {void}
+   */
+  failJoinOnRefusal(error) {
+    if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.REFUSED) this.rejectFirstMembership(error)
+  }
+
+  /**
    * Drops an outstanding join attempt without failing anything: its deadline is cleared and its
    * promise is RESOLVED, not rejected.
    *
@@ -1323,7 +1335,10 @@ module.exports = class ConsumerGroupProtocol {
       } catch (error) {
         if (!current()) return false
         stampOwnership(error, ownershipToken)
-        if (!obsoleteOwnership(this.ownership, error)) this.backoff.onFailedAttempt(Date.now())
+        if (!obsoleteOwnership(this.ownership, error)) {
+          this.backoff.onFailedAttempt(Date.now())
+          this.failJoinOnRefusal(error)
+        }
         throw error
       }
 
@@ -1777,11 +1792,12 @@ module.exports = class ConsumerGroupProtocol {
     const { code } = error
 
     // A coordinator lookup that ended is no answer, whatever code its wrapper copied: the member
-    // keeps its membership and backs off, as connect() does, also when the lookup was refused
-    // (Java's CoordinatorRequestManager reports that refusal and keeps the member).
+    // keeps its membership and backs off, as connect() does, also when the lookup was refused; the
+    // runner reports a refusal through its crash path (Java reports it from poll()).
     if (lookupOutcomeOf(error) !== null) {
       this.invalidateCoordinatorBinding(usedBinding, error)
       this.backoff.onFailedAttempt(Date.now())
+      this.failJoinOnRefusal(error)
       return error
     }
 
