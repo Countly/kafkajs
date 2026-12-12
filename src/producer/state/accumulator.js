@@ -405,7 +405,8 @@ const ownTimestamp = (record) => {
 }
 
 /**
- * An array of `own(element, index)` for each element of `list`, holes kept. Its length is read
+ * An array of `own(element, index)` for each own element of `list`, holes kept even where a
+ * prototype fills them. Its length is read
  * once and must be an integer from 0 to 2^32 - 1. Built by index, so the result is the producer's
  * own array whatever class, iterator or `map` the caller's list has.
  * @template T, U
@@ -423,7 +424,7 @@ const ownedList = (list, own, refusal, Type = Array) => {
   }
   const copy = new Type(length)
   for (let i = 0; i < length; i++) {
-    if (i in list) {
+    if (Object.hasOwn(list, i)) {
       copy[i] = own(list[i], i)
     }
   }
@@ -481,9 +482,10 @@ const noteHeaders = (headers, buffers) => {
 }
 
 /**
- * Collects the places of a send's Buffers while its records are copied, so `SendCopy` sees each
- * Buffer only once every field of the send has been read and converted: a conversion that grows
- * or transfers a Buffer's store cannot leave a stale view behind.
+ * Collects a send's Buffers while its records are copied. Each is fixed (`ownedBuffer`) after its
+ * own record's fields are read and converted, so a conversion that grows or shrinks its store is
+ * captured as it left it; `SendCopy` copies them once the whole send is read, and refuses one whose
+ * store a later record's code shrank meanwhile.
  */
 class BufferPlaces {
   /** @type {Array<object|string|number>} flat pairs: container, key */
@@ -493,23 +495,25 @@ class BufferPlaces {
    * @param {object} container the producer's own record, header container or header-value array
    * @param {string|number} key
    * @returns {void}
+   * @throws {KafkaJSInvalidConfigurationError} for a Buffer detached or out of bounds
    */
   note(container, key) {
-    if (isGenuineBuffer(container[key])) {
+    const view = container[key]
+    if (isGenuineBuffer(view)) {
+      container[key] = ownedBuffer(view)
       this.#places.push(container, key)
     }
   }
 
   /**
-   * Notes every collected place in `copies`, in order.
+   * Hands every collected Buffer to `copies`, in order.
    * @param {SendCopy} copies
    * @returns {void}
-   * @throws {KafkaJSInvalidConfigurationError} for a Buffer detached or out of bounds
    */
   noteIn(copies) {
     const places = this.#places
     for (let i = 0; i < places.length; i += 2) {
-      copies.note(places[i], places[i + 1])
+      copies.keep(places[i], places[i + 1], places[i][places[i + 1]])
     }
   }
 }
