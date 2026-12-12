@@ -3,6 +3,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { lastJsonLine, pick, runEntry, renderMarkdown, main } = require('../report')
 const manifest = require('../manifest.json')
+const { ROUNDS } = require('../pairedDeltas')
 
 const ROOT = path.resolve(__dirname, '..', '..', '..')
 const BENCHMARKS = path.join(ROOT, 'scripts', 'benchmarks')
@@ -577,8 +578,9 @@ describe('Benchmarks > report', () => {
 
         const adapter = entry.adapter && require(path.join(BENCHMARKS, 'adapters', entry.adapter))
         const extra = (entry.profile ? 1 : 0) + (entry.diagnostic ? 1 : 0)
+        const runs = entry.paired ? ROUNDS : (adapter.runs ?? 1)
         expect(calls).toHaveLength(
-          entry.adapter ? ((adapter.runs ?? 1) + extra) * entry.arms.length : entry.arms.length
+          entry.adapter ? (runs + extra) * entry.arms.length : entry.arms.length
         )
         for (const { args } of calls) expect(args.filter((arg) => /[{}]/.test(arg))).toEqual([])
       }
