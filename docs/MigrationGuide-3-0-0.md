@@ -648,9 +648,10 @@ says so, `groupProtocol: 'consumer'`.
   record batch's CRC32C checksum before delivering it, instead of reading and discarding the
   checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count: an
   isolated decode-loop benchmark measured roughly +0.6µs on a 481B/10-record batch, +19µs on a
-  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs). Against
-  real end-to-end fetch latency — network round trip plus broker-side I/O — this is expected to
-  be a much smaller fraction, though that end-to-end number has not been measured. In exchange,
+  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs). End to end
+  (Node 24, Kafka 4.4.0 consume benchmark) it costs about 0.85µs per KB fetched: with 1 KB
+  messages the consumer reads about 22% fewer messages per second than with `checkCrcs: false`,
+  and with `checkCrcs: false` it reads them about 11% faster than kafkajs 2.2.4. In exchange,
   a corrupted batch is now caught instead of silently delivered: on a mismatch the partition halts
   (see the item on halted partitions); the other partitions keep delivering. Pass `checkCrcs: false` on the
   consumer (or on `Broker#fetch`) to restore the 2.2.4 behavior of delivering corrupt records
