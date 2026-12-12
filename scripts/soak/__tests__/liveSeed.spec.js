@@ -251,7 +251,7 @@ describe('live seed storage', () => {
     expect(warmup.summary()).toEqual(warm)
     expect(check(slope.summary())).toEqual([])
     expect(check(warmup.summary(), WARMUP_SEED.mode)).toEqual([])
-    expect(check(null, undefined)).toEqual([])
+    expect(check(null, null)).toEqual([])
   })
 
   test.each([
@@ -270,7 +270,7 @@ describe('live seed storage', () => {
 
   test('refuses a missing seed, a seed in an unseeded run and a warm-up seed past its intervals', () => {
     expect(check(null)).toEqual(['seed mode undefined is not slope2x'])
-    expect(check(exact, undefined)).toEqual(['an unseeded worker retained a seed'])
+    expect(check(exact, null)).toEqual(['an unseeded worker retained a seed'])
     expect(
       check({ ...warm, buffers: 13, bytes: 13 * 131072 }, WARMUP_SEED.mode).join('; ')
     ).toContain('seed kept 13 buffers')
