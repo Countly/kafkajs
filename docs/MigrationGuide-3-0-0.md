@@ -2270,6 +2270,14 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
+- **Each awaited `send()` costs more client CPU than in kafkajs 2.2.4.** The producer now does more
+  work per send: per-partition send order, its own copy of each record's buffers, a delivery
+  deadline, retry fencing and the newer Produce response. In a loop that sends one message and
+  waits for its answer before the next, that is about 60–120µs more CPU per send, so the median
+  wait is about 14% longer than in kafkajs 2.2.4 with the same settings. Batched or concurrent
+  sends are not slowed: their throughput is about 1.24 times kafkajs 2.2.4. *What to do:* if
+  per-send latency matters, send several messages per `send()` or `sendBatch()` call, or keep
+  several sends in flight instead of awaiting each one.
 - **An admin client keeps the topics it reads as long-lived targets.** As in kafkajs 2.2.4, every
   topic named in `fetchTopicOffsets`, `fetchTopicOffsetsByTimestamp`, `fetchOffsets` with `topics`,
   `fetchOffsetsForGroups` (a topic without a partition list), `resetOffsets`, `setOffsets`,
