@@ -116,6 +116,7 @@ const fakeKafka = ({
     allGcs: { started: 0, stopped: 0, resulted: 0, closed: 0 },
     intervals: [],
     clearedIntervals: [],
+    spins: [],
   }
   let elapsedNs = 0n
   let ready
@@ -141,6 +142,10 @@ const fakeKafka = ({
       ? (previous) =>
           previous ? { user: 400 * state.callbacks + 800, system: 100 } : { user: 0, system: 0 }
       : null,
+    busySpin: (micros) => {
+      state.spins.push({ micros, sendsBefore: state.sends.length })
+      elapsedNs += BigInt(micros) * 1000n
+    },
     countFullGcs: () => {
       state.gc.startedAt.push(state.callbacks)
       return {
@@ -708,6 +713,24 @@ describe('Benchmarks > clientCompare', () => {
         ['--workload', 'consume-throughput', '--probe', 'on'],
         ['--workload', 'produce-throughput', '--probe', 'off'],
         ['--workload', 'produce-throughput', '--probe'],
+      ]) {
+        expect(() => parse(...bad)).toThrow(/usage/)
+      }
+    })
+
+    test('parseArgs reads --busy-micros-per-send on produce-latency only, from 1 to 1000, and leaves it absent otherwise', () => {
+      const parse = (...extra) => parseArgs(['--client', '/c', '--package', 'kafkajs', ...extra])
+
+      expect(parse('--workload', 'produce-latency', '--busy-micros-per-send', '5')).toMatchObject({
+        busyMicrosPerSend: 5,
+      })
+      expect(parse('--workload', 'produce-latency').busyMicrosPerSend).toBeUndefined()
+      for (const bad of [
+        ['--workload', 'produce-throughput', '--busy-micros-per-send', '5'],
+        ['--workload', 'consume-throughput', '--busy-micros-per-send', '5'],
+        ['--workload', 'produce-latency', '--busy-micros-per-send', '0'],
+        ['--workload', 'produce-latency', '--busy-micros-per-send', '1001'],
+        ['--workload', 'produce-latency', '--busy-micros-per-send', '2.5'],
       ]) {
         expect(() => parse(...bad)).toThrow(/usage/)
       }
@@ -1967,8 +1990,25 @@ describe('Benchmarks > clientCompare', () => {
         elapsedMs: 30000,
         measuredMessages: 300,
         messagesPerSecond: 10,
+        cpuMicrosPerSend: 1500 / 300,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerSend: 900 / 300,
         settings: { defaults: null },
       })
+      expect(state.spins).toEqual([])
+    })
+
+    test('produce-latency with --busy-micros-per-send spins that long before every send, inside its timed span, and says so', async () => {
+      const { metrics, state } = await runWith(
+        'produce-latency',
+        { messages: 20, durationMs: null, busyMicrosPerSend: 5 },
+        fakeKafka({ sendMs: 1 })
+      )
+
+      expect(state.spins).toEqual(
+        Array.from({ length: 21 }, (_, n) => ({ micros: 5, sendsBefore: n }))
+      )
+      expect(metrics).toMatchObject({ p50: 1.005, busyMicrosPerSend: 5, measuredMessages: 20 })
     })
 
     test('consume-throughput reports CPU per message, event-loop delay and Fetch requests and bytes of the measured window only', async () => {

@@ -1,112 +1,167 @@
 const { pick } = require('../report')
-const { pairedDeltas } = require('../pairedDeltas')
+const { pairedDeltas, pairedSchedule, ROUNDS, JUDGED_ROUNDS } = require('../pairedDeltas')
 
+const PAIRED = { base: 'fork@base', control: 'fork@base-aa', candidate: 'fork' }
 const entryOf = () => ({
   name: 'paired',
   arms: ['fork@base', 'fork', 'fork@base-aa'],
-  metrics: [{ key: 'cpu', unit: 'us' }],
-  paired: { base: 'fork@base', control: 'fork@base-aa', candidate: 'fork', metrics: ['cpu'] },
+  metrics: [
+    { key: 'cpu', unit: 'us' },
+    { key: 'wall', unit: 'ms' },
+  ],
+  paired: { ...PAIRED, judged: 'cpu', metrics: ['cpu', 'wall'] },
 })
-/** Outcomes whose round `n` of each arm reports the arm's value at index `n`. */
+/** Outcomes whose round `n` of each arm reports the arm's value at index `n` as cpu and wall. */
 const outcomesOf = ({ base, control, candidate }) =>
   new Map([
-    ['fork@base', { outputs: base.map((cpu) => ({ cpu })) }],
-    ['fork@base-aa', { outputs: control.map((cpu) => ({ cpu })) }],
-    ['fork', { outputs: candidate.map((cpu) => ({ cpu })) }],
+    ['fork@base', { outputs: base.map((cpu) => ({ cpu, wall: cpu })) }],
+    ['fork@base-aa', { outputs: control.map((cpu) => ({ cpu, wall: cpu })) }],
+    ['fork', { outputs: candidate.map((cpu) => ({ cpu, wall: cpu })) }],
   ])
-const verdictOf = (result) => result.detail.table.rows[0][6]
+const judgedRow = (result) => result.detail.table.rows[0]
+const verdictOf = (result) => judgedRow(result)[9]
+
+// Round 1 is a wild warm-up: a = -100, d = +150, never judged. The judged base and control rounds
+// differ by 1 either way, so median |a| is 1.
+const QUIET = {
+  base: [500, 100, 101, 99, 100, 100, 100, 101, 99, 100, 100, 101, 99],
+  control: [400, 101, 100, 100, 99, 101, 101, 100, 100, 99, 101, 100, 100],
+}
+// 5 below the mean of base and control in every judged round, give or take 0.5.
+const GAIN = [600, 95, 96, 94, 95, 95, 96, 95, 94, 95, 96, 95, 94]
 
 describe('Benchmarks > pairedDeltas', () => {
-  test('a candidate delta beyond the largest A/A delta with one sign in every round is shown', () => {
-    const result = pairedDeltas(
-      entryOf(),
-      outcomesOf({
-        base: [100, 102, 98, 101, 99],
-        control: [101, 101, 99, 102, 98],
-        candidate: [95, 97, 94, 96, 95],
-      }),
-      pick
+  test('the schedule runs a warm-up round, then each of the six arm orders twice, every arm in every position four times', () => {
+    const schedule = pairedSchedule(PAIRED)
+    const rounds = Array.from({ length: ROUNDS }, (_, r) =>
+      schedule.filter(([, round]) => round === r + 1).map(([arm]) => arm)
     )
 
-    expect(result.detail.table.rows[0].slice(0, 6)).toEqual([
+    expect(schedule).toHaveLength(3 * ROUNDS)
+    expect(rounds[0]).toEqual(['fork@base', 'fork', 'fork@base-aa'])
+    const judged = rounds.slice(1).map((arms) => arms.join(' '))
+    expect(new Set(judged).size).toBe(6)
+    for (const order of new Set(judged)) {
+      expect(judged.filter((each) => each === order)).toHaveLength(2)
+    }
+    for (const arm of ['fork@base', 'fork', 'fork@base-aa']) {
+      for (const position of [0, 1, 2]) {
+        expect(rounds.slice(1).filter((arms) => arms[position] === arm)).toHaveLength(
+          JUDGED_ROUNDS / 3
+        )
+      }
+    }
+  })
+
+  test('one slow base round does not hide a gain: the gain is shown, lower, where the largest A/A delta would have hidden it', () => {
+    const base = [...QUIET.base]
+    base[5] = 130
+
+    const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, base, candidate: GAIN }), pick)
+
+    expect(judgedRow(result)).toEqual([
       'cpu',
-      '1, -1, 1, 1, -1',
+      'judged',
+      '-100, 150',
+      '1, -1, 1, -1, -29, 1, -1, 1, -1, 1, -1, 1',
       '1',
-      '-5, -5, -4, -5, -4',
-      '-5',
-      'yes',
+      '29',
+      '-5.5, -4.5, -5.5, -4.5, -20.5, -4.5, -5.5, -5.5, -4.5, -4.5, -5.5, -5.5',
+      '-5.5',
+      '12 of 12',
+      'shown, lower',
+      'us',
     ])
-    expect(verdictOf(result)).toBe('shown')
-    expect(result.rows).toEqual([
-      expect.objectContaining({ arm: 'fork@base-aa minus fork@base', status: 'valid', median: 1 }),
-      expect.objectContaining({ arm: 'fork minus fork@base', status: 'valid', median: -5 }),
+    expect(result.detail.table.rows[1][9]).toBe('info')
+    expect(result.rows.slice(0, 2)).toEqual([
+      expect.objectContaining({
+        arm: 'fork@base-aa minus fork@base',
+        metric: 'cpuDelta',
+        status: 'valid',
+        runs: 12,
+      }),
+      expect.objectContaining({
+        arm: 'fork minus the mean of fork@base and fork@base-aa',
+        status: 'valid',
+        median: -5.5,
+        runs: 12,
+      }),
     ])
   })
 
-  test('a candidate delta within the A/A resolution is not shown', () => {
-    const result = pairedDeltas(
-      entryOf(),
-      outcomesOf({
-        base: [100, 100, 100, 100, 100],
-        control: [106, 94, 100, 103, 97],
-        candidate: [95, 96, 95, 95, 96],
-      }),
-      pick
-    )
+  test('one slow candidate round does not hide a gain: 11 of 12 signs agree and it is shown', () => {
+    const candidate = [...GAIN]
+    candidate[5] = 130
 
-    expect(result.detail.table.rows[0][2]).toBe('6')
-    expect(verdictOf(result)).toBe('not shown')
+    const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, candidate }), pick)
+
+    expect(judgedRow(result).slice(7, 10)).toEqual(['-4.5', '11 of 12', 'shown, lower'])
   })
 
-  test('a candidate delta whose sign changes between rounds is not shown', () => {
-    const result = pairedDeltas(
-      entryOf(),
-      outcomesOf({
-        base: [100, 100, 100, 100, 100],
-        control: [100, 100, 100, 100, 101],
-        candidate: [90, 90, 90, 90, 102],
-      }),
-      pick
-    )
+  test('a candidate of the same code, with one slow round, is not shown', () => {
+    const offsets = [0, 1, -1, 1, -1, -7, 1, -1, 1, -1, 1, -1, 1]
+    const candidate = QUIET.base.map((b, i) => (b + QUIET.control[i]) / 2 + offsets[i])
 
-    expect(result.detail.table.rows[0][5]).toBe('no')
-    expect(verdictOf(result)).toBe('not shown')
+    const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, candidate }), pick)
+
+    expect(judgedRow(result).slice(7, 10)).toEqual(['1', '6 of 12', 'not shown'])
   })
 
-  test('fewer than five paired rounds give inconclusive rows, counted by the arm with the fewest runs', () => {
-    const result = pairedDeltas(
-      entryOf(),
-      outcomesOf({
-        base: [100, 100, 100, 100, 100],
-        control: [100, 100, 100, 100],
-        candidate: [90, 90, 90, 90, 90],
-      }),
-      pick
-    )
+  test('a gain with only 10 of 12 signs agreeing is not shown', () => {
+    const candidate = [...GAIN]
+    candidate[2] = 102
+    candidate[9] = 101
 
-    expect(result.rows.map(({ status, runs }) => [status, runs])).toEqual([
-      ['inconclusive', 4],
-      ['inconclusive', 4],
+    const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, candidate }), pick)
+
+    expect(judgedRow(result).slice(7, 10)).toEqual(['-5.5', '10 of 12', 'not shown'])
+  })
+
+  test('a change no larger than the typical A/A delta is not shown, even with every sign agreeing', () => {
+    const candidate = QUIET.base.map((b, i) => (b + QUIET.control[i]) / 2 - 0.5)
+
+    const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, candidate }), pick)
+
+    expect(judgedRow(result).slice(4, 10)).toEqual([
+      '1',
+      '1',
+      Array(12).fill('-0.5').join(', '),
+      '-0.5',
+      '12 of 12',
+      'not shown',
     ])
-    expect(verdictOf(result)).toBe('4 paired rounds, fewer than 5')
+  })
+
+  test('11 judged rounds give inconclusive rows and no verdict, counted by the arm with the fewest runs', () => {
+    const result = pairedDeltas(
+      entryOf(),
+      outcomesOf({ ...QUIET, candidate: GAIN.slice(0, 12) }),
+      pick
+    )
+
+    expect(result.rows.map(({ status, runs }) => [status, runs])).toEqual(
+      Array(4).fill(['inconclusive', 11])
+    )
+    expect(verdictOf(result)).toBe('11 of 12 judged rounds completed')
     expect(result.detail.status).toBe('inconclusive')
   })
 
-  test('a run that lacks the metric makes both delta rows errors without numbers', () => {
-    const outcomes = outcomesOf({
-      base: [100, 100, 100, 100, 100],
-      control: [100, 100, 100, 100, 100],
-      candidate: [90, 90, 90, 90, 90],
-    })
-    outcomes.get('fork').outputs[2] = {}
+  test('only a warm-up round, or a run that lacks the metric, makes the delta rows errors without numbers', () => {
+    const warmupOnly = pairedDeltas(
+      entryOf(),
+      outcomesOf({ base: [1], control: [1], candidate: [1] }),
+      pick
+    )
+    const outcomes = outcomesOf({ ...QUIET, candidate: GAIN })
+    outcomes.get('fork').outputs[3] = { wall: 1 }
+    const lacking = pairedDeltas(entryOf(), outcomes, pick)
 
-    const result = pairedDeltas(entryOf(), outcomes, pick)
-
-    expect(result.rows).toEqual([
+    expect(verdictOf(warmupOnly)).toBe('no judged round completed')
+    expect(lacking.rows.slice(0, 2)).toEqual([
       expect.objectContaining({ status: 'error', reason: 'a run of fork lacks cpu' }),
       expect.objectContaining({ status: 'error', reason: 'a run of fork lacks cpu' }),
     ])
-    expect(result.rows.every((row) => row.median === undefined)).toBe(true)
-    expect(result.detail.status).toBe('error')
+    expect(lacking.rows.slice(0, 2).every((row) => row.median === undefined)).toBe(true)
+    expect(lacking.detail.status).toBe('error')
   })
 })

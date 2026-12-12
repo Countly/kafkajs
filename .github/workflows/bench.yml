@@ -82,11 +82,11 @@ jobs:
           set -euo pipefail
           [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad base_ref: $BASE_REF"; exit 1; }
           git fetch --no-tags --depth 1 origin "+refs/heads/$BASE_REF:refs/remotes/origin/bench-base"
-          git worktree add --detach "$RUNNER_TEMP/base-src" origin/bench-base
-          mkdir -p "$RUNNER_TEMP/base-pack"
+          mkdir -p "$RUNNER_TEMP/base-src" "$RUNNER_TEMP/base-pack"
+          git archive origin/bench-base | tar -x -C "$RUNNER_TEMP/base-src"
           tarball=$(cd "$RUNNER_TEMP/base-src" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/base-pack" --json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[0].filename")
           npm install --prefix "$RUNNER_TEMP/fork-base" --ignore-scripts "$RUNNER_TEMP/base-pack/$tarball"
-          echo "fork@base: $BASE_REF at $(git -C "$RUNNER_TEMP/base-src" rev-parse HEAD)"
+          echo "fork@base: $BASE_REF at $(git rev-parse origin/bench-base)"
       # Without a non-empty NO_LOGS the script ends in `docker compose logs -f` and never returns.
       - name: Start the cluster
         id: start

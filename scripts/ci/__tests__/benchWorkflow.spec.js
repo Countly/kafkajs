@@ -152,6 +152,9 @@ describe('bench.yml', () => {
     expect(install['continue-on-error']).toBe(true)
     expect(install.env.BASE_REF).toBe(expr("inputs.base_ref || 'p11/int'"))
     expect(runs(install)).toMatch(/\^\[A-Za-z0-9\._\/-\]\+\$/)
+    expect(runs(install)).toMatch(
+      /git archive origin\/bench-base \| tar -x -C "\$RUNNER_TEMP\/base-src"/
+    )
     expect(runs(install)).toMatch(/npm install --prefix "\$RUNNER_TEMP\/fork-base" /)
     expect(at(job, 'base-src')).toBeLessThan(at(job, 'report.js'))
     expect(runs(stepIn(job, 'report.js'))).toContain('--base-fork-dir "$RUNNER_TEMP/fork-base"')

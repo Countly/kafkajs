@@ -11,7 +11,7 @@
  *          [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index]
  *          [--headers N] [--partitioner default|custom] [--value-type buffer|string]
  *          [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on]
- *          [--brokers host:port,...] [--tls on]
+ *          [--busy-micros-per-send N] [--brokers host:port,...] [--tls on]
  * `--client` is an npm install prefix that holds `node_modules/<package>`. Defaults: 20000 messages
  * for `produce-latency`, 200000 for the others, 200 bytes per message, 3 partitions, no
  * compression, each package's own consumer defaults, the three brokers of docker-compose.yml.
@@ -67,6 +67,9 @@
  * a completion, and `sendCallMicros` is the synchronous time of the `send()` call, not a time to
  * acknowledgement. `--partitioner custom` starts its count again at 0
  * when the measured window starts, like the record numbering.
+ * `--busy-micros-per-send N` (produce-latency only, 1 to `MAX_BUSY_MICROS`) spins the JavaScript
+ * thread for N µs inside each timed send, before `send()` is called: a known CPU cost the paired
+ * rows plant on one arm to prove the counter can see it.
  * `--duration-ms` (produce workloads only, never with `--messages`) sends for a fixed measured
  * window after a 5-second warm-up that is not measured. A consume run excludes the first tenth of
  * the corpus as its warm-up; `--passes N` (consume only) reads the corpus N times, seeking each
@@ -146,6 +149,8 @@ const IDEMPOTENT_MODES = ['true', 'false']
 const MAX_LINGER_MS = 2147483647
 /** The most overlapping send loops `--concurrency` allows. */
 const MAX_CONCURRENCY = 64
+/** The longest planted busy-spin per send, in µs. */
+const MAX_BUSY_MICROS = 1000
 /** The package name of the fork, the only arm the `--fork-*` flags apply to. */
 const FORK_PACKAGE = '@countly/kafkajs'
 /** Digits of a `--keys index` key, so every key has the same length. */
@@ -193,6 +198,7 @@ const FLAGS = [
   '--fork-linger',
   '--fork-idempotent',
   '--probe',
+  '--busy-micros-per-send',
   '--brokers',
   '--tls',
 ]
@@ -208,9 +214,10 @@ const APPLIES_TO = {
   '--fork-linger': ['produce-throughput'],
   '--fork-idempotent': ['produce-throughput'],
   '--probe': ['produce-throughput'],
+  '--busy-micros-per-send': ['produce-latency'],
 }
 const USAGE =
-  'usage: node scripts/benchmarks/clientCompare.js --client <dir> --package <name> --workload <produce-latency|produce-throughput|consume-throughput> [--messages N] [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip] [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index] [--headers N] [--partitioner default|custom] [--value-type buffer|string] [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--brokers host:port,...] [--tls on]'
+  'usage: node scripts/benchmarks/clientCompare.js --client <dir> --package <name> --workload <produce-latency|produce-throughput|consume-throughput> [--messages N] [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip] [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index] [--headers N] [--partitioner default|custom] [--value-type buffer|string] [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--busy-micros-per-send N] [--brokers host:port,...] [--tls on]'
 
 /**
  * The one explicit consumer configuration of `--settings same`: kafkajs 2.2.4's defaults, with the
@@ -374,12 +381,12 @@ const nonNegative = (text, max) => {
  *   settings: 'defaults'|'same', passes: number, batch?: number, unawaited?: number,
  *   keys?: 'index', headers?: number, partitioner?: 'default'|'custom',
  *   valueType?: 'buffer'|'string', concurrency?: number, forkLinger?: number,
- *   forkIdempotent?: boolean, probe?: 'on', brokers: string[], tls?: 'on' }} the optional fields
- *   are `undefined` unless their flag was given
+ *   forkIdempotent?: boolean, probe?: 'on', busyMicrosPerSend?: number, brokers: string[],
+ *   tls?: 'on' }} the optional fields are `undefined` unless their flag was given
  * @throws {UsageError} for a missing, repeated or unknown flag, an unknown workload, compression,
  *   settings, key mode, partitioner, value type, idempotence, probe or TLS mode, a count that is not a
  *   safe positive integer (a linger that is not an integer from 0 to `MAX_LINGER_MS`, a
- *   `--concurrency` above `MAX_CONCURRENCY`),
+ *   `--concurrency` above `MAX_CONCURRENCY`, a `--busy-micros-per-send` above `MAX_BUSY_MICROS`),
  *   `--duration-ms` with `--messages`, a flag on a workload it does not apply to, `--batch` or
  *   `--concurrency` with `--unawaited`, or `--partitioner custom`, `--fork-linger` or
  *   `--fork-idempotent` with `--settings same`
@@ -457,6 +464,7 @@ const parseArgs = (argv) => {
     forkLinger: nonNegative(flags['--fork-linger'], MAX_LINGER_MS),
     forkIdempotent: idempotent === undefined ? undefined : idempotent === 'true',
     probe,
+    busyMicrosPerSend: positive(flags['--busy-micros-per-send'], MAX_BUSY_MICROS),
     brokers: (flags['--brokers'] ?? (tls ? DEFAULT_TLS_BROKERS : DEFAULT_BROKERS)).split(','),
     tls,
   }
@@ -690,6 +698,7 @@ const trackGcs = ({ Observer = PerformanceObserver, drain = drainGcEntries } = {
  *   sleep: (ms: number) => Promise<void>,
  *   cpuUsage: (previous?: object) => { user: number, system: number },
  *   threadCpuUsage: ((previous?: object) => { user: number, system: number })|null,
+ *   busySpin: (micros: number) => void,
  *   memoryUsage: () => { rss: number, arrayBuffers: number },
  *   countFullGcs: () => { stop: () => void, count: () => Promise<number>, close: () => void },
  *   trackGcs: () => { open: (at: number) => void, stop: (at: number) => void,
@@ -697,7 +706,8 @@ const trackGcs = ({ Observer = PerformanceObserver, drain = drainGcEntries } = {
  *   eventLoopDelay: () => { enable: Function, disable: Function, percentile: (p: number) => number,
  *     max: number } }} Timing clocks (the monotonic one in ns for the ordinary windows, the
  *   performance clock in ms for a probed window, whose marks the any-GC recorder shares), timers,
- *   process CPU, the JavaScript thread's CPU (null on a Node without `process.threadCpuUsage`),
+ *   process CPU, the JavaScript thread's CPU (null on a Node without `process.threadCpuUsage`), a
+ *   busy-spin of the JavaScript thread on the monotonic clock,
  *   the resident and `ArrayBuffer` memory in bytes, a full-GC counter, an any-GC recorder and an
  *   event-loop delay histogram (ns)
  */
@@ -721,6 +731,11 @@ const DEFAULT_TIMING = {
       ? // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded above
         (previous) => process.threadCpuUsage(previous)
       : null,
+  busySpin: (micros) => {
+    let at = now()
+    const until = at + BigInt(micros) * 1000n
+    while (at < until) at = now()
+  },
   countFullGcs,
   eventLoopDelay: () => monitorEventLoopDelay({ resolution: 10 }),
 }
@@ -1146,21 +1161,23 @@ class ProduceProbe {
 /**
  * One awaited single-message send per record, after an untimed warm-up: one send that pays for
  * metadata, or `WARMUP_MS` of sends with `durationMs`. With `durationMs` the measured window is
- * that long; otherwise it is `messages` sends.
+ * that long; otherwise it is `messages` sends. With `busyMicrosPerSend` each send, warm-up
+ * included, first spins the JavaScript thread that long, inside its timed span.
  * @param {object} kafka
  * @param {object} target topic and codec of every send
  * @param {{ messages: number, durationMs: number|null, values: Buffer[],
- *   producerSettings: object }} options
+ *   producerSettings: object, busyMicrosPerSend?: number }} options
  * @param {Timing} timing
  * @returns {Promise<object>} p50, p90, p99, messagesPerSecond, cpuMicrosPerSend,
  *   threadCpuUsageSupported, mainThreadCpuMicrosPerSend (absent without `timing.threadCpuUsage`),
- *   measuredMessages and elapsedMs; the CPU figures cover the measured window only
+ *   measuredMessages, elapsedMs and, when planted, busyMicrosPerSend; the CPU figures cover the
+ *   measured window only
  */
 const produceLatency = (
   kafka,
   target,
-  { messages, durationMs, values, producerSettings },
-  { now, cpuUsage, threadCpuUsage }
+  { messages, durationMs, values, producerSettings, busyMicrosPerSend },
+  { now, cpuUsage, threadCpuUsage, busySpin }
 ) =>
   withProducer(
     kafka,
@@ -1168,6 +1185,7 @@ const produceLatency = (
       const latencies = []
       const one = async () => {
         const sentAt = now()
+        if (busyMicrosPerSend !== undefined) busySpin(busyMicrosPerSend)
         await producer.send({ ...target, messages: messagesOf(values, latencies.length, 1) })
         latencies.push(Number(now() - sentAt) / 1e6)
         return 1
@@ -1197,6 +1215,7 @@ const produceLatency = (
         }),
         measuredMessages,
         elapsedMs,
+        ...(busyMicrosPerSend !== undefined && { busyMicrosPerSend }),
       }
     },
     producerSettings
@@ -1543,7 +1562,8 @@ const RUNNERS = {
  *   compression?: 'none'|'lz4'|'gzip', settings?: 'defaults'|'same', passes?: number,
  *   batch?: number, unawaited?: number, concurrency?: number, keys?: 'index', headers?: number,
  *   partitioner?: 'default'|'custom', valueType?: 'buffer'|'string', forkLinger?: number,
- *   forkIdempotent?: boolean, probe?: 'on', brokers: string[], tls?: 'on' }} options
+ *   forkIdempotent?: boolean, probe?: 'on', busyMicrosPerSend?: number, brokers: string[],
+ *   tls?: 'on' }} options
  *   `forkLinger` and `forkIdempotent` become the producer's `linger` and `idempotent` on the fork
  *   (client name `@countly/kafkajs`) only; `tls` connects over TLS on both arms
  * @param {Partial<Timing>} [timing]

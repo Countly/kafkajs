@@ -83,6 +83,40 @@
         "base": "fork@base",
         "control": "fork@base-aa",
         "candidate": "fork",
+        "judged": "mainThreadCpuMicrosPerSend",
+        "metrics": ["mainThreadCpuMicrosPerSend", "cpuMicrosPerSend", "p50"]
+      }
+    },
+    {
+      "name": "paired-produce-cpu-planted",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-latency",
+        "--duration-ms",
+        "30000"
+      ],
+      "broker": true,
+      "namedOnly": true,
+      "metrics": [
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "p50", "unit": "ms" },
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "arms": ["fork@base", "fork@base-planted", "fork@base-aa"],
+      "paired": {
+        "base": "fork@base",
+        "control": "fork@base-aa",
+        "candidate": "fork@base-planted",
+        "candidateArgs": ["--busy-micros-per-send", "5"],
+        "judged": "mainThreadCpuMicrosPerSend",
         "metrics": ["mainThreadCpuMicrosPerSend", "cpuMicrosPerSend", "p50"]
       }
     },
