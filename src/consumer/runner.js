@@ -8,6 +8,7 @@ const {
   isKafkaJSError,
   isUnknownMemberId,
   KafkaJSCommitFailedError,
+  KafkaJSDeliveryTimeout,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRebalanceListenerError,
@@ -1574,6 +1575,10 @@ module.exports = class Runner extends EventEmitter {
    * Decides whether the loop rides `error` out as an outage of its own requests: the error's
    * request class is one the group protocol rides and its outage still absorbs it. The caller
    * waits the returned delay and tries again. Logs the warning the ride is reported with.
+   *
+   * The loop ignores `retry.maxTotalTime`: a request of its own, a coordinator lookup above all,
+   * that gave up at that deadline (`KafkaJSDeliveryTimeout`) is judged by the error it gave up on,
+   * as one that spent its retries is.
    * @private
    * @param {Error} error
    * @param {number} [nodeId] the failed Fetch broker; inferred from its error in the outer loop
@@ -1582,10 +1587,14 @@ module.exports = class Runner extends EventEmitter {
    */
   rideOutage(error, nodeId = this.fetchNodes.get(error)) {
     const target = resolveOutageTarget(this, error)
+    const judged =
+      target?.error instanceof KafkaJSDeliveryTimeout && target.error.cause != null
+        ? target.error.cause
+        : target?.error
     if (
       !target ||
       !this.ridesOutages() ||
-      !this.outages[target.requestClass].absorbs(target.error, performance.now(), nodeId)
+      !this.outages[target.requestClass].absorbs(judged, performance.now(), nodeId)
     ) {
       return undefined
     }

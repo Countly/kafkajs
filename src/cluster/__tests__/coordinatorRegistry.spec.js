@@ -3440,7 +3440,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     await refreshP
     expect(jest.getTimerCount()).toBe(0)
 
-    // 1) Inner GROUP_COORDINATOR_NOT_AVAILABLE backoff: releasing one of two leases preserves the
+    // 1) GROUP_COORDINATOR_NOT_AVAILABLE backoff: releasing one of two leases preserves the
     //    scheduled retry; releasing the last lease cancels the timer immediately before 60s expires.
     const lease1 = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const lease2 = cluster.acquireCoordinatorLease({ key: GROUP_G })
@@ -3465,7 +3465,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(slot1.activeAttempts.size).toBe(0)
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
 
-    // 2) Superseded attempt asleep in inner backoff clears its timer immediately and follows winner.
+    // 2) Superseded attempt asleep in its backoff clears its timer immediately and follows winner.
     const leaseSup = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const resolveOld = cluster.resolveCoordinator(leaseSup)
     await jest.advanceTimersByTimeAsync(10)

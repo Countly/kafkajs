@@ -1,7 +1,7 @@
 const createRetry = require('../../retry')
 const handlerContext = require('../../consumer/handlerContext')
 const { ON_WRITE } = require('../../broker/privateOptions')
-const { isConnectionLoss, isRetriableSetupFailure } = require('../../network/connectionFailure')
+const { isRetriableSetupFailure } = require('../../network/connectionFailure')
 const {
   KafkaJSBrokerNotFound,
   KafkaJSCommitFailedError,
@@ -93,10 +93,10 @@ const causeChain = (error) => {
 /**
  * Records a failed coordinator lookup whose discovery ran out of its budget: a
  * `KafkaJSGroupCoordinatorNotFound`, a `KafkaJSBrokerNotFound`, or a
- * `KafkaJSNumberOfRetriesExceeded` over a lost connection in its cause chain. The lookup sent
- * nothing to the coordinator. A not-found error caused by a broker's non-retriable answer is a
- * refusal, not a discovery that ran out, and is not recorded: the boundary classifies the answer
- * instead.
+ * `KafkaJSNumberOfRetriesExceeded` in its cause chain: its retries ended on lost connections or on
+ * retriable answers such as COORDINATOR_NOT_AVAILABLE. The lookup sent nothing to the coordinator.
+ * A not-found error caused by a broker's non-retriable answer is a refusal, not a discovery that
+ * ran out, and is not recorded: the boundary classifies the answer instead.
  * @param {Error} error what the lookup rejected with
  * @returns {Error} the same error
  */
@@ -106,7 +106,7 @@ const markLookupFailure = (error) => {
     if (
       (link instanceof KafkaJSGroupCoordinatorNotFound && !refused) ||
       link instanceof KafkaJSBrokerNotFound ||
-      (link instanceof KafkaJSNumberOfRetriesExceeded && isConnectionLoss(link))
+      link instanceof KafkaJSNumberOfRetriesExceeded
     ) {
       exhaustedLookups.add(link)
     }

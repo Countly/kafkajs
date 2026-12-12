@@ -23,6 +23,7 @@ const NODES = [
   { id: COORDINATOR, host: 'node1', port: 9092 },
 ]
 const NOT_COORDINATOR = 16
+const COORDINATOR_NOT_AVAILABLE = 15
 const COORDINATOR_LOAD_IN_PROGRESS = 14
 const GROUP_AUTHORIZATION_FAILED = 30
 const OUTAGE_MS = 600
@@ -350,6 +351,84 @@ describe('Consumer > broker outages', () => {
       )
       expect(new Set(events.records).size).toBe(events.records.length)
       expect(events.records).toEqual(events.records.map((_, offset) => String(offset)))
+    })
+
+    it('rides out the same lost lookup when retry.maxTotalTime ends it first, as the fetch loop ignores that deadline', async () => {
+      const { cluster, breaker, events } = scenario(
+        {},
+        { retry: { ...RETRY, retries: 100, maxTotalTime: 60 } },
+        { nodes: ONLY }
+      )
+      endlessRecords(cluster)
+      await start(events)
+      await until(() => events.records.length > 0, 'the first record')
+
+      const lookup = cluster.schedule.hold({ api: 'FindCoordinator' })
+      cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
+      await lookup.arrived()
+      breaker.take(LEADER, 'refused')
+      lookup.release()
+      await sleep(OUTAGE_MS)
+      const restoredAt = cluster.requests().length
+      breaker.restore(LEADER)
+      await until(
+        () =>
+          events.crashes.length > 0 ||
+          wire(cluster, 'Heartbeat', restoredAt).some(({ answeredOrder }) => answeredOrder),
+        'a heartbeat answered after the restart, or a crash'
+      )
+
+      expect(events.crashes).toEqual([])
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+      expect(new Set(wire(cluster, 'Heartbeat').map(({ fields }) => fields.memberId))).toEqual(
+        new Set(['member-1'])
+      )
+    })
+
+    it('rides out a coordinator lookup answered COORDINATOR_NOT_AVAILABLE past its retries: no crash, no rejoin, the same member carries on', async () => {
+      const { cluster, events } = scenario({}, {}, { nodes: ONLY })
+      const [node] = ONLY
+      let unavailable = false
+      cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: unavailable ? -1 : node.id,
+          host: unavailable ? '' : node.host,
+          port: unavailable ? -1 : node.port,
+          errorCode: unavailable ? COORDINATOR_NOT_AVAILABLE : 0,
+          errorMessage: null,
+        })),
+      }))
+      endlessRecords(cluster)
+      await start(events)
+      await until(() => events.records.length > 0, 'the first record')
+
+      const outageAt = cluster.requests().length
+      unavailable = true
+      cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
+      await until(
+        () => events.crashes.length > 0 || wire(cluster, 'FindCoordinator', outageAt).length > 2,
+        'lookups past one retry budget, or a crash'
+      )
+      await sleep(OUTAGE_MS)
+      const deliveredAtRestore = events.records.length
+      const restoredAt = cluster.requests().length
+      unavailable = false
+      await until(
+        () =>
+          events.crashes.length > 0 ||
+          (wire(cluster, 'Heartbeat', restoredAt).some(({ answeredOrder }) => answeredOrder) &&
+            events.records.length > deliveredAtRestore),
+        'a heartbeat answered and a record delivered once the coordinator is available, or a crash'
+      )
+
+      expect(events.crashes).toEqual([])
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+      expect(events.rebalancing).toEqual([])
+      expect(new Set(wire(cluster, 'Heartbeat').map(({ fields }) => fields.memberId))).toEqual(
+        new Set(['member-1'])
+      )
+      expect(new Set(events.records).size).toBe(events.records.length)
     })
 
     it('still crashes when the lookup is refused with GROUP_AUTHORIZATION_FAILED, with the refusal as the cause', async () => {

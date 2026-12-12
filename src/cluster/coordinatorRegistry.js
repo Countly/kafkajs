@@ -886,6 +886,13 @@ module.exports = class CoordinatorRegistry {
             if (recoveryRefusal) {
               return bail(recoveryRefusal)
             }
+            if (error?.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
+              this.logger.debug('Group coordinator not available, retrying...', {
+                groupId: slot.key,
+                retryCount,
+                retryTime,
+              })
+            }
             throw error
           }
 
@@ -919,15 +926,17 @@ module.exports = class CoordinatorRegistry {
   }
 
   /**
-   * Raw `FindCoordinator` peer probe preserving peer order, seed-only fallback, refusal/lastError
-   * attribution, and inner `GROUP_COORDINATOR_NOT_AVAILABLE` retry semantics. Tracks owner and
-   * write state per physical probe so retry probes remain revocable even after an earlier probe
-   * in the same attempt wrote and failed.
+   * One `FindCoordinator` pass over the peers, preserving peer order, seed-only fallback and
+   * refusal/lastError attribution. Each peer is asked once; the attempt's retrier owns every
+   * retry. Tracks owner and write state per physical probe so a probe stays revocable even after
+   * an earlier probe in the same attempt wrote and failed.
    *
-   * A cached broker whose FindCoordinator request lost its connection (refused, closed, timed out)
-   * counts as one that failed to connect: when no broker answered and none refused, the pass
-   * rejects with that connection error, which the attempt's retrier retries, as 2.2.4 retried a
-   * refused coordinator lookup. A refusal still ends it with `KafkaJSGroupCoordinatorNotFound`.
+   * When no peer answered with a coordinator and no failure of the pass was non-retriable, the
+   * pass rejects with a retriable error for the attempt's retrier: the last lost connection
+   * (refused, closed, timed out; such a peer counts as one that failed to connect, as 2.2.4
+   * retried a lookup whose connection was refused), else the last retriable error answer such as
+   * COORDINATOR_NOT_AVAILABLE, which the Java client also retries after a backoff. Otherwise it
+   * rejects with `KafkaJSGroupCoordinatorNotFound`, `cause` the first refusal.
    * @private
    */
   async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite, attemptScope = null }) {
@@ -935,13 +944,15 @@ module.exports = class CoordinatorRegistry {
     const { key: groupId, coordinatorType } = slot
     let lastError
     let refusal
+    let permanent
     let unreachable
+    let unready
 
     const findCoordinator = async ({ nodeId, broker }) => {
       if (attempt.supersededBy || attempt.cancelled) {
         return ABORTED
       }
-      return await attempt.retrier(async (bail, retryCount, retryTime) => {
+      return await attempt.retrier(async (bail) => {
         try {
           if (attempt.supersededBy || attempt.cancelled) {
             return ABORTED
@@ -989,16 +1000,9 @@ module.exports = class CoordinatorRegistry {
           ) {
             refusal = error
           }
-          if (isConnectionLoss(error)) unreachable = error
-
-          if (error?.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
-            this.logger.debug('Group coordinator not available, retrying...', {
-              nodeId,
-              retryCount,
-              retryTime,
-            })
-            throw error
-          }
+          if (error?.retriable === false) permanent ??= error
+          else if (isConnectionLoss(error)) unreachable = error
+          else if (error instanceof KafkaJSProtocolError) unready = error
 
           return bail(error)
         }
@@ -1064,7 +1068,7 @@ module.exports = class CoordinatorRegistry {
     if (brokerMetadata) {
       return brokerMetadata
     }
-    if (refusal === undefined && unreachable !== undefined) throw unreachable
+    if (permanent === undefined && (unreachable ?? unready)) throw unreachable ?? unready
 
     const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
       cause: refusal,

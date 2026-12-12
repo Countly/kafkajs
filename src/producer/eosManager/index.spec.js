@@ -1885,6 +1885,27 @@ describe('Transaction coordinator discovery that runs out', () => {
       expect(manager.stateManager.transaction.commitPending()).toBe(true)
     })
 
+    test('a lookup that spent its retries on COORDINATOR_NOT_AVAILABLE answers holds the commit as one that found no coordinator', async () => {
+      const { manager, cluster, broker } = await build({ level })
+      manager.stateManager.markOffsetsAdded()
+      const unavailable = new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+        retryCount: 3,
+        retryTime: 1,
+      })
+      cluster.findGroupCoordinator.mockImplementation(async () => {
+        throw unavailable
+      })
+
+      const error = await manager.commit().catch((e) => e)
+
+      expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
+      expect(error.cause).toBe(unavailable)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.endTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('COMMITTING')
+      expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
     /**
      * @param {object} broker
      * @returns {{ endTxn: Array, initProducerId: Array }} the pairs each request carried

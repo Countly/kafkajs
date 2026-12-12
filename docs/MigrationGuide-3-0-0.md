@@ -1614,6 +1614,30 @@ now logged.
   *What to do:* nothing; a retry policy that treats `LEADER_NOT_AVAILABLE` as retriable, the default,
   covers it.
 
+- **A coordinator lookup that lost its connection or was answered `COORDINATOR_NOT_AVAILABLE`
+  retries, and then ends with `KafkaJSNumberOfRetriesExceeded` instead of
+  `KafkaJSGroupCoordinatorNotFound`.** In kafkajs 2.2.4, a lookup whose connection to a broker was
+  refused while dialling was retried under `retry` and ended with `KafkaJSNumberOfRetriesExceeded`
+  over the connection error, but a lookup whose request connection closed or timed out, or that
+  brokers kept answering `COORDINATOR_NOT_AVAILABLE` (15), ended with
+  `KafkaJSGroupCoordinatorNotFound`. In 3.0.0 all of these are handled like the refused dial: the
+  lookup asks again after a backoff (and a metadata refresh after `COORDINATOR_NOT_AVAILABLE`), as
+  the Java client does when it marks the coordinator unknown, and when it spends `retry.retries` it
+  rejects with `KafkaJSNumberOfRetriesExceeded`, whose `cause` is the connection error or the
+  `COORDINATOR_NOT_AVAILABLE` answer (with `retry.maxTotalTime` set and reached first,
+  `KafkaJSDeliveryTimeout` with the same `cause`). `cluster.findGroupCoordinatorMetadata()`, which
+  has no retries around the whole lookup, rejects with that retriable error itself. A lookup a
+  broker refuses with a non-retriable answer, such as `GROUP_AUTHORIZATION_FAILED` (its `cause`), or that fails
+  authentication, still ends with `KafkaJSGroupCoordinatorNotFound`. This applies to the admin
+  calls that look up a group or transaction coordinator (`describeGroups`, `fetchOffsets`,
+  `deleteGroups` and the others) and to `cluster.findGroupCoordinator()`. A consumer rides such a
+  lookup out without crashing (see [Consuming](Consuming.md)), and a transactional producer treats
+  it as a coordinator that could not be found: `commit()` stays pending and can be called again.
+  *What to do:* if you catch `KafkaJSGroupCoordinatorNotFound` to detect an unreachable or
+  restarting cluster, also catch `KafkaJSNumberOfRetriesExceeded` (and `KafkaJSDeliveryTimeout`)
+  and look at its `cause`. Both are non-retriable, like the error they replace, so code that only
+  checks `retriable` behaves as before, except on `findGroupCoordinatorMetadata()`.
+
 - **A version range that does not overlap fails with `KafkaJSServerDoesNotSupportApiKey`.**
   Version negotiation now rejects an API whose broker range and client range share no version,
   and the error message names both ranges, where 2.2.4 sent a version the broker rejected or chose

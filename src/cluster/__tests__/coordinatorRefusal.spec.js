@@ -6,6 +6,7 @@ const {
   KafkaJSConnectionError,
   KafkaJSGroupCoordinatorNotFound,
   KafkaJSRequestTimeoutError,
+  KafkaJSSASLAuthenticationError,
 } = require('../../errors')
 const Generation = require('../../producer/generation')
 const { createErrorFromCode } = require('../../protocol/error')
@@ -14,13 +15,15 @@ const { newLogger, connectionOpts } = require('testHelpers')
 
 const TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53
 const NOT_COORDINATOR = 16
+const COORDINATOR_NOT_AVAILABLE = 15
 
 /**
  * A real `Cluster` whose broker pool holds stub brokers, one per behaviour: `'down'` fails to
  * connect, a number answers FindCoordinator with that error code, `'lost'` and `'timed out'` fail
- * the request with a connection error or a request timeout, and `'ok'` names itself as the
- * coordinator. With `seedOnly`, the pool holds no broker table and the first behaviour is the seed.
- * @param {Array<'down'|'lost'|'timed out'|'ok'|number>} behaviours
+ * the request with a connection error or a request timeout, `'login rejected'` fails it with a
+ * SASL authentication error, and `'ok'` names itself as the coordinator. With `seedOnly`, the pool
+ * holds no broker table and the first behaviour is the seed.
+ * @param {Array<'down'|'lost'|'timed out'|'login rejected'|'ok'|number>} behaviours
  * @param {{ seedOnly?: boolean }} [options]
  * @returns {{ cluster: Cluster, thrown: Error[], outcomes: string[], requests: object[] }} the
  *   cluster, the errors the brokers' FindCoordinator answers threw, broker outcomes in observed
@@ -41,6 +44,10 @@ const createCluster = (behaviours, { seedOnly = false } = {}) => {
       connectionPool: { host: `kafka${nodeId}`, port: 9092, rack: null },
       findGroupCoordinator: async (request) => {
         requests.push(request)
+        if (behaviour === 'login rejected') {
+          outcomes.push(`broker ${nodeId} ${behaviour}`)
+          throw new KafkaJSSASLAuthenticationError('SASL authentication failed')
+        }
         if (behaviour === 'lost' || behaviour === 'timed out') {
           outcomes.push(`broker ${nodeId} ${behaviour}`)
           throw behaviour === 'lost'
@@ -172,13 +179,12 @@ describe('Cluster > a coordinator lookup refused by a broker', () => {
     expect(unfenced.requests[0]).not.toHaveProperty('guard')
   })
 
-  test('only retriable failures leave no cause', async () => {
+  test('only retriable failures end the lookup with the last of them, retriable, instead of not-found', async () => {
     const answered = createCluster([NOT_COORDINATOR, NOT_COORDINATOR])
-    const notFound = await lookUp(answered.cluster)
+    const lastAnswer = await lookUp(answered.cluster)
 
-    expect(notFound).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
-    expect(notFound.cause).toBeUndefined()
-    expect(notFound.lastError).toBe(answered.thrown[1])
+    expect(lastAnswer).toBe(answered.thrown[1])
+    expect(lastAnswer.retriable).toBe(true)
 
     const unreachable = createCluster([NOT_COORDINATOR, 'down'])
     const connectionError = await lookUp(unreachable.cluster)
@@ -187,7 +193,7 @@ describe('Cluster > a coordinator lookup refused by a broker', () => {
   })
 })
 
-describe('Cluster > a coordinator lookup a cached broker lost under its request', () => {
+describe('Cluster > a coordinator lookup whose request a cached broker lost', () => {
   test.each([
     ['lost', KafkaJSConnectionError],
     ['timed out', KafkaJSRequestTimeoutError],
@@ -216,5 +222,27 @@ describe('Cluster > a coordinator lookup a cached broker lost under its request'
     expect(outcomes).toEqual(['broker 1 answered 53', 'broker 2 lost'])
     expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
     expect(error.cause).toBe(thrown[0])
+  })
+
+  test("a rejected login still ends the lookup as not-found when another broker's request was lost", async () => {
+    const { cluster, outcomes } = createCluster(['login rejected', 'lost'])
+
+    const error = await lookUp(cluster)
+
+    expect(outcomes).toEqual(['broker 1 login rejected', 'broker 2 lost'])
+    expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error.lastError).toBeInstanceOf(KafkaJSConnectionError)
+  })
+
+  test('a COORDINATOR_NOT_AVAILABLE answer from every broker ends the lookup with that retriable answer', async () => {
+    const { cluster, thrown } = createCluster([
+      COORDINATOR_NOT_AVAILABLE,
+      COORDINATOR_NOT_AVAILABLE,
+    ])
+
+    const error = await lookUp(cluster)
+
+    expect(error).toBe(thrown[1])
+    expect(error).toMatchObject({ type: 'GROUP_COORDINATOR_NOT_AVAILABLE', retriable: true })
   })
 })

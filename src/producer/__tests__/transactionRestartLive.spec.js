@@ -566,7 +566,8 @@ describeRestart('Producer > transaction recovery (live)', () => {
       expect(commit.error.message).toBe(
         'The transaction coordinator could not be found; the commit is pending, call commit() again'
       )
-      expect(commit.error.cause?.name).toBe('KafkaJSGroupCoordinatorNotFound')
+      expect(commit.error.cause?.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(commit.error.cause?.code).toBe(GROUP_COORDINATOR_NOT_AVAILABLE)
       expect(endsWhileDown).toBe(0)
       expect(brokerBack).toBe(true)
       expect(retried.error).toBeNull()
