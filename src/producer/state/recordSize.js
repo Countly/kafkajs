@@ -419,7 +419,18 @@ class SendCopy {
     if (!isGenuineBuffer(view)) {
       return
     }
-    const owned = ownedBuffer(view)
+    this.keep(container, key, ownedBuffer(view))
+  }
+
+  /**
+   * As `note`, for a view `ownedBuffer` already made of `container[key]`: its extent is the one it
+   * had then, and a store that shrank since is refused by `copy`.
+   * @param {object} container
+   * @param {string|number} key
+   * @param {Buffer} owned
+   * @returns {void}
+   */
+  keep(container, key, owned) {
     if (!lengthCanChange(bufferOf.call(owned)) && !pinsStore(owned)) {
       container[key] = owned
       return
