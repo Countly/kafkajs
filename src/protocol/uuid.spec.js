@@ -45,6 +45,42 @@ describe('Protocol > uuid', () => {
     expect(() => new Encoder().writeUuid(Buffer.alloc(8))).toThrow(/uuid/)
   })
 
+  describe('the parsed bytes of a uuid string', () => {
+    // The encoder's bound on remembered uuid strings.
+    const CACHE_LIMIT = 4096
+    const uuidOf = (n) => `0000${n.toString(16).padStart(4, '0')}-aaaa-4bbb-8ccc-dddddddddddd`
+    const hexParses = (write) => {
+      const from = jest.spyOn(Buffer, 'from')
+      try {
+        write()
+        return from.mock.calls.filter(([, encoding]) => encoding === 'hex').length
+      } finally {
+        from.mockRestore()
+      }
+    }
+
+    test('are parsed once for a uuid written by many requests', () => {
+      const id = uuidOf(0xfff0)
+      expect(hexParses(() => [1, 2, 3].forEach(() => new Encoder().writeUuid(id)))).toBe(1)
+      expect(new Encoder().writeUuid(id).buffer.toString('hex')).toBe(id.replace(/-/g, ''))
+    })
+
+    test('are not changed by a change to a buffer they were written into', () => {
+      const first = new Encoder().writeUuid(SAMPLE_STRING).buffer
+      first.fill(0xff)
+      expect(new Encoder().writeUuid(SAMPLE_STRING).buffer.toString('hex')).toBe(SAMPLE_HEX)
+      const zero = new Encoder().writeUuid(null).buffer
+      zero.fill(0xff)
+      expect([...new Encoder().writeUuid(null).buffer]).toEqual([...ZERO])
+    })
+
+    test('are forgotten once more distinct uuids than the bound were written', () => {
+      expect(hexParses(() => new Encoder().writeUuid(uuidOf(0)))).toBeLessThanOrEqual(1)
+      for (let n = 1; n <= CACHE_LIMIT; n++) new Encoder().writeUuid(uuidOf(n))
+      expect(hexParses(() => new Encoder().writeUuid(uuidOf(0)))).toBe(1)
+    })
+  })
+
   test('throws when the frame is too short', () => {
     expect(() => new Decoder(Buffer.alloc(8)).readUuid()).toThrow(KafkaJSPartialMessageError)
   })
