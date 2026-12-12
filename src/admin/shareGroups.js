@@ -6,6 +6,8 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSProtocolError,
   KafkaJSShareGroupsNotSupportedError,
+  endedLookupOf,
+  lookupOutcomeOf,
 } = require('../errors')
 const shareCapability = require('../consumer/share/shareCapability')
 const { capabilityRefusal, runtimeRefusal } = require('../consumer/share/shareRefusal')
@@ -424,8 +426,9 @@ class ShareGroups {
 
   /**
    * Turns a coordinator-loading or coordinator-moved failure (14/15/16) of a lookup or a request,
-   * or a request not written because a group's coordinator moved, into retriable local-failure
-   * rows for exactly the ids it affected.
+   * or a request not written because a group's coordinator moved, into local-failure rows for
+   * exactly the ids it affected. A lookup that ended spent its own budget: it is judged by the
+   * failure it ended on (its `cause`), never by a code it copied, and its rows are final.
    * @param {string[]} groupIds ids whose lookup or request failed
    * @param {Error} error what the lookup or request threw
    * @param {CoordinatorRoutes} routes the call's coordinator routes
@@ -433,13 +436,18 @@ class ShareGroups {
    * @throws {Error} the error itself when it ends the whole call (capability, transport, deadline)
    */
   #unresolved(groupIds, error, routes) {
-    if (isCallFailure(error) && !routes.bindingMoved(error)) throw error
+    const ended = endedLookupOf(error)
+    const callFailure =
+      ended === null
+        ? isCallFailure(error) && !routes.bindingMoved(error)
+        : isCallFailure(ended.cause ?? ended)
+    if (callFailure) throw error
     return groupIds.map((groupId) => ({
       groupId,
       errorCode: -1,
       error,
       errorMessage: error.message,
-      retryCoordinator: true,
+      retryCoordinator: ended === null,
     }))
   }
 
@@ -582,7 +590,8 @@ class ShareGroups {
    * Runs one offset operation on the group's coordinator. Loading (14) is retried in place; an
    * answered moved coordinator (15/16) is looked up again once, for the list operation only; any
    * other group-level code ends the call. A thrown 15/16 is retried under the retry budget, with a
-   * new coordinator lookup before each retry.
+   * new coordinator lookup before each retry. A coordinator lookup that ended spent its own budget:
+   * the call rejects with it, never with a code it copied.
    * @param {string} groupId validated id
    * @param {number} key the API to send
    * @param {string} method Broker method name
@@ -628,7 +637,8 @@ class ShareGroups {
         } catch (error) {
           if (
             error instanceof KafkaJSShareGroupsNotSupportedError ||
-            error instanceof KafkaJSInvariantViolation
+            error instanceof KafkaJSInvariantViolation ||
+            lookupOutcomeOf(error) !== null
           )
             return bail(error)
           throw error
@@ -636,7 +646,7 @@ class ShareGroups {
       })
     } catch (error) {
       currentDeadline()?.check()
-      if (endsCall(error) || isAnsweredError(error)) throw error
+      if (endsCall(error) || isAnsweredError(error) || lookupOutcomeOf(error) !== null) throw error
       throw causeOf(error, [KafkaJSShareGroupsNotSupportedError, KafkaJSProtocolError]) || error
     } finally {
       routes.releaseAll()

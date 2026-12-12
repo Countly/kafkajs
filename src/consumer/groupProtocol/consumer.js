@@ -8,6 +8,8 @@ const CoordinatorLookup = require('../coordinatorLookup')
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const { SentFields, buildRequest } = require('./heartbeatState')
 const describeThrown = require('../../network/describeThrown')
+const { LOOKUP_OUTCOMES, lookupOutcomeOf } = require('../../errors')
+const { exchangeAuthority } = require('../lookupRefusals')
 const {
   MEMBER_STATES,
   transition,
@@ -349,7 +351,7 @@ module.exports = class ConsumerGroupProtocol {
     // scoped by the membership it serves: a heartbeat for a replacement membership never joins one
     // still awaiting its answer for the replaced membership, whose answer would be dropped.
     this.sharedHeartbeat = sharedPromiseTo(
-      async ({ interval, guard, onAccepted }) => {
+      async ({ interval, guard, onAccepted, onRefused }) => {
         if (shouldSkipHeartbeat(this.state)) {
           return false
         }
@@ -360,8 +362,9 @@ module.exports = class ConsumerGroupProtocol {
           return false
         }
 
+        const effects = { guard, onAccepted, onRefused }
         if (this.immediatePending && shouldHeartbeatNow(this.state)) {
-          return this.sendHeartbeat({ sendAllFields: this.state === JOINING, guard, onAccepted })
+          return this.sendHeartbeat({ sendAllFields: this.state === JOINING, ...effects })
         }
 
         // A backoff that has ELAPSED is itself the schedule. The interval gate is measured from the
@@ -370,14 +373,14 @@ module.exports = class ConsumerGroupProtocol {
         // the backoff would never grow past its first step. It is ONE request, consumed by the send
         // below: this is the retry the backoff owed, not a mode the gate stays off in.
         if (this.backoff.isDue(now)) {
-          return this.sendHeartbeat({ sendAllFields: this.state === JOINING, guard, onAccepted })
+          return this.sendHeartbeat({ sendAllFields: this.state === JOINING, ...effects })
         }
 
         if (now < this.lastRequestAt + Math.max(interval, this.heartbeatIntervalMs)) {
           return false
         }
 
-        return this.sendHeartbeat({ sendAllFields: false, guard, onAccepted })
+        return this.sendHeartbeat({ sendAllFields: false, ...effects })
       },
       () => this.membershipRevision
     )
@@ -809,15 +812,33 @@ module.exports = class ConsumerGroupProtocol {
    * never report a join.
    * @private
    * @param {Error} error
-   * @returns {void}
+   * @returns {boolean} whether a waiting join was failed
    */
   rejectFirstMembership(error) {
     const record = this.#firstMembership
-    if (!record) return
+    if (!record) return false
 
     this.#firstMembership = null
     clearTimeout(record.deadline)
     record.reject(error)
+    return true
+  }
+
+  /**
+   * Reports a current heartbeat exchange whose coordinator lookup a broker refused, once: a waiting
+   * join or rejoin fails with it at once, before its join deadline, and the runner's `onRefused`
+   * is told under the membership the exchange began under and whether the join took it. Anything
+   * else is left alone.
+   * @private
+   * @param {Error} error the heartbeat's failure
+   * @param {import('../lookupRefusals').MembershipIdentity} authority the exchange's membership
+   * @param {Function} [onRefused] the runner's effect
+   * @returns {void}
+   */
+  reportRefusal(error, authority, onRefused) {
+    if (lookupOutcomeOf(error) !== LOOKUP_OUTCOMES.REFUSED) return
+    const joinFailed = this.rejectFirstMembership(error)
+    onRefused?.(error, authority, joinFailed)
   }
 
   /**
@@ -1218,19 +1239,18 @@ module.exports = class ConsumerGroupProtocol {
    * the runner calls this per message, per batch and on every empty fetch round.
    *
    * Within one membership the runner's handler heartbeat and its timer share the one exchange,
-   * and the first caller's
-   * `guard` and `onAccepted` govern it. Both callers pass the same live-run guard and the runner's
-   * one clock callback, so a success reaches the clock exactly once, before either caller resumes,
-   * whichever caller started it.
-   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: () => void }} options
-   *   `guard` is the live run's refusal, checked at every effect boundary of the exchange;
-   *   `onAccepted` runs once, inside the exchange, on a success the live run accepted
+   * and the first caller's `guard`, `onAccepted` and `onRefused` govern it. Both callers pass the
+   * same live-run guard and the runner's callbacks, so each outcome reaches the runner exactly
+   * once, before either caller resumes, whichever caller started it.
+   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: Function,
+   *   onRefused?: Function }} options `guard` is the live run's refusal, checked at every effect
+   *   boundary of the exchange; see `sendHeartbeat` for the callbacks
    * @returns {Promise<boolean>} true only when a heartbeat was sent and answered with success for
    *   the membership the member still holds; false when none was sent, the run was retired or its
    *   answer was dropped
    */
-  async heartbeat({ interval, guard, onAccepted }) {
-    return this.sharedHeartbeat({ interval, guard, onAccepted })
+  async heartbeat({ interval, guard, onAccepted, onRefused }) {
+    return this.sharedHeartbeat({ interval, guard, onAccepted, onRefused })
   }
 
   /**
@@ -1272,11 +1292,14 @@ module.exports = class ConsumerGroupProtocol {
    *
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractHeartbeatRequestManager.java
    * @param {{ sendAllFields?: boolean, leaveEpoch?: number|null, leaveBinding?: object|null,
-   *   guard?: () => Error|null, onAccepted?: () => void, fenced?: boolean }} options `guard` is the
-   *   caller's pre-write and effect refusal; it never reaches the request. `leaveBinding`: the
-   *   binding a leave is sent on, never looked up again; without one the leave is not sent.
-   *   `onAccepted` runs once on an accepted success that is not a leave. `fenced`: a leave `guard`
-   *   refused also completes nothing
+   *   guard?: () => Error|null, onAccepted?: Function, onRefused?: Function,
+   *   fenced?: boolean }} options `guard` is the caller's pre-write and effect refusal; it never
+   *   reaches the request. `leaveBinding`: the binding a leave is sent on, never looked up again;
+   *   without one the leave is not sent. The callbacks run at most once, with the membership the
+   *   exchange began under: `onAccepted(authority, applied)` on a current success that is not a
+   *   leave, `applied` when `onSuccess` took the answer; `onRefused(error, authority, joinFailed)`
+   *   when a broker refused the coordinator lookup of a current exchange (`reportRefusal`).
+   *   `fenced`: a leave `guard` refused also completes nothing
    * @returns {Promise<boolean>} true only for a success answered to the membership the member still
    *   holds (never for a leave); false when nothing was sent or the answer had no effect
    * @throws {Error} the classified error, for every path except a leave, whose errors are swallowed
@@ -1287,10 +1310,11 @@ module.exports = class ConsumerGroupProtocol {
     leaveBinding = null,
     guard,
     onAccepted,
+    onRefused,
     fenced,
   }) {
-    const ownershipToken = this.ownership?.token()
-    const membershipAtRequest = this.membershipRevision
+    const authority = exchangeAuthority(this)
+    const { token: ownershipToken, revision: membershipAtRequest } = authority
     const current = () => membershipAtRequest === this.membershipRevision && !guard?.()
     // A leave finishes whatever its close now says; a fenced one only while its caller allows.
     const leaveOwned = () => !(fenced && guard?.())
@@ -1322,7 +1346,10 @@ module.exports = class ConsumerGroupProtocol {
       } catch (error) {
         if (!current()) return false
         stampOwnership(error, ownershipToken)
-        if (!obsoleteOwnership(this.ownership, error)) this.backoff.onFailedAttempt(Date.now())
+        if (!obsoleteOwnership(this.ownership, error)) {
+          this.backoff.onFailedAttempt(Date.now())
+          this.reportRefusal(error, authority, onRefused)
+        }
         throw error
       }
 
@@ -1410,17 +1437,23 @@ module.exports = class ConsumerGroupProtocol {
         }
 
         // A frame never written carries no epoch the coordinator could have answered about.
-        if (!written) throw this.classifyHeartbeatError(error, usedBinding)
+        if (!written) {
+          const failure = this.classifyHeartbeatError(error, usedBinding)
+          this.reportRefusal(failure, authority, onRefused)
+          throw failure
+        }
         const fencing = error.code === UNKNOWN_MEMBER_ID || error.code === FENCED_MEMBER_EPOCH
         // A fenced join is retried by the next LOST round at once; the backoff paces those joins.
         if (fencing && written.request.MemberEpoch === 0) {
           this.backoff.onFailedAttempt(Date.now(), MIN_FENCED_JOIN_BACKOFF_MS)
         }
 
-        throw this.classifyHeartbeatError(
+        const failure = this.classifyHeartbeatError(
           stampGeneration(error, written.request.MemberEpoch),
           usedBinding
         )
+        this.reportRefusal(failure, authority, onRefused)
+        throw failure
       }
 
       if (!current()) return false
@@ -1433,9 +1466,9 @@ module.exports = class ConsumerGroupProtocol {
       this.emitHeartbeat(request.MemberEpoch)
       if (!current()) return false
 
-      this.onSuccess(response)
+      const applied = this.onSuccess(response)
       if (leaveEpoch != null) return false
-      onAccepted?.()
+      onAccepted?.(authority, applied)
       return true
     } finally {
       // A leave completes whatever happened to its frame, as without a coordinator; an unwritten
@@ -1515,7 +1548,7 @@ module.exports = class ConsumerGroupProtocol {
    * positive interval.
    * @private
    * @param {{ memberEpoch: number, heartbeatIntervalMs: number, assignment: Object|null }} response
-   * @returns {void}
+   * @returns {boolean} whether the answer was taken as the membership's, not ignored
    */
   onSuccess(response) {
     if (response.heartbeatIntervalMs > 0) {
@@ -1533,7 +1566,7 @@ module.exports = class ConsumerGroupProtocol {
         state: this.state,
         memberEpoch: response.memberEpoch,
       })
-      return
+      return false
     }
 
     // Epochs only grow within one membership, and only one heartbeat is in flight; a rejoin starts
@@ -1547,7 +1580,7 @@ module.exports = class ConsumerGroupProtocol {
           currentEpoch: this.memberEpoch,
         }
       )
-      return
+      return false
     }
 
     this.memberEpoch = response.memberEpoch
@@ -1568,6 +1601,7 @@ module.exports = class ConsumerGroupProtocol {
     if (this.target != null) {
       this.evaluateTarget({ targetChanged })
     }
+    return true
   }
 
   /**
@@ -1774,6 +1808,15 @@ module.exports = class ConsumerGroupProtocol {
     if (obsoleteOwnership(this.ownership, error)) return error
     learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.HEARTBEAT, 'consumer')
     const { code } = error
+
+    // A coordinator lookup that ended is no answer, whatever code its wrapper copied: the member
+    // keeps its membership and backs off, as connect() does, also when the lookup was refused
+    // (`reportRefusal` hands a refusal to the runner's crash path; Java reports it from poll()).
+    if (lookupOutcomeOf(error) !== null) {
+      this.invalidateCoordinatorBinding(usedBinding, error)
+      this.backoff.onFailedAttempt(Date.now())
+      return error
+    }
 
     if (losesCoordinator(error)) {
       // Only the failed binding is invalidated, so a stale failure cannot drop a newer one. A

@@ -1,7 +1,6 @@
 const { isNativeError, isProxy } = require('util').types
 const Long = require('../../utils/long')
-const { KafkaJSDeliveryTimeout, KafkaJSProtocolError } = require('../../errors')
-const eosManager = require('../eosManager')
+const { KafkaJSDeliveryTimeout, KafkaJSProtocolError, lookupOutcomeOf } = require('../../errors')
 
 /** Error objects a Produce answer reported for a partition. */
 const answered = new WeakSet()
@@ -166,7 +165,7 @@ const isExactError = (error, constructor) =>
  * @returns {{ protocol: object, timeout: object|null }|null}
  */
 const failureFields = (delivered, answer) => {
-  if (!isExactError(answer, KafkaJSProtocolError) || eosManager.isExhaustedLookup(answer)) {
+  if (!isExactError(answer, KafkaJSProtocolError) || lookupOutcomeOf(answer) !== null) {
     return null
   }
   const cause = Object.getOwnPropertyDescriptor(answer, 'cause')
@@ -184,7 +183,7 @@ const failureFields = (delivered, answer) => {
   if (delivered === answer) return { protocol, timeout: null }
   if (
     !isExactError(delivered, KafkaJSDeliveryTimeout) ||
-    eosManager.isExhaustedLookup(delivered) ||
+    lookupOutcomeOf(delivered) !== null ||
     Object.getOwnPropertyDescriptor(delivered, 'cause')?.value !== answer
   ) {
     return null

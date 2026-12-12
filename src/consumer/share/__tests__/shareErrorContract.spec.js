@@ -25,6 +25,8 @@ const {
   KafkaJSLockTimeout,
   KafkaJSSASLAuthenticationError,
   KafkaJSInvalidConfigurationError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../../errors')
 
 describe('share membership failure policy', () => {
@@ -292,5 +294,39 @@ describe('share coordinator lookup failure policy', () => {
     const decided = lookupFailure(error)
     expect(decided.action).toBe('unsupported')
     expect(decided.error).toBe(error.cause ?? error)
+  })
+
+  describe('a lookup that carries its outcome', () => {
+    const notFoundOver = (cause, lastError) =>
+      Object.assign(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', { cause }),
+        { lastError }
+      )
+
+    test('ends the membership on a refused lookup whose deciding failure carries no code, though its last error was a lost connection', () => {
+      const decider = new KafkaJSNonRetriableError('certificate rejected')
+      const error = bailed(
+        markLookupOutcome(notFoundOver(decider, refused()), LOOKUP_OUTCOMES.REFUSED)
+      )
+
+      expect(lookupFailure(error)).toEqual({ action: 'fatal', error: decider })
+    })
+
+    test('ends the membership on a refused lookup a rejected login decided, reporting the login', () => {
+      const login = new KafkaJSSASLAuthenticationError('SASL PLAIN authentication failed')
+      const error = markLookupOutcome(notFoundOver(login, refused()), LOOKUP_OUTCOMES.REFUSED)
+
+      expect(lookupFailure(error)).toEqual({ action: 'fatal', error: login })
+    })
+
+    test.each([
+      [LOOKUP_OUTCOMES.UNAVAILABLE, () => exhausted(createErrorFromCode(15))],
+      [LOOKUP_OUTCOMES.DEADLINE, () => exhausted(refused())],
+    ])('keeps the membership on a %s lookup, whatever its wrapper copied', (outcome, make) => {
+      const error = markLookupOutcome(make(), outcome)
+
+      expect(lookupFailure(error)).toEqual({ action: 'coordinator', error })
+      expect(lookupFailure(bailed(error)).action).toBe('coordinator')
+    })
   })
 })

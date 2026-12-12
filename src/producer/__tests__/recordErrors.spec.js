@@ -33,6 +33,8 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSTransactionAbortableError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const {
   newLogger,
@@ -1201,14 +1203,18 @@ describe('Producer > the record errors of a shared batch', () => {
   test('lookup errors and answers with an unexpected cause keep their identity', async () => {
     const { producer, cluster } = await start({ idempotent: false })
     const entries = Object.freeze([Object.freeze({ batchIndex: 0, errorMessage: 'bad' })])
-    const marked = createEosManager.markLookupFailure(
+    const marked = markLookupOutcome(
       Object.assign(new KafkaJSBrokerNotFound('no broker', { retriable: false }), {
         topic: TOPIC,
         partition: 0,
         recordErrors: entries,
-      })
+      }),
+      LOOKUP_OUTCOMES.UNAVAILABLE
     )
-    const below = createEosManager.markLookupFailure(new KafkaJSBrokerNotFound('no broker'))
+    const below = markLookupOutcome(
+      new KafkaJSBrokerNotFound('no broker'),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
     const answer = answerError(INVALID_RECORD, [0])
     answer.cause = below
     cluster.broker.produce

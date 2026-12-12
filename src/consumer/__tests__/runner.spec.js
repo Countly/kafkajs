@@ -24,6 +24,11 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSDeliveryTimeout,
   KafkaJSCommitFailedError,
+  KafkaJSGroupCoordinatorNotFound,
+  KafkaJSNonRetriableError,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
+  markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { stampOffsetCommit, stampMembership } = require('../rebalanceErrorContract')
@@ -142,6 +147,457 @@ describe('Consumer > Runner', () => {
     // the flag is restored here and the runner is torn down through its own `stop()`.
     runner.running = true
     await runner.stop()
+  })
+
+  describe('a heartbeat whose coordinator lookup a broker refused', () => {
+    const REFUSAL_LOG = 'A broker refused the coordinator lookup of a group heartbeat'
+    const REFUSED_BY = {
+      name: 'KafkaJSProtocolError',
+      type: 'GROUP_AUTHORIZATION_FAILED',
+      code: '30',
+    }
+
+    /** @param {string} [outcome] @returns {Error} a lookup that ended with that outcome over code 30 */
+    const endedLookup = (outcome = LOOKUP_OUTCOMES.REFUSED) =>
+      markLookupOutcome(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+          cause: new KafkaJSProtocolError(createErrorFromCode(30)),
+        }),
+        outcome
+      )
+
+    /** @returns {string[]} the messages logged at error level */
+    const errorLines = (spy) => spy.mock.calls.map(([message]) => message)
+
+    /** @returns {number} how many refusal lines `spy` logged */
+    const refusalLines = (spy) => errorLines(spy).filter((line) => line === REFUSAL_LOG).length
+
+    /**
+     * Records `refused` as its exchange does, inside itself.
+     * @param {Error} [refused]
+     * @param {object} [authority] the membership it was sent under; the run's current one by default
+     * @param {boolean} [joinFailed]
+     * @returns {Error} `refused`
+     */
+    const refuse = (refused = endedLookup(), authority = null, joinFailed = false) => {
+      runner.noteLookupRefusal(refused, authority ?? runner.membershipIdentity(), joinFailed)
+      return refused
+    }
+
+    /**
+     * Makes the next group heartbeat one refused exchange: it tells the run, then rejects with it.
+     * @returns {Error} the refusal
+     */
+    const refuseNextExchange = (refused = endedLookup(), authority = null, joinFailed = false) => {
+      consumerGroup.heartbeat.mockImplementationOnce(async ({ onRefused }) => {
+        onRefused(refused, authority ?? runner.membershipIdentity(), joinFailed)
+        throw refused
+      })
+      return refused
+    }
+
+    /** Asserts `failure` is the run's failure over `refused`. */
+    const expectFailureOver = (failure, refused) => {
+      expect(failure).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(failure).toBe(runner.lookupFailure)
+      expect(failure.cause).toBe(refused.cause)
+      expect(lookupOutcomeOf(failure)).toBe(LOOKUP_OUTCOMES.REFUSED)
+      expect(runner.requestClassOf(failure)).toBe('heartbeat')
+    }
+
+    /** Gives the shared group double what the current runner reads for a refusal. */
+    const wireGroup = () => {
+      consumerGroup.idleWait = { wake: jest.fn(), interrupt: jest.fn(), resume: jest.fn() }
+      consumerGroup.groupMembership = {
+        membershipRevision: 1,
+        generationId: 1,
+        ownership: consumerGroup.ownership,
+      }
+      jest.spyOn(runner.rebalanceCoordinator, 'classify').mockReturnValue(null)
+    }
+
+    const batchOf = (partitionId, ...offsets) =>
+      new Batch(topicName, String(offsets[0] ?? 0), {
+        partition: partitionId,
+        highWatermark: 100,
+        messages: offsets.map((offset) => ({ offset: String(offset), key: 'k', value: 'v' })),
+      })
+
+    beforeEach(() => {
+      wireGroup()
+      runner.running = true
+    })
+
+    it.each(['classic', 'consumer'])(
+      'a %s exchange records it once at error with its refusal and interrupts idle waits; the next loop heartbeat ends the run with it, sending nothing',
+      async (kind) => {
+        consumerGroup.kind = kind
+        const error = jest.spyOn(runner.logger, 'error')
+
+        const refused = refuse()
+        runner.onHeartbeatError(refused)
+
+        expect(error.mock.calls).toEqual([
+          [
+            REFUSAL_LOG,
+            {
+              groupId: 'test-group',
+              memberId: 'test-member',
+              membershipProtocol: kind,
+              operation: 'heartbeat',
+              refusedBy: REFUSED_BY,
+            },
+          ],
+        ])
+        expect(consumerGroup.idleWait.interrupt).toHaveBeenCalledTimes(1)
+        await expect(runner.heartbeat(true)).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+        expectFailureOver(runner.lookupFailure, refused)
+        expect(consumerGroup.heartbeat).not.toHaveBeenCalled()
+      }
+    )
+
+    it('the handler heartbeat callback rejects on the refused exchange, and catching it does not consume the report', async () => {
+      const refused = refuseNextExchange()
+
+      await expect(runner.heartbeat()).rejects.toBe(refused)
+      await expect(runner.heartbeat(true)).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+
+      expectFailureOver(runner.lookupFailure, refused)
+      expect(consumerGroup.heartbeat).toHaveBeenCalledTimes(1)
+    })
+
+    it.each(['loop', 'timer'])(
+      'one exchange shared by the loop and the timer is logged once and ends the run once, the %s resuming first',
+      async (first) => {
+        const error = jest.spyOn(runner.logger, 'error')
+        const refused = refuseNextExchange()
+
+        const loop = runner.heartbeat(true)
+        if (first === 'timer') runner.onHeartbeatError(refused)
+        await expect(loop).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+        const failure = runner.lookupFailure
+        if (first === 'loop') runner.onHeartbeatError(refused)
+
+        expect(refusalLines(error)).toBe(1)
+        expectFailureOver(failure, refused)
+        expect(runner.lookupRefusals.pending).toBeNull()
+        await expect(runner.heartbeat(true)).rejects.toBe(failure)
+      }
+    )
+
+    it('a heartbeat of that membership applied before the loop admits work cancels it and its log episode; an ignored answer and a call that sends nothing do not', async () => {
+      const authority = runner.membershipIdentity()
+      refuse()
+
+      runner.heartbeatAccepted(authority, false)
+      consumerGroup.heartbeatIdle = () => true
+      await expect(runner.heartbeat()).resolves.toBeUndefined()
+      expect(runner.lookupRefusals.pending).not.toBeNull()
+      expect(consumerGroup.idleWait.resume).not.toHaveBeenCalled()
+
+      runner.heartbeatAccepted(authority, true)
+
+      expect(runner.lookupRefusals.pending).toBeNull()
+      expect(runner.lookupRefusals.episode).toBeNull()
+      expect(consumerGroup.idleWait.resume).toHaveBeenCalledTimes(1)
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
+      expect(runner.lookupFailure).toBeNull()
+    })
+
+    it('an answer applied after the loop claimed the refusal retracts nothing', () => {
+      const authority = runner.membershipIdentity()
+      const refused = refuse()
+      expect(() => runner.admitWork()).toThrow(KafkaJSNonRetriableError)
+
+      runner.heartbeatAccepted(authority, true)
+
+      expect(() => runner.admitWork()).toThrow(KafkaJSNonRetriableError)
+      expectFailureOver(runner.lookupFailure, refused)
+    })
+
+    it('a refusal A, an ownership renewal, then a refusal B under the same member id and generation: B replaces A and is claimed exactly once', () => {
+      const error = jest.spyOn(runner.logger, 'error')
+      refuse()
+      consumerGroup.ownership.renew()
+      const b = refuse()
+
+      expect(refusalLines(error)).toBe(2)
+      expect(() => runner.admitWork()).toThrow(KafkaJSNonRetriableError)
+      const failure = runner.lookupFailure
+      expectFailureOver(failure, b)
+      expect(runner.lookupRefusals.pending).toBeNull()
+      expect(() => runner.admitWork()).toThrow(KafkaJSNonRetriableError)
+      expect(runner.lookupFailure).toBe(failure)
+    })
+
+    it('a refusal held for a membership replaced before the loop admits work is dropped, and idle waits sleep again', async () => {
+      refuse()
+      consumerGroup.groupMembership.membershipRevision = 2
+
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
+
+      expect(runner.lookupFailure).toBeNull()
+      expect(consumerGroup.idleWait.resume).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['revision', 'revision'],
+      ['generation or member epoch', 'generation'],
+      ['ownership', 'token'],
+    ])(
+      'a refusal of an exchange sent under another %s is neither held nor logged, and the loop heartbeat that met it ends nothing',
+      async (_, field) => {
+        const error = jest.spyOn(runner.logger, 'error')
+        refuseNextExchange(endedLookup(), { ...runner.membershipIdentity(), [field]: 'earlier' })
+
+        await expect(runner.heartbeat(true)).resolves.toBeUndefined()
+
+        expect(errorLines(error)).not.toContain(REFUSAL_LOG)
+        expect(runner.lookupRefusals.pending).toBeNull()
+        expect(runner.lookupFailure).toBeNull()
+      }
+    )
+
+    it('a refusal a waiting join already failed with is logged once and not held, and the loop heartbeat that met it ends nothing', async () => {
+      const error = jest.spyOn(runner.logger, 'error')
+      const refused = refuseNextExchange(endedLookup(), null, true)
+
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
+      runner.onHeartbeatError(refused)
+
+      expect(refusalLines(error)).toBe(1)
+      expect(runner.lookupRefusals.pending).toBeNull()
+      expect(consumerGroup.idleWait.interrupt).not.toHaveBeenCalled()
+      expect(runner.lookupFailure).toBeNull()
+    })
+
+    it('a stop drops the held refusal, and a refusal reported to the stopped run is neither held nor logged', () => {
+      refuse()
+      runner.latchStop()
+      expect(runner.lookupRefusals.pending).toBeNull()
+
+      const error = jest.spyOn(runner.logger, 'error')
+      refuse()
+
+      expect(runner.lookupRefusals.pending).toBeNull()
+      expect(errorLines(error)).not.toContain(REFUSAL_LOG)
+    })
+
+    it('a refusal reported late to a stopped run reaches neither it nor the run that replaced it', () => {
+      const stopped = runner
+      const authority = stopped.membershipIdentity()
+      stopped.latchStop()
+      runner = createTestRunner()
+      wireGroup()
+      runner.running = true
+
+      stopped.noteLookupRefusal(endedLookup(), authority, false)
+
+      expect(stopped.lookupRefusals.pending).toBeNull()
+      expect(runner.lookupRefusals.pending).toBeNull()
+      expect(() => runner.admitWork()).not.toThrow()
+    })
+
+    it('a claimed refusal refuses every later Fetch, a fetcher retry included, and every later batch, before anything is sent or handed over', async () => {
+      const refused = refuse()
+
+      await expect(runner.fetch(1)).rejects.toBeInstanceOf(KafkaJSNonRetriableError)
+      const failure = runner.lookupFailure
+      expectFailureOver(failure, refused)
+      await expect(runner.fetch(1)).rejects.toBe(failure)
+      await expect(runner.handleBatch(batchOf(0, 5))).rejects.toBe(failure)
+
+      expect(consumerGroup.fetch).not.toHaveBeenCalled()
+      expect(eachBatch).not.toHaveBeenCalled()
+    })
+
+    it('a spent lookup is logged at debug and ends nothing', async () => {
+      const debug = jest.spyOn(runner.logger, 'debug')
+
+      runner.onHeartbeatError(endedLookup(LOOKUP_OUTCOMES.UNAVAILABLE))
+
+      expect(debug).toHaveBeenCalledWith(
+        'Background heartbeat failed without a rebalance verdict',
+        expect.objectContaining({ name: 'KafkaJSGroupCoordinatorNotFound' })
+      )
+      await expect(runner.heartbeat(true)).resolves.toBeUndefined()
+      expect(runner.lookupFailure).toBeNull()
+    })
+
+    it('a non-retriable handler failure over a refused lookup keeps its outcome when it is charged', () => {
+      const refused = runner.markOwnRequest(endedLookup(), 'handler')
+
+      const result = runner.accountHandlerFailures(
+        [
+          {
+            topic: topicName,
+            partition: 0,
+            acquireClock: 0,
+            first: '5',
+            last: '5',
+            error: refused,
+          },
+        ],
+        null
+      )
+
+      expect(result.error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(result.error.cause).toBe(refused.cause)
+      expect(lookupOutcomeOf(result.error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+    })
+
+    describe('while the fetch loop runs', () => {
+      /**
+       * Starts a runner whose `eachMessage` records `partition:offset` and holds offset 0 until
+       * `release`.
+       * @returns {Promise<{ handled: string[], release: () => void }>}
+       */
+      const startHeld = async (partial = {}) => {
+        let release
+        const held = new Promise((resolve) => (release = resolve))
+        const handled = []
+        const eachMessage = jest.fn(async ({ partition: id, message }) => {
+          handled.push(`${id}:${message.offset}`)
+          if (message.offset === '0') await held
+        })
+        runner = createTestRunner({ eachBatch: undefined, eachMessage, ...partial })
+        runner.scheduleFetchManager = jest.fn()
+        wireGroup()
+        await runner.start()
+        return { handled, release }
+      }
+
+      /** The queue and workers the fetch manager gives a runner, over its real `handleBatch`. */
+      const queueWith = (workerCount) =>
+        createWorkerQueue({
+          workers: Array.from({ length: workerCount }, (_, workerId) =>
+            createWorker({ handler: (batch) => runner.handleBatch(batch), workerId })
+          ),
+        })
+
+      const turnsUntil = async (condition) => {
+        for (let turns = 0; turns < 500 && !condition(); turns++) {
+          await new Promise(setImmediate)
+        }
+        if (!condition()) throw new Error('the schedule never reached its hold point')
+      }
+
+      it.each([1, 2])(
+        'with %i worker(s), a refusal recorded while handlers run lets them finish and admits no later message or batch',
+        async (workers) => {
+          const { handled, release } = await startHeld()
+          const queue = queueWith(workers)
+          const pushed = queue.push(batchOf(0, 0, 1), batchOf(1, 0, 1)).catch((error) => error)
+          await turnsUntil(() => handled.length === workers)
+
+          const refused = refuse()
+          release()
+
+          expectFailureOver(await pushed, refused)
+          expect(handled).toEqual(workers === 1 ? ['0:0'] : ['0:0', '1:0'])
+        }
+      )
+
+      it('with auto-commit off, a refusal recorded during the loop heartbeat after a message admits no later message', async () => {
+        const { handled } = await startHeld({ autoCommit: false })
+        let refused
+        // The loop's own heartbeat after the message; another exchange records the refusal meanwhile.
+        consumerGroup.heartbeatIdle = jest.fn(() => {
+          refused ??= refuse()
+          return true
+        })
+
+        const failure = await runner.handleBatch(batchOf(0, 5, 6)).catch((error) => error)
+
+        expectFailureOver(failure, refused)
+        expect(handled).toEqual(['0:5'])
+        expect(consumerGroup.commitOffsetsIfNecessary).not.toHaveBeenCalled()
+      })
+
+      it('a refusal recorded while the automatic commit after a message is held admits no later message', async () => {
+        const { handled } = await startHeld()
+        let releaseCommit
+        consumerGroup.commitOffsetsIfNecessary.mockImplementationOnce(
+          () => new Promise((resolve) => (releaseCommit = resolve))
+        )
+        const handling = runner.handleBatch(batchOf(0, 5, 6)).catch((error) => error)
+        await turnsUntil(() => releaseCommit !== undefined)
+
+        const refused = refuse()
+        releaseCommit()
+
+        expectFailureOver(await handling, refused)
+        expect(handled).toEqual(['0:5'])
+      })
+    })
+
+    describe('through the fetch loop to its crash', () => {
+      it("outranks a sibling Fetch's own failure of the same round and is reported through one crash", async () => {
+        const refused = endedLookup()
+        const sibling = new KafkaJSError('a sibling Fetch failed', { retriable: true })
+        // A runner that has not started: the shared one is marked running, which start() skips.
+        runner = createTestRunner()
+        wireGroup()
+        let first = true
+        consumerGroup.fetch.mockImplementation(async () => {
+          if (!first) return []
+          first = false
+          refuse(refused)
+          throw sibling
+        })
+
+        await runner.start()
+        // The run settles only once its crash was reported: no later crash can follow.
+        await waitFor(() => onCrash.mock.calls.length > 0 && !runner.running)
+
+        expect(runner.consuming).toBe(false)
+        expect(onCrash).toHaveBeenCalledTimes(1)
+        expectFailureOver(onCrash.mock.calls[0][0], refused)
+      })
+
+      it('a refusal recorded while the round waits out its handler retry backoff ends that wait and crashes at once, not after the backoff', async () => {
+        jest.useFakeTimers()
+        try {
+          runner.fetchManager = { start: jest.fn(async () => {}), stop: jest.fn(async () => {}) }
+          jest
+            .spyOn(runner, 'accountHandlerFailures')
+            .mockReturnValueOnce({ error: undefined, delay: 30000, outage: undefined })
+          runner.scheduleFetchManager()
+          for (let turn = 0; turn < 50 && !runner.cancelHandlerBackoff; turn++) {
+            await jest.advanceTimersByTimeAsync(1)
+          }
+          expect(runner.cancelHandlerBackoff).not.toBeNull()
+
+          const refused = refuse()
+          await jest.advanceTimersByTimeAsync(100)
+
+          expect(runner.cancelHandlerBackoff).toBeNull()
+          expect(onCrash).toHaveBeenCalledTimes(1)
+          expectFailureOver(onCrash.mock.calls[0][0], refused)
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+
+      it('a handler that lets its refused heartbeat() reject ends the run through one crash with the refusal', async () => {
+        const eachMessage = jest.fn(async ({ heartbeat }) => heartbeat())
+        runner = createTestRunner({ eachBatch: undefined, eachMessage })
+        wireGroup()
+        consumerGroup.getNodeIds.mockReturnValue([1])
+        consumerGroup.fetch
+          .mockImplementationOnce(async () => [batchOf(0, 5)])
+          .mockImplementation(async () => [])
+        const refused = refuseNextExchange()
+
+        await runner.start()
+        await waitFor(() => onCrash.mock.calls.length > 0 && !runner.running)
+
+        expect(runner.consuming).toBe(false)
+        expect(eachMessage).toHaveBeenCalledTimes(1)
+        expect(onCrash).toHaveBeenCalledTimes(1)
+        expectFailureOver(onCrash.mock.calls[0][0], refused)
+      })
+    })
   })
 
   describe('heartbeat after stop', () => {
@@ -980,6 +1436,7 @@ describe('Consumer > Runner', () => {
         interval: 500,
         guard: expect.any(Function),
         onAccepted: expect.any(Function),
+        onRefused: expect.any(Function),
       })
     })
 

@@ -1614,6 +1614,84 @@ now logged.
   *What to do:* nothing; a retry policy that treats `LEADER_NOT_AVAILABLE` as retriable, the default,
   covers it.
 
+- **A coordinator lookup that lost its connection or was answered `COORDINATOR_NOT_AVAILABLE`
+  retries, and then ends with `KafkaJSNumberOfRetriesExceeded` instead of
+  `KafkaJSGroupCoordinatorNotFound`.** In kafkajs 2.2.4, a lookup whose connection to a broker was
+  refused while dialling was retried under `retry` and ended with `KafkaJSNumberOfRetriesExceeded`
+  over the connection error, but a lookup whose request connection closed or timed out, or that
+  brokers kept answering `COORDINATOR_NOT_AVAILABLE` (15), ended with
+  `KafkaJSGroupCoordinatorNotFound`. In 3.0.0 all of these are handled like the refused dial: the
+  lookup asks again after a backoff (and a metadata refresh after `COORDINATOR_NOT_AVAILABLE`), as
+  the Java client does when it marks the coordinator unknown, and when it spends `retry.retries` it
+  rejects with `KafkaJSNumberOfRetriesExceeded`, whose `cause` is the connection error or the
+  `COORDINATOR_NOT_AVAILABLE` answer (with `retry.maxTotalTime` set and reached first,
+  `KafkaJSDeliveryTimeout` with the same `cause`). Before the client knows the broker table, when
+  only the seed broker can be asked, that `cause` is a `KafkaJSBrokerNotFound` whose own `cause` is
+  the connection error. `cluster.findGroupCoordinatorMetadata()`, which has no retries around the
+  whole lookup, rejects with that retriable error itself. A broker lock that timed out while the
+  lookup waited for a connection counts as a lost connection (a retriable `KafkaJSConnectionError`
+  whose `cause` is the `KafkaJSLockTimeout`). A connection whose setup gave up after its own
+  retries on a lost connection, or whose seed dial reached `retry.maxTotalTime`, ends the lookup
+  at once as spent, writing no FindCoordinator: `KafkaJSNumberOfRetriesExceeded` or
+  `KafkaJSDeliveryTimeout` over that failure, never a refusal, while
+  `cluster.findGroupCoordinatorMetadata()` rejects with the connection's own retry error. The
+  exception is a seed dial, when only the seed broker can be asked, that gave up after its own
+  retries on a lost connection or a request timeout: like any transport failure of the seed
+  broker it is a `KafkaJSBrokerNotFound` that the lookup retries after a metadata refresh. An
+  unexpected error is retried, except a programming error such as a `TypeError`, which counts as
+  non-retriable. A lookup that a broker refuses with a non-retriable
+  answer, such as `GROUP_AUTHORIZATION_FAILED`, whose login a broker rejects (while the lookup
+  dials it or sends its FindCoordinator request), or that meets another non-retriable failure,
+  still ends with `KafkaJSGroupCoordinatorNotFound`; its `cause` is that answer, else the first
+  such failure, and `lastError` the last FindCoordinator failure of the lookup (a failed dial is
+  not one). A login the coordinator rejects
+  after it was found, when the call connects to it, rejects with that login error itself. Either
+  way the lookup is not retried again by the call that made it. This applies to the admin calls
+  that look up a group or transaction coordinator (`describeGroups`, `fetchOffsets`,
+  `deleteGroups`, `removeMembersFromConsumerGroup` and the others) and to
+  `cluster.findGroupCoordinator()`; `deleteGroups()`, `removeMembersFromConsumerGroup()` and the
+  share-group offset calls (`listShareGroupOffsets()`, `alterShareGroupOffsets()`,
+  `deleteShareGroupOffsets()`) reject with the lookup's error itself, where a call that retries
+  other failures may wrap it in a `KafkaJSNonRetriableError` with the same `cause`. The admin calls
+  that answer per group or per transactional id return rows instead, and do not look that
+  coordinator up again: `fetchOffsetsForGroups({ groups })`, `describeTransactions()` and
+  `fenceProducers()` keep an ended lookup as that item's own final row (`errorCode: -1`, `error`
+  the lookup's error) beside the items that succeeded, also when the call's retries or
+  `retry.maxTotalTime` run out with items still pending. Two failures still reject the whole
+  call: its `apiTimeout` deadline, and, in `fetchOffsetsForGroups()` before any batch succeeded,
+  a failure that stops all work, such as a rejected login, an API the broker does not support or
+  an invalid configuration. `describeShareGroups()` keeps a lookup that
+  ended on `COORDINATOR_LOAD_IN_PROGRESS`, `COORDINATOR_NOT_AVAILABLE` or `NOT_COORDINATOR`
+  (spent its retries or reached `retry.maxTotalTime`) as that group's own row (`errorCode: -1`,
+  with the lookup's message) and rejects the whole call for any other lookup failure. A consumer
+  rides a lookup that lost its connection or was answered `COORDINATOR_NOT_AVAILABLE` out without
+  crashing (see [Consuming](Consuming.md)). A classic join's own retries never look the
+  coordinator up again after a lookup ended, whatever code it carries: its join outage rides a
+  lookup that spent its retries and looks up again until `sessionTimeout`, as the Java client
+  keeps looking up the coordinator while it joins, and a lookup that reached `retry.maxTotalTime`
+  or was refused crashes the consumer at once. A heartbeat lookup refused while the consumer
+  runs, under either group protocol, keeps the membership until the fetch loop's next step; if
+  it is still unresolved there, no Fetch, batch or handler call starts after it, handlers
+  already running finish, and the run reports it with `consumer.crash` (`restart: false` unless
+  `retry.restartOnFailure` returns `true` and the consumer is not stopped before the callback
+  settles). It is logged at error level at once and then at most once a minute, with the
+  refusal's `name`, `type` and `code` as `refusedBy`, and a heartbeat of the same membership
+  that the coordinator accepts, and the member takes, before that step cancels it. kafkajs
+  2.2.4 sent heartbeats to the coordinator its join had found and looked the coordinator up
+  only when it joined, so a refusal reached it at its next join, which crashed. The Java client
+  reports the lookup error from `poll()` and keeps the member; a heartbeat
+  answered `GROUP_AUTHORIZATION_FAILED` stays a fatal consumer-protocol membership error, as in
+  the Java client. A transactional producer treats a spent lookup as a
+  coordinator that could not be found: `commit()` stays pending and can be called again, and
+  `sendOffsets()` and a send inside the transaction make it abortable, so `abort()` ends it and the
+  producer stays usable. The wrappers copy `code` and `type` from their `cause`, so a spent lookup
+  can carry code 15 or `'ECONNREFUSED'`; tell it from a broker's own answer by its class, not by
+  its code. *What to do:* if you catch `KafkaJSGroupCoordinatorNotFound` to detect an unreachable
+  or restarting cluster, also catch `KafkaJSNumberOfRetriesExceeded` (and
+  `KafkaJSDeliveryTimeout`) and look at its `cause`. Both are non-retriable, like the error they
+  replace, so code that only checks `retriable` behaves as before, except on
+  `findGroupCoordinatorMetadata()`.
+
 - **A version range that does not overlap fails with `KafkaJSServerDoesNotSupportApiKey`.**
   Version negotiation now rejects an API whose broker range and client range share no version,
   and the error message names both ranges, where 2.2.4 sent a version the broker rejected or chose

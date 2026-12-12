@@ -1,7 +1,13 @@
 const OffsetManager = require('../index')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { createErrorFromCode } = require('../../../protocol/error')
-const { KafkaJSNumberOfRetriesExceeded } = require('../../../errors')
+const {
+  KafkaJSDeliveryTimeout,
+  KafkaJSNumberOfRetriesExceeded,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
+  markLookupOutcome,
+} = require('../../../errors')
 const { ON_WRITE, ON_DECODED } = require('../../../broker/privateOptions')
 const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 const NOT_COORDINATOR_FOR_GROUP_CODE = 16
@@ -198,6 +204,40 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
     // own retrier needs to see `originalError` to know it can retry the commit.
     await expect(offsetManager.commitOffsets(offsets)).rejects.toBe(originalError)
     expect(mockCluster.refreshMetadata).toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 5,
+            retryTime: 100,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])('does not run a second discovery when the commit lookup itself %s', async (_how, make) => {
+    const ended = make()
+    mockCluster.findGroupCoordinator.mockRejectedValue(ended)
+    const offsets = { topics: [{ topic: topic1, partitions: [{ partition: '0', offset: '1' }] }] }
+
+    const error = await offsetManager.commitOffsets(offsets).catch((e) => e)
+
+    expect(typeof ended.code).toBe('number')
+    expect(lookupOutcomeOf(error)).toBe(lookupOutcomeOf(ended))
+    expect(mockCluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+    expect(mockCluster.refreshMetadata).not.toHaveBeenCalled()
+    expect(mockCoordinator.offsetCommit).not.toHaveBeenCalled()
   })
 
   describe('with a caller guard', () => {

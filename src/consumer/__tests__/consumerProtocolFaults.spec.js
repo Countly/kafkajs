@@ -3,10 +3,16 @@ const GroupOwnership = require('../groupOwnership')
 const Emitter = require('../../instrumentation/emitter')
 const {
   KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSGroupCoordinatorNotFound,
+  KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { exchangeAuthority } = require('../lookupRefusals')
 const ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const STEPS = Object.freeze([
   ['before join', 'JOINING'],
@@ -45,6 +51,37 @@ const failure = (fault) => {
     name: fault === 'timeout' ? 'KafkaJSRequestTimeoutError' : 'KafkaJSConnectionError',
   })
 }
+/** Coordinator lookups that ended, one per outcome: [how it ended, a fresh error for it]. */
+const ENDED_LOOKUPS = [
+  [
+    'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+    () =>
+      markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+          retryCount: 5,
+          retryTime: 300,
+        }),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      ),
+  ],
+  [
+    'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+    () =>
+      markLookupOutcome(
+        new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+        LOOKUP_OUTCOMES.DEADLINE
+      ),
+  ],
+  [
+    'was refused with GROUP_AUTHORIZATION_FAILED',
+    () => {
+      const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+        cause: createErrorFromCode(30),
+      })
+      return markLookupOutcome(notFound, LOOKUP_OUTCOMES.REFUSED)
+    },
+  ],
+]
 /** @param {string} state phase held by the test @param {Error} error response error
  * @param {object} [coordinatorLookup] the membership's lookup; its own over the cluster when absent
  * @returns {object} real membership, ownership guard and one scripted broker */
@@ -148,6 +185,75 @@ describe('Consumer > heartbeat fault matrix', () => {
       expect(jest.getTimerCount()).toBe(0)
     }
   )
+  test.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 5,
+            retryTime: 300,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])(
+    'a heartbeat whose coordinator lookup %s backs off and keeps the membership, whatever code the lookup copied',
+    async (_how, make) => {
+      const h = build('RECONCILING', failure(16))
+      const ended = make()
+      h.cluster.findGroupCoordinator.mockRejectedValue(ended)
+      const token = h.ownership.token()
+
+      await expect(h.p.sendHeartbeat({ sendAllFields: false })).rejects.toBe(ended)
+
+      expect(typeof ended.code).toBe('number')
+      expect(h.broker.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.p.state).toBe('RECONCILING')
+      expect(h.p.fatalError ?? null).toBeNull()
+      expect(h.ownership.refusal(token)).toBeNull()
+      expect(h.manager.requestTick).not.toHaveBeenCalled()
+      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    }
+  )
+
+  test.each(ENDED_LOOKUPS)(
+    'a heartbeat whose send-path coordinator lookup %s, before any frame was written, backs off and keeps the membership',
+    (_how, make) => {
+      const h = build('RECONCILING', failure(16))
+      const ended = make()
+      const token = h.ownership.token()
+
+      expect(h.p.classifyHeartbeatError(ended, null)).toBe(ended)
+
+      expect(h.p.state).toBe('RECONCILING')
+      expect(h.p.memberEpoch).toBe(7)
+      expect(h.p.fatalError ?? null).toBeNull()
+      expect(h.ownership.refusal(token)).toBeNull()
+      expect(h.manager.requestTick).not.toHaveBeenCalled()
+      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    }
+  )
+
+  it('a heartbeat answered GROUP_AUTHORIZATION_FAILED ends the membership, as Java makes such a member fatal', () => {
+    const h = build('RECONCILING', failure(30))
+    const token = h.ownership.token()
+    const answer = failure(30)
+
+    h.p.classifyHeartbeatError(answer, null)
+
+    expect(h.p.state).toBe('FATAL')
+    expect(h.ownership.refusal(token)).not.toBeNull()
+  })
+
   it('logs an authorization message once until the distinct message changes', async () => {
     const h = build('RECONCILING', failure(29))
     for (let i = 0; i < 3; i++) h.p.classifyHeartbeatError(failure(29))
@@ -346,6 +452,26 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
     expect(h.p.coordinator).toBeNull()
     expect(h.p.backoff.remaining(Date.now())).toBe(300)
   })
+
+  test.each(ENDED_LOOKUPS)(
+    'backs off a send-path lookup that %s while another call holds a newer binding, keeping that binding and the epoch',
+    async (_how, make) => {
+      const current = { consumerGroupHeartbeat: jest.fn() }
+      const newer = { transport: { broker: current } }
+      const h = scripted({ resolved: current, currentBinding: newer, invalidates: false })
+      await h.p.connect()
+      const ended = make()
+
+      expect(h.p.classifyHeartbeatError(ended, null)).toBe(ended)
+
+      expect(h.lookup.currentBinding).toBe(newer)
+      expect(h.lookup.invalidate).not.toHaveBeenCalled()
+      expect(h.p.coordinator).toBe(current)
+      expect(h.p.state).toBe('RECONCILING')
+      expect(h.p.memberEpoch).toBe(7)
+      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    }
+  )
 })
 const ConsumerGroup = require('../consumerGroup')
 const RebalanceCoordinator = require('../rebalanceCoordinator')
@@ -1764,6 +1890,114 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
       expect(h.p.state).toBe('UNSUBSCRIBED')
       expect(h.p.memberEpoch).toBe(leaveEpoch)
       expect(h.log.warn).not.toHaveBeenCalled()
+    }
+  )
+})
+
+describe('Consumer > a joining member whose heartbeat coordinator lookup ended', () => {
+  /** @param {string} outcome @returns {Error} a lookup that ended so over code 30 */
+  const endedLookup = (outcome) =>
+    markLookupOutcome(
+      new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+        cause: new KafkaJSProtocolError(createErrorFromCode(30)),
+      }),
+      outcome
+    )
+
+  /** The two lookup sites of a heartbeat, each failing with `ended`. */
+  const SITES = [
+    [
+      'with no coordinator known, at discovery',
+      (ended) => ({
+        currentBinding: null,
+        invalidate: jest.fn(() => true),
+        resolve: jest.fn(async () => {
+          throw ended
+        }),
+        send: jest.fn(),
+      }),
+    ],
+    [
+      'with a coordinator known, before its frame is written',
+      (ended, broker) => ({
+        currentBinding: { transport: { broker } },
+        invalidate: jest.fn(() => true),
+        resolve: jest.fn(),
+        send: jest.fn(async () => {
+          throw ended
+        }),
+      }),
+    ],
+  ]
+
+  test.each(SITES)(
+    '%s, a refused lookup fails the waiting join with that refusal at once, writing no heartbeat, and tells the runner once that the join took it',
+    async (_site, lookupFailingWith) => {
+      const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
+      const coordinator = { consumerGroupHeartbeat: jest.fn() }
+      const h = build('JOINING', failure(16), lookupFailingWith(refused, coordinator))
+      const join = h.p.rebalance({}).catch((error) => error)
+      const sentUnder = exchangeAuthority(h.p)
+      const onRefused = jest.fn()
+
+      await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(refused)
+
+      expect(await join).toBe(refused)
+      expect(onRefused.mock.calls).toEqual([[refused, sentUnder, true]])
+      expect(coordinator.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.broker.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.p.state).toBe('JOINING')
+    }
+  )
+
+  test.each(SITES)(
+    '%s, a refused lookup of a member in the group tells the runner once, under the epoch and ownership the heartbeat began under',
+    async (_site, lookupFailingWith) => {
+      const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
+      const h = build('STABLE', failure(16), lookupFailingWith(refused, {}))
+      const sentUnder = exchangeAuthority(h.p)
+      const onRefused = jest.fn()
+
+      await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(refused)
+
+      expect(sentUnder.generation).toBe(7)
+      expect(onRefused.mock.calls).toEqual([[refused, sentUnder, false]])
+    }
+  )
+
+  test('with a coordinator known, a refusal of an exchange whose ownership was renewed during its lookup names the ownership the exchange began under', async () => {
+    const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
+    const lookup = SITES[1][1](refused, {})
+    const h = build('STABLE', failure(16), lookup)
+    const sentUnder = exchangeAuthority(h.p)
+    lookup.send.mockImplementation(async () => {
+      h.ownership.renew()
+      throw refused
+    })
+    const onRefused = jest.fn()
+
+    await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(refused)
+
+    expect(h.ownership.token()).not.toBe(sentUnder.token)
+    expect(onRefused.mock.calls).toEqual([[refused, sentUnder, false]])
+  })
+
+  test.each(SITES)(
+    '%s, a lookup that spent its retries leaves the waiting join to its own deadline and tells the runner nothing',
+    async (_site, lookupFailingWith) => {
+      const spent = endedLookup(LOOKUP_OUTCOMES.UNAVAILABLE)
+      const h = build('JOINING', failure(16), lookupFailingWith(spent, {}))
+      let settled = null
+      const join = h.p.rebalance({}).catch((error) => (settled = error))
+      const onRefused = jest.fn()
+
+      await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(spent)
+      await new Promise(setImmediate)
+
+      expect(settled).toBeNull()
+      expect(onRefused).not.toHaveBeenCalled()
+      h.p.onStopRequested()
+      expect(await join).toMatchObject({ type: 'CONSUMER_STOPPING' })
     }
   )
 })

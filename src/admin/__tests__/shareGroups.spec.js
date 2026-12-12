@@ -18,6 +18,10 @@ const {
   KafkaJSDeleteGroupsError,
   KafkaJSConnectionError,
   KafkaJSShareGroupsNotSupportedError,
+  KafkaJSNumberOfRetriesExceeded,
+  KafkaJSDeliveryTimeout,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
@@ -377,6 +381,77 @@ describe('share administration', () => {
       expect(f.brokers[0].shareGroupDescribe).not.toHaveBeenCalled()
     })
 
+    test('keeps a lookup that spent its own retries on COORDINATOR_NOT_AVAILABLE as the group own row, without retrying it', async () => {
+      f = fixture()
+      const ended = markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+          retryCount: 5,
+          retryTime: 100,
+        }),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      )
+      f.cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+      const result = await f.admin.describeShareGroups(['a'])
+
+      expect(result.groups.map((g) => [g.groupId, g.errorCode, g.errorMessage])).toEqual([
+        ['a', -1, ended.message],
+      ])
+      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(f.brokers[0].shareGroupDescribe).not.toHaveBeenCalled()
+    })
+
+    test.each([
+      [
+        'spent its retries on COORDINATOR_LOAD_IN_PROGRESS answers',
+        () =>
+          markLookupOutcome(
+            new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(14), {
+              retryCount: 5,
+              retryTime: 100,
+            }),
+            LOOKUP_OUTCOMES.UNAVAILABLE
+          ),
+      ],
+      [
+        'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+        () =>
+          markLookupOutcome(
+            new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+            LOOKUP_OUTCOMES.DEADLINE
+          ),
+      ],
+    ])('keeps a lookup that %s as the group own row too, asked once', async (_how, make) => {
+      f = fixture()
+      const ended = make()
+      f.cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+      const result = await f.admin.describeShareGroups(['a'])
+
+      expect(result.groups.map((g) => [g.groupId, g.errorCode, g.errorMessage])).toEqual([
+        ['a', -1, ended.message],
+      ])
+      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(f.brokers[0].shareGroupDescribe).not.toHaveBeenCalled()
+    })
+
+    test('rejects the call with a lookup that spent its own retries on refused connections', async () => {
+      f = fixture()
+      const ended = markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(
+          new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+            code: 'ECONNREFUSED',
+          }),
+          { retryCount: 5, retryTime: 100 }
+        ),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      )
+      f.cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+      await expect(f.admin.describeShareGroups(['a'])).rejects.toBe(ended)
+      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+    })
+
     test('keeps a healthy group beside one whose coordinator never resolves', async () => {
       const broker = coordinator()
       f = fixture([broker])
@@ -679,6 +754,48 @@ describe('share administration', () => {
   })
 
   describe('offset operations', () => {
+    test.each(
+      OFFSET_CALLS.flatMap((call) => [
+        [
+          call[0],
+          'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+          call,
+          () =>
+            markLookupOutcome(
+              new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+                retryCount: 5,
+                retryTime: 100,
+              }),
+              LOOKUP_OUTCOMES.UNAVAILABLE
+            ),
+        ],
+        [
+          call[0],
+          'reached retry.maxTotalTime on COORDINATOR_NOT_AVAILABLE answers',
+          call,
+          () =>
+            markLookupOutcome(
+              new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(15) }),
+              LOOKUP_OUTCOMES.DEADLINE
+            ),
+        ],
+      ])
+    )(
+      '%s rejects with a coordinator lookup that %s, asked once and nothing sent',
+      async (_method, _how, call, make) => {
+        f = fixture()
+        const ended = make()
+        f.cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+        const error = await callWith(f.admin, call).catch((e) => e)
+
+        expect(error).toBe(ended)
+        expect(error.retriable).toBe(false)
+        expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+        for (const method of WIRE_METHODS) expect(f.brokers[0][method]).not.toHaveBeenCalled()
+      }
+    )
+
     test('sends omitted, empty and named list selections distinctly on the wire', async () => {
       f = await seam()
       await f.admin.listShareGroupOffsets({ groupId: 'share-group' })

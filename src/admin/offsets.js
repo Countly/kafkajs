@@ -4,6 +4,8 @@ const {
   KafkaJSInvalidConfigurationError,
   KafkaJSInvariantViolation,
   KafkaJSProtocolError,
+  endedLookupOf,
+  lookupOutcomeOf,
 } = require('../errors')
 const { createErrorFromCode, failure } = require('../protocol/error')
 const { ON_DECODED, UNCHECKED_ROWS } = require('../broker/privateOptions')
@@ -95,7 +97,8 @@ const byTopic = (cells) => {
  * @returns {string} tuple identity
  */
 const cellKey = (cell) => JSON.stringify([cell.topic, cell.partition])
-/** Finds an original call-level refusal through inherited retry wrappers.
+/** Finds an original call-level refusal through inherited retry wrappers. A coordinator lookup
+ * that such a refusal decided (a rejected login, say) is returned itself, as the lookup's error.
  * @param {Error} error local failure, possibly carrying a cause chain
  * @returns {Error|null} original validation, capability, auth or identity refusal
  */
@@ -111,7 +114,7 @@ const failureOf = (error) => {
         'KafkaJSSASLAuthenticationError',
       ].includes(current.name)
     )
-      return current
+      return endedLookupOf(error) ?? current
   }
   return null
 }
@@ -142,6 +145,21 @@ const asCaller = (value, groupId) =>
 const COMMIT_RETRIES = [14, 15, 16, 27]
 /** OffsetCommit codes after which the coordinator is looked up again. */
 const COORDINATOR_MOVED = [15, 16]
+
+/**
+ * The OffsetFetch row of a group whose request got no answer. A coordinator loading or moved
+ * (14/15/16) keeps its code so the group is retried, after a new lookup on 15/16; a coordinator
+ * lookup that ended spent its own budget, so its row is final with code -1, whatever it copied.
+ * @param {string} groupId
+ * @param {Error} error
+ * @returns {{groupId: string, errorCode: number, localError: Error, topics: object[]}}
+ */
+const localGroupRow = (groupId, error) => ({
+  groupId,
+  errorCode: lookupOutcomeOf(error) === null && [14, 15, 16].includes(error.code) ? error.code : -1,
+  localError: error,
+  topics: [],
+})
 
 /** Whether an OffsetCommit rejection is the parser's throw for the first failed partition of the
  * reply it decoded, rather than a transport, deadline or decode failure. Matched by topic and
@@ -500,12 +518,7 @@ class OffsetAdmin {
                           callFailure(error))
                       )
                         throw error
-                      return {
-                        groupId: batch[index].groupId,
-                        errorCode: [14, 15, 16].includes(error.code) ? error.code : -1,
-                        localError: error,
-                        topics: [],
-                      }
+                      return localGroupRow(batch[index].groupId, error)
                     })
                   }
                   const response = checked(
@@ -530,12 +543,7 @@ class OffsetAdmin {
               (!worked && !succeeded && callFailure(error))
             )
               throw error
-            return batchList[index].groups.map((g) => ({
-              groupId: g.groupId,
-              errorCode: [14, 15, 16].includes(error.code) ? error.code : -1,
-              localError: error,
-              topics: [],
-            }))
+            return batchList[index].groups.map((g) => localGroupRow(g.groupId, error))
           })
           worked ||= succeeded
           return results.flat().map((group) => {
@@ -554,7 +562,9 @@ class OffsetAdmin {
               return {
                 groupId: group.groupId,
                 errorCode: group.errorCode,
-                retry: Boolean(group.localError) || [14, 15, 16].includes(group.errorCode),
+                retry:
+                  (group.localError !== undefined && lookupOutcomeOf(group.localError) === null) ||
+                  [14, 15, 16].includes(group.errorCode),
                 value,
               }
             }

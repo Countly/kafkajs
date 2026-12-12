@@ -104,7 +104,9 @@ class GroupDescriptions {
    * @throws {Error} the original error, unwrapped, when a metadata refresh or coordinator lookup
    *         fails in a way that is not retried (a refused lookup is a `KafkaJSGroupCoordinatorNotFound`
    *         with the broker's code as its `cause`; an authentication failure arrives as it is). As in
-   *         2.2.4, where lookups ran outside the retrier, the call ends at once with that error
+   *         2.2.4, where lookups ran outside the retrier, the call ends at once with that error. A
+   *         lookup whose connection was lost or that was answered COORDINATOR_NOT_AVAILABLE retries
+   *         first, and ends as `KafkaJSNumberOfRetriesExceeded` over that error once its retries are spent
    * @throws {KafkaJSNonRetriableError} carrying the code, when a request fails in a way that is not
    *         retried: for an id that fell back to DescribeGroups, any group-level code that API
    *         reports but GROUP_ID_NOT_FOUND (v6), 14, 15 and 16 (an authorization failure, say). Such
