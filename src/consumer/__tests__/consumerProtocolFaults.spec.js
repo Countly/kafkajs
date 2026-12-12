@@ -50,6 +50,37 @@ const failure = (fault) => {
     name: fault === 'timeout' ? 'KafkaJSRequestTimeoutError' : 'KafkaJSConnectionError',
   })
 }
+/** Coordinator lookups that ended, one per outcome: [how it ended, a fresh error for it]. */
+const ENDED_LOOKUPS = [
+  [
+    'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+    () =>
+      markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+          retryCount: 5,
+          retryTime: 300,
+        }),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      ),
+  ],
+  [
+    'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+    () =>
+      markLookupOutcome(
+        new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+        LOOKUP_OUTCOMES.DEADLINE
+      ),
+  ],
+  [
+    'was refused with GROUP_AUTHORIZATION_FAILED',
+    () => {
+      const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+        cause: createErrorFromCode(30),
+      })
+      return markLookupOutcome(notFound, LOOKUP_OUTCOMES.REFUSED)
+    },
+  ],
+]
 /** @param {string} state phase held by the test @param {Error} error response error
  * @param {object} [coordinatorLookup] the membership's lookup; its own over the cluster when absent
  * @returns {object} real membership, ownership guard and one scripted broker */
@@ -193,36 +224,7 @@ describe('Consumer > heartbeat fault matrix', () => {
     }
   )
 
-  test.each([
-    [
-      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
-      () =>
-        markLookupOutcome(
-          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
-            retryCount: 5,
-            retryTime: 300,
-          }),
-          LOOKUP_OUTCOMES.UNAVAILABLE
-        ),
-    ],
-    [
-      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
-      () =>
-        markLookupOutcome(
-          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
-          LOOKUP_OUTCOMES.DEADLINE
-        ),
-    ],
-    [
-      'was refused with GROUP_AUTHORIZATION_FAILED',
-      () => {
-        const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
-          cause: createErrorFromCode(30),
-        })
-        return markLookupOutcome(notFound, LOOKUP_OUTCOMES.REFUSED)
-      },
-    ],
-  ])(
+  test.each(ENDED_LOOKUPS)(
     'a heartbeat whose send-path coordinator lookup %s, before any frame was written, backs off and keeps the membership',
     (_how, make) => {
       const h = build('RECONCILING', failure(16))
@@ -449,6 +451,26 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
     expect(h.p.coordinator).toBeNull()
     expect(h.p.backoff.remaining(Date.now())).toBe(300)
   })
+
+  test.each(ENDED_LOOKUPS)(
+    'backs off a send-path lookup that %s while another call holds a newer binding, keeping that binding and the epoch',
+    async (_how, make) => {
+      const current = { consumerGroupHeartbeat: jest.fn() }
+      const newer = { transport: { broker: current } }
+      const h = scripted({ resolved: current, currentBinding: newer, invalidates: false })
+      await h.p.connect()
+      const ended = make()
+
+      expect(h.p.classifyHeartbeatError(ended, null)).toBe(ended)
+
+      expect(h.lookup.currentBinding).toBe(newer)
+      expect(h.lookup.invalidate).not.toHaveBeenCalled()
+      expect(h.p.coordinator).toBe(current)
+      expect(h.p.state).toBe('RECONCILING')
+      expect(h.p.memberEpoch).toBe(7)
+      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    }
+  )
 })
 const ConsumerGroup = require('../consumerGroup')
 const RebalanceCoordinator = require('../rebalanceCoordinator')

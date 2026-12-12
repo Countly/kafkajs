@@ -1552,6 +1552,7 @@ describe('coordinator lookup outcomes', () => {
       'endedLookupOf',
       'lookupOutcomeOf',
       'spentLookup',
+      'spentBudgetOf',
       'nonRetriableOver',
     ]) {
       expect(packageEntry).not.toHaveProperty(name)

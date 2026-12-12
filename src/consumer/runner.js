@@ -13,6 +13,7 @@ const {
   KafkaJSRebalanceListenerError,
   KafkaJSRebalanceNotConvergedError,
   LOOKUP_OUTCOMES,
+  endedLookupOf,
   lookupOutcomeOf,
 } = require('../errors')
 const Batch = require('./batch')
@@ -76,6 +77,21 @@ const CONSUMING_START = 'consuming-start'
 const CONSUMING_STOP = 'consuming-stop'
 const HANDLERS_IDLE = 'handlers-idle'
 const HANDLER_DELIVERY = Symbol('handler delivery')
+
+/**
+ * What decided a refused coordinator lookup, safe to log: the class name, protocol type and code
+ * of its `cause`, never its message or other fields (a login error may carry credentials).
+ * @param {Error} ended the error that ended the lookup
+ * @returns {{ name: string, type: string, code: string }}
+ */
+const refusalOf = (ended) => {
+  const cause = ended?.cause
+  return {
+    name: describeThrown(cause, 'name'),
+    type: describeThrown(cause, 'type'),
+    code: describeThrown(cause, 'code'),
+  }
+}
 
 /**
  * Resolves the outage request class and the error object whose status `Outage#absorbs` inspects.
@@ -404,16 +420,20 @@ module.exports = class Runner extends EventEmitter {
       // failure or a connection error on the heartbeat path would otherwise be silent until the
       // fetch loop happens to hit the same error. A refused coordinator lookup (a group
       // authorization failure, say) keeps the membership but needs an operator, so it is an error.
-      const level = lookupOutcomeOf(error) === LOOKUP_OUTCOMES.REFUSED ? 'error' : 'debug'
-      this.logger[level]('Background heartbeat failed without a rebalance verdict', {
-        groupId: this.consumerGroup.groupId,
-        memberId: this.consumerGroup.memberId,
-        path: REBALANCE_PATHS.HEARTBEAT,
-        membershipProtocol: this.consumerGroup.kind || 'classic',
-        error: error.message || error,
-        type: error.type,
-        name: error.name,
-      })
+      const refused = lookupOutcomeOf(error) === LOOKUP_OUTCOMES.REFUSED
+      this.logger[refused ? 'error' : 'debug'](
+        'Background heartbeat failed without a rebalance verdict',
+        {
+          groupId: this.consumerGroup.groupId,
+          memberId: this.consumerGroup.memberId,
+          path: REBALANCE_PATHS.HEARTBEAT,
+          membershipProtocol: this.consumerGroup.kind || 'classic',
+          error: error.message || error,
+          type: error.type,
+          name: error.name,
+          ...(refused ? { refusedBy: refusalOf(endedLookupOf(error)) } : null),
+        }
+      )
 
       return
     }

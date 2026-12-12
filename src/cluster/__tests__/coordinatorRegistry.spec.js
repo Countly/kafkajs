@@ -21,6 +21,8 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSSASLAuthenticationError,
   KafkaJSTimeout,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
 } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -874,14 +876,15 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(refusalLease.binding).toBeNull()
     refusalLease.release()
 
-    // 3. Malformed / unusable answer cannot publish a binding.
+    // 3. Malformed / unusable answer cannot publish a binding. It is retriable, so the lookup
+    //    spends its retries on it and ends unavailable.
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
       coordinatorEntry({ key: coordinatorKeys[0], nodeId: -1, host: '', port: 0, errorCode: 0 })
     )
     const malformedLease = cluster.acquireCoordinatorLease({ key: 'group-malformed' })
-    await expect(cluster.resolveCoordinator(malformedLease)).rejects.toBeInstanceOf(
-      KafkaJSGroupCoordinatorNotFound
-    )
+    const malformedError = await cluster.resolveCoordinator(malformedLease).catch((e) => e)
+    expect(malformedError).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(lookupOutcomeOf(malformedError)).toBe(LOOKUP_OUTCOMES.UNAVAILABLE)
     expect(malformedLease.binding).toBeNull()
     malformedLease.release()
 
@@ -2970,7 +2973,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(binding.port).toBe(9092)
     recoveryLease.release()
 
-    // Part C: non-transport failures during seed acquisition propagate unchanged without Metadata recovery.
+    // Part C: a non-transport failure during seed acquisition (a rejected login) decides the lookup
+    // as refused, with that failure as its cause, and runs no Metadata recovery.
     const authCluster = createTestCluster({
       scripted,
       brokers: ['127.0.0.1:9092'],
@@ -2985,7 +2989,9 @@ describe('Cluster > CoordinatorRegistry', () => {
 
     const authLease = authCluster.acquireCoordinatorLease({ key: GROUP_G })
     const authErr = await authCluster.resolveCoordinator(authLease).catch((e) => e)
-    expect(authErr).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(authErr).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(authErr.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(lookupOutcomeOf(authErr)).toBe(LOOKUP_OUTCOMES.REFUSED)
     expect(refreshSpy).not.toHaveBeenCalled()
     authLease.release()
   })

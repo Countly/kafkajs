@@ -939,7 +939,9 @@ module.exports = class CoordinatorRegistry {
    * A peer's failure, and a dial that failed before any peer was asked (a rejected login, say), are
    * counted by `LookupFailures`, which ends a pass no peer answered: a transient failure goes to
    * the attempt's retrier (2.2.4 also retried a refused connection; the Java client retries
-   * COORDINATOR_NOT_AVAILABLE after a backoff), a permanent one ends the lookup as `refused`. The
+   * COORDINATOR_NOT_AVAILABLE after a backoff), a permanent one ends the lookup as `refused`. A
+   * dial whose connection retrier gave up on a transient failure ends the lookup at once with the
+   * lookup's own copy of that budget (`unavailable` or `deadline`), spending no other budget. The
    * attempt marks what its retrier spends (`spentLookup`), so every caller reads the outcome
    * rather than the codes the errors copy.
    * @private
@@ -947,7 +949,7 @@ module.exports = class CoordinatorRegistry {
   async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite, attemptScope = null }) {
     const { slot } = attempt
     const { key: groupId, coordinatorType } = slot
-    const failures = new LookupFailures()
+    const failures = new LookupFailures({ ownsBudgets: true })
 
     const findCoordinator = async ({ nodeId, broker }) => {
       if (attempt.supersededBy || attempt.cancelled) {
@@ -997,7 +999,7 @@ module.exports = class CoordinatorRegistry {
 
     const dialFailed = (error) => {
       if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
-      failures.record(error)
+      failures.recordDial(error)
       return null
     }
 
@@ -1027,7 +1029,7 @@ module.exports = class CoordinatorRegistry {
           const message = `FindCoordinator failed on the seed broker: ${transportCause.message}`
           throw new KafkaJSBrokerNotFound(message, { cause: transportCause })
         }
-        failures.record(error)
+        failures.recordDial(error)
         failures.end()
       }
       throwIfRefused(attemptGuard)

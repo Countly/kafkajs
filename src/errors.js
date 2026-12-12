@@ -974,17 +974,24 @@ const markLookupOutcome = (error, outcome) => {
 const LOOKUP_CAUSE_DEPTH = 32
 
 /**
- * The own data `cause` of `link`, never running an accessor or a proxy trap.
+ * The own data property `key` of `link`, never running an accessor or a proxy trap.
  * @param {object} link
- * @returns {*} the cause, else undefined
+ * @param {string} key
+ * @returns {*} the value, else undefined
  */
-const ownDataCause = (link) => {
+const ownData = (link, key) => {
   if (isProxy(link)) return undefined
-  const descriptor = Object.getOwnPropertyDescriptor(link, 'cause')
+  const descriptor = Object.getOwnPropertyDescriptor(link, key)
   return descriptor !== undefined && Object.hasOwn(descriptor, 'value')
     ? descriptor.value
     : undefined
 }
+
+/**
+ * @param {object} link
+ * @returns {*} the own data `cause` of `link`, else undefined
+ */
+const ownDataCause = (link) => ownData(link, 'cause')
 
 /**
  * Walks at most 32 links of own data causes, so it never throws, runs no getter and ends on a
@@ -1028,6 +1035,36 @@ const spentLookup = (error) => {
     return markLookupOutcome(error, LOOKUP_OUTCOMES.DEADLINE)
   }
   return error
+}
+
+/**
+ * Whether a retrier gave up on a failure that asking again could cure: its retries were spent
+ * (`KafkaJSNumberOfRetriesExceeded`) or `retry.maxTotalTime` was reached (`KafkaJSDeliveryTimeout`)
+ * on a retriable failure or a broker lock that timed out. Reads own data properties only, as
+ * `endedLookupOf` does.
+ * @param {*} error
+ * @returns {{ outcome: string, cause: Error }|null} the lookup outcome the outermost budget error
+ *   maps to and the failure the budget was spent on, else null
+ */
+const spentBudgetOf = (error) => {
+  let outcome = null
+  let link = error
+  for (let depth = 0; depth < LOOKUP_CAUSE_DEPTH; depth++) {
+    if (link === null || typeof link !== 'object' || isProxy(link)) return null
+    const budget =
+      link instanceof KafkaJSNumberOfRetriesExceeded
+        ? LOOKUP_OUTCOMES.UNAVAILABLE
+        : link instanceof KafkaJSDeliveryTimeout
+          ? LOOKUP_OUTCOMES.DEADLINE
+          : null
+    if (budget === null) {
+      const transient = ownData(link, 'retriable') === true || link instanceof KafkaJSLockTimeout
+      return outcome !== null && transient ? { outcome, cause: link } : null
+    }
+    outcome ??= budget
+    link = ownDataCause(link)
+  }
+  return null
 }
 
 /**
@@ -1233,6 +1270,7 @@ module.exports = {
   endedLookupOf,
   lookupOutcomeOf,
   spentLookup,
+  spentBudgetOf,
   nonRetriableOver,
   COORDINATOR_LOAD_IN_PROGRESS_CODE,
   isLostMember,

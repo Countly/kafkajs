@@ -24,6 +24,9 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSDeliveryTimeout,
   KafkaJSCommitFailedError,
+  KafkaJSGroupCoordinatorNotFound,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { stampOffsetCommit, stampMembership } = require('../rebalanceErrorContract')
@@ -2015,6 +2018,41 @@ describe('Consumer > Runner', () => {
           name: 'OpaqueFailure',
         })
       )
+    })
+
+    it.each([
+      [
+        'a refused lookup at error level, naming its deciding refusal',
+        LOOKUP_OUTCOMES.REFUSED,
+        'error',
+        {
+          refusedBy: {
+            name: 'KafkaJSProtocolError',
+            type: 'GROUP_AUTHORIZATION_FAILED',
+            code: '30',
+          },
+        },
+      ],
+      ['a spent lookup at debug level, with no refusal', LOOKUP_OUTCOMES.UNAVAILABLE, 'debug', {}],
+    ])('a background heartbeat logs %s', (_case, outcome, level, extra) => {
+      jest.spyOn(runner.rebalanceCoordinator, 'classify').mockReturnValueOnce(null)
+      const logs = {
+        error: jest.spyOn(runner.logger, 'error'),
+        debug: jest.spyOn(runner.logger, 'debug'),
+      }
+      const refusal = new KafkaJSProtocolError(createErrorFromCode(30))
+      const ended = markLookupOutcome(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', { cause: refusal }),
+        outcome
+      )
+
+      runner.onHeartbeatError(ended)
+
+      const [, fields] = logs[level].mock.calls.find(
+        ([message]) => message === 'Background heartbeat failed without a rebalance verdict'
+      )
+      expect(fields).toMatchObject({ name: 'KafkaJSGroupCoordinatorNotFound', ...extra })
+      expect(Object.hasOwn(fields, 'refusedBy')).toBe(level === 'error')
     })
 
     it('a forced fatal claim logs a crash handler that fails', async () => {

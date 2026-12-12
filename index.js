@@ -29,6 +29,7 @@ const {
   endedLookupOf,
   lookupOutcomeOf,
   spentLookup,
+  spentBudgetOf,
   nonRetriableOver,
   ...errors
 } = require('./src/errors')

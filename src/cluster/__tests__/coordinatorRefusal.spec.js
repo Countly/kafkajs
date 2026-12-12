@@ -370,4 +370,27 @@ describe('Cluster > a coordinator lookup that met a broker lock timeout or a log
       expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
     }
   })
+
+  test.each([
+    [['down', TRANSACTIONAL_ID_AUTHORIZATION_FAILED]],
+    [[TRANSACTIONAL_ID_AUTHORIZATION_FAILED, 'down']],
+  ])(
+    'among %j, the refusal is both the cause and the last error: a failed dial is no FindCoordinator failure, on both lookup paths',
+    async (behaviours) => {
+      const twin = createCluster(behaviours)
+      const registered = createCluster(behaviours)
+
+      const errors = [await lookUp(twin.cluster), await viaRegistry(registered.cluster)]
+
+      for (const [error, { thrown }] of [
+        [errors[0], twin],
+        [errors[1], registered],
+      ]) {
+        expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+        expect(error.cause).toBe(thrown[0])
+        expect(error.lastError).toBe(thrown[0])
+        expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+      }
+    }
+  )
 })

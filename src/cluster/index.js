@@ -1843,9 +1843,12 @@ module.exports = class Cluster {
         lease.release()
       }
     })
-    // Only what this retrier spent is marked; a bailed error keeps its own outcome or none.
+    // Only what this retrier spent is marked; a bailed error, and the lifecycle's own close error,
+    // keep their own outcome or none.
     return retried.catch((error) => {
-      throw error === forwarded ? error : spentLookup(error)
+      throw error === forwarded || (fence != null && error === fence.error)
+        ? error
+        : spentLookup(error)
     })
   }
 
@@ -1921,7 +1924,8 @@ module.exports = class Cluster {
    * @throws {Error} when no broker answered, as `LookupFailures#end` says: the last transient
    *   failure (a lost connection, else COORDINATOR_NOT_AVAILABLE after its retries), or
    *   `KafkaJSGroupCoordinatorNotFound` when a permanent failure (an error answer, a rejected
-   *   login, also on a broker's dial) decided the lookup
+   *   login, also on a broker's dial) decided the lookup; a dial whose connection retrier gave up
+   *   on a transient failure rejects with that retrier's error
    * @throws {Error} the lifecycle's close error
    */
   async findGroupCoordinatorMetadata({ groupId, coordinatorType, fence }) {
@@ -1975,7 +1979,7 @@ module.exports = class Cluster {
         .catch((e) => {
           fence?.check()
           checked(null)
-          failures.record(e)
+          failures.recordDial(e)
           return null
         })
     } else {
@@ -1983,7 +1987,7 @@ module.exports = class Cluster {
         fence?.check()
         checked(null)
         if (isConnectionLoss(e)) throw e
-        failures.record(e)
+        failures.recordDial(e)
         failures.end()
       })
       brokerMetadata = await findCoordinator({
