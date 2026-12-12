@@ -495,7 +495,9 @@ const measure = async (kind) => {
       reopens: arm.reopens,
       disconnect: arm.disconnect,
       registry: arm.registry,
-      trend: arm.trend,
+      // Only the judged arm prints the trend: a diagnostic child does not judge it, and the
+      // trend's ~8 KB would crowd the shared 64 KiB output bound.
+      ...(witnesses || activeCensus ? {} : { trend: arm.trend }),
       uuid: arm.uuid,
       uuidHeld: arm.uuidHeld,
       ...(activeCensus ? { activeCensus: arm.censusCoverage } : {}),

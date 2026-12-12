@@ -1373,6 +1373,28 @@ quiet(KINDS)(
   120000
 )
 
+// The census child does not judge the trend, so it prints none: the trend's ~8 KB pushed the
+// largest census output over the shared output bound.
+quiet(['shareConsumer'])(
+  'active census resource memory for %s prints no trend and stays well under the output bound',
+  async (kind) => {
+    const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'active-census-'))
+    try {
+      const run = await supervise('publicMemoryChild.js', kind, {
+        ACTIVE_CENSUS_DIRECTORY: path.join(directory, kind),
+        ACTIVE_CENSUS_VARIANT: 'scalar',
+      })
+      expect(run).toMatchObject({ code: 0, signal: null, failure: null })
+      expect(run.readings).toMatchObject({ diagnostic: true, acceptanceEligible: false })
+      expect(run.readings).not.toHaveProperty('trend')
+      expect(run.stdoutBytes).toBeLessThan((LIMITS.outputBytes * 7) / 8)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  },
+  120000
+)
+
 const quietOnce = process.env.TELEMETRY_RESOURCES_QUIET === '1' ? test : test.skip
 
 /** The seeded controls of D169: what each leaks, in bytes, and the reasons the judge must give. */

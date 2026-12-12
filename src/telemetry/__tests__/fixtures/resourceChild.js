@@ -292,7 +292,8 @@ const measure = async (kind) => {
       matched: arm.matched,
       actives: arm.actives,
       closed: arm.closed,
-      trend,
+      // Only the judged arm prints the trend: a diagnostic child does not judge it.
+      ...(witnesses ? {} : { trend }),
       builds: arm.builds,
       resources: { released: control.releasedResources },
       samples: arm.samples,
