@@ -2277,7 +2277,11 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   wait is about 14% longer than in kafkajs 2.2.4 with the same settings. Batched or concurrent
   sends are not slowed: their throughput is about 1.24 times kafkajs 2.2.4. *What to do:* if
   per-send latency matters, send several messages per `send()` or `sendBatch()` call, or keep
-  several sends in flight instead of awaiting each one.
+  several sends in flight instead of awaiting each one. The extra short-lived objects also let V8
+  grow its young generation, so a process doing only one-at-a-time sends can show a higher resident
+  memory (RSS) than with kafkajs 2.2.4; it levels off after warm-up and is not retained data. And
+  `send()` now copies its records before it returns (so the caller may change its buffers
+  afterwards): about 0.5 ms of synchronous work per 500 records, work kafkajs 2.2.4 did later.
 - **An admin client keeps the topics it reads as long-lived targets.** As in kafkajs 2.2.4, every
   topic named in `fetchTopicOffsets`, `fetchTopicOffsetsByTimestamp`, `fetchOffsets` with `topics`,
   `fetchOffsetsForGroups` (a topic without a partition list), `resetOffsets`, `setOffsets`,
