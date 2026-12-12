@@ -638,8 +638,6 @@ describe('required memory gate composition', () => {
     )
     expect(jobs['telemetry-soak']).toContain('node: [22, 24, 26]')
     expect(jobs['telemetry-soak']).toContain("kafka: ['4.3.1', '4.2.2']")
-    expect(jobs['telemetry-seeded-control']).toContain('node: [22, 24, 26]')
-    expect(jobs['telemetry-seeded-control']).toContain("KAFKA_VERSION: '4.3.1'")
     expect(jobs['live-owner-census']).toContain('node: [22, 24, 26]')
     expect(jobs['live-owner-census']).toContain("kafka: ['4.3.1', '4.2.2']")
     expect(jobs['live-owner-census']).toContain('variant: [capture, scalar]')

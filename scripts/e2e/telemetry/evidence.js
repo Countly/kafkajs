@@ -915,6 +915,32 @@ const assertRefusal = (outcome, { reason, apiKey }) => {
 }
 
 /**
+ * The Get that answers a Push rejected with 117 or 76 at once, as Kafka's client does: the next
+ * telemetry request, a Get on the push's socket, node and instance, written at or after the
+ * rejection and before one push interval elapsed, and answered with error 0.
+ * @param {object[]} telemetry the segment's or owner's Get and Push requests, in order
+ * @param {object} push the rejected Push @param {number} intervalMs the push interval in force
+ * @returns {object|undefined} that Get, or nothing when the next request is not one
+ */
+const refreshGetOf = (telemetry, push, intervalMs) => {
+  const index = telemetry.indexOf(push)
+  const get = index < 0 ? undefined : telemetry[index + 1]
+  const ok =
+    get?.apiKey === 71 &&
+    get.socketId === push.socketId &&
+    get.node === push.node &&
+    get.uuid === push.uuid &&
+    get.response?.errorCode === 0 &&
+    get.response.uuid === push.uuid &&
+    Number.isInteger(intervalMs) &&
+    intervalMs > 0 &&
+    Number.isFinite(push.response?.responseAt) &&
+    get.writeAt >= push.response.responseAt &&
+    get.writeAt < push.response.responseAt + intervalMs
+  return ok ? get : undefined
+}
+
+/**
  * Qualifies Kafka's timestamp-preserving 117/76 refresh: validation advances the failed Push's
  * timestamp, but the immediate Get bypasses quota without updating its own timestamp. Its first
  * jittered Push may consequently receive 89. Every other early request remains a failure.
@@ -931,22 +957,16 @@ const isRefreshThrottle = (transcript, request) => {
   const next = telemetry[index + 1]
   const interval = get?.response?.pushIntervalMs
   return !!(
+    index >= 2 &&
     request.apiKey === 72 &&
     !request.terminating &&
     prior?.apiKey === 72 &&
     !prior.terminating &&
     [117, 76].includes(prior.response?.errorCode) &&
-    get?.apiKey === 71 &&
-    get.response?.errorCode === 0 &&
-    Number.isInteger(interval) &&
-    interval > 0 &&
+    refreshGetOf(telemetry, prior, interval) === get &&
     [prior, get].every((r) => r.socketId === request.socketId && r.node === request.node) &&
     prior.uuid === request.uuid &&
-    get.response.uuid === request.uuid &&
-    get.uuid === request.uuid &&
     request.subscriptionId === get.response.subscriptionId &&
-    get.writeAt >= prior.response.responseAt &&
-    get.writeAt < prior.response.responseAt + interval &&
     request.writeAt >= get.response.responseAt + Math.round(interval * 0.5) &&
     request.writeAt < prior.response.responseAt + interval &&
     next?.apiKey === 71 &&
@@ -956,6 +976,74 @@ const isRefreshThrottle = (transcript, request) => {
     next.writeAt >= request.response.responseAt + interval &&
     next.response?.errorCode === 0
   )
+}
+
+/**
+ * How long after a reopened worker's release its reconnect Get may still meet a broker that has
+ * not applied the batch's last subscription change. The release follows the parent's readback on
+ * one broker; observed stale Gets came 14–48 ms later. A later stale Get is a lagging broker or a
+ * client that kept an old subscription, and fails.
+ */
+const STALE_GET_MS = 2000
+
+/**
+ * Judges the one 117 a reopened churn segment may meet when a broker applies the subscription
+ * changes of a boundary later than the broker the parent read them back from. Kafka recomputes the
+ * subscription on the next request and rejects the old ID; the client then gets the new one at
+ * once, as Java does. All must hold: the segment's first three telemetry requests are the
+ * reconnect Get, this Push and its recovery Get, on one socket, node and instance; the reconnect
+ * Get was written within `STALE_GET_MS` after the release and answered a nonempty value the
+ * schedule set earlier in the boundary's batch, not its final value; the Push carried that Get's
+ * ID; the recovery Get is `refreshGetOf` within the stale interval, answers the final selection
+ * under another ID, and is the Get the worker's confirmation proved; the Push is not the proof.
+ * @param {object} transcript one churn segment
+ * @param {object} push non-terminating Push answered with 117
+ * @param {{batch:string[], releasedAt:number, get:string, proofPush?:string}|undefined} reopen the
+ *   scheduled selections of the boundary before this segment, last one final, the worker's release
+ *   time and the keys of its confirmation Get and proving Push
+ * @returns {string|null} the first condition that fails, or null when the trace proves the refresh
+ */
+const staleRefreshFault = (transcript, push, reopen) => {
+  if (!reopen || !Array.isArray(reopen.batch) || reopen.batch.length < 2)
+    return 'no subscription batch precedes the segment'
+  const telemetry = transcript.records.filter(
+    (r) => r.type === 'request' && [71, 72].includes(r.apiKey)
+  )
+  const [stale, first] = telemetry
+  if (stale?.apiKey !== 71 || first !== push || push.terminating)
+    return 'not the first Push after the reconnect Get'
+  if (stale.response?.errorCode !== 0) return 'the reconnect Get failed'
+  if (
+    stale.socketId !== push.socketId ||
+    stale.node !== push.node ||
+    stale.uuid !== push.uuid ||
+    stale.response.uuid !== push.uuid
+  )
+    return 'the reconnect Get is on another socket, node or instance'
+  if (
+    !Number.isFinite(reopen.releasedAt) ||
+    !(stale.writeAt >= reopen.releasedAt && stale.writeAt - reopen.releasedAt <= STALE_GET_MS)
+  )
+    return `the reconnect Get is not within ${STALE_GET_MS} ms after the release`
+  const final = reopen.batch.at(-1)
+  const finalList = JSON.stringify(final === '' ? [] : [final])
+  const metrics = stale.response.requestedMetrics
+  if (JSON.stringify(metrics) === finalList) return 'the reconnect Get answered the final selection'
+  const superseded = reopen.batch.slice(0, -1).filter((v) => v !== '' && v !== final)
+  if (!Array.isArray(metrics) || metrics.length !== 1 || !superseded.includes(metrics[0]))
+    return 'the reconnect Get answered no superseded value of the batch'
+  if (push.subscriptionId !== stale.response.subscriptionId)
+    return 'the Push carried another ID than the reconnect Get'
+  const recovery = refreshGetOf(telemetry, push, stale.response.pushIntervalMs)
+  if (!recovery || recovery !== telemetry[2]) return 'no immediate recovery Get'
+  if (JSON.stringify(recovery.response.requestedMetrics) !== finalList)
+    return 'the recovery Get answered another selection than the final one'
+  if (recovery.response.subscriptionId === stale.response.subscriptionId)
+    return 'the recovery Get kept the stale ID'
+  if (recovery.requestKey !== reopen.get)
+    return 'the recovery Get is not the confirmed selection Get'
+  if (push.requestKey === reopen.proofPush) return 'the Push is the proving Push'
+  return null
 }
 
 /**
@@ -1042,7 +1130,9 @@ const isDeletedSubscriptionFinal = (transcript, request, receipt) => {
  * @param {Object<string,object>} transcripts observer transcript by owner label
  * @param {{errors?:Object<string,number[]>}} allowed per-owner deliberate response errors; unanswered
  *   requests require transcript cancellations joined to closures or declared request-level faults
- * @param {{subscriptionDeletions?:Object<string,object>}} context archived admin deletion receipts
+ * @param {{subscriptionDeletions?:Object<string,object>, staleRefresh?:function(string, object,
+ *   object):(string|null)}} context archived admin deletion receipts, and for churn segments only
+ *   the judge of a non-terminating 117, which names its failed condition (`staleRefreshFault`)
  * @returns {void}
  * @throws {Error} naming the first undeclared error or unanswered request
  */
@@ -1118,6 +1208,9 @@ const assertStreamAccounted = (transcripts, allowed = {}, context = {}) => {
             assert(r.apiKey === 72 && r.terminating && r.writeAt >= c.at && r.writeAt <= close.end)
           }
         }
+      } else if (r.response.errorCode === 117 && !r.terminating && context.staleRefresh) {
+        const fault = context.staleRefresh(owner, transcript, r)
+        assert(fault === null, `Undeclared error 117 for ${r.requestKey} of ${owner}: ${fault}`)
       } else if (r.response.errorCode === 117 && r.terminating)
         assert(
           isDeletedSubscriptionFinal(transcript, r, context.subscriptionDeletions?.[owner]),
@@ -3049,8 +3142,40 @@ const verifyChurnSegments = (record, directory, manifest, archive) => {
   for (const kind of CHURN_KINDS)
     for (const claim of archive.workers?.[kind]?.claims?.retirements ?? [])
       (faulted[claim.segment] ??= []).push(claim.faulted)
-  verifyChurnStream(transcripts, faulted)
-  return { transcripts, bundles, hashes }
+  const { staleRefreshes } = verifyChurnStream(transcripts, faulted, churnReopens(archive))
+  return { transcripts, bundles, hashes, staleRefreshes }
+}
+
+/**
+ * The boundary facts of every reopened churn segment, from the fixed schedule and the worker
+ * claims: the selections its batch set in order (from the table, which `verifyChurnStages` ties
+ * to the parent's sets and readbacks), the worker's release after the readback, and the keys of its
+ * confirmation Get and proving Push.
+ * @param {object} archive the parent's replay inputs
+ * @returns {Object<string,{batch:string[], releasedAt:number, get:string, proofPush?:string}>}
+ *   by the reopened segment's ID
+ */
+const churnReopens = (archive) => {
+  const { TelemetrySchedule } = require('../../soak/telemetryChurn')
+  const table = new TelemetrySchedule({ warmupMs: 60000, measureMs: 300000 })
+  const reopens = {}
+  for (const kind of CHURN_KINDS) {
+    const claims = archive.workers?.[kind]?.claims ?? {}
+    for (const reopen of claims.reopens ?? []) {
+      const tick = table.ticks[reopen.tick]
+      const transition = (claims.transitions ?? []).find(
+        (t) => t.tick === reopen.tick && t.segment === reopen.to
+      )
+      if (!tick?.transitions?.length || !transition) continue
+      reopens[reopen.to] = {
+        batch: tick.transitions.map((index) => table.selection(index)),
+        releasedAt: transition.releasedAt,
+        get: transition.get,
+        proofPush: transition.proof?.push,
+      }
+    }
+  }
+  return reopens
 }
 
 /**
@@ -3062,13 +3187,17 @@ const verifyChurnSegments = (record, directory, manifest, archive) => {
  * inside it, answered with error 0 and named by the full-proof selection; under an empty one it
  * owes none. No telemetry request follows a final.
  * @param {Object<string,object>} transcripts every segment transcript by segment ID
+ * A reopened segment may also hold the one stale-broker 117 `staleRefreshFault` proves.
  * @param {Object<string,number[]>} [faulted] the socket each scheduled retirement faulted, by
  *   segment ID
- * @returns {void}
+ * @param {Object<string,object>} [reopens] the boundary facts of each reopened segment, from
+ *   `churnReopens`
+ * @returns {{staleRefreshes:Array<{segment:string, node:string, push:string, lagMs:number}>}}
+ *   every accepted stale-broker 117, with its reconnect Get's lag after the release
  * @throws {Error} naming the first unaccounted, undeclared, missing, cancelled, retried or late
  *   request
  */
-const verifyChurnStream = (transcripts, faulted = {}) => {
+const verifyChurnStream = (transcripts, faulted = {}, reopens = {}) => {
   const { TelemetryProofs } = require('../../soak/telemetryChurn')
   const errors = Object.fromEntries(segmentCatalogue(CHURN).map((id) => [id, [42]]))
   const order = (ids) => [...ids].sort((a, b) => a - b)
@@ -3080,7 +3209,27 @@ const verifyChurnStream = (transcripts, faulted = {}) => {
       `Declared faults of ${id} differ from its scheduled retirements`
     )
   }
-  assertStreamAccounted(transcripts, { errors })
+  const staleRefreshes = []
+  assertStreamAccounted(
+    transcripts,
+    { errors },
+    {
+      staleRefresh: (id, transcript, push) => {
+        const fault = staleRefreshFault(transcript, push, reopens[id])
+        if (fault) return fault
+        const [stale] = transcript.records.filter(
+          (r) => r.type === 'request' && [71, 72].includes(r.apiKey)
+        )
+        staleRefreshes.push({
+          segment: id,
+          node: push.node,
+          push: push.requestKey,
+          lagMs: stale.writeAt - reopens[id].releasedAt,
+        })
+        return null
+      },
+    }
+  )
   for (const [id, transcript] of Object.entries(transcripts)) {
     const telemetry = transcript.records.filter(
       (r) => r.type === 'request' && [71, 72].includes(r.apiKey)
@@ -3105,6 +3254,7 @@ const verifyChurnStream = (transcripts, faulted = {}) => {
     for (const final of finals)
       assert(!telemetry.some((r) => r.index > final.index), 'Telemetry work followed the final')
   }
+  return { staleRefreshes }
 }
 
 /**
@@ -3882,7 +4032,17 @@ const verifyChurn = (record, directory, manifest, read) => {
   assert.deepEqual(resources.map((row) => row.clientKind).sort(), [...CHURN_KINDS].sort())
   assert.deepEqual(exits.map((row) => row.clientKind).sort(), [...CHURN_KINDS].sort())
   assert.deepEqual(Object.keys(archive.workers).sort(), [...CHURN_KINDS].sort())
-  const { transcripts, bundles, hashes } = verifyChurnSegments(record, directory, manifest, archive)
+  const { transcripts, bundles, hashes, staleRefreshes } = verifyChurnSegments(
+    record,
+    directory,
+    manifest,
+    archive
+  )
+  console.log(
+    `Churn stale-broker 117 refreshes accepted: ${staleRefreshes.length}${staleRefreshes
+      .map((r) => ` ${r.segment}/${r.push} node ${r.node} +${Math.round(r.lagMs)} ms`)
+      .join(',')}`
+  )
   const uuids = new Set()
   for (const row of resources) {
     assert.equal(row.input.clientCount, 1, 'A churn input must be one client')
@@ -4164,6 +4324,8 @@ module.exports = {
   verifyChurnRetirement,
   verifyChurnStages,
   verifyChurnStream,
+  churnReopens,
+  STALE_GET_MS,
   verifyChurnTransition,
   verifyChurnWorker,
   verifyDecoderMemory,

@@ -138,6 +138,8 @@ const limitsOf = (base) =>
   })
 
 /**
+ * The `seeded` arm is the positive control of the live slope bound (the same `slope2x` seed at
+ * twice the slope limit); the `warmup-seed` arm is that of the first-use bound.
  * @param {'unseeded'|'seeded'|'warmup-seed'} arm a long-window arm
  * @returns {string|undefined} the `TELEMETRY_SEED` mode that arm selects, none for the unseeded arm
  */

@@ -655,7 +655,17 @@ active Get/Push stream. Each batch's final Get carries and returns the same inst
 requested prefix list and a 1000 ms interval. A nonempty reopened lifecycle owes an accepted normal
 Push after its replacement Get on that socket. An empty selection keeps the resource and polls
 without a Push; it is never deleted into the 300 000 ms fallback. Error 42 remains the only permitted
-churn stream error; an undeclared 117 still fails verification. The in-lifecycle
+churn stream error, with one exception. The parent reads each change back from one broker, and every
+broker applies config changes on its own (Kafka 4.3.1 even updates the cache that answers the
+readback before the telemetry manager), so a reopened client's first Get can still meet a broker
+that answers a value set earlier in the same batch. Kafka then rejects the first Push with 117, and
+the client gets the new subscription at once, as the Java client does. The verifier accepts that one
+117 per reopened segment only when the segment's first three telemetry requests are that Get (written
+at most 2 s after the worker's release, answering a nonempty superseded value of the batch, not the
+final one), the Push under its ID, and the recovery Get on the same socket, node and instance,
+written after the 117 and within one push interval, answering the final selection under a new ID
+and being the Get the confirmation proved; the 117 Push is never the proof. It prints the count of
+accepted refreshes with the verdict. Every other 117 fails and names the failed condition. The in-lifecycle
 117 → Get → filtered Push path remains covered by `src/telemetry/__tests__/subscriptionLive.spec.js`.
 The frozen long-window method keeps its original subscription schedule, identity and readings; only
 the five-minute lane uses these disconnected batches.
@@ -728,7 +738,16 @@ show the slope violation (also the endpoint violation whenever its measured valu
 Producer legacy unseeded is judged by paired slope and endpoint ordering above fixed on the same Node;
 admin legacy is recorded only. The separate live-flags control uses the live worker's exact flags and
 two-collection probe, fixed seeded/unseeded for all four kinds on Node 22/24/26. Its unseeded result
-is recorded only and its seed must show both violations. Legacy evidence is retained. See
+is recorded only and its seed must show both violations. Legacy evidence is retained.
+
+The positive control of the live slope bound is the long-window `seeded` arm: every worker retains
+twice the slope limit on every sample, and the long-window verdict requires its data slope to reach
+96 KiB/min. The long-window driver also checks that each worker's seed retained exactly what its arm
+asks for (no seed when unseeded, one buffer per sample for `seeded`, the first twelve samples only
+for `warmup-seed`) and that every worker exits naturally. There is no five-minute seeded control: over
+five minutes a single bytecode-flush or heap step is as large as the whole seed, so its slope could
+not tell the seed from noise, and the five-minute verdict judges no slope. The live check that a seed
+adds no stray five-minute violation went with it. See
 [Telemetry churn journal storage](TelemetryJournals.md) for capacities, roles and the CI job split.
 
 The evidence verifier recomputes everything from the archive instead of trusting a boolean: the fixed
