@@ -578,7 +578,7 @@ describe('Benchmarks > report', () => {
 
         const adapter = entry.adapter && require(path.join(BENCHMARKS, 'adapters', entry.adapter))
         const extra = (entry.profile ? 1 : 0) + (entry.diagnostic ? 1 : 0)
-        const runs = entry.paired ? ROUNDS : (adapter.runs ?? 1)
+        const runs = entry.paired ? ROUNDS : (adapter?.runs ?? 1)
         expect(calls).toHaveLength(
           entry.adapter ? (runs + extra) * entry.arms.length : entry.arms.length
         )
