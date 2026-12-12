@@ -5,6 +5,8 @@ Versions before 3.0.0 are internal alpha tags and are not published.
 
 ## Unreleased — 3.0.0
 
+## 3.0.0-rc.0 — 2026-12-12
+
 ### Final audit fixes
 
 #### Behavior changes
