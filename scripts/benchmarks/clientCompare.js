@@ -90,7 +90,7 @@
  * messagesPerSecond, cpuMicrosPerSend (process user plus system CPU over the measured window per
  * send) and mainThreadCpuMicrosPerSend (the JavaScript thread only, from `process.threadCpuUsage`;
  * absent on a Node without it, which threadCpuUsageSupported says); `produce-throughput` messagesPerSecond and cpuMicrosPerMessage of sends of 500
- * messages (or the shape's), and with `--probe on` also, over the measured window,
+ * messages (or the shape's), mainThreadCpuMicrosPerMessage as for produce-latency, and with `--probe on` also, over the measured window,
  * `sendCallMicrosP50` and `P99` (the time from calling `send()` to its return of a promise, with
  * the request already built and the promise not awaited), `peakRssBytes` and `peakArrayBuffers`
  * (the largest of the readings taken every 100 ms and at the window's two ends) and the garbage
@@ -1249,8 +1249,9 @@ const produceLatency = (
  *   keys?: 'index', headers?: number, partitioner?: 'default'|'custom',
  *   valueType?: 'buffer'|'string', probe?: 'on', routing?: { reset: () => void } }} options
  * @param {Timing} timing
- * @returns {Promise<object>} messagesPerSecond, cpuMicrosPerMessage, measuredMessages, elapsedMs
- *   and, with `probe`, the probe's metrics
+ * @returns {Promise<object>} messagesPerSecond, cpuMicrosPerMessage, threadCpuUsageSupported,
+ *   mainThreadCpuMicrosPerMessage (absent without `timing.threadCpuUsage`), measuredMessages,
+ *   elapsedMs and, with `probe`, the probe's metrics
  * @throws {Error} with `probe`, when the producer sent messages in the window and the probe saw no
  *   Produce request in a round (or, with `concurrency`, in the window)
  */
@@ -1259,7 +1260,7 @@ const produceThroughput = (kafka, target, options, timing) =>
     kafka,
     async (producer) => {
       const { messages, durationMs, values, batch = BATCH, unawaited, concurrency = 1 } = options
-      const { now, performanceNow, cpuUsage } = timing
+      const { now, performanceNow, cpuUsage, threadCpuUsage } = timing
       const shape = {
         keyed: options.keys !== undefined,
         headers: options.headers === undefined ? undefined : headerPool(options.headers),
@@ -1314,6 +1315,7 @@ const produceThroughput = (kafka, target, options, timing) =>
         const started = clock()
         probe?.open(started)
         const cpu = cpuUsage()
+        let thread = threadCpuUsage ? threadCpuUsage() : null
         let measuredMessages = messages
         if (durationMs !== null) {
           measuredMessages = await sendFor(
@@ -1331,9 +1333,14 @@ const produceThroughput = (kafka, target, options, timing) =>
         probe?.stop(ended)
         const elapsedMs = Number(ended - started) / unitsPerMs
         const { user, system } = cpuUsage(cpu)
+        if (thread) thread = threadCpuUsage(thread)
         return {
           messagesPerSecond: (measuredMessages / elapsedMs) * 1000,
           cpuMicrosPerMessage: (user + system) / measuredMessages,
+          threadCpuUsageSupported: thread !== null,
+          ...(thread && {
+            mainThreadCpuMicrosPerMessage: (thread.user + thread.system) / measuredMessages,
+          }),
           measuredMessages,
           elapsedMs,
           ...(await probe?.finish(measuredMessages)),

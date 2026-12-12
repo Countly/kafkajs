@@ -612,8 +612,10 @@ describe('Benchmarks > report', () => {
             base: 'fork@base',
             control: 'fork@base-aa',
             candidate: entry.arms[1],
-            judged: 'mainThreadCpuMicrosPerSend',
           })
+          expect(['mainThreadCpuMicrosPerSend', 'mainThreadCpuMicrosPerMessage']).toContain(
+            entry.paired.judged
+          )
           expect(entry.paired.metrics).toContain(entry.paired.judged)
         }
       }
