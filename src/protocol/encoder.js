@@ -14,6 +14,27 @@ const UNSIGNED_INT64_MAX_NUMBER = 0xffffffffffffff80n
 
 const UUID_SIZE = 16
 const UUID_STRING = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const NO_UUID = Buffer.alloc(UUID_SIZE)
+/** At most how many uuid strings `uuidBytesOf` remembers; it forgets them all when full. */
+const UUID_CACHE_LIMIT = 4096
+/** @type {Map<string, Buffer>} the bytes of each remembered uuid string, never written to */
+const uuidBytes = new Map()
+
+/**
+ * The 16 raw bytes of a canonical uuid string, parsed once and remembered, so a topic id that every
+ * request carries is not parsed again for each request.
+ * @param {string} value
+ * @returns {Buffer|undefined} undefined when the string is not a canonical uuid
+ */
+const uuidBytesOf = (value) => {
+  let raw = uuidBytes.get(value)
+  if (raw === undefined && UUID_STRING.test(value)) {
+    if (uuidBytes.size >= UUID_CACHE_LIMIT) uuidBytes.clear()
+    raw = Buffer.from(value.replace(/-/g, ''), 'hex')
+    uuidBytes.set(value, raw)
+  }
+  return raw
+}
 
 module.exports = class Encoder {
   static encodeZigZag(value) {
@@ -497,7 +518,9 @@ module.exports = class Encoder {
     let raw
 
     if (value == null) {
-      raw = Buffer.alloc(UUID_SIZE)
+      raw = NO_UUID
+    } else if (typeof value === 'string') {
+      raw = uuidBytesOf(value)
     } else if (Buffer.isBuffer(value)) {
       raw = value
     } else if (UUID_STRING.test(value)) {
