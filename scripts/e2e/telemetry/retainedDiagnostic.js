@@ -298,7 +298,8 @@ const screen = (events) => {
       .slice(0, matchedMark < 0 ? marks.length : matchedMark)
       .map((mark) => Math.max(mark.vmhwm ?? 0, mark.covered ?? 0))
   )
-  // Its own setup window runs up to M, which the resource lane's per-Node allowance never measured.
+  // Diagnostic only: this screen decides no job and only withholds the two RSS screens below. Its
+  // setup window runs up to M, which the resource lane's increment allowance does not cover.
   if (setupPeak > 100663296) inconclusive.push('setup exceeds 96 MiB')
   if (peak > LIMITS.absolutePeak) problems.push('absolute current-image peak exceeds 160 MiB')
   if (inconclusive.length === 0 && control) {

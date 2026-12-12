@@ -17,7 +17,7 @@ const {
   MemoryOutput,
   REGISTRY_PROBE,
   SCHEMA,
-  SETUP_PEAK,
+  SETUP_INCREMENT,
   floorPeak,
   foregroundCatalogue,
   judgeMemoryArm,
@@ -733,6 +733,15 @@ describe('resource artifact validation', () => {
     })),
   })
 
+  /** Adds `bytes` of compiled code to every read of one absolute trend point. */
+  const compileFrom = (point, bytes) => {
+    for (const row of point.reads) {
+      row[0] += bytes
+      row[1] += bytes
+      row[TREND_NAMES.indexOf('code_space') + 3] += bytes
+    }
+  }
+
   /**
    * Re-encodes a trend's reads across the whole series with `encode`, keeping each point's count.
    * @param {object} trend a fixture trend @param {(rows: number[][]) => number[][]} encode
@@ -1057,9 +1066,11 @@ describe('resource artifact validation', () => {
     }
   }
   const B = 73 * MIB
-  /** The setup allowance of the records' Node 26, and the problem past it. */
-  const SETUP = SETUP_PEAK[26]
-  const OVER_SETUP = 'setup exceeds the 99 MiB admission allowance of Node 26'
+  /** The largest setup peak the records' Node 26 admits over their 55 MiB floor, and the problem past it. */
+  const SETUP = 55 * MIB + SETUP_INCREMENT[26]
+  const OVER_SETUP =
+    'setup exceeds the runtime floor by more than the 50 MiB admission allowance of Node 26'
+  const NO_FLOOR = 'runtime floor is missing or unusable'
   /** Moves a record, its producer, stamp and floor to another Node version. */
   const onNode = (version) => (r, whole) => {
     r.manifest.node = version
@@ -2048,7 +2059,12 @@ describe('resource artifact validation', () => {
           verdict: 'fail',
           problems: [TREND_CEILING],
           facts: {
-            trend: { slope: LIMITS.trendSlope + 1, ceiling: LIMITS.trendSlope, sourceGrowth: 0 },
+            trend: {
+              slope: LIMITS.trendSlope + 1,
+              ceiling: LIMITS.trendSlope,
+              sourceGrowth: 0,
+              engineGrowth: 0,
+            },
           },
         })
       }
@@ -2100,14 +2116,9 @@ describe('resource artifact validation', () => {
     })
 
     test('never counts compiled code in the trend as data', () => {
+      // 50,000 B per lifecycle: seven times the data ceiling, and inside the 2 MiB code cap.
       const compiled = trendOf()
-      compiled.points.forEach((point, lifecycle) => {
-        for (const row of point.reads) {
-          row[0] += lifecycle * MIB
-          row[1] += lifecycle * MIB
-          row[TREND_NAMES.indexOf('code_space') + 3] += lifecycle * MIB
-        }
-      })
+      compiled.points.forEach((point, lifecycle) => compileFrom(point, lifecycle * 50000))
       expect(judged('public', (r) => (r.trend = compiled))).toEqual(PASS)
     })
 
@@ -2119,7 +2130,29 @@ describe('resource artifact validation', () => {
         expect(judged(arm, compile(LIMITS.sourceGrowth + 1))).toEqual({
           verdict: 'fail',
           problems: ['trend bytecode grew after its first lifecycle'],
-          facts: { trend: { slope: 0, ceiling: LIMITS.trendSlope, sourceGrowth: 1025 } },
+          facts: {
+            trend: { slope: 0, ceiling: LIMITS.trendSlope, sourceGrowth: 1025, engineGrowth: 0 },
+          },
+        })
+      }
+    )
+
+    test.each(ARMS)(
+      'fails %s trend compiled code that grows more than 2 MiB over its points, to the byte',
+      (arm) => {
+        const compile = (bytes) => (r) => compileFrom(r.trend.points.at(-1), bytes)
+        expect(judged(arm, compile(LIMITS.engineWindow))).toEqual(PASS)
+        expect(judged(arm, compile(LIMITS.engineWindow + 1))).toEqual({
+          verdict: 'fail',
+          problems: ['trend compiled code grew more than 2 MiB'],
+          facts: {
+            trend: {
+              slope: 0,
+              ceiling: LIMITS.trendSlope,
+              sourceGrowth: 0,
+              engineGrowth: LIMITS.engineWindow + 1,
+            },
+          },
         })
       }
     )
@@ -2296,6 +2329,7 @@ describe('resource artifact validation', () => {
           grow(r.c1, r.c1, 0, 1400000)
           grow(r.matched, r.matched, 0, 300000)
           grow(r.closed, r.closed, 0, 1500000)
+          for (const point of r.trend.points.slice(TREND.lifecycles / 2)) compileFrom(point, 300000)
         })
       ).toEqual(PASS)
     })
@@ -2615,26 +2649,43 @@ describe('resource artifact validation', () => {
     )
 
     test.each([
-      ['22', 'v22.24.0', 86],
-      ['24', 'v24.24.0', 97],
-      ['26', 'v26.15.0', 99],
+      ['22', 'v22.23.5', 41],
+      ['24', 'v24.22.3', 48],
+      ['26', 'v26.13.1', 50],
     ])(
-      'admits a Node %s setup peak up to its allowance and not a byte more, whatever follows',
+      'admits a Node %s setup peak up to its allowance above the runtime floor and not a byte more, whatever follows',
       (major, version, mib) => {
         const setup = (bytes) => (r, whole) => {
           onNode(version)(r, whole)
-          markOf(r, 'control:released').vmhwm = bytes
-          raiseFrom(r, 'warmup:matched', Math.max(bytes, 120 * MIB))
+          markOf(r, 'control:released').vmhwm = 55 * MIB + bytes
+          raiseFrom(r, 'warmup:matched', Math.max(55 * MIB + bytes, 120 * MIB))
         }
 
-        expect(SETUP_PEAK[major]).toBe(mib * MIB)
+        expect(SETUP_INCREMENT[major]).toBe(mib * MIB)
         expect(judged('public', setup(mib * MIB))).toEqual({ verdict: 'pass', problems: [] })
         expect(judged('public', setup(mib * MIB + 1))).toEqual({
           verdict: 'inconclusive',
-          problems: [`setup exceeds the ${mib} MiB admission allowance of Node ${major}`],
+          problems: [
+            `setup exceeds the runtime floor by more than the ${mib} MiB admission allowance of Node ${major}`,
+          ],
         })
       }
     )
+
+    test('moves the setup admission with the runtime floor', () => {
+      const floorAt = (bytes) => (r, whole) => {
+        for (const mark of whole.floor.readings.marks) mark.vmhwm = bytes
+        markOf(r, 'control:released').vmhwm = SETUP
+        raiseFrom(r, 'warmup:matched', 120 * MIB)
+      }
+
+      expect(judged('public', floorAt(55 * MIB))).toEqual({ verdict: 'pass', problems: [] })
+      expect(judged('public', floorAt(55 * MIB - 1))).toEqual({
+        verdict: 'inconclusive',
+        problems: [OVER_SETUP],
+      })
+      expect(judged('public', floorAt(60 * MIB))).toEqual({ verdict: 'pass', problems: [] })
+    })
 
     test('admits no setup on a Node without a measured allowance', () => {
       expect(judged('public', onNode('v28.0.0'))).toEqual({
@@ -3463,21 +3514,18 @@ describe('resource artifact validation', () => {
       ['without the peak source', (f) => (f.readings.manifest.peakSource = null)],
       ['missing a mark', (f) => f.readings.marks.pop()],
       ['with a mark without high water', (f) => (f.readings.marks[1].vmhwm = null)],
-    ])(
-      'reports no floor and no increment for a floor %s, and judges the arm as before',
-      (_, change) => {
-        const r = record('public')
-        change(r.floor)
-        expect(floorPeak(r.floor, NODE)).toBeNull()
-        const judge = new MemoryArmJudge(r)
-        expect(judge.evaluate()).toEqual({ verdict: 'pass', problems: [] })
-        expect(judge.measured).toMatchObject({
-          setupPeak: 80 * MIB,
-          runtimeFloor: null,
-          setupIncrement: null,
-        })
-      }
-    )
+    ])('reports no floor and no increment for a floor %s, and admits no setup', (_, change) => {
+      const r = record('public')
+      change(r.floor)
+      expect(floorPeak(r.floor, NODE)).toBeNull()
+      const judge = new MemoryArmJudge(r)
+      expect(judge.evaluate()).toEqual({ verdict: 'inconclusive', problems: [NO_FLOOR] })
+      expect(judge.measured).toMatchObject({
+        setupPeak: 80 * MIB,
+        runtimeFloor: null,
+        setupIncrement: null,
+      })
+    })
   })
 })
 

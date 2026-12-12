@@ -151,15 +151,23 @@ const SEED = Object.freeze({
   tierUpFunctions: 48,
   tierUpStatements: 160,
   tierUpIterations: 20000,
+  tierUpTrendPoint: 20,
 })
 
 /**
  * The functions the `tierup` seed makes hot, built by `ProductSeed.prepare` in a child seeded
- * with it. Each has its own source, so each optimizes to its own code; together they grow
- * compiled code by more than 256 KiB.
- * @type {ReadonlyArray<(n: number) => number>}
+ * with it: one set for the measured pass and one for the middle of its trend. Each function has
+ * its own source, so each optimizes to its own code; each set grows compiled code by more than
+ * 256 KiB.
+ * @type {{pass: ReadonlyArray<(n: number) => number>, trend: ReadonlyArray<(n: number) => number>}}
  */
-let tierUp = Object.freeze([])
+let tierUp = { pass: [], trend: [] }
+
+/**
+ * @param {ReadonlyArray<(n: number) => number>} functions one prepared set
+ * @returns {number} a checksum of running each function hot, so the work is not dead code
+ */
+const heat = (functions) => functions.reduce((sum, hot) => sum + hot(SEED.tierUpIterations), 0)
 
 /**
  * Leaks on the public closes of one pass, and of the trend lifecycles after it, through the
@@ -173,7 +181,7 @@ let tierUp = Object.freeze([])
  * | `graph` | `SEED.graphObjects` small objects with their own strings, plus a 64 KiB Buffer |
  * | `array` | one array of `SEED.arrayLength` doubles (300,000 bytes), at every close after matched |
  * | `function` | a function compiled from fresh source; it keeps code, not data |
- * | `tierup` | nothing: at the first close after matched it makes every prepared function hot |
+ * | `tierup` | nothing: at the first close after matched it makes the pass set hot, and at the close after trend point `SEED.tierUpTrendPoint` the trend set |
  * | `young` | nothing at a close; just before each trend point's reads it keeps `SEED.graphObjects` small objects, still young |
  */
 class ProductSeed {
@@ -194,7 +202,7 @@ class ProductSeed {
   }
 
   /**
-   * Builds the `tierup` functions, once. Called after the control is released and before the
+   * Builds both `tierup` sets, once. Called after the control is released and before the
    * warm-up's first reading: their compilation stays out of the setup peak, and their bytecode
    * (`--no-lazy`) and feedback (each runs once) exist before any gated reading, so the seed then
    * grows only engine spaces, never bytecode or data.
@@ -202,20 +210,23 @@ class ProductSeed {
    * @returns {void}
    */
   static prepare(mode) {
-    if (mode !== 'tierup' || tierUp.length) return
-    tierUp = Object.freeze(
-      Array.from({ length: SEED.tierUpFunctions }, (_, k) => {
-        const body = Array.from(
-          { length: SEED.tierUpStatements },
-          (_, s) => `x = (x * ${s + 31} + i + ${k}) % 1000003`
-        )
-        const source = `let x = ${k}\nfor (let i = 0; i < n; i++) {\n${body.join('\n')}\n}\nreturn x`
-        // eslint-disable-next-line no-new-func -- distinct source per function, so none share code
-        const hot = new Function('n', source)
-        hot(0)
-        return hot
-      })
-    )
+    if (mode !== 'tierup' || tierUp.pass.length) return
+    // A modulus per set keeps every source distinct, so no set reuses another's compiled code.
+    const build = (modulus) =>
+      Object.freeze(
+        Array.from({ length: SEED.tierUpFunctions }, (_, k) => {
+          const body = Array.from(
+            { length: SEED.tierUpStatements },
+            (_, s) => `x = (x * ${s + 31} + i + ${k}) % ${modulus}`
+          )
+          const source = `let x = ${k}\nfor (let i = 0; i < n; i++) {\n${body.join('\n')}\n}\nreturn x`
+          // eslint-disable-next-line no-new-func -- distinct source per function, so none share code
+          const hot = new Function('n', source)
+          hot(0)
+          return hot
+        })
+      )
+    tierUp = Object.freeze({ pass: build(1000003), trend: build(1000033) })
   }
 
   /** @param {string} mode the seed mode @returns {ProductSeed} a seed that has leaked nothing */
@@ -226,6 +237,7 @@ class ProductSeed {
     this.bytes = 0
     this.matchedBytes = null
     this.checksum = null
+    this.trendChecksum = null
   }
 
   /** @returns {void} leaks what this mode leaks at one public close */
@@ -234,11 +246,14 @@ class ProductSeed {
     this.keep(this.leak())
   }
 
-  /** @returns {void} the `young` mode keeps fresh small objects right before a trend point's reads */
+  /**
+   * @returns {void} counts the trend points of the `young` and `tierup` modes; `young` keeps fresh
+   *   small objects right before each point's reads
+   */
   beforeRead() {
-    if (this.mode !== 'young') return
+    if (this.mode !== 'young' && this.mode !== 'tierup') return
     this.reads += 1
-    this.keep({ value: this.objects(this.reads), bytes: 0 })
+    if (this.mode === 'young') this.keep({ value: this.objects(this.reads), bytes: 0 })
   }
 
   /** @param {{value: *, bytes: number}|null} kept what to keep @returns {void} */
@@ -289,8 +304,9 @@ class ProductSeed {
         return { value: fresh, bytes: 0 }
       }
       case 'tierup':
-        if (this.matchedBytes !== null && this.checksum === null)
-          this.checksum = tierUp.reduce((sum, hot) => sum + hot(SEED.tierUpIterations), 0)
+        if (this.matchedBytes !== null && this.checksum === null) this.checksum = heat(tierUp.pass)
+        if (this.reads === SEED.tierUpTrendPoint && this.trendChecksum === null)
+          this.trendChecksum = heat(tierUp.trend)
         return null
       case 'young':
         return null

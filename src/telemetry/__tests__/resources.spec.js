@@ -28,6 +28,7 @@ const {
   SCHEMA,
   codeReport,
   judgeMemoryArm,
+  trendReads,
 } = require('../../../scripts/e2e/telemetry/resourceArtifact')
 const {
   BOUNDED_LIMITS,
@@ -1505,17 +1506,23 @@ quiet(KINDS)(
 quiet(KINDS)(
   'pure tier-up seeded resource memory for %s',
   async (kind) => {
+    const { SEED } = require('./fixtures/memoryForeground')
     const { judged, readings, measured, code } = await seeded('tierup', kind)
     const engine = (reading) => splitCheckpoint(reading.gc.checkpoints.at(-1)).engine
-    expect(readings.seeds.measured).toMatchObject({ bytes: 0 })
+    const trendEngine = trendReads(readings.trend).map((point) => splitCheckpoint(point[0]).engine)
+    const hot = SEED.tierUpTrendPoint
+    expect(readings.seeds.measured).toMatchObject({ bytes: 0, reads: TREND.lifecycles })
     expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
     expect(engine(readings.closed) - engine(readings.matched)).toBeGreaterThan(262144)
-    expect(judged.problems).toEqual([SEEDED])
-    // The trend and code guards judged the tier-up growth itself, so their pass is not vacuous.
-    expect(measured.trend.slope).toBeLessThanOrEqual(LIMITS.trendSlope)
-    expect(measured.trend.sourceGrowth).toBeLessThanOrEqual(LIMITS.sourceGrowth)
     expect(code.map((window) => window.name)).toEqual(['control', 'enabled'])
     expect(code[1].engineGrowth).toBeGreaterThan(262144)
+    // The second set turns hot between two trend points, so the trend's own data and code gates
+    // judge real tier-up: their pass is not vacuous.
+    expect(trendEngine[hot] - trendEngine[hot - 1]).toBeGreaterThan(262144)
+    expect(measured.trend.engineGrowth).toBeGreaterThan(262144)
+    expect(measured.trend.slope).toBeLessThanOrEqual(LIMITS.trendSlope)
+    expect(measured.trend.sourceGrowth).toBeLessThanOrEqual(LIMITS.sourceGrowth)
+    expect(judged.problems).toEqual([SEEDED])
   },
   120000
 )

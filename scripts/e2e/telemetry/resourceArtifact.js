@@ -18,7 +18,8 @@
  * Epeak   = the same maximum over the external bytes
  * data(x) = used bytes of V8's object spaces + external, at the final settle checkpoint
  * RSS     delta P - B <= 64 MiB,  P <= 160 MiB,  external delta Epeak - Eref <= 64 MiB
- * control C1 and C0 settled readings within 2 MiB RSS; setup peak <= SETUP_PEAK of the Node
+ * control C1 and C0 settled readings within 2 MiB RSS; setup peak - runtime floor <= the
+ *         SETUP_INCREMENT of the Node
  * warm-up one full throwaway pass of the same kind and arm runs before M; M0 is its reading at the
  *         M position, and data(M) - data(M0) <= 1 MiB
  * trend   after the measured pass, 40 more lifecycles of the same client (or collector), one point
@@ -27,7 +28,8 @@
  * source  bytecode + external script source never rises more than 1 KiB above the control's first
  *         lifecycle (C0, the readings between, C1), the warm-up's end (end, M, actives, closed) or
  *         the first trend point
- * code    engine spaces (code, trusted, read-only) grow at most 2 MiB over the control or the pass
+ * code    engine spaces (code, trusted, read-only) grow at most 2 MiB over the control, the pass
+ *         or the trend
  * ```
  *
  * Every checkpoint and trend read carries the used size of every heap space. A space the shared
@@ -38,9 +40,10 @@
  * control, never acceptance.
  *
  * Every child runs with exactly `MEMORY_FLAGS`. Each checkpoint is read in the same tick as a full
- * collection, so garbage the settlement turns allocated is not data. The summary also reports,
- * never judges, each arm's peaks, its setup peak above the job's runtime floor (a `MEMORY_FLAGS`
- * child that loads no package, recorded with every arm), data quantities and times, its data quantities without new
+ * collection, so garbage the settlement turns allocated is not data. The runtime floor is a
+ * `MEMORY_FLAGS` child of the same job that loads no package, recorded with every arm. The summary
+ * also reports, never judges, each arm's peaks, its setup peak, floor and increment, data
+ * quantities and times, its data quantities without new
  * space, the Theil–Sen data slope per control lifecycle, its trend, settle rounds, the data steps
  * inside settled readings split by heap space, and every seeded control's verdict and trend
  * (`controls/`).
@@ -148,24 +151,32 @@ const KINDS = Object.freeze(['producer', 'consumer', 'admin', 'shareConsumer'])
 const ARMS = Object.freeze(['public', 'collector'])
 
 /**
- * The setup admission allowance by Node major, in bytes: the absolute peak through the control's
- * release (`peaks().setupPeak`) may not exceed it. Each entry is the largest unseeded setup peak of
- * 30 GitHub resource jobs on that Node (2026-12-12; 240 arms each: 85,319,680 / 97,406,976 /
- * 99,041,280 B) plus 4 MiB, rounded up to a whole MiB. 4 MiB is at least twice the widest spread of
- * one kind over those jobs on any Node (1.74 MB). The increment above the runtime floor differs by
- * about 9 MB between Node 22 and Node 24/26, so the allowance is per Node. A Node without an entry
- * has no allowance: its arms stay inconclusive until it is measured the same way.
+ * The setup admission allowance by Node major, in bytes: the setup peak through the control's
+ * release (`peaks().setupPeak`) may exceed the job's runtime floor (`floorPeak`) by at most this.
+ * The floor moves with the runtime (Node patch, snapshot, allocator, runner image), so the
+ * increment is what the package and the control add.
+ *
+ * Measured on 30 GitHub resource jobs per Node (2026-12-12; Node 22.23.5, 24.22.3, 26.13.1), every
+ * arm the bound judges (240 unseeded and 960 seeded per Node). Largest increment: 36,777,984 /
+ * 44,695,552 / 46,219,264 B. Entry = largest + 5 MiB, rounded up to a whole MiB. 5 MiB is twice the
+ * widest increment range of one kind on any Node (2,306,048 B, Node 26 consumer), rounded up. The
+ * largest increment differs by about 9 MB between Node 22 and Node 24/26, so the allowance is per
+ * Node. A Node without an entry is inconclusive until it is measured the same way. Measure again
+ * after a Node minor or V8 change, or when a job lands within 1 MiB of its entry.
  */
-const SETUP_PEAK = Object.freeze({ 22: 90177536, 24: 101711872, 26: 103809024 })
+const SETUP_INCREMENT = Object.freeze({ 22: 42991616, 24: 50331648, 26: 52428800 })
 
 /**
  * @param {string|undefined} node a Node version such as `v26.15.0`
- * @returns {{major: string|null, bytes: number|null}} its major and setup allowance, null when the
- *   version is not readable or the major has no entry in `SETUP_PEAK`
+ * @returns {{major: string|null, bytes: number|null}} its major and setup increment allowance,
+ *   null when the version is not readable or the major has no entry in `SETUP_INCREMENT`
  */
 const setupAllowance = (node) => {
   const major = /^v(\d+)\./.exec(node ?? '')?.[1] ?? null
-  return { major, bytes: Object.hasOwn(SETUP_PEAK, major ?? '') ? SETUP_PEAK[major] : null }
+  return {
+    major,
+    bytes: Object.hasOwn(SETUP_INCREMENT, major ?? '') ? SETUP_INCREMENT[major] : null,
+  }
 }
 
 /** The acceptance values of one single-client memory arm, in bytes and milliseconds. */
@@ -197,9 +208,10 @@ const LIMITS = Object.freeze({
   acceptedPushes: 3,
   sourceGrowth: 1024,
   /**
-   * Compiled-code growth cap of one window. The largest measured windows over every kind and arm
-   * were 90,688 B on Node 22.24.0, 927,688 B on Node 24.24.0 and 936,064 B on Node 26.15.0 (two
-   * cluster runs each); 2 MiB is about 2.2 times the largest, tier-up headroom that still trips
+   * Compiled-code growth cap of one window (control, pass or trend). Over 42 GitHub resource jobs
+   * per Node, the largest unseeded control or pass windows were 105,264 B on Node 22, 934,752 B
+   * on Node 24 and 937,984 B on Node 26 (each a control), and the largest trend windows 191,112 /
+   * 372,400 / 322,696 B. 2 MiB is about 2.2 times the largest, tier-up headroom that still trips
    * when compiled code keeps growing.
    */
   engineWindow: 2097152,
@@ -878,15 +890,11 @@ class MemoryArmJudge {
     if (!this.structure()) return
     this.imports()
     const peaks = this.peaks()
-    const admitted = this.control(peaks)
+    const floor = floorPeak(this.record.floor, manifest?.node)
+    const admitted = this.control(peaks, floor)
     this.limits(peaks, admitted)
     this.trend()
-    this.measured = armMeasures(
-      this.readings,
-      peaks,
-      this.record.exit,
-      floorPeak(this.record.floor, manifest?.node)
-    )
+    this.measured = armMeasures(this.readings, peaks, this.record.exit, floor)
     this.code()
     this.native()
     if (this.record.arm === 'public') this.publicFacts()
@@ -1186,9 +1194,10 @@ class MemoryArmJudge {
   /**
    * Judges the control's facts, release and admission, and that no reading is understated.
    * @param {object|null} peaks what `peaks` returned
+   * @param {number|null} floor the job's runtime floor (`floorPeak`), null when unusable
    * @returns {boolean} whether the control is admitted, so the incremental gates can decide
    */
-  control(peaks) {
+  control(peaks, floor) {
     const r = this.readings
     const { manifest, control, resources } = r
     const arm = this.record.arm
@@ -1256,9 +1265,12 @@ class MemoryArmJudge {
     if (allowance.bytes === null) {
       this.wait(`no setup admission allowance for Node ${allowance.major ?? manifest.node}`)
       admitted = false
-    } else if (peaks.setupPeak > allowance.bytes) {
+    } else if (floor === null) {
+      this.wait('runtime floor is missing or unusable')
+      admitted = false
+    } else if (peaks.setupPeak - floor > allowance.bytes) {
       this.wait(
-        `setup exceeds the ${allowance.bytes / 1048576} MiB admission allowance of Node ${allowance.major}`
+        `setup exceeds the runtime floor by more than the ${allowance.bytes / 1048576} MiB admission allowance of Node ${allowance.major}`
       )
       admitted = false
     }
@@ -1294,9 +1306,10 @@ class MemoryArmJudge {
    * Judges retention after the measured pass as a trend: each point's data is the median of its
    * stable reads, and the Theil–Sen slope of the points, in bytes per lifecycle, may not exceed
    * `LIMITS.trendSlope`. Bytecode and external script source may not rise more than
-   * `LIMITS.sourceGrowth` above the first point. A missing, short, unordered or invalid trend
-   * fails; there is no fallback to a two-point figure.
-   * @returns {void} records `trend` facts when the slope or the source guard fails
+   * `LIMITS.sourceGrowth` above the first point, and engine spaces not more than
+   * `LIMITS.engineWindow`. A missing, short, unordered or invalid trend fails; there is no
+   * fallback to a two-point figure.
+   * @returns {void} records `trend` facts when the slope or a code guard fails
    */
   trend() {
     const { trend, closed } = this.readings
@@ -1331,12 +1344,15 @@ class MemoryArmJudge {
       return
     }
     const { slope } = trendSlope(reads)
-    const { sourceGrowth } = codeWindow(reads.map((point) => point[0]))
+    const { sourceGrowth, engineGrowth } = codeWindow(reads.map((point) => point[0]))
     const growing = slope > LIMITS.trendSlope
     const compiling = sourceGrowth > LIMITS.sourceGrowth
+    const compiled = engineGrowth > LIMITS.engineWindow
     if (growing) this.fail('data grows across lifecycles above the trend ceiling')
     if (compiling) this.fail('trend bytecode grew after its first lifecycle')
-    if (growing || compiling) this.facts.trend = { slope, ceiling: LIMITS.trendSlope, sourceGrowth }
+    if (compiled) this.fail('trend compiled code grew more than 2 MiB')
+    if (growing || compiling || compiled)
+      this.facts.trend = { slope, ceiling: LIMITS.trendSlope, sourceGrowth, engineGrowth }
   }
 
   /**
@@ -1706,7 +1722,7 @@ module.exports = {
   RECORD_BYTES,
   REGISTRY_PROBE,
   SCHEMA,
-  SETUP_PEAK,
+  SETUP_INCREMENT,
   NOISE_STEP_BYTES,
   armMeasures,
   codeReport,
@@ -1721,6 +1737,7 @@ module.exports = {
   registryEntry,
   registryFingerprint,
   setupAllowance,
+  trendReads,
   validateResourceArtifacts,
 }
 
