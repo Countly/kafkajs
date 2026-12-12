@@ -1,7 +1,8 @@
 # Manual benchmark report (no thresholds, nothing here gates a release). The plan job gives every row of
 # scripts/benchmarks/manifest.json that the dispatch selects exactly one owning job (scripts/ci/benchJobs.js):
 # the ordinary rows run in `bench` on one Compose cluster on Kafka 4.4.0, for the packed fork and, through the
-# public API only, for kafkajs 2.2.4; share throughput, Snappy, consumer and telemetry rows run in jobs of their
+# public API only, for kafkajs 2.2.4 (a paired row runs the fork packed from the `base_ref` branch twice, as
+# base and A/A control, and this branch's fork as the candidate, interleaved round by round); share throughput, Snappy, consumer and telemetry rows run in jobs of their
 # own, each on a fresh runner with its own cluster where it needs one. A row run anywhere else reports omitted.
 # A benchmark that fails is an error row, a job whose setup failed reports its selected rows as error rows, and
 # the `report` job joins every job's report into one; every report is uploaded either way.
@@ -13,6 +14,11 @@ on:
         description: Comma-separated manifest row names to run; empty runs every row not marked namedOnly
         required: false
         default: ''
+        type: string
+      base_ref:
+        description: Branch the fork@base arms of the paired rows are packed from
+        required: false
+        default: 'p11/int'
         type: string
 permissions:
   contents: read
@@ -67,6 +73,20 @@ jobs:
           tarball=$(npm pack --pack-destination "$RUNNER_TEMP" --json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[0].filename")
           npm install --prefix "$RUNNER_TEMP/fork" --ignore-scripts "$RUNNER_TEMP/$tarball"
           npm install --prefix "$RUNNER_TEMP/base" kafkajs@2.2.4 --ignore-scripts
+      # Only the paired rows use this prefix: without it they are error rows and every other row runs.
+      - name: Install the fork packed from the base branch into its own prefix
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ inputs.base_ref || 'p11/int' }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad base_ref: $BASE_REF"; exit 1; }
+          git fetch --no-tags --depth 1 origin "+refs/heads/$BASE_REF:refs/remotes/origin/bench-base"
+          git worktree add --detach "$RUNNER_TEMP/base-src" origin/bench-base
+          mkdir -p "$RUNNER_TEMP/base-pack"
+          tarball=$(cd "$RUNNER_TEMP/base-src" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/base-pack" --json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[0].filename")
+          npm install --prefix "$RUNNER_TEMP/fork-base" --ignore-scripts "$RUNNER_TEMP/base-pack/$tarball"
+          echo "fork@base: $BASE_REF at $(git -C "$RUNNER_TEMP/base-src" rev-parse HEAD)"
       # Without a non-empty NO_LOGS the script ends in `docker compose logs -f` and never returns.
       - name: Start the cluster
         id: start
@@ -85,7 +105,7 @@ jobs:
         env:
           ROWS: ${{ needs.plan.outputs.ordinary }}
           BENCH_SETUP: install=${{ steps.install.outcome }} prefixes=${{ steps.prefixes.outcome }} start=${{ steps.start.outcome }} wait=${{ steps.wait.outcome }}
-        run: node scripts/benchmarks/report.js --runs 3 --fork-dir "$RUNNER_TEMP/fork" --baseline-dir "$RUNNER_TEMP/base" --out "$RUNNER_TEMP/bench" --only "$ROWS"
+        run: node scripts/benchmarks/report.js --runs 3 --fork-dir "$RUNNER_TEMP/fork" --baseline-dir "$RUNNER_TEMP/base" --base-fork-dir "$RUNNER_TEMP/fork-base" --out "$RUNNER_TEMP/bench" --only "$ROWS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

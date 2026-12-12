@@ -83,8 +83,10 @@
  * Prints one JSON line: { package, version, workload, messages, size, partitions, compression,
  * ...metrics } with the package name and version it loaded, so a caller can reject a result from
  * the wrong client.
- * Metrics: `produce-latency` p50, p90, p99 (ms) of one awaited single-message send and
- * messagesPerSecond; `produce-throughput` messagesPerSecond and cpuMicrosPerMessage of sends of 500
+ * Metrics: `produce-latency` p50, p90, p99 (ms) of one awaited single-message send,
+ * messagesPerSecond, cpuMicrosPerSend (process user plus system CPU over the measured window per
+ * send) and mainThreadCpuMicrosPerSend (the JavaScript thread only, from `process.threadCpuUsage`;
+ * absent on a Node without it, which threadCpuUsageSupported says); `produce-throughput` messagesPerSecond and cpuMicrosPerMessage of sends of 500
  * messages (or the shape's), and with `--probe on` also, over the measured window,
  * `sendCallMicrosP50` and `P99` (the time from calling `send()` to its return of a promise, with
  * the request already built and the promise not awaited), `peakRssBytes` and `peakArrayBuffers`
@@ -1150,13 +1152,15 @@ class ProduceProbe {
  * @param {{ messages: number, durationMs: number|null, values: Buffer[],
  *   producerSettings: object }} options
  * @param {Timing} timing
- * @returns {Promise<object>} p50, p90, p99, messagesPerSecond, measuredMessages and elapsedMs
+ * @returns {Promise<object>} p50, p90, p99, messagesPerSecond, cpuMicrosPerSend,
+ *   threadCpuUsageSupported, mainThreadCpuMicrosPerSend (absent without `timing.threadCpuUsage`),
+ *   measuredMessages and elapsedMs; the CPU figures cover the measured window only
  */
 const produceLatency = (
   kafka,
   target,
   { messages, durationMs, values, producerSettings },
-  { now }
+  { now, cpuUsage, threadCpuUsage }
 ) =>
   withProducer(
     kafka,
@@ -1172,8 +1176,12 @@ const produceLatency = (
       if (durationMs !== null) await sendFor(now, now(), WARMUP_MS, one)
       latencies.length = 0
       const started = now()
+      let cpu = cpuUsage()
+      let thread = threadCpuUsage ? threadCpuUsage() : null
       if (durationMs !== null) await sendFor(now, started, durationMs, one)
       else for (let i = 0; i < messages; i++) await one()
+      cpu = cpuUsage(cpu)
+      if (thread) thread = threadCpuUsage(thread)
       const elapsedMs = Number(now() - started) / 1e6
       const measuredMessages = latencies.length
       latencies.sort((a, b) => a - b)
@@ -1182,6 +1190,11 @@ const produceLatency = (
         p90: percentile(latencies, 0.9),
         p99: percentile(latencies, 0.99),
         messagesPerSecond: (measuredMessages / elapsedMs) * 1000,
+        cpuMicrosPerSend: (cpu.user + cpu.system) / measuredMessages,
+        threadCpuUsageSupported: thread !== null,
+        ...(thread && {
+          mainThreadCpuMicrosPerSend: (thread.user + thread.system) / measuredMessages,
+        }),
         measuredMessages,
         elapsedMs,
       }

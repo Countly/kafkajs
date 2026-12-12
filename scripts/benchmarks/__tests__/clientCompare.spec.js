@@ -863,8 +863,26 @@ describe('Benchmarks > clientCompare', () => {
         elapsedMs: 820,
         measuredMessages: 40,
         messagesPerSecond: (40 / 820) * 1000,
+        cpuMicrosPerSend: 1500 / 40,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerSend: 900 / 40,
         settings: { defaults: null },
       })
+    })
+
+    test('produce-latency takes the CPU of the measured window only, and the thread CPU only where the Node has it', async () => {
+      const kafka = fakeKafka({ threadCpu: false })
+      const taken = []
+      const cpuUsage = kafka.timing.cpuUsage
+      kafka.timing.cpuUsage = (previous) => {
+        taken.push(kafka.state.sends.length)
+        return cpuUsage(previous)
+      }
+      const { metrics } = await run('produce-latency', 40, kafka)
+
+      expect(taken).toEqual([1, 41])
+      expect(metrics).toMatchObject({ cpuMicrosPerSend: 1500 / 40, threadCpuUsageSupported: false })
+      expect(metrics).not.toHaveProperty('mainThreadCpuMicrosPerSend')
     })
 
     test('produce-throughput sends batches of 500 and the last batch carries the remainder', async () => {

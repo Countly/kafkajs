@@ -14,9 +14,12 @@
  * survives a report that never finishes; `{raw}` in a command is a file in that directory.
  *
  * Usage: node scripts/benchmarks/report.js --runs 3 --fork-dir <dir> --baseline-dir <dir> --out <dir>
- *          [--only <name>[,<name>...]]
+ *          [--base-fork-dir <dir>] [--only <name>[,<name>...]]
  * `--fork-dir` and `--baseline-dir` are npm install prefixes: the fork's packed tarball and
- * kafkajs@2.2.4. `--only` runs just the named manifest entries; an empty value runs them all
+ * kafkajs@2.2.4. `--base-fork-dir` is the prefix of the fork packed from the base branch, which the
+ * `fork@base` arm and its A/A control `fork@base-aa` run; an entry with those arms is an `error` row
+ * without it. An entry with `paired` adds the per-round deltas of its three arms (see
+ * `pairedDeltas.js`). `--only` runs just the named manifest entries; an empty value runs them all
  * except those marked `namedOnly`, which run only when named.
  * Exit codes: 0 a report was written, 2 a bad argument (an unknown `--only` name included).
  */
@@ -24,6 +27,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { median, setupFailure } = require('./session')
+const { pairedDeltas } = require('./pairedDeltas')
 const defaultManifest = require('./manifest.json')
 
 const ROOT = path.resolve(__dirname, '..', '..')
@@ -31,14 +35,22 @@ const RUN_TIMEOUT_MS = 15 * 60 * 1000
 const MAX_BUFFER = 16 * 1024 * 1024
 const BASELINE = 'kafkajs@2.2.4'
 const BASELINE_VERSION = '2.2.4'
-const PACKAGES = { fork: '@countly/kafkajs', [BASELINE]: 'kafkajs' }
+/** The fork packed from the base branch, and the same build again as the A/A control arm. */
+const BASE_FORK = 'fork@base'
+const BASE_FORK_CONTROL = 'fork@base-aa'
+const PACKAGES = {
+  fork: '@countly/kafkajs',
+  [BASELINE]: 'kafkajs',
+  [BASE_FORK]: '@countly/kafkajs',
+  [BASE_FORK_CONTROL]: '@countly/kafkajs',
+}
 const HEADER = ['benchmark', 'arm', 'metric', 'status', 'median', 'range', 'unit', 'runs', 'ratio']
 const STATUSES = ['valid', 'inconclusive', 'invalid', 'error', 'omitted', 'not selected']
 const NUMBERED = ['valid', 'inconclusive']
 const ADAPTERS = path.join(__dirname, 'adapters')
 const USAGE =
   'usage: node scripts/benchmarks/report.js --runs <n> --fork-dir <dir> --baseline-dir <dir> ' +
-  '--out <dir> [--only <name>[,<name>...]]'
+  '--out <dir> [--base-fork-dir <dir>] [--only <name>[,<name>...]]'
 
 /**
  * @typedef {'valid'|'inconclusive'|'invalid'|'error'|'omitted'|'not selected'} Status
@@ -61,12 +73,15 @@ const USAGE =
  *   or throws; `rows` turns an arm's outputs into rows; `runs` and `timeoutMs` override the
  *   report's for every arm; `interleave` alternates the arms run by run
  * @typedef {{ name: string, command: string[], broker: boolean,
- *   metrics: { key: string, unit: string }[], arms: ('fork'|'kafkajs@2.2.4')[],
+ *   metrics: { key: string, unit: string }[],
+ *   arms: ('fork'|'kafkajs@2.2.4'|'fork@base'|'fork@base-aa')[],
  *   adapter?: string, profile?: boolean, namedOnly?: boolean,
  *   diagnostic?: { args: string[], metrics: { key: string, unit: string }[],
  *     expected?: Record<string, number> },
+ *   paired?: { base: string, control: string, candidate: string, metrics: string[] },
  *   omitted?: { reason: string, decision: string, evidenceRun: string } }} ManifestEntry
- *   `profile` adds one CPU-profiled run per arm; `diagnostic` adds one run per arm with `args`
+ *   `paired` names the base, A/A control and candidate arms and the metrics whose per-round
+ *   deltas are reported; `profile` adds one CPU-profiled run per arm; `diagnostic` adds one run per arm with `args`
  *   appended to the command, whose `metrics` are reported from that run alone; `expected` names
  *   the exact value of a metric the row's known case must report (an adapter's check)
  */
@@ -138,7 +153,7 @@ const tail = (stderr) =>
  * @throws {Error} when the package the benchmark loaded is not the one the arm names
  */
 const checkLoaded = (output, arm) => {
-  const version = arm === 'fork' ? '' : `@${BASELINE_VERSION}`
+  const version = arm === BASELINE ? `@${BASELINE_VERSION}` : ''
   const matches =
     output.package === PACKAGES[arm] && (!version || output.version === BASELINE_VERSION)
   if (!matches) {
@@ -162,7 +177,7 @@ const readRun = (result, entry, arm) => {
     throw new Error(['exit ' + result.status, tail(result.stderr)].filter(Boolean).join(': '))
   }
   const output = lastJsonLine(result.stdout)
-  if (entry.arms.length === 2) checkLoaded(output, arm)
+  if (entry.arms.length >= 2) checkLoaded(output, arm)
   return output
 }
 
@@ -179,11 +194,17 @@ const readRun = (result, entry, arm) => {
  * changes the timing too, and a failed diagnostic run leaves the measured outputs as they are.
  * @param {ManifestEntry} entry
  * @param {Adapter} adapter reads each run's result
- * @param {{ runs: number, forkDir: string, baselineDir: string, spawn: Function,
- *   rawDir: string }} options `rawDir` is the entry's evidence directory
+ * @param {{ runs: number, forkDir: string, baselineDir: string, baseForkDir?: string,
+ *   spawn: Function, rawDir: string }} options `rawDir` is the entry's evidence directory
  * @returns {Map<string, Outcome>} by arm, what the runs that succeeded gave
  */
-const runArms = (entry, adapter, { runs, forkDir, baselineDir, spawn, rawDir }) => {
+const runArms = (entry, adapter, { runs, forkDir, baselineDir, baseForkDir, spawn, rawDir }) => {
+  const clients = {
+    fork: forkDir,
+    [BASELINE]: baselineDir,
+    [BASE_FORK]: baseForkDir,
+    [BASE_FORK_CONTROL]: baseForkDir,
+  }
   const state = new Map(
     entry.arms.map((arm) => [arm, { evidence: { arm, runs: [] }, outputs: [] }])
   )
@@ -196,7 +217,7 @@ const runArms = (entry, adapter, { runs, forkDir, baselineDir, spawn, rawDir }) 
   const run = (arm, n, nodeArgs = [], extraArgs = []) => {
     const args = [
       ...fill(entry.command, {
-        client: arm === 'fork' ? forkDir : baselineDir,
+        client: clients[arm],
         package: PACKAGES[arm],
         baselinePackageDir: path.join(baselineDir, 'node_modules', 'kafkajs'),
         raw: path.join(rawDir, `${arm}-run-${n}.jsonl`),
@@ -380,10 +401,11 @@ const addRatios = (rows) => {
  * `{client}` is the arm's install prefix, `{package}` its package name, `{baselinePackageDir}`
  * `<baselineDir>/node_modules/kafkajs`, the installed 2.2.4 package (not the fork's scoped one),
  * and `{raw}` a file of the run in the entry's evidence directory.
- * A two-arm entry's output must name the package it loaded, the arm's own.
+ * The output of an entry with two or more arms must name the package it loaded, the arm's own. An
+ * entry with base-branch arms is an `error` row, not run, without an existing `baseForkDir`.
  * @param {ManifestEntry} entry
- * @param {{ runs: number, forkDir: string, baselineDir: string, spawn: Function,
- *   rawDir: string }} options `spawn` has the signature of `child_process.spawnSync`; the
+ * @param {{ runs: number, forkDir: string, baselineDir: string, baseForkDir?: string,
+ *   spawn: Function, rawDir: string }} options `spawn` has the signature of `child_process.spawnSync`; the
  *   directories are install prefixes; `rawDir` holds every entry's evidence
  * @returns {{ rows: Row[], details: Detail[] }} the rows, one per (arm, metric) unless the
  *   adapter says otherwise, and what the adapter shows beside them
@@ -399,6 +421,11 @@ const runEntry = (entry, options) => {
   } catch (error) {
     return { rows: [entryRow(entry, 'error', error.message)], details: [] }
   }
+  const usesBase = entry.arms.some((arm) => arm === BASE_FORK || arm === BASE_FORK_CONTROL)
+  if (usesBase && !(options.baseForkDir && fs.existsSync(options.baseForkDir))) {
+    const reason = 'its base-branch arms need --base-fork-dir, an existing install prefix'
+    return { rows: [entryRow(entry, 'error', reason)], details: [] }
+  }
   const runs = adapter.runs ?? options.runs
   const outcomes = runArms(entry, adapter, { ...options, runs, rawDir })
   const results = entry.arms.map((arm) => {
@@ -408,6 +435,7 @@ const runEntry = (entry, options) => {
       return { rows: [entryRow(entry, 'error', `the ${arm} rows failed: ${error.message}`)] }
     }
   })
+  if (entry.paired) results.push(pairedDeltas(entry, outcomes, pick))
   const rows = results.flatMap((result) => result.rows).map(finalize)
   addRatios(rows)
   const raw = `bench-raw/${entry.name}/`
@@ -519,15 +547,22 @@ const renderMarkdown = (rows, meta, details = []) => {
 
 /**
  * @param {string[]} argv
- * @returns {{ runs: number, forkDir: string, baselineDir: string, out: string,
- *   only: string[]|null }} `only` is null when `--only` is absent or empty
+ * @returns {{ runs: number, forkDir: string, baselineDir: string, baseForkDir?: string,
+ *   out: string, only: string[]|null }} `only` is null when `--only` is absent or empty
  * @throws {Error} the usage line for a missing, repeated or unknown flag or a bad `--runs`
  */
 const parseArgs = (argv) => {
   const flags = {}
   for (let i = 0; i < argv.length; i += 2) {
     const name = argv[i]
-    const known = ['--runs', '--fork-dir', '--baseline-dir', '--out', '--only'].includes(name)
+    const known = [
+      '--runs',
+      '--fork-dir',
+      '--baseline-dir',
+      '--base-fork-dir',
+      '--out',
+      '--only',
+    ].includes(name)
     if (!known || argv[i + 1] === undefined || Object.hasOwn(flags, name)) throw new Error(USAGE)
     flags[name] = argv[i + 1]
   }
@@ -538,6 +573,7 @@ const parseArgs = (argv) => {
     runs,
     forkDir: path.resolve(flags['--fork-dir']),
     baselineDir: path.resolve(flags['--baseline-dir']),
+    ...(flags['--base-fork-dir'] && { baseForkDir: path.resolve(flags['--base-fork-dir']) }),
     out: path.resolve(flags['--out']),
     only: flags['--only'] ? flags['--only'].split(',') : null,
   }
@@ -550,7 +586,8 @@ const parseArgs = (argv) => {
  * In a workflow job whose setup steps did not all succeed (`BENCH_SETUP`, space-separated
  * `<step>=<outcome>` pairs), every selected entry is an `error` row naming those steps and is not
  * run; its evidence directory keeps the entry and a `setup.json` receipt.
- * @param {string[]} argv `--runs`, `--fork-dir`, `--baseline-dir`, `--out` and `--only`
+ * @param {string[]} argv `--runs`, `--fork-dir`, `--baseline-dir`, `--base-fork-dir`, `--out`
+ *   and `--only`
  * @param {object} [deps]
  * @param {Function} [deps.spawn] `child_process.spawnSync`, replaceable in tests
  * @param {{ entries: ManifestEntry[] }} [deps.manifest] the benchmarks to run
