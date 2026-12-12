@@ -648,9 +648,10 @@ says so, `groupProtocol: 'consumer'`.
   record batch's CRC32C checksum before delivering it, instead of reading and discarding the
   checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count: an
   isolated decode-loop benchmark measured roughly +0.6µs on a 481B/10-record batch, +19µs on a
-  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs). Against
-  real end-to-end fetch latency — network round trip plus broker-side I/O — this is expected to
-  be a much smaller fraction, though that end-to-end number has not been measured. In exchange,
+  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs). End to end
+  (Node 24, Kafka 4.4.0 consume benchmark) it costs about 0.85µs per KB fetched: with 1 KB
+  messages the consumer reads about 22% fewer messages per second than with `checkCrcs: false`,
+  and with `checkCrcs: false` it reads them about 11% faster than kafkajs 2.2.4. In exchange,
   a corrupted batch is now caught instead of silently delivered: on a mismatch the partition halts
   (see the item on halted partitions); the other partitions keep delivering. Pass `checkCrcs: false` on the
   consumer (or on `Broker#fetch`) to restore the 2.2.4 behavior of delivering corrupt records
@@ -2269,6 +2270,18 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
+- **Each awaited `send()` costs more client CPU than in kafkajs 2.2.4.** The producer now does more
+  work per send: per-partition send order, its own copy of each record's buffers, a delivery
+  deadline, retry fencing and the newer Produce response. In a loop that sends one message and
+  waits for its answer before the next, that is about 60–120µs more CPU per send, so the median
+  wait is about 14% longer than in kafkajs 2.2.4 with the same settings. Batched or concurrent
+  sends are not slowed: their throughput is about 1.24 times kafkajs 2.2.4. *What to do:* if
+  per-send latency matters, send several messages per `send()` or `sendBatch()` call, or keep
+  several sends in flight instead of awaiting each one. The extra short-lived objects also let V8
+  grow its young generation, so a process doing only one-at-a-time sends can show a higher resident
+  memory (RSS) than with kafkajs 2.2.4; it levels off after warm-up and is not retained data. And
+  `send()` now copies its records before it returns (so the caller may change its buffers
+  afterwards): about 0.5 ms of synchronous work per 500 records, work kafkajs 2.2.4 did later.
 - **An admin client keeps the topics it reads as long-lived targets.** As in kafkajs 2.2.4, every
   topic named in `fetchTopicOffsets`, `fetchTopicOffsetsByTimestamp`, `fetchOffsets` with `topics`,
   `fetchOffsetsForGroups` (a topic without a partition list), `resetOffsets`, `setOffsets`,
