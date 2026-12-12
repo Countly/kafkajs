@@ -21,6 +21,8 @@
         { "key": "p90", "unit": "ms" },
         { "key": "p99", "unit": "ms" },
         { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
         { "key": "elapsedMs", "unit": "ms" }
       ],
       "arms": ["fork", "kafkajs@2.2.4"]
@@ -47,9 +49,42 @@
         { "key": "p90", "unit": "ms" },
         { "key": "p99", "unit": "ms" },
         { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
         { "key": "elapsedMs", "unit": "ms" }
       ],
       "arms": ["fork", "kafkajs@2.2.4"]
+    },
+    {
+      "name": "paired-produce-cpu",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-latency",
+        "--duration-ms",
+        "30000"
+      ],
+      "broker": true,
+      "namedOnly": true,
+      "metrics": [
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "p50", "unit": "ms" },
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "arms": ["fork@base", "fork", "fork@base-aa"],
+      "paired": {
+        "base": "fork@base",
+        "control": "fork@base-aa",
+        "candidate": "fork",
+        "metrics": ["mainThreadCpuMicrosPerSend", "cpuMicrosPerSend", "p50"]
+      }
     },
     {
       "name": "compare-produce-throughput",

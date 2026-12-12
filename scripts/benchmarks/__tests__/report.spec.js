@@ -12,6 +12,7 @@ const HELPERS = [
   'fetchFrameCounter.js',
   'subscribeChannels.js',
   'report.js',
+  'pairedDeltas.js',
 ]
 const KNOWN_PLACEHOLDERS = ['{client}', '{package}', '{baselinePackageDir}', '{raw}']
 const FORK = { package: '@countly/kafkajs', version: '3.0.0-test' }
@@ -44,7 +45,14 @@ const compared = (overrides) => ({
   arms: ['fork', 'kafkajs@2.2.4'],
   ...overrides,
 })
-const options = (spawn, runs = 3) => ({ runs, forkDir, baselineDir, spawn, rawDir })
+const options = (spawn, runs = 3) => ({
+  runs,
+  forkDir,
+  baselineDir,
+  baseForkDir: rawDir,
+  spawn,
+  rawDir,
+})
 const valueAfter = (args, flag) => args[args.indexOf(flag) + 1]
 /** A spawn stub: `respond(args, callNumber)` answers each call; every call is kept in `calls`. */
 const stub = (respond) => {
@@ -247,6 +255,60 @@ describe('Benchmarks > report', () => {
         fs.readFileSync(path.join(rawDir, 'compared', 'kafkajs@2.2.4.json'), 'utf8')
       )
       expect(evidence.runs.map(({ run }) => run)).toEqual([1, 2, 3, 4, 5])
+    })
+
+    test('a paired entry runs its base and A/A arms from the base-branch prefix, interleaved round by round, and adds each round deltas', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork', 'fork@base-aa'],
+        paired: { base: 'fork@base', control: 'fork@base-aa', candidate: 'fork', metrics: ['a'] },
+      })
+      const baseForkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-base-fork-'))
+      const values = { [forkDir]: 90, [baseForkDir]: 100 }
+      const { spawn, calls } = stub((args, n) =>
+        json({
+          ...identityOf(args),
+          a: values[valueAfter(args, '--client')] + (n % 3 === 0 ? 1 : 0),
+          elapsedMs: 30000,
+        })
+      )
+
+      const { rows, details } = runEntry(entry, { ...options(spawn), baseForkDir })
+
+      fs.rmSync(baseForkDir, { recursive: true, force: true })
+      expect(calls.slice(0, 3).map(({ args }) => valueAfter(args, '--client'))).toEqual([
+        baseForkDir,
+        forkDir,
+        baseForkDir,
+      ])
+      expect(calls.map(({ args }) => valueAfter(args, '--package'))).toEqual(
+        Array(15).fill('@countly/kafkajs')
+      )
+      expect(rows.filter(({ metric }) => metric === 'aDelta')).toEqual([
+        expect.objectContaining({ arm: 'fork@base-aa minus fork@base', median: 1, runs: 5 }),
+        expect.objectContaining({ arm: 'fork minus fork@base', median: -10, runs: 5 }),
+      ])
+      expect(details.at(-1).table.rows).toEqual([
+        ['a', '1, 1, 1, 1, 1', '1', '-10, -10, -10, -10, -10', '-10', 'yes', 'shown', 'msg/s'],
+      ])
+    })
+
+    test('an entry with base-branch arms and no base-branch prefix is one error row and runs nothing', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork', 'fork@base-aa'],
+      })
+      const { spawn, calls } = stub(() => json({}))
+
+      const { rows } = runEntry(entry, { ...options(spawn), baseForkDir: undefined })
+
+      expect(calls).toEqual([])
+      expect(rows).toEqual([
+        expect.objectContaining({
+          status: 'error',
+          reason: expect.stringContaining('--base-fork-dir'),
+        }),
+      ])
     })
 
     test('an entry with profile runs each arm that did not fail once more under --cpu-prof, after its measured runs and outside its medians', () => {
@@ -485,8 +547,18 @@ describe('Benchmarks > report', () => {
           expect(metric.unit).toEqual(expect.any(String))
           expect(metric.unit).not.toBe('')
         }
-        expect(entry.arms[0]).toBe('fork')
-        expect([['fork'], ['fork', 'kafkajs@2.2.4']]).toContainEqual(entry.arms)
+        expect([
+          ['fork'],
+          ['fork', 'kafkajs@2.2.4'],
+          ['fork@base', 'fork', 'fork@base-aa'],
+        ]).toContainEqual(entry.arms)
+        if (entry.arms.length === 3) {
+          expect(entry.paired).toMatchObject({
+            base: 'fork@base',
+            control: 'fork@base-aa',
+            candidate: 'fork',
+          })
+        }
       }
     })
 

@@ -145,6 +145,18 @@ describe('bench.yml', () => {
     expect(script).toMatch(/npm install --prefix "\$RUNNER_TEMP\/base" kafkajs@2\.2\.4\b/)
   })
 
+  test('packs the base_ref branch into its own prefix without failing the job, and gives report.js that prefix', () => {
+    const job = workflow.jobs.bench
+    const install = stepIn(job, 'base-src')
+
+    expect(install['continue-on-error']).toBe(true)
+    expect(install.env.BASE_REF).toBe(expr("inputs.base_ref || 'p11/int'"))
+    expect(runs(install)).toMatch(/\^\[A-Za-z0-9\._\/-\]\+\$/)
+    expect(runs(install)).toMatch(/npm install --prefix "\$RUNNER_TEMP\/fork-base" /)
+    expect(at(job, 'base-src')).toBeLessThan(at(job, 'report.js'))
+    expect(runs(stepIn(job, 'report.js'))).toContain('--base-fork-dir "$RUNNER_TEMP/fork-base"')
+  })
+
   test('runs report.js for 3 runs against the two prefixes and writes into one directory', () => {
     const job = workflow.jobs.bench
     const command = runs(stepIn(job, 'report.js'))
@@ -168,6 +180,12 @@ describe('bench.yml', () => {
         description: expect.any(String),
         required: false,
         default: '',
+        type: 'string',
+      },
+      base_ref: {
+        description: expect.any(String),
+        required: false,
+        default: 'p11/int',
         type: 'string',
       },
     })
