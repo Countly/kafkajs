@@ -2151,6 +2151,52 @@ describe('Accumulator.projectionsFor', () => {
     expectRaw(answer)
   })
 
+  test.each([
+    [
+      'an answer whose own cause is an Error with no lookup outcome',
+      (answer) => {
+        answer.cause = new Error('inner')
+      },
+    ],
+    [
+      'an answer whose cause is an accessor',
+      (answer, getter) => {
+        Object.defineProperty(answer, 'cause', { get: getter, configurable: true })
+      },
+    ],
+    [
+      'an answer with no cause of its own',
+      (answer) => {
+        delete answer.cause
+      },
+    ],
+  ])('%s gets no projection and runs no getter', async (_, change) => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+    const getter = jest.fn(() => undefined)
+    change(answer, getter)
+
+    const projected = await settleWith(batch, answer, occurrenceFor(answer, batch))
+
+    expect(projected).toBeNull()
+    expect(getter).not.toHaveBeenCalled()
+    expect(sends[0].value).toBe(answer)
+    expect(sends[1].value).toBe(answer)
+  })
+
+  test('an answer whose own cause is undefined is projected onto each send', async () => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+
+    expect(Object.getOwnPropertyDescriptor(answer, 'cause')).toMatchObject({ value: undefined })
+    const projected = await settleWith(batch, answer, occurrenceFor(answer, batch))
+
+    expect(projected).not.toBeNull()
+    expect(sends[0].value).not.toBe(answer)
+    expectProtocolParity(sends[0].value, answer)
+    expectRaw(answer)
+  })
+
   test('an occurrence made before a cut projects onto neither half', async () => {
     const { batch } = await sharedBatch()
     const answer = answerError(INVALID_RECORD, [0])
