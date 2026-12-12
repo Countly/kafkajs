@@ -1959,9 +1959,11 @@ describe('Benchmarks > clientCompare', () => {
         'cpuMicrosPerMessage',
         'elapsedMs',
         'leaders',
+        'mainThreadCpuMicrosPerMessage',
         'measuredMessages',
         'messagesPerSecond',
         'settings',
+        'threadCpuUsageSupported',
       ])
       expect(three.state.intervals).toEqual([])
       expect(three.state.allGcs).toEqual({ started: 0, stopped: 0, resulted: 0, closed: 0 })
