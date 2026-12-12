@@ -845,6 +845,41 @@ describe.each(['classic', 'consumer'])(
       expect(commit.answeredOrder).toBeGreaterThan(commit.order)
     })
 
+    test('an outside commit admitted before a graceful stop is looked up again and resolves when its lookup loses its connection once', async () => {
+      const entered = gate()
+      const proceed = gate()
+      held = await HeldLookup.open(
+        protocol,
+        {},
+        {
+          delivered: 0,
+          run: {
+            eachMessage: async () => {
+              entered.resolve()
+              await proceed.promise
+            },
+          },
+        },
+        entered.promise
+      )
+      const outside = settle(held.consumer.commitOffsets(COMMIT))
+      await until(() => held.joined() >= 1, 'the commit joining the held lookup')
+      let stopped = false
+      const stopping = held.consumer.stop().then(() => (stopped = true))
+
+      held.fail(new Error('The scripted lookup lost its connection'))
+      const outcome = await outside
+      proceed.resolve()
+      await stopping
+
+      expect(outcome).toBe('committed')
+      expect(held.lookupsBeforeLastCommit()).toBeGreaterThan(1)
+      const [commit, ...others] = held.rig.frames('OffsetCommit')
+      expect(others).toEqual([])
+      expect(commit.answeredOrder).toBeGreaterThan(commit.order)
+      expect(stopped).toBe(true)
+    })
+
     test('an outside commit whose answer ends the membership during a graceful stop keeps that error, not the stopping one', async () => {
       held = await HeldLookup.open(protocol)
       const outside = held.consumer.commitOffsets(COMMIT).catch((error) => error)

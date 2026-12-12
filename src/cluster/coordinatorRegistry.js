@@ -952,61 +952,57 @@ module.exports = class CoordinatorRegistry {
       if (attempt.supersededBy || attempt.cancelled) {
         return ABORTED
       }
-      return await attempt.retrier(async (bail) => {
+      const scopeRefusal = attemptScope?.guard()
+      if (scopeRefusal) throw scopeRefusal
+
+      const probe = { attempt, broker, written: false }
+      attempt.activeProbe = probe
+      try {
+        let brokerMetadata
         try {
-          if (attempt.supersededBy || attempt.cancelled) {
-            return ABORTED
-          }
-
-          const probe = { attempt, broker, written: false }
-          attempt.activeProbe = probe
-          let brokerMetadata
-          try {
-            brokerMetadata = await broker.findGroupCoordinator({
-              groupId,
-              coordinatorType,
-              guard: attemptGuard,
-              [ON_WRITE]: createOnPhysicalWrite(probe),
-              [OWNER]: probe,
-            })
-          } finally {
-            if (attempt.activeProbe === probe) {
-              attempt.activeProbe = null
-            }
-          }
-
-          if (attempt.supersededBy || attempt.cancelled) {
-            return ABORTED
-          }
-          this.logger.debug('Found group coordinator', {
-            broker: brokerMetadata.host,
-            nodeId: brokerMetadata.coordinator?.nodeId,
-          })
-          return { ...brokerMetadata, probe }
-        } catch (error) {
-          if (attempt.supersededBy || attempt.cancelled) {
-            return ABORTED
-          }
-          this.logger.debug('Tried to find group coordinator', {
-            nodeId,
+          brokerMetadata = await broker.findGroupCoordinator({
             groupId,
-            error,
+            coordinatorType,
+            guard: attemptGuard,
+            [ON_WRITE]: createOnPhysicalWrite(probe),
+            [OWNER]: probe,
           })
-          lastError = error
-          if (
-            refusal === undefined &&
-            error instanceof KafkaJSProtocolError &&
-            error.retriable === false
-          ) {
-            refusal = error
+        } finally {
+          if (attempt.activeProbe === probe) {
+            attempt.activeProbe = null
           }
-          if (error?.retriable === false) permanent ??= error
-          else if (isConnectionLoss(error)) unreachable = error
-          else if (error instanceof KafkaJSProtocolError) unready = error
-
-          return bail(error)
         }
-      }, attemptScope)
+
+        if (attempt.supersededBy || attempt.cancelled) {
+          return ABORTED
+        }
+        this.logger.debug('Found group coordinator', {
+          broker: brokerMetadata.host,
+          nodeId: brokerMetadata.coordinator?.nodeId,
+        })
+        return { ...brokerMetadata, probe }
+      } catch (error) {
+        if (attempt.supersededBy || attempt.cancelled) {
+          return ABORTED
+        }
+        this.logger.debug('Tried to find group coordinator', {
+          nodeId,
+          groupId,
+          error,
+        })
+        lastError = error
+        if (
+          refusal === undefined &&
+          error instanceof KafkaJSProtocolError &&
+          error.retriable === false
+        ) {
+          refusal = error
+        }
+        if (error?.retriable === false) permanent ??= error
+        else if (isConnectionLoss(error)) unreachable = error
+        else if (error instanceof KafkaJSProtocolError) unready = error
+        throw error
+      }
     }
 
     throwIfRefused(attemptGuard)
@@ -1020,7 +1016,7 @@ module.exports = class CoordinatorRegistry {
         })
         .catch((error) => {
           if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
-          if (refusal === undefined || !isConnectionFailure(error)) throw error
+          if (permanent === undefined || !isConnectionFailure(error)) throw error
           return null
         })
     } else {

@@ -1906,6 +1906,47 @@ describe('Transaction coordinator discovery that runs out', () => {
       expect(manager.stateManager.transaction.commitPending()).toBe(true)
     })
 
+    test('a lookup that retry.maxTotalTime ended on a retriable answer holds the commit as one that found no coordinator', async () => {
+      const { manager, cluster, broker } = await build({ level })
+      manager.stateManager.markOffsetsAdded()
+      const timedOut = new KafkaJSDeliveryTimeout('Gave up after 2 attempts', {
+        cause: createErrorFromCode(15),
+      })
+      cluster.findGroupCoordinator.mockImplementation(async () => {
+        throw timedOut
+      })
+
+      const error = await manager.commit().catch((e) => e)
+
+      expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
+      expect(error.cause).toBe(timedOut)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.endTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('COMMITTING')
+      expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
+    test('an InitProducerId whose lookup retry.maxTotalTime ended on a retriable answer is retriable and arms nothing', async () => {
+      const { manager, cluster, broker } = await build({ level, begun: false })
+      const timedOut = new KafkaJSDeliveryTimeout('Gave up after 2 attempts', {
+        cause: createErrorFromCode(15),
+      })
+      cluster.findGroupCoordinator.mockRejectedValueOnce(timedOut)
+
+      const error = await manager.initProducerId().catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSError)
+      expect(error).not.toBeInstanceOf(KafkaJSDeliveryTimeout)
+      expect(error.retriable).toBe(true)
+      expect(error.cause).toBe(timedOut)
+      expect(broker.initProducerId).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('UNINITIALIZED')
+
+      await manager.initProducerId()
+      expect(manager.stateManager.state()).toBe('READY')
+      expect(broker.initProducerId).toHaveBeenCalledTimes(1)
+    })
+
     /**
      * @param {object} broker
      * @returns {{ endTxn: Array, initProducerId: Array }} the pairs each request carried

@@ -234,6 +234,15 @@ describe('Cluster > a coordinator lookup whose request a cached broker lost', ()
     expect(error.lastError).toBeInstanceOf(KafkaJSConnectionError)
   })
 
+  test('a rejected login still ends the lookup as not-found when another broker fails to connect', async () => {
+    const { cluster, outcomes } = createCluster(['login rejected', 'down'])
+
+    const error = await lookUp(cluster)
+
+    expect(outcomes).toEqual(['broker 1 login rejected', 'broker 2 failed to connect'])
+    expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+  })
+
   test('a COORDINATOR_NOT_AVAILABLE answer from every broker ends the lookup with that retriable answer', async () => {
     const { cluster, thrown } = createCluster([
       COORDINATOR_NOT_AVAILABLE,

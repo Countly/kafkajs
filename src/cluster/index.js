@@ -1980,7 +1980,7 @@ module.exports = class Cluster {
       brokerMetadata = await this.brokerPool
         .withBroker(findCoordinator, ...fenceArgs(fence))
         .catch((e) => {
-          if (refusal === undefined || !isConnectionFailure(e)) throw e
+          if (permanent === undefined || !isConnectionFailure(e)) throw e
           return null
         })
     } else {

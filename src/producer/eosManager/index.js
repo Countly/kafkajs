@@ -93,11 +93,12 @@ const causeChain = (error) => {
 /**
  * Records a failed coordinator lookup whose discovery ran out of its budget: a
  * `KafkaJSGroupCoordinatorNotFound`, a `KafkaJSBrokerNotFound`, or a
- * `KafkaJSNumberOfRetriesExceeded` over a retriable error in its cause chain: its retries ended on
- * lost connections or on retriable answers such as COORDINATOR_NOT_AVAILABLE. The lookup sent
- * nothing to the coordinator, so a commit it fails is pending, not of unknown outcome. A not-found
- * error caused by a broker's non-retriable answer is a refusal, not a discovery that ran out, and
- * is not recorded: the boundary classifies the answer instead.
+ * `KafkaJSNumberOfRetriesExceeded` or a `KafkaJSDeliveryTimeout` over a retriable error in its
+ * cause chain: its retries or `retry.maxTotalTime` ended on lost connections or on retriable
+ * answers such as COORDINATOR_NOT_AVAILABLE. The lookup sent nothing to the coordinator, so a
+ * commit it fails is pending, not of unknown outcome. A not-found error caused by a broker's
+ * non-retriable answer is a refusal, not a discovery that ran out, and is not recorded: the
+ * boundary classifies the answer instead.
  * @param {Error} error what the lookup rejected with
  * @returns {Error} the same error
  */
@@ -107,7 +108,8 @@ const markLookupFailure = (error) => {
     if (
       (link instanceof KafkaJSGroupCoordinatorNotFound && !refused) ||
       link instanceof KafkaJSBrokerNotFound ||
-      (link instanceof KafkaJSNumberOfRetriesExceeded && link.cause?.retriable === true)
+      ((link instanceof KafkaJSNumberOfRetriesExceeded || link instanceof KafkaJSDeliveryTimeout) &&
+        link.cause?.retriable === true)
     ) {
       exhaustedLookups.add(link)
     }
