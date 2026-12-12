@@ -237,6 +237,22 @@ describe('long-window driver', () => {
     }
   })
 
+  test('holds the natural exit to the telemetry exit bound after the disconnect receipt', () => {
+    const run = driver('unseeded')
+    const oracle = { ok: true, violations: [] }
+    const at = (afterDisconnectMs) => {
+      const worker = workerOf('producer')
+      worker.exit.afterDisconnectMs = afterDisconnectMs
+      return run.reportOf(worker, oracle)
+    }
+    expect(TELEMETRY.exitMs).toBe(10000)
+    expect(at(10000).complete).toBe(true)
+    expect(at(10001)).toMatchObject({
+      complete: false,
+      error: expect.stringContaining('the child did not exit naturally'),
+    })
+  })
+
   describe('seed storage', () => {
     const oracle = { ok: true, violations: [] }
     const SAMPLES = workerOf('producer').input.samples.length

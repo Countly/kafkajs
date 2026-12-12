@@ -194,7 +194,8 @@ class LongWindowDiagnostic {
    * including that the arm's seed retained exactly what its mode asks for (`seedViolations`).
    * @param {object} worker a worker entry of the churn result
    * @param {object} oracle the independent durability oracle of the run
-   * @returns {string[]} worker flag, functional, seed, oracle and journal failures
+   * @returns {string[]} worker flag, functional, seed, oracle and journal failures, and a natural
+   *   exit later than `TELEMETRY.exitMs` after the explicit-disconnect receipt
    */
   functionalViolations({ input, facts, shadow, exit, execArgv, seed }, oracle) {
     const { seedModeOf } = require('./longWindow')
@@ -237,7 +238,11 @@ class LongWindowDiagnostic {
       exit.killed ||
       exit.aborted ||
       exit.watchdogExpired ||
-      !(Number.isFinite(exit.afterDisconnectMs) && exit.afterDisconnectMs >= 0)
+      !(
+        Number.isFinite(exit.afterDisconnectMs) &&
+        exit.afterDisconnectMs >= 0 &&
+        exit.afterDisconnectMs <= this.modules.TELEMETRY.exitMs
+      )
     )
       violations.push('the child did not exit naturally')
     return violations

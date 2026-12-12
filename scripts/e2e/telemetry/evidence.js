@@ -979,28 +979,43 @@ const isRefreshThrottle = (transcript, request) => {
 }
 
 /**
- * How long after a reopened worker's release its reconnect Get may still meet a broker that has
- * not applied the batch's last subscription change. The release follows the parent's readback on
- * one broker; observed stale Gets came 14–48 ms later. A later stale Get is a lagging broker or a
- * client that kept an old subscription, and fails.
+ * How long after the parent's readback of a boundary's last subscription change a reopened worker's
+ * reconnect Get may still meet a broker that has not applied it. The readback reads one broker;
+ * the others apply the change from their own metadata publisher, which updates the cache before the
+ * client-metrics configuration. A later stale Get is a lagging broker or a client that kept an old
+ * subscription, and fails.
  */
 const STALE_GET_MS = 2000
+
+/** The push interval every churn subscription sets. */
+const CHURN_PUSH_INTERVAL_MS = 1000
+
+/**
+ * @param {*} value @returns {boolean} whether it is a signed 32-bit integer, as Kafka's
+ *   subscription ID is
+ */
+const isInt32 = (value) => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647
 
 /**
  * Judges the one 117 a reopened churn segment may meet when a broker applies the subscription
  * changes of a boundary later than the broker the parent read them back from. Kafka recomputes the
  * subscription on the next request and rejects the old ID; the client then gets the new one at
  * once, as Java does. All must hold: the segment's first three telemetry requests are the
- * reconnect Get, this Push and its recovery Get, on one socket, node and instance; the reconnect
- * Get was written within `STALE_GET_MS` after the release and answered a nonempty value the
- * schedule set earlier in the boundary's batch, not its final value; the Push carried that Get's
- * ID; the recovery Get is `refreshGetOf` within the stale interval, answers the final selection
- * under another ID, and is the Get the worker's confirmation proved; the Push is not the proof.
+ * reconnect Get, this explicit nonterminating Push and its recovery Get, on one socket, node and
+ * instance, each with a signed 32-bit subscription ID; the reconnect Get was written after the
+ * worker's release and at most `STALE_GET_MS` after the final readback, on the latest parent time
+ * the verified worker clock range allows, set the configured 1000 ms interval and answered a
+ * nonempty value the schedule set earlier in the boundary's batch, not its final value; the Push
+ * carried that Get's ID; the recovery Get is `refreshGetOf` within that interval, answers the
+ * final selection under another ID, and is the Get the worker's confirmation proved; the Push is
+ * not the proof.
  * @param {object} transcript one churn segment
- * @param {object} push non-terminating Push answered with 117
- * @param {{batch:string[], releasedAt:number, get:string, proofPush?:string}|undefined} reopen the
- *   scheduled selections of the boundary before this segment, last one final, the worker's release
- *   time and the keys of its confirmation Get and proving Push
+ * @param {object} push Push answered with 117
+ * @param {{batch:string[], releasedAt:number, readbackAt:number, clock:{lo:number, hi:number},
+ *   get:string, proofPush?:string}|undefined} reopen the scheduled selections of the boundary
+ *   before this segment, last one final; the worker's release (worker clock); the parent's readback
+ *   of the final selection (parent clock); the worker-to-parent offset range; the keys of the
+ *   worker's confirmation Get and proving Push
  * @returns {string|null} the first condition that fails, or null when the trace proves the refresh
  */
 const staleRefreshFault = (transcript, push, reopen) => {
@@ -1010,7 +1025,13 @@ const staleRefreshFault = (transcript, push, reopen) => {
     (r) => r.type === 'request' && [71, 72].includes(r.apiKey)
   )
   const [stale, first] = telemetry
-  if (stale?.apiKey !== 71 || first !== push || push.terminating)
+  if (
+    stale?.apiKey !== 71 ||
+    first !== push ||
+    push.type !== 'request' ||
+    push.apiKey !== 72 ||
+    push.terminating !== false
+  )
     return 'not the first Push after the reconnect Get'
   if (stale.response?.errorCode !== 0) return 'the reconnect Get failed'
   if (
@@ -1020,11 +1041,15 @@ const staleRefreshFault = (transcript, push, reopen) => {
     stale.response.uuid !== push.uuid
   )
     return 'the reconnect Get is on another socket, node or instance'
-  if (
-    !Number.isFinite(reopen.releasedAt) ||
-    !(stale.writeAt >= reopen.releasedAt && stale.writeAt - reopen.releasedAt <= STALE_GET_MS)
-  )
-    return `the reconnect Get is not within ${STALE_GET_MS} ms after the release`
+  if (!isInt32(stale.response.subscriptionId) || !isInt32(push.subscriptionId))
+    return 'the reconnect Get or the Push carries no signed 32-bit subscription ID'
+  if (!Number.isFinite(reopen.releasedAt) || !(stale.writeAt >= reopen.releasedAt))
+    return 'the reconnect Get precedes the release'
+  const lag = stale.writeAt + reopen.clock?.hi - reopen.readbackAt
+  if (!(Number.isFinite(lag) && lag <= STALE_GET_MS))
+    return `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`
+  if (stale.response.pushIntervalMs !== CHURN_PUSH_INTERVAL_MS)
+    return `the reconnect Get did not set the ${CHURN_PUSH_INTERVAL_MS} ms interval`
   const final = reopen.batch.at(-1)
   const finalList = JSON.stringify(final === '' ? [] : [final])
   const metrics = stale.response.requestedMetrics
@@ -1034,8 +1059,10 @@ const staleRefreshFault = (transcript, push, reopen) => {
     return 'the reconnect Get answered no superseded value of the batch'
   if (push.subscriptionId !== stale.response.subscriptionId)
     return 'the Push carried another ID than the reconnect Get'
-  const recovery = refreshGetOf(telemetry, push, stale.response.pushIntervalMs)
+  const recovery = refreshGetOf(telemetry, push, CHURN_PUSH_INTERVAL_MS)
   if (!recovery || recovery !== telemetry[2]) return 'no immediate recovery Get'
+  if (!isInt32(recovery.response.subscriptionId))
+    return 'the recovery Get carries no signed 32-bit subscription ID'
   if (JSON.stringify(recovery.response.requestedMetrics) !== finalList)
     return 'the recovery Get answered another selection than the final one'
   if (recovery.response.subscriptionId === stale.response.subscriptionId)
@@ -1079,11 +1106,7 @@ const isDeletedSubscriptionFinal = (transcript, request, receipt) => {
       for (const key of ['node', 'socketId', 'clientId']) assert.equal(r[key], request[key])
     }
     assert(typeof request.clientId === 'string' && request.clientId.length > 0)
-    assert(
-      Number.isInteger(request.subscriptionId) &&
-        request.subscriptionId >= -2147483648 &&
-        request.subscriptionId <= 2147483647
-    )
+    assert(isInt32(request.subscriptionId))
     assert(get.response.responseAt <= prior.writeAt && prior.writeAt <= prior.response.responseAt)
     assert.equal(get.response.uuid, request.uuid)
     assert.equal(prior.uuid, request.uuid)
@@ -2981,12 +3004,14 @@ const CHURN_NAMES = Object.freeze({
  * the selected ones decoded in full and tied to the parent's own decoder receipts.
  * @param {object} record stamped evidence @param {string} directory absolute run directory
  * @param {object} manifest the sidecar manifest @param {object} archive the parent's replay inputs
+ * @param {{epochAt:number, boundaryAt:number}} timeline the verdict's timeline
  * @returns {{transcripts:Object<string,object>, bundles:Object<string,object>,
- *   hashes:Set<string>}} the parsed transcript and checked bundle of every segment, by segment ID,
- *   and the raw hash of every decoded proof
+ *   hashes:Set<string>, staleRefreshes:object[]}} the parsed transcript and checked bundle of every
+ *   segment, by segment ID, the raw hash of every decoded proof and the accepted stale-broker 117s
+ *   (`verifyChurnStream`)
  * @throws {Error} for a missing, extra, swapped, altered or unjoined segment, proof or Push
  */
-const verifyChurnSegments = (record, directory, manifest, archive) => {
+const verifyChurnSegments = (record, directory, manifest, archive, timeline) => {
   const { TelemetryProofs } = require('../../soak/telemetryChurn')
   const schedule = SCHEDULES[CHURN]
   const stem = archive.stem
@@ -3142,20 +3167,26 @@ const verifyChurnSegments = (record, directory, manifest, archive) => {
   for (const kind of CHURN_KINDS)
     for (const claim of archive.workers?.[kind]?.claims?.retirements ?? [])
       (faulted[claim.segment] ??= []).push(claim.faulted)
-  const { staleRefreshes } = verifyChurnStream(transcripts, faulted, churnReopens(archive))
+  const { staleRefreshes } = verifyChurnStream(
+    transcripts,
+    faulted,
+    churnReopens(archive, timeline)
+  )
   return { transcripts, bundles, hashes, staleRefreshes }
 }
 
 /**
- * The boundary facts of every reopened churn segment, from the fixed schedule and the worker
- * claims: the selections its batch set in order (from the table, which `verifyChurnStages` ties
- * to the parent's sets and readbacks), the worker's release after the readback, and the keys of its
- * confirmation Get and proving Push.
+ * The boundary facts of every reopened churn segment, from the fixed schedule, the parent's
+ * rotations and the worker claims: the selections its batch set in order (from the table, which
+ * `verifyChurnStages` ties to the parent's sets and readbacks), the parent's readback of the final
+ * one, the worker's release, its clock range (`churnClock`), and the keys of its confirmation Get
+ * and proving Push.
  * @param {object} archive the parent's replay inputs
- * @returns {Object<string,{batch:string[], releasedAt:number, get:string, proofPush?:string}>}
- *   by the reopened segment's ID
+ * @param {{epochAt:number, boundaryAt:number}} timeline the verdict's timeline
+ * @returns {Object<string,{batch:string[], releasedAt:number, readbackAt:number,
+ *   clock:{lo:number, hi:number}, get:string, proofPush?:string}>} by the reopened segment's ID
  */
-const churnReopens = (archive) => {
+const churnReopens = (archive, timeline) => {
   const { TelemetrySchedule } = require('../../soak/telemetryChurn')
   const table = new TelemetrySchedule({ warmupMs: 60000, measureMs: 300000 })
   const reopens = {}
@@ -3167,9 +3198,14 @@ const churnReopens = (archive) => {
         (t) => t.tick === reopen.tick && t.segment === reopen.to
       )
       if (!tick?.transitions?.length || !transition) continue
+      const last = tick.transitions.at(-1)
       reopens[reopen.to] = {
         batch: tick.transitions.map((index) => table.selection(index)),
         releasedAt: transition.releasedAt,
+        readbackAt: (archive.rotations ?? []).find(
+          (r) => r.tick === reopen.tick && r.index === last
+        )?.readbackAt,
+        clock: churnClock(archive, kind, timeline),
         get: transition.get,
         proofPush: transition.proof?.push,
       }
@@ -3192,8 +3228,10 @@ const churnReopens = (archive) => {
  *   segment ID
  * @param {Object<string,object>} [reopens] the boundary facts of each reopened segment, from
  *   `churnReopens`
- * @returns {{staleRefreshes:Array<{segment:string, node:string, push:string, lagMs:number}>}}
- *   every accepted stale-broker 117, with its reconnect Get's lag after the release
+ * @returns {{staleRefreshes:Array<{segment:string, node:string, push:string, throttle:?string,
+ *   lagMs:number}>}} every accepted stale-broker 117: its Push, the 89 Push `isRefreshThrottle`
+ *   qualified right after its recovery Get, if any, and the reconnect Get's latest possible lag
+ *   after the final readback; these are the only rejected Pushes the lifecycle check excuses
  * @throws {Error} naming the first unaccounted, undeclared, missing, cancelled, retried or late
  *   request
  */
@@ -3217,14 +3255,24 @@ const verifyChurnStream = (transcripts, faulted = {}, reopens = {}) => {
       staleRefresh: (id, transcript, push) => {
         const fault = staleRefreshFault(transcript, push, reopens[id])
         if (fault) return fault
-        const [stale] = transcript.records.filter(
+        const telemetry = transcript.records.filter(
           (r) => r.type === 'request' && [71, 72].includes(r.apiKey)
         )
+        const [stale] = telemetry
+        const throttled = telemetry[3]
+        const throttle =
+          throttled?.apiKey === 72 &&
+          !throttled.terminating &&
+          throttled.response?.errorCode === 89 &&
+          isRefreshThrottle(transcript, throttled)
+            ? throttled.requestKey
+            : null
         staleRefreshes.push({
           segment: id,
           node: push.node,
           push: push.requestKey,
-          lagMs: stale.writeAt - reopens[id].releasedAt,
+          throttle,
+          lagMs: stale.writeAt + reopens[id].clock.hi - reopens[id].readbackAt,
         })
         return null
       },
@@ -3452,13 +3500,15 @@ const verifyChurnTransition = ({
  * telemetry request written while another is unanswered (`TelemetryProofs.overlap`), no Push
  * accepted under an empty selection, and the one corrective Push: only a lifecycle that follows a
  * sent final has it, only as error 42 and only before its first accepted Push. Successful Gets,
- * subscription changes and telemetry-only replacements never refill it.
- * @param {{names:string[], transcripts:Object<string,object>, uuid:string}} input the kind's segment
- *   IDs in lifecycle order, the transcripts and the assigned UUID
+ * subscription changes and telemetry-only replacements never refill it. Only the exact Pushes of an
+ * accepted stale-broker 117 refresh (`verifyChurnStream`) are outside the budget.
+ * @param {{names:string[], transcripts:Object<string,object>, uuid:string,
+ *   excused?:Set<string>}} input the kind's segment IDs in lifecycle order, the transcripts, the
+ *   assigned UUID and the `segment/requestKey` of each excused Push
  * @returns {void} @throws {Error} naming the first rotation, overlap, empty-selection Push or excess
  *   correction
  */
-const verifyChurnLifecycles = ({ names, transcripts, uuid }) => {
+const verifyChurnLifecycles = ({ names, transcripts, uuid, excused = new Set() }) => {
   const { TelemetryProofs } = require('../../soak/telemetryChurn')
   const zero = '00000000-0000-0000-0000-000000000000'
   assert.notEqual(uuid, zero)
@@ -3486,7 +3536,9 @@ const verifyChurnLifecycles = ({ names, transcripts, uuid }) => {
       )
     }
     const pushes = records.filter((r) => r.type === 'request' && r.apiKey === 72 && !r.terminating)
-    const rejected = pushes.filter((r) => r.response?.errorCode)
+    const rejected = pushes.filter(
+      (r) => r.response?.errorCode && !excused.has(`${id}/${r.requestKey}`)
+    )
     const previous = position > 0 ? transcripts[names[position - 1]].records : []
     const budget = previous.some((r) => r.type === 'request' && r.apiKey === 72 && r.terminating)
       ? 1
@@ -3501,6 +3553,34 @@ const verifyChurnLifecycles = ({ names, transcripts, uuid }) => {
       'Corrective Push budget exceeded'
     )
   })
+}
+
+/**
+ * The range of offsets that map one worker's monotonic clock onto the parent's (parent = worker +
+ * offset), from its stage receipts, its confirmation fences and releases, and its epoch stamps.
+ * `verifyChurnStages` requires the range to be nonempty.
+ * @param {object} archive the parent's replay inputs @param {string} kind the worker
+ * @param {{epochAt:number, boundaryAt:number}|undefined} timeline the verdict's timeline
+ * @returns {{lo:number, hi:number}} the smallest and largest offset; NaN without a timeline
+ */
+const churnClock = (archive, kind, timeline) => {
+  const facts = archive.workers[kind]
+  let lo = -Infinity
+  let hi = Infinity
+  for (const row of (archive.stages ?? []).filter((r) => r.kind === kind)) {
+    lo = Math.max(lo, row.sentAt - row.workerStartedAt)
+    hi = Math.min(hi, row.parentAt - row.workerDoneAt)
+    const claim =
+      row.stage === 'confirm' && facts.claims.transitions.find((c) => c.tick === row.tick)
+    if (claim) {
+      lo = Math.max(lo, row.releasedAt - claim.releasedAt)
+      hi = Math.min(hi, row.fence.parentAt - claim.receivedAt)
+    }
+  }
+  const { timing } = facts
+  lo = Math.max(lo, timeline?.epochAt - timing.goAt, timeline?.boundaryAt - timing.boundaryAt)
+  hi = Math.min(hi, timeline?.epochAt - timing.phaseAt)
+  return { lo, hi }
 }
 
 /**
@@ -3606,22 +3686,16 @@ const verifyChurnStages = ({ archive, timeline }) => {
       rows.map((r) => [r.tick, r.stage, r.workerStartedAt, r.workerDoneAt]),
       `${kind} stage journal differs from the parent's receipts`
     )
-    let lo = -Infinity
-    let hi = Infinity
     for (const row of rows) {
       assert(row.workerStartedAt <= row.workerDoneAt, 'A worker stage ends before it starts')
-      lo = Math.max(lo, row.sentAt - row.workerStartedAt)
-      hi = Math.min(hi, row.parentAt - row.workerDoneAt)
-      if (row.stage === 'confirm') {
-        const claim = facts.claims.transitions.find((c) => c.tick === row.tick)
-        assert(claim, 'A confirmation receipt has no transition claim')
-        lo = Math.max(lo, row.releasedAt - claim.releasedAt)
-        hi = Math.min(hi, row.fence.parentAt - claim.receivedAt)
-      }
+      if (row.stage === 'confirm')
+        assert(
+          facts.claims.transitions.some((c) => c.tick === row.tick),
+          'A confirmation receipt has no transition claim'
+        )
     }
     const { timing } = facts
-    lo = Math.max(lo, timeline.epochAt - timing.goAt, timeline.boundaryAt - timing.boundaryAt)
-    hi = Math.min(hi, timeline.epochAt - timing.phaseAt)
+    const { lo, hi } = churnClock(archive, kind, timeline)
     assert(lo <= hi, `${kind} clock cannot be mapped onto the parent epoch`)
     assert.equal(
       timing.measurementMs,
@@ -3691,11 +3765,12 @@ const verifyChurnStages = ({ archive, timeline }) => {
  * Re-derives every lifecycle claim of one worker from its segments' wire records: the setup and
  * initial lifecycles, each public reopen, each telemetry retirement, each subscription transition,
  * every proving Push, the measured stage counts, the empty-selection and corrective-budget rules.
- * @param {object} context `kind`, `uuid`, `facts`, `transcripts`, `schedule` and `archive`
+ * @param {object} context `kind`, `uuid`, `facts`, `transcripts`, `schedule`, `archive` and the
+ *   `excused` Pushes of accepted stale-broker 117 refreshes (`verifyChurnLifecycles`)
  * @returns {void}
  * @throws {Error} naming the first contradicted claim
  */
-const verifyChurnWorker = ({ kind, uuid, facts, transcripts, schedule, archive }) => {
+const verifyChurnWorker = ({ kind, uuid, facts, transcripts, schedule, archive, excused }) => {
   const { TelemetryProofs, TelemetrySchedule } = require('../../soak/telemetryChurn')
   const table = new TelemetrySchedule({ warmupMs: 60000, measureMs: 300000 })
   const names = Array.from({ length: schedule.perKind }, (_, i) => schedule.name(kind, i))
@@ -3703,7 +3778,7 @@ const verifyChurnWorker = ({ kind, uuid, facts, transcripts, schedule, archive }
     assert(transcripts[id], `Unknown segment ${id}`)
     return transcripts[id]
   }
-  verifyChurnLifecycles({ names, transcripts, uuid })
+  verifyChurnLifecycles({ names, transcripts, uuid, excused })
   for (const id of names)
     for (const get of segment(id).records.filter(
       (r) => r.type === 'request' && r.apiKey === 71 && r.response?.errorCode === 0
@@ -4036,12 +4111,22 @@ const verifyChurn = (record, directory, manifest, read) => {
     record,
     directory,
     manifest,
-    archive
+    archive,
+    of('verdict')[0]?.timeline
   )
   console.log(
     `Churn stale-broker 117 refreshes accepted: ${staleRefreshes.length}${staleRefreshes
-      .map((r) => ` ${r.segment}/${r.push} node ${r.node} +${Math.round(r.lagMs)} ms`)
+      .map(
+        (r) =>
+          ` ${r.segment}/${r.push}${r.throttle ? `+${r.throttle}` : ''} node ${r.node}` +
+          ` at most +${Math.round(r.lagMs)} ms after the readback`
+      )
       .join(',')}`
+  )
+  const excused = new Set(
+    staleRefreshes.flatMap((r) =>
+      [r.push, r.throttle].filter(Boolean).map((key) => `${r.segment}/${key}`)
+    )
   )
   const uuids = new Set()
   for (const row of resources) {
@@ -4094,6 +4179,7 @@ const verifyChurn = (record, directory, manifest, read) => {
       transcripts,
       schedule,
       archive,
+      excused,
     })
     assert(
       verifyChurnFence(row.clientKind, facts, bundles, transcripts, names) > 0,
