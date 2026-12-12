@@ -1967,6 +1967,9 @@ describe('Benchmarks > clientCompare', () => {
         elapsedMs: 30000,
         measuredMessages: 300,
         messagesPerSecond: 10,
+        cpuMicrosPerSend: 1500 / 300,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerSend: 900 / 300,
         settings: { defaults: null },
       })
     })
