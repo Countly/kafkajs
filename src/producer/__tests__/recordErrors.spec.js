@@ -34,6 +34,7 @@ const {
   KafkaJSProtocolError,
   KafkaJSTransactionAbortableError,
   LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
   markLookupOutcome,
 } = require('../../errors')
 const {
@@ -2118,6 +2119,35 @@ describe('Accumulator.projectionsFor', () => {
     expect(getter).not.toHaveBeenCalled()
     expect(sends[0].value).toBe(delivered)
     expect(sends[1].value).toBe(delivered)
+    expectRaw(answer)
+  })
+
+  test.each([
+    [
+      'an answer that itself ended a coordinator lookup',
+      (answer) => markLookupOutcome(answer, LOOKUP_OUTCOMES.UNAVAILABLE),
+    ],
+    [
+      'a delivery timeout over the answer that ended a coordinator lookup',
+      (answer) =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('late', { cause: answer }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])('%s gets no projection and keeps its identity and outcome', async (_, wrap) => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+    const delivered = wrap(answer)
+    const outcome = lookupOutcomeOf(delivered)
+
+    const projected = await settleWith(batch, delivered, occurrenceFor(answer, batch))
+
+    expect(outcome).not.toBeNull()
+    expect(projected).toBeNull()
+    expect(sends[0].value).toBe(delivered)
+    expect(sends[1].value).toBe(delivered)
+    expect(lookupOutcomeOf(sends[0].value)).toBe(outcome)
     expectRaw(answer)
   })
 

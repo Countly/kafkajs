@@ -15978,6 +15978,8 @@
         "src/producer/__tests__/recordErrors.spec.js \u203a Accumulator.projectionsFor a record error that is not frozen is delivered unchanged to every send",
         "src/producer/__tests__/recordErrors.spec.js \u203a Accumulator.projectionsFor a record error with a third field is delivered unchanged to every send",
         "src/producer/__tests__/recordErrors.spec.js \u203a Accumulator.projectionsFor a delivery timeout with an unexpected own field gets no projection and runs no getter",
+        "src/producer/__tests__/recordErrors.spec.js \u203a Accumulator.projectionsFor an answer that itself ended a coordinator lookup gets no projection and keeps its identity and outcome",
+        "src/producer/__tests__/recordErrors.spec.js \u203a Accumulator.projectionsFor a delivery timeout over the answer that ended a coordinator lookup gets no projection and keeps its identity and outcome",
         "src/producer/__tests__/recordErrors.spec.js \u203a Accumulator.projectionsFor a projected delivery timeout of a send whose other batch was written rejects with outcome unknown around the send\u2019s own timeout",
         "src/producer/__tests__/recordErrors.spec.js \u203a Producer > the record errors that name no record of their batch are read from plain own entries only, and no proxy trap or getter runs",
         "src/producer/__tests__/recordErrors.spec.js › Accumulator.projectionsFor a delivery timeout whose cause is an accessor gets no projection and runs no getter",
